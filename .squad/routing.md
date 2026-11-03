@@ -6,9 +6,14 @@ How to decide who handles what.
 
 | Work Type | Route To | Examples |
 |-----------|----------|----------|
+| Architecture and review | Lead | Scope, shared contracts, proposed ADRs, architecture review, issue triage |
+| Frontend and playback | Experience | Authoring UI, chat/cards/canvases, product-pack surfaces, playback and stage controls |
+| Demo compilation | Pipeline | Story model, AI orchestration, narration, timing, deterministic film rendering |
+| Connections and delivery | Integrations | Delegated sign-in, safe browser capture, Azure publishing, Microsoft Graph delivery |
+| Tests and gates | Quality | Timing, visual fidelity, reproducibility, safety boundaries, acceptance coverage |
 
-Preset installation adds concrete routes for the configured team. Add or edit rows
-here only when their agent names also exist in the casting registry.
+Each task has one accountable owner. The coordinator selects the primary route;
+involve another specialist only for a clear dependency or a bounded review.
 
 ## Issue Routing
 
@@ -26,10 +31,9 @@ here only when their agent names also exist in the casting registry.
 
 ## Rules
 
-1. **Eager by default** — spawn all agents who could usefully start work, including anticipatory downstream work.
-2. **Scribe always runs** after substantial work, always as `mode: "background"`. Never blocks.
-3. **Quick facts → coordinator answers directly.** Don't spawn an agent for "what port does the server run on?"
-4. **When two agents could handle it**, pick the one whose domain is the primary concern.
-5. **"Team, ..." → fan-out.** Spawn all relevant agents in parallel as `mode: "background"`.
-6. **Anticipate downstream work.** If a feature is being built, spawn the tester to write test cases from requirements simultaneously.
-7. **Issue-labeled work** — when a `squad:{member}` label is applied to an issue, route to that member. The Lead handles all `squad` (base label) triage.
+1. **Single owner:** assign one accountable specialist using the routing table; the coordinator handles cross-domain scoping and handoffs.
+2. **No default fan-out:** involve another specialist only when there is a concrete dependency, an explicit request, or a bounded review need.
+3. **Quality:** route test and gate work to Quality; include Quality in feature work only when acceptance coverage is a concrete part of that assignment.
+4. **Support agents:** Scribe merges accepted durable decisions when needed. Rai and Fact Checker are on-demand or explicitly selected bounded review gates, not routine routing destinations. Ralph monitors work when activated.
+5. **Quick facts:** the coordinator answers simple lookups directly.
+6. **Issue labels:** `squad` is the triage inbox handled by Lead; `squad:{member}` routes work to that named roster member.

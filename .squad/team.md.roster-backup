@@ -1,0 +1,24 @@
+# Squad Team
+
+> demo-creator
+
+## Coordinator
+
+| Name | Role | Notes |
+|------|------|-------|
+| Squad | Coordinator | Routes work, enforces handoffs and reviewer gates. |
+
+## Members
+
+| Name | Role | Charter | Status |
+|------|------|---------|--------|
+| Lead | Lead / Architect | `.squad/agents/lead/charter.md` | ✅ Active |
+| Experience | Frontend Developer | `.squad/agents/experience/charter.md` | ✅ Active |
+| Pipeline | Backend Developer | `.squad/agents/pipeline/charter.md` | ✅ Active |
+| Integrations | Backend Developer | `.squad/agents/integrations/charter.md` | ✅ Active |
+| Quality | Test Engineer | `.squad/agents/quality/charter.md` | ✅ Active |
+
+## Project Context
+
+- **Project:** demo-creator
+- **Created:** 2026-11-03

@@ -1,20 +1,17 @@
 # Write Demo Creator documentation
 
-Use this page when you add or change a specification, an architecture decision
-record (ADR), or the architecture overview in this repository.
+Use this page when you create or change product documentation in this
+repository. It explains how to choose a template, where each document belongs,
+and how to maintain specifications, ADRs, and the architecture overview.
 
 ## Template source
 
-The files in [templates](./templates/) are copied without changes from the
-Agentweaver authoring guide:
+The eight files in [templates](./templates/) are unchanged copies from the
+Agentweaver authoring guide at source commit `6fbb875f7`.
 
-- Source guide: `Q:\Copilot\repos\agentweaver-v1\.worktrees\docs-rewrite-specs-adrs-20261102\docs\authoring\README.md`
-- Source templates: `docs/authoring/templates/` in the same worktree
-- Source commit: `6fbb875f7`
-
-Keep the template files byte-identical to that commit. Follow the source guide
-for the full authoring rules. Do not edit a template to change a single
-document; copy it, then tailor the copy.
+Keep the template files unchanged. This page contains the authoring rules for
+this repository. Do not edit a template to change a single document; copy it,
+then tailor the copy.
 
 ## Choose one primary purpose
 
@@ -48,6 +45,8 @@ behavior they describe exists.
 
 ## Rules that apply to every document
 
+- Create every new document from the matching template above. When you change
+  an existing document, keep the rules and structure that still apply to it.
 - Replace every uppercase placeholder marker from the template and remove all
   template author comments.
 - Omit sections that don't help the reader. In the architecture overview,
@@ -59,3 +58,30 @@ behavior they describe exists.
 - Keep unknowns as explicit open questions.
 - Write plain, precise technical English in active voice, following the
   Microsoft Writing Style Guide.
+
+## Specifications and ADRs
+
+- When a product capability or behavior is proposed or changed, the Lead
+  creates or updates a specification from
+  [the specification template](./templates/specification.md). Update the
+  existing specification when it covers the same scope instead of creating a
+  duplicate. Describe intended behavior, not shipped behavior.
+- When a consequential architectural approach is proposed or decided, the Lead
+  creates or updates an ADR from [the ADR template](./templates/adr.md). Use
+  the next unused four-digit number in `docs/architecture/decisions/`; never
+  renumber an existing ADR. A routine change that makes no architectural
+  choice does not need an ADR.
+- Start specifications and ADRs as **Proposed**. Change their status only
+  when the proposal is approved or the decision is made. An accepted
+  specification or ADR does not mean that its behavior is implemented, tested,
+  released, or deployed. Keep acceptance criteria **Planned** until evidence
+  exists.
+- Link each relevant specification, ADR, and architecture overview. Update the
+  canonical document when a proposal or decision changes; do not rely on chat,
+  memory, or work history as its record.
+- Before approving proposal or architecture work, check the relevant documents
+  for the correct template, complete placeholders and removed author comments,
+  accurate status, and valid links.
+
+These proposal and decision rules do not require product documentation for
+routine session logs, agent history, or runtime notes.
