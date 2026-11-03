@@ -46,7 +46,8 @@ Requirement IDs use the prefix `AI`.
 
 - **AI-1:** LLMs generate briefs, narration, choreography plans, surface
   components (through the [pack builder](./product-packs.md#pack-builder)),
-  explanations of gate failures, and fix proposals.
+  explanations of gate failures, fix proposals, and the chat agent's replies
+  and change sets (see [Chat and agent UI](./chat-and-agent-ui.md)).
 - **AI-2:** Microsoft-Decision-1 makes every closed-ended call listed in the
   [decision catalog](#decision-catalog). No other model makes these calls in
   normal operation.
@@ -98,7 +99,9 @@ Requirement IDs use the prefix `AI`.
     records the decision.
   - **Middle** (`ask` ≤ confidence < `autoAct`): the app adds the decision to
     the decisions inbox with the top two or three options and their
-    probabilities. Nothing changes until the author picks an option.
+    probabilities, and shows the same options as a ChoiceSet card in chat.
+    See [Chat and agent UI](./chat-and-agent-ui.md#a2ui-in-the-conversation).
+    Nothing changes until the author picks an option.
   - **Low** (confidence < `ask`): the app blocks the dependent step and applies
     the entry's fallback.
 - **AI-12:** If the decision endpoint fails or times out, the app treats the
@@ -115,7 +118,7 @@ table, "Inbox" means the decisions inbox in the authoring interface.
 
 | ID | Decision | Type | Option set | State and criteria | Fallback when low or unavailable |
 | --- | --- | --- | --- | --- | --- |
-| DEC-1 | Feedback triage | `choice` (three questions) | Category: stage mode, pacing, fidelity, accuracy, narration, or scope. Edition: each edition ID, or all. Shared component: each pack component ID, or none. | Feedback text, edition list, and component list. Criteria describe each category. | Inbox with the top options for each question. |
+| DEC-1 | Feedback triage | `choice` (four questions) | Intent: change request, show or open, question, or status. Category: stage mode, pacing, fidelity, accuracy, narration, or scope. Edition: each edition ID, or all. Shared component: each pack component ID, or none. | A chat message or feedback text, the edition list, and the component list. Criteria describe each intent and category. See [Chat and agent UI](./chat-and-agent-ui.md#chat-steering). | Inbox and a ChoiceSet card in chat with the top options for each question. |
 | DEC-2 | Brief framing | `choice` | Two to four LLM-drafted framings of the brief. | Brief fields and each framing. Criteria: audience fit, key message, and length cap. | Author picks a framing. |
 | DEC-3 | Keep or cut per beat | `noul` per beat | Keep or cut. | Beat narration, its runtime, the key message, and the measured runtime over the cap. Asked only when the deterministic runtime exceeds the cap. | Inbox with beats ranked by the keep probability. The app never cuts a beat without a decision or the author. |
 | DEC-4 | Narration rubric | `choice` | Accept, revise, or reject. | Cue narration, persona, edition audience, style rules, and preference rules. | Revise, with the author editing. |
@@ -233,4 +236,5 @@ thresholds used at the time.
 Related decisions:
 [ADR 0002](../architecture/decisions/0002-llm-generation-with-decision-model-control.md),
 [ADR 0003](../architecture/decisions/0003-deterministic-gates-are-authoritative.md),
-and [ADR 0007](../architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md).
+[ADR 0007](../architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md),
+and [ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md).

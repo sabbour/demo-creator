@@ -36,6 +36,8 @@ status **Proposed**, and every acceptance criterion is **Planned**.
   guardrails
 - [Setup and connections wizard](docs/specs/setup-and-connections-wizard.md):
   GitHub, Microsoft 365, Azure, and Microsoft Foundry connections
+- [Chat and agent UI](docs/specs/chat-and-agent-ui.md): chat steering, A2UI
+  cards, canvases, and background job visibility
 
 **Architecture decision records**
 
@@ -48,6 +50,7 @@ status **Proposed**, and every acceptance criterion is **Planned**.
 | [ADR 0005: Capture live references with an app-owned browser profile](docs/architecture/decisions/0005-app-owned-capture-browser-profile.md) | Proposed |
 | [ADR 0006: Drive zoom and cursor motion from frames on a virtual clock](docs/architecture/decisions/0006-frame-driven-zoom-and-virtual-cursor.md) | Proposed |
 | [ADR 0007: Connect services through a wizard with least-privilege identities](docs/architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md) | Proposed |
+| [ADR 0008: Steer demos through chat with A2UI surfaces and canvases](docs/architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md) | Proposed |
 
 **Authoring**
 

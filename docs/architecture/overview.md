@@ -32,6 +32,7 @@ is built yet, it tailors them for a proposed system:
 | [Render and delivery](../specs/render-and-delivery.md) | Hosted site, safe deploy, films, OneDrive and SharePoint delivery, editions, and presenter assets |
 | [Quality gates](../specs/quality-gates.md) | Deterministic gates and guardrails |
 | [Setup and connections wizard](../specs/setup-and-connections-wizard.md) | Connections, least privilege, and connection health |
+| [Chat and agent UI](../specs/chat-and-agent-ui.md) | Chat steering, A2UI cards, canvases, and background job visibility |
 
 ## 1. Introduction and Goals
 
@@ -47,7 +48,7 @@ is used in these documents only as an example.
 
 | Stakeholder | Needs |
 | --- | --- |
-| Demo author | Turn a brief into a demo quickly, review and override every generated item, and trust that gates catch timing, fidelity, and accuracy problems. |
+| Demo author | Turn a brief into a demo quickly, steer it in plain language through chat, review and override every generated item, see all background work, and trust that gates catch timing, fidelity, and accuracy problems. |
 | Presenter | A stage mode with predictable step control, zoom, and annotation, and a speaker script. |
 | Viewer | A film or site that looks like the real product, with accurate claims and no dead air. |
 | Pack maintainer | Faithful, testable product recreations that show when the real product changes. |
@@ -128,6 +129,7 @@ choreography model, and permission management in any tenant.
 | Reliable capture | An app-owned Edge or Chromium profile controlled by Playwright or CDP. | Profile management and safety controls. | [ADR 0005](./decisions/0005-app-owned-capture-browser-profile.md) |
 | Same motion everywhere | Frame-driven motion on a clock interface with a virtual cursor. | Custom animation loop. | [ADR 0006](./decisions/0006-frame-driven-zoom-and-virtual-cursor.md) |
 | Safe access | A connections wizard with least-privilege delegated identities. | More consent steps. | [ADR 0007](./decisions/0007-connections-wizard-and-least-privilege-identities.md) |
+| Steer in plain language | Chat with A2UI cards from a trusted catalog, plus canvases that the agent and author share. | Catalog and canvas contracts to maintain; A2UI is still evolving. | [ADR 0008](./decisions/0008-chat-with-a2ui-surfaces-and-canvases.md) |
 
 The planned implementation language is TypeScript on Node.js, so the
 authoring UI, the player, the capture controller, and the render worker can
@@ -139,10 +141,18 @@ in ADRs yet.
 ```mermaid
 flowchart TB
   accTitle: Demo Creator building blocks (proposed)
-  accDescr: The authoring UI uses the project store, pipeline orchestrator, AI decision layer, gate engine, and connection service. The pipeline orchestrator uses the TTS adapter, timing engine, player runtime, render worker, and publisher. Packs feed the player runtime. The capture browser feeds the pack builder and claim registry.
+  accDescr: The authoring UI uses the project store, pipeline orchestrator, AI decision layer, gate engine, and connection service. The chat agent uses the A2UI renderer, canvas host, job monitor, AI decision layer, and project store. The pipeline orchestrator uses the TTS adapter, timing engine, player runtime, render worker, and publisher. Packs feed the player runtime. The capture browser feeds the pack builder and claim registry.
   UI[Authoring UI] --> STORE[Project store]
   UI --> ORCH[Pipeline orchestrator]
   UI --> CONN[Connection service]
+  UI --> CHAT[Chat agent]
+  CHAT --> A2UI[A2UI renderer and catalog]
+  CHAT --> CANVAS[Canvas host]
+  CHAT --> JOBS[Job monitor]
+  CHAT --> AI
+  CHAT --> STORE
+  CANVAS --> STORE
+  JOBS --> ORCH
   ORCH --> TTS[TTS adapter]
   ORCH --> TIME[Timing engine]
   ORCH --> GATE[Gate engine]
@@ -178,6 +188,10 @@ message order.*
 | Capture slot | Machine-wide lock for captures | Slot state | [Pipeline](../specs/demo-authoring-pipeline.md#capture-slot) |
 | Publisher | Safe deploy, live verification, OneDrive and SharePoint delivery, rollback | Published versions and backups | [Render and delivery](../specs/render-and-delivery.md) |
 | Connection service | Sign-in, token refresh, connection status, workspace settings | Workspace settings file; credential store entries | [Setup wizard](../specs/setup-and-connections-wizard.md) |
+| Chat agent | Receives author messages, triages them, and acts through typed edit operations as diffable change sets | Conversations, change sets, chat audit log | [Chat and agent UI](../specs/chat-and-agent-ui.md#chat-steering) |
+| A2UI renderer and catalog | Validates and renders agent UI from the trusted Demo Creator catalog; binds actions only to allowlisted functions | Component catalog, schemas, function allowlist | [Chat and agent UI](../specs/chat-and-agent-ui.md#a2ui-in-the-conversation) |
+| Canvas host | Opens canvas instances, runs declared canvas actions, and shows agent changes | Canvas instances and their state | [Chat and agent UI](../specs/chat-and-agent-ui.md#canvases) |
+| Job monitor | Tracks every long-running job, shows progress, and detects stalls | Job status and progress events | [Chat and agent UI](../specs/chat-and-agent-ui.md#background-work-visibility) |
 
 ## 6. Runtime View
 
@@ -232,6 +246,26 @@ delivery (failure and recovery).**
    publisher completes local delivery, marks the cloud copy as not verified,
    and resumes missing uploads after the author signs in again.
 
+**Scenario 6: Chat-driven change with a stalled job (normal, failure, and
+recovery).**
+
+1. The author writes "zoom sucks in stage mode" in chat. Microsoft-Decision-1
+   triages it as a change request in the stage mode category for the
+   technical edition. Confidence is middle, so a ChoiceSet card asks the
+   author to confirm; the author confirms.
+2. An LLM agent proposes a change set to the stage zoom settings through the
+   typed edit operations. The chat shows the diff, and the author keeps it.
+3. The agent opens a live preview canvas in stage mode with `setMode(stage)`
+   so the author can try the zoom. The author adjusts a value directly in the
+   canvas; the agent sees the edit in its next turn.
+4. The author asks for a new quick draft. A ProgressCard appears in chat and
+   in the jobs panel. The render worker stops sending progress, and the agent
+   posts a stall report within 60 s without being asked, with options to
+   cancel or retry.
+5. The author asks to publish. The agent shows an ApprovalCard with the
+   resource name, region, and cost. The publish runs only after approval, and
+   the audit log records the message, decision, change set, and approval.
+
 ## 7. Deployment View
 
 This is a target topology. Nothing is deployed.
@@ -277,6 +311,14 @@ per-workspace settings file holds identifiers only. See
 - **Edition isolation.** Each edition has its own source, assets, names, and
   links. See [Render and delivery](../specs/render-and-delivery.md#editions).
 - **No overwrite.** Deliveries create new files; deploys back up first.
+- **Agent UI as data.** Agents show UI only as A2UI data from a trusted
+  catalog, bound to allowlisted typed functions; the client never runs agent
+  code. Chat, canvases, and editors share one write path, the typed edit
+  operations, and every mutating action needs an approval card. See
+  [ADR 0008](./decisions/0008-chat-with-a2ui-surfaces-and-canvases.md).
+- **Visible background work.** Every long-running job has a progress card and
+  a jobs panel entry, and stalls are reported proactively. See
+  [Chat and agent UI](../specs/chat-and-agent-ui.md#background-work-visibility).
 
 ## 9. Architecture Decisions
 
@@ -289,6 +331,7 @@ per-workspace settings file holds identifiers only. See
 | [ADR 0005](./decisions/0005-app-owned-capture-browser-profile.md) | Capture live references with an app-owned browser profile | Proposed |
 | [ADR 0006](./decisions/0006-frame-driven-zoom-and-virtual-cursor.md) | Drive zoom and cursor motion from frames on a virtual clock | Proposed |
 | [ADR 0007](./decisions/0007-connections-wizard-and-least-privilege-identities.md) | Connect services through a wizard with least-privilege identities | Proposed |
+| [ADR 0008](./decisions/0008-chat-with-a2ui-surfaces-and-canvases.md) | Steer demos through chat with A2UI surfaces and canvases | Proposed |
 
 ## 10. Quality Requirements
 
@@ -304,7 +347,9 @@ per-workspace settings file holds identifiers only. See
 | Price accuracy | Price fixture displayed | Gate engine | Equals the cited API value × 730, rounded to cents after multiplying | Planned |
 | Safe capture | Capture agent proposes a mutation | Capture browser | No mutation without approval or sandbox allowlist | Planned |
 | Safe deploy | Live site changes during deploy | Publisher | Deploy aborts with no upload; other editions stay byte-identical | Planned |
-| Secret hygiene | Full setup and publish | Connection service and all blocks | No token or key in any workspace file, project file, or log | Planned |
+| Secret hygiene | Full setup and publish | Connection service and all blocks | No token or key in any workspace file, project file, log, or chat message | Planned |
+| Job visibility | A render, capture, or publish starts, then stops reporting progress | Job monitor and chat agent | Progress visible within 2 s of start; stall reported within 60 s of the last progress event | Planned |
+| Safe agent UI | The agent sends an unknown component or an unlisted function binding | A2UI renderer | Renders as escaped text; nothing runs | Planned |
 | Decision latency | Capture agent loop step | AI decision layer | Target unknown; to be set after measuring Demo Creator decisions | Planned (target is a known gap) |
 
 ## 11. Risks and Technical Debt
@@ -319,14 +364,18 @@ per-workspace settings file holds identifiers only. See
 | 6 | HD voices can report word boundaries past the WAV end. | Timing errors at cue ends. | Verified zero padding rule in the [pipeline](../specs/demo-authoring-pipeline.md#pipeline-stages). |
 | 7 | The web app variant's capture and render location is undefined. | Feature gaps between desktop and web. | Decide in a future ADR. |
 | 8 | Sign-ins expire during long operations. | Interrupted delivery. | Re-validate before operations; degrade to local delivery. |
+| 9 | The A2UI specification is still evolving; v1.0 is a release candidate. | Catalog and renderer changes on upgrade. | Pin a version; decide between the A2UI renderer libraries and a custom renderer. See [Chat and agent UI](../specs/chat-and-agent-ui.md#open-questions-and-decisions). |
 
 ## 12. Glossary
 
 | Term | Definition |
 | --- | --- |
+| A2UI | Agent-to-User Interface, an open protocol in which an agent describes UI as declarative, streaming JSON and the client renders it from a trusted component catalog. |
 | Action | One step of choreography, such as a click, type, select, scroll, Alt+Tab, zoom, hover, or hold. |
 | Anchor | The point on a cue's audio clock where an action starts: a narration phrase or a fraction from 0 to 1. |
+| Canvas | A persistent side-panel editor next to the chat, with a declared input schema and actions, that the agent and the author both use. |
 | Capture slot | A machine-wide lock that allows one capture at a time. |
+| Change set | One reviewable, undoable group of edits to the story model. |
 | Choreography | The ordered actions of a cue. |
 | Cue | One narration unit spoken by one persona on one surface. |
 | Dead air | A period with no visible screen change. |

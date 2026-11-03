@@ -14,6 +14,7 @@ implemented. Related specifications own the details of each subsystem:
 - [Render and delivery](./render-and-delivery.md)
 - [Quality gates](./quality-gates.md)
 - [Setup and connections wizard](./setup-and-connections-wizard.md)
+- [Chat and agent UI](./chat-and-agent-ui.md)
 
 The [architecture overview](../architecture/overview.md) places these parts in
 one system view.
@@ -282,6 +283,11 @@ capture. It never runs in parallel.
 | PIPE-UI-8 | Decisions inbox | Lists middle-confidence decisions with their top two or three options. See [AI decision layer](./ai-decision-layer.md#confidence-based-autonomy). |
 | PIPE-UI-9 | Publish | Shows published versions per edition and offers rollback to a previous version. See [Render and delivery](./render-and-delivery.md). |
 | PIPE-UI-10 | Setup wizard | Runs on first start and from **Settings**. Shows the status of each connection (GitHub and GitHub Copilot, Microsoft 365, Azure, and Microsoft Foundry) with a **Test** control, and explains why a dependent feature is disabled. See [Setup and connections wizard](./setup-and-connections-wizard.md). |
+| PIPE-UI-11 | Chat, canvases, and jobs panel | A chat panel on every screen is the primary way to steer the edition. The agent shows choices, approvals, previews, and progress as A2UI cards, and opens the screens in this table as canvases that the author can also edit. Middle-confidence decisions appear both in the decisions inbox and as choice cards in chat. A jobs panel lists every running job. See [Chat and agent UI](./chat-and-agent-ui.md). |
+
+Chat, canvases, and the screens in this table all change the story model
+through the same typed edit operations, so no screen holds a separate copy of
+the source.
 
 ## Contracts and boundaries
 
@@ -368,4 +374,5 @@ Related decisions:
 [ADR 0002](../architecture/decisions/0002-llm-generation-with-decision-model-control.md),
 [ADR 0003](../architecture/decisions/0003-deterministic-gates-are-authoritative.md),
 [ADR 0006](../architecture/decisions/0006-frame-driven-zoom-and-virtual-cursor.md),
-and [ADR 0007](../architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md).
+[ADR 0007](../architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md),
+and [ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md).
