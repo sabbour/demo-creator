@@ -1,0 +1,341 @@
+# Demo Creator architecture
+
+This overview is for contributors who design, review, or build Demo Creator.
+It describes the proposed structure of the whole system: its goals,
+boundaries, building blocks, main runtime flows, target deployment, shared
+concepts, and decisions. Demo Creator isn't implemented. Every view in this
+document is a proposal, not a description of source code or a running
+deployment.
+
+**Tailoring note.** This overview keeps all 12 arc42 sections. Because nothing
+is built yet, it tailors them for a proposed system:
+
+- Detailed requirements live in the [specifications](#specifications); this
+  overview links them instead of copying them.
+- Section 5 shows only the first level of building blocks. Each
+  specification owns its block's internals.
+- Section 6 covers representative normal, failure, and recovery scenarios,
+  not every flow.
+- Section 7 describes a target topology. There is no observed deployment.
+- Section 10 lists quality targets with the state **Planned**. No target has
+  been measured.
+
+### Specifications
+
+| Specification | Scope |
+| --- | --- |
+| [Demo authoring pipeline](../specs/demo-authoring-pipeline.md) | Inputs, data model, pipeline stages, capture slot, and authoring interface |
+| [AI decision layer](../specs/ai-decision-layer.md) | Model roles, confidence-based autonomy, decision catalog, preference memory, and citations |
+| [Product packs](../specs/product-packs.md) | Pack contents, pack builder, drift watch, starter packs, and licensing |
+| [Live capture browser](../specs/live-capture-browser.md) | App-owned profile, captures, agent loop, and safety |
+| [Playback and stage mode](../specs/playback-and-stage-mode.md) | Narrated, record, and stage modes, and motion rules |
+| [Render and delivery](../specs/render-and-delivery.md) | Hosted site, safe deploy, films, OneDrive and SharePoint delivery, editions, and presenter assets |
+| [Quality gates](../specs/quality-gates.md) | Deterministic gates and guardrails |
+| [Setup and connections wizard](../specs/setup-and-connections-wizard.md) | Connections, least privilege, and connection health |
+
+## 1. Introduction and Goals
+
+Demo Creator is a standalone desktop and web app that turns a short brief into
+a polished, narrated product demo. One source per edition compiles to a hosted
+interactive site with narrated, stage, and record modes; a narrated film, as a
+real-time draft and a deterministic frame-by-frame final; and presenter
+assets. Every screen is a faithful, full-screen recreation of a real Microsoft
+product. Demo Creator generalizes a hand-built project, the Caldova demo, which
+is used in these documents only as an example.
+
+**Stakeholders**
+
+| Stakeholder | Needs |
+| --- | --- |
+| Demo author | Turn a brief into a demo quickly, review and override every generated item, and trust that gates catch timing, fidelity, and accuracy problems. |
+| Presenter | A stage mode with predictable step control, zoom, and annotation, and a speaker script. |
+| Viewer | A film or site that looks like the real product, with accurate claims and no dead air. |
+| Pack maintainer | Faithful, testable product recreations that show when the real product changes. |
+| Tenant and data owners | No unapproved changes in real tenants and no leaked identifiers or secrets. |
+
+**Prioritized quality goals**
+
+1. **Correctness of timing and claims:** actions fire on time, prices are
+   real, and every claim is cited. See [Quality gates](../specs/quality-gates.md).
+2. **Fidelity:** surfaces match the real products, measured by tests. See
+   [Product packs](../specs/product-packs.md).
+3. **Safety:** no unapproved mutation in real tenants, no stored secrets, no
+   overwritten deliveries. See [Live capture browser](../specs/live-capture-browser.md),
+   [Render and delivery](../specs/render-and-delivery.md), and
+   [Setup and connections wizard](../specs/setup-and-connections-wizard.md).
+4. **Reproducibility:** the same source produces the same outputs.
+5. **Author efficiency:** models draft and decide where confidence allows; the
+   author handles the rest.
+
+## 2. Constraints
+
+| Constraint | Origin |
+| --- | --- |
+| Screens recreate Microsoft product UI only for internal and field demos; third-party UI follows its owners' terms. | Product UI terms; see [Product packs](../specs/product-packs.md#licensing). |
+| Prices come from the Azure Retail Prices API, computed as hourly × 730 and rounded to cents after multiplying. | Accuracy requirement for customer-facing demos. |
+| Final films are 2560 × 1440 at 50 fps. | Output requirement for delivered films. |
+| Only one capture runs per machine at a time. | Real-time capture and headed browsers need the foreground; background windows stop repainting. |
+| Microsoft-Decision-1 accepts text or JSON state and returns no rationale. | [Microsoft Learn](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision). |
+| The site is hosted on Azure Static Web Apps in the first version, deployed only to the default production environment. | Delivery requirement; see [Render and delivery](../specs/render-and-delivery.md). |
+| Identities are the author's delegated identities; secrets live only in the operating system credential store. | Security requirement; see [ADR 0007](./decisions/0007-connections-wizard-and-least-privilege-identities.md). |
+
+Chosen approaches that could change, such as TypeScript on Node.js and
+Playwright, aren't constraints. Section 4 lists them.
+
+## 3. Context and Scope
+
+```mermaid
+flowchart LR
+  accTitle: Demo Creator system context (proposed)
+  accDescr: The author uses Demo Creator. Demo Creator calls GitHub Copilot, Microsoft Foundry, Azure AI Speech, the Azure Retail Prices API, Microsoft Graph, Azure Static Web Apps, and live product sites. Viewers and presenters use the hosted site and films.
+  Author([Demo author]) --> DC[Demo Creator]
+  DC --> GH[GitHub and GitHub Copilot]
+  DC --> FDY[Microsoft Foundry: Decision-1, optional LLM]
+  DC --> SPX[Azure AI Speech]
+  DC --> PRICES[Azure Retail Prices API]
+  DC --> GRAPH[Microsoft Graph: OneDrive and SharePoint]
+  DC --> SWA[Azure Static Web Apps]
+  DC --> LIVE[Live product sites]
+  Viewer([Viewer or presenter]) --> SWA
+  Viewer --> GRAPH
+```
+
+*Figure 1. Proposed system context. Arrows show who starts each exchange.*
+
+| Neighbor | Exchange | Channel and trust boundary |
+| --- | --- | --- |
+| Demo author | Briefs, edits, approvals, sign-ins | Desktop app or browser UI |
+| GitHub and GitHub Copilot | LLM generation; storage of project repositories and packs | HTTPS with the author's GitHub sign-in; see the [setup wizard](../specs/setup-and-connections-wizard.md#github-and-github-copilot) |
+| Microsoft Foundry | Decisions from Microsoft-Decision-1; optional LLM generation | HTTPS with keyless Entra ID authentication; redacted state only |
+| Azure AI Speech | Narration text out; audio and word boundaries in | HTTPS with keyless Entra ID authentication where possible |
+| Azure Retail Prices API | Price queries | Public HTTPS; no authentication |
+| Microsoft Graph | Film and asset uploads, hashes, sharing links | HTTPS with the author's Entra ID sign-in |
+| Azure Static Web Apps | Site deployments and live verification | Azure Resource Manager with the author's Entra ID sign-in; deployment credential held in memory |
+| Live product sites | Read-only reference capture | App-owned browser profile with the author's sign-in; domain allowlist; see the [live capture browser](../specs/live-capture-browser.md) |
+| Viewer or presenter | Hosted site and delivered films | Public or access-controlled site (open question); OneDrive or SharePoint sharing |
+
+Outside the scope: real product APIs during a demo, video editing outside the
+choreography model, and permission management in any tenant.
+
+## 4. Solution Strategy
+
+| Goal | Approach | Trade-off | Decision |
+| --- | --- | --- | --- |
+| Outputs agree | One source per edition compiles to the site, the film, and presenter assets. | A stricter data model; no hand edits to films. | [ADR 0001](./decisions/0001-single-source-story-compiles-to-site-and-film.md) |
+| Fast, controlled AI | LLMs generate; Microsoft-Decision-1 makes closed-ended calls with confidence bands. | Depends on a Foundry deployment; thresholds need labeled data. | [ADR 0002](./decisions/0002-llm-generation-with-decision-model-control.md) |
+| Trustworthy quality | Deterministic gates are final; models explain and propose. | Some properties need careful measures. | [ADR 0003](./decisions/0003-deterministic-gates-are-authoritative.md) |
+| Fidelity | Packs built from live captures and graded by tests. | Capture and test infrastructure. | [ADR 0004](./decisions/0004-packs-built-from-live-product-captures.md) |
+| Reliable capture | An app-owned Edge or Chromium profile controlled by Playwright or CDP. | Profile management and safety controls. | [ADR 0005](./decisions/0005-app-owned-capture-browser-profile.md) |
+| Same motion everywhere | Frame-driven motion on a clock interface with a virtual cursor. | Custom animation loop. | [ADR 0006](./decisions/0006-frame-driven-zoom-and-virtual-cursor.md) |
+| Safe access | A connections wizard with least-privilege delegated identities. | More consent steps. | [ADR 0007](./decisions/0007-connections-wizard-and-least-privilege-identities.md) |
+
+The planned implementation language is TypeScript on Node.js, so the
+authoring UI, the player, the capture controller, and the render worker can
+share code. FFmpeg assembles and encodes films. These choices aren't recorded
+in ADRs yet.
+
+## 5. Building Block View
+
+```mermaid
+flowchart TB
+  accTitle: Demo Creator building blocks (proposed)
+  accDescr: The authoring UI uses the project store, pipeline orchestrator, AI decision layer, gate engine, and connection service. The pipeline orchestrator uses the TTS adapter, timing engine, player runtime, render worker, and publisher. Packs feed the player runtime. The capture browser feeds the pack builder and claim registry.
+  UI[Authoring UI] --> STORE[Project store]
+  UI --> ORCH[Pipeline orchestrator]
+  UI --> CONN[Connection service]
+  ORCH --> TTS[TTS adapter]
+  ORCH --> TIME[Timing engine]
+  ORCH --> GATE[Gate engine]
+  ORCH --> AI[AI decision layer]
+  ORCH --> RENDER[Render worker]
+  ORCH --> PUB[Publisher]
+  RENDER --> PLAYER[Player runtime]
+  PLAYER --> PACKS[Pack registry]
+  BUILDER[Pack builder and drift watch] --> PACKS
+  BUILDER --> CAP[Capture browser]
+  AI --> CAP
+  RENDER --> SLOT[Capture slot]
+  CAP --> SLOT
+```
+
+*Figure 2. Proposed first-level building blocks. Arrows show dependencies, not
+message order.*
+
+| Block | Responsibility | Owns | Specification |
+| --- | --- | --- | --- |
+| Authoring UI | Wizard, storyboard, timeline, surface studio, capture panel, preview, gates panel, decisions inbox, publish screen, and setup wizard | UI state only | [Pipeline](../specs/demo-authoring-pipeline.md#authoring-interface) |
+| Project store | Reads and writes project source with schema versions | Briefs, casts, stories, choreography, fixtures, references, run settings, preference rules | [Pipeline](../specs/demo-authoring-pipeline.md#contracts-and-boundaries) |
+| Pipeline orchestrator | Runs stages, tracks input and output hashes, invalidates stale outputs | Stage records | [Pipeline](../specs/demo-authoring-pipeline.md#pipeline-stages) |
+| TTS adapter | Synthesizes narration, records word boundaries, pads verified silence | Audio, boundary evidence, captions | [Pipeline](../specs/demo-authoring-pipeline.md#pipeline-stages) |
+| Timing engine | Resolves anchors and lays out the timeline | Timeline | [Pipeline](../specs/demo-authoring-pipeline.md#pipeline-stages) |
+| Gate engine | Computes every gate and records results | Gate definitions, thresholds, results | [Quality gates](../specs/quality-gates.md) |
+| AI decision layer | LLM generation, decision calls, confidence policy | Decision records, preference rules, claim registry | [AI decision layer](../specs/ai-decision-layer.md) |
+| Player runtime | Plays editions in narrated, record, and stage modes on a real or virtual clock | Cursor, zoom, stage steps, annotations | [Playback](../specs/playback-and-stage-mode.md) |
+| Pack registry | Supplies versioned packs to editions | Installed packs and locks | [Product packs](../specs/product-packs.md) |
+| Pack builder and drift watch | Builds and grades components; detects product changes | Build and drift reports | [Product packs](../specs/product-packs.md#pack-builder) |
+| Capture browser | Read-only live capture with takeover, redaction, and audit | Browser profile, allowlist, audit log | [Live capture browser](../specs/live-capture-browser.md) |
+| Render worker | Quick drafts and final renders; sidecars and contact sheets | Films and sidecars | [Render and delivery](../specs/render-and-delivery.md#films) |
+| Capture slot | Machine-wide lock for captures | Slot state | [Pipeline](../specs/demo-authoring-pipeline.md#capture-slot) |
+| Publisher | Safe deploy, live verification, OneDrive and SharePoint delivery, rollback | Published versions and backups | [Render and delivery](../specs/render-and-delivery.md) |
+| Connection service | Sign-in, token refresh, connection status, workspace settings | Workspace settings file; credential store entries | [Setup wizard](../specs/setup-and-connections-wizard.md) |
+
+## 6. Runtime View
+
+**Scenario 1: Brief to quick draft (normal).**
+
+1. The author completes the brief and cast wizard. The connection service
+   confirms that generation, decisions, and TTS connections are ready.
+2. The AI decision layer drafts cues and actions with an LLM. Microsoft-Decision-1
+   grades each cue with the narration and action-plan rubrics. Middle-confidence
+   results go to the decisions inbox.
+3. The TTS adapter synthesizes changed cues and records word boundaries.
+4. The timing engine lays out the timeline. The gate engine runs preflight on
+   the virtual clock.
+5. The render worker acquires the capture slot, records record-mode playback in
+   real time, and assembles the draft with FFmpeg. Gate failures go into the
+   review metadata.
+
+**Scenario 2: Final render and publish (normal).**
+
+1. The gate engine confirms that every blocking gate passes.
+2. The render worker acquires the capture slot and renders frame by frame on
+   the virtual clock, then encodes and runs output gates.
+3. The publisher re-validates the Azure and Microsoft 365 connections, backs up
+   the live site, composes the deployment with other editions carried over,
+   checks that the live manifest hasn't changed, deploys to production, and
+   verifies the live site.
+4. The publisher uploads films and sidecars as new files and compares hashes.
+
+**Scenario 3: Late anchor found in preflight (failure and recovery).**
+
+1. An edited narration ends before an action's anchor. The gate engine fails
+   GATE-G-2 and the edition can't be rendered as a final.
+2. An LLM explains the failure and proposes a new anchor phrase.
+3. The author accepts the proposal; the timing engine and gate engine run
+   again; the gate passes.
+
+**Scenario 4: Capture needs a mutation (failure and recovery).**
+
+1. The capture agent's next action is a **Create** button.
+   Microsoft-Decision-1 classifies it as mutate.
+2. The capture browser pauses and asks for approval in the capture panel. The
+   audit log records the request.
+3. The author denies it. The loop stops, records the denial, and offers
+   takeover.
+
+**Scenario 5: Live site changes during deploy, or sign-in expires during
+delivery (failure and recovery).**
+
+1. The publisher finds that the live manifest differs from the backup and
+   aborts with no upload. The author rebuilds from a fresh backup.
+2. In a separate case, the Microsoft 365 sign-in expires mid-upload. The
+   publisher completes local delivery, marks the cloud copy as not verified,
+   and resumes missing uploads after the author signs in again.
+
+## 7. Deployment View
+
+This is a target topology. Nothing is deployed.
+
+| Node | Runs | Notes |
+| --- | --- | --- |
+| Author workstation (Windows first) | Desktop host with the authoring UI, project store, pipeline orchestrator, timing and gate engines, render worker, capture slot, capture browser, connection service, and FFmpeg | Holds project source, the app-owned browser profile, and the operating system credential store. |
+| Author's browser (web app variant) | Authoring UI | Which blocks the web app variant runs, and where capture and render run for it, is an open question. |
+| Microsoft Foundry resource (author's subscription) | Microsoft-Decision-1 deployment, Azure AI Speech, optional LLM deployment | Created or attached by the [setup wizard](../specs/setup-and-connections-wizard.md#microsoft-foundry). |
+| Azure Static Web Apps resource (author's subscription) | Hosted site with editions at sub-paths | Default production environment only. |
+| OneDrive or SharePoint | Delivered films, sidecars, and presenter assets | Destination chosen in the setup wizard. |
+| GitHub | Project repositories, packs, and Copilot models | Account and host chosen in the setup wizard. |
+
+**Identity and secrets.** Every service call uses the author's delegated
+identity. Tokens live in the operating system credential store; the
+per-workspace settings file holds identifiers only. See
+[ADR 0007](./decisions/0007-connections-wizard-and-least-privilege-identities.md).
+
+## 8. Crosscutting Concepts
+
+- **Content hashing and provenance.** Every stage output records its input
+  hashes. Films, site builds, and review metadata carry the source hash.
+  Captures carry URL, time, viewport, DPR, and product build.
+- **Clock interface.** All motion reads a real-time or virtual clock. See
+  [ADR 0006](./decisions/0006-frame-driven-zoom-and-virtual-cursor.md).
+- **Stable targets.** Choreography addresses elements only through
+  `data-demo-target` values that packs declare.
+- **Deterministic authority.** Gates decide measurable facts; decisions add
+  findings and propose fixes. See
+  [ADR 0003](./decisions/0003-deterministic-gates-are-authoritative.md).
+- **Confidence policy.** Every closed-ended decision acts, asks, or blocks by
+  its confidence band. See
+  [AI decision layer](../specs/ai-decision-layer.md#confidence-based-autonomy).
+- **Identity, secrets, and connections.** Delegated, least-privilege,
+  keyless where possible; tokens only in the operating system credential
+  store; status checked before each dependent feature. See the
+  [setup wizard](../specs/setup-and-connections-wizard.md#least-privilege-and-safety).
+- **Redaction and audit.** Captures and decision state are redacted, and the
+  capture browser audits every step. See
+  [Live capture browser](../specs/live-capture-browser.md#safety).
+- **Citations.** Every claim links a source or is flagged. See
+  [AI decision layer](../specs/ai-decision-layer.md#citations).
+- **Edition isolation.** Each edition has its own source, assets, names, and
+  links. See [Render and delivery](../specs/render-and-delivery.md#editions).
+- **No overwrite.** Deliveries create new files; deploys back up first.
+
+## 9. Architecture Decisions
+
+| ADR | Decision | Status |
+| --- | --- | --- |
+| [ADR 0001](./decisions/0001-single-source-story-compiles-to-site-and-film.md) | Compile one story source to the interactive site and the film | Proposed |
+| [ADR 0002](./decisions/0002-llm-generation-with-decision-model-control.md) | Generate content with language models and make closed-ended calls with a decision model | Proposed |
+| [ADR 0003](./decisions/0003-deterministic-gates-are-authoritative.md) | Treat deterministic gates as authoritative | Proposed |
+| [ADR 0004](./decisions/0004-packs-built-from-live-product-captures.md) | Build product packs from live product captures | Proposed |
+| [ADR 0005](./decisions/0005-app-owned-capture-browser-profile.md) | Capture live references with an app-owned browser profile | Proposed |
+| [ADR 0006](./decisions/0006-frame-driven-zoom-and-virtual-cursor.md) | Drive zoom and cursor motion from frames on a virtual clock | Proposed |
+| [ADR 0007](./decisions/0007-connections-wizard-and-least-privilege-identities.md) | Connect services through a wizard with least-privilege identities | Proposed |
+
+## 10. Quality Requirements
+
+| Scenario | Context and stimulus | Affected block and response | Measure | Verification state |
+| --- | --- | --- | --- | --- |
+| Timing accuracy | Preflight on the virtual clock after any edit | Gate engine checks every action | Each action fires once, in order, with drift under 100 ms | Planned |
+| No dead air | Timeline layout of any cue | Timing and gate engines | No idle period over 5 s unless the cue describes the held screen | Planned |
+| Cap compliance | Final render request | Gate engine | Runtime at or under the edition's cap | Planned |
+| Stage control | Presenter presses the Right arrow key | Player runtime | Every press changes the screen; one press buffered during animation | Planned |
+| Smooth zoom | Presenter presses Z | Player runtime | Zoom scale strictly increases over 0–600 ms; settles in about 750 ms; cursor doesn't move | Planned |
+| Cursor continuity | Any glide, zoom, or ease-back | Player runtime | No cursor jump over 2 px between frames outside a planned glide | Planned |
+| Fidelity | Pack surface compared with its reference | Pack builder and fidelity tests | Portal and Foundry computed styles: 14 px body, 32 px controls, 24 px semibold blade titles; icons byte-identical | Planned |
+| Price accuracy | Price fixture displayed | Gate engine | Equals the cited API value × 730, rounded to cents after multiplying | Planned |
+| Safe capture | Capture agent proposes a mutation | Capture browser | No mutation without approval or sandbox allowlist | Planned |
+| Safe deploy | Live site changes during deploy | Publisher | Deploy aborts with no upload; other editions stay byte-identical | Planned |
+| Secret hygiene | Full setup and publish | Connection service and all blocks | No token or key in any workspace file, project file, or log | Planned |
+| Decision latency | Capture agent loop step | AI decision layer | Target unknown; to be set after measuring Demo Creator decisions | Planned (target is a known gap) |
+
+## 11. Risks and Technical Debt
+
+| Priority | Risk | Impact | Next action |
+| --- | --- | --- | --- |
+| 1 | Microsoft product UI terms may not allow a publicly reachable hosted site. | Hosting model and access control could change. | Confirm terms; decide on site sign-in. See [Render and delivery](../specs/render-and-delivery.md#open-questions-and-decisions). |
+| 2 | Decision thresholds are unknown, and vendor-reported speed and calibration aren't measured on Demo Creator decisions. | More inbox items; possible wrong auto-acts if thresholds are set too low. | Label examples per catalog entry before enabling auto-act. |
+| 3 | Live products change often. | Packs drift and fidelity drops. | Define drift watch frequency per pack. |
+| 4 | Action classification in the capture browser can be wrong. | An unapproved change in a real tenant. | Treat uncertain actions as mutations; investigate a network-level write guard. |
+| 5 | Frame-identical final renders across machines aren't established. | Reproducibility limited to one machine. | Test renders on two machines with the same build. |
+| 6 | HD voices can report word boundaries past the WAV end. | Timing errors at cue ends. | Verified zero padding rule in the [pipeline](../specs/demo-authoring-pipeline.md#pipeline-stages). |
+| 7 | The web app variant's capture and render location is undefined. | Feature gaps between desktop and web. | Decide in a future ADR. |
+| 8 | Sign-ins expire during long operations. | Interrupted delivery. | Re-validate before operations; degrade to local delivery. |
+
+## 12. Glossary
+
+| Term | Definition |
+| --- | --- |
+| Action | One step of choreography, such as a click, type, select, scroll, Alt+Tab, zoom, hover, or hold. |
+| Anchor | The point on a cue's audio clock where an action starts: a narration phrase or a fraction from 0 to 1. |
+| Capture slot | A machine-wide lock that allows one capture at a time. |
+| Choreography | The ordered actions of a cue. |
+| Cue | One narration unit spoken by one persona on one surface. |
+| Dead air | A period with no visible screen change. |
+| Decision | A closed-ended call made by Microsoft-Decision-1, with a probability per option. |
+| Drift | The difference between an action's planned and actual start time. |
+| Edition | A separate version of a demo for one audience and length cap, such as technical or executive. |
+| Fixture | A shared scenario value, such as a resource name or price, that surfaces display. |
+| Gate | A check with a measure and threshold that decides pass or fail. |
+| Pack | A versioned library of product surfaces, tokens, icons, fixtures, references, and fidelity tests. |
+| Stage step | A unit of stage-mode navigation that always changes the screen. |
+| Surface | A recreated product screen from a pack. |
+| Virtual clock | A clock that advances in fixed steps for preflight and frame-by-frame renders. |

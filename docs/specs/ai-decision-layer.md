@@ -1,0 +1,236 @@
+# Specification: Generate content with language models and control it with a decision model
+
+**Status:** Proposed.
+
+This specification is for contributors who design Demo Creator's AI layer. It
+defines which model does which job, how confidence controls autonomy, the
+decision catalog, author preference memory, and citations. Nothing in this
+document is implemented. The choice of this split is recorded in
+[ADR 0002](../architecture/decisions/0002-llm-generation-with-decision-model-control.md),
+and the rule that deterministic checks win is recorded in
+[ADR 0003](../architecture/decisions/0003-deterministic-gates-are-authoritative.md).
+
+## Problem and goals
+
+A demo needs open-ended writing, such as narration and choreography plans, and
+many closed-ended calls, such as "Does this narration read UI text aloud?" or
+"Which UI element should the capture agent click next?". Using a large
+language model (LLM) for every closed-ended call is slow and costly, gives no
+usable probability, and can change its answer when options are reordered.
+Asking the author for every call is too slow.
+
+Goals:
+
+1. LLMs generate open-ended content.
+2. Microsoft-Decision-1 makes every closed-ended call and returns a
+   probability per option.
+3. Confidence decides whether the app acts, asks the author, or blocks.
+4. Deterministic checks always decide measurable facts. Models explain
+   results and propose fixes.
+5. Every factual claim in a demo links its source or is flagged.
+
+## Non-goals
+
+- Models never decide a measurable fact such as timing, drift, price, or a
+  layout metric. See [Quality gates](./quality-gates.md).
+- The AI layer doesn't train or fine-tune models.
+- The AI layer doesn't publish or deploy anything on its own. Publishing
+  always needs an explicit author command. See
+  [Render and delivery](./render-and-delivery.md).
+
+## Intended behavior and requirements
+
+Requirement IDs use the prefix `AI`.
+
+### Model roles
+
+- **AI-1:** LLMs generate briefs, narration, choreography plans, surface
+  components (through the [pack builder](./product-packs.md#pack-builder)),
+  explanations of gate failures, and fix proposals.
+- **AI-2:** Microsoft-Decision-1 makes every closed-ended call listed in the
+  [decision catalog](#decision-catalog). No other model makes these calls in
+  normal operation.
+- **AI-3:** Microsoft-Decision-1 is a Microsoft decision model available in
+  Microsoft Foundry and through OpenRouter. Microsoft describes it as
+  post-trained from Qwen3.5-9B for single-pass decision scoring. Given a fixed
+  option set, it returns a probability for each option. Its supported question
+  types are yes or no (`noul`), multiple choice (`choice`), and ordered scale
+  (`score`), and it can grade AI responses and agent actions against a
+  rubric. Microsoft reports a P50 latency about 35 times lower than GPT-6 Sol,
+  a price of $0.042 per million input tokens with free output, and stable
+  decisions when options are reordered or paraphrased. Sources:
+  [announcement](https://commandline.microsoft.com/microsoft-decision-1-model-foundry/)
+  and [Microsoft Learn](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision).
+  Demo Creator hasn't measured any of these properties on its own decisions.
+- **AI-4:** Microsoft-Decision-1 accepts text or JSON state and returns a
+  decision, not a rationale. When an author needs a reason, an LLM writes the
+  explanation from the same state and the returned probabilities.
+- **AI-5:** Microsoft-Decision-1 doesn't accept images. Decisions about frames
+  or screenshots, such as fidelity grades and draft frame review, must send
+  extracted JSON features, such as measured differences, element boxes, and
+  cursor positions, as state.
+
+### Decision request contract
+
+- **AI-6:** Each decision sends a `state` and one or more typed questions to
+  the deployment's decision endpoint, as described on
+  [Microsoft Learn](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision).
+  Each question has a name, a type, instructions, and criteria that describe
+  every option.
+- **AI-7:** The app redacts state before sending it, using the same rules as
+  the [live capture browser](./live-capture-browser.md#safety). State never
+  contains tokens or keys.
+- **AI-8:** The app stores a decision record for every call: catalog entry ID,
+  hash of the state, questions, returned probabilities, confidence band,
+  outcome, and who acted (app or author). The author can view the record from
+  the item it affected.
+
+### Confidence-based autonomy
+
+- **AI-9:** Each catalog entry has two configurable thresholds, `autoAct` and
+  `ask`, with `autoAct` greater than `ask`.
+- **AI-10:** The confidence of a `choice` question is the probability of the
+  top option. The confidence of a `noul` question is the probability of the
+  returned side. The confidence of a `score` question is the probability of
+  the most likely level.
+- **AI-11:** Bands:
+  - **High** (confidence ≥ `autoAct`): the app acts on the top option and
+    records the decision.
+  - **Middle** (`ask` ≤ confidence < `autoAct`): the app adds the decision to
+    the decisions inbox with the top two or three options and their
+    probabilities. Nothing changes until the author picks an option.
+  - **Low** (confidence < `ask`): the app blocks the dependent step and applies
+    the entry's fallback.
+- **AI-12:** If the decision endpoint fails or times out, the app treats the
+  call as low confidence and applies the fallback. It never treats a failed
+  call as approval.
+- **AI-13:** Before a catalog entry can auto-act, its thresholds must be
+  validated against labeled examples from real Demo Creator work. Until then,
+  the entry routes every decision to the inbox.
+
+### Decision catalog
+
+Thresholds for every entry are configurable and remain open questions. In the
+table, "Inbox" means the decisions inbox in the authoring interface.
+
+| ID | Decision | Type | Option set | State and criteria | Fallback when low or unavailable |
+| --- | --- | --- | --- | --- | --- |
+| DEC-1 | Feedback triage | `choice` (three questions) | Category: stage mode, pacing, fidelity, accuracy, narration, or scope. Edition: each edition ID, or all. Shared component: each pack component ID, or none. | Feedback text, edition list, and component list. Criteria describe each category. | Inbox with the top options for each question. |
+| DEC-2 | Brief framing | `choice` | Two to four LLM-drafted framings of the brief. | Brief fields and each framing. Criteria: audience fit, key message, and length cap. | Author picks a framing. |
+| DEC-3 | Keep or cut per beat | `noul` per beat | Keep or cut. | Beat narration, its runtime, the key message, and the measured runtime over the cap. Asked only when the deterministic runtime exceeds the cap. | Inbox with beats ranked by the keep probability. The app never cuts a beat without a decision or the author. |
+| DEC-4 | Narration rubric | `choice` | Accept, revise, or reject. | Cue narration, persona, edition audience, style rules, and preference rules. | Revise, with the author editing. |
+| DEC-5 | Action-plan rubric | `choice` | Accept, simplify, or reject. | Cue narration, actions, and surface targets. Criteria include visible dropdowns, no instant selection, and no actions that the narration doesn't need. | Simplify, with the author editing. |
+| DEC-6 | Technical claim verification | `choice` | True, false, or unverifiable. | The claim and cited evidence. Example: the claim "Llama 3.3 70B can be served and fine-tuned on one 80 GB A100 in BF16" is false because the BF16 weights alone need about 141 GB. The claim "An 8× H100 VM is the right size for a 4B-parameter model" is false because the model needs a small fraction of one GPU's memory. | Unverifiable; the claim is flagged. |
+| DEC-7 | Fidelity grade per category | `score` per category | Levels from "doesn't match" to "matches the reference". Categories: typography, layout, iconography, color, data, and interaction states. | Measured style differences, image diff statistics, and DOM structure differences for one surface. | Inbox with the measured differences. |
+| DEC-8 | Draft frame review | `noul` per issue | Dead air, clutter, cursor jump, or cropped zoom present or absent. | Extracted features for a frame window: idle time, element count, cursor deltas, and zoom crop bounds. | Issue flagged for author review. |
+| DEC-9 | Release gate | `noul` | Ready or not ready. | Gate results, open flags, unresolved inbox items, and preference rules. Asked only after every blocking deterministic gate passes. | Not ready. A ready decision marks the edition release-ready; it doesn't publish. |
+| DEC-10 | Capture agent next action | `choice` | Up to a fixed number of candidate elements from the accessibility tree, plus "none of these". | Goal, current page summary, and candidates with roles, names, and positions. | The capture agent pauses and offers author takeover. |
+| DEC-11 | Capture action safety | `choice` | Navigate, read, or mutate. Mutate covers create, delete, deploy, purchase, share, and send. | Intended action, target element, page URL, and pending request details. | Mutate. The action needs approval. |
+| DEC-12 | Capture goal satisfied | `noul` | Satisfied or not satisfied. | Goal and current page summary. | Not satisfied. The loop stops at its step limit and offers takeover. |
+| DEC-13 | Title-only reference | `noul` | Title without a URL, or not. | Pasted reference text, after a deterministic URL parse finds no URL. | Ask the author for the URL. |
+
+### Deterministic precedence
+
+- **AI-14:** When a deterministic check and a decision disagree, the
+  deterministic result wins. For example, if DEC-9 returns "ready" but a
+  timing gate fails, the edition isn't release-ready.
+- **AI-15:** A model can explain a deterministic failure and propose a fix,
+  such as a new anchor phrase. The fix applies only after the author accepts
+  it or a catalog decision auto-acts on it, and the deterministic check runs
+  again.
+
+### Author preference memory
+
+- **AI-16:** The app keeps author preferences as explicit rules. Each rule has
+  an ID, text, scope (project or edition), enforcement type, source, and an
+  enabled state.
+- **AI-17:** The author can view, add, edit, disable, and delete every rule.
+  The app never stores hidden preferences.
+- **AI-18:** A rule that can be checked deterministically, such as a banned
+  phrase, becomes a deterministic gate. Any other rule becomes a criterion in
+  the narration rubric (DEC-4) or the action-plan rubric (DEC-5).
+- **AI-19:** When feedback triage (DEC-1) suggests a new rule, the app shows
+  it to the author. The rule applies only after the author accepts it.
+
+### Citations
+
+- **AI-20:** Every factual claim shown or spoken in a demo, including prices,
+  hardware specifications, and statements about product UI, links a source:
+  a URL with retrieval time, a live capture with provenance, or an author
+  attestation.
+- **AI-21:** A claim without a source is flagged. A flagged claim fails the
+  citation gate in [Quality gates](./quality-gates.md) for final renders and
+  publishing.
+
+## Contracts and boundaries
+
+- **Owner.** The AI layer owns model calls, decision records, preference
+  rules, and the claim registry. It doesn't own gate results.
+- **Endpoints.** Microsoft-Decision-1 runs on a Microsoft Foundry deployment
+  that the author or the author's organization owns. The OpenRouter endpoint
+  is an alternative. LLM generation uses GitHub Copilot models by default, or
+  an LLM deployment in Microsoft Foundry as an alternative. The
+  [setup and connections wizard](./setup-and-connections-wizard.md) configures
+  and tests each endpoint. The app doesn't call a model whose connection isn't
+  ready.
+- **Authentication.** The app authenticates to Microsoft Foundry with
+  Microsoft Entra ID (keyless) where possible, and to GitHub Copilot with the
+  signed-in GitHub account. It stores no API key or token in project files.
+  See [ADR 0007](../architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md).
+- **Data sent.** The app sends only redacted state. Project files, audio, and
+  images aren't sent to the decision model.
+- **Outputs.** Decisions change project data only through the same edit
+  operations the author uses, so every change is visible and reversible.
+
+## Failure and recovery
+
+- An unavailable LLM blocks only generation. The author can still edit, run
+  deterministic checks, and render.
+- An unavailable decision endpoint sends every decision to its fallback.
+- If a decision's option set changes while the decision waits in the inbox,
+  the app discards the decision and asks again.
+- If the author rejects an auto-acted decision, the app reverts the change and
+  records the rejection with the decision record.
+
+## Acceptance and validation
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| A decision at or above `autoAct` acts without the inbox; one between `ask` and `autoAct` appears in the inbox with two or three options; one below `ask` applies the fallback. | Unit test with stubbed probabilities at each boundary. | Planned |
+| A timeout or HTTP error applies the fallback and never approves an action. | Unit test with a failing stub endpoint. | Planned |
+| DEC-11 returns mutate, or a confidence below `autoAct`, and the action doesn't run without approval. | Integration test against a recorded capture session. | Planned |
+| Shuffling and paraphrasing options doesn't change the outcome on the labeled set. | Evaluation run on labeled Demo Creator decisions, comparing outcomes before and after perturbation. | Planned |
+| A deterministic gate failure overrides a "ready" release decision. | Unit test with a failing timing gate and a stubbed ready decision. | Planned |
+| Decision state contains no email address, tenant ID, subscription ID, key, or token. | Unit test that scans outgoing state against the redaction patterns. | Planned |
+| A preference rule applies only after author acceptance, and a disabled rule stops applying. | UI and gate test. | Planned |
+| A spoken or displayed price without a citation fails the citation gate. | Gate test with one uncited price. | Planned |
+| The Llama 3.3 70B and 8× H100 example claims return false with the provided evidence. | Evaluation test with the claims and evidence. | Planned |
+
+## Rollout and compatibility
+
+All catalog entries start with auto-act disabled (AI-13). The team enables
+auto-act per entry after validating thresholds on labeled examples. Changing a
+threshold applies only to new decisions; existing decision records keep the
+thresholds used at the time.
+
+## Open questions and decisions
+
+1. What are the `autoAct` and `ask` thresholds for each catalog entry? How many
+   labeled examples does each entry need before auto-act is enabled?
+2. Which GitHub Copilot model, or which Microsoft Foundry LLM deployment,
+   generates narration, components, and explanations by default?
+3. Does the app use Microsoft Foundry only, or also OpenRouter? Which data
+   residency rules apply?
+4. Microsoft Learn recommends using `score` results for relative ordering and
+   thresholds after validation, rather than as absolute ratings. Is a `score`
+   question the right fit for fidelity grades (DEC-7), or should each category
+   use a `choice` question?
+5. How many candidates can DEC-10 send in one call without losing accuracy?
+6. Which features, extracted from frames, are enough for draft frame review
+   (DEC-8)?
+7. Can a preference rule be shared across projects?
+
+Related decisions:
+[ADR 0002](../architecture/decisions/0002-llm-generation-with-decision-model-control.md),
+[ADR 0003](../architecture/decisions/0003-deterministic-gates-are-authoritative.md),
+and [ADR 0007](../architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md).
