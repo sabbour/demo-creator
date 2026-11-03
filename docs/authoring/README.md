@@ -56,6 +56,15 @@ behavior they describe exists.
 - Link specifications, ADRs, and the overview to each other instead of copying
   facts between them.
 - Keep unknowns as explicit open questions.
+- Invoke and use the `simple-technical-english` skill for all documentation,
+  including specifications and ADRs.
+- When reviewing designs or changes, invoke and use the `ponytail-review`
+  skill. This does not add a review gate. If a required skill is unavailable,
+  report that it did not run.
+- When describing a demo, distinguish Demo Creator's own status from the
+  maturity of the depicted experience. Do not add repeated caveats solely
+  because the experience is aspirational, in preview, or a prototype. Keep
+  qualifiers needed for accuracy or safety.
 - Write plain, precise technical English in active voice, following the
   Microsoft Writing Style Guide.
 

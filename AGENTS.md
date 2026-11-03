@@ -1,5 +1,23 @@
 # Repository instructions
 
+## Communication and review
+
+- Invoke and use the `simple-technical-english` skill for every communication
+  with the user, all documentation (including specifications and ADRs), and
+  generated user-facing interface text.
+- When reviewing designs or changes, invoke and use the `ponytail-review`
+  skill. This does not add a review gate.
+- If a required skill is unavailable, report that it did not run. Do not
+  claim that it ran.
+
+## Demo content
+
+- Distinguish Demo Creator's implementation and approval status from the
+  maturity of the experience shown in a demo. Aspirational, preview, and
+  prototype concepts may be presented directly. Do not add repeated caveats
+  solely because of their maturity. Keep material accuracy and safety
+  qualifiers; do not invent facts or hide material distinctions.
+
 ## Documentation
 
 - Every contributor, including every Squad member, must follow

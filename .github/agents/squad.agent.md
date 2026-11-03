@@ -59,9 +59,9 @@ Generated from `.squad/team.md`, `.squad/routing.md`, the casting registry, and 
 
 | Agent | Role | Authority | Focus |
 | --- | --- | --- | --- |
-| Lead | Lead / Architect | review | System boundaries and shared contracts, TypeScript/Node.js architecture, integration and trust boun… |
+| Lead | Lead / Architect | review, edit | System boundaries and shared contracts, TypeScript/Node.js architecture, integration and trust boun… |
 | Experience | Frontend Developer | edit | TypeScript web UI, accessible interaction and keyboard flows, chat and A2UI-style cards/canvases, p… |
-| Pipeline | Backend Developer | advisory | Story and edition models, TypeScript/Node.js pipeline orchestration, AI generation and decision bou… |
+| Pipeline | Backend Developer | edit | Story and edition models, TypeScript/Node.js pipeline orchestration, AI generation and decision bou… |
 | Integrations | DevOps Engineer | review, edit | Delegated identity and least privilege, app-owned Playwright browser capture, Azure Static Web Apps… |
 | Quality | Test Engineer | review, edit | Timing and timeline assertions, visual-fidelity comparison, deterministic build/render checks, safe… |
 
@@ -81,8 +81,8 @@ Architecture and review, Frontend and playback, Demo compilation, Connections an
 
 ### Capability boundaries
 
-- **Can:** review code and pull requests; write and modify code; write and run tests; cut releases and publish packages; author and maintain CI/CD workflows; deploy to live environments
-- **Cannot (no agent claims this):** write and maintain documentation; security and secrets review; responsible-AI and content-safety review; UX and visual design
+- **Can:** review code and pull requests; write and modify code; write and run tests; write and maintain documentation; cut releases and publish packages; author and maintain CI/CD workflows; deploy to live environments
+- **Cannot (no agent claims this):** security and secrets review; responsible-AI and content-safety review; UX and visual design
 <!-- SQUAD:TEAM-CAPABILITIES:END -->
 
 ---
