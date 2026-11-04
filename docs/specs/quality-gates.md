@@ -60,6 +60,8 @@ Requirement IDs use the prefix `GATE`.
     and the gates that check output run again on the encoded film.
   - **Publish:** a publish can't start until every blocking gate passes for
     the edition being published.
+  Passing every deterministic blocking gate is sufficient for release.
+  DEC-9's readiness note is advisory and can't block release.
 - **GATE-5:** The author can make a threshold stricter. The app rejects a
   threshold that is looser than the default for final renders and publishing.
   No gate has a skip or override for final renders or publishing. Every
@@ -85,7 +87,7 @@ These gates check the timing and render steps of the
 
 | ID | Gate | Measure and threshold | Type | Enforced at |
 | --- | --- | --- | --- | --- |
-| GATE-C-1 | Banned words | Narration contains no word or phrase from the banned list, which includes hedging (such as "proposed" and "illustrative"), preview and release-status terms, and every enabled banned phrase in the author's preference rules. | Deterministic | Preflight, final, publish |
+| GATE-C-1 | Narration accuracy and banned words | Narration contains no hedging term (such as "proposed" or "illustrative") or enabled banned phrase from the author's preference rules. Any status or state word accurately describes what is shown; narration makes no invented or misleading status claims. | Deterministic | Preflight, final, publish |
 | GATE-C-2 | Acronyms expanded | Every acronym in an edition's narration is expanded on its first use in that edition, or appears on the acronym allowlist. | Deterministic | Preflight, final, publish |
 | GATE-C-3 | Actions narrated are shown | Narration doesn't describe an action that the cue's choreography doesn't show. | Deterministic with decision support (DEC-4, DEC-5) | Preflight, final, publish |
 | GATE-C-4 | Customer theme distinct from Foundry | The color difference (CIEDE2000) between the customer app's primary color and the Microsoft Foundry primary purple is at or above the threshold. | Deterministic | Preflight, final, publish |
@@ -103,7 +105,7 @@ Each guardrail turns a lesson from earlier hand-built demos into a gate.
 | GATE-G-4 | No cursor recentering | Between consecutive frames, the cursor never moves more than 2 px except along a planned glide, and every glide starts at the cursor's current position. | Deterministic | Preflight, final |
 | GATE-G-5 | No instant selection | Every `select` action has the dropdown open in at least one rendered frame before the option is clicked, and the selected value changes only after that click. | Deterministic | Preflight, final, publish |
 | GATE-G-6 | Visible dropdowns with realistic choices | Every opened dropdown shows at least three options, or the number that the reference capture shows, and every option comes from fixtures or a reference capture. | Deterministic | Preflight, final, publish |
-| GATE-G-7 | Real prices | Every displayed price equals the value recomputed from its cited Azure Retail Prices API response (hourly × 730, rounded to cents after multiplying), and reservation prices appear only on Cost analysis surfaces. | Deterministic | Preflight, final, publish |
+| GATE-G-7 | Real prices | Every displayed price matches its cited API or pricing-page value, currency, and unit. Each price citation includes the retrieval time, and reservation prices appear only on Cost analysis surfaces. | Deterministic | Preflight, final, publish |
 | GATE-G-8 | Right-sized SKUs | For each SKU that hosts a model, the GPU memory that the model's weights need at the stated precision fits in the SKU's GPU memory, and the SKU's GPU memory isn't larger than the oversize factor × the need, unless the fixture records a reason. | Deterministic with decision support (DEC-6) | Preflight, final, publish |
 | GATE-G-9 | No existing node pool picks in managed flows | No choreography action selects a target tagged `nodepool.existing` in a managed flow, unless the cue records that the story needs it. Managed flows recommend and provision node pools instead. | Deterministic | Preflight, final, publish |
 | GATE-G-10 | Persona titles and handoffs | Each persona's first cue in an edition contains the persona's name and title, and the last cue before a speaker change contains the incoming persona's name. | Deterministic | Preflight, final, publish |
@@ -112,7 +114,6 @@ Each guardrail turns a lesson from earlier hand-built demos into a gate.
 | GATE-G-13 | No empty dashboards | Every visible chart, table, and dashboard component binds a non-empty fixture series. | Deterministic with decision support (DEC-8) | Preflight, final, publish |
 | GATE-G-14 | References are fidelity references only | No cue or action has a reference as its source, and adding or removing a reference doesn't change the story hash. | Deterministic | Preflight, final, publish |
 | GATE-G-15 | One capture at a time | A capture starts only after it acquires the machine-wide capture slot. | Deterministic | Draft, final |
-| GATE-G-16 | Back up before publish | A verified backup of the live site exists for the deploy before any upload starts. See [Render and delivery](./render-and-delivery.md#safe-deploy). | Deterministic | Publish |
 | GATE-G-17 | Separate editions | A build reads and writes only its own edition's files, its film names contain its edition ID, and a deploy carries other editions over byte-identical. | Deterministic | Final, publish |
 
 ## Contracts and boundaries
@@ -147,15 +148,16 @@ Each guardrail turns a lesson from earlier hand-built demos into a gate.
 | An action anchored at the narration end fails GATE-G-2. | Gate test with an anchor fraction of 1.0. | Planned |
 | A frame-to-frame cursor move of more than 2 px outside a planned glide fails. | Gate test with a seeded cursor jump to the viewport center. | Planned |
 | A `select` action whose dropdown never renders open fails. | Gate test with a seeded instant selection. | Planned |
-| A price that differs by one cent from the recomputed value fails. | Gate test with a recorded API response. | Planned |
+| A displayed price that differs from its citation's value, currency, or unit fails; a citation without a retrieval time fails. | Gate test with a recorded API response and a pricing-page citation. | Planned |
 | Llama 3.3 70B in BF16 on one 80 GB A100 fails as undersized; a 4B-parameter model on an 8× H100 VM fails as oversized without a recorded reason. | Gate test with both fixtures. | Planned |
 | A dashboard bound to an empty series fails. | Gate test. | Planned |
 | A first appearance without the persona's title fails; a handoff that doesn't name the next persona fails. | Gate test. | Planned |
 | An executive edition that shows a `setup` surface fails. | Gate test. | Planned |
 | A looser threshold is rejected for final renders and publishing. | Unit test of threshold validation. | Planned |
 | A decision of "ready" doesn't clear a failed deterministic gate. | Unit test with a stubbed decision. | Planned |
+| A DEC-9 "not ready" note doesn't block release when every deterministic gate passes. | Publish test with a stubbed DEC-9 result. | Planned |
 | A gate with missing input data fails. | Unit test with a missing trace. | Planned |
-| A publish without a verified backup doesn't upload anything. | Integration test with backup disabled. | Planned |
+| A live-site drift report doesn't block a publish. | Integration test with a mismatched live manifest. | Planned |
 
 ## Rollout and compatibility
 

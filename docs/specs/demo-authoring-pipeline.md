@@ -106,25 +106,29 @@ ID.
 
 - **PIPE-IN-12:** Fixtures include resource names, regions, SKUs and prices,
   model catalog entries, metrics, and identities.
-- **PIPE-IN-13:** A displayed pay-as-you-go monthly price must come from the
-  [Azure Retail Prices API](https://learn.microsoft.com/rest/api/cost-management/retail-prices/azure-retail-prices).
-  The app computes it as the hourly `retailPrice` for the `Consumption` price
-  type, multiplied by 730, then rounded to the nearest cent (half away from
-  zero). The app must round only after multiplying. The app must exclude Spot
-  and Low Priority meters unless the fixture explicitly names them.
+- **PIPE-IN-13:** A displayed price must equal the value in its cited API
+  response or pricing page. It must use the source's currency and unit, such
+  as per hour or per month. The app must not convert the cited value. If the
+  source is the [Azure Retail Prices API](https://learn.microsoft.com/rest/api/cost-management/retail-prices/azure-retail-prices),
+  exclude Spot and Low Priority meters unless the fixture explicitly names
+  them.
 - **PIPE-IN-14:** Reservation prices may appear only on surfaces that recreate
   Cost analysis.
-- **PIPE-IN-15:** Each price fixture stores its query, the returned item's
-  `meterId`, `retailPrice`, `currencyCode`, and the retrieval time as a
-  citation. See [AI decision layer](./ai-decision-layer.md#citations).
+- **PIPE-IN-15:** Each price fixture stores the cited source URL, value,
+  currency, unit, and retrieval time. If the source is the Azure Retail Prices
+  API, it also stores the query and returned item's `meterId` and
+  `retailPrice`. See [AI decision layer](./ai-decision-layer.md#citations).
 
 **Brand and style.**
 
 - **PIPE-IN-16:** Narration follows the Microsoft Writing Style Guide.
 - **PIPE-IN-17:** Narration must not contain hedging words such as "proposed"
-  or "illustrative", preview or release-status mentions, acronyms that aren't
-  expanded on first use in the edition, UI text read aloud, or descriptions of
-  actions that the choreography doesn't show.
+  or "illustrative", UI text read aloud, or descriptions of actions that the
+  choreography doesn't show. Any status or state word must accurately
+  describe what is shown, with no invented or misleading status claims.
+  Narration must expand each acronym on first use in the edition unless it
+  appears on the acronym allowlist in
+  [GATE-C-2](./quality-gates.md#content-and-style-gates).
 - **PIPE-IN-18:** A customer app surface uses a theme whose primary color is
   distinct from the Microsoft Foundry purple. The measure is in
   [Quality gates](./quality-gates.md).
@@ -178,8 +182,8 @@ a [product pack](./product-packs.md). An edition references surfaces by pack
 name, pack version, and surface ID.
 
 **Fixtures.** **PIPE-DM-5:** Every surface reads values from the edition's
-fixture set, so a value such as a cluster name or monthly price agrees on every
-screen. Surfaces must not hard-code scenario values.
+fixture set, so a value such as a cluster name or price agrees on every screen.
+Surfaces must not hard-code scenario values.
 
 **Run settings.** **PIPE-DM-6:** Each edition has run settings with these
 defaults:
@@ -281,7 +285,7 @@ capture. It never runs in parallel.
 | PIPE-UI-6 | Preview | Plays the edition in each playback mode. |
 | PIPE-UI-7 | Gates panel | Lists every gate with its result, measured value, threshold, and evidence. See [Quality gates](./quality-gates.md). |
 | PIPE-UI-8 | Decisions inbox | Lists middle-confidence decisions with their top two or three options. See [AI decision layer](./ai-decision-layer.md#confidence-based-autonomy). |
-| PIPE-UI-9 | Publish | Shows published versions per edition and offers rollback to a previous version. See [Render and delivery](./render-and-delivery.md). |
+| PIPE-UI-9 | Publish | Shows published versions per edition and offers redeployment from a known-good Git commit. See [Render and delivery](./render-and-delivery.md). |
 | PIPE-UI-10 | Setup wizard | Runs on first start and from **Settings**. Shows the status of each connection (GitHub and GitHub Copilot, Microsoft 365, Azure, and Microsoft Foundry) with a **Test** control, and explains why a dependent feature is disabled. See [Setup and connections wizard](./setup-and-connections-wizard.md). |
 | PIPE-UI-11 | Chat, canvases, and jobs panel | A chat panel on every screen is the primary way to steer the edition. The agent shows choices, approvals, previews, and progress as A2UI cards, and opens the screens in this table as canvases that the author can also edit. Middle-confidence decisions appear both in the decisions inbox and as choice cards in chat. A jobs panel lists every running job. See [Chat and agent UI](./chat-and-agent-ui.md). |
 
@@ -336,7 +340,7 @@ All identifiers, file names, and layouts in this section are proposals.
 | --- | --- | --- |
 | A brief can't be submitted without audience, cap, key message, persona, company, and products. | UI test of the brief wizard with each field missing. | Planned |
 | A reference that contains only a title triggers a request for its URL. | Unit test with title-only, URL-only, and title-plus-URL inputs. | Planned |
-| A monthly price equals `round_half_away(retailPrice × 730, 2)` for the cited meter. | Unit test that compares a price fixture with a recorded API response, including a case where rounding before multiplying gives a different result. | Planned |
+| A displayed price matches its cited source value, currency, and unit, and its citation records when the value was retrieved. | Unit test with a recorded API response and a pricing-page citation; test a mismatched value or unit and a missing retrieval time. | Planned |
 | Reservation prices appear only on Cost analysis surfaces. | Schema validation test across all surfaces in a sample edition. | Planned |
 | A `select` action always opens the dropdown before the option is clicked. | Preflight test that records the dropdown open state at the click time. | Planned |
 | Changing one cue's narration reruns TTS for that cue only. | Pipeline test that compares stage hashes before and after the edit. | Planned |

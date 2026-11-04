@@ -38,13 +38,13 @@ Decision drivers:
    catalog entry. This can be fast and accurate, but needs labeled data and
    training for every entry, and every new decision needs a new model.
 4. **LLMs for generation, Microsoft-Decision-1 for closed-ended calls.**
-   Microsoft-Decision-1 is a Microsoft decision model in Microsoft Foundry and
-   OpenRouter that returns a probability per option for yes or no, multiple
-   choice, and ordered-scale questions, and can grade AI responses and agent
-   actions. Microsoft reports it as much faster and cheaper than a large LLM
-   and stable under option reordering and paraphrase. It accepts only text or
-   JSON state and returns no rationale, so image-based decisions need
-   extracted features, and explanations need an LLM.
+   Microsoft-Decision-1 is a Microsoft decision model in Microsoft Foundry
+   that returns a probability per option for yes or no, multiple choice, and
+   ordered-scale questions, and can grade AI responses and agent actions.
+   Microsoft reports it as much faster and cheaper than a large LLM and stable
+   under option reordering and paraphrase. It accepts only text or JSON state
+   and returns no rationale, so image-based decisions need extracted features,
+   and explanations need an LLM.
 
 ## Decision
 
@@ -64,9 +64,9 @@ Deterministic checks keep authority over measurable facts, as recorded in
 
 - Decisions are fast and cheap enough to run in loops, and every decision has a
   probability the app can threshold and record.
-- The app depends on a Microsoft Foundry deployment, or OpenRouter, for
-  decisions. When the endpoint is unavailable, every decision falls back to
-  its safe default, usually the decisions inbox.
+- The app depends on a Microsoft Foundry deployment for decisions. When the
+  deployment is unavailable, every decision falls back to its safe default,
+  usually the decisions inbox.
 - Frame and screenshot decisions need a feature extraction step, because the
   decision model doesn't accept images.
 - Thresholds are unknown until the team labels real examples. Until then, the

@@ -241,11 +241,8 @@ it never acquires it silently.
    as pack fidelity tests or scheduled drift watch?
 3. What is the minimum GitHub Copilot plan that gives access to the models the
    app needs, and how does the app confirm entitlement?
-4. Does the wizard also configure an OpenRouter connection for
-   Microsoft-Decision-1, as the [AI decision layer](./ai-decision-layer.md#contracts-and-boundaries)
-   allows?
-5. Which Static Web Apps plan does the wizard suggest by default?
-6. Does the Microsoft 365 connection call Microsoft Graph directly, or go
+4. Which Static Web Apps plan does the wizard suggest by default?
+5. Does the Microsoft 365 connection call Microsoft Graph directly, or go
    through WorkIQ?
 
 Related decisions:

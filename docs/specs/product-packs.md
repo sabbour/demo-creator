@@ -54,9 +54,10 @@ Requirement IDs use the prefix `PACK`.
 ### Design tokens
 
 - **PACK-2:** The Azure portal and Microsoft Foundry packs use Fluent UI v9
-  tokens. Their computed styles must match these values at 100% UI scale:
-  body text 14 px, standard control height 32 px, and blade titles 24 px with
-  semibold (600) weight.
+  tokens. At 100% UI scale, the pack builder measures each reference screen's
+  captured styles and uses those measurements as fidelity targets. Current
+  examples are body text 14 px, standard control height 32 px, and blade
+  titles 24 px with semibold (600) weight.
 - **PACK-3:** Surfaces use only pack tokens and primitives. A literal color,
   font size, or spacing value in a surface fails the pack lint check.
 
@@ -184,7 +185,7 @@ Requirement IDs use the prefix `PACK`.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| Portal and Foundry body text computes to 14 px, standard controls to 32 px high, and blade titles to 24 px at weight 600, at 100% UI scale. | Computed-style test per surface. | Planned |
+| Portal and Foundry computed styles match measurements from captured references at 100% UI scale (current examples: 14 px body text, 32 px standard controls, and 24 px blade titles at weight 600). | Computed-style test per surface. | Planned |
 | A surface with a literal color or size value fails the lint check. | Lint test with a seeded violation. | Planned |
 | Every rendered icon is byte-identical to its prefixed harvested original. | Icon byte-identity test across all surfaces. | Planned |
 | No two icons rendered on one page share a gradient, clip path, mask, or filter ID. | DOM test that collects IDs on each surface. | Planned |

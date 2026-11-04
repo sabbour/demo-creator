@@ -18,7 +18,7 @@ showed that a delivery sign-in can expire in the middle of an upload.
 Goals:
 
 1. Every output is traceable to the source that produced it.
-2. A deploy never damages another edition or an unexpected live change.
+2. A deploy keeps editions separate and reports unexpected live changes.
 3. Delivered files are never overwritten, and every upload is verified.
 4. Editions stay separate from source to delivery.
 
@@ -40,39 +40,46 @@ Requirement IDs use the prefix `DEL`.
   editions of a project on one Azure Static Web Apps resource, each at its own
   sub-path, for example `/` for the technical edition and `/executive/` for the
   executive edition. The [setup and connections wizard](./setup-and-connections-wizard.md)
-  creates or selects the resource.
+  creates or selects the resource. The site uses Azure Static Web Apps'
+  built-in authentication with Microsoft sign-in. By default, any signed-in
+  Microsoft account user can view it. No separate allowlist is required unless
+  the team later chooses to restrict access.
 - **DEL-2:** Each site build contains a manifest at a fixed path that lists
   every file with its SHA256 hash, the edition, the source hash, and the build
-  time.
+  time, and the Git commit.
 
 ### Safe deploy
 
-**DEL-3:** A deploy runs these steps in order and stops at the first failure:
+**DEL-3:** A deploy runs these steps in order and stops at the first blocking
+failure:
 
 1. Check that the Azure connection is ready. See
    [Setup and connections wizard](./setup-and-connections-wizard.md).
-2. Back up the live site: download the live manifest and every file it lists,
-   and verify each file's hash. If the live site has no manifest, back up
-   every reachable file the previous build listed and record the gaps.
-3. Compose the deployment: the new edition's build, plus every other
-   edition's files carried over byte-identical from the backup.
-4. Download the live manifest again. If it differs from the backed-up
-   manifest, abort: someone changed the live site during the deploy.
-5. Deploy to the resource's default production environment only. The app
+2. Build the requested edition and compose the site from committed Git
+   source. The committed demo content is the source of truth. Carry every
+   other edition's files over byte-identical from the build for the same Git
+   commit.
+3. Compare the live site with the expected manifest for the Git commit in the
+   currently published version record. Report any missing or changed files
+   to the author. This drift check is informational and doesn't block the
+   deploy.
+4. Deploy to the resource's default production environment only. The app
    never creates or deploys to a preview environment.
-6. Verify the live site:
+5. Verify the live site:
    - every route returns HTTP 200;
    - every audio file and asset hash matches the manifest;
    - a headless browser plays each edition end to end in narrated mode, and
      every action fires; and
    - stage mode checks pass, as defined in
      [Playback and stage mode](./playback-and-stage-mode.md#acceptance-and-validation).
-7. Record the published version with its manifest and backup.
+6. Record the published version with its manifest and Git commit.
 
-- **DEL-4:** If live verification fails, the app shows the failures and offers
-  to redeploy the backup. The redeploy runs only after the author confirms it.
+- **DEL-4:** If live verification fails, the app shows the failures and
+  offers to rebuild and redeploy from a known-good Git commit. The author must
+  approve the redeploy.
 - **DEL-5:** The publish screen lists every published version per edition and
-  can roll back to any recorded version through the same safe deploy sequence.
+  can rebuild and redeploy a recorded version from a Git commit the author
+  identifies as known-good, through the same deploy sequence.
 
 ### Films
 
@@ -121,9 +128,9 @@ Requirement IDs use the prefix `DEL`.
 ### Editions
 
 - **DEL-18:** Each edition has its own source, assets, film names, site
-  sub-path, delivery folder, and links. A build of one edition never reads or
-  writes another edition's files, other than carrying them over byte-identical
-  during a deploy.
+  sub-path, delivery folder, and links. A build reads and writes only its
+  edition's files. A deployment composes the site from each edition's build
+  for the same Git commit and places each at its own sub-path.
 - **DEL-19:** The app never replaces a delivered film, or the link that people
   use to find it, without the author's explicit approval for that film.
 
@@ -146,16 +153,16 @@ Requirement IDs use the prefix `DEL`.
 - **FFmpeg.** The app runs a local FFmpeg binary. The FFmpeg version is
   recorded in the review metadata.
 - **Ownership.** The render worker owns films and sidecars. The publisher owns
-  deployments, backups, and the version history. Neither changes project
-  source.
+  deployments and the version history. Neither changes project source.
 
 ## Failure and recovery
 
-- An aborted deploy (DEL-3 step 4) leaves the live site unchanged. The app
-  shows which files changed and asks the author to rebuild from a fresh
-  backup.
-- A failed live verification keeps the backup and offers a confirmed rollback
-  (DEL-4). The app doesn't retry a deploy automatically.
+- The live-site drift check reports differences from the expected manifest
+  for the Git commit in the currently published version record. It doesn't
+  block a deploy.
+- A failed live verification shows the failures. The author can fix the source
+  or select a known-good Git commit, then rebuild and redeploy the site. The
+  app doesn't restore a backup or retry a deploy automatically.
 - A hash mismatch after upload marks the file as not verified. The app doesn't
   overwrite it; it can upload a copy under a new name after the author
   approves.
@@ -167,7 +174,7 @@ Requirement IDs use the prefix `DEL`.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | A deploy of one edition leaves every other edition's files byte-identical. | Integration test that compares hashes of other editions before and after deploy. | Planned |
-| A live change between backup and deploy aborts the deploy with no upload. | Integration test that changes the live manifest during a deploy. | Planned |
+| A live-site drift report identifies a mismatch with the expected manifest for the currently published Git commit and does not block the deploy. | Integration test with a mismatched live manifest. | Planned |
 | The app never deploys to a preview environment. | Unit test of the deploy command arguments. | Planned |
 | Live verification checks every route, every asset and audio hash, a full narrated playback, and stage checks. | Integration test against a test resource. | Planned |
 | Film names match the pattern and sort in render order. | Unit test of name generation. | Planned |
@@ -183,22 +190,20 @@ Requirement IDs use the prefix `DEL`.
 ## Rollout and compatibility
 
 The first version supports Azure Static Web Apps and OneDrive or SharePoint
-through Microsoft Graph. Every published version keeps its backup, so the
-author can roll back to any recorded version.
+through Microsoft Graph. Each published version records its Git commit and
+manifest. Recovery rebuilds and redeploys from a known-good Git commit; no
+backup is required.
 
 ## Open questions and decisions
 
-1. Should the hosted site require sign-in, for example with Static Web Apps
-   authentication and Microsoft Entra ID? The answer depends on the Microsoft
-   product UI terms in [Product packs](./product-packs.md#licensing).
-2. Which Static Web Apps plan does a typical project need, given the size of
+1. Which Static Web Apps plan does a typical project need, given the size of
    audio and asset files?
-3. How many characters of the source hash appear in film names?
-4. Should captions be a soft track only, or also available burned in?
-5. Which video encoding settings do final films use?
-6. Is a final render frame-identical across machines, or only on the same
+2. How many characters of the source hash appear in film names?
+3. Should captions be a soft track only, or also available burned in?
+4. Which video encoding settings do final films use?
+5. Is a final render frame-identical across machines, or only on the same
    machine and build?
-7. Which format does the speaker script use: Markdown, Word, or both?
+6. Which format does the speaker script use: Markdown, Word, or both?
 
 Related decisions:
 [ADR 0001](../architecture/decisions/0001-single-source-story-compiles-to-site-and-film.md),

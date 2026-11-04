@@ -59,9 +59,10 @@ Requirement IDs use the prefix `CHAT`.
 - **CHAT-4:** Each agent change to project source is one change set. The chat
   shows the change set as a diff with the cues, actions, fixtures, or settings
   it changed. The author can undo the whole change set in one step.
-- **CHAT-5:** Edits that the author makes in a structured editor or canvas are
-  visible to the agent in its next turn, so the agent never works from a stale
-  model.
+- **CHAT-5:** When the author edits project source directly with the normal
+  structured-editor or canvas controls, rather than through chat, the agent
+  sees the edit on its next turn because both paths use the same typed edit
+  operations.
 - **CHAT-6:** An action with an external effect is a **mutating action**:
   resource creation, publish, delivery to OneDrive or SharePoint, and any
   capture-browser mutation. A mutating action runs only after the author

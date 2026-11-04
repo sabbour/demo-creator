@@ -52,7 +52,7 @@ Requirement IDs use the prefix `AI`.
   [decision catalog](#decision-catalog). No other model makes these calls in
   normal operation.
 - **AI-3:** Microsoft-Decision-1 is a Microsoft decision model available in
-  Microsoft Foundry and through OpenRouter. Microsoft describes it as
+  Microsoft Foundry. Microsoft describes it as
   post-trained from Qwen3.5-9B for single-pass decision scoring. Given a fixed
   option set, it returns a probability for each option. Its supported question
   types are yes or no (`noul`), multiple choice (`choice`), and ordered scale
@@ -126,7 +126,7 @@ table, "Inbox" means the decisions inbox in the authoring interface.
 | DEC-6 | Technical claim verification | `choice` | True, false, or unverifiable. | The claim and cited evidence. Example: the claim "Llama 3.3 70B can be served and fine-tuned on one 80 GB A100 in BF16" is false because the BF16 weights alone need about 141 GB. The claim "An 8× H100 VM is the right size for a 4B-parameter model" is false because the model needs a small fraction of one GPU's memory. | Unverifiable; the claim is flagged. |
 | DEC-7 | Fidelity grade per category | `score` per category | Levels from "doesn't match" to "matches the reference". Categories: typography, layout, iconography, color, data, and interaction states. | Measured style differences, image diff statistics, and DOM structure differences for one surface. | Inbox with the measured differences. |
 | DEC-8 | Draft frame review | `noul` per issue | Dead air, clutter, cursor jump, or cropped zoom present or absent. | Extracted features for a frame window: idle time, element count, cursor deltas, and zoom crop bounds. | Issue flagged for author review. |
-| DEC-9 | Release gate | `noul` | Ready or not ready. | Gate results, open flags, unresolved inbox items, and preference rules. Asked only after every blocking deterministic gate passes. | Not ready. A ready decision marks the edition release-ready; it doesn't publish. |
+| DEC-9 | Release readiness note | `noul` | Ready or not ready. | Gate results, open flags, unresolved inbox items, and preference rules. Asked only after every blocking deterministic gate passes. Record "not ready" as an advisory note for the author; neither answer can block release. | No result if the decision is low-confidence or unavailable. |
 | DEC-10 | Capture agent next action | `choice` | Up to a fixed number of candidate elements from the accessibility tree, plus "none of these". | Goal, current page summary, and candidates with roles, names, and positions. | The capture agent pauses and offers author takeover. |
 | DEC-11 | Capture action safety | `choice` | Navigate, read, or mutate. Mutate covers create, delete, deploy, purchase, share, and send. | Intended action, target element, page URL, and pending request details. | Mutate. The action needs approval. |
 | DEC-12 | Capture goal satisfied | `noul` | Satisfied or not satisfied. | Goal and current page summary. | Not satisfied. The loop stops at its step limit and offers takeover. |
@@ -146,7 +146,9 @@ table, "Inbox" means the decisions inbox in the authoring interface.
 
 - **AI-16:** The app keeps author preferences as explicit rules. Each rule has
   an ID, text, scope (project or edition), enforcement type, source, and an
-  enabled state.
+  enabled state. A project-level rule is copied into each edition when that
+  edition is created. This copy is a snapshot. Later changes to the
+  project-level rule affect only editions created after the change.
 - **AI-17:** The author can view, add, edit, disable, and delete every rule.
   The app never stores hidden preferences.
 - **AI-18:** A rule that can be checked deterministically, such as a banned
@@ -170,12 +172,11 @@ table, "Inbox" means the decisions inbox in the authoring interface.
 - **Owner.** The AI layer owns model calls, decision records, preference
   rules, and the claim registry. It doesn't own gate results.
 - **Endpoints.** Microsoft-Decision-1 runs on a Microsoft Foundry deployment
-  that the author or the author's organization owns. The OpenRouter endpoint
-  is an alternative. LLM generation uses GitHub Copilot models by default, or
-  an LLM deployment in Microsoft Foundry as an alternative. The
-  [setup and connections wizard](./setup-and-connections-wizard.md) configures
-  and tests each endpoint. The app doesn't call a model whose connection isn't
-  ready.
+  that the author or the author's organization owns. LLM generation uses
+  GitHub Copilot models by default, or an LLM deployment in Microsoft Foundry
+  as an alternative. The [setup and connections wizard](./setup-and-connections-wizard.md)
+  configures and tests these connections. The app doesn't call a model whose
+  connection isn't ready.
 - **Authentication.** The app authenticates to Microsoft Foundry with
   Microsoft Entra ID (keyless) where possible, and to GitHub Copilot with the
   signed-in GitHub account. It stores no API key or token in project files.
@@ -222,16 +223,14 @@ thresholds used at the time.
    labeled examples does each entry need before auto-act is enabled?
 2. Which GitHub Copilot model, or which Microsoft Foundry LLM deployment,
    generates narration, components, and explanations by default?
-3. Does the app use Microsoft Foundry only, or also OpenRouter? Which data
-   residency rules apply?
-4. Microsoft Learn recommends using `score` results for relative ordering and
+3. Microsoft Learn recommends using `score` results for relative ordering and
    thresholds after validation, rather than as absolute ratings. Is a `score`
    question the right fit for fidelity grades (DEC-7), or should each category
    use a `choice` question?
-5. How many candidates can DEC-10 send in one call without losing accuracy?
-6. Which features, extracted from frames, are enough for draft frame review
+4. How many candidates can DEC-10 send in one call without losing accuracy?
+5. Which features, extracted from frames, are enough for draft frame review
    (DEC-8)?
-7. Can a preference rule be shared across projects?
+6. Can a preference rule be shared across projects?
 
 Related decisions:
 [ADR 0002](../architecture/decisions/0002-llm-generation-with-decision-model-control.md),

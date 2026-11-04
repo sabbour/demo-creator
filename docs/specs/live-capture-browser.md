@@ -38,7 +38,7 @@ Goals:
 - The capture browser doesn't bypass sign-in, MFA, consent, or conditional
   access. The author completes them.
 - The capture browser doesn't make changes in a real tenant without explicit
-  approval or an allowlisted sandbox subscription.
+  approval.
 
 ## Intended behavior and requirements
 
@@ -57,7 +57,7 @@ Requirement IDs use the prefix `CAP`.
 
 ### Browser and profile
 
-- **CAP-2:** The app creates and owns a persistent Microsoft Edge or Chromium
+- **CAP-2:** The app creates and owns a persistent Microsoft Edge
   profile in the app's data folder. The app never copies or opens the author's
   personal browser profile.
 - **CAP-3:** The author signs in with Microsoft Entra ID, including MFA, in an
@@ -122,9 +122,10 @@ Requirement IDs use the prefix `CAP`.
 - **CAP-15:** The capture browser is read-only by default.
 - **CAP-16:** Every intended action is classified as navigate, read, or
   mutate. Mutate covers create, delete, deploy, purchase, share, and send.
-  A mutate result, or any classification below the auto-act threshold, needs
-  the author's approval in the capture panel, unless the page belongs to an
-  allowlisted sandbox subscription.
+  Any action that can make a change needs the author's approval in the capture
+  panel, regardless of its classification or whether the page belongs to an
+  allowlisted sandbox subscription. Any action classified below the auto-act
+  threshold also needs approval.
 - **CAP-17:** The browser opens only domains on an allowlist. A navigation to
   another domain is blocked and reported.
 - **CAP-18:** Before the app stores a capture, it redacts email addresses,
@@ -176,8 +177,9 @@ Requirement IDs use the prefix `CAP`.
 
 ## Rollout and compatibility
 
-The first version supports Microsoft Edge on Windows. Other browsers and
-operating systems are open questions.
+The first-release platform is defined in the
+[architecture overview](../architecture/overview.md#1-introduction-and-goals).
+Support for other browsers or operating systems is an open question.
 
 ## Open questions and decisions
 
