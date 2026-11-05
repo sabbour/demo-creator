@@ -1,0 +1,7 @@
+scripts:
+  - name: Install dependencies
+    command: npm ci
+  - name: Start Demo Creator
+    command: npm run build && npm start
+
+auto_open_in_browser: false
