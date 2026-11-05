@@ -56,7 +56,8 @@ const api: DesktopApi = {
   acquireResources: (expectedVersion, transfer, source) =>
     ipcRenderer.invoke("resource:acquire", expectedVersion, transfer, source),
   droppedFilePaths: (files) => files.map((file) => webUtils.getPathForFile(file)).filter(Boolean),
-  enrichResources: (batchId, modelId, retry) => invokeCopilot("resource:enrich", batchId, modelId, retry),
+  enrichResources: (batchId, modelId, expectedVersion, retry) =>
+    invokeCopilot("resource:enrich", batchId, modelId, expectedVersion, retry),
   cancelResourceEnrichment: () => ipcRenderer.invoke("resource:cancel"),
   getProjectSettings: (projectFilePath) =>
     ipcRenderer.invoke(projectIpcChannels.projectSettingsLoad, projectFilePath),

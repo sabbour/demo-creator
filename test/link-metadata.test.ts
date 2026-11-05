@@ -139,7 +139,7 @@ test("URL intake, local persistence, public-metadata chat payload, OFF policy, a
     assert.equal(batch.references[0]?.title, "Public guide");
     assert.equal(batch.references[1]?.kind, "screenshot");
     assert.equal(batch.references[1]?.preview?.sourceUrl, "https://example.com/image");
-    const enriched = await service.enrich(batch.batchId, "gpt-6.1-sol");
+    const enriched = await service.enrich(batch.batchId, "gpt-6.1-sol", created.snapshot.version);
     assert.match(enriched.notice, /OFF/); assert.equal(modelCalls, 0);
     const project = structuredClone(created.snapshot.project);
     project.references.push(...batch.references);

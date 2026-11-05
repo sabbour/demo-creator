@@ -833,9 +833,10 @@ ipcMain.handle("resource:acquire", async (event, expectedVersion: unknown, trans
   return resources.acquire(version, inputs);
 });
 
-ipcMain.handle("resource:enrich", async (event, batchId: unknown, modelId: unknown, retry: unknown) => {
+ipcMain.handle("resource:enrich", async (event, batchId: unknown, modelId: unknown, expectedVersion: unknown, retry: unknown) => {
   const window = requireTrustedAppWindow(event);
   if (chat.isBusy) throw new Error("Wait for the current chat request to finish.");
+  const version = z.string().regex(/^[a-f0-9]{64}$/).parse(expectedVersion);
   let confirmed = false;
   if (retry === true) {
     const context = projectStore.getOpenProjectContext();
@@ -849,7 +850,7 @@ ipcMain.handle("resource:enrich", async (event, batchId: unknown, modelId: unkno
     }
   }
   if (typeof modelId !== "string") throw new Error("Choose a model for resource enrichment.");
-  return resources.enrich(requiredString(batchId, "Resource batch"), modelId, retry === true, confirmed);
+  return resources.enrich(requiredString(batchId, "Resource batch"), modelId, version, retry === true, confirmed);
 });
 
 ipcMain.handle("resource:cancel", async (event) => {

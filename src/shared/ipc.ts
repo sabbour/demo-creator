@@ -90,7 +90,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi {
   openVideoToolsDownloadGuide(): Promise<VideoToolsStatus>;
   acquireResources(expectedVersion: string, transfer?: ResourceTransfer, source?: "files" | "paste"): Promise<ResourceBatch>;
   droppedFilePaths(files: File[]): string[];
-  enrichResources(batchId: string, modelId: string, retry?: boolean): Promise<ResourceEnrichment>;
+  enrichResources(batchId: string, modelId: string, expectedVersion: string, retry?: boolean): Promise<ResourceEnrichment>;
   cancelResourceEnrichment(): Promise<void>;
   createProject(project: DemoProject): Promise<{
     snapshot: ProjectSnapshot;

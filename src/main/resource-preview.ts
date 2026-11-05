@@ -9,7 +9,7 @@ import { readAnnotatedImage } from "./image-annotations.js";
 import { rasterDimensions } from "./raster-image.js";
 
 export class ResourcePreviewService {
-  private generation = 0;
+  private readonly generations = new Map<string, symbol>();
   constructor(
     private readonly store: ProjectStore,
     private readonly tools: Pick<VideoToolsStore, "requireReady">,
@@ -17,20 +17,24 @@ export class ResourcePreviewService {
   ) {}
 
   async get(referenceId: string, expectedVersion: string): Promise<ResourcePreview> {
-    const generation = ++this.generation;
     const context = this.store.getOpenProjectContext();
     if (context.version !== expectedVersion) throw new Error("The project changed. Refresh the resource preview.");
     await this.store.assertCurrentVersion(expectedVersion);
     const reference = context.project.references.find((item) => item.id === referenceId);
     if (!reference) throw new Error("The reference no longer exists.");
+    const generation = Symbol(referenceId);
+    this.generations.set(referenceId, generation);
     const result: ResourcePreview = { referenceId, projectVersion: expectedVersion, mode: "icon",
       ...(reference.preview ? { link: structuredClone(reference.preview) } : {}) };
     const check = () => {
-      if (generation !== this.generation || this.store.getOpenProjectContext().version !== expectedVersion) {
+      const current = this.store.getOpenProjectContext();
+      if (generation !== this.generations.get(referenceId) || current.filePath !== context.filePath ||
+          current.version !== expectedVersion) {
         throw new Error("The resource preview is no longer current.");
       }
     };
     try {
+      check();
       if (reference.kind === "screenshot") {
         const source = await readRetainedFile(context.filePath, reference.uri, 8 * 1024 * 1024);
         result.sourceSha256 = source.sha256;
@@ -86,12 +90,15 @@ export class ResourcePreviewService {
       }
       check();
       await this.store.assertCurrentVersion(expectedVersion);
+      check();
       return result;
     } catch (error) {
       check();
       return { referenceId, projectVersion: expectedVersion, mode: "icon",
         ...(reference.preview ? { link: structuredClone(reference.preview) } : {}),
         notice: error instanceof Error ? error.message : "The resource preview is unavailable." };
+    } finally {
+      if (this.generations.get(referenceId) === generation) this.generations.delete(referenceId);
     }
   }
 }

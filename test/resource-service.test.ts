@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -113,7 +113,7 @@ test("metadata request supplies exact UTF-8/URL/image payloads but never extract
       { type: "file", path: text }, { type: "file", path: docx }, { type: "file", path: video }
     ]);
     const before = await readFile(f.filePath);
-    const result = await f.service.enrich(batch.batchId, visionModel.id);
+    const result = await f.service.enrich(batch.batchId, visionModel.id, f.snapshot.version);
     assert.equal(f.calls.length, 1);
     assert.equal(result.fields.length, 5);
     assert.deepEqual(result.details?.resources.map((item) => item.availability),
@@ -136,14 +136,80 @@ test("metadata request supplies exact UTF-8/URL/image payloads but never extract
   } finally { await f.copilot.stop(); await f.directory.cleanup(); }
 });
 
+test("saved intake references remain bound to their committed revision for enrichment and retry", async () => {
+  const f = await fixture();
+  try {
+    const batch = await f.service.acquire(f.snapshot.version, [{ type: "url", value: "https://unfetched.test" }]);
+    const project = structuredClone(f.snapshot.project);
+    project.references.push(...batch.references);
+    const saved = await f.store.save(project, f.snapshot.version);
+    let attempts = 0;
+    f.respond(async (prompt) => {
+      if (attempts++ === 0) throw new Error("Temporary model failure.");
+      return {
+        resources: (JSON.parse(prompt) as { resources: Array<{ referenceId: string }> }).resources.map((item) =>
+          ({ referenceId: item.referenceId, title: "Generated title", notes: "Generated description" }))
+      };
+    });
+
+    const failed = await f.service.enrich(batch.batchId, visionModel.id, saved.version);
+    assert.deepEqual(failed.fields, []);
+    assert.equal(f.calls.length, 1);
+    const retried = await f.service.enrich(batch.batchId, visionModel.id, saved.version, true);
+    assert.equal(retried.fields.length, 1);
+    assert.equal(retried.fields[0]?.referenceId, batch.references[0]?.id);
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.store.getOpenProjectContext().version, saved.version);
+  } finally { await f.copilot.stop(); await f.directory.cleanup(); }
+});
+
+test("intake binding rejects unrelated project edits, reference additions, and changed retained file bytes", async () => {
+  const f = await fixture();
+  try {
+    const batch = await f.service.acquire(f.snapshot.version, [{ type: "url", value: "https://unfetched.test" }]);
+    const changedProject = structuredClone(f.snapshot.project);
+    changedProject.name = "Unrelated project edit";
+    changedProject.references.push(...batch.references);
+    const saved = await f.store.save(changedProject, f.snapshot.version);
+    const projectEditRejected = await f.service.enrich(batch.batchId, visionModel.id, saved.version);
+    assert.deepEqual(projectEditRejected.fields, []);
+    assert.match(projectEditRejected.notice, /project changed during resource intake/);
+    assert.equal(f.calls.length, 0);
+
+    const referenceBatch = await f.service.acquire(saved.version, [{ type: "url", value: "https://second.test" }]);
+    const withExtraReference = structuredClone(f.store.getOpenProjectContext().project);
+    withExtraReference.references.push(...referenceBatch.references,
+      { id: randomUUID(), kind: "webPage", uri: "https://unrelated.test" });
+    const referenceSaved = await f.store.save(withExtraReference, saved.version);
+    const referenceRejected = await f.service.enrich(referenceBatch.batchId, visionModel.id, referenceSaved.version);
+    assert.deepEqual(referenceRejected.fields, []);
+    assert.match(referenceRejected.notice, /project changed during resource intake/);
+    assert.equal(f.calls.length, 0);
+
+    const original = Buffer.from(new Resvg('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24"><rect width="32" height="24" fill="blue"/></svg>').render().asPng());
+    const replacement = Buffer.from(new Resvg('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24"><rect width="32" height="24" fill="red"/></svg>').render().asPng());
+    const imagePath = path.join(f.directory.path, "image.png");
+    await writeFile(imagePath, original);
+    const imageBatch = await f.service.acquire(referenceSaved.version, [{ type: "file", path: imagePath }]);
+    await writeFile(path.join(f.projectDirectory, ...imageBatch.references[0]!.uri.split("/")), replacement);
+    const withImage = structuredClone(f.store.getOpenProjectContext().project);
+    withImage.references.push(...imageBatch.references);
+    const imageSaved = await f.store.save(withImage, referenceSaved.version);
+    const changedFile = await f.service.enrich(imageBatch.batchId, visionModel.id, imageSaved.version);
+    assert.deepEqual(changedFile.fields, []);
+    assert.match(changedFile.notice, /Resource bytes changed after intake/);
+    assert.equal(f.calls.length, 0);
+  } finally { await f.copilot.stop(); await f.directory.cleanup(); }
+});
+
 test("saved OFF makes no automatic request, manual retry stays OFF, and OFF abandons in-flight results", async () => {
   const f = await fixture();
   try {
     const batch = await f.service.acquire(f.snapshot.version, [{ type: "url", value: "https://unfetched.test" }]);
     await f.settings.setAutoEnrichResources(f.filePath, false);
-    const off = await f.service.enrich(batch.batchId, visionModel.id);
+    const off = await f.service.enrich(batch.batchId, visionModel.id, f.snapshot.version);
     assert.equal(off.details, null); assert.equal(f.calls.length, 0);
-    const manual = await f.service.enrich(batch.batchId, visionModel.id, true, true);
+    const manual = await f.service.enrich(batch.batchId, visionModel.id, f.snapshot.version, true, true);
     assert.equal(manual.fields.length, 1);
     assert.equal((await f.settings.load(f.filePath)).autoEnrichResources, false);
     await f.settings.setAutoEnrichResources(f.filePath, true);
@@ -152,7 +218,7 @@ test("saved OFF makes no automatic request, manual retry stays OFF, and OFF aban
     const sent = new Promise<void>((resolve) => { started = resolve; });
     const wait = new Promise<void>((resolve) => { release = resolve; });
     f.respond(async () => { started(); await wait; return { resources: [{ referenceId: batch.references[0]!.id, title: "Late", notes: "Late" }] }; });
-    const pending = f.service.enrich(batch.batchId, visionModel.id, true);
+    const pending = f.service.enrich(batch.batchId, visionModel.id, f.snapshot.version, true);
     await sent;
     await f.settings.setAutoEnrichResources(f.filePath, false);
     release();
@@ -170,7 +236,7 @@ test("strict metadata mapping rejects missing, duplicate, unexpected, and mutati
     const item = { referenceId: batch.references[0]!.id, title: "Title", notes: "Description" };
     for (const resources of [[], [item, item], [{ ...item, referenceId: "unexpected" }], [{ ...item, uri: "https://changed.test" }]]) {
       f.respond(async () => ({ resources }));
-      const result = await f.service.enrich(batch.batchId, visionModel.id, true);
+      const result = await f.service.enrich(batch.batchId, visionModel.id, f.snapshot.version, true);
       assert.deepEqual(result.fields, []);
       assert.match(result.notice, /Imports retained/);
     }
@@ -187,11 +253,11 @@ test("cancelled and stale requests never return applicable fields", async () => 
     const sent = new Promise<void>((resolve) => { started = resolve; });
     const wait = new Promise<void>((resolve) => { release = resolve; });
     f.respond(async () => { started(); await wait; return { resources: [{ referenceId: batch.references[0]!.id, title: "Late", notes: "Late" }] }; });
-    const pending = f.service.enrich(batch.batchId, visionModel.id);
+    const pending = f.service.enrich(batch.batchId, visionModel.id, f.snapshot.version);
     await sent; await f.service.cancel(); release();
     assert.deepEqual((await pending).fields, []);
     await writeFile(f.filePath, `${await readFile(f.filePath, "utf8")}\n# External change\n`);
-    const stale = await f.service.enrich(batch.batchId, visionModel.id, true);
+    const stale = await f.service.enrich(batch.batchId, visionModel.id, f.snapshot.version, true);
     assert.deepEqual(stale.fields, []);
     assert.equal(f.calls.length, 1);
   } finally { await f.copilot.stop(); await f.directory.cleanup(); }
@@ -430,7 +496,7 @@ test("image limits, unverified models, and missing byte transport block without 
       "Keep the SDK-reported size value without inventing a byte unit or local size budget.");
     f.client.createSession = async () => ({ sendAndWait: async () => { throw new Error("Must not send without attachments"); }, disconnect: async () => {} });
     const batch = await f.service.acquire(f.snapshot.version, [{ type: "image", bytes: png }]);
-    const missing = await f.service.enrich(batch.batchId, visionModel.id);
+    const missing = await f.service.enrich(batch.batchId, visionModel.id, f.snapshot.version);
     assert.deepEqual(missing.fields, []);
     assert.match(missing.notice, /no verified attachment route/);
     assert.equal(f.calls.length, 0);
@@ -450,7 +516,7 @@ test("OFF during SDK session preparation stops an unsent automatic request", asy
       await f.settings.setAutoEnrichResources(f.filePath, false);
       return createSession(config);
     };
-    const result = await f.service.enrich(batch.batchId, visionModel.id);
+    const result = await f.service.enrich(batch.batchId, visionModel.id, f.snapshot.version);
     assert.deepEqual(result.fields, []);
     assert.match(result.notice, /stopped before Send/);
     assert.equal(f.calls.length, 0);

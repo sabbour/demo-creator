@@ -62,12 +62,14 @@ test("real preload maps Copilot IPC errors and forwards the description-only dra
   assert.deepEqual(calls.pop(), [resourcePreviewChannels.annotationsStage, "reference", "version", "source", []]);
   await api.reviewImageAnnotations("reference", "version", "revision", "rendered");
   assert.deepEqual(calls.pop(), [resourcePreviewChannels.annotationsReview, "reference", "version", "revision", "rendered"]);
+  await api.enrichResources("batch", "gpt-6.1-sol", "a".repeat(64), true);
+  assert.deepEqual(calls.pop(), ["resource:enrich", "batch", "gpt-6.1-sol", "a".repeat(64), true]);
   const operations = [
     () => api.generateDraft("auto"),
     () => api.generateDescriptionDraft("edition-1", "auto", "version"),
     () => api.sendChatRequest("message", "edition-1", "auto"),
     () => api.sendChatBatchRequest("message", ["edition-1"], "auto", "version"),
-    () => api.enrichResources("batch", "auto")
+    () => api.enrichResources("batch", "auto", "version")
   ];
   failure = new Error("Error invoking remote method 'copilot:generate': Error: Execution failed: 400 The requested model is not supported. Request ID: private-id");
   for (const operation of operations) {

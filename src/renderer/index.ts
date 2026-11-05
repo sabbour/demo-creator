@@ -5180,7 +5180,7 @@ async function enrichResourceBatch(retry: boolean): Promise<void> {
   render();
   lockWorkspace();
   try {
-    const result = await window.demoCreator.enrichResources(batch.batchId, selectedModelId, retry);
+    const result = await window.demoCreator.enrichResources(batch.batchId, selectedModelId, version, retry);
     resourceDetails = result.details;
     if (filePath !== activeProjectFilePath) return;
     if (applyResourceMetadata(project.references, batch.references, result.fields)) changed();

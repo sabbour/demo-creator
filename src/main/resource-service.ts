@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import path from "node:path";
-import type { DemoReference } from "../shared/model.js";
+import type { DemoProject, DemoReference } from "../shared/model.js";
 import type { ResourceBatch, ResourceBlob, ResourceEnrichment, ResourcePayload } from "../shared/resources.js";
 import type { ResourceRequestDetails } from "../shared/resources.js";
 import { docxMimeType } from "../shared/resources.js";
@@ -88,7 +88,10 @@ export async function prepareResourceContent(
 interface PendingBatch {
   filePath: string;
   version: string;
+  project: DemoProject;
   references: DemoReference[];
+  content: Awaited<ReturnType<typeof prepareResourceContent>>;
+  revisionBound: boolean;
   automaticAttempted: boolean;
 }
 
@@ -150,11 +153,14 @@ export class ResourceService {
           } finally { clearTimeout(timer); this.previewAbort = undefined; }
         }
         if (generation !== this.generation) throw new Error("Resource intake was cancelled. Retained files were kept for recovery.");
+        const content = await prepareResourceContent(context.filePath, references, "metadata",
+          () => { if (generation !== this.generation) throw new Error("Resource intake was cancelled."); });
         await this.store.assertCurrentVersion(expectedVersion);
         const batchId = randomUUID();
         this.batches.clear();
         this.batches.set(batchId, { filePath: context.filePath, version: context.version,
-          references: structuredClone(references), automaticAttempted: false });
+          project: structuredClone(context.project), references: structuredClone(references), content,
+          revisionBound: false, automaticAttempted: false });
         return { batchId, references, failures: result.failures, ...(notice ? { notice } : {}) };
       });
     } finally { this.busy = false; }
@@ -184,7 +190,8 @@ export class ResourceService {
     } finally { this.busy = false; this.previewAbort = undefined; }
   }
 
-  async enrich(batchId: string, modelId: string, retry = false, confirmedManual = false): Promise<ResourceEnrichment> {
+  async enrich(batchId: string, modelId: string, expectedVersion: string, retry = false,
+    confirmedManual = false): Promise<ResourceEnrichment> {
     if (this.busy) throw new Error("Wait for the current resource operation to finish.");
     const batch = this.batches.get(batchId);
     if (!batch || (!retry && batch.automaticAttempted)) throw new Error("This resource batch is no longer available for automatic sending.");
@@ -193,6 +200,7 @@ export class ResourceService {
     const generation = this.generation;
     let details: ResourceRequestDetails | null = null;
     try {
+      await this.bindCommittedRevision(batch, expectedVersion);
       await this.assertCurrent(batch);
       const policy = await this.settings.load(batch.filePath);
       const automatic = policy.autoEnrichResources && !policy.suspendAutomaticEnrichment;
@@ -206,6 +214,9 @@ export class ResourceService {
         if (generation !== this.generation) throw new Error("Resource processing was cancelled.");
       };
       const prepared = await prepareResourceContent(batch.filePath, batch.references, "metadata", checkCancelled);
+      if (JSON.stringify(prepared) !== JSON.stringify(batch.content)) {
+        throw new Error("Resource bytes changed after intake. Import the changed files again.");
+      }
       this.copilot.assertImageAttachments(modelId, prepared.attachments);
       const prompt = JSON.stringify({ resources: prepared.resources });
       details = { purpose: "resource-metadata" as const, modelId, prompt,
@@ -243,6 +254,35 @@ export class ResourceService {
     } catch (error) {
       return { details, fields: [], notice: `Imports retained. Enrichment did not complete: ${error instanceof Error ? error.message : String(error)} Use Retry to send again.` };
     } finally { this.busy = false; }
+  }
+
+  private async bindCommittedRevision(batch: PendingBatch, expectedVersion: string): Promise<void> {
+    await this.store.withProjectWriteLock(async () => {
+      const context = this.store.getOpenProjectContext();
+      if (context.filePath !== batch.filePath || context.version !== expectedVersion) {
+        throw new Error("The project changed. This resource request is no longer current.");
+      }
+      if (batch.revisionBound) {
+        if (batch.version !== expectedVersion) {
+          throw new Error("The project changed. This resource request is no longer current.");
+        }
+      } else if (expectedVersion === batch.version) {
+        if (JSON.stringify(context.project) !== JSON.stringify(batch.project)) {
+          throw new Error("The project changed during resource intake. Import the resources again.");
+        }
+      } else {
+        const committed = structuredClone(batch.project);
+        committed.references.push(...structuredClone(batch.references));
+        if (JSON.stringify(context.project) !== JSON.stringify(committed)) {
+          throw new Error("The project changed during resource intake. Import the resources again.");
+        }
+      }
+      await this.store.assertCurrentVersion(expectedVersion);
+      if (!batch.revisionBound && expectedVersion !== batch.version) {
+        batch.version = expectedVersion;
+        batch.revisionBound = true;
+      }
+    });
   }
 
   private async assertCurrent(batch: PendingBatch): Promise<void> {

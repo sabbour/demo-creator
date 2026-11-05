@@ -44,6 +44,80 @@ test("local image and retained thumbnail previews use verified local bytes and r
   } finally { await directory.cleanup(); }
 });
 
+test("different video references preview concurrently and a same-version project switch makes work stale", async () => {
+  const directory = await makeTestDirectory();
+  const other = await makeTestDirectory();
+  try {
+    await mkdir(path.join(directory.path, "references"));
+    const source = Buffer.alloc(20); source.write("ftyp", 4);
+    await writeFile(path.join(directory.path, "references", "clip.mp4"), source);
+    const firstId = randomUUID(), secondId = randomUUID();
+    const project = sampleProject();
+    project.references = [
+      { id: firstId, kind: "walkthroughVideo", uri: "references/clip.mp4" },
+      { id: secondId, kind: "walkthroughVideo", uri: "references/clip.mp4" }
+    ];
+    const store = new ProjectStore(), created = await store.create(directory.path, project);
+    const tools = path.join(directory.path, "Selected Tools");
+    await mkdir(tools);
+    for (const name of ["ffmpeg.exe", "ffprobe.exe"]) await writeFile(path.join(tools, name), name);
+    const settings = new VideoToolsStore(path.join(directory.path, "profile"),
+      async (executable) => Buffer.from(`${path.basename(executable, ".exe")} version fixture`));
+    assert.equal((await settings.select(path.join(tools, "ffmpeg.exe"))).state, "ready");
+
+    let release!: () => void;
+    let gate = new Promise<void>((resolve) => { release = resolve; });
+    let firstProbeStarted!: () => void;
+    let bothProbesStarted!: () => void;
+    let thirdProbeStarted!: () => void;
+    const firstProbe = new Promise<void>((resolve) => { firstProbeStarted = resolve; });
+    const bothProbes = new Promise<void>((resolve) => { bothProbesStarted = resolve; });
+    const thirdProbe = new Promise<void>((resolve) => { thirdProbeStarted = resolve; });
+    let probes = 0;
+    const runner: VideoRunner = async (executable, _args, options) => {
+      if (executable.endsWith("ffprobe.exe")) {
+        probes++;
+        if (probes === 1) firstProbeStarted();
+        if (probes === 2) bothProbesStarted();
+        if (probes === 3) thirdProbeStarted();
+        const currentGate = gate;
+        await currentGate;
+        return Buffer.from(JSON.stringify({
+          format: { duration: "1" },
+          streams: [{ codec_type: "video", codec_name: "h264", width: 32, height: 24, avg_frame_rate: "30/1" }]
+        }));
+      }
+      options.checkCancelled();
+      return png;
+    };
+    const previews = new ResourcePreviewService(store, settings, runner);
+    const first = previews.get(firstId, created.snapshot.version);
+    await firstProbe;
+    const second = previews.get(secondId, created.snapshot.version);
+    await bothProbes;
+    release();
+    const results = await Promise.allSettled([first, second]);
+    assert.deepEqual(results.map((result) => result.status), ["fulfilled", "fulfilled"]);
+    if (results[0]?.status !== "fulfilled" || results[1]?.status !== "fulfilled") {
+      throw new Error("Both independent reference previews must complete.");
+    }
+    assert.equal(results[0].value.referenceId, firstId);
+    assert.equal(results[0].value.mode, "video-poster");
+    assert.equal(results[1].value.referenceId, secondId);
+    assert.equal(results[1].value.mode, "video-poster");
+
+    gate = new Promise<void>((resolve) => { release = resolve; });
+    const stale = previews.get(firstId, created.snapshot.version);
+    await thirdProbe;
+    await mkdir(path.join(other.path, "references"));
+    await writeFile(path.join(other.path, "references", "clip.mp4"), source);
+    const switched = await store.create(other.path, project);
+    assert.equal(switched.snapshot.version, created.snapshot.version);
+    release();
+    await assert.rejects(stale, /no longer current/);
+  } finally { await other.cleanup(); await directory.cleanup(); }
+});
+
 test("video poster uses only verified configured tools, fixed bounded commands, and exact unchanged source", async () => {
   const directory = await makeTestDirectory();
   try {

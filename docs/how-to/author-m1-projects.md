@@ -19,8 +19,9 @@ describe playback, Pack Builder, live capture, or publishing.
   fallback.
 - Choose a project folder where you can create `demo.yaml` and a `references`
   folder. The app does not overwrite an existing `demo.yaml`.
-- The app copies imported media into the project. It does not fetch link
-  content.
+- The app copies imported media into the project. For HTTP(S) links, it reads
+  only safe public metadata and an optional thumbnail when you add the link. It
+  does not read full page content.
 
 ## Start the app and create a project
 
@@ -34,16 +35,17 @@ describe playback, Pack Builder, live capture, or publishing.
 
 2. Use the custom title bar to minimize, maximize, restore, or close the
    window. It shows Demo Creator branding and the open project name. Use the
-   workspace command area below it for **New project**, **Open**, and
-   **Save**. The app checks your stored Copilot sign-in and available models
-   each time it starts. While it checks, the Copilot icon shows a sync badge.
-   A green checkmark-circle means Copilot is ready. A yellow warning triangle
-   means there is an issue. Select the icon in the Chat header to open
-   **Settings** and read the full status. Select **Check Copilot** there to
-   retry or refresh. The check sends no project content. Settings is available
-   before and after you open a project. If Copilot blocks generation, the
-   edition also shows the reason beside **Generate draft**. Save state and
-   other operation status and errors appear in the workspace command area.
+   workspace command area below it for **New project** and **Open**. Project
+   edits save automatically. The command area shows the save state and any
+   operation status or error. The app checks your stored Copilot sign-in and
+   available models each time it starts. While it checks, the Copilot icon
+   shows a sync badge. A green checkmark-circle means Copilot is ready. A
+   yellow warning triangle means there is an issue. Select the icon in the
+   Chat header to open **Settings** and read the full status. Select
+   **Check Copilot** there to retry or refresh. The check sends no project
+   content. Settings is available before and after you open a project. If
+   Copilot blocks generation, the edition also shows the reason beside
+   **Generate draft**.
    The blank title-bar area is intended for dragging, and the native frame
    supports resizing. Direct Windows acceptance for dragging, Snap Layout
    hover, and title-bar double-click is pending.
@@ -65,9 +67,9 @@ describe playback, Pack Builder, live capture, or publishing.
 5. Choose an existing folder for the project. The app creates and saves
    `demo.yaml` in that folder.
 
-6. Select **Save** in the workspace command area after you edit project
-   details or the story plan. If another app changes `demo.yaml`, reload the
-   project before you save again.
+6. Edit project details or the story plan. The app saves those changes
+   automatically. Wait for the save state to show that the project is saved.
+   If another app changes `demo.yaml`, reload the project before you continue.
 
 ## Find a recent project
 
@@ -92,20 +94,28 @@ describe playback, Pack Builder, live capture, or publishing.
 
 1. Select **References** in the project navigation.
 
-2. Select **Add link** for an HTTP or HTTPS web page or Figma link. Enter a
-   valid URL before you add it.
+2. Enter an HTTP or HTTPS URL in **Add a file or link**, then select **Add**.
+   You can also paste a URL, image, or text, drop files on the input, or select
+   **Browse** to choose files.
 
-3. Select **Add screenshot** for a PNG, JPEG, WebP, or SVG image. Select
-   **Add walkthrough video** for an MP4 or WebM file. The app copies the file
-   into the project and assigns it a new filename.
+3. Supported files include PNG, JPEG, WebP, SVG, MP4, WebM, Markdown (`.md` or
+   `.markdown`), plain text (`.txt`), and Word (`.docx`). The app copies each
+   file into the project and assigns it a new filename. `.doc` is not
+   supported.
 
-4. Select **Edit** to change a reference title, notes, or link. To remove a
-   reference, first unlink it from every edition. Then remove it and save the
-   project. The app removes copied media only after the YAML change saves.
+4. The app saves imported references automatically before automatic
+   enrichment starts. If automatic enrichment is off or suspended, no model
+   request runs. Select **Generate reference details** to start a one-time
+   request; confirm the send when prompted.
 
-5. Select **Preview** to view saved local media. The app converts SVG to an
+5. Select **Edit** to change a reference title, notes, or link. To remove a
+   reference, first unlink it from every edition. Then select **Remove**.
+   Removal saves automatically. The app removes copied media only after the
+   YAML change saves.
+
+6. Select **Preview** to view saved local media. The app converts SVG to an
    inert PNG for preview. Select **Open link** to open a saved link in your
-   browser.
+   browser. The app does not read authenticated page content.
 
 ## Plan an edition
 
@@ -121,15 +131,16 @@ describe playback, Pack Builder, live capture, or publishing.
 4. Use the up and down buttons to change cue and action order. Remove a cue or
    action when it is no longer needed.
 
-5. Save your edits. Review the saved plan, then select **Mark reviewed**.
-   The plan needs at least one cue, narration for every cue, and a summary for
-   each action. Editing a cue, action, or reference link returns the edition
-   to Draft.
+5. The app saves your edits automatically. Wait for the save state to show
+   that the project is saved. Then select **Mark reviewed**. The plan needs at
+   least one cue, narration for every cue, and a summary for each action.
+   Editing a cue, action, or reference link returns the edition to Draft.
 
 ## Generate and accept a draft
 
-1. Save the project description. A draft request uses only that saved
-   description, fixed app instructions, and the M1 output schema.
+1. Wait for the project description to save. The app saves edits automatically.
+   A draft request uses only that saved description, fixed app instructions,
+   and the M1 output schema.
 
 2. Wait for the startup Copilot check to finish. If the Chat header shows a
    yellow warning triangle, open **Settings** and select **Check Copilot** to
@@ -154,26 +165,35 @@ describe playback, Pack Builder, live capture, or publishing.
    details, references, or an edition. Both paths use the same editor. A chat
    link can also select a cue or action.
 
-2. In the chat panel, select an edition and a model. Enter a request, then
-   select **Review message**.
+2. In the chat panel, select an edition and a model. Enter a request. To add
+   reference context, use **Choose context and draft actions**, then select
+   **Mention an edition or reference…**. You can also select
+   **Include content in chat Send** on a reference row.
 
-3. Read the prompt preview before you send it. It shows the exact message and
-   the saved story for the selected edition, plus the edition and model names.
-   The only project-specific input is the previewed
-   `{ "message": "...", "story": ... }` object. The preview also shows the
-   fixed app instructions and response schema. The app does not add other
-   editions, references, media, or canvas state. If the message or story
-   already contains a URL or path, the app sends that text as shown. It does
-   not open links or fetch files.
+3. Check the composer context before you send. It shows the selected edition
+   and any selected References, plus whether each Reference contributes saved
+   notes, retained file content, or its exact saved URL. The request also
+   includes the saved story for each selected edition. A Reference mention adds
+   context only. It does not change edition links. Unselected references,
+   other editions, and canvas state are not added. The app does not fetch a
+   page when you send a link. A URL or path already in your message or story
+   is sent as text; the app does not open it.
 
-4. Select **Send this message and story** only when you agree to send the
-   displayed prompt. Each request needs its own consent. If you change the
-   message, edition, or model, review the new preview before you send it.
+   Chat cannot send retained video content. Use saved video notes instead.
+   Chat can send retained `.docx` content only with `gpt-6.1-sol`. If that
+   model is not available, remove the `.docx` content selection or use saved
+   notes.
+
+4. Select **Send** to send the request and context shown above to the selected
+   model. This starts the request immediately; no additional confirmation
+   appears. After the response, expand **Request details** to inspect the exact
+   prompt, instructions, response schema, and any supplied reference content.
+   These details do not apply the proposed changes.
 
 5. Review the proposed changes in the chat panel. Use a cue or action link to
-   open that item in the shared editor. Select **Discard proposal** to leave
-   the saved story unchanged. Select **Apply changes** to save the reviewed
-   story to `demo.yaml`; the edition returns to Draft.
+   open that item in the shared editor. Select **Discard** to leave the saved
+   story unchanged. Select **Apply changes** to save the reviewed story to
+   `demo.yaml`; the edition returns to Draft.
 
 6. Select **Undo changes** to undo the last applied story change. Undo is
    available only while the saved project has not changed. A later project
@@ -219,9 +239,9 @@ confirm dragging, Snap Layout hover, title-bar double-click, and **Alt+F4**.
   canvas metadata is pending, cancel any close prompt first. Reload preserves
   the external project file and recovers the local chat and canvas state.
 - **The project cannot save:** Read the validation message. Fix the project
-  data or media file it names, then save again.
+  data or media file it names, then wait for the app to save again.
 - **A reference cannot be removed:** Unlink it from every edition, then
-  remove and save it.
+  remove it. Removal saves automatically.
 - **Copilot is not ready:** Select the Copilot icon in the Chat header to open
   **Settings**. Read the connection status and select **Check Copilot** to
   retry. If generation is blocked, the edition shows the reason beside
@@ -232,8 +252,8 @@ confirm dragging, Snap Layout hover, title-bar double-click, and **Alt+F4**.
   authoring manually or try again after the reported connection or model issue
   is resolved.
 - **A chat proposal is stale or invalid:** The app rejects the proposal and
-  keeps the saved story. Reload the project if another app changed `demo.yaml`,
-  then review a new prompt before you send another request.
+  keeps the saved story. Reload the project if another app changed `demo.yaml`.
+  Select the current edition and References, then send a new request.
 - **Chat or canvas state does not save:** If the app says the project saved but
   chat state did not, the story is already in `demo.yaml`. Select **Retry
   saving chat and canvas state**. This saves local history and canvas context;
