@@ -9,6 +9,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const smokeRunId = `${process.pid}-${Date.now()}`;
 const themeOnly = process.argv.includes("--theme-only");
 const c2VisualOnly = process.argv.includes("--c2-visual-only");
+const c4LifecycleOnly = process.argv.includes("--c4-lifecycle-only");
 const workspace = path.join(root, "test", `.electron-smoke-workspace-${smokeRunId}`);
 const artifactsDirectory = path.join(root, "test", "artifacts", `smoke-${smokeRunId}`);
 if (c2VisualOnly) {
@@ -163,6 +164,7 @@ Object.assign(environment, {
   DEMO_CREATOR_SMOKE_EXTERNAL_SVG_PATH: externalSvgPath,
   DEMO_CREATOR_SMOKE_USER_DATA: userDataDirectory,
   DEMO_CREATOR_SMOKE_C2_VISUAL_ONLY: c2VisualOnly ? "true" : "false",
+  DEMO_CREATOR_SMOKE_C4_ONLY: c4LifecycleOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_RECENT_A: recentProjectAPath,
   DEMO_CREATOR_SMOKE_RECENT_B: recentProjectBPath,
   DEMO_CREATOR_SMOKE_RECENT_MISSING: recentMissingPath,

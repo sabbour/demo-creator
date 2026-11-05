@@ -343,6 +343,10 @@ export async function runElectronSmoke(
     'document.querySelector("#copilot-status")?.textContent === "No stored Copilot sign-in is available. You can still edit and save projects."',
     "automatic Copilot check"
   );
+  if (process.env.DEMO_CREATOR_SMOKE_C4_ONLY === "true") {
+    await runProjectLifecycleSmoke(window, recentProjectPaths);
+    return;
+  }
   assert.deepEqual(await evaluate(window, `
     const button = document.querySelector("#settings-button");
     button.focus();
@@ -374,6 +378,11 @@ export async function runElectronSmoke(
   `, "visible Fluent Settings dialog");
   await waitFor(window, 'document.activeElement?.id === "close-settings"',
     "Settings initial focus");
+  await evaluate(window, `
+    document.querySelector("#check-copilot-button").scrollIntoView({ block: "center" });
+    return true;
+  `);
+  await delay(50);
   assert.deepEqual(await evaluate(window, `
     const dialog = document.querySelector("#settings-dialog");
     const button = document.querySelector("#check-copilot-button");
@@ -436,6 +445,23 @@ export async function runElectronSmoke(
   window.webContents.sendInputEvent({ type: "keyUp", keyCode: "TAB" });
   await waitFor(window, 'document.activeElement?.id === "settings-search"',
     "Settings search Tab focus");
+  window.webContents.sendInputEvent({ type: "keyDown", keyCode: "TAB" });
+  window.webContents.sendInputEvent({ type: "keyUp", keyCode: "TAB" });
+  await waitFor(window, 'document.activeElement?.id === "settings-category-copilot"',
+    "Copilot category Tab focus");
+  const projectSettingsCount = await evaluate<number>(
+    window,
+    `return document.querySelectorAll("#settings-project-list button").length;`
+  );
+  for (let index = 0; index < projectSettingsCount; index += 1) {
+    window.webContents.sendInputEvent({ type: "keyDown", keyCode: "TAB" });
+    window.webContents.sendInputEvent({ type: "keyUp", keyCode: "TAB" });
+    await waitFor(
+      window,
+      `document.activeElement === document.querySelectorAll("#settings-project-list button")[${index}]`,
+      `Project settings row ${index + 1} Tab focus`
+    );
+  }
   window.webContents.sendInputEvent({ type: "keyDown", keyCode: "TAB" });
   window.webContents.sendInputEvent({ type: "keyUp", keyCode: "TAB" });
   await waitFor(window, `
@@ -4652,6 +4678,178 @@ async function captureResponsiveChatCanvases(
     window.setContentSize(savedWidth, savedHeight);
     await delay(120);
   }
+}
+
+async function runProjectLifecycleSmoke(
+  window: BrowserWindow,
+  recentProjectPaths: { first: string; second: string; missing: string }
+): Promise<void> {
+  const recentABytes = await readFile(recentProjectPaths.first);
+  await clickSelector(window, 'button[aria-label="Remove Recent B from recent projects"]');
+  await waitFor(window, `
+    ![...document.querySelectorAll(".recent-project-row")]
+      .some((row) => row.querySelector(".recent-project-name")?.textContent === "Recent B")
+  `, "Remove from recent projects");
+  await access(recentProjectPaths.second);
+  assert.equal((await window.webContents.executeJavaScript(
+    "window.demoCreator.getRecentProjects()"
+  ) as { entries: Array<{ projectFilePath: string }> }).entries.some(
+    (entry) => entry.projectFilePath === recentProjectPaths.second
+  ), false, "Removing a recent entry must not delete its project files.");
+
+  await clickSelector(window, "#settings-button");
+  await waitFor(window, 'document.querySelector("#settings-dialog")?.open', "project settings");
+  await clickSelector(window, 'button[aria-label="Settings for Recent A"]');
+  await waitFor(window, 'document.querySelector("#project-enrichment-toggle")', "inactive project settings");
+  await setInput(window, "#settings-search", 0, "delete");
+  assert.deepEqual(await evaluate(window, `return {
+    projects: !document.querySelector("#settings-project-results")?.hidden,
+    noResults: document.querySelector("#settings-search-no-results")?.hidden
+  };`), { projects: true, noResults: true }, "Project settings search must expose lifecycle controls.");
+  await setInput(window, "#settings-search", 0, "");
+  await clickSelector(window, "#close-settings");
+
+  await clickSelector(window, "#open-project-button");
+  await waitFor(window, 'document.querySelector("#project-label")?.textContent === "Recent A"', "open legacy project");
+  await clickSelector(window, "#settings-button");
+  await waitFor(window, 'document.querySelector("#settings-dialog")?.open', "active project settings dialog");
+  await waitFor(window, 'document.querySelector("#project-enrichment-toggle")', "active project settings");
+  await clickSelector(window, "#project-enrichment-toggle");
+  await waitFor(window, `
+    document.querySelector("#project-enrichment-status")?.textContent === "Saved: Off."
+  `, "saved project enrichment setting");
+  await clickSelector(window, "#settings-delete-project");
+  await waitFor(window, 'document.querySelector("#project-delete-dialog")?.open', "legacy project lifecycle dialog");
+  assert.deepEqual(await evaluate(window, `return {
+    description: document.querySelector("#project-delete-description")?.textContent,
+    copyVisible: !document.querySelector("#project-delete-copy")?.hidden
+  };`), {
+    description: "This project cannot be deleted from its current location. The source files will stay unchanged.",
+    copyVisible: true
+  }, "A shared project must offer copy migration instead of folder Delete.");
+  await clickSelector(window, "#project-delete-copy");
+  await waitFor(window, 'document.querySelector("#project-migration-complete-dialog")?.open',
+    "migration completion dialog");
+  assert.deepEqual(await readFile(recentProjectPaths.first), recentABytes,
+    "Copy migration must leave the source project bytes unchanged.");
+  const recentAfterMigration = await evaluate<{ entries: Array<{ name: string; projectFilePath: string }> }>(
+    window,
+    "return window.demoCreator.getRecentProjects();"
+  );
+  const migrated = recentAfterMigration.entries.find((entry) =>
+    entry.name === "Recent A" && entry.projectFilePath !== recentProjectPaths.first
+  );
+  assert.ok(migrated, "The created copy must be added to recent projects.");
+  await access(path.join(path.dirname(migrated.projectFilePath), ".demo-creator-owner.json"));
+  await clickSelector(window, "#open-migrated-project");
+  await waitFor(window, 'document.querySelector("#project-label")?.textContent === "Recent A"',
+    "open migrated project");
+  await clickSelector(window, "#close-settings");
+  await clickSelector(window, "#nav-project");
+  await setInput(window, ".form-stack input", 0, "Unsaved project name");
+  await clickSelector(window, "#settings-button");
+  await waitFor(window, 'document.querySelector("#settings-delete-project")', "delete action for migrated project");
+  await clickSelector(window, "#settings-delete-project");
+  await waitFor(window, 'document.querySelector("#project-delete-dialog")?.open', "dirty Delete choices");
+  assert.deepEqual(await evaluate(window, `return {
+    save: document.querySelector("#project-delete-save")?.textContent,
+    discard: document.querySelector("#project-delete-discard")?.textContent,
+    cancel: document.querySelector("#project-delete-cancel")?.textContent
+  };`), {
+    save: "Save and delete",
+    discard: "Discard changes and delete",
+    cancel: "Cancel"
+  }, "Dirty Delete must offer Save, Discard, and Cancel.");
+  await clickSelector(window, "#project-delete-cancel");
+  assert.equal(await evaluate(window, `return document.querySelector("#save-state")?.textContent;`),
+    "Unsaved changes", "Cancel must preserve unsaved edits.");
+  await clickSelector(window, "#settings-delete-project");
+  await waitFor(window, 'document.querySelector("#project-delete-dialog")?.open', "retry dirty Delete choices");
+  await clickSelector(window, "#project-delete-discard");
+  await waitFor(window, `document.querySelector("#project-delete-dialog")?.open &&
+    document.querySelector("#project-delete-error")?.textContent.includes("Injected Recycle Bin failure.")`,
+    "visible Recycle Bin failure");
+  await access(migrated.projectFilePath);
+  assert.equal((await readProject(migrated.projectFilePath)).name, "Recent A",
+    "Discarding unsaved changes must not save them when trash fails.");
+  await clickSelector(window, "#project-delete-copy");
+  await waitFor(window, `document.querySelector("#project-delete-dialog")?.open &&
+    document.querySelector("#project-delete-discard")?.textContent === "Discard changes and delete"`,
+    "retry Delete choices");
+  await clickSelector(window, "#project-delete-discard");
+  await waitFor(window, 'document.querySelector("#project-label")?.textContent === "No project open"',
+    "successful Recycle Bin move");
+  await assert.rejects(() => access(migrated.projectFilePath),
+    "A confirmed Delete must move the owned copy to the fake Recycle Bin.");
+  assert.deepEqual(await readFile(recentProjectPaths.first), recentABytes,
+    "Deleting the copy must not change the original source.");
+  await clickSelector(window, "#close-settings");
+
+  await clickSelector(window, "#new-project-button");
+  await setInput(window, "#new-project-name", 0, "Save and delete project");
+  await setInput(window, "#new-project-description", 0, "Project lifecycle smoke fixture.");
+  await clickSelector(window, '#new-project-form button[type="submit"]');
+  await waitFor(window, 'document.querySelector("#project-label")?.textContent === "Save and delete project"',
+    "create an owned project");
+  await clickSelector(window, "#add-edition-nav");
+  await waitFor(window, 'document.querySelector("#edition-title")', "second edition");
+  await save(window);
+  await clickSelector(window, "#settings-button");
+  await waitFor(window, 'document.querySelector(".settings-default-choice")', "default edition choices");
+  await clickButton(window, "Make Edition 2 the default");
+  await clickSelector(window, "#close-settings");
+  await save(window);
+  const createdEntries = await evaluate<{ entries: Array<{ name: string; projectFilePath: string }> }>(
+    window,
+    "return window.demoCreator.getRecentProjects();"
+  );
+  const ownedProject = createdEntries.entries.find((entry) => entry.name === "Save and delete project");
+  assert.ok(ownedProject);
+  const projectBeforeRemoval = await readProject(ownedProject.projectFilePath);
+  const defaultEdition = projectBeforeRemoval.editions.find(
+    (edition) => edition.id === projectBeforeRemoval.defaultEditionId
+  );
+  assert.equal(defaultEdition?.name, "Edition 2", "The chosen default edition must be saved.");
+  await clickSelector(window, `#nav-edition-${projectBeforeRemoval.defaultEditionId}`);
+  await clickButton(window, "Remove edition");
+  await waitFor(window, 'document.querySelector("#default-edition-delete-dialog")?.open',
+    "default edition removal choices");
+  await clickButton(window, "Remove edition and make Default the default");
+  await save(window);
+  const projectAfterRemoval = await readProject(ownedProject.projectFilePath);
+  assert.equal(
+    projectAfterRemoval.editions.find((edition) => edition.id === projectAfterRemoval.defaultEditionId)?.name,
+    "Default",
+    "Removing a default edition must set the chosen replacement."
+  );
+  await clickSelector(window, "#nav-project");
+  await setInput(window, ".form-stack input", 0, "Renamed project");
+  await save(window);
+  const renamedEntries = await evaluate<{ entries: Array<{ name: string; projectFilePath: string }> }>(
+    window,
+    "return window.demoCreator.getRecentProjects();"
+  );
+  assert.deepEqual(
+    renamedEntries.entries.map((entry) => entry.projectFilePath),
+    createdEntries.entries.map((entry) => entry.projectFilePath),
+    "Saving a rename must not reorder or re-add the recent-project entry."
+  );
+  assert.equal(
+    renamedEntries.entries.find((entry) => entry.projectFilePath === ownedProject.projectFilePath)?.name,
+    "Renamed project",
+    "Saving a rename must update the existing recent-project label."
+  );
+  await setInput(window, ".form-stack input", 0, "Saved before delete");
+  await clickSelector(window, "#settings-button");
+  await clickSelector(window, "#settings-delete-project");
+  await waitFor(window, 'document.querySelector("#project-delete-save")?.textContent === "Save and delete"',
+    "Save and Delete choice");
+  await clickSelector(window, "#project-delete-save");
+  await waitFor(window, 'document.querySelector("#project-label")?.textContent === "No project open"',
+    "Save and Delete completion");
+  await assert.rejects(() => access(ownedProject.projectFilePath),
+    "Save and Delete must save, then move the owned folder to the fake Recycle Bin.");
+  console.log("[electron-smoke] verified project settings search, list-only removal, saved policy, copy migration, dirty Save/Discard/Cancel, default edition changes/removal, trash failure recovery, and owned Delete");
 }
 
 async function waitFor(window: BrowserWindow, condition: string, label: string): Promise<void> {

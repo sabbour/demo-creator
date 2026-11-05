@@ -119,6 +119,7 @@ async function createHarness(
     const catalog = await recentProjects.remember(snapshot.project.name, filePath);
     return {
       snapshot,
+      projectFilePath: filePath,
       warnings: catalog.error ? ["The project opened, but the recent projects list was not saved."] : []
     };
   };

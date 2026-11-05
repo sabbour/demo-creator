@@ -48,6 +48,10 @@ import {
 } from "../shared/model.js";
 import type {
   ProjectDeletePlan,
+  ProjectDeleteResult,
+  PrepareProjectDeleteResult,
+  ProjectMigrationResult,
+  PrepareProjectMigrationResult,
   ProjectSettingsState
 } from "../shared/project-ipc.js";
 import { validateReviewedPlan } from "../shared/validation.js";
@@ -412,11 +416,17 @@ const projectDeleteDialog = mustGet<FluentDialogElement>("#project-delete-dialog
 const projectDeleteDescription = mustGet<HTMLElement>("#project-delete-description");
 const projectDeleteDetails = mustGet<HTMLElement>("#project-delete-details");
 const projectDeleteError = mustGet<HTMLElement>("#project-delete-error");
+const projectDeleteCancel = mustGet<HTMLButtonElement>("#project-delete-cancel");
+const projectDeleteCopy = mustGet<HTMLButtonElement>("#project-delete-copy");
+const projectDeleteDiscard = mustGet<HTMLButtonElement>("#project-delete-discard");
+const projectDeleteSave = mustGet<HTMLButtonElement>("#project-delete-save");
 const defaultEditionDeleteDialog = mustGet<FluentDialogElement>("#default-edition-delete-dialog");
 const defaultEditionDeleteDescription = mustGet<HTMLElement>("#default-edition-delete-description");
 const defaultEditionDeleteOptions = mustGet<HTMLElement>("#default-edition-delete-options");
 const migrationCompleteDialog = mustGet<FluentDialogElement>("#project-migration-complete-dialog");
 const migrationCompleteDescription = mustGet<HTMLElement>("#project-migration-complete-description");
+const migrationCompleteCancel = mustGet<HTMLButtonElement>("#stay-on-source-project");
+const migrationCompleteOpen = mustGet<HTMLButtonElement>("#open-migrated-project");
 const closeDialog = mustGet<FluentDialogElement>("#close-dialog");
 const closeTitle = mustGet<HTMLElement>("#close-project-title");
 const closeDescription = mustGet<HTMLElement>("#close-description");
@@ -540,6 +550,7 @@ let pendingDeletePlan: ProjectDeletePlan | null = null;
 let pendingDeletePath: string | null = null;
 let pendingMigrationConfirmationId: string | null = null;
 let pendingDefaultEditionRemoval: string | null = null;
+let pendingDeleteAction: "delete" | "migration" = "delete";
 
 function mustGet<T extends Element>(selector: string): T {
   const element = document.querySelector<T>(selector);
@@ -1074,11 +1085,18 @@ function findEdition(id: string): Edition {
   return edition;
 }
 
-function applySnapshot(snapshot: ProjectSnapshot, preserveCandidate = false): void {
+function applySnapshot(
+  snapshot: ProjectSnapshot,
+  preserveCandidate = false,
+  projectFilePath?: string
+): void {
   const projectChanged = project?.id !== snapshot.project.id;
   project = structuredClone(snapshot.project);
   savedProject = structuredClone(snapshot.project);
   savedFingerprint = JSON.stringify(project);
+  if (projectFilePath) {
+    activeProjectFilePath = projectFilePath;
+  }
   version = snapshot.version;
   projectConflict = false;
   if (projectChanged) {
@@ -3364,9 +3382,10 @@ function isActiveProjectPath(filePath: string): boolean {
 
 function knownProjects(): RecentProject[] {
   const entries = structuredClone(recentProjects);
-  if (activeProjectFilePath && project &&
-      !entries.some((entry) => projectPathIdentity(entry.projectFilePath) === projectPathIdentity(activeProjectFilePath))) {
-    entries.unshift({ name: project.name, projectFilePath: activeProjectFilePath });
+  const activePath = activeProjectFilePath;
+  if (activePath && project &&
+      !entries.some((entry) => projectPathIdentity(entry.projectFilePath) === projectPathIdentity(activePath))) {
+    entries.unshift({ name: project.name, projectFilePath: activePath });
   }
   return entries;
 }
@@ -3418,7 +3437,7 @@ function applySettingsSearch(): void {
     "copilot github stored sign in available models".includes(query);
   const entries = knownProjects();
   const projectsMatch = !query ||
-    "projects automatically generate resource titles descriptions default edition".includes(query) ||
+    "projects automatically generate resource titles descriptions default edition delete recent".includes(query) ||
     entries.some((entry) => `${entry.name} ${entry.projectFilePath}`.toLocaleLowerCase().includes(query));
   settingsCategory.hidden = !copilotMatches;
   settingsProjectsHeading.hidden = !projectsMatch;
@@ -3463,6 +3482,12 @@ function renderSettingsProjectPane(): void {
     enrichment.append(textElement("p", "Loading project settings…", "settings-status"));
   } else if (settingsProjectError) {
     enrichment.append(textElement("p", settingsProjectError, "settings-status settings-status-error"));
+    const retry = button("Retry settings read", retryProjectEnrichmentSetting, {
+      className: "button button-quiet",
+      disabled: settingsWorkBusy
+    });
+    retry.id = "retry-project-enrichment";
+    enrichment.append(retry);
   } else if (state) {
     const row = document.createElement("div");
     row.className = "settings-connection-row";
@@ -3520,7 +3545,8 @@ function renderSettingsProjectPane(): void {
   } else if (!project || project.editions.length === 0) {
     defaultSection.append(textElement("p", "This project has no editions."));
   } else {
-    const currentDefault = project.editions.find((edition) => edition.id === project.defaultEditionId);
+    const activeProject = project;
+    const currentDefault = activeProject.editions.find((edition) => edition.id === activeProject.defaultEditionId);
     defaultSection.append(textElement(
       "p",
       currentDefault
@@ -3528,8 +3554,8 @@ function renderSettingsProjectPane(): void {
         : "No default is saved. Choose an edition to set one.",
       "settings-status"
     ));
-    for (const edition of project.editions) {
-      if (edition.id === project.defaultEditionId) {
+    for (const edition of activeProject.editions) {
+      if (edition.id === activeProject.defaultEditionId) {
         continue;
       }
       defaultSection.append(button(
@@ -3545,6 +3571,27 @@ function renderSettingsProjectPane(): void {
     ));
   }
   settingsProjectControls.append(defaultSection);
+  const lifecycleSection = makeSection(
+    "Project lifecycle",
+    "Remove a project from the recent list without deleting its files, or move an owned project to the Recycle Bin."
+  );
+  if (recentProjects.some((item) =>
+    projectPathIdentity(item.projectFilePath) === projectPathIdentity(settingsProjectFilePath!)
+  )) {
+    lifecycleSection.append(button(
+      "Remove from recent projects",
+      () => run(() => removeRecentProject(settingsProjectFilePath!)),
+      { className: "button button-quiet", disabled: settingsWorkBusy }
+    ));
+  }
+  const deleteProject = button(
+    "Delete project",
+    () => run(() => requestProjectDelete(settingsProjectFilePath!)),
+    { className: "button button-danger", disabled: settingsWorkBusy }
+  );
+  deleteProject.id = "settings-delete-project";
+  lifecycleSection.append(deleteProject);
+  settingsProjectControls.append(lifecycleSection);
   applySettingsSearch();
   renderSettingsProjectListSelection();
 }
@@ -3562,7 +3609,7 @@ function projectSettingsStatusText(state: ProjectSettingsState): string {
 }
 
 function renderSettingsProjectListSelection(): void {
-  for (const row of settingsProjectList.querySelectorAll<HTMLButtonElement>(".settings-project-row")) {
+  for (const row of Array.from(settingsProjectList.querySelectorAll<HTMLButtonElement>(".settings-project-row"))) {
     const selected = settingsProjectFilePath !== null &&
       projectPathIdentity(row.dataset.projectPath ?? "") === projectPathIdentity(settingsProjectFilePath);
     if (selected) {
@@ -3573,6 +3620,273 @@ function renderSettingsProjectListSelection(): void {
     row.disabled = settingsWorkBusy || settingsProjectState?.status === "pending";
   }
   updateSettingsCloseControl();
+}
+
+function setDefaultEdition(editionId: string): void {
+  if (!project || !project.editions.some((edition) => edition.id === editionId)) {
+    return;
+  }
+  project.defaultEditionId = editionId;
+  changed();
+  renderSettingsProjectPane();
+  setNotice("Default edition changed. Save the project to keep this change.");
+}
+
+async function requestProjectDelete(projectFilePath: string): Promise<void> {
+  if (isWorkspaceBusy() || (isActiveProjectPath(projectFilePath) && blockProjectTransitionForSettings())) {
+    return;
+  }
+  pendingDeletePath = projectFilePath;
+  pendingDeletePlan = null;
+  pendingDeleteAction = "delete";
+  projectDeleteError.hidden = true;
+  projectDeleteDetails.replaceChildren();
+  projectDeleteSave.hidden = true;
+  projectDeleteDiscard.hidden = true;
+  projectDeleteCopy.hidden = true;
+  projectDeleteDiscard.textContent = "Delete project";
+  const result = await window.demoCreator.prepareProjectDelete(projectFilePath);
+  if (result.kind === "unavailable") {
+    showProjectDeleteUnavailable(result);
+    return;
+  }
+  showProjectDeletePlan(result.plan);
+}
+
+function showProjectDeleteUnavailable(result: Extract<PrepareProjectDeleteResult, { kind: "unavailable" }>): void {
+  pendingDeleteAction = "migration";
+  const needsSave = isActiveProjectPath(pendingDeletePath ?? "") && isDirty();
+  projectDeleteDescription.textContent =
+    needsSave
+      ? "This project cannot be deleted from its current location. Save its changes before you create an app-owned copy."
+      : "This project cannot be deleted from its current location. The source files will stay unchanged.";
+  projectDeleteDetails.textContent = result.reason;
+  projectDeleteError.hidden = true;
+  projectDeleteSave.hidden = !needsSave;
+  projectDeleteSave.textContent = "Save and create copy";
+  projectDeleteDiscard.hidden = true;
+  projectDeleteCopy.hidden = needsSave;
+  projectDeleteCopy.textContent = "Copy to a dedicated folder";
+  projectDeleteDialog.showModal();
+}
+
+function showProjectDeletePlan(plan: ProjectDeletePlan): void {
+  pendingDeleteAction = "delete";
+  pendingDeletePlan = plan;
+  projectDeleteDescription.textContent =
+    `Move "${plan.projectName}" to the Recycle Bin? Its files will not be permanently deleted.`;
+  projectDeleteDetails.replaceChildren(
+    textElement("p", plan.projectDirectory, "project-delete-path")
+  );
+  const list = document.createElement("ul");
+  for (const item of plan.contents) {
+    list.append(textElement("li", `${item.relativePath} · ${item.sizeBytes} bytes`));
+  }
+  projectDeleteDetails.append(list);
+  projectDeleteError.hidden = true;
+  projectDeleteCopy.hidden = true;
+  const dirtyActiveProject = isActiveProjectPath(pendingDeletePath ?? "") && isDirty();
+  projectDeleteDiscard.hidden = false;
+  projectDeleteSave.hidden = !dirtyActiveProject;
+  projectDeleteDiscard.textContent = dirtyActiveProject ? "Discard changes and delete" : "Delete project";
+  projectDeleteSave.textContent = "Save and delete";
+  projectDeleteDialog.showModal();
+}
+
+async function saveAndDeleteProject(): Promise<void> {
+  const filePath = pendingDeletePath;
+  if (!filePath) {
+    return;
+  }
+  if (pendingDeleteAction === "migration") {
+    if (isActiveProjectPath(filePath) && isDirty()) {
+      await saveProject();
+    }
+    await copyProjectToDedicatedFolder();
+    return;
+  }
+  if (isActiveProjectPath(filePath) && isDirty()) {
+    await saveProject();
+  }
+  projectDeleteDialog.close();
+  await deleteProject(filePath);
+}
+
+async function discardAndDeleteProject(): Promise<void> {
+  const filePath = pendingDeletePath;
+  const plan = pendingDeletePlan;
+  if (!filePath || !plan) {
+    return;
+  }
+  projectDeleteDialog.close();
+  await finishProjectDelete(plan, filePath);
+}
+
+async function deleteProject(projectFilePath: string): Promise<void> {
+  const prepared = await window.demoCreator.prepareProjectDelete(projectFilePath);
+  if (prepared.kind === "unavailable") {
+    showProjectDeleteUnavailable(prepared);
+    return;
+  }
+  await finishProjectDelete(prepared.plan, projectFilePath);
+}
+
+async function finishProjectDelete(plan: ProjectDeletePlan, projectFilePath: string): Promise<void> {
+  let result: ProjectDeleteResult;
+  try {
+    result = await window.demoCreator.confirmProjectDelete(plan.confirmationId);
+  } catch (error) {
+    projectDeleteError.textContent = error instanceof Error ? error.message : String(error);
+    projectDeleteError.hidden = false;
+    projectDeleteDescription.textContent = "The project was not deleted. Review the error before you try again.";
+    projectDeleteDetails.replaceChildren();
+    projectDeleteSave.hidden = true;
+    projectDeleteDiscard.hidden = true;
+    projectDeleteCopy.hidden = false;
+    projectDeleteCopy.textContent = "Try again";
+    projectDeleteDialog.showModal();
+    return;
+  }
+  if (result.kind === "cancelled") {
+    return;
+  }
+  if (result.kind === "failed") {
+    projectDeleteError.textContent = result.reason;
+    projectDeleteError.hidden = false;
+    projectDeleteDescription.textContent = result.partial
+      ? "The delete did not finish. Check the project folder before you continue."
+      : "The project was not deleted.";
+    projectDeleteDetails.replaceChildren();
+    projectDeleteSave.hidden = true;
+    projectDeleteDiscard.hidden = true;
+    projectDeleteCopy.hidden = false;
+    projectDeleteCopy.textContent = "Try again";
+    if (result.stopUsingProject && isActiveProjectPath(projectFilePath)) {
+      clearDeletedProjectFromWorkspace();
+    }
+    projectDeleteDialog.showModal();
+    return;
+  }
+
+  const wasActive = isActiveProjectPath(projectFilePath);
+  if (wasActive) {
+    clearDeletedProjectFromWorkspace();
+  }
+  const catalog = await refreshRecentProjects();
+  if (settingsProjectFilePath &&
+      projectPathIdentity(settingsProjectFilePath) === projectPathIdentity(projectFilePath)) {
+    settingsProjectFilePath = null;
+    settingsProjectState = null;
+    settingsProjectError = "";
+    renderSettingsProjectPane();
+    renderSettingsProjectList();
+  }
+  projectDeleteDialog.close();
+  const warnings = [...result.warnings, ...(catalog.error ? [catalog.error] : [])];
+  setNotice(warnings.length ? warnings.join(" ") : "Project moved to the Recycle Bin.");
+}
+
+function clearDeletedProjectFromWorkspace(): void {
+  project = null;
+  savedProject = null;
+  activeProjectFilePath = null;
+  version = "";
+  savedFingerprint = "";
+  projectConflict = false;
+  chatState = null;
+  chatCandidate = null;
+  chatUndoId = null;
+  clearChatRequestDetails();
+  view = { kind: "project" };
+  render();
+}
+
+async function copyProjectToDedicatedFolder(): Promise<void> {
+  const filePath = pendingDeletePath;
+  if (!filePath) {
+    return;
+  }
+  if (isActiveProjectPath(filePath) && isDirty()) {
+    await saveProject();
+  }
+  projectDeleteDialog.close();
+  let prepared: PrepareProjectMigrationResult;
+  try {
+    prepared = await window.demoCreator.prepareProjectMigration(filePath);
+  } catch (error) {
+    showProjectLifecycleError(error, "A project copy could not be prepared.");
+    return;
+  }
+  if (prepared.kind === "unavailable") {
+    projectDeleteError.textContent = prepared.reason;
+    projectDeleteError.hidden = false;
+    projectDeleteDescription.textContent = "A project copy could not be prepared.";
+    projectDeleteDetails.replaceChildren();
+    projectDeleteCopy.hidden = true;
+    projectDeleteDialog.showModal();
+    return;
+  }
+  pendingMigrationConfirmationId = prepared.confirmationId;
+  let result: ProjectMigrationResult;
+  try {
+    result = await window.demoCreator.confirmProjectMigration(prepared.confirmationId);
+  } catch (error) {
+    pendingMigrationConfirmationId = null;
+    showProjectLifecycleError(error, "A project copy was not created.");
+    return;
+  }
+  if (result.kind === "cancelled") {
+    pendingMigrationConfirmationId = null;
+    return;
+  }
+  if (result.kind === "failed") {
+    pendingMigrationConfirmationId = null;
+    projectDeleteError.textContent = result.reason;
+    projectDeleteError.hidden = false;
+    projectDeleteDescription.textContent = "A project copy was not created.";
+    projectDeleteDetails.replaceChildren();
+    projectDeleteCopy.hidden = true;
+    projectDeleteDialog.showModal();
+    return;
+  }
+  migrationCompleteDescription.textContent = [
+    `A copy of "${result.project.name}" was created at ${result.destinationDirectory}.`,
+    ...result.warnings
+  ].join(" ");
+  projectDeleteDialog.close();
+  migrationCompleteDialog.showModal();
+  await refreshRecentProjects();
+}
+
+function showProjectLifecycleError(error: unknown, description: string): void {
+  projectDeleteError.textContent = error instanceof Error ? error.message : String(error);
+  projectDeleteError.hidden = false;
+  projectDeleteDescription.textContent = description;
+  projectDeleteDetails.replaceChildren();
+  projectDeleteSave.hidden = true;
+  projectDeleteDiscard.hidden = true;
+  projectDeleteCopy.hidden = false;
+  projectDeleteCopy.textContent = "Try again";
+  projectDeleteDialog.showModal();
+}
+
+async function openMigratedProject(): Promise<void> {
+  const confirmationId = pendingMigrationConfirmationId;
+  if (!confirmationId || !confirmDiscard()) {
+    return;
+  }
+  await flushChatMetadataBeforeProjectSwitch();
+  const result = await window.demoCreator.switchToMigratedProject(confirmationId);
+  pendingMigrationConfirmationId = null;
+  migrationCompleteDialog.close();
+  chatState = null;
+  chatCandidate = null;
+  chatUndoId = null;
+  clearChatRequestDetails();
+  applySnapshot(result.snapshot, false, result.projectFilePath);
+  await refreshRecentProjects();
+  const recoveryNotice = await loadChatState();
+  setNotice([...result.warnings, recoveryNotice].filter(Boolean).join(" ") || "Project copy opened.");
 }
 
 async function saveProjectEnrichmentSetting(value: boolean): Promise<void> {
@@ -4714,13 +5028,60 @@ function removeAction(edition: Edition, cue: Cue, actionId: string): void {
 }
 
 function removeEdition(editionId: string): void {
-  if (!project || !window.confirm("Remove this edition from the working project?")) {
+  if (!project) {
+    return;
+  }
+  if (project.defaultEditionId !== editionId) {
+    if (window.confirm("Remove this edition from the working project?")) {
+      finishEditionRemoval(editionId);
+    }
+    return;
+  }
+  pendingDefaultEditionRemoval = editionId;
+  const edition = project.editions.find((item) => item.id === editionId);
+  defaultEditionDeleteDescription.textContent =
+    `Choose a new default before removing "${edition?.name ?? "this edition"}".`;
+  defaultEditionDeleteOptions.replaceChildren();
+  const replacements = project.editions.filter((item) => item.id !== editionId);
+  if (replacements.length === 0) {
+    defaultEditionDeleteOptions.append(button(
+      "Remove edition and clear the default",
+      () => finishEditionRemoval(editionId, undefined),
+      { className: "button button-danger" }
+    ));
+  } else {
+    for (const replacement of replacements) {
+      defaultEditionDeleteOptions.append(button(
+        `Remove edition and make ${replacement.name} the default`,
+        () => finishEditionRemoval(editionId, replacement.id),
+        { className: "button button-danger" }
+      ));
+    }
+  }
+  defaultEditionDeleteDialog.showModal();
+}
+
+function finishEditionRemoval(editionId: string, defaultEditionId?: string): void {
+  if (!project ||
+      (pendingDefaultEditionRemoval !== null && pendingDefaultEditionRemoval !== editionId) ||
+      !project.editions.some((edition) => edition.id === editionId)) {
+    defaultEditionDeleteDialog.close();
     return;
   }
   project.editions = project.editions.filter((edition) => edition.id !== editionId);
+  if (project.defaultEditionId === editionId) {
+    if (defaultEditionId) {
+      project.defaultEditionId = defaultEditionId;
+    } else {
+      delete project.defaultEditionId;
+    }
+  }
+  pendingDefaultEditionRemoval = null;
+  defaultEditionDeleteDialog.close();
   view = { kind: "project" };
   changed();
   render();
+  setNotice("Edition removed. Save the project to keep this change.");
 }
 
 async function markReviewed(edition: Edition): Promise<void> {
@@ -5013,7 +5374,7 @@ async function createProject(event: SubmitEvent): Promise<void> {
   chatCandidate = null;
   chatUndoId = null;
   clearChatRequestDetails();
-  applySnapshot(result.snapshot);
+  applySnapshot(result.snapshot, false, result.projectFilePath);
   view = { kind: "project" };
   await refreshRecentProjects();
   const recoveryNotice = await loadChatState();
@@ -5053,7 +5414,7 @@ async function openProjectWith(
   chatCandidate = null;
   chatUndoId = null;
   clearChatRequestDetails();
-  applySnapshot(result.snapshot);
+  applySnapshot(result.snapshot, false, result.projectFilePath);
   await refreshRecentProjects();
   const recoveryNotice = await loadChatState();
   setNotice([...result.warnings, recoveryNotice, ...(
@@ -5086,6 +5447,15 @@ async function removeRecentProject(projectFilePath: string): Promise<void> {
   recentProjects = result.entries;
   recentProjectsError = result.error;
   recentProjectsLoading = false;
+  if (settingsProjectFilePath &&
+      projectPathIdentity(settingsProjectFilePath) === projectPathIdentity(projectFilePath) &&
+      !isActiveProjectPath(projectFilePath)) {
+    settingsProjectFilePath = null;
+    settingsProjectState = null;
+    settingsProjectError = "";
+    renderSettingsProjectPane();
+  }
+  renderSettingsProjectList();
   renderContent();
 }
 
@@ -5179,19 +5549,55 @@ mustGet<HTMLButtonElement>("#reload-project-button").addEventListener("click", (
 mustGet<HTMLButtonElement>("#save-project-button").addEventListener("click", () => run(() => saveProject()));
 checkCopilotButton.addEventListener("click", () => run(checkCopilot));
 mustGet<HTMLButtonElement>("#chat-connection-status").addEventListener("click", () => {
-  if (!settingsDialog.open) {
-    settingsDialog.showModal();
-  }
+  openSettings();
 });
 settingsSearchInput.addEventListener("input", () => {
-  const query = settingsSearchInput.value.trim().toLocaleLowerCase().replace(/[-_\s]+/g, " ");
-  const matches = !query ||
-    "copilot github stored sign in available models".includes(query);
-  settingsCategory.hidden = !matches;
-  settingsCopilotResults.hidden = !matches;
-  settingsSearchNoResults.hidden = matches;
+  settingsSearchQuery = settingsSearchInput.value.trim().toLocaleLowerCase().replace(/[-_\s]+/g, " ");
+  applySettingsSearch();
 });
-mustGet<HTMLButtonElement>("#close-settings").addEventListener("click", () => settingsDialog.close());
+mustGet<HTMLButtonElement>("#close-settings").addEventListener("click", requestCloseSettings);
+settingsDialog.addEventListener("cancel", (event) => {
+  if (settingsWorkNeedsResolution()) {
+    event.preventDefault();
+    blockProjectTransitionForSettings();
+  }
+});
+projectDeleteCancel.addEventListener("click", () => {
+  projectDeleteDialog.close();
+  pendingDeletePlan = null;
+  pendingDeletePath = null;
+});
+projectDeleteDialog.addEventListener("cancel", () => {
+  pendingDeletePlan = null;
+  pendingDeletePath = null;
+});
+projectDeleteSave.addEventListener("click", () => run(saveAndDeleteProject));
+projectDeleteDiscard.addEventListener("click", () => run(discardAndDeleteProject));
+projectDeleteCopy.addEventListener("click", () => run(async () => {
+  if (projectDeleteCopy.textContent === "Try again" && pendingDeleteAction === "delete") {
+    const filePath = pendingDeletePath;
+    if (filePath) {
+      await requestProjectDelete(filePath);
+    }
+    return;
+  }
+  await copyProjectToDedicatedFolder();
+}));
+mustGet<HTMLButtonElement>("#default-edition-delete-cancel").addEventListener("click", () => {
+  pendingDefaultEditionRemoval = null;
+  defaultEditionDeleteDialog.close();
+});
+defaultEditionDeleteDialog.addEventListener("cancel", () => {
+  pendingDefaultEditionRemoval = null;
+});
+migrationCompleteCancel.addEventListener("click", () => {
+  pendingMigrationConfirmationId = null;
+  migrationCompleteDialog.close();
+});
+migrationCompleteDialog.addEventListener("cancel", () => {
+  pendingMigrationConfirmationId = null;
+});
+migrationCompleteOpen.addEventListener("click", () => run(openMigratedProject));
 mustGet<HTMLButtonElement>("#cancel-new-project").addEventListener("click", () => newProjectDialog.close());
 mustGet<HTMLButtonElement>("#close-canvas").addEventListener("click", closeActiveCanvas);
 newProjectForm.addEventListener("submit", (event) => {

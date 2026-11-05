@@ -27,6 +27,7 @@ import {
 
 const electronSmoke = process.argv.includes("--m1-electron-smoke");
 const electronThemeSmoke = process.argv.includes("--m1-electron-theme-smoke");
+const electronSmokeC4Only = electronSmoke && process.env.DEMO_CREATOR_SMOKE_C4_ONLY === "true";
 const smokeProjectDirectory = electronSmoke
   ? requiredString(process.env.DEMO_CREATOR_SMOKE_PROJECT_DIR, "Smoke project folder")
   : undefined;
@@ -57,6 +58,7 @@ let smokeMediaSelections = 0;
 let smokePhase: "workspace" | "close-save" | "discard" | "recent-error" = "workspace";
 let smokeFinished = false;
 let smokeRecentWriteFailure = false;
+let smokeFailNextTrash = electronSmokeC4Only;
 let smokeCancelNextProjectOpen = false;
 let smokeDraft: Promise<Story> | undefined;
 let smokeSaveBarrier: { started: () => void; wait: Promise<void> } | null = null;
@@ -143,6 +145,10 @@ const projectLifecycle = new ProjectLifecycleStore({
   settingsStore: projectSettingsStore,
   trashItem: electronSmoke
     ? async (directoryPath) => {
+        if (smokeFailNextTrash) {
+          smokeFailNextTrash = false;
+          throw new Error("Injected Recycle Bin failure.");
+        }
         const recycleDirectory = path.join(app.getPath("userData"), "smoke-recycle-bin");
         await mkdir(recycleDirectory, { recursive: true });
         await rename(directoryPath, path.join(recycleDirectory, randomUUID()));
@@ -385,6 +391,12 @@ function createWindow(): void {
           }
         )
           .then(() => {
+            if (electronSmokeC4Only) {
+              smokeFinished = true;
+              console.log("[electron-smoke] C4 project lifecycle passed");
+              app.quit();
+              return;
+            }
             smokePhase = "close-save";
             createWindow();
           })
@@ -490,7 +502,14 @@ registerProjectLifecycleIpcHandlers({
   settingsStore: projectSettingsStore,
   lifecycle: projectLifecycle,
   requireTrustedWindow: (event) => requireTrustedAppWindow(event),
-  showMessageBox: (window, options) => dialog.showMessageBox(window, options),
+  showMessageBox: (window, options) => {
+    const buttons = options.buttons ?? [];
+    if (electronSmokeC4Only &&
+        (buttons.includes("Move to Recycle Bin") || buttons.includes("Create copy"))) {
+      return Promise.resolve({ response: 0, checkboxChecked: false });
+    }
+    return dialog.showMessageBox(window, options);
+  },
   pickProjectParent: async () => {
     const result = await showOpenDialog({
       title: "Choose a folder for the new project",

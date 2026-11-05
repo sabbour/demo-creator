@@ -86,6 +86,7 @@ export interface ProjectLifecycleApi {
   confirmProjectMigration(confirmationId: string): Promise<ProjectMigrationResult>;
   switchToMigratedProject(confirmationId: string): Promise<{
     snapshot: { project: DemoProject; version: string };
+    projectFilePath: string;
     warnings: string[];
   }>;
 }
