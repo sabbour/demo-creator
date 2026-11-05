@@ -60,10 +60,11 @@ Decision drivers:
    strict host/path checks, no logging or persistence, and tests that the
    value cannot reach other origins.
 3. **Host Microsoft Edge WebView2 inside Electron.** Use a native add-on to
-   host WebView2 in a child HWND and pass the reported
-   `msSingleSignOnOSForPrimaryAccountIsShared` feature flag. This may keep
-   sign-in inside the app, but it adds native window and build work and
-   depends on an undocumented, changeable flag.
+   host WebView2 in a child HWND. The completed spike reports conditional
+   machine-local success with both the undocumented
+   `msSingleSignOnOSForPrimaryAccountIsShared` flag and documented
+   `AllowSingleSignOnUsingOSPrimaryAccount` setting. It recommends the
+   documented API, but native window, build, and packaging work remains.
 4. **Use a standard Electron/Chromium `WebContentsView`.** This offers a
    simple in-app flow and isolated session partition. The reported
    Edge-only feature flag is not available to Electron/Chromium, so the view
@@ -102,34 +103,52 @@ Figma documents its
 ## Decision
 
 The author chose option 3 as the proposed direction: host Microsoft Edge
-WebView2 inside Electron through a native add-on and use the reported Edge
-SSO feature flag. This uses the reported WebView2 SSO mechanism, but it is
-not the same host architecture as Copilot's Tauri app. Keep this ADR
-**Proposed** until the Integrations spike at `spikes\webview2-host` proves a
-go/no-go result. Only then can this ADR move to **Accepted**. Option 1,
+WebView2 inside Electron through a native add-on. The recovered spike
+recommends the documented `AllowSingleSignOnUsingOSPrimaryAccount` API
+instead of the previously proposed undocumented Edge SSO flag. This is not
+the same host architecture as Copilot's Tauri app. Keep this ADR
+**Proposed**: the completed spike's conditional GO still requires reviewed
+go/no-go and an architecture decision before product-host implementation.
+The report does not approve the API as a product design. Option 1,
 the app-owned Edge app window, remains the documented fallback. Option 5
 remains a complement for provider data that an official API can return more
 safely or completely. Keep the existing ADR 0005 Edge/Playwright proposal
 for M2 capture until that separate decision changes.
 
-The first implementation task is a time-boxed Integrations spike in
-`spikes\webview2-host`. It must test WebView2 hosted in Electron, not a
-standard Electron `WebContentsView`; Chromium cannot use the reported
-Edge-only feature flag. Test Azure portal sign-in and Conditional Access in an
-isolated test window and dedicated user-data folder. The author performs any
-sign-in. Do not store credentials in an app credential store, change a
-tenant, export cookies, or record token or cookie values. The test profile
-may hold its browser session state while the spike runs; clear it when the
-test ends. Record the app, Windows, and WebView2 runtime versions, whether
-sign-in and Conditional Access pass, the observed mechanism if it can be
-identified, and any remaining unknowns. The spike result determines go/no-go;
-it does not authorize implementation beyond the selected direction.
+**Recovered spike evidence (2026-11-05).** The Integrations final response
+from original app session `005ec22b-101b-434e-b6db-e30fedc4c8c0`, report
+turn 1, reports **conditional GO on this machine**. Each mode used a fresh
+isolated profile. No-setting mode stopped at login; both the undocumented
+flag and the documented API reached signed-in Azure portal. This is
+reported machine-local sign-in evidence, not independent verification in
+this documentation update or proof across Conditional Access policies.
+The standalone source is preserved in commit `4a4ccf0`:
+[harness](../../../spikes/webview2-host/main.js) and
+[native add-on](../../../spikes/webview2-host/src/addon.cc).
+The add-on calls `put_AllowSingleSignOnUsingOSPrimaryAccount(TRUE)`.
+The recovered response is local evidence; a reviewed, redacted formal result
+artifact is not committed with the spike source.
 
-If the spike is no-go, stop the WebView2 host work and use option 1 as the
-fallback proposal. Do not change the ADR to **Accepted** until the spike
-evidence supports the selected direction and its risks are reviewed.
+The report covers 150% DPI/resize, composite capture, PNG/CDP accessibility
+capture, a `releaseFocus()` fix, crash/reload, and process cleanup.
+Electron overlays cannot draw above the native child view. Mixed-monitor
+DPI and real keyboard tab-out were untested; one forced-crash timing case
+was uncertain. Product packaging was not proved. The reported SDK
+`1.0.4314.35`, node-addon-api `8.9.2`, Node-API `8`, and WebView2 Runtime
+`156.0.4314.58` are observations from that spike, not current app guarantees.
+Remaining gates include native focus/layering and mixed-DPI acceptance,
+Windows CI/build and package checks, runtime availability/update behavior,
+distribution terms, and session protection/cleanup review.
 
-For the selected WebView2 path, if the spike passes:
+If reviewed go/no-go is no-go, stop product WebView2 host work and retain
+option 1 as the fallback proposal. Any further validation must use an
+isolated test window and dedicated profile. The author performs any sign-in.
+Do not store credentials in an app credential store, change a tenant or
+permissions, export or inject cookies, or record token or cookie values.
+Clear test profiles after use. No product implementation is authorized by
+this evidence reconciliation.
+
+For the selected WebView2 path, if the architecture is approved:
 
 - Open only an author-supplied HTTPS URL on an approved site. Use an isolated
   app-owned user-data folder for each connected provider or site. Do not use
@@ -222,13 +241,14 @@ future M2 capture but does not replace ADR 0005.
 ## Consequences
 
 - The author selected WebView2 hosted in Electron as the proposed direction.
-  The architecture remains Proposed until the `spikes\webview2-host` spike
-  proves go/no-go.
+  The completed spike reports conditional GO; the architecture remains
+  Proposed pending reviewed go/no-go and a product architecture decision.
 - The reported Azure sign-in works through the Copilot app's Tauri/WebView2
   path on one corporate machine. It does not prove that Edge app mode, a
   native Electron integration, or WebView2 hosted in Electron will work on
   other tenants, sites, devices, or Conditional Access policies.
-- The reported Edge feature flag is undocumented and may change. Hosting
+- The report recommends the documented SSO API rather than the
+  undocumented, changeable Edge feature flag. Hosting
   WebView2 in Electron needs a native build toolchain and the Evergreen
   WebView2 Runtime. Verify runtime availability and update behavior before
   release.
@@ -236,7 +256,7 @@ future M2 capture but does not replace ADR 0005.
   folder, do not export cookies, and clear it on disconnect or sign-out.
   Local protection and backup behavior remain open.
 - Option 1, the Edge app window, remains the fallback if the native WebView2
-  host fails the spike.
+  host fails reviewed go/no-go or the remaining gates.
 - Browser text capture is limited to the main page and same-origin frames.
   Screenshots can show cross-origin frames, but their hidden structure is not
   available to this proposal.

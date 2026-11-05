@@ -258,20 +258,31 @@ This approved addition is local navigation metadata, not project source:
 
 #### Resource intake and Copilot context (Proposed)
 
-**Source-verified baseline.** The current Resources equivalent is the
-**References** editor and `references` canvas. `DemoProject.references` owns
-`DemoReference` records; editions link through `referenceIds`. There is no
-second resource store. `src\renderer\index.ts` offers Add link, Add screenshot,
-and Add walkthrough video. The link form exposes Web page and Figma choices.
-The main-process picker imports one local media file, validates it, and copies
-it under `references/`. The renderer adds a working reference; the author
-must save it. Saved images and videos have local previews. There is no paste,
-drop, document import, or resource-enrichment path.
+**Historical baseline, before the Resources extension.** The Resources
+equivalent was the **References** editor and `references` canvas.
+`DemoProject.references` owns `DemoReference` records; editions link through
+`referenceIds`. There is no second resource store. At that checkpoint,
+`src\renderer\index.ts` offered Add link, Add screenshot, and Add walkthrough
+video. The link form exposed Web page and Figma choices. The main-process
+picker imported one local media file, validated it, and copied it under
+`references/`. The renderer added a working reference for the author to save.
+Saved images and videos had local previews. There was no paste, drop,
+document import, or resource-enrichment path.
 
-`src\main\copilot.ts` sends only the project description for M1 drafting.
-`src\main\chat-service.ts` prepares exactly `{message, story}` for M1b consent.
-Neither path supplies reference contents or attachments. Importing a file
-today does not make its contents available to Copilot.
+`src\main\copilot.ts` sent only the project description for M1 drafting.
+`src\main\chat-service.ts` prepared exactly `{message, story}` for M1b consent.
+Neither path supplied reference contents or attachments at that checkpoint.
+
+**Current source snapshot.** Resources intake, selected-content supply,
+previews, metadata, and annotation paths now have implementation and fixture
+evidence. Correction `238d902` fixes the saved-intake revision handshake for
+enrichment and independent concurrent previews. The
+[roadmap evidence checkpoint](./milestone-roadmap.md#scope-and-evidence-at-this-planning-checkpoint)
+records the preserved source, baseline failures, 30 targeted and 261 full-suite
+passes, typecheck/build/dependency checks, and exact local log names.
+This does not verify a current package, native Explorer or annotation-dialog
+behavior, or live model/network use. Request-time page reading remains an
+unsupported product stub. Full C5 acceptance remains open below.
 
 This proposal uses **resource** for an item in that existing library.
 **Description** maps to the existing optional `notes` field; existing notes
@@ -447,7 +458,8 @@ documents. It does not introduce a parallel `Resource` model.
   [GATE-G-14](./quality-gates.md#guardrails).
 - **PIPE-RESOURCE-10 — Content representations:** Use the following smallest
   format-aware route. Storage, SDK transport, and model interpretation are
-  separate capabilities. None of these new routes has acceptance evidence.
+  separate capabilities. Partial fixture evidence is recorded below; full
+  acceptance remains open.
 
   | Resource | Proposed runtime representation |
   | --- | --- |
@@ -464,14 +476,14 @@ documents. It does not introduce a parallel `Resource` model.
   blobs and `ModelInfo.capabilities` with vision/media/count/size limits.
   `dist\session.js` forwards attachments to the runtime; it does not prove
   format comprehension. These sources establish no native Word or video
-  interpretation contract. The app's current `DraftSession` wrapper accepts
-  only a string, and `check()` reduces model information to ID/name. Both
-  need a bounded extension; do not enable general file-reading tools,
+  interpretation contract. The current app has bounded attachment and model
+  capability paths; do not enable general file-reading tools,
   directory attachments, configuration discovery, or project-folder access.
-  Integrations is independently checking SDK 1.0.28 native `.docx`
-  attachment support; the required DOCX transport and selected-model support
-  remain unverified. For video, verify the packaged local extraction and OCR
-  path, Azure Speech fast-transcription request, selected image-model limits,
+  The source allowlists native `.docx` transport only for available
+  `gpt-6.1-sol`. Synthetic fixtures verify original-byte transport and
+  disclosure, not live model comprehension or full support acceptance.
+  Other models remain blocked without fallback. For video, verify the packaged
+  local extraction and OCR path, Azure Speech fast-transcription request, selected image-model limits,
   timestamp alignment, and evidence bundle with synthetic fixtures. Do not
   treat an API feature table or a successful request as proof of accurate
   content extraction. No live calls, personal-media uploads, Azure resource
@@ -890,14 +902,15 @@ documents. It does not introduce a parallel `Resource` model.
   ownership from file contents or scan the project for unclaimed files.
 - **PIPE-RESOURCE-15 — Public and authenticated page references:** The author chose
   WebView2 hosted inside Electron through a native add-on as the proposed
-  direction. Keep this requirement Proposed until the one-workday
-  Integrations spike in `spikes\webview2-host` proves go/no-go. The spike is
-  the first implementation step; do not build the host before it passes.
-  Use the reported Edge-only feature flag
-  `--enable-features=msSingleSignOnOSForPrimaryAccountIsShared`; it is
-  undocumented and may change. If the spike fails, stop and use the
-  app-owned Edge app window fallback in ADR 0014. The spike must not change a
-  tenant, export cookies, or log token or cookie values. The author performs
+  direction. The completed spike reports conditional GO on this machine and
+  recommends documented `AllowSingleSignOnUsingOSPrimaryAccount` rather than
+  the undocumented flag. Keep this requirement Proposed and product-host
+  implementation gated on reviewed go/no-go and architecture approval.
+  [ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md#decision)
+  records report provenance, remaining host checks, and the missing formal
+  result artifact. Keep its app-owned Edge app window fallback. Do not
+  change a tenant or permissions, export or inject cookies, or log token or
+  cookie values. The author performs
   any sign-in. The PRT-backed browser session is sensitive: keep it in an
   isolated app-owned user-data folder, never export cookies, and clear the
   folder on disconnect or sign-out. Do not store passwords or tokens in the
@@ -1918,12 +1931,12 @@ directories.
 | Links use one type-detecting input and preserve existing records (`PIPE-RESOURCE-1`, `4`). | Add URLs for every listed class through the single input. Verify the detected class, readable label, **Needs sign-in to read** state, and preserved legacy `webPage`/`figma` IDs and edition links. | Planned |
 | Add-time metadata fetch is anonymous, bounded, and SSRF-safe (`PIPE-RESOURCE-13`). | Use a fake network and DNS resolver for public/private/loopback addresses, rebinding, credentials, HTTP choice, at most 5 redirects, 401/403, Azure/Figma login redirects, malformed content, and exact 10-second, 1 MiB HTML, 8 MiB direct-image, and 1 MiB thumbnail limits. Assert only kind/title/site/thumbnail/oEmbed are retained, login-page metadata is never stored, no cookies/scripts/crawl/video fetch occur, and the notice is accurate. | Planned |
 | Image marks preserve source bytes and control the model payload (`PIPE-RESOURCE-14`). | Test each mark type, deterministic flattening, source-hash mismatch, sidecar save/delete, and reviewed-render changes. With marks, assert Send blocks until the exact flattened output is current and reviewed and sends no original/sidecar. With zero marks, assert the validated original route still works without an empty-render gate. Verify secret redaction uses an opaque fill. For replacement, prove that current project data, Undo history, and other staged references pin shared files; verify that only registered unpinned files are retired after the all-candidate check and the immediate version/byte recheck. Verify restart, unknown bindings, unknown files, and changed hashes refuse deletion and preserve bytes. | Partial; Integrations reports 117/117 focused tests and typecheck passing, including staged-file registration/retirement, shared-file pinning, and recovery-file preservation. Experience reports the final typecheck and build passed, with References fixtures for all six mark tools, review-before-binding autosave, no pre-review YAML binding, Send locking with composer preservation, Undo/Redo, failure retention, clear-all original-image behavior, and stale-source restaging without rewriting the primary source. Evidence: `test-results\references-20261105\tests.log`, `test\artifacts\renderer-references-1793914551457`, and `test\artifacts\renderer-shell-1793914535585`. These are fixture and build results, not native annotation-dialog acceptance or live model/network evidence; those checks remain open. |
-| Page capture is request-bound, reviewed, and cancellable (`PIPE-RESOURCE-15`). | First run the isolated `spikes\webview2-host` sign-in/Conditional Access go/no-go test; do not build the host before a pass. Use synthetic Azure-like, Figma-like, public-page, cross-origin-frame, delayed-ready, and sensitive-text pages. Verify the capture runs before model dispatch, shows chat activity and timestamp, redacts before review, requires **Send with reviewed page**, deletes temporary data on Cancel, and never sends cookies/tokens/raw tenant IDs. Test cache staleness, explicit Refresh, Disconnect clearing the isolated profile, and model-suggested references requiring author action. | Planned |
-| Owned copies, `.docx`, and previews survive save/reopen (`PIPE-RESOURCE-5`, `6`). | Round-trip every supported format, delete or move external originals, then reopen. Compare original `.docx` bytes with the retained project copy; assert no local ZIP/XML parsing, text extraction/conversion, or parser dependencies. Cover media MIME/signature mismatch, bad text encoding, unsafe SVG/Markdown, native `.docx` attachment failures and a clear `.doc` rejection, non-regular files, escaped/reparse paths, same-name collisions, shared local references, and copy/YAML/cleanup failures. Test the safety checks and any documented SDK/model boundaries without allocating hostile fixtures. | Partial; text and opaque `.docx` resources persist and reopen without the original files. Synthetic DOCX fixtures verify the original attachment payload and disclosure without local parsing or conversion. Native selected-model DOCX support, full hostile-input coverage, and any live send remain unverified. |
+| Page capture is request-bound, reviewed, and cancellable (`PIPE-RESOURCE-15`). | Review the completed spike's conditional GO and resolve the remaining architecture/host gates in ADR 0014 before product-host implementation. Use synthetic Azure-like, Figma-like, public-page, cross-origin-frame, delayed-ready, and sensitive-text pages. Verify the capture runs before model dispatch, shows chat activity and timestamp, redacts before review, requires **Send with reviewed page**, deletes temporary data on Cancel, and never sends cookies/tokens/raw tenant IDs. Test cache staleness, explicit Refresh, Disconnect clearing the isolated profile, and model-suggested references requiring author action. | Planned for product acceptance. The recovered spike report is conditional machine-local host/sign-in evidence, not this request/redaction/Send flow; see [ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md#decision). |
+| Owned copies, `.docx`, and previews survive save/reopen (`PIPE-RESOURCE-5`, `6`). | Round-trip every supported format, delete or move external originals, then reopen. Compare original `.docx` bytes with the retained project copy; assert no local ZIP/XML parsing, text extraction/conversion, or parser dependencies. Cover media MIME/signature mismatch, bad text encoding, unsafe SVG/Markdown, native `.docx` attachment failures and a clear `.doc` rejection, non-regular files, escaped/reparse paths, same-name collisions, shared local references, and copy/YAML/cleanup failures. Test the safety checks and any documented SDK/model boundaries without allocating hostile fixtures. | Partial; text and opaque `.docx` resources persist and reopen without the original files. Synthetic DOCX fixtures verify the original attachment payload and disclosure without local parsing or conversion. The source allowlist does not establish full selected-model DOCX support/comprehension, hostile-input coverage, or new live-send evidence. |
 | Intake cannot cross projects or overwrite dirty work (`PIPE-RESOURCE-7`). | Defer copying, then attempt save, reload, switch, close, and duplicate intake. Force same-ID projects at different paths and a late response after context invalidation. Assert preserved edits/saved bytes, no wrong-project resource, and normal metadata/close gates. | Partial; cancellation and stale outcomes are covered. Remaining transition and same-ID isolation cases are not established by this evidence. |
 | Metadata enrichment is ON by default and respects OFF (`PIPE-RESOURCE-8`, `11`). | With a fake SDK, add one file and a batch with missing/ON/OFF settings. Verify default ON dispatch, visible disclosure/model, exact request inputs/results, no extra opt-in prompt, saved OFF after restart/migration, no retroactive or reopen sends, one disclosed batch request, manual Retry behavior, and no model substitution. Inject no-model, send, response-validation, cancellation, and persistence failures; imports remain. | Partial; fixture/Electron evidence covers strict metadata mapping, OFF policy, cancellation, and stale outcomes. The remaining batch, restart, retry, and full failure-path checks are not established here. |
 | Enrichment cannot overwrite later author edits or change story (`PIPE-RESOURCE-8`). | Hold a result, edit title/description, change resource bytes, remove it, turn OFF, switch, or delete its project, then release the result. Check per-field/source guards, stable IDs/URIs, unchanged story/actions/review state, explicit error, and no replay after restart. | Partial; stale-result and author-edit protection are covered, and intake/enrichment leave story content unchanged. The remaining resource mutation and restart cases are not established here. |
-| Runtime representations are exact and honest (`PIPE-RESOURCE-9`–`15`). | Inspect fake SDK inputs for exact Markdown/text, selected public metadata, reviewed page evidence, the unannotated or flattened image bytes/MIME/digests, and no source paths, cookies, tokens, unselected files, or unreviewed content. For synthetic `.docx` fixtures, compare exact native attachment bytes and metadata with the retained original; test attachment failure and `.doc` rejection. Exercise documented model limits. Unsupported or unverified representations block Send; never switch models, fetch a URL body at add time, or convert DOCX to text. Synthetic transport tests prove submission only, not model comprehension. | Planned for the proposed metadata, annotation, and authenticated-page routes. Prior text/image/DOCX fixture evidence does not establish those routes. Native selected-model DOCX support remains unverified; content-aware DOCX Send stays blocked. |
+| Runtime representations are exact and honest (`PIPE-RESOURCE-9`–`15`). | Inspect fake SDK inputs for exact Markdown/text, selected public metadata, reviewed page evidence, the unannotated or flattened image bytes/MIME/digests, and no source paths, cookies, tokens, unselected files, or unreviewed content. For synthetic `.docx` fixtures, compare exact native attachment bytes and metadata with the retained original; test attachment failure and `.doc` rejection. Exercise documented model limits. Unsupported or unverified representations block Send; never switch models, fetch a URL body at add time, or convert DOCX to text. Synthetic transport tests prove submission only, not model comprehension. | Planned for full acceptance. The [current source evidence](./milestone-roadmap.md#scope-and-evidence-at-this-planning-checkpoint) includes synthetic exact image/annotation/DOCX payload and stale-byte guards. Native DOCX transport is allowlisted only for available `gpt-6.1-sol`; this adds no live comprehension evidence. Authenticated-page supply remains unimplemented; package and live checks remain open. |
 | Adaptive extraction improves demo-relevant evidence at a fixed budget (`PIPE-RESOURCE-12`). | On held-out synthetic clips, compare adaptive scene/state-change selection with uniform sampling at equal frame and model-call budgets. Use the author's recording for local extraction and review only. Measure important-transition recall and timestamp error; verify selected frames include useful before/change/after context and are not one unreadable contact sheet. Include static screens, fast cursor motion, subtle text changes, transitions, overlays, and dropped/duplicated frames. Do not send author media to a model or cloud service without separate authorization. | Planned; Integrations reports the local author-clip run in `test-results\high-fidelity-video-local-20261105-measured\evidence.json` and `quality-summary.json` (source SHA-256 `75cd9fe7a9eeb038ed50f889402f83183edbf45b03d34a2badb5c259dd961096`): 27.466633-second clip, 65 candidates, strongest overlay events near 6.783 and 10.783 seconds, 38.426-second run. Sampled Node RSS was 154,415,104 bytes; process-tree sampled working set was 259,596,288 bytes; child peak memory is unknown. In a synthetic nonzero-clock fixture, adaptive extraction found both labelled transitions at 0-second error; uniform eight-frame sampling had 0.375- and 0.125-second errors. Actual FFprobe presentation timestamps and absolute-timestamp seeking fixed a low-frame-rate end-frame failure. The author-clip before/change/after selection and held-out two-reviewer recall remain open. |
 | OCR and model observations preserve provenance and uncertainty (`PIPE-RESOURCE-12`). | Compare local OCR text, normalized boxes, and confidence with reviewer labels. Verify every generated visible-state/action claim links to source frame/OCR evidence and is labelled observed or inferred. Check that the system does not claim hidden state, invent text, or infer a click from cursor position alone. | Planned; the local author-clip OCR reads visible dashboard text, but its confidence is null. Synthetic Windows OCR matched 3 known strings exactly in `test-results\high-fidelity-validation\independent-verification.json`. The 65-candidate author-clip output includes pointer-lock overlay appearance/fade, not verified product actions. Reviewer-labelled OCR quality and model-claim checks remain open. |
 | Local audio classification identifies exact silence without dropping channels (`PIPE-RESOURCE-12`). | Use synthetic stereo fixtures with exact digital silence, near-silence, speech on either channel, music, and mixed audio. Verify channel-preserving measurements, classification thresholds, timing, and clear unknown states. | Planned; the author recording has exact digital zero in both stereo channels. The runtime returns `unclear` with activity candidates for audible material instead of claiming speech or omitting it. Other audio classes and thresholds remain unverified. |
@@ -2068,10 +2081,11 @@ Remaining implementation evidence and contract review:
    personal-media upload, Azure resource change, or OS setting change is
    authorized. Acceptance criteria remain Planned. M2 use remains a separate
    future decision.
-4. **D4 native document representation — Integrations:** Independently verify
-   SDK 1.0.28 native `.docx` transport and selected-model support with documented
-   limits. Use synthetic exact-attachment tests for original bytes/disclosure;
-   track support and comprehension evidence separately. Until support is
+4. **D4 native document representation — Integrations:** Current source allowlists
+   native `.docx` transport only for available `gpt-6.1-sol`; synthetic fixtures
+   check exact original bytes and disclosure. Complete SDK 1.0.28 and
+   selected-model support/limit checks; track comprehension evidence separately.
+   The current 261-test result adds no live comprehension evidence. Until support is
    verified, block the relevant content-aware Send and keep the import.
    Reject `.doc` with a clear error. No local DOCX parsing, text extraction or
    conversion, parser dependencies, Office automation, model switching, URL
