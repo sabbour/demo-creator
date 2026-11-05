@@ -1,0 +1,14 @@
+{
+  "name": "webview2-host-spike",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Time-boxed spike: host Microsoft Edge WebView2 inside an Electron window.",
+  "main": "main.js",
+  "scripts": {
+    "build": "node ../../node_modules/node-gyp/bin/node-gyp.js rebuild --arch=x64",
+    "start": "..\\..\\node_modules\\electron\\dist\\electron.exe ."
+  },
+  "dependencies": {
+    "node-addon-api": "8.9.2"
+  }
+}
