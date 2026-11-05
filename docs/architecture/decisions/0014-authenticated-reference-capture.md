@@ -1,6 +1,8 @@
 # ADR 0014: Capture authenticated references in an isolated app browser
 
-**Status:** Proposed.
+**Status:** Accepted on 2026-11-05 for the Windows native host boundary and
+fixture-only first implementation slice below. The full authenticated-reference
+flow remains Proposed. Product implementation and acceptance are not established.
 
 ## Context
 
@@ -102,18 +104,28 @@ Figma documents its
 
 ## Decision
 
-The author chose option 3 as the proposed direction: host Microsoft Edge
-WebView2 inside Electron through a native add-on. The recovered spike
-recommends the documented `AllowSingleSignOnUsingOSPrimaryAccount` API
-instead of the previously proposed undocumented Edge SSO flag. This is not
-the same host architecture as Copilot's Tauri app. Keep this ADR
-**Proposed**: the completed spike's conditional GO still requires reviewed
-go/no-go and an architecture decision before product-host implementation.
-The report does not approve the API as a product design. Option 1,
-the app-owned Edge app window, remains the documented fallback. Option 5
-remains a complement for provider data that an official API can return more
-safely or completely. Keep the existing ADR 0005 Edge/Playwright proposal
-for M2 capture until that separate decision changes.
+**Bounded verdict: GO for implementation, not release or private-site use.**
+The Lead accepts option 3 for the first slice: a Windows WebView2 child HWND
+hosted in Electron, with a main-owned controller and a narrow typed bridge.
+Use only the documented `AllowSingleSignOnUsingOSPrimaryAccount` API for
+future connected-site SSO. Do not copy the undocumented feature flag or the
+Copilot app's browser arguments. This is not Copilot's Tauri host architecture.
+
+This decision follows Ahmed Sabbour's 2026-11-05 direction to work on resource
+metadata preview and browser canvas in parallel, and the bounded review of the
+completed spike described below. It closes the architecture/start-work gate
+for this slice; it does not infer approval from the existence of spike code.
+Anonymous metadata preview can proceed independently under its existing
+contracts. Browser canvas means an actual embedded browser, not metadata
+cards or Demo Creator's playback Preview canvas.
+
+Option 1, the app-owned Edge app window, remains a fallback proposal if the
+native host cannot meet its gates. Do not launch it automatically. Option 5
+remains a possible complement for structured provider data. Neither fallback
+is part of this assignment. Keep the existing ADR 0005 Edge/Playwright proposal
+for M2 capture unchanged.
+
+### Evidence and limits
 
 **Recovered spike evidence (2026-11-05).** The Integrations final response
 from original app session `005ec22b-101b-434e-b6db-e30fedc4c8c0`, report
@@ -140,15 +152,130 @@ Remaining gates include native focus/layering and mixed-DPI acceptance,
 Windows CI/build and package checks, runtime availability/update behavior,
 distribution terms, and session protection/cleanup review.
 
-If reviewed go/no-go is no-go, stop product WebView2 host work and retain
-option 1 as the fallback proposal. Any further validation must use an
-isolated test window and dedicated profile. The author performs any sign-in.
-Do not store credentials in an app credential store, change a tenant or
-permissions, export or inject cookies, or record token or cookie values.
-Clear test profiles after use. No product implementation is authorized by
-this evidence reconciliation.
+The report supports a hardened host implementation, not direct activation of
+the spike harness. The harness defaults to a private portal and an undocumented
+flag. Its add-on exposes arbitrary `executeScript` and `callCdp` methods and
+does not establish product navigation, permission, or download policy. Keep the
+spike, reports, captures, profiles, and other recovered evidence unchanged.
+Use synthetic local fixtures for new implementation validation; do not replay
+the private-site probe.
 
-For the selected WebView2 path, if the architecture is approved:
+### First implementation slice and boundary
+
+Implement one embedded fixture browser with local viewport capture. Keep it
+outside the normal app startup and canvas registry until the sequential
+renderer hookup and native acceptance below. This is the first browser
+component, not completion of `PIPE-RESOURCE-15`.
+
+The following version-1 contract is chosen for implementation. These names
+describe new interfaces, not existing callable APIs:
+
+| Boundary | Producer, consumer, and allowed data |
+| --- | --- |
+| Fixture open | The dedicated Electron fixture harness asks main to open a registered `fixtureId`. Main resolves bundled synthetic HTML and creates the owner binding. No bridge caller supplies a URL, HTML, native handle, profile path, or browser arguments. This slice exposes no real-reference navigation operation. |
+| Owner binding | Main binds one opaque `browserId` to its trusted top-level window, canonical project-file identity, project version, request ID, and lifecycle generation. The harness supplies synthetic project/request context through a test dependency, not renderer authority. At most one native browser is active per window. |
+| Typed bridge | `layout`, `focus`, `captureLocal`, `cancel`, `close`, and `state` accept the owned `browserId` and strictly validated operation data. Reuse the trusted-sender/main-frame rule in `src\main\trusted-app-window.ts`. Check current context on entry and again after asynchronous work. Reject wrong-owner, stale, malformed, and late operations. No generic IPC dispatch, filesystem access, script execution, CDP, or page-to-app message bridge is exposed. |
+| Native controller | Main alone loads the add-on, owns its child HWND and isolated profile, installs policy before loading content, and receives lifecycle/focus events. Check Windows support before lazy loading; catch load/runtime failures without crashing app startup. The WebView2 document has no Electron preload, Node integration, app API, or app host object. The add-on does not expose the spike's general-purpose script/CDP methods. |
+| Layout and focus | The trusted renderer reports only the slot rectangle in device-independent pixels and a monotonic layout sequence. Main validates and clips it to the current content area, converts it once to physical pixels using the current display scale, and updates the native child. Hidden tabs, collapsed slots, stale layouts, and pending dialogs hide the child. Hide and release native focus before showing an Electron overlay or dialog; await that acknowledgement. Forward native tab-out direction to the trusted renderer and return focus to the invoking or next/previous control. |
+| Local capture | `captureLocal` returns a local-only capture ID, viewport PNG, pixel dimensions, capture time, SHA-256, and owner/navigation-generation binding. Cap encoded PNG at 8 MiB before copying it across the bridge; reject excess rather than truncate. No full-page, DOM, accessibility-tree, provider API, cache, or model payload is implemented in this slice. |
+| Supply state | Every fixture capture is `unreviewed` and blocked for model supply. Neither a capture ID, a renderer boolean, nor image-annotation review authorizes page Send. Leave `resource:authenticated-read` unsupported. Do not connect this bridge to chat dispatch, metadata enrichment, or SDK canvas RPCs. |
+
+Use main-owned embedded HTML with all external resource requests denied.
+Apply a restrictive content security policy to the bundled fixtures.
+Allow only the internally loaded fixture document; deny remote navigation,
+redirects, frames that leave that document, popups, downloads, external
+protocol handlers, browser permissions, and certificate-error bypasses.
+Enforce these rules in native WebView2 events as well as main validation, not
+only in renderer controls. Fixtures must not cause DNS or live-site requests.
+No install, download, update, author-media read, model request, or cloud request
+is part of this slice.
+
+Create a fresh app-owned profile per fixture run, outside project files and
+personal browser profiles. Keep OS-account SSO **off** in fixture mode; only
+the later explicit per-site Connect path may enable the documented setting.
+Do not inspect, export, inject, log, or dispatch cookies, tokens, browser
+storage, or credentials. Sign-in remains the author's action. This assignment
+does not change tenants, permissions, credential stores, or personal browser
+settings.
+
+Use a 10-second deadline for initialization, fixture load, and capture.
+Cancellation, close, project/version change, or native process failure
+invalidates the generation and any pending capture. Discard late completions
+and release local capture buffers. Close is idempotent and removes native
+handlers even after partial initialization. Wait up to five seconds for the
+owned browser process to exit before profile cleanup. If exit or cleanup
+cannot be confirmed, retain the owned profile as cleanup-pending and report
+the failure without exposing its contents; never delete a live or unknown
+profile. Retry or reload requires an explicit harness/user action, not an
+automatic private-site navigation.
+
+### Implementation ownership and acceptance
+
+**Next assignment: Integrations owns the host component and fixture proof.**
+Port the minimum native lifecycle/capture behavior into the files below.
+Do not import the private spike harness or change its artifacts. A missing
+native build input is a concrete build gate, not permission to install one.
+
+| Owner | File reservation for the next assignment |
+| --- | --- |
+| Integrations, now | New `native\webview2-host\src\addon.cc` and `native\webview2-host\binding.gyp`; new `src\main\reference-browser.ts`, `src\main\reference-browser-ipc.ts`, `src\shared\reference-browser.ts`, and `src\preload\reference-browser.ts`. Keep the preload module an unexposed typed factory until hookup. |
+| Integrations, now | New `test\reference-browser.test.ts`, `test\reference-browser-ipc.test.ts`, `test\fixtures\reference-browser\`, and `test\native\reference-browser-harness.cjs`. Use existing test tooling and a separate fixture entry point, not `src\main\electron-smoke.ts` or C3 tests. |
+| Experience, sequential follow-up | After the host contract handoff, wire the slot, focus, and local capture display through the existing Fluent UI 2 canvas host in `src\renderer\index.ts` and `src\renderer\styles.css`; extend `src\preload\index.ts` and `src\shared\ipc.ts` once, using the typed factory. Experience retains the current metadata-preview work and its unit fixtures without concurrent renderer edits by Integrations. |
+| Integrations, sequential follow-up | After coordinating entry-point ownership, register lifecycle/IPC in `src\main\index.ts`. The first assignment does not edit this file, package manifests/locks, build scripts, CI, existing resource-preview routes, or renderer files. Native build/package changes need a separately assigned owner and the gates below. |
+
+The minimum proof is the dedicated Electron window hosting a synthetic page
+as a native child and returning its local viewport PNG, with denied egress,
+safe lifecycle, and zero content dispatch. The harness is not a second browser
+framework or a new dynamic SDK bridge.
+
+| Acceptance case | Required evidence | State |
+| --- | --- | --- |
+| Embedded page and viewport capture | Load the registered synthetic page in the native child; match PNG dimensions to the physical slot, verify hash/time, and reject a capture over 8 MiB. No page content reaches a model, network log, or project file. | Planned |
+| Trust and navigation | Reject untrusted sender/subframe, unknown fixture/browser ID, wrong project/path/version, URL/HTML/script/CDP/path inputs, stale layout, and remote navigation/subresource/popup/download/permission attempts. Assert no external handler or network request runs. | Planned |
+| Native layout and keyboard | Verify resize and 150% scaling; move across monitors with different DPI; use real Tab and Shift+Tab in both directions. Verify toolbar click releases native focus, hidden tabs/collapse hide the native child, and acknowledged hide prevents overlays/dialogs from being covered. The spike does not close these cases. | Planned |
+| Cancellation and recovery | Hold initialization/capture, then cancel, switch project, close twice, time out, or force a native failure. Verify one terminal result, no late capture, safe partial-init teardown, bounded process exit, and owned-profile cleanup or an explicit cleanup-pending result. Reload must be deliberate. | Planned |
+| Honest unavailable and Send states | Missing/unsupported runtime or add-on leaves the app usable without a browser, installer, or automatic fallback launch. The authenticated-read route stays unsupported; local capture remains unreviewed and cannot authorize Send. Spy transports observe zero browser-triggered SDK/model calls. | Planned |
+
+Integrations can implement and run fixture/controller tests now using available
+tools. The native harness proves the embedded component; it does not prove
+the app's renderer hookup. Experience's sequential hookup and real native
+keyboard/layering/DPI checks are required before enabling a browser canvas in
+normal app use. No new visual system or UI concept is selected by this ADR.
+
+### Gates outside this decision
+
+- **Before real-site connection:** complete navigation and redirect policy for
+  approved HTTPS sites and their explicit sign-in routes, per-site
+  Connect/Disconnect, isolated-profile protection and cleanup review, and the
+  native focus/layering/DPI cases above. Do not enable a login host, persist a
+  signed-in profile, or navigate to a private site merely because this slice
+  passed. The author performs any later sign-in. Cross-tenant Conditional
+  Access support is not established by the recovered report.
+- **Before page-content Send:** implement and verify the existing
+  `PIPE-RESOURCE-15` request-bound capture, bounded readiness, same-origin
+  extraction, local redaction, exact-evidence review, cancellation, staleness,
+  and explicit **Send with reviewed page** gate. The host alone supplies none
+  of these approvals. Keep unimplemented page supply blocked.
+- **Before distribution:** prove Windows native build and CI, supported
+  architecture binaries and loader/`asarUnpack` layout, packaged app startup
+  with and without the runtime, runtime availability/update behavior, and
+  SDK/runtime redistribution terms. The spike's Node-API compatibility and
+  static-loader report are not packaged-product evidence.
+- **Evidence follow-up:** preserve the recovered report's provenance and
+  produce a redacted formal result artifact before product sign-in/release
+  acceptance. Its absence does not block this fixture-only implementation.
+  Do not publish private spike captures or profile data.
+
+No user-only decision blocks this slice. Wider reference capture, provider
+APIs, M2 capture, and other milestones are not approved by this decision.
+`PIPE-RESOURCE-15` remains Proposed for the full flow. Its older start-work
+gate is resolved only for this slice by this ADR; the coordinator must
+synchronize that wording and the roadmap without changing acceptance states.
+
+### Full reference capture flow — Proposed
+
+The following end-to-end requirements remain Proposed beyond the accepted
+host slice:
 
 - Open only an author-supplied HTTPS URL on an approved site. Use an isolated
   app-owned user-data folder for each connected provider or site. Do not use
@@ -240,13 +367,13 @@ future M2 capture but does not replace ADR 0005.
 
 ## Consequences
 
-- The author selected WebView2 hosted in Electron as the proposed direction.
-  The completed spike reports conditional GO; the architecture remains
-  Proposed pending reviewed go/no-go and a product architecture decision.
-- The reported Azure sign-in works through the Copilot app's Tauri/WebView2
-  path on one corporate machine. It does not prove that Edge app mode, a
-  native Electron integration, or WebView2 hosted in Electron will work on
-  other tenants, sites, devices, or Conditional Access policies.
+- The Windows native host boundary and fixture-only implementation slice are
+  accepted. The recovered conditional GO supports starting that work, not
+  declaring the full authenticated-reference flow implemented or accepted.
+- The recovered report describes signed-in Azure portal inside the spike's
+  Electron/WebView2 host on one corporate machine. It does not establish
+  support on other tenants, sites, devices, or Conditional Access policies.
+  The separate Copilot Tauri investigation is not a product API contract.
 - The report recommends the documented SSO API rather than the
   undocumented, changeable Edge feature flag. Hosting
   WebView2 in Electron needs a native build toolchain and the Evergreen
@@ -255,8 +382,8 @@ future M2 capture but does not replace ADR 0005.
 - The PRT-backed session is sensitive. Keep it in an isolated user-data
   folder, do not export cookies, and clear it on disconnect or sign-out.
   Local protection and backup behavior remain open.
-- Option 1, the Edge app window, remains the fallback if the native WebView2
-  host fails reviewed go/no-go or the remaining gates.
+- Option 1, the Edge app window, remains a fallback proposal if the native
+  WebView2 host fails the remaining gates. No automatic fallback is enabled.
 - Browser text capture is limited to the main page and same-origin frames.
   Screenshots can show cross-origin frames, but their hidden structure is not
   available to this proposal.
@@ -273,3 +400,5 @@ future M2 capture but does not replace ADR 0005.
 - [ADR 0007: Connect services through a wizard with least-privilege identities](./0007-connections-wizard-and-least-privilege-identities.md)
 - [ADR 0011: Supply bounded resource representations with purpose-specific send rules](./0011-bounded-resource-context-and-enrichment.md)
 - [Resources specification](../../specs/demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed)
+- [Canvas ownership and host boundaries](../../specs/chat-and-agent-ui.md#canvases)
+- [Architecture overview](../overview.md#9-architecture-decisions)
