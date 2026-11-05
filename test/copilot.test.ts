@@ -17,6 +17,7 @@ import {
   clientOptions,
   chatStoryInstructions,
   draftInstructions,
+  descriptionChatInstructions,
   generatedChatBatchResponseSchema,
   runtimeEnvironment,
 } from "../src/main/copilot.js";
@@ -27,6 +28,8 @@ import {
   generatedStorySchema
 } from "../src/shared/validation.js";
 import { makeTestDirectory, sampleProject } from "./helpers.js";
+import { a2uiCatalogId } from "../src/shared/a2ui.js";
+import { copilotErrorMessage, copilotRequestFailedMessage, unsupportedModelMessage } from "../src/shared/copilot-errors.js";
 
 const generatedStory = {
   cues: [{
@@ -129,10 +132,10 @@ class FakeClient implements DraftClient {
           throw this.generationError;
         }
         if (schema === generatedChatResponseSchema) {
-          return this.chatResponse ?? { story: generatedStory, a2uiMessages: [] };
+          return { message: "Review the proposed changes.", ...(this.chatResponse as object ?? { story: generatedStory, a2uiMessages: [] }) };
         }
         if (schema === generatedChatBatchResponseSchema) {
-          return this.chatResponse ?? { editions: [] };
+          return { message: "Review the proposed changes.", ...(this.chatResponse as object ?? { editions: [] }) };
         }
         return generatedStory;
       },
@@ -259,7 +262,7 @@ test("session settings isolate generation to one description and a fixed schema"
           assert.equal((await service.check()).ready, true);
           const response = await service.generateChat(prompt, "model-live");
           assert.deepEqual(response.story, story);
-          assert.deepEqual(response.a2uiMessages, malformedA2UI);
+          assert.equal(response.a2uiMessages, undefined);
 
           fake.chatResponse = {
             story: { cues: [{ id: "invalid", narration: "Bad story.", actions: [] }, {
@@ -380,14 +383,14 @@ test("session settings isolate generation to one description and a fixed schema"
         try {
           assert.equal((await service.check()).ready, true);
           const response = await service.generateChatBatch(prompt, "model-live");
-          assert.deepEqual(response, { editions: [{ editionId: "edition-a", story }] });
+          assert.deepEqual(response, { message: "Review the proposed changes.", editions: [{ editionId: "edition-a", story }] });
           assert.equal(fake.prompt, prompt);
           assert.equal(fake.schema, generatedChatBatchResponseSchema);
 
           fake.chatResponse = { editions: [] };
           await assert.rejects(
             () => service.generateChatBatch(prompt, "model-live"),
-            /exactly one result for every target edition/
+            /exactly one result for every target edition|Too small/
           );
           assert.equal(fake.createdSessions, 2,
             "The one-target result must be checked after the SDK response.");
@@ -486,6 +489,85 @@ test("session settings isolate generation to one description and a fixed schema"
   }
 });
 
+test("description draft reaches the fake SDK as description-only and returns a trusted chat candidate", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    const projectDirectory = path.join(directory.path, "project");
+    await mkdir(projectDirectory);
+    const store = new ProjectStore();
+    const project = sampleProject();
+    project.description = "Only this description is approved for the draft.";
+    const created = await store.create(projectDirectory, project);
+    const chat = new ChatService(store, service);
+    await service.check();
+    const result = await chat.generateDescriptionDraft("edition-1", "model-live", created.snapshot.version);
+    assert.equal(fake.prompt, project.description);
+    assert.equal(fake.schema, generatedChatResponseSchema);
+    assert.equal(result.details.prompt, fake.prompt);
+    assert.equal(result.details.instructions, descriptionChatInstructions);
+    assert.equal(fake.sessionConfig?.model, "model-live");
+    assert.deepEqual(fake.sessionConfig?.availableTools, []);
+    assert.deepEqual(result.candidate.story, story);
+    assert.equal(result.candidate.requestId, result.details.requestId);
+    assert.deepEqual(store.getSavedProject().editions[0]!.story, project.editions[0]!.story);
+    const applied = await chat.applyCandidate(result.candidate.candidateId, result.candidate.applyApprovalId);
+    assert.deepEqual(applied.snapshot.project.editions[0]!.story, story);
+    await chat.undoChange(applied.undoId);
+    assert.deepEqual(store.getSavedProject().editions[0]!.story, project.editions[0]!.story);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("fake SDK chat Send decodes strict JSON-string A2UI and preserves exact message/story consent", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    const projectDirectory = path.join(directory.path, "project");
+    await mkdir(projectDirectory);
+    const store = new ProjectStore();
+    const project = sampleProject();
+    await store.create(projectDirectory, project);
+    const chat = new ChatService(store, service);
+    const messages = [{
+      version: "1.0", createSurface: { surfaceId: "model_surface", catalogId: a2uiCatalogId }
+    }, {
+      version: "1.0", updateComponents: {
+        surfaceId: "model_surface", components: [{
+          id: "root", component: "Column", children: ["summary"]
+        }, { id: "summary", component: "Text", text: "Review the proposed story." }]
+      }
+    }];
+    fake.chatResponse = { message: "**Review** the proposed changes.", story: generatedStory, a2uiMessages: messages.map((message) => JSON.stringify(message)) };
+    assert.equal(generatedChatResponseSchema.safeParse(fake.chatResponse).success, true);
+    await service.check();
+    const result = await chat.sendMessage("Simplify the opening.", "edition-1", "model-live");
+    assert.deepEqual(JSON.parse(fake.prompt!), {
+      message: "Simplify the opening.", story: project.editions[0]!.story
+    });
+    assert.equal(fake.schema, generatedChatResponseSchema);
+    assert.match(result.details.instructions, /JSON-encoded A2UI/);
+    assert.deepEqual(result.candidate.story, story);
+    assert.equal(result.candidate.a2uiUnavailable, undefined);
+    assert.equal(result.candidate.a2uiSurface?.requestId, result.details.requestId);
+    assert.equal(result.candidate.a2uiSurface?.components[1]?.component, "Text");
+    assert.deepEqual(store.getSavedProject().editions[0]!.story, project.editions[0]!.story);
+    chat.discardCandidate(result.candidate.candidateId);
+    fake.chatResponse = { story: generatedStory, a2uiMessages: ["not JSON"] };
+    const malformed = await chat.sendMessage("Try again.", "edition-1", "model-live");
+    assert.equal(malformed.candidate.a2uiUnavailable, true);
+    assert.equal(malformed.candidate.a2uiSurface, undefined);
+    assert.deepEqual(malformed.candidate.story, story);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
 test("CopilotService keeps a valid story when invalid A2UI reaches ChatService", async () => {
   const testDirectory = await makeTestDirectory();
   const projectDirectory = path.join(testDirectory.path, "project");
@@ -553,35 +635,39 @@ test("generation schema requires nullable fields and normalizes nulls before pro
   }
 });
 
-test("model policy filters known unavailable entries and preserves unsupported-model errors", async () => {
+test("model discovery excludes Auto/router entries and blocks them before SDK requests", async () => {
   const testDirectory = await makeTestDirectory();
   const fake = new FakeClient();
-  const unsupportedAuto = new Error("HTTP 400: Unsupported model.");
   fake.models = [
     modelInfo("auto", "Auto", "enabled"),
+    modelInfo(" AUTO ", "Automatic", "enabled"),
+    modelInfo("router", "Router", "enabled"),
+    modelInfo("router-entry", "Auto", "enabled"),
+    modelInfo("model-live", "Live model", "enabled"),
     modelInfo("disabled-model", "Disabled model", "disabled"),
     modelInfo("unconfigured-model", "Unconfigured model", "unconfigured")
   ];
-  fake.generationError = unsupportedAuto;
   const service = new CopilotService(testDirectory.path, () => fake);
   try {
     const status = await service.check();
     assert.equal(status.ready, true);
     assert.deepEqual(status.models, [{
-      id: "auto",
-      name: "Auto",
+      id: "model-live",
+      name: "Live model",
+      vendorGroup: "Other",
       supportsReasoningEffort: false,
       supportedReasoningEfforts: [],
       maxContextWindowTokens: 10000
     }]);
 
-    await assert.rejects(() => service.generate("Description.", "auto"), (error) =>
-      error === unsupportedAuto
-    );
-    assert.equal(fake.sessionConfig?.model, "auto");
-    assert.deepEqual(fake.sessionConfig?.allowedModels, ["auto"]);
-    assert.equal(fake.createdSessions, 1);
-    assert.equal(fake.disconnected, true);
+    for (const id of ["auto", "Auto", " AUTO ", "router", "router-entry"]) {
+      assert.equal(service.isModelAvailable(id), false);
+      assert.equal(service.getModelChoice(id), undefined);
+      await assert.rejects(() => service.generate("Description.", id), /choose another model|currently available model/i);
+    }
+    assert.equal(fake.createdSessions, 0);
+    await service.generate("Description.", status.models[0]!.id);
+    assert.equal(fake.sessionConfig?.model, "model-live");
 
     await assert.rejects(
       () => service.generate("Description.", "disabled-model"),
@@ -591,6 +677,62 @@ test("model policy filters known unavailable entries and preserves unsupported-m
   } finally {
     await service.stop();
     await testDirectory.cleanup();
+  }
+});
+
+test("Auto-only inventory has no default, and SDK model failures expose only a plain message", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    fake.models = [modelInfo("auto", "Auto")];
+    const empty = await service.check();
+    assert.equal(empty.ready, false);
+    assert.deepEqual(empty.models, []);
+    assert.match(empty.message, /Auto is not supported/);
+    fake.models = [modelInfo("model-live", "Live model")];
+    await service.check();
+    fake.generationError = new Error("Execution failed: 400 The requested model is not supported. Request ID: private-id");
+    await assert.rejects(() => service.generate("Description.", "model-live"), {
+      message: unsupportedModelMessage
+    });
+
+    fake.generationError = new Error("Execution failed: 503 Request ID: private-id");
+    await assert.rejects(() => service.generate("Description.", "model-live"), {
+      message: copilotRequestFailedMessage
+    });
+    assert.equal(fake.disconnected, true);
+    assert.equal(copilotErrorMessage(new Error(
+      "Error invoking remote method 'copilot:generate': Error: Execution failed: 400 The requested model is not supported. Request ID: private-id"
+    )), unsupportedModelMessage);
+    assert.equal(copilotErrorMessage(new Error(
+      "Error invoking remote method 'chat:send-batch': Error: Choose an edition."
+    )), "Choose an edition.");
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("model vendor groups use only the explicit ID-prefix table, never display names", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const cases = [
+    ["claude-sonnet-5", "Anthropic"], ["gpt-6.1-sol", "OpenAI"],
+    ["o3-mini", "OpenAI"], ["o1", "OpenAI"], ["gemini-4-argon", "Google"],
+    ["grok-4.7", "xAI"], ["mai-code-2", "Microsoft"], ["GPT-example", "OpenAI"],
+    ["custom-model", "Other"], ["openai-model", "Other"], ["o-model", "Other"],
+    ["vendor/gpt-6", "Other"]
+  ] as const;
+  fake.models = cases.map(([id]) => modelInfo(id, "GPT Anthropic Microsoft"));
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    const status = await service.check();
+    assert.deepEqual(status.models.map(({ id, vendorGroup }) => [id, vendorGroup]), cases);
+    for (const [id, group] of cases) assert.equal(service.getModelChoice(id)?.vendorGroup, group);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
   }
 });
 
@@ -607,9 +749,9 @@ test("SDK disconnect failures stay visible while the temporary session folder is
     await assert.rejects(
       () => service.generate("Description.", "model-live"),
       (error: unknown) => error instanceof AggregateError &&
-        error.errors[0] === generationFailure &&
+        error.errors[0] instanceof Error && error.errors[0].cause === generationFailure &&
         error.errors[1] === disconnectFailure &&
-        error.message.includes(generationFailure.message)
+        error.message.includes(copilotRequestFailedMessage)
     );
     assert.equal(fake.disconnected, true);
     assert.deepEqual(
@@ -622,7 +764,8 @@ test("SDK disconnect failures stay visible while the temporary session folder is
   }
 });
 
-test("startup and runtime cleanup failures retain all errors", async () => {
+test("startup and runtime cleanup failures retain details in logs only", async (context) => {
+  const logged = context.mock.method(console, "error", () => {});
   const testDirectory = await makeTestDirectory();
   const fake = new FakeClient();
   const startFailure = new Error("Smoke start failure.");
@@ -643,9 +786,11 @@ test("startup and runtime cleanup failures retain all errors", async () => {
   try {
     const status = await service.check();
     assert.equal(status.ready, false);
-    assert.ok(status.message.includes(startFailure.message));
-    assert.ok(status.message.includes(stopFailure.message));
-    assert.ok(status.message.includes(removeFailure.message));
+    assert.ok(status.message.includes(copilotRequestFailedMessage));
+    assert.equal(status.message.includes(startFailure.message), false);
+    const error = logged.mock.calls[0]!.arguments[1] as AggregateError;
+    assert.equal(error.errors[0], startFailure);
+    assert.deepEqual((error.errors[1] as AggregateError).errors, [stopFailure, removeFailure]);
     assert.equal(fake.stopCalls, 1);
     assert.equal(removeAttempts, 1);
   } finally {
@@ -654,7 +799,8 @@ test("startup and runtime cleanup failures retain all errors", async () => {
   }
 });
 
-test("authentication-check and runtime-cleanup errors are both shown", async () => {
+test("authentication-check and runtime-cleanup details stay in logs", async (context) => {
+  const logged = context.mock.method(console, "error", () => {});
   const testDirectory = await makeTestDirectory();
   const fake = new FakeClient();
   const authFailure = new Error("Smoke auth-status failure.");
@@ -665,8 +811,10 @@ test("authentication-check and runtime-cleanup errors are both shown", async () 
   try {
     const status = await service.check();
     assert.equal(status.ready, false);
-    assert.ok(status.message.includes(authFailure.message));
-    assert.ok(status.message.includes(stopFailure.message));
+    assert.ok(status.message.includes(copilotRequestFailedMessage));
+    assert.match(status.message, /runtime cleanup also failed/i);
+    assert.equal(logged.mock.calls[0]!.arguments[1], authFailure);
+    assert.deepEqual((logged.mock.calls[1]!.arguments[1] as AggregateError).errors, [stopFailure]);
     assert.equal(fake.stopCalls, 1);
     assert.deepEqual(await readdir(path.join(testDirectory.path, "copilot-m1")), []);
   } finally {
@@ -707,7 +855,7 @@ test("only stored-user authentication is accepted; gh-cli auth does not list mod
     const status = await service.check();
     assert.equal(status.ready, false);
     assert.match(status.message, /stored user account/i);
-    assert.ok(status.message.includes(stopError.message));
+    assert.match(status.message, /runtime cleanup also failed/i);
     assert.equal(fake.stopCalls, 1);
     assert.equal(fake.listedModels, 0);
     await assert.rejects(() => service.generate("Description.", "model-live"), /check Copilot/i);

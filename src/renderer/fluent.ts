@@ -8,7 +8,6 @@ import {
   Combobox,
   Dialog,
   DialogSurface,
-  DialogTitle,
   Dropdown,
   Field,
   FluentProvider,
@@ -17,13 +16,24 @@ import {
   Option,
   Text,
   Textarea,
+  Switch,
   Tooltip,
+  Menu,
+  MenuTrigger,
+  MenuPopover,
+  MenuList,
+  MenuItem,
+  MessageBar,
+  MessageBarBody,
+  Spinner,
   webDarkTheme,
   webLightTheme
 } from "@fluentui/react-components";
 import {
   AddRegular,
   ArrowUpRegular,
+  ArrowMaximizeRegular,
+  ArrowMinimizeRegular,
   ArrowMoveRegular,
   ArrowSyncRegular,
   ArrowUndoRegular,
@@ -36,6 +46,7 @@ import {
   DocumentRegular,
   EditRegular,
   FolderOpenRegular,
+  ImageRegular,
   LinkRegular,
   MicRegular,
   MoreHorizontalRegular,
@@ -50,9 +61,11 @@ import {
   SquareRegular,
   StopRegular,
   SubtractRegular,
+  VideoRegular,
   WarningRegular
 } from "@fluentui/react-icons";
 import { copilotIconPaths } from "./icons.js";
+import { ComposerSettings, type ComposerSettingsState } from "./composer-settings.js";
 
 export const fluentIcons = {
   add: AddRegular,
@@ -60,6 +73,8 @@ export const fluentIcons = {
   sync: ArrowSyncRegular,
   undo: ArrowUndoRegular,
   maximize: SquareRegular,
+  "panel-maximize": ArrowMaximizeRegular,
+  "panel-restore": ArrowMinimizeRegular,
   restore: SquareMultipleRegular,
   check: CheckmarkRegular,
   "chevron-down": ChevronDownRegular,
@@ -70,6 +85,7 @@ export const fluentIcons = {
   document: DocumentRegular,
   edit: EditRegular,
   folder: FolderOpenRegular,
+  image: ImageRegular,
   link: LinkRegular,
   microphone: MicRegular,
   more: MoreHorizontalRegular,
@@ -83,7 +99,8 @@ export const fluentIcons = {
   settings: SettingsRegular,
   stop: StopRegular,
   subtract: SubtractRegular,
-  warning: WarningRegular
+  warning: WarningRegular,
+  video: VideoRegular
 } as const;
 
 export type FluentIconName = keyof typeof fluentIcons;
@@ -191,12 +208,14 @@ function setProviderTheme(provider: HTMLElement, theme: typeof activeTheme): voi
 }
 
 export function installFluentProvider(root: HTMLElement): void {
+  installOverflowTooltips(root.ownerDocument);
   rootsObserver ??= new MutationObserver(() => {
     for (const mounted of mountedRoots) {
       if (!mounted.container.isConnected) {
         mountedRoots.delete(mounted);
         mounted.root.unmount();
       }
+
     }
     for (const provider of themeProviders) {
       if (!provider.isConnected) {
@@ -230,8 +249,153 @@ export function installFluentProvider(root: HTMLElement): void {
   mounted.container.classList.add("fluent-app-root");
 }
 
+function installOverflowTooltips(owner: Document): void {
+  const labels = ".nav-label, .project-nav-title, .canvas-tab-label, .canvas-header h2, .changes-edition-name, .changes-group-title, .chat-mention-label, .chat-context-chip-label, .composer-trigger-label, .settings-header h2, .settings-project-name, .settings-project-path, .recent-project-path, .fui-MenuItem__content, .fui-MenuItem__secondaryContent";
+  const observed = new Set<HTMLElement>();
+  const measure = (label: HTMLElement): boolean => {
+    const truncated = label.clientWidth > 0 && label.scrollWidth > label.clientWidth;
+    label.classList.toggle("is-truncated", truncated);
+    if (!truncated && label === target && !label.closest("[data-label-tip]")) hide();
+    return truncated;
+  };
+  const resizeObserver = new ResizeObserver(entries => {
+    for (const entry of entries) measure(entry.target as HTMLElement);
+  });
+  let scheduled = false;
+  const refresh = (): void => {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(() => {
+      scheduled = false;
+      for (const label of observed) {
+        if (!label.isConnected) { resizeObserver.unobserve(label); observed.delete(label); }
+      }
+      for (const label of Array.from(owner.querySelectorAll<HTMLElement>(labels))) {
+        if (!observed.has(label)) { observed.add(label); resizeObserver.observe(label); }
+        measure(label);
+        if (label.clientWidth && !label.closest("button, a, [role=button], [role=tab], [role=menuitem], [role=menuitemradio], [tabindex]")) label.tabIndex = 0;
+      }
+      if (target && !target.isConnected) hide();
+    });
+  };
+  let target: HTMLElement | undefined;
+  let content = "";
+  let visible = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const tooltipId = "overflow-label-tooltip";
+  const { host, mounted } = createFluentNode(() => visible && target ? React.createElement(
+    Tooltip,
+    {
+      content: { children: content, id: tooltipId },
+      relationship: "description",
+      visible,
+      positioning: { target: target ?? null },
+      withArrow: true
+    },
+    React.createElement("span", { "aria-hidden": true })
+  ) : null);
+  owner.body.append(host);
+  const hide = (): void => {
+    if (!target && !visible) return;
+    clearTimeout(timer);
+    if (target?.getAttribute("aria-describedby") === tooltipId) target.removeAttribute("aria-describedby");
+    target = undefined;
+    visible = false;
+    queueMicrotask(() => mounted.render());
+  };
+  const findOverflow = (start: HTMLElement): HTMLElement | undefined => {
+    const control = start.closest<HTMLElement>("button, a, [role=button], [role=tab], [role=menuitem], [role=menuitemradio]") ?? start;
+    return [control, ...Array.from(control.querySelectorAll<HTMLElement>("*"))].find(element =>
+      element.matches(labels) && measure(element)
+    );
+  };
+  const show = (event: Event): void => {
+    if (!(event.target instanceof HTMLElement)) return;
+    const explanation = event.target.closest<HTMLElement>("[data-label-tip]");
+    const overflow = findOverflow(event.target);
+    const next = overflow ?? explanation ?? undefined;
+    if (next === target) return;
+    hide();
+    if (!next) return;
+    target = next;
+    content = [
+      overflow ? explanation?.getAttribute("data-label-title") ?? overflow.textContent : "",
+      explanation?.getAttribute("data-label-tip")
+    ].filter(Boolean).join(" — ");
+    timer = setTimeout(() => {
+      if (!next.isConnected || (!explanation && !findOverflow(next))) { hide(); return; }
+      visible = true;
+      next.setAttribute("aria-describedby", tooltipId);
+      mounted.render();
+    }, 350);
+  };
+  owner.addEventListener("pointerover", show);
+  owner.addEventListener("focusin", show);
+  owner.addEventListener("pointerout", event => {
+    if (event.relatedTarget instanceof Node && target?.closest("button, a, [role=button]")?.contains(event.relatedTarget)) return;
+    hide();
+  });
+  owner.addEventListener("focusout", hide);
+  owner.addEventListener("keydown", event => { if (event.key === "Escape") hide(); });
+  owner.addEventListener("scroll", () => {
+    const control = target?.closest("button, a, [role=button], [role=tab], [tabindex]") ?? target;
+    if (!control?.contains(owner.activeElement)) hide();
+  }, true);
+  owner.defaultView?.addEventListener("resize", hide);
+  new MutationObserver(refresh).observe(owner.body, {
+    childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ["hidden", "dir"]
+  });
+  refresh();
+}
+
 export function fluentNode(element: ReactElement): HTMLElement {
   return createFluentNode(() => element).host;
+}
+
+export function fluentDocumentMenu(
+  label: string,
+  actions: Array<{ label: string; disabled?: boolean; onClick(): void }>
+): HTMLElement {
+  return fluentNode(React.createElement(Menu, { children: [
+    React.createElement(MenuTrigger, { key: "trigger", disableButtonEnhancement: true },
+      React.createElement(Button, {
+        appearance: "transparent", size: "small", className: "document-menu-trigger",
+        "aria-label": label, icon: React.createElement(MoreHorizontalRegular)
+      })),
+    React.createElement(MenuPopover, { key: "menu" },
+      React.createElement(MenuList, { "aria-label": label },
+        ...actions.map(action => React.createElement(MenuItem, {
+          key: action.label, disabled: action.disabled ?? false, onClick: action.onClick
+        }, action.label))))
+  ] }));
+}
+
+export function fluentChatError(text: string, requestId: string, retry: () => void, disabled: boolean): HTMLElement {
+  return fluentNode(React.createElement(MessageBar, { intent: "error", layout: "multiline" },
+    React.createElement(MessageBarBody, null,
+      React.createElement("p", null, text),
+      React.createElement(Button, { appearance: "subtle", size: "small", onClick: retry, disabled }, "Retry"),
+      React.createElement("details", null,
+        React.createElement("summary", null, "Details"),
+        React.createElement("p", null, requestId ? `Request ID: ${requestId}` : "No request ID was returned.")
+      )
+    )));
+}
+
+export function fluentChatProgress(label: string): HTMLElement {
+  return fluentNode(React.createElement(Spinner, { size: "tiny", label, labelPosition: "after" }));
+}
+
+export function fluentComposerSettings(initial: ComposerSettingsState): {
+  host: HTMLElement;
+  update(state: ComposerSettingsState): void;
+} {
+  let state = initial;
+  const { host, mounted } = createFluentNode(
+    () => React.createElement(ComposerSettings, { state }),
+    "composer-settings-host"
+  );
+  return { host, update: (next) => { state = next; mounted.render(); } };
 }
 
 export function fluentText<K extends keyof HTMLElementTagNameMap>(
@@ -282,6 +446,10 @@ export function fluentIconContainerElement(
 export function fluentLabel(value: string, htmlFor?: string): HTMLLabelElement {
   const host = fluentNode(React.createElement(Label, { htmlFor }, value));
   return host as unknown as HTMLLabelElement;
+}
+
+export function fluentSwitch(label: string, checked: boolean): HTMLElement {
+  return fluentNode(React.createElement(Switch, { "aria-label": label, defaultChecked: checked }));
 }
 
 export function fluentBadge(
@@ -794,7 +962,6 @@ export function fluentDialogFromElement(
     ? original.querySelector<HTMLElement>(".settings-header")
     : null;
   const settingsTitle = settingsHeader?.querySelector<HTMLElement>("#settings-title")?.textContent?.trim();
-  settingsHeader?.remove();
   const contentNodes = Array.from(original.childNodes);
   const host = createFluentHost("fluent-dialog-controller");
   original.replaceWith(host);
@@ -875,17 +1042,6 @@ export function fluentDialogFromElement(
       contentMoved = true;
     }
   };
-  const dialogTitle = settingsTitle
-    ? React.createElement(
-        "header",
-        { className: "settings-header" },
-        React.createElement(
-          DialogTitle,
-          { id: labelledBy },
-          settingsTitle
-        )
-      )
-    : null;
   const settingsCloseButton = settingsTitle
     ? React.createElement(Button, {
         id: "close-settings",
@@ -912,13 +1068,14 @@ export function fluentDialogFromElement(
             "aria-labelledby": labelledBy,
             ref: bindSurface
           },
-          dialogTitle,
           settingsCloseButton,
-          React.createElement("div", { ref: attachContent })
+          React.createElement("div", { className: "fluent-dialog-content", ref: attachContent })
         ),
         onOpenChange: (_event, data) => {
           if (!data.open && data.type === "escapeKeyDown") {
-            close();
+            const cancel = new Event("cancel", { cancelable: true });
+            surface?.dispatchEvent(cancel);
+            if (!cancel.defaultPrevented) close();
           }
         }
       }

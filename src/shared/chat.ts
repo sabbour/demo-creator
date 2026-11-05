@@ -72,6 +72,7 @@ export interface ChatSendResult {
 }
 
 export interface ChatCandidate {
+  message: string;
   candidateId: string;
   applyApprovalId: string;
   requestId: string;
@@ -102,9 +103,10 @@ export interface ChatUndoResult {
 }
 
 export type ChatReferenceRepresentation =
+  | { type: "resource" }
   | { type: "text"; content: string }
   | { type: "url"; url: string }
-  | { type: "attachment"; mimeType: string; sha256: string };
+  | { type: "attachment"; mimeType: string; sha256: string; byteLength?: number | undefined; displayName?: string | undefined; conversion?: string | undefined };
 
 export interface ChatReferenceContext {
   referenceId: string;
@@ -124,6 +126,8 @@ export interface ChatBatchRequestTarget {
 }
 
 export interface ChatBatchRequestPreview {
+  resourceInputs?: import("./resources.js").ResourcePayload[];
+  attachments?: import("./resources.js").ResourceBlob[];
   requestId: string;
   consentId: string;
   projectId: string;
@@ -149,6 +153,7 @@ export interface ChatBatchCandidateEdition {
 }
 
 export interface ChatBatchCandidate {
+  message: string;
   candidateId: string;
   applyApprovalId: string;
   requestId: string;
@@ -163,6 +168,7 @@ export interface ChatBatchSendResult {
 }
 
 const referenceRepresentationSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("resource") }).strict(),
   z.object({ type: z.literal("text"), content: z.string().min(1) }).strict(),
   z.object({
     type: z.literal("url"),
@@ -171,7 +177,10 @@ const referenceRepresentationSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("attachment"),
     mimeType: nonBlank,
-    sha256: z.string().regex(/^[a-f0-9]{64}$/)
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    byteLength: z.number().int().nonnegative().optional(),
+    displayName: nonBlank.optional(),
+    conversion: nonBlank.optional()
   }).strict()
 ]);
 

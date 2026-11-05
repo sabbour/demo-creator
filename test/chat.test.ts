@@ -44,13 +44,17 @@ function fakeCopilot(responder?: ChatResponder): {
   const copilot = {
     isModelAvailable: (modelId: string) => modelId === "model-1",
     getModelChoice: () => undefined,
+    generateDescriptionChat: async (description: string) => {
+      prompts.push(description);
+      return { message: "Review the proposed changes.", story: await respond(description), a2uiMessages: [] };
+    },
     generateChat: async (prompt: string) => {
       prompts.push(prompt);
-      return respond(prompt);
+      return { message: "Review the proposed changes.", ...await respond(prompt) as object };
     },
     generateChatBatch: async (prompt: string) => {
       prompts.push(prompt);
-      return respondBatch(prompt);
+      return { message: "Review the proposed changes.", ...await respondBatch(prompt) as object };
     }
   } as unknown as CopilotService;
   return {
@@ -109,6 +113,70 @@ function addThirdEdition(project: ReturnType<ProjectStore["getSavedProject"]>): 
     story: { cues: [{ id: "cue-3", narration: "Keep the third story.", actions: [] }] }
   });
 }
+
+test("description-only draft uses the shared candidate Apply, Discard and guarded Undo pipeline", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    project.description = "Only this description may leave the app.";
+    project.editions[0]!.reviewState = "reviewed";
+    addSecondEdition(project);
+    const saved = await setup.store.save(project, setup.version);
+    const generated: Story = { cues: [{ id: "new-cue", narration: "A new plan.", actions: [] }] };
+    const copilot = fakeCopilot(async () => generated);
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const edition = project.editions[0]!;
+    const originalYaml = await readFile(setup.projectFile);
+    const result = await chat.generateDescriptionDraft(edition.id, "model-1", saved.version);
+    assert.deepEqual(copilot.prompts, [project.description]);
+    assert.equal(result.details.prompt, project.description);
+    assert.equal(result.details.editionId, edition.id);
+    assert.equal(result.details.projectVersion, saved.version);
+    assert.deepEqual([...(result.details.responseSchema.required as string[])].sort(), ["a2uiMessages", "message", "story"]);
+    assert.deepEqual(await readFile(setup.projectFile), originalYaml);
+    assert.deepEqual(result.candidate.story, generated);
+    await assert.rejects(() => chat.applyCandidate(result.candidate.candidateId, "forged"), /approval is missing/);
+    const applied = await chat.applyCandidate(result.candidate.candidateId, result.candidate.applyApprovalId);
+    assert.deepEqual(applied.snapshot.project.editions[0]!.story, generated);
+    assert.deepEqual(applied.snapshot.project.editions[1], project.editions[1]);
+    const undone = await chat.undoChange(applied.undoId);
+    assert.deepEqual(undone.snapshot.project.editions[0]!.story, edition.story);
+    assert.equal(undone.snapshot.project.editions[0]!.reviewState, "reviewed");
+    const second = await chat.generateDescriptionDraft(edition.id, "model-1", undone.snapshot.version);
+    chat.discardCandidate(second.candidate.candidateId);
+    await assert.rejects(() => chat.applyCandidate(second.candidate.candidateId, second.candidate.applyApprovalId), /no longer active/);
+    assert.deepEqual(setup.store.getSavedProject().editions[0]!.story, edition.story);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("description draft blocks stale versions, wrong models and changed results", async () => {
+  const setup = await setupProject();
+  try {
+    const generated: Story = { cues: [{ id: "new-cue", narration: "A new plan.", actions: [] }] };
+    const copilot = fakeCopilot(async () => generated);
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const editionId = setup.store.getSavedProject().editions[0]!.id;
+    await assert.rejects(() => chat.generateDescriptionDraft(editionId, "model-1", "0".repeat(64)), /project changed/);
+    await assert.rejects(() => chat.generateDescriptionDraft(editionId, "auto", setup.version), /available model/);
+    await assert.rejects(() => chat.generateDescriptionDraft("missing", "model-1", setup.version), /edition no longer exists/);
+    assert.deepEqual(copilot.prompts, []);
+    const project = setup.store.getSavedProject();
+    project.description = "Generate this plan.";
+    const restored = await setup.store.save(project, setup.version);
+    copilot.setResponder(async () => {
+      const changed = setup.store.getSavedProject();
+      changed.description = "Changed while generating.";
+      await setup.store.save(changed, restored.version);
+      return generated;
+    });
+    await assert.rejects(() => chat.generateDescriptionDraft(editionId, "model-1", restored.version), /changed|reload/i);
+    assert.deepEqual(setup.store.getSavedProject().editions[0]!.story, project.editions[0]!.story);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
 
 test("chat sends only the consented message and selected edition story, then applies and undoes a reviewed replacement", async () => {
   const setup = await setupProject();

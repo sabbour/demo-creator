@@ -41,3 +41,4 @@ await mkdir(resolve(output, "renderer"), { recursive: true });
 await cp("src/renderer/index.html", "dist/renderer/index.html");
 await cp("src/renderer/styles.css", "dist/renderer/styles.css");
 await cp("src/renderer/icon-licenses.txt", "dist/renderer/icon-licenses.txt");
+await cp("THIRD_PARTY_NOTICES.md", "dist/THIRD_PARTY_NOTICES.md");

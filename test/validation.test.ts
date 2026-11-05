@@ -244,3 +244,21 @@ test("YAML round trip preserves the project contract", () => {
   const project = sampleProject();
   assert.deepEqual(parseProjectYaml(stringifyProjectYaml(project)), project);
 });
+test("saved documents require safe retained paths, exact metadata, and supported extensions", () => {
+  const project = sampleProject();
+  const document = {
+    id: "document", kind: "document", uri: "references/original.docx",
+    byteLength: 0, sha256: "a".repeat(64), formatStatus: "not-inspected"
+  };
+  for (const suffix of [".docx", ".md", ".markdown", ".txt"]) {
+    assert.equal(validateProject({ ...project, references: [{ ...document, uri: `references/original${suffix}` }] }).references[0]!.kind, "document");
+  }
+  for (const change of [
+    { uri: "../escape.docx" }, { uri: "references/executable.exe" },
+    { byteLength: -1 }, { byteLength: 1.5 }, { sha256: "bad" }, { sha256: "A".repeat(64) },
+    { sha256: undefined }, { byteLength: undefined }, { formatStatus: undefined },
+    { formatStatus: "extracted" }, { extractedText: "not permitted" }
+  ]) {
+    assert.throws(() => validateProject({ ...project, references: [{ ...document, ...change }] }));
+  }
+});

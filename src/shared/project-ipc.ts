@@ -9,7 +9,9 @@ export const projectIpcChannels = {
   projectDeleteConfirm: "project:delete-confirm",
   projectMigrationPrepare: "project:migration-prepare",
   projectMigrationConfirm: "project:migration-confirm",
-  projectMigrationSwitch: "project:migration-switch"
+  projectMigrationSwitch: "project:migration-switch",
+  layoutMigrationPrepare: "project:layout-migration-prepare",
+  layoutMigrationConfirm: "project:layout-migration-confirm"
 } as const;
 
 export interface ProjectSettingsState {
@@ -77,6 +79,8 @@ export type ProjectMigrationResult =
     };
 
 export interface ProjectLifecycleApi {
+  prepareLayoutMigration(expectedVersion: string): Promise<LayoutMigrationPlan>;
+  confirmLayoutMigration(confirmationId: string, confirmed: boolean): Promise<LayoutMigrationResult>;
   getProjectSettings(projectFilePath: string): Promise<ProjectSettingsState>;
   setProjectAutoEnrichment(projectFilePath: string, value: boolean): Promise<ProjectSettingsState>;
   retryProjectSettings(projectFilePath: string): Promise<ProjectSettingsState>;
@@ -90,3 +94,14 @@ export interface ProjectLifecycleApi {
     warnings: string[];
   }>;
 }
+
+export interface LayoutMigrationPlan {
+  confirmationId: string;
+  projectName: string;
+  editionCount: number;
+  expiresAt: number;
+}
+
+export type LayoutMigrationResult =
+  | { kind: "cancelled" }
+  | { kind: "migrated"; snapshot: { project: DemoProject; version: string }; warnings: string[] };

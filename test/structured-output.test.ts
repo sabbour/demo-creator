@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { generatedChatBatchResponseSchema, resourceMetadataSchema } from "../src/main/copilot.js";
+import { generatedChatResponseSchema, generatedStorySchema, normalizeGeneratedChatResponse } from "../src/shared/validation.js";
+import { a2uiCatalogId } from "../src/shared/a2ui.js";
+
+type JsonSchema = Record<string, unknown>;
+
+function assertStrictSchema(schema: JsonSchema, location = "response"): void {
+  assert.ok(typeof schema.type === "string" || Array.isArray(schema.type) || Array.isArray(schema.anyOf),
+    `${location} must have type or anyOf`);
+  if (Array.isArray(schema.anyOf)) {
+    schema.anyOf.forEach((branch, index) => assertStrictSchema(branch as JsonSchema, `${location}.anyOf[${index}]`));
+  }
+  if (schema.type === "object") {
+    assert.equal(schema.additionalProperties, false, `${location} must reject extra properties`);
+    const properties = schema.properties as Record<string, JsonSchema>;
+    assert.ok(properties && typeof properties === "object", `${location} needs properties`);
+    assert.deepEqual([...(schema.required as string[] ?? [])].sort(), Object.keys(properties).sort(),
+      `${location} must require every property`);
+    for (const [name, property] of Object.entries(properties)) assertStrictSchema(property, `${location}.${name}`);
+  }
+  if (schema.type === "array") {
+    assert.ok(schema.items && typeof schema.items === "object", `${location} needs typed items`);
+    assertStrictSchema(schema.items as JsonSchema, `${location}.items`);
+  }
+}
+
+test("every SDK response schema has typed nodes and closed objects with all properties required", () => {
+  for (const schema of [generatedStorySchema, generatedChatResponseSchema, generatedChatBatchResponseSchema, resourceMetadataSchema]) {
+    assertStrictSchema(schema.toJSONSchema() as JsonSchema);
+  }
+  const emitted = generatedChatResponseSchema.toJSONSchema() as JsonSchema;
+  const properties = emitted.properties as Record<string, JsonSchema>;
+  assert.deepEqual(Object.keys(properties).sort(), ["a2uiMessages", "message", "story"]);
+  assert.equal((properties.a2uiMessages!.items as JsonSchema).type, "string");
+  properties.a2uiMessages!.items = {};
+  assert.throws(() => assertStrictSchema(emitted), /response.a2uiMessages.items must have type or anyOf/);
+
+  const openObject = generatedStorySchema.toJSONSchema() as JsonSchema;
+  openObject.additionalProperties = true;
+  assert.throws(() => assertStrictSchema(openObject), /must reject extra properties/);
+  const optionalObject = generatedStorySchema.toJSONSchema() as JsonSchema;
+  optionalObject.required = [];
+  assert.throws(() => assertStrictSchema(optionalObject), /must require every property/);
+});
+
+test("JSON-string A2UI transport is decoded and strictly checked without losing a valid story", () => {
+  const story = { cues: [{ id: "cue", narration: "A plan.", actions: [], componentRef: null }] };
+  const message = {
+    version: "1.0",
+    createSurface: { surfaceId: "surface", catalogId: a2uiCatalogId }
+  };
+  const wire = { message: "A **Markdown** reply.", story, a2uiMessages: [JSON.stringify(message)] };
+  assert.equal(generatedChatResponseSchema.safeParse(wire).success, true);
+  assert.deepEqual(normalizeGeneratedChatResponse(wire).a2uiMessages, [message]);
+  assert.equal(generatedChatResponseSchema.safeParse({ ...wire, a2uiMessages: [message] }).success, false);
+  for (const invalid of ["{broken", JSON.stringify({ ...message, extra: true }), JSON.stringify({
+    version: "1.0", updateComponents: { surfaceId: "surface", components: [{
+      id: "root", component: "Text", text: "Unsafe link", url: "https://example.test"
+    }] }
+  })]) {
+    const normalized = normalizeGeneratedChatResponse({ ...wire, a2uiMessages: [invalid] });
+    assert.deepEqual(normalized.story.cues[0], { id: "cue", narration: "A plan.", actions: [] });
+    assert.equal(normalized.a2uiMessages, undefined);
+  }
+});

@@ -2,11 +2,48 @@ import { Resvg } from "@resvg/resvg-js";
 import { lstat, open, readFile } from "node:fs/promises";
 import path from "node:path";
 import type { ReferenceKind } from "../shared/model.js";
+import { assertImageDimensions } from "./raster-image.js";
 
 const imageExtensions = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg"]);
 const videoExtensions = new Set([".mp4", ".webm"]);
+const documentExtensions = new Set([".docx", ".md", ".markdown", ".txt"]);
+
+export async function assertDocumentFile(filePath: string): Promise<void> {
+  const info = await lstat(filePath);
+  if (!info.isFile() || info.isSymbolicLink() || !documentExtensions.has(path.extname(filePath).toLowerCase())) {
+    throw new Error("Documents must be regular DOCX, Markdown, or text files, not links.");
+  }
+  if (path.extname(filePath).toLowerCase() !== ".docx") {
+    decodeResourceText(await readFile(filePath));
+  }
+}
+
+export function decodeResourceText(bytes: Buffer): string {
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    if (text.includes("\0")) {
+      throw new Error("Binary text");
+    }
+    return text;
+  } catch {
+    throw new Error("Text and Markdown resources must use UTF-8 without null bytes.");
+  }
+}
+
+export async function readDocument(filePath: string): Promise<{ bytes: Buffer; mimeType: string }> {
+  await assertDocumentFile(filePath);
+  return {
+    bytes: await readFile(filePath),
+    mimeType: path.extname(filePath).toLowerCase() === ".docx"
+      ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+      : path.extname(filePath).toLowerCase() === ".txt" ? "text/plain" : "text/markdown"
+  };
+}
 
 export async function assertMediaFile(filePath: string, kind: ReferenceKind): Promise<void> {
+  if (kind !== "screenshot" && kind !== "walkthroughVideo") {
+    throw new Error("Choose an image or video for media validation.");
+  }
   const fileInfo = await lstat(filePath);
   if (!fileInfo.isFile() || fileInfo.isSymbolicLink()) {
     throw new Error("Reference media must be a regular file, not a link.");
@@ -45,6 +82,10 @@ export async function assertMediaFile(filePath: string, kind: ReferenceKind): Pr
 }
 
 export function renderSafeSvg(source: Buffer): Buffer {
+  return Buffer.from(safeSvgRenderer(source).render().asPng());
+}
+
+export function safeSvgRenderer(source: Buffer): Resvg {
   const svg = source.toString("utf8");
   if (
     svg.includes("\0") ||
@@ -59,7 +100,9 @@ export function renderSafeSvg(source: Buffer): Buffer {
   }
 
   try {
-    return Buffer.from(new Resvg(svg, { font: { loadSystemFonts: false } }).render().asPng());
+    const renderer = new Resvg(svg, { font: { loadSystemFonts: false } });
+    assertImageDimensions(Math.ceil(renderer.width), Math.ceil(renderer.height));
+    return renderer;
   } catch {
     throw new Error("This SVG could not be rendered safely.");
   }

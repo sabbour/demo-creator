@@ -1,12 +1,63 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 import {
   chatBatchIpcChannels,
   type DesktopApi,
   type WindowState
 } from "../shared/ipc.js";
 import { projectIpcChannels } from "../shared/project-ipc.js";
+import { autosaveIpcChannels, type AutosaveState } from "../shared/autosave.js";
+import { videoToolsChannels } from "../shared/video-tools.js";
+import { copilotErrorMessage } from "../shared/copilot-errors.js";
+import { chatStreamChannel, type ChatStreamEvent } from "../shared/chat-stream.js";
+import { resourcePreviewChannels } from "../shared/reference-preview.js";
+
+async function invokeCopilot(channel: string, ...args: unknown[]) {
+  try {
+    return await ipcRenderer.invoke(channel, ...args);
+  } catch (error) {
+    throw new Error(copilotErrorMessage(error));
+  }
+}
 
 const api: DesktopApi = {
+  getResourcePreview: (referenceId, expectedVersion) => ipcRenderer.invoke(resourcePreviewChannels.preview, referenceId, expectedVersion),
+  refreshResourceLink: (referenceId, expectedVersion, allowHttp) => ipcRenderer.invoke(resourcePreviewChannels.refreshLink, referenceId, expectedVersion, allowHttp),
+  readAuthenticatedReference: (referenceId) => ipcRenderer.invoke(resourcePreviewChannels.authenticatedRead, referenceId),
+  getImageAnnotations: (referenceId, expectedVersion) => ipcRenderer.invoke(resourcePreviewChannels.annotationsGet, referenceId, expectedVersion),
+  stageImageAnnotations: (referenceId, expectedVersion, sourceSha256, marks) =>
+    ipcRenderer.invoke(resourcePreviewChannels.annotationsStage, referenceId, expectedVersion, sourceSha256, marks),
+  reviewImageAnnotations: (referenceId, expectedVersion, revisionId, renderedSha256) =>
+    ipcRenderer.invoke(resourcePreviewChannels.annotationsReview, referenceId, expectedVersion, revisionId, renderedSha256),
+  queueProjectAutosave: (project, version) => ipcRenderer.invoke(autosaveIpcChannels.queue, project, version),
+  flushProjectAutosave: () => ipcRenderer.invoke(autosaveIpcChannels.flush),
+  getProjectAutosaveState: () => ipcRenderer.invoke(autosaveIpcChannels.state),
+  undoProjectEdit: () => ipcRenderer.invoke(autosaveIpcChannels.undo),
+  redoProjectEdit: () => ipcRenderer.invoke(autosaveIpcChannels.redo),
+  onProjectAutosaveState: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: AutosaveState) => listener(state);
+    ipcRenderer.on(autosaveIpcChannels.changed, handler);
+    return () => ipcRenderer.removeListener(autosaveIpcChannels.changed, handler);
+  },
+  openExternalLink: (url) => invokeCopilot("external:open-url", url),
+  onChatStream: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, event: ChatStreamEvent) => listener(event);
+    ipcRenderer.on(chatStreamChannel, handler);
+    return () => ipcRenderer.removeListener(chatStreamChannel, handler);
+  },
+  getVideoToolsStatus: () => ipcRenderer.invoke(videoToolsChannels.status),
+  detectVideoTools: () => ipcRenderer.invoke(videoToolsChannels.detect),
+  selectVideoTools: (executable) => ipcRenderer.invoke(videoToolsChannels.select, executable),
+  browseVideoTools: () => ipcRenderer.invoke(videoToolsChannels.browse),
+  openVideoToolsDownloadGuide: () => ipcRenderer.invoke(videoToolsChannels.guide),
+  prepareLayoutMigration: (expectedVersion) =>
+    ipcRenderer.invoke(projectIpcChannels.layoutMigrationPrepare, expectedVersion),
+  confirmLayoutMigration: (confirmationId, confirmed) =>
+    ipcRenderer.invoke(projectIpcChannels.layoutMigrationConfirm, confirmationId, confirmed),
+  acquireResources: (expectedVersion, transfer, source) =>
+    ipcRenderer.invoke("resource:acquire", expectedVersion, transfer, source),
+  droppedFilePaths: (files) => files.map((file) => webUtils.getPathForFile(file)).filter(Boolean),
+  enrichResources: (batchId, modelId, retry) => invokeCopilot("resource:enrich", batchId, modelId, retry),
+  cancelResourceEnrichment: () => ipcRenderer.invoke("resource:cancel"),
   getProjectSettings: (projectFilePath) =>
     ipcRenderer.invoke(projectIpcChannels.projectSettingsLoad, projectFilePath),
   setProjectAutoEnrichment: (projectFilePath, value) =>
@@ -30,7 +81,7 @@ const api: DesktopApi = {
   getRecentProjects: () => ipcRenderer.invoke("recent:list"),
   removeRecentProject: (projectFilePath) =>
     ipcRenderer.invoke("recent:remove", projectFilePath),
-  reloadProject: () => ipcRenderer.invoke("project:reload"),
+  reloadProject: (discardUnsaved) => ipcRenderer.invoke("project:reload", discardUnsaved),
   saveProject: (project, expectedVersion) =>
     ipcRenderer.invoke("project:save", project, expectedVersion),
   acceptDraft: (project, expectedVersion, candidate) =>
@@ -38,14 +89,16 @@ const api: DesktopApi = {
   importMedia: (kind) => ipcRenderer.invoke("reference:import", kind),
   previewReference: (referenceId) => ipcRenderer.invoke("reference:preview", referenceId),
   openReference: (referenceId) => ipcRenderer.invoke("reference:open", referenceId),
-  checkCopilot: () => ipcRenderer.invoke("copilot:check"),
-  generateDraft: (modelId) => ipcRenderer.invoke("copilot:generate", modelId),
+  checkCopilot: () => invokeCopilot("copilot:check"),
+  generateDraft: (modelId) => invokeCopilot("copilot:generate", modelId),
+  generateDescriptionDraft: (editionId, modelId, expectedVersion) =>
+    invokeCopilot("copilot:generate-description-draft", editionId, modelId, expectedVersion),
   loadChatState: () => ipcRenderer.invoke("chat-state:load"),
   saveChatState: (state) => ipcRenderer.invoke("chat-state:save", state),
   sendChatRequest: (message, editionId, modelId, reasoningEffort) =>
-    ipcRenderer.invoke("chat:send-message", message, editionId, modelId, reasoningEffort),
+    invokeCopilot("chat:send-message", message, editionId, modelId, reasoningEffort),
   sendChatBatchRequest: (message, editionIds, modelId, expectedProjectVersion, reasoningEffort, references) =>
-    ipcRenderer.invoke(
+    invokeCopilot(
       chatBatchIpcChannels.send,
       message,
       editionIds,

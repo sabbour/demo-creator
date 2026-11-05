@@ -1,0 +1,1105 @@
+const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+
+const root = path.resolve(__dirname, "..");
+
+async function launchScenario(scenario) {
+  const run = path.join(root, "test", "artifacts", `renderer-${scenario}-${Date.now()}`);
+  await fs.mkdir(run, { recursive: true });
+  const env = { ...process.env, RENDERER_SHELL_RUN: run, RENDERER_SHELL_SCENARIO: scenario };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const child = spawn(require("electron"), [__filename], {
+    cwd: root,
+    env,
+    stdio: "inherit"
+  });
+  const timer = setTimeout(() => child.kill(), 90_000);
+  try {
+    process.exitCode = await new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (code) => resolve(code ?? 1));
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function launch() {
+  const selected = process.argv.find(value => value.startsWith("--scenario="))?.split("=")[1];
+  for (const scenario of selected ? [selected] : process.argv.includes("--polish") ? ["empty", "long", "offline"] : ["launch", "draft", "shell", "references"]) {
+    await launchScenario(scenario);
+    if (process.exitCode) break;
+  }
+}
+
+async function verify() {
+  const { app, BrowserWindow, ipcMain } = require("electron");
+  const run = process.env.RENDERER_SHELL_RUN;
+  const scenario = process.env.RENDERER_SHELL_SCENARIO ?? "shell";
+  assert.ok(run.startsWith(path.join(root, "test", "artifacts") + path.sep));
+  app.setPath("userData", path.join(run, "profile"));
+  const project = {
+    schemaVersion: 1, id: "layout-fixture", name: "Product launch",
+    description: "An isolated renderer fixture.",
+    references: [{ id: "ref", kind: "webPage", uri: "https://example.invalid", title: "Launch brief" }],
+    editions: [{
+      schemaVersion: 1, id: "main", name: "Launch story", referenceIds: ["ref"],
+      description: "Show the authoring workspace, then explain the first step.",
+      reviewState: "draft",
+      story: { cues: [{ id: "opening", narration: "Introduce the workspace.", actions: [] }] }
+    }]
+  };
+  let state = {
+    schemaVersion: 1, projectId: project.id, projectVersion: "fixture-v1",
+    messages: [
+      { id: "u", role: "user", text: "Make the opening clear and brief.", createdAt: new Date().toISOString(), outcome: "sent" },
+      { id: "a", role: "assistant", text: "Start with the workspace, then show the first authoring step. Review the proposed story before you apply it.", createdAt: new Date().toISOString(), outcome: "historical" }
+    ],
+    canvases: [{ instanceId: "editor", type: "edition", projectId: project.id, editionId: "main" }],
+    activeCanvasInstanceId: "editor", selectedEditionId: "main"
+  };
+  if (scenario === "empty" || scenario === "draft") {
+    project.references = [];
+    project.editions[0].referenceIds = [];
+    project.editions[0].story.cues = [];
+    state.messages = [];
+  }
+  if (scenario === "references") {
+    project.references = [];
+    project.editions[0].referenceIds = [];
+    state.messages = [];
+  }
+  if (scenario === "long") {
+    project.name = "Customer experience and technical demonstration planning ".repeat(2).trim();
+    project.description = "Explain a complex authoring workflow while keeping every saved source unchanged. ".repeat(20);
+    project.references[0].title = "A source brief with a long descriptive name that must wrap without hiding its reference controls ".repeat(2);
+    project.references[0].uri = `https://example.invalid/${"long-path-segment/".repeat(25)}`;
+    project.editions[0].name = "An edition with a long title for a detailed customer demonstration".repeat(2);
+    project.editions[0].story.cues[0].narration = "Narration for a long technical story. ".repeat(30);
+    project.editions[0].story.cues[0].actions = [{ id: "action", kind: "click",
+      summary: "Show the intended action and its target. ".repeat(8), target: "Authoring workspace" }];
+    project.editions[0].story.cues[0].componentRef = { packId: "retained", packVersion: "1", componentId: "hidden" };
+  }
+  const calls = [];
+  const savedProjects = [];
+  let autosaveFailure = false;
+  let autosaveVersion = "fixture-v1";
+  let storedProject = structuredClone(project);
+  let pendingProject = null;
+  let saveTimer;
+  let history = [structuredClone(project)];
+  let historyIndex = 0;
+  let autosave = { status: "saved", savedAt: null, error: null, version: autosaveVersion, pending: false, canUndo: false, canRedo: false };
+  const publishSave = () => { if (!window.isDestroyed()) window.webContents.send("project:autosave-changed", autosave); };
+  const flushAutosave = () => {
+    clearTimeout(saveTimer);
+    if (pendingProject) {
+      if (autosaveFailure) {
+        autosave = { ...autosave, status: "error", error: "Fixture save failed.", pending: true };
+      } else {
+        storedProject = structuredClone(pendingProject);
+        pendingProject = null;
+        savedProjects.push(structuredClone(storedProject));
+        history = history.slice(0, historyIndex + 1);
+        history.push(structuredClone(storedProject)); historyIndex++;
+        autosaveVersion = `fixture-v${savedProjects.length + 1}`;
+        autosave = { ...autosave, status: "saved", error: null, pending: false, savedAt: Date.now(),
+          version: autosaveVersion, canUndo: historyIndex > 0, canRedo: false };
+      }
+      publishSave();
+    }
+    return { snapshot: { project: storedProject, version: autosaveVersion }, state: autosave, warnings: [] };
+  };
+  let autoEnrichResources = false;
+  const handle = (channel, handler) => ipcMain.handle(channel, (_event, ...args) => {
+    calls.push(channel);
+    return handler(...args);
+  });
+  handle("window:get-state", () => ({ maximized: false }));
+  let recent = scenario === "launch" ? [
+    { name: "Product launch", projectFilePath: path.join(run, "first", "demo.yaml") },
+    { name: "Missing project", projectFilePath: path.join(run, "missing", "demo.yaml") },
+    { name: "Customer briefing", projectFilePath: path.join(run, "third", "demo.yaml") }
+  ] : [];
+  handle("recent:list", () => ({ entries: recent, error: null }));
+  handle("recent:remove", filePath => {
+    recent = recent.filter(entry => entry.projectFilePath !== filePath);
+    return { entries: recent, error: null };
+  });
+  handle("project:open-recent", filePath => {
+    if (filePath.includes(`${path.sep}missing${path.sep}`)) throw new Error("Project file was moved or is missing. Locate it or remove it from the list.");
+    return { snapshot: { project, version: "fixture-v1" }, projectFilePath: filePath, warnings: [] };
+  });
+  handle("copilot:check", async () => {
+    if (scenario === "offline") {
+      await new Promise(resolve => setTimeout(resolve, 600));
+      return { ready: false, models: [], message: "Stored Copilot sign-in is unavailable. Check your account and retry." };
+    }
+    return {
+    ready: true, message: "Renderer fixture; no model connection.",
+    models: [
+      { id: "gpt-6.1-sol", name: "GPT-6.1 Sol", vendorGroup: "OpenAI", supportsReasoningEffort: true,
+        supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "low", maxContextWindowTokens: 200000 },
+      { id: "claude-opus-5.5", name: "Claude Opus 5.5", vendorGroup: "Anthropic", supportsReasoningEffort: true,
+        supportedReasoningEfforts: ["medium", "high"], defaultReasoningEffort: "medium", maxContextWindowTokens: 1000000 },
+      { id: "gemini-4-argon", name: "Gemini 4 Argon", vendorGroup: "Google", supportsReasoningEffort: false,
+        supportedReasoningEfforts: [] }
+    ]
+    };
+  });
+  handle("project:open", () => ({
+    snapshot: { project, version: "fixture-v1" },
+    projectFilePath: path.join(run, "fixture", "demo.yaml"), warnings: []
+  }));
+  handle("project:save", (next, expectedVersion) => {
+    assert.ok(expectedVersion.startsWith("fixture-v"));
+    savedProjects.push(structuredClone(next));
+    return { version: `fixture-v${savedProjects.length + 1}`, warnings: [] };
+  });
+  handle("chat-state:load", () => ({ state, notice: "" }));
+  handle("chat-state:save", (next) => (state = { ...next, projectVersion: autosaveVersion }));
+  handle("project:autosave-state", () => autosave);
+  handle("project:autosave-queue", next => {
+    pendingProject = structuredClone(next);
+    autosave = { ...autosave, status: "saving", pending: true, error: null };
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushAutosave, 120);
+    publishSave();
+    return autosave;
+  });
+  handle("project:autosave-flush", flushAutosave);
+  for (const [channel, direction] of [["project:edit-undo", -1], ["project:edit-redo", 1]]) {
+    handle(channel, () => {
+      flushAutosave();
+      historyIndex = Math.max(0, Math.min(history.length - 1, historyIndex + direction));
+      storedProject = structuredClone(history[historyIndex]);
+      autosaveVersion = `fixture-v${Date.now()}`;
+      autosave = { ...autosave, version: autosaveVersion, canUndo: historyIndex > 0, canRedo: historyIndex < history.length - 1 };
+      publishSave();
+      return { snapshot: { project: storedProject, version: autosaveVersion }, state: autosave, warnings: [] };
+    });
+  }
+  const draftStory = { cues: [
+    { id: "draft-one", narration: "Introduce the saved project.", actions: [
+      { id: "draft-action", kind: "click", summary: "Open Kubernetes services in the Azure portal.", target: "Kubernetes services" }
+    ] },
+    { id: "draft-two", narration: "Show the authoring workflow.", actions: [] }
+  ] };
+  let generationCount = 0;
+  handle("copilot:generate-description-draft", async (editionId, modelId, expectedVersion) => {
+    assert.equal(editionId, "main"); assert.equal(modelId, "gpt-6.1-sol");
+    assert.ok(expectedVersion.startsWith("fixture-v"));
+    generationCount++;
+    await new Promise(resolve => setTimeout(resolve, scenario === "draft" ? 800 : 50));
+    if (scenario === "draft" && generationCount === 1) throw new Error("Copilot could not complete the request. Try again.");
+    return {
+      candidate: { candidateId: "draft-candidate", applyApprovalId: "draft-approval", requestId: "draft-request", message: "Proposed two cues.",
+        projectId: project.id, editionId, projectVersion: expectedVersion, story: draftStory,
+        diff: draftStory.cues.map((cue, index) => ({ id: `cue:${cue.id}:added`, kind: "added", subject: "cue", cueId: cue.id,
+          label: `Cue ${index + 1}`, before: "", after: cue.narration })) },
+      details: { requestId: "draft-request", projectId: project.id, editionId, editionName: project.editions[0].name,
+        projectVersion: expectedVersion, modelId, prompt: project.description, instructions: "Description-only fixture", responseSchema: {} }
+    };
+  });
+  handle("chat:candidate-discard", id => assert.equal(id, "draft-candidate"));
+  const appliedProject = structuredClone(project);
+  appliedProject.editions[0].story = draftStory;
+  handle("chat:candidate-apply", (id, approval) => {
+    assert.equal(id, "draft-candidate"); assert.equal(approval, "draft-approval");
+    autosaveVersion = "fixture-v2";
+    storedProject = structuredClone(appliedProject);
+    return { snapshot: { project: appliedProject, version: "fixture-v2" }, warnings: [], undoId: "draft-undo" };
+  });
+  handle("chat:undo", id => {
+    assert.equal(id, "draft-undo");
+    autosaveVersion = "fixture-v3";
+    storedProject = structuredClone(project);
+    return { snapshot: { project, version: "fixture-v3" }, warnings: [] };
+  });
+  handle("external:open-url", url => assert.equal(url, "https://example.invalid/guide"));
+  let sourceImage = "";
+  let stagedImage = "";
+  let stagedMarks = [];
+  let reviewed = false;
+  let markupStageFailure = false;
+  let currentSourceHash = "a".repeat(64);
+  const imageId = "11111111-1111-4111-8111-111111111111";
+  const binding = {
+    schemaVersion: 1, revisionId: "22222222-2222-4222-8222-222222222222",
+    sourceSha256: "a".repeat(64), sourceByteLength: 1024, sourceProjectVersion: "b".repeat(64),
+    recordUri: `references/${imageId}.annotations.json`, recordSha256: "c".repeat(64), recordByteLength: 256,
+    renderedUri: `references/${imageId}.annotated.png`, renderedSha256: "d".repeat(64), renderedByteLength: 2048
+  };
+  const importedReferences = [
+    { id: imageId, kind: "screenshot", uri: `references/${imageId}.png`, title: "Workspace screenshot", sha256: "a".repeat(64), byteLength: 1024 },
+    { id: "video-ref", kind: "walkthroughVideo", uri: "references/33333333-3333-4333-8333-333333333333.mp4", title: "Walkthrough video" },
+    { id: "youtube-ref", kind: "webPage", uri: "https://www.youtube.com/watch?v=fixture", title: "Authoring walkthrough",
+      preview: { schemaVersion: 1, sourceUrl: "https://www.youtube.com/watch?v=fixture", kind: "youtube", status: "ready",
+        treatment: "metadata-and-thumbnail", title: "Authoring walkthrough", siteName: "YouTube" } },
+    { id: "figma-ref", kind: "figma", uri: "https://www.figma.com/design/fixture", title: "Authoring workspace",
+      preview: { schemaVersion: 1, sourceUrl: "https://www.figma.com/design/fixture", kind: "figma", status: "sign-in-needed",
+        treatment: "sign-in-later", siteName: "Figma" } }
+  ];
+  handle("resource:acquire", (expectedVersion, transfer, source) => {
+    assert.equal(expectedVersion, autosaveVersion, "Intake must flush before binding its version");
+    if (source !== "files" && source !== "paste") assert.ok(transfer?.text || transfer?.paths?.length, "Paste/drop/URL must pass explicit input");
+    const selected = source === "files" ? importedReferences.slice(0, 2) : source === "paste" ? importedReferences.slice(0, 1)
+      : importedReferences.filter(item => transfer?.text === item.uri);
+    return { batchId: "resources", references: selected.filter(item => !storedProject.references.some(saved => saved.id === item.id)),
+      failures: [], notice: "Fixture metadata only. No network request was made." };
+  });
+  handle("resource:enrich", () => ({ details: null, fields: [], notice: "Automatic enrichment is off. No model request was made." }));
+  handle("resource:preview", (id, expectedVersion) => {
+    assert.equal(expectedVersion, autosaveVersion);
+    const reference = storedProject.references.find(item => item.id === id);
+    const preview = { referenceId: id, projectVersion: expectedVersion };
+    if (id === imageId) return { ...preview, mode: "image", dataUrl: reference?.annotations ? stagedImage : sourceImage, sourceSha256: "a".repeat(64) };
+    if (id === "youtube-ref") return { ...preview, mode: "link-thumbnail", dataUrl: sourceImage, link: reference.preview };
+    return { ...preview, mode: "icon", notice: id === "video-ref" ? "No local poster is available." : undefined };
+  });
+  handle("resource:annotations-get", (id, expectedVersion) => {
+    assert.equal(id, imageId); assert.equal(expectedVersion, autosaveVersion);
+    return { referenceId: id, projectVersion: expectedVersion, sourceSha256: currentSourceHash, sourceByteLength: 1024,
+      stale: currentSourceHash !== storedProject.references.find(item => item.id === id).sha256,
+      width: 800, height: 450, sourceDataUrl: sourceImage, marks: stagedMarks,
+      preview: { referenceId: id, projectVersion: expectedVersion, mode: "image", dataUrl: sourceImage } };
+  });
+  handle("resource:annotations-stage", async (id, expectedVersion, sourceSha256, marks) => {
+    assert.equal(id, imageId); assert.equal(expectedVersion, autosaveVersion); assert.equal(sourceSha256, currentSourceHash);
+    if (markupStageFailure) throw new Error("Fixture image rendering failed. Try again.");
+    stagedMarks = structuredClone(marks); reviewed = false;
+    stagedImage = await window.webContents.executeJavaScript(`(async () => {
+      const image = new Image(); image.src = ${JSON.stringify(sourceImage)}; await image.decode();
+      const canvas = document.createElement("canvas"); canvas.width = 800; canvas.height = 450;
+      const context = canvas.getContext("2d"); context.drawImage(image, 0, 0);
+      for (const mark of ${JSON.stringify(marks)}) {
+        context.strokeStyle = mark.color || "#000000"; context.fillStyle = mark.color || "#000000"; context.lineWidth = 3;
+        if (mark.type === "rectangle") context.strokeRect(mark.x * 800, mark.y * 450, mark.width * 800, mark.height * 450);
+        else if (mark.type === "solid-redact") context.fillRect(mark.x * 800, mark.y * 450, mark.width * 800, mark.height * 450);
+        else if (mark.type === "text") { context.font = (mark.fontSize * 450) + "px Segoe UI"; context.fillText(mark.text, mark.x * 800, mark.y * 450); }
+      }
+      return canvas.toDataURL("image/png");
+    })()`);
+    return { referenceId: id, projectVersion: expectedVersion, binding: { ...binding, sourceSha256: currentSourceHash },
+      preview: { referenceId: id, projectVersion: expectedVersion, mode: "image", dataUrl: stagedImage } };
+  });
+  handle("resource:annotations-review", (id, expectedVersion, revision, digest) => {
+    assert.equal(id, imageId); assert.equal(expectedVersion, autosaveVersion);
+    assert.equal(revision, binding.revisionId); assert.equal(digest, binding.renderedSha256);
+    reviewed = true;
+    return { ...binding, sourceSha256: currentSourceHash, reviewedRenderedSha256: digest };
+  });
+  handle("chat:cancel-current", () => {});
+  const markdown = "# A clear start\n\n**Review** the plan.\n- First cue\n- Second cue\n\nUse `kubectl`.\n```sh\nkubectl get pods\n```\n[Read the guide](https://example.invalid/guide)\n<img src=x onerror=alert(1)>\n[Unsafe](javascript:alert)";
+  handle("chat:send-message", async message => {
+    const requestId = `stream-${calls.filter(channel => channel === "chat:send-message").length}`;
+    const context = { requestId, projectId: project.id, projectVersion: state.projectVersion, editionIds: ["main"] };
+    window.webContents.send("chat:stream", { ...context, sequence: 1, type: "start" });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    window.webContents.send("chat:stream", { ...context, sequence: 2, type: "delta", delta: "# A clear start\n\n**Review** the plan." });
+    await new Promise(resolve => setTimeout(resolve, 800));
+    window.webContents.send("chat:stream", { ...context, sequence: 3, type: "delta", delta: markdown.slice("# A clear start\n\n**Review** the plan.".length) });
+    window.webContents.send("chat:stream", { ...context, sequence: 4, type: "complete", message: markdown });
+    return {
+      candidate: { candidateId: "draft-candidate", applyApprovalId: "draft-approval", requestId,
+        projectId: project.id, editionId: "main", projectVersion: state.projectVersion, story: draftStory, message: markdown,
+        diff: draftStory.cues.map((cue, index) => ({ id: `cue:${cue.id}:added`, kind: "added", subject: "cue", cueId: cue.id,
+          label: `Cue ${index + 1}`, before: "", after: cue.narration })) },
+      details: { requestId, projectId: project.id, editionId: "main", editionName: project.editions[0].name,
+        projectVersion: state.projectVersion, modelId: "gpt-6.1-sol", prompt: JSON.stringify({ message, story: project.editions[0].story }),
+        instructions: "Chat fixture", responseSchema: {} }
+    };
+  });
+  handle("project-settings:load", (projectFilePath) => ({
+    projectFilePath, autoEnrichResources, status: scenario === "offline" ? "error" : "saved",
+    ...(scenario === "offline" ? { error: "Project settings could not be read. Automatic enrichment is suspended.", suspendAutomaticEnrichment: true } : {})
+  }));
+  handle("project-settings:set-auto-enrichment", (projectFilePath, value) => {
+    autoEnrichResources = value;
+    return { projectFilePath, autoEnrichResources, status: "saved" };
+  });
+  const errors = [];
+  await app.whenReady();
+  const window = new BrowserWindow({
+    width: 1280, height: 900, useContentSize: true, show: true, frame: false,
+    webPreferences: {
+      preload: path.join(root, "dist", "preload", "index.cjs"),
+      contextIsolation: true, nodeIntegration: false, sandbox: true
+    }
+  });
+  window.webContents.on("console-message", (event) => {
+    if (event.level === "error") errors.push(event.message);
+  });
+  const evaluate = (source) => window.webContents.executeJavaScript(`(() => { ${source} })()`);
+  const wait = async (source) => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      if (await evaluate(`return (${source});`)) return;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`Timed out: ${source}`);
+  };
+  const click = async (selector) => {
+    await evaluate(`document.querySelector(${JSON.stringify(selector)}).scrollIntoView({ block: "nearest", inline: "nearest" });`);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await evaluate(`
+      const element = document.querySelector(${JSON.stringify(selector)});
+      const rect = element.getBoundingClientRect();
+      if (!rect.width || !rect.height) throw new Error("Hidden control: " + ${JSON.stringify(selector)});
+      const x = Math.round(rect.x + rect.width / 2), y = Math.round(rect.y + rect.height / 2);
+      if (!element.contains(document.elementFromPoint(x, y))) throw new Error("Obscured control: " + ${JSON.stringify(selector)} + " " + document.elementFromPoint(x, y)?.outerHTML.slice(0, 400));
+      element.focus();
+      element.click();
+    `);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  };
+  const capture = async (name) => {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await fs.writeFile(path.join(run, `${name}.png`), (await window.webContents.capturePage()).toPNG());
+  };
+  const captureComposer = async (name) => {
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const bounds = await evaluate(`
+      const rects = [...document.querySelectorAll("#chat-composer, .composer-menu, #chat-context-menu:not([hidden])")]
+        .map(element => element.getBoundingClientRect()).filter(rect => rect.width && rect.height);
+      const x = Math.max(0, Math.floor(Math.min(...rects.map(rect => rect.left)) - 12));
+      const y = Math.max(0, Math.floor(Math.min(...rects.map(rect => rect.top)) - 12));
+      return { x, y, width: Math.min(innerWidth - x, Math.ceil(Math.max(...rects.map(rect => rect.right)) - x + 12)),
+        height: Math.min(innerHeight - y, Math.ceil(Math.max(...rects.map(rect => rect.bottom)) - y + 12)) };
+    `);
+    await fs.writeFile(path.join(run, `${name}.png`), (await window.webContents.capturePage(bounds)).toPNG());
+  };
+  const escape = async () => {
+    window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
+    window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  };
+  const rail = async (id, narrow = false) => {
+    const result = await evaluate(`
+      const element = document.querySelector("#" + ${JSON.stringify(id)} + "-rail");
+      const rect = element.getBoundingClientRect();
+      const buttons = [...element.querySelectorAll("button")].filter(button => button.getClientRects().length);
+      return { hidden: element.hidden, size: ${narrow} ? rect.height : rect.width,
+        buttons: buttons.length, label: buttons[0]?.getAttribute("aria-label") };
+    `);
+    assert.equal(result.hidden, false);
+    assert.equal(result.size, 48, `${id} must retain a 48px rail`);
+    assert.equal(result.buttons, 1, `${id} must have exactly one reopen control`);
+    assert.match(result.label, /^Show .+ panel$/);
+  };
+  const checkNoOverflow = async () => {
+    const sizes = await evaluate(`const content = document.querySelector("#content");
+      return { viewport: innerWidth, document: document.documentElement.scrollWidth,
+        content: content.clientWidth, scroll: content.scrollWidth,
+        overflow: [...content.querySelectorAll("*")].filter(element => {
+          const r = element.getBoundingClientRect(); return r.width && r.right > content.getBoundingClientRect().right + 1;
+        }).slice(0, 8).map(element => ({ tag: element.tagName, id: element.id, class: element.className,
+          width: element.getBoundingClientRect().width, left: element.getBoundingClientRect().left,
+          parent: element.parentElement.outerHTML.slice(0, 180),
+          offset: element.offsetParent?.className })) };`);
+    assert.ok(sizes.document <= sizes.viewport, JSON.stringify(sizes));
+    assert.ok(sizes.scroll <= sizes.content, JSON.stringify(sizes));
+  };
+  const clickText = async (text) => {
+    await evaluate(`
+      const element = [...document.querySelectorAll("button")].find(button => button.textContent.trim() === ${JSON.stringify(text)} &&
+        button.getClientRects().length && getComputedStyle(button).visibility === "visible" && !button.closest("[inert]"));
+      if (!element) throw new Error("Missing button: " + ${JSON.stringify(text)});
+      element.scrollIntoView({ block: "nearest" }); element.focus(); element.click();
+    `);
+    await new Promise(resolve => setTimeout(resolve, 80));
+  };
+  const polish = async () => {
+    await capture("welcome-desktop");
+    await clickText("Create a project");
+    await wait('document.querySelector("#new-project-dialog").open');
+    assert.equal(await evaluate('return document.activeElement.id;'), "new-project-name");
+    assert.ok((await evaluate('return document.querySelector("#new-project-dialog").textContent;')).includes("sends nothing"));
+    await capture("create-project-desktop");
+    assert.ok(await evaluate('const field = document.querySelector("#new-project-description"); return field.getBoundingClientRect().width > 350;'),
+      "Create-project description must use the available form width");
+    window.setContentSize(640, 760);
+    await capture("create-project-narrow");
+    await escape();
+    await wait('!document.querySelector("#new-project-dialog").open');
+    await capture("welcome-narrow");
+    window.setContentSize(1442, 921);
+    await click("#open-project-button");
+    await wait('document.querySelector(".edition-document")');
+    assert.equal(await evaluate('return document.querySelector("#chat-microphone").disabled;'), true);
+    assert.equal(await evaluate('return [...document.querySelectorAll(".component-ref-status")].some(element => element.getClientRects().length);'), false);
+    await checkNoOverflow();
+    assert.deepEqual(await evaluate(`
+      const style = getComputedStyle(document.querySelector(".chat-context-chip-label"));
+      const label = document.querySelector(".chat-context-chip-label");
+      return { truncated: label.classList.contains("is-truncated"),
+        overflowing: label.scrollWidth > label.clientWidth, mask: style.maskImage !== "none",
+        opacity: style.opacity, overflow: style.textOverflow };
+    `), await evaluate(`const label = document.querySelector(".chat-context-chip-label");
+      const overflowing = label.scrollWidth > label.clientWidth;
+      return { truncated: overflowing, overflowing, mask: overflowing, opacity: "1", overflow: "clip" };`));
+    if (scenario !== "empty") assert.deepEqual(await evaluate(`
+      const size = selector => parseFloat(getComputedStyle(document.querySelector(selector)).fontSize);
+      return { title: size("#edition-title"), section: size(".edition-document .panel-section h2.fui-Text"),
+        cue: size(".cue-title.fui-Text"), body: size('textarea[id^="cue-narration-"]') };
+    `), { title: 28, section: 20, cue: 16, body: 14 });
+    await capture("edition-desktop");
+    if (scenario === "empty") {
+      assert.ok(await evaluate('return document.querySelector("#chat-history").textContent.includes("Launch story");'));
+      await capture("chat-empty-draft-action");
+      await click("#chat-history button.description-draft-action");
+      await wait('document.querySelector(".chat-proposal-summary")');
+      assert.equal(await evaluate('return Boolean(document.querySelector("#consent-dialog"));'), false);
+      await clickText("Review changes");
+      await clickText("Discard");
+      await click("#canvas-tab-editor");
+    }
+    assert.equal(await evaluate('return document.querySelector(".edition-references").firstElementChild.tagName;'), "SUMMARY");
+    await click(".edition-references > summary");
+    assert.equal(await evaluate('return document.querySelector(".edition-references").open;'), true);
+    await click(".edition-references > summary");
+    assert.equal(await evaluate('return document.querySelector(".edition-references").open;'), false);
+    if (scenario === "long") {
+      assert.equal(await evaluate(`return [...document.querySelectorAll(".action-fields")].some(row => {
+        const fields = [...row.querySelectorAll("input, textarea, [role=combobox]")];
+        if (fields.length !== 3) throw new Error("Every action needs type, target, and summary controls");
+        return fields.some((field, index) => fields.slice(index + 1).some(other => {
+          const a = field.getBoundingClientRect(), b = other.getBoundingClientRect();
+          return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+        }));
+      });`), false, "Action controls must not overlap each other");
+      await click('textarea[id^="cue-narration-"]');
+      await evaluate('const field = document.activeElement; field.setSelectionRange(field.value.length, field.value.length);');
+      window.webContents.insertText(" Keyboard edit.");
+      await wait('document.querySelector("#save-state").textContent.startsWith("Saved")');
+      window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Tab" });
+      window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Tab" });
+      assert.equal(await evaluate('return document.activeElement.matches(\'textarea[id^="cue-narration-"]\');'), false);
+      assert.equal(await evaluate('return Boolean(document.querySelector("#save-project-button"));'), false);
+      assert.equal(savedProjects.length, 1);
+      assert.ok(savedProjects[0].editions[0].story.cues[0].narration.endsWith(" Keyboard edit."));
+      assert.deepEqual(savedProjects[0].editions[0].story.cues[0].actions, project.editions[0].story.cues[0].actions);
+      assert.deepEqual(savedProjects[0].editions[0].story.cues[0].componentRef, project.editions[0].story.cues[0].componentRef);
+      assert.equal(await evaluate('return /\\bPacks?\\b/i.test(document.querySelector(".edition-document").textContent);'), false);
+      await capture("document-inline-edit-saved");
+    }
+    await click("#canvas-tab-changes");
+    await wait('document.querySelector("#changes-view")');
+    assert.equal(await evaluate('return document.querySelector("#canvas-tab-editor").tabIndex;'), -1);
+    await capture("changes-empty");
+    await click("#canvas-tab-editor");
+    await click("#close-canvas");
+    await wait('document.querySelector("#content .empty-state")');
+    await capture("no-editor");
+    await click("#nav-edition-main");
+    if (scenario === "empty") {
+      assert.equal(await evaluate('return document.querySelectorAll(".cue-card").length;'), 0);
+      await clickText("Add cue");
+      await wait('document.activeElement.id.startsWith("cue-narration-")');
+      window.webContents.insertText("Introduce the product.");
+      await clickText("Add action");
+      await wait('document.activeElement.id.startsWith("action-summary-")');
+      window.webContents.insertText("Open the authoring workspace.");
+      await capture("first-cue-keyboard-focus");
+      assert.equal(calls.some(channel => channel.includes("send-message") || channel === "copilot:generate"), false);
+    }
+    await click("#nav-project");
+    assert.ok(await evaluate('return document.querySelector("#content textarea").getBoundingClientRect().width > 500;'),
+      "Project description must use the available page width");
+    await capture("project-details-desktop");
+    if (scenario === "empty") {
+      await evaluate('document.querySelector(".project-next-steps").scrollIntoView({ block: "start" });');
+      await capture("project-next-steps-zero-references");
+      await click("#chat-message");
+      window.webContents.insertText("Keep my unsent note.");
+      await evaluate(`const button = [...document.querySelectorAll("#content .story-prompt-examples button")]
+        .find(item => item.textContent === "Draft a short demo story"); button.click();`);
+      await wait('document.querySelector("#chat-message").value.includes("Draft a short demo story")');
+      assert.ok(await evaluate('return document.querySelector("#chat-message").value.startsWith("Keep my unsent note.");'));
+      assert.ok(await evaluate(`return document.querySelector("#chat-message").value.includes(${JSON.stringify(project.description)});`));
+      assert.equal(calls.some(channel => channel.includes("send-message") || channel === "copilot:generate"), false);
+      assert.equal(await evaluate('return document.activeElement.id;'), "chat-message");
+    }
+    await checkNoOverflow();
+    await click("#nav-references");
+    await wait('document.querySelector("#resource-policy") && !document.querySelector("#resource-policy").textContent.includes("Loading")');
+    await capture("references-desktop");
+    await checkNoOverflow();
+    await click("#resource-intake-input");
+    await capture("unified-intake-desktop");
+    window.setContentSize(640, 900);
+    await capture("references-narrow");
+    if (scenario === "long") {
+      await evaluate('document.querySelector(".reference-row").scrollIntoView({ block: "center" });');
+      await capture("long-reference-narrow");
+      assert.equal(await evaluate('const uri = document.querySelector(".reference-uri.fui-Text"); return uri.title === uri.textContent && uri.clientHeight <= 40;'), true);
+    }
+    await checkNoOverflow();
+    window.setContentSize(1280, 900);
+    await click("#settings-button");
+    await click("#settings-category-copilot");
+    await wait('document.querySelector("#settings-title").textContent === "Copilot"');
+    await evaluate('document.querySelector(".settings-project-row").focus();');
+    window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Space" });
+    window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Space" });
+    await wait('document.querySelector("#settings-title").textContent !== "Copilot"');
+    await evaluate('document.querySelector("#settings-category-copilot").focus();');
+    window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Enter" });
+    window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Enter" });
+    await wait('document.querySelector("#settings-title").textContent === "Copilot"');
+    await capture("settings-connection");
+    await click(".settings-project-row");
+    await wait('document.querySelector("#settings-title").textContent !== "Copilot"');
+    await capture("settings-project");
+    assert.deepEqual(await evaluate(`
+      const style = selector => getComputedStyle(document.querySelector(selector));
+      const copilot = document.querySelector("#settings-category-copilot .nav-label");
+      const project = document.querySelector(".settings-project-name.fui-Text");
+      const icon = document.querySelector("#settings-category-icon svg");
+      const folder = document.querySelector(".settings-project-icon");
+      return { title: style(".settings-nav-title").fontSize, section: style("#settings-projects-heading").fontSize,
+        copilot: getComputedStyle(copilot).fontSize, project: getComputedStyle(project).fontSize,
+        sameWeight: getComputedStyle(copilot).fontWeight === getComputedStyle(project).fontWeight,
+        icon: icon.getBoundingClientRect().width, folder: folder.getBoundingClientRect().width,
+        aligned: Math.abs(copilot.getBoundingClientRect().left - project.getBoundingClientRect().left) <= 1 };
+    `), { title: "20px", section: "12px", copilot: "14px", project: "14px", sameWeight: true,
+      icon: 16, folder: 16, aligned: true });
+    await click("#settings-search");
+    window.webContents.insertText("nothing-matches-this-query");
+    await wait('!document.querySelector("#settings-search-no-results").hidden');
+    await capture("settings-no-results");
+    await click("#close-settings");
+    assert.deepEqual(errors, []);
+    await fs.writeFile(path.join(run, "results.json"), JSON.stringify({
+      passed: true, scenario, fixture: "Real renderer and preload; stubbed IPC. No real model sends or native app state.",
+      checks: ["welcome and create-project keyboard focus", "empty and long-content editions", "empty Changes",
+        "hidden optional state", "context-only reference library", "narrow overflow", "settings error/no-results",
+        "disabled microphone", "no implicit generation or chat Send", "full-width forms",
+        "non-overlapping document action controls", "inline narration keyboard edit and versioned save",
+        "long reference path remains accessible"], calls, savedProjects: savedProjects.length
+    }, null, 2));
+    console.log(`PASS ${scenario} quality checks. Screenshots: ${run}`);
+    app.exit(0);
+  };
+  try {
+    await window.loadFile(path.join(root, "dist", "renderer", "index.html"));
+    await wait('document.querySelector("#show-projects.fui-Button")');
+    if (scenario === "launch") {
+      await wait('document.querySelectorAll(".recent-project-tree").length === 3');
+      assert.equal(await evaluate('return document.querySelectorAll("#content .recent-projects, #content .recent-project-list").length;'), 0);
+      assert.equal(await evaluate('return document.querySelectorAll(".recent-project-tree [aria-expanded=false]").length;'), 3);
+      await capture("launch-project-list");
+      await click(".recent-project-tree:nth-child(2) .nav-item");
+      await wait('document.querySelector(".project-unavailable")');
+      await capture("launch-missing-project");
+      await click(".recent-project-tree:first-child .nav-item");
+      await wait('document.querySelector("#project-name")');
+      autosaveFailure = true;
+      await evaluate(`const field = document.querySelector("#project-name"); field.value += " changed";
+        field.dispatchEvent(new Event("input", { bubbles: true }));`);
+      const before = calls.filter(channel => channel === "project:open-recent").length;
+      await click(".recent-project-tree:last-child .nav-item");
+      assert.equal(calls.filter(channel => channel === "project:open-recent").length, before);
+      await wait('document.querySelector("#save-state").textContent.includes("Couldn")');
+      autosaveFailure = false;
+      await click("#retry-project-save");
+      await wait('document.querySelector("#save-state").textContent.startsWith("Saved")');
+      await click(".recent-project-tree:last-child .nav-item");
+      await wait(`document.querySelector("#project-nav-group")?.getAttribute("data-project-path").includes("third")`);
+      assert.equal(calls.filter(channel => channel === "project:open-recent").length, before + 1);
+      assert.deepEqual(errors, []);
+      await fs.writeFile(path.join(run, "results.json"), JSON.stringify({ passed: true, calls,
+        checks: ["three collapsed sidebar projects", "no canvas recent list", "missing project Locate/Remove",
+          "failed flush blocks switch", "Retry preserves draft", "saved switch opens project without discard prompt"] }, null, 2));
+      console.log(`PASS launch project checks. Screenshots: ${run}`);
+      app.exit(0);
+      return;
+    }
+    if (scenario === "draft") {
+      await click("#open-project-button");
+      await wait('document.querySelector(".description-draft-action") && !document.querySelector(".description-draft-action").disabled');
+      await click("#chat-history .description-draft-action");
+      await wait('document.querySelector(".chat-progress")');
+      await capture("chat-draft-progress");
+      await wait('document.querySelector(".fui-MessageBar")');
+      assert.ok(await evaluate('return document.querySelector(".fui-MessageBar").textContent.includes("Try again");'));
+      assert.equal(await evaluate('return document.querySelector("#notice").textContent.includes("could not complete");'), false);
+      await capture("chat-draft-error-retry");
+      await clickText("Retry");
+      await wait('document.querySelector(".chat-proposal-summary")');
+      assert.equal(await evaluate('return document.querySelector("#canvas-tab-changes .changes-count").textContent;'), "2");
+      await capture("chat-draft-proposal");
+      await clickText("Review changes");
+      await wait('document.querySelector("#changes-view")');
+      assert.equal(await evaluate('return document.querySelectorAll(".chat-diff-added").length;'), 2);
+      await capture("description-draft-changes");
+      await clickText("Apply changes");
+      await wait('document.querySelectorAll(".cue-card").length === 2');
+      assert.equal(await evaluate('return document.querySelector(\'textarea[id^="cue-narration-"]\').readOnly;'), false);
+      assert.equal(await evaluate('return Boolean(document.querySelector(".candidate-section"));'), false);
+      await evaluate('document.activeElement?.blur();');
+      window.webContents.sendInputEvent({ type: "mouseMove", x: 1275, y: 5 });
+      await capture("document-read-state");
+      assert.equal(await evaluate('return getComputedStyle(document.querySelector(".cue-heading .document-menu-trigger")).opacity;'), "0");
+      const cueBounds = await evaluate('const r=document.querySelector(".cue-card").getBoundingClientRect();return {x:Math.round(r.x+30),y:Math.round(r.y+15)};');
+      window.webContents.sendInputEvent({ type: "mouseMove", ...cueBounds });
+      await new Promise(resolve => setTimeout(resolve, 80));
+      assert.equal(await evaluate('return getComputedStyle(document.querySelector(".cue-heading .document-menu-trigger")).opacity;'), "1");
+      await capture("document-cue-hover");
+      await click('textarea[id^="action-summary-"]');
+      await capture("document-action-keyboard-focus");
+      await clickText("Undo changes");
+      await wait('document.querySelectorAll(".cue-card").length === 0');
+      await click("#chat-message");
+      window.webContents.insertText("Draft a clear opening.");
+      await click("#chat-send");
+      await wait('document.querySelector(".chat-streaming h1")');
+      assert.equal(await evaluate('return document.querySelectorAll(".chat-streaming").length;'), 1);
+      assert.equal(await evaluate('return Boolean(document.querySelector(".chat-proposal-summary"));'), false);
+      await capture("chat-markdown-streaming");
+      await wait('document.querySelector(".chat-proposal-summary h1")');
+      assert.equal(await evaluate('return document.querySelectorAll(".chat-markdown img, .chat-markdown script, .chat-message-avatar").length;'), 0);
+      assert.equal(await evaluate('return document.querySelectorAll(".chat-proposal-summary .chat-markdown a").length;'), 1);
+      assert.ok(await evaluate('return document.querySelector(".chat-proposal-summary pre").textContent.includes("kubectl get pods");'));
+      await capture("chat-markdown-final-proposal");
+      await click(".chat-proposal-summary a");
+      assert.ok(calls.includes("external:open-url"));
+      assert.deepEqual(errors, []);
+      await fs.writeFile(path.join(run, "results.json"), JSON.stringify({ passed: true, calls,
+        checks: ["description-only IPC arguments", "visible user turn", "inline error and retry", "progress indicator",
+          "shared Changes added-cue diff", "trusted Apply and Undo", "editable document", "hover and focus controls"] }, null, 2));
+      console.log(`PASS description draft checks. Screenshots: ${run}`);
+      app.exit(0);
+      return;
+    }
+    if (scenario === "references") {
+      window.setContentSize(2000, 1124);
+      sourceImage = await evaluate(`const canvas = document.createElement("canvas"); canvas.width = 800; canvas.height = 450;
+        const context = canvas.getContext("2d"); context.fillStyle = "#f4f4f4"; context.fillRect(0, 0, 800, 450);
+        context.fillStyle = "#ffffff"; context.fillRect(24, 24, 752, 402);
+        context.fillStyle = "#242424"; context.font = "28px Segoe UI"; context.fillText("Source image fixture", 64, 80);
+        context.font = "18px Segoe UI"; context.fillText("Account: source-original@example.invalid", 64, 160);
+        context.fillText("The original file stays unchanged.", 64, 220);
+        context.fillStyle = "#0078d4"; context.fillRect(64, 300, 240, 40);
+        return canvas.toDataURL("image/png");`);
+      await click("#open-project-button");
+      await click("#nav-references");
+      await wait('document.querySelector("#resource-intake-input") && !document.querySelector("#resource-intake-input").disabled');
+      assert.equal(await evaluate('return [...document.querySelectorAll("#content button")].some(button => ["Add screenshot", "Add walkthrough video", "Add link", "Paste"].includes(button.textContent.trim()));'), false);
+      await capture("references-empty-input");
+      await evaluate(`const field = document.querySelector("#resource-intake-input");
+        field.value = "https://www.youtube.com/watch?v=fixture"; field.dispatchEvent(new Event("input", { bubbles: true }));`);
+      await clickText("Add");
+      await wait('document.querySelectorAll(".reference-row").length === 1 && !document.querySelector("#resource-intake-input").disabled');
+      assert.equal(await evaluate('return document.querySelector("#resource-intake-input").value;'), "");
+      await evaluate(`const transfer = new DataTransfer(); transfer.setData("text/uri-list", "https://www.figma.com/design/fixture");
+        document.querySelector("#resource-transfer-target").dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }));`);
+      await wait('document.querySelectorAll(".reference-row").length === 2 && !document.querySelector("#resource-intake-input").disabled');
+      await evaluate(`const transfer = new DataTransfer(); transfer.items.add(new File(["fixture"], "pasted.png", { type: "image/png" }));
+        document.querySelector("#resource-intake-input").dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }));`);
+      await wait('document.querySelectorAll(".reference-row").length === 3 && !document.querySelector("#resource-intake-input").disabled');
+      await clickText("Browse");
+      await wait('document.querySelectorAll(".reference-row").length === 4 && !document.querySelector("#resource-intake-input").disabled');
+      await wait('document.querySelectorAll(".reference-thumbnail img").length === 2');
+      assert.match(await evaluate('return document.querySelector(".reference-list").textContent;'), /YouTube/);
+      assert.match(await evaluate('return document.querySelector(".reference-list").textContent;'), /Figma/);
+      assert.equal(await evaluate('return document.querySelectorAll(".resource-link-notice.fui-Text").length;'), 1);
+      await capture("references-image-video-youtube-figma");
+      await evaluate('const field = document.querySelector("#chat-message"); field.value = "Use the reviewed image"; field.dispatchEvent(new Event("input", { bubbles: true }));');
+      await wait('!document.querySelector("#chat-send").disabled');
+      await clickText("Mark up");
+      await wait('document.querySelector(".markup-image")');
+      assert.equal(await evaluate('return document.querySelector("#chat-send").disabled;'), true);
+      const chooseTool = async name => {
+        await evaluate(`const button = [...document.querySelectorAll(".markup-toolbar button")].find(item => item.textContent.trim() === ${JSON.stringify(name)});
+          button.focus(); button.click();`);
+        await clickText("Add mark");
+      };
+      await chooseTool("Redact");
+      await chooseTool("Text note");
+      await chooseTool("Rectangle");
+      await chooseTool("Arrow");
+      await chooseTool("Highlight");
+      await chooseTool("Blur");
+      assert.equal(await evaluate('return document.querySelectorAll(".markup-image [data-mark-index]").length;'), 6);
+      await click('[aria-label="Undo image mark"]');
+      await click('[aria-label="Redo image mark"]');
+      assert.equal(await evaluate('return document.querySelectorAll(".markup-image [data-mark-index]").length;'), 6);
+      for (let index = 0; index < 3; index++) await click('[aria-label="Undo image mark"]');
+      assert.equal(await evaluate('return document.querySelectorAll(".markup-image [data-mark-index]").length;'), 3);
+      await evaluate('document.querySelector(".markup-image").focus();');
+      window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Right" });
+      window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Right" });
+      await wait('Number(document.querySelector("input[aria-label=\\"Left (%)\\"]").value) > 20');
+      await capture("image-markup-editor");
+      window.setContentSize(640, 760);
+      await capture("image-markup-keyboard-narrow");
+      assert.equal(await evaluate('return document.documentElement.scrollWidth > innerWidth;'), false);
+      window.setContentSize(2000, 1124);
+      await clickText("Review outgoing image");
+      await wait('document.querySelector(".markup-review img")');
+      assert.equal(reviewed, false);
+      assert.equal(storedProject.references.find(item => item.id === imageId).annotations, undefined);
+      assert.equal(await evaluate('return document.querySelector(".markup-review img").src;'), stagedImage);
+      assert.notEqual(stagedImage, sourceImage);
+      await capture("image-markup-exact-outgoing-review");
+      await clickText("Keep editing");
+      await chooseTool("Rectangle");
+      assert.equal(await evaluate('return [...document.querySelectorAll(".image-markup-dialog button")].some(button => button.textContent === "Use marked-up image");'), false);
+      await clickText("Review outgoing image");
+      await wait('document.querySelector(".markup-review img")');
+      await clickText("Use marked-up image");
+      await wait('!document.querySelector(".image-markup-dialog") && document.querySelector(".reference-list").textContent.includes("Marked up")');
+      assert.equal(reviewed, true);
+      assert.equal(storedProject.references.find(item => item.id === imageId).annotations.reviewedRenderedSha256, binding.renderedSha256);
+      assert.equal(storedProject.references.find(item => item.id === imageId).sha256, "a".repeat(64));
+      assert.deepEqual(storedProject.editions[0].story, project.editions[0].story);
+      await capture("references-marked-up");
+      await clickText("Mark up");
+      await wait('document.querySelectorAll(".markup-image [data-mark-index]").length === 4');
+      await clickText("Cancel");
+      await wait('!document.querySelector(".image-markup-dialog")');
+      assert.equal(await evaluate('return document.querySelector("#chat-message").value;'), "Use the reviewed image");
+      assert.equal(await evaluate('return document.querySelector("#chat-send").disabled;'), false);
+      assert.equal(calls.filter(channel => channel === "resource:annotations-review").length, 1);
+      currentSourceHash = "e".repeat(64);
+      await clickText("Mark up");
+      await wait('document.querySelectorAll(".markup-image [data-mark-index]").length === 4');
+      for (let index = 0; index < 4; index++) await clickText("Remove mark");
+      markupStageFailure = true;
+      await clickText("Review outgoing image");
+      await wait('document.querySelector(".image-markup-dialog .fui-MessageBar")');
+      assert.equal(storedProject.references.find(item => item.id === imageId).annotations.reviewedRenderedSha256, binding.renderedSha256);
+      assert.equal(await evaluate('return document.querySelectorAll(".markup-image [data-mark-index]").length;'), 0);
+      markupStageFailure = false;
+      await clickText("Review outgoing image");
+      await wait('document.querySelector(".markup-review img")');
+      await clickText("Use original image");
+      await wait('!document.querySelector(".image-markup-dialog") && !document.querySelector(".reference-list").textContent.includes("Marked up")');
+      assert.equal(storedProject.references.find(item => item.id === imageId).annotations, undefined);
+      assert.equal(storedProject.references.find(item => item.id === imageId).sha256, "a".repeat(64));
+      assert.equal(await evaluate(`return document.querySelector('[data-reference-id="${imageId}"] .reference-thumbnail img').src;`), sourceImage);
+      assert.equal(calls.some(channel => channel === "chat:send-message"), false);
+      assert.equal(errors.length, 0, errors.join("\n"));
+      await fs.writeFile(path.join(run, "calls.json"), JSON.stringify(calls, null, 2));
+      console.log(`PASS unified References and persistent markup UI checks. Screenshots: ${run}`);
+      clearTimeout(saveTimer); window.destroy(); app.exit(0);
+      return;
+    }
+    if (scenario !== "shell") {
+      await polish();
+      return;
+    }
+    assert.equal(await evaluate('return Boolean(document.querySelector(".welcome-mark, .brand-mark"));'), false);
+    assert.equal(await evaluate('return document.querySelector(".workspace-command-actions").querySelectorAll(\'[id^="show-"], [id^="collapse-"]\').length;'), 0);
+    await capture("empty-expanded-1280");
+    await click("#open-project-button");
+    await wait('document.querySelectorAll(".chat-message").length === 2');
+    assert.equal(await evaluate('return document.querySelector("#sidebar").getBoundingClientRect().width;'), 260);
+    assert.deepEqual(await evaluate(`
+      const size = selector => parseFloat(getComputedStyle(document.querySelector(selector)).fontSize);
+      return { heading: size("#toggle-projects-section"), project: size(".project-nav-title.fui-Text"),
+        edition: size("#nav-edition-main .nav-label.fui-Text"), section: size(".project-editions-heading"),
+        settings: size("#settings-button"), itemHeight: document.querySelector("#nav-edition-main").getBoundingClientRect().height };
+    `), { heading: 12, project: 14, edition: 14, section: 12, settings: 14, itemHeight: 36 });
+    const sidebarBounds = await evaluate(`
+      const rect = document.querySelector("#sidebar").getBoundingClientRect();
+      return { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) };
+    `);
+    await fs.writeFile(path.join(run, "left-menu-compact.png"), (await window.webContents.capturePage(sidebarBounds)).toPNG());
+    await evaluate('document.querySelector("#nav-edition-main .nav-label").textContent = "Launch story for the demo";');
+    for (const width of [320, 180]) {
+      await evaluate(`document.querySelector("#workspace").style.setProperty("--projects-width", "${width}px");`);
+      await new Promise(resolve => setTimeout(resolve, 80));
+      const layout = await evaluate(`
+        const label = document.querySelector("#nav-edition-main .nav-label");
+        const button = document.querySelector("#nav-edition-main");
+        const parent = button.closest(".fui-FluentProvider");
+        return { width: document.querySelector("#sidebar").getBoundingClientRect().width,
+          fillsRow: Math.abs(button.getBoundingClientRect().width - parent.getBoundingClientRect().width) <= 1,
+          overflowing: label.scrollWidth > label.clientWidth, mask: getComputedStyle(label).maskImage !== "none",
+          truncated: label.classList.contains("is-truncated"), overflow: getComputedStyle(label).textOverflow,
+          countFixed: getComputedStyle(document.querySelector("#nav-references .nav-count")).flexShrink };
+      `);
+      assert.deepEqual(layout, { width, fillsRow: true, overflowing: width === 180,
+        mask: width === 180, truncated: width === 180, overflow: "clip", countFixed: "0" });
+      await evaluate(`const label = document.querySelector("#nav-edition-main .nav-label");
+        label.dispatchEvent(new Event("pointerover", { bubbles: true }));`);
+      await new Promise(resolve => setTimeout(resolve, 450));
+      assert.equal(await evaluate('return document.querySelector("#overflow-label-tooltip")?.textContent ?? null;'),
+        width === 180 ? "Launch story for the demo" : null,
+        await evaluate('return [...document.querySelectorAll("[role=tooltip]")].map(el => el.outerHTML).join("\\n");'));
+      await evaluate('document.querySelector("#nav-edition-main").focus();');
+      await new Promise(resolve => setTimeout(resolve, 450));
+      assert.equal(await evaluate('return document.querySelector("#overflow-label-tooltip")?.textContent ?? null;'),
+        width === 180 ? "Launch story for the demo" : null);
+      const bounds = await evaluate(`const r = document.querySelector("#sidebar").getBoundingClientRect();
+        return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) };`);
+      await fs.writeFile(path.join(run, `left-menu-${width}.png`), (await window.webContents.capturePage(bounds)).toPNG());
+      await escape();
+      await evaluate('document.activeElement.blur();');
+    }
+    await evaluate('document.querySelector("#nav-edition-main .nav-label").dir = "rtl";');
+    assert.match(await evaluate('return getComputedStyle(document.querySelector("#nav-edition-main .nav-label")).maskImage;'), /to left/);
+    await evaluate('const label = document.querySelector("#nav-edition-main .nav-label"); label.removeAttribute("dir"); label.firstChild.textContent = "Short";');
+    await wait('!document.querySelector("#nav-edition-main .nav-label").classList.contains("is-truncated")');
+    assert.equal(await evaluate('return getComputedStyle(document.querySelector("#nav-edition-main .nav-label")).maskImage;'), "none");
+    await evaluate('document.querySelector("#workspace").style.setProperty("--projects-width", "260px");');
+    await evaluate('document.querySelector("#nav-edition-main .nav-label").textContent = "Launch story";');
+    assert.equal(await evaluate('return document.querySelector("#chat-live-card").hidden;'), true);
+    assert.equal(await evaluate('return document.querySelector(".story-tools, #model-choice, #chat-open-project") !== null;'), false);
+    assert.equal(await evaluate('return getComputedStyle(document.querySelector(".edition-document .fui-Input")).borderTopWidth;'), "0px");
+    await click("#chat-context-button");
+    await captureComposer("plus-menu-reference-scale");
+    assert.equal(await evaluate('return document.querySelector("#generate-description-draft").disabled;'), false,
+      await evaluate('return document.querySelector("#notice").textContent + " | " + document.querySelector("#generate-description-draft").getAttribute("aria-description");'));
+    await click("#generate-description-draft");
+    await wait('document.querySelector(".chat-proposal-summary")');
+    assert.equal(await evaluate('return Boolean(document.querySelector("#consent-dialog"));'), false);
+    await capture("description-only-chat-proposal");
+    await clickText("Review changes");
+    await clickText("Discard");
+    await click("#canvas-tab-editor");
+    await click("#chat-context-button");
+    await click("#chat-mention-action");
+    await wait('!document.querySelector("#chat-mention-picker").hidden');
+    assert.equal(calls.some((channel) => channel.includes("send-message")), false);
+    await escape();
+    await evaluate(`
+      const input = document.querySelector("#chat-message");
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    `);
+    await click("#chat-message");
+    window.webContents.insertText("Keep this unsent draft.");
+    await wait('document.querySelector("#chat-message").value === "Keep this unsent draft."');
+    await evaluate('document.querySelector("#chat-message").setSelectionRange(5, 9);');
+    const composer = await evaluate(`
+      const bounds = selector => {
+        const rect = document.querySelector(selector).getBoundingClientRect();
+        return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+      };
+      return {
+        rows: getComputedStyle(document.querySelector(".chat-composer-toolbar")).gridTemplateRows.split(" ").length,
+        radius: getComputedStyle(document.querySelector("#chat-send")).borderRadius,
+        mic: document.querySelector("#chat-microphone").disabled,
+        micLabel: document.querySelector("#chat-microphone").getAttribute("aria-label"),
+        userBorder: getComputedStyle(document.querySelector(".chat-message-user")).borderWidth,
+        plus: bounds("#chat-context-button"), mode: bounds("#chat-mode-trigger"),
+        model: bounds("#chat-model-trigger"), micBounds: bounds("#chat-microphone"), send: bounds("#chat-send")
+      };
+    `);
+    assert.ok(composer.rows <= 2);
+    assert.ok(composer.radius === "50%" || parseFloat(composer.radius) >= 18);
+    assert.equal(composer.mic, true);
+    assert.match(composer.micLabel, /Whisper.+no local engine/);
+    assert.equal(composer.userBorder, "0px");
+    assert.ok(composer.mode.width >= 60 && composer.model.width >= 60, JSON.stringify(composer));
+    assert.ok(Math.abs(composer.mode.y - composer.model.y) < 3, JSON.stringify(composer));
+    assert.equal(composer.send.width, 24);
+    assert.equal(composer.send.height, 24);
+    await capture("populated-expanded-1280");
+    await click("#collapse-chat");
+    await rail("chat");
+    await click("#collapse-projects");
+    await rail("projects");
+    await capture("both-collapsed-1280");
+    await click("#show-chat");
+    assert.deepEqual(await evaluate(`
+      const input = document.querySelector("#chat-message");
+      return { value: input.value, focus: document.activeElement === input,
+        start: input.selectionStart, end: input.selectionEnd };
+    `), { value: "Keep this unsent draft.", focus: true, start: 5, end: 9 },
+      await evaluate('return document.activeElement.outerHTML;'));
+    await click("#show-projects");
+    await click("#maximize-chat");
+    await rail("projects");
+    await rail("canvas");
+    assert.equal(await evaluate('return document.querySelector("#maximize-chat").getAttribute("aria-label");'), "Restore Chat panel");
+    await capture("chat-maximized-1280");
+    window.setContentSize(880, 900);
+    await captureComposer("composer-reference-scale");
+    await click("#chat-mode-trigger");
+    await wait('Boolean(document.querySelector(".mode-menu"))');
+    assert.equal(await evaluate('return document.querySelectorAll(".mode-menu [aria-disabled=true]").length;'), 2);
+    await captureComposer("mode-menu-reference-scale");
+    await escape();
+    assert.equal(await evaluate('return document.activeElement.id;'), "chat-mode-trigger");
+    await click("#chat-model-trigger");
+    await wait('Boolean(document.querySelector(".settings-menu"))');
+    await captureComposer("settings-menu-reference-scale");
+    await click('.settings-menu [aria-label="Choose model"]');
+    await wait('Boolean(document.querySelector("#composer-model-search"))');
+    assert.equal(await evaluate('return document.querySelectorAll(".model-menu .model-provider-icon").length;'), 3);
+    await click("#composer-model-search");
+    await captureComposer("model-menu-reference-scale");
+    window.webContents.insertText("Claude");
+    await wait('document.querySelectorAll(".model-menu [role=menuitemradio]").length === 1');
+    await click('.model-menu [role="menuitemradio"]');
+    await wait('document.querySelector("#chat-model-trigger").textContent.includes("Claude Opus 5.5")');
+    assert.equal(await evaluate('return document.querySelector("#chat-model").value;'), "claude-opus-5.5");
+    await click("#chat-model-trigger");
+    await click('.settings-menu [aria-label="Reasoning effort"]');
+    await wait('Boolean(document.querySelector(".effort-menu"))');
+    await captureComposer("effort-menu-reference-scale");
+    await click("#composer-effort-high");
+    await wait('document.querySelector("#chat-model-trigger").textContent.includes("High")');
+    await click("#chat-context-button");
+    await captureComposer("plus-menu-wide-reference-scale");
+    await escape();
+    await wait('document.querySelector("#chat-context-menu").hidden');
+    assert.equal(await evaluate('return document.activeElement.id;'), "chat-context-button");
+    window.setContentSize(1280, 900);
+    await click("#maximize-chat");
+    assert.equal(await evaluate('return document.querySelector("#canvas-host").hidden || document.querySelector("#sidebar").hidden;'), false);
+    await click("#maximize-canvas");
+    await rail("projects");
+    await rail("chat");
+    await capture("canvas-maximized-1280");
+    await click("#maximize-canvas");
+    await click(".edition-document textarea");
+    window.webContents.insertText("Keep these editor notes.");
+    const editorNotes = await evaluate('return document.querySelector(".edition-document textarea").value;');
+    await click("#collapse-canvas");
+    await rail("canvas");
+    await click("#show-canvas");
+    assert.equal(await evaluate('return document.querySelector(".edition-document textarea").value;'), editorNotes);
+    window.setContentSize(1442, 921);
+    await evaluate('document.querySelector("#chat-splitter").focus();');
+    for (let index = 0; index < 5; index++) {
+      window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Right" });
+      window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Right" });
+    }
+    await wait('document.querySelector("#chat-splitter").getAttribute("aria-valuenow") === "320"');
+    await capture("document-edition-1442");
+    window.setContentSize(2000, 1124);
+    await capture("populated-expanded-2000");
+    await click("#collapse-projects");
+    await click("#collapse-chat");
+    await capture("both-collapsed-2000");
+    await click("#show-projects");
+    await click("#show-chat");
+    window.setContentSize(1280, 900);
+    await click("#settings-button");
+    await wait('document.querySelector("#settings-dialog")?.open');
+    await capture("settings-copilot-1280");
+    await click(".settings-project-row");
+    await wait('document.querySelector("#project-enrichment-toggle")');
+    const settings = await evaluate(`
+      const row = document.querySelector(".settings-project-row");
+      const path = document.querySelector("#settings-project-path");
+      return { title: document.querySelector("#settings-title").textContent,
+        name: row.textContent, rowHeight: row.getBoundingClientRect().height,
+        path: row.getAttribute("aria-description"), pathWrap: getComputedStyle(path).whiteSpace,
+        dialogWidth: document.querySelector("#settings-dialog").getBoundingClientRect().width,
+        overflow: document.querySelector(".settings-content").scrollWidth >
+          document.querySelector(".settings-content").clientWidth };
+    `);
+    assert.equal(settings.title, project.name);
+    assert.equal(settings.name, project.name);
+    assert.ok(settings.rowHeight <= 34, JSON.stringify(settings));
+    assert.ok(settings.path.includes(run));
+    assert.equal(settings.pathWrap, "nowrap");
+    assert.equal(settings.dialogWidth, 920);
+    assert.equal(settings.overflow, false);
+    assert.equal(await evaluate('return document.querySelector("#settings-category-copilot").hasAttribute("aria-current");'), false);
+    assert.equal(await evaluate('return document.querySelectorAll(".settings-project-row[aria-current=page]").length;'), 1);
+    assert.notEqual(await evaluate('return getComputedStyle(document.querySelector(".settings-project-row[aria-current=page]")).backgroundColor;'), "rgba(0, 0, 0, 0)");
+    await capture("settings-project-1280");
+    await evaluate('document.querySelector("#project-enrichment-toggle").focus();');
+    window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Space" });
+    window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Space" });
+    await wait('document.querySelector("#project-enrichment-toggle").checked');
+    assert.equal(autoEnrichResources, true);
+    assert.ok(calls.includes("project-settings:set-auto-enrichment"));
+    await evaluate('document.querySelector(".settings-content").scrollTop = 10000;');
+    await capture("settings-project-scrolled-1280");
+    window.setContentSize(640, 900);
+    await capture("settings-project-640");
+    assert.equal(await evaluate('return document.querySelector(".settings-content").scrollWidth > document.querySelector(".settings-content").clientWidth;'), false);
+    const scroll = await evaluate(`
+      const content = document.querySelector(".settings-content");
+      return { height: content.clientHeight, scroll: content.scrollHeight,
+        dialogHeight: document.querySelector("#settings-dialog").clientHeight };
+    `);
+    assert.ok(scroll.scroll > scroll.height, JSON.stringify(scroll));
+    await evaluate('document.querySelector(".settings-content").scrollTop = 10000;');
+    await capture("settings-project-scrolled-640");
+    await click("#close-settings");
+    await wait('!document.querySelector("#settings-dialog").open');
+    assert.equal(await evaluate('return document.activeElement.id;'), "settings-button");
+    await wait('innerWidth === 640');
+    await capture("populated-narrow-640");
+    await evaluate('document.querySelector("#sidebar").scrollTop = 0;');
+    await evaluate('document.querySelector("#collapse-projects").focus();');
+    assert.equal(await evaluate('return document.activeElement.id;'), "collapse-projects");
+    window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Space" });
+    window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Space" });
+    await wait('!document.querySelector("#projects-rail").hidden');
+    await rail("projects", true);
+    await click("#collapse-chat");
+    await rail("chat", true);
+    await capture("both-collapsed-640");
+    await click("#show-chat");
+    await click("#show-projects");
+    assert.equal(await evaluate('return document.querySelector("#chat-message").value;'), "Keep this unsent draft.");
+    assert.equal(await evaluate('return document.documentElement.scrollWidth > innerWidth;'), false);
+    await click("#chat-message");
+    window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Enter", modifiers: ["control"] });
+    window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Enter", modifiers: ["control"] });
+    assert.ok((await evaluate('return document.querySelector("#chat-message").value;')).includes("\n"));
+    assert.equal(calls.some((channel) => channel.includes("send-message")), false);
+    for (const [selector, child] of [
+      ["#toggle-projects-section", ".sidebar-project-list"],
+      ["#toggle-project-tree", "#project-children"],
+      ["#toggle-editions-tree", ".project-edition-list"],
+      ["#toggle-references-tree", ".project-reference-list"]
+    ]) {
+      await evaluate(`const toggle = document.querySelector(${JSON.stringify(selector)});
+        toggle.focus(); toggle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));`);
+      assert.equal(await evaluate(`return document.querySelector(${JSON.stringify(child)}).hidden;`), true);
+      await evaluate(`document.querySelector(${JSON.stringify(selector)}).dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));`);
+      assert.equal(await evaluate(`return document.querySelector(${JSON.stringify(child)}).hidden;`), false);
+    }
+    await evaluate('document.querySelector("#nav-project").focus();');
+    await new Promise(resolve => setTimeout(resolve, 450));
+    assert.match(await evaluate('return document.querySelector("#overflow-label-tooltip")?.textContent ?? "";'), /Set the project name and description/);
+    await escape();
+    window.setContentSize(1280, 900);
+    await capture("collapsible-project-tree");
+    await click("#add-edition-nav");
+    assert.equal(await evaluate('return document.querySelectorAll(".project-edition-list .nav-item").length;'), 2);
+    assert.deepEqual(errors, []);
+    await fs.writeFile(path.join(run, "results.json"), JSON.stringify({
+      passed: true, fixture: "Real renderer and preload; stubbed IPC; no model sends or native app state.",
+      checks: ["local rails", "no global panel controls", "no letter branding", "compact flat transcript",
+        "rounded composer", "truthful microphone", "draft, selection and focus restoration",
+        "maximize/restore", "640px layout", "Ctrl+Enter newline", "260px quiet sidebar",
+        "document-style edition", "no duplicate editor launcher", "description-only draft consent",
+        "unsaved editor notes survive collapse", "reference-scale composer and popovers",
+        "searchable available model submenu with provider marks", "capability-bound effort menu",
+        "truthful disabled modes", "Escape restores menu trigger focus",
+        "compact Settings with single-line project names and accessible full paths",
+        "keyboard persistent Switch", "Settings scroll and narrow viewport"], calls
+    }, null, 2));
+    console.log(`PASS renderer shell checks. Screenshots: ${run}`);
+    app.exit(0);
+  } catch (error) {
+    await capture("failure");
+    console.error(error);
+    if (scenario === "references") {
+      console.error("Markup calls:", calls.filter(channel => channel.includes("annotations")));
+      console.error("Visible Cancel controls:", await evaluate(`return [...document.querySelectorAll("button")]
+        .filter(button => button.textContent.trim() === "Cancel" && button.getClientRects().length)
+        .map(button => ({ html: button.outerHTML, dialog: button.closest("[role=dialog]")?.getAttribute("class") }));`));
+    }
+    console.error("Renderer errors:", errors);
+    app.exit(1);
+  }
+}
+
+(process.versions.electron ? verify() : launch()).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

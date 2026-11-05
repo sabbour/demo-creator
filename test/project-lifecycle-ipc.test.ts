@@ -30,7 +30,7 @@ function makeDeferred<T>() {
 
 async function createHarness(
   root: string,
-  options: { failTrash?: boolean; failSettingsWrite?: boolean } = {}
+  options: { failTrash?: boolean; failSettingsWrite?: boolean; flushPendingProject?: () => Promise<void> } = {}
 ) {
   const userDataDirectory = path.join(root, "user-data");
   const projectsDirectory = path.join(root, "projects");
@@ -154,6 +154,7 @@ async function createHarness(
       return projectsDirectory;
     },
     withCurrentProjectSettingsLock,
+    ...(options.flushPendingProject ? { flushPendingProject: options.flushPendingProject } : {}),
     openProjectFile,
     isProjectBusy: () => busy,
     clearProjectTransient: () => undefined
@@ -206,6 +207,45 @@ async function createHarness(
     }
   };
 }
+
+test("lifecycle flushes before create and Delete, cancels without flushing, and preserves files on flush failure", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    let flushes = 0;
+    let fail = false;
+    const harness = await createHarness(directory.path, {
+      flushPendingProject: async () => {
+        flushes++;
+        if (fail) throw new Error("The latest edit could not be saved.");
+      }
+    });
+    await harness.invoke(projectIpcChannels.projectCreate, sampleProject());
+    assert.equal(flushes, 1);
+    const filePath = harness.projectStore.getOpenProjectContext().filePath;
+    const original = await readFile(filePath);
+    const cancelled = await harness.invoke(projectIpcChannels.projectDeletePrepare, filePath) as {
+      kind: string; plan: { confirmationId: string };
+    };
+    assert.equal(cancelled.kind, "ready");
+    assert.equal(flushes, 2);
+    await harness.invoke(projectIpcChannels.projectDeleteConfirm, cancelled.plan.confirmationId);
+    assert.equal(flushes, 2, "Cancel must not require another successful save.");
+    const confirmed = await harness.invoke(projectIpcChannels.projectDeletePrepare, filePath) as typeof cancelled;
+    harness.setDialogResponse(0);
+    fail = true;
+    await assert.rejects(() => harness.invoke(projectIpcChannels.projectDeleteConfirm, confirmed.plan.confirmationId),
+      /latest edit could not be saved/);
+    assert.equal(flushes, 4);
+    assert.deepEqual(await readFile(filePath), original);
+    assert.deepEqual(await readdir(harness.recycleDirectory), []);
+    await assert.rejects(() => harness.invoke(projectIpcChannels.projectCreate, sampleProject()),
+      /latest edit could not be saved/);
+    await assert.rejects(() => harness.invoke(projectIpcChannels.projectMigrationPrepare, filePath),
+      /latest edit could not be saved/);
+    assert.equal(harness.projectStore.getOpenProjectContext().filePath, filePath);
+    assert.equal((await readdir(harness.projectsDirectory)).length, 1);
+  } finally { await directory.cleanup(); }
+});
 
 test("project IPC creates one dedicated Default project and loads inactive settings without opening YAML", async () => {
   const directory = await makeTestDirectory();

@@ -23,8 +23,9 @@ import type {
   ProjectMigrationResult
 } from "../shared/project-ipc.js";
 import type { DemoProject } from "../shared/model.js";
-import { extension, parseProjectYaml, validateProject } from "../shared/validation.js";
-import { assertMediaFile } from "./safe-media.js";
+import { extension, validateProject } from "../shared/validation.js";
+import { assertProjectReferenceFile, projectReferenceFiles, type ProjectReferenceFile } from "./project-reference-files.js";
+import { readProjectLayout, type ProjectLayout } from "./project-layout.js";
 import { ProjectSettingsStore } from "./project-settings-store.js";
 import { ProjectStore, validateProjectFiles, type ProjectSnapshot } from "./project-store.js";
 
@@ -80,8 +81,8 @@ interface SourceSnapshot {
   projectFilePath: string;
   directoryPath: string;
   project: DemoProject;
-  projectBytes: Buffer;
   projectSha256: string;
+  layout: ProjectLayout;
   directoryIdentity: PathIdentity;
   assets: SourceAsset[];
 }
@@ -169,7 +170,7 @@ export class ProjectLifecycleStore {
     await assertPathIdentities(parent.components);
     await mkdir(directoryPath, { recursive: false });
 
-    const created = await this.projectStore.create(directoryPath, project);
+    const created = await this.projectStore.create(directoryPath, project, 2);
     const projectFilePath = path.join(await realpath(directoryPath), "demo.yaml");
     const warnings = [...created.warnings];
     let ownershipRegistered = false;
@@ -208,7 +209,8 @@ export class ProjectLifecycleStore {
       if (ownership.final.device !== record.device || ownership.final.inode !== record.inode) {
         throw new Error("The project folder identity does not match its ownership record.");
       }
-      const contents = await collectOwnedContents(source.directoryPath, source.project);
+      const contents = await collectOwnedContents(source.directoryPath, source.project, true,
+        this.projectStore.getRetainedReferenceFiles(source.projectFilePath));
       const confirmationId = randomUUID();
       const expiresAt = Date.now() + planLifetimeMs;
       this.deletePlans.set(confirmationId, {
@@ -366,7 +368,7 @@ export class ProjectLifecycleStore {
         sourceDirectory: source.directoryPath,
         destinationDirectory: destinationPath,
         projectName: source.project.name,
-        copiedFiles: ["demo.yaml", ...source.assets.map((asset) => asset.uri)],
+        copiedFiles: [...source.layout.files.keys(), ...source.assets.map((asset) => asset.uri)],
         expiresAt: Date.now() + planLifetimeMs
       };
     } catch (error) {
@@ -417,7 +419,12 @@ export class ProjectLifecycleStore {
       const destinationIdentity = await inspectPathComponents(plan.destinationPath, "directory");
       createdDirectories.set(normalizePath(destinationIdentity.path), destinationIdentity.components);
       await assertPathIdentities(destinationIdentity.components);
-      await writeExclusive(path.join(plan.destinationPath, "demo.yaml"), plan.source.projectBytes);
+      for (const [relativePath, bytes] of plan.source.layout.files) {
+        const components = await ensureMigrationAssetDirectories(plan.destinationPath, relativePath, createdDirectories);
+        await assertPathIdentities(components);
+        await writeExclusive(path.join(plan.destinationPath, ...relativePath.split("/")), bytes);
+      }
+      const sourceFiles = new Map(projectReferenceFiles(plan.source.project).map((file) => [file.uri, file]));
       for (const asset of plan.source.assets) {
         const destination = path.join(plan.destinationPath, ...asset.uri.split("/"));
         const parentDirectories = await ensureMigrationAssetDirectories(plan.destinationPath, asset.uri, createdDirectories);
@@ -428,7 +435,7 @@ export class ProjectLifecycleStore {
             sourceAssetIdentity.final.inode !== asset.inode) {
           throw new Error(`The source reference "${asset.uri}" identity changed before copying.`);
         }
-        await assertMediaFile(sourceAssetIdentity.path, mediaKindFromPath(asset.uri)!);
+        await assertProjectReferenceFile(sourceAssetIdentity.path, sourceFiles.get(asset.uri)!);
         await copyFile(sourceAssetIdentity.path, destination, fsConstants.COPYFILE_EXCL);
         const copiedIdentity = await inspectPathComponents(destination, "file");
         const copiedHash = await hashFile(copiedIdentity.path);
@@ -613,7 +620,8 @@ export class ProjectLifecycleStore {
     if (source.project.id !== plan.record.projectId) {
       throw new Error("The project ID changed after confirmation.");
     }
-    const contents = await collectOwnedContents(plan.directoryPath, source.project);
+    const contents = await collectOwnedContents(plan.directoryPath, source.project, true,
+      this.projectStore.getRetainedReferenceFiles(plan.projectFilePath));
     assertContentListsEqual(plan.contents, contents);
   }
 
@@ -671,17 +679,17 @@ async function readProject(projectFilePath: string): Promise<SourceSnapshot> {
   if (path.basename(file.path).toLowerCase() !== "demo.yaml") {
     throw new Error("Open a project file named demo.yaml.");
   }
-  const projectBytes = await readFile(file.path);
-  const project = parseProjectYaml(projectBytes.toString("utf8"));
   const directoryPath = path.dirname(file.path);
+  const layout = await readProjectLayout(directoryPath);
+  const project = layout.project;
   await validateProjectFiles(project, directoryPath);
   const directory = await inspectPathComponents(directoryPath, "directory");
   return {
     projectFilePath: file.path,
     directoryPath: directory.path,
     project,
-    projectBytes,
-    projectSha256: sha256(projectBytes),
+    projectSha256: layout.version,
+    layout,
     directoryIdentity: directory.final,
     assets: await captureAssets(project, directory.path)
   };
@@ -692,18 +700,13 @@ async function captureSource(projectFilePath: string): Promise<SourceSnapshot> {
 }
 
 async function captureAssets(project: DemoProject, directoryPath: string): Promise<SourceAsset[]> {
-  const uniqueUris = new Map<string, string>();
-  for (const reference of project.references) {
-    if (reference.kind === "screenshot" || reference.kind === "walkthroughVideo") {
-      uniqueUris.set(reference.uri, reference.kind);
-    }
-  }
+  const uniqueUris = new Map(projectReferenceFiles(project).map((file) => [file.uri, file]));
 
   const assets: SourceAsset[] = [];
-  for (const [uri, kind] of uniqueUris) {
+  for (const [uri, file] of uniqueUris) {
     const filePath = path.join(directoryPath, ...uri.split("/"));
     const identity = await inspectPathComponents(filePath, "file");
-    await assertMediaFile(identity.path, kind as "screenshot" | "walkthroughVideo");
+    await assertProjectReferenceFile(identity.path, file);
     const bytesHash = await hashFile(identity.path);
     const verifiedIdentity = await inspectPathComponents(identity.path, "file");
     if (verifiedIdentity.final.device !== identity.final.device ||
@@ -743,17 +746,55 @@ async function verifySourceSnapshot(expected: SourceSnapshot): Promise<void> {
 async function collectOwnedContents(
   directoryPath: string,
   project: DemoProject,
-  requireMarker = true
+  requireMarker = true,
+  retained: ProjectReferenceFile[] = []
 ): Promise<ContentIdentity[]> {
   const rootEntries = await readdir(directoryPath);
+  const layout = await readProjectLayout(directoryPath);
+  const contents: ContentIdentity[] = [];
   const allowedRootEntries = new Set(["demo.yaml", ownershipFileName, "references"]);
+  if (layout.layoutVersion === 2) {
+    if (rootEntries.includes("editions")) {
+      const editionsRoot = path.join(directoryPath, "editions");
+      const expectedIds = new Set(layout.project.editions.map((edition) => edition.id));
+      const directories = await readdir(editionsRoot);
+      if (directories.some((id) => !expectedIds.has(id))) {
+        throw new Error("The project contains an unindexed edition folder.");
+      }
+      for (const relativePath of ["editions", ...directories.map((id) => `editions/${id}`)]) {
+        const identity = await inspectPathComponents(path.join(directoryPath, ...relativePath.split("/")), "directory");
+        contents.push({
+          relativePath: `${relativePath}/`, sizeBytes: 0, sha256: "",
+          device: identity.final.device, inode: identity.final.inode
+        });
+      }
+    }
+    allowedRootEntries.add("editions");
+    allowedRootEntries.add(".demo-creator");
+  }
   if (rootEntries.some((entry) => !allowedRootEntries.has(entry)) ||
       !rootEntries.includes("demo.yaml") || (requireMarker && !rootEntries.includes(ownershipFileName))) {
     throw new Error("The project folder contains unexpected files or directories.");
   }
 
-  const contents: ContentIdentity[] = [];
   contents.push(await inspectContent(path.join(directoryPath, "demo.yaml"), "demo.yaml"));
+  if (layout.layoutVersion === 2) {
+    for (const relativePath of layout.files.keys()) {
+      if (relativePath !== "demo.yaml") {
+        contents.push(await inspectContent(path.join(directoryPath, ...relativePath.split("/")), relativePath));
+      }
+    }
+    if (rootEntries.includes(".demo-creator")) {
+      const identity = await inspectPathComponents(path.join(directoryPath, ".demo-creator"), "directory");
+      if ((await readdir(path.join(directoryPath, ".demo-creator"))).length > 0) {
+        throw new Error("Complete project recovery before deleting this folder.");
+      }
+      contents.push({
+        relativePath: ".demo-creator/", sizeBytes: 0, sha256: "",
+        device: identity.final.device, inode: identity.final.inode
+      });
+    }
+  }
   if (rootEntries.includes(ownershipFileName)) {
     contents.push(await inspectContent(
       path.join(directoryPath, ownershipFileName),
@@ -761,17 +802,13 @@ async function collectOwnedContents(
     ));
   }
 
-  const assetKinds = new Map<string, "screenshot" | "walkthroughVideo">();
-  for (const reference of project.references) {
-    if (reference.kind === "screenshot" || reference.kind === "walkthroughVideo") {
-      assetKinds.set(reference.uri, reference.kind);
-    }
-  }
+  const projectFiles = projectReferenceFiles(project);
+  const assetKinds = new Map([...retained, ...projectFiles].map((file) => [file.uri, file]));
 
   const referencesDirectory = path.join(directoryPath, "references");
   if (rootEntries.includes("references")) {
     const referenceDirectoryIdentity = await inspectPathComponents(referencesDirectory, "directory");
-    const expectedPaths = new Set(assetKinds.keys());
+    const expectedPaths = new Set(projectFiles.map((file) => file.uri));
     const foundPaths = new Set<string>();
     await walkReferences(referencesDirectory, "references", assetKinds, foundPaths, contents);
     for (const uri of expectedPaths) {
@@ -791,7 +828,7 @@ async function collectOwnedContents(
 async function walkReferences(
   directory: string,
   relativeDirectory: string,
-  assetKinds: Map<string, "screenshot" | "walkthroughVideo">,
+  assetKinds: Map<string, ProjectReferenceFile>,
   foundPaths: Set<string>,
   contents: ContentIdentity[]
 ): Promise<number> {
@@ -824,11 +861,12 @@ async function walkReferences(
       throw new Error(`The project folder contains a duplicate asset path "${relativePath}".`);
     }
     foundPaths.add(relativePath);
-    const kind = assetKinds.get(relativePath) ?? mediaKindFromPath(relativePath);
-    if (!kind) {
+    const file = assetKinds.get(relativePath);
+    const fallbackKind = mediaKindFromPath(relativePath);
+    if (!file && !fallbackKind) {
       throw new Error(`The project folder contains unsupported media at "${relativePath}".`);
     }
-    await assertMediaFile(fullPath, kind);
+    await assertProjectReferenceFile(fullPath, file ?? { uri: relativePath, kind: fallbackKind! });
     contents.push(await inspectContent(fullPath, relativePath));
     fileCount += 1;
   }

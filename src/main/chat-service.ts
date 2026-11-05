@@ -21,16 +21,26 @@ import { generatedChatResponseSchema, validateStory } from "../shared/validation
 import {
   chatBatchInstructions,
   chatStoryInstructions,
+  descriptionChatInstructions,
   CopilotService,
   generatedChatBatchResponseSchema
 } from "./copilot.js";
 import { ExternalProjectEditError, ProjectStore } from "./project-store.js";
+import { prepareResourceContent } from "./resource-service.js";
+import type { ResourceBlob } from "../shared/resources.js";
+import type { ChatStreamEvent, ChatStreamPayload } from "../shared/chat-stream.js";
+import { copilotErrorMessage } from "../shared/copilot-errors.js";
 
 interface PreparedRequest extends ChatRequestPreview {
   sourceStory: Story;
+  descriptionOnly?: true;
 }
 
 interface PreparedBatchRequest extends ChatBatchRequestPreview {
+  resourceInputs: import("../shared/resources.js").ResourcePayload[];
+  selectedResourceIds: string[];
+  attachments: ResourceBlob[];
+  resourceDigest: string;
   sourceFilePath: string;
   sourceReviewStates: Array<{ editionId: string; reviewState: "draft" | "reviewed" }>;
   referenceDigests: string[];
@@ -49,6 +59,8 @@ interface BatchCandidateTarget {
 }
 
 interface BatchCandidateRecord extends ChatBatchCandidate {
+  selectedResourceIds: string[];
+  resourceDigest: string;
   projectFilePath: string;
   modelId: string;
   referenceIds: string[];
@@ -97,7 +109,9 @@ export class ChatService {
 
   constructor(
     private readonly projectStore: ProjectStore,
-    private readonly copilot: CopilotService
+    private readonly copilot: CopilotService,
+    private readonly resourceBusy: () => boolean = () => false,
+    private readonly onStream: (event: ChatStreamEvent) => void = () => {}
   ) {}
 
   get isBusy(): boolean {
@@ -110,7 +124,7 @@ export class ChatService {
     modelId: unknown,
     reasoningEffort?: unknown
   ): Promise<ChatRequestPreview> {
-    if (this.busy) {
+    if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current chat request to finish.");
     }
     if (this.candidate || this.batchCandidate) {
@@ -168,7 +182,7 @@ export class ChatService {
     reasoningEffort?: unknown,
     references?: unknown
   ): Promise<ChatBatchRequestPreview> {
-    if (this.busy) {
+    if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current chat request to finish.");
     }
     if (this.candidate || this.batchCandidate) {
@@ -215,7 +229,33 @@ export class ChatService {
       editions: targets.map(({ editionId, story }) => ({ editionId, story })),
       ...(references === undefined ? {} : { references })
     });
-    assertReferenceContextAvailable(context.project, payload.references ?? []);
+    const selectedResourceIds = (payload.references ?? [])
+      .filter((item) => item.representation.type === "resource").map((item) => item.referenceId);
+    const selectedResources = selectedResourceIds.map((id) => {
+      const saved = context.project.references.find((item) => item.id === id);
+      if (!saved) throw new Error(`The selected resource "${id}" no longer exists.`);
+      return saved;
+    });
+    const preparationGeneration = this.activeSendGeneration;
+    const resourceContent = await prepareResourceContent(context.filePath, selectedResources, "story", () => {
+      if (preparationGeneration !== this.activeSendGeneration) throw new Error("Resource processing was cancelled.");
+    });
+    if (resourceContent.attachments.length) this.copilot.assertImageAttachments(modelId, resourceContent.attachments);
+    assertReferenceContextAvailable(context.project,
+      (payload.references ?? []).filter((item) => !selectedResourceIds.includes(item.referenceId)));
+    if (payload.references) payload.references = payload.references.map((item) => {
+      const content = resourceContent.resources.find((entry) => entry.referenceId === item.referenceId);
+      if (!content) return item;
+      return {
+        referenceId: item.referenceId,
+        representation: content.availability === "text"
+          ? { type: "text" as const, content: content.text! }
+          : content.availability === "url-only" ? { type: "url" as const, url: content.url! }
+          : { type: "attachment" as const, mimeType: content.mimeType!, sha256: content.sha256!,
+              byteLength: content.byteLength!, displayName: content.displayName,
+              ...(content.conversion ? { conversion: content.conversion } : {}) }
+      };
+    });
 
     const contextWindowTokens = this.copilot.getModelChoice(modelId)?.maxContextWindowTokens;
     const prepared: PreparedBatchRequest = {
@@ -223,6 +263,10 @@ export class ChatService {
       consentId: randomUUID(),
       projectId: context.project.id,
       sourceFilePath: context.filePath,
+      selectedResourceIds,
+      attachments: resourceContent.attachments,
+      resourceInputs: resourceContent.resources,
+      resourceDigest: digest(resourceContent),
       projectVersion: context.version,
       modelId,
       message: payload.message,
@@ -250,6 +294,27 @@ export class ChatService {
     modelId: unknown,
     reasoningEffort?: unknown
   ): Promise<ChatSendResult> {
+    return this.sendSingleMessage(message, editionId, modelId, reasoningEffort);
+  }
+
+  async generateDescriptionDraft(
+    editionId: unknown,
+    modelId: unknown,
+    expectedVersion: unknown
+  ): Promise<ChatSendResult> {
+    if (typeof expectedVersion !== "string" || !/^[a-f0-9]{64}$/.test(expectedVersion)) {
+      throw new Error("Save the project and review its description before requesting a draft.");
+    }
+    return this.sendSingleMessage("Generate a draft from the project description.", editionId, modelId, undefined, expectedVersion);
+  }
+
+  private async sendSingleMessage(
+    message: unknown,
+    editionId: unknown,
+    modelId: unknown,
+    reasoningEffort?: unknown,
+    descriptionVersion?: string
+  ): Promise<ChatSendResult> {
     if (this.busy || this.sendPreparing) {
       throw new Error("Wait for the current chat request to finish.");
     }
@@ -260,7 +325,26 @@ export class ChatService {
     this.activeSendGeneration = generation;
     this.sendPreparing = true;
     try {
-      const prepared = await this.prepareRequest(message, editionId, modelId, reasoningEffort);
+      let prepared = await this.prepareRequest(message, editionId, modelId, reasoningEffort);
+      if (descriptionVersion !== undefined) {
+        const context = this.projectStore.getOpenProjectContext();
+        if (context.version !== descriptionVersion || prepared.projectVersion !== descriptionVersion) {
+          this.prepared = undefined;
+          throw new Error("The project changed. Review its description and request a new draft.");
+        }
+        if (!context.project.description.trim()) {
+          this.prepared = undefined;
+          throw new Error("Add a project description before you request a draft.");
+        }
+        this.prepared = {
+          ...this.prepared!,
+          prompt: context.project.description,
+          instructions: descriptionChatInstructions,
+          responseSchema: generatedChatResponseSchema.toJSONSchema() as Record<string, unknown>,
+          descriptionOnly: true
+        };
+        prepared = withoutSourceStory(this.prepared);
+      }
       if (this.activeSendGeneration !== generation) {
         this.cancelPreparedRequest(prepared.consentId);
         throw new Error("The request was stopped before it was sent.");
@@ -321,7 +405,7 @@ export class ChatService {
 
   async sendPreparedBatchRequest(consentId: unknown): Promise<ChatBatchCandidate> {
     const request = this.preparedBatch;
-    if (this.busy) {
+    if (this.busy || this.resourceBusy()) {
       throw new Error("The chat request is already running.");
     }
     if (!request || consentId !== request.consentId) {
@@ -330,18 +414,30 @@ export class ChatService {
     this.preparedBatch = undefined;
     this.busy = true;
     this.activeRequestId = request.requestId;
+    const stream = this.startStream(request, request.editions.map(({ editionId }) => editionId));
     try {
       const current = this.projectStore.getOpenProjectContext();
       await this.projectStore.assertCurrentVersion(request.projectVersion);
       assertBatchRequestCurrent(request, current, this.copilot.isModelAvailable(request.modelId));
+      await this.assertResourceBytesCurrent(request, current);
 
       const generated = await this.copilot.generateChatBatch(
         request.prompt,
         request.modelId,
-        request.reasoningEffort
+        request.reasoningEffort,
+        request.attachments,
+        async () => {
+          if (this.abandonedRequestId === request.requestId) throw new Error("The request was stopped before Send.");
+          await this.projectStore.assertCurrentVersion(request.projectVersion);
+          const beforeSend = this.projectStore.getOpenProjectContext();
+          assertBatchRequestCurrent(request, beforeSend, this.copilot.isModelAvailable(request.modelId));
+          await this.assertResourceBytesCurrent(request, beforeSend);
+        },
+        stream.delta
       );
+      const { message: assistantMessage, ...generatedBatch } = generated;
       const result = validateChatBatchResult(
-        generated,
+        generatedBatch,
         request.editions.map(({ editionId }) => editionId)
       );
       if (this.abandonedRequestId === request.requestId) {
@@ -350,6 +446,7 @@ export class ChatService {
       await this.projectStore.assertCurrentVersion(request.projectVersion);
       const after = this.projectStore.getOpenProjectContext();
       assertBatchRequestCurrent(request, after, this.copilot.isModelAvailable(request.modelId));
+      await this.assertResourceBytesCurrent(request, after);
 
       const sourceReviews = new Map(request.sourceReviewStates.map((entry) => [
         entry.editionId,
@@ -361,6 +458,7 @@ export class ChatService {
         if (!target || !source) {
           throw new Error(`The target edition "${editionId}" no longer exists.`);
         }
+
         return {
           editionId,
           editionName: target.editionName,
@@ -383,6 +481,7 @@ export class ChatService {
         };
       });
       const record: BatchCandidateRecord = {
+        message: assistantMessage,
         candidateId: randomUUID(),
         applyApprovalId: randomUUID(),
         requestId: request.requestId,
@@ -390,6 +489,8 @@ export class ChatService {
         projectVersion: request.projectVersion,
         editions,
         projectFilePath: request.sourceFilePath,
+        selectedResourceIds: [...request.selectedResourceIds],
+        resourceDigest: request.resourceDigest,
         modelId: request.modelId,
         referenceIds: (request.references ?? []).map(({ referenceId }) => referenceId),
         referenceDigests: [...request.referenceDigests],
@@ -398,7 +499,11 @@ export class ChatService {
         before
       };
       this.batchCandidate = record;
+      stream.complete(record.message);
       return publicBatchCandidate(record);
+    } catch (error) {
+      stream.fail(error);
+      throw error;
     } finally {
       if (this.activeRequestId === request.requestId) {
         this.activeRequestId = undefined;
@@ -410,6 +515,20 @@ export class ChatService {
     }
   }
 
+  private async assertResourceBytesCurrent(request: Pick<PreparedBatchRequest, "selectedResourceIds" | "resourceDigest" | "modelId">,
+    context: ReturnType<ProjectStore["getOpenProjectContext"]>): Promise<void> {
+    const references = request.selectedResourceIds.map((id) => {
+      const reference = context.project.references.find((item) => item.id === id);
+      if (!reference) throw new Error("A selected resource was removed.");
+      return reference;
+    });
+    const current = await prepareResourceContent(context.filePath, references, "story");
+    if (current.attachments.length) this.copilot.assertImageAttachments(request.modelId, current.attachments);
+    if (digest(current) !== request.resourceDigest) {
+      throw new Error("Selected resource bytes changed. Send again with the current context.");
+    }
+  }
+
   cancelPreparedBatchRequest(consentId: unknown): void {
     if (this.preparedBatch?.consentId === consentId) {
       this.preparedBatch = undefined;
@@ -418,7 +537,7 @@ export class ChatService {
 
   async sendPreparedRequest(consentId: unknown): Promise<ChatCandidate> {
     const request = this.prepared;
-    if (this.busy) {
+    if (this.busy || this.resourceBusy()) {
       throw new Error("The chat request is already running.");
     }
     if (!request || consentId !== request.consentId) {
@@ -427,6 +546,7 @@ export class ChatService {
     this.prepared = undefined;
     this.busy = true;
     this.activeRequestId = request.requestId;
+    const stream = this.startStream(request, [request.editionId]);
     try {
       const current = this.projectStore.getOpenProjectContext();
       await this.projectStore.assertCurrentVersion(request.projectVersion);
@@ -442,10 +562,13 @@ export class ChatService {
         throw new Error("The selected story changed. Prepare a new request and review its consent preview.");
       }
 
-      const generated = await this.copilot.generateChat(
+      const generated = request.descriptionOnly
+        ? await this.copilot.generateDescriptionChat(request.prompt, request.modelId, stream.delta)
+        : await this.copilot.generateChat(
         request.prompt,
         request.modelId,
-        request.reasoningEffort
+        request.reasoningEffort,
+        stream.delta
       );
       const story = validateStory(generated.story);
       let a2uiUnavailable = false;
@@ -480,6 +603,7 @@ export class ChatService {
       const candidateId = randomUUID();
       const applyApprovalId = randomUUID();
       const record: CandidateRecord = {
+        message: generated.message,
         candidateId,
         applyApprovalId,
         requestId: request.requestId,
@@ -495,7 +619,11 @@ export class ChatService {
         diffDigest: digest(diff)
       };
       this.candidate = record;
+      stream.complete(record.message);
       return publicCandidate(record);
+    } catch (error) {
+      stream.fail(error);
+      throw error;
     } finally {
       if (this.activeRequestId === request.requestId) {
         this.activeRequestId = undefined;
@@ -519,8 +647,42 @@ export class ChatService {
     await this.copilot.abortCurrentRequest();
   }
 
+  private startStream(
+    request: { requestId: string; projectId: string; projectVersion: string },
+    editionIds: string[]
+  ) {
+    let sequence = 0;
+    let terminal = false;
+    const emit = (event: ChatStreamPayload) => {
+      try {
+        this.onStream({ requestId: request.requestId, projectId: request.projectId,
+          projectVersion: request.projectVersion, editionIds, sequence: ++sequence, ...event });
+      } catch (error) {
+        console.error("Chat stream delivery failed:", { requestId: request.requestId, error });
+      }
+    };
+    emit({ type: "start" });
+    return {
+      delta: (delta: string) => {
+        if (!terminal && this.activeRequestId === request.requestId && this.abandonedRequestId !== request.requestId) {
+          emit({ type: "delta", delta });
+        }
+      },
+      complete: (message: string) => {
+        if (!terminal) { terminal = true; emit({ type: "complete", message }); }
+      },
+      fail: (error: unknown) => {
+        if (terminal) return;
+        terminal = true;
+        emit(this.abandonedRequestId === request.requestId
+          ? { type: "cancelled" }
+          : { type: "error", message: copilotErrorMessage(error) });
+      }
+    };
+  }
+
   async refreshCandidate(candidateId: unknown): Promise<ChatCandidate> {
-    if (this.busy) {
+    if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current chat request or save to finish.");
     }
     const candidate = this.requireCandidate(candidateId);
@@ -545,13 +707,14 @@ export class ChatService {
   }
 
   async refreshBatchCandidate(candidateId: unknown): Promise<ChatBatchCandidate> {
-    if (this.busy) {
+    if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current chat request or save to finish.");
     }
     const candidate = this.requireBatchCandidate(candidateId);
     const current = this.projectStore.getOpenProjectContext();
     try {
       await this.projectStore.assertCurrentVersion(candidate.projectVersion);
+      await this.assertResourceBytesCurrent(candidate, current);
     } catch (error) {
       this.batchCandidate = undefined;
       throw error;
@@ -649,7 +812,7 @@ export class ChatService {
   }
 
   discardCandidate(candidateId: unknown): void {
-    if (this.busy) {
+    if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current chat request or save to finish.");
     }
     this.requireCandidate(candidateId);
@@ -657,7 +820,7 @@ export class ChatService {
   }
 
   discardBatchCandidate(candidateId: unknown): void {
-    if (this.busy) {
+    if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current chat request or save to finish.");
     }
     this.requireBatchCandidate(candidateId);
@@ -671,7 +834,7 @@ export class ChatService {
   }
 
   async applyCandidate(candidateId: unknown, approvalId: unknown): Promise<ChatApplyResult> {
-    if (this.busy) {
+    if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current save to finish.");
     }
     const candidate = this.requireCandidate(candidateId);
@@ -737,7 +900,7 @@ export class ChatService {
   }
 
   async applyBatchCandidate(candidateId: unknown, approvalId: unknown): Promise<ChatApplyResult> {
-    if (this.busy) {
+    if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current save to finish.");
     }
     const candidate = this.requireBatchCandidate(candidateId);
@@ -749,6 +912,7 @@ export class ChatService {
     try {
       const context = this.projectStore.getOpenProjectContext();
       await this.projectStore.assertCurrentVersion(candidate.projectVersion);
+      await this.assertResourceBytesCurrent(candidate, context);
       if (
         context.filePath !== candidate.projectFilePath ||
         context.project.id !== candidate.projectId ||
@@ -830,7 +994,7 @@ export class ChatService {
   }
 
   async undoChange(undoId: unknown): Promise<ChatUndoResult> {
-    if (this.busy) {
+    if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current save to finish.");
     }
     const undo = this.undo;
@@ -873,7 +1037,7 @@ export class ChatService {
   }
 
   async undoBatchChange(undoId: unknown): Promise<ChatUndoResult> {
-    if (this.busy) {
+    if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current save to finish.");
     }
     const undo = this.batchUndo;
@@ -967,7 +1131,7 @@ export class ChatService {
 }
 
 function withoutSourceStory(request: PreparedRequest): ChatRequestPreview {
-  const { sourceStory: _sourceStory, ...preview } = request;
+  const { sourceStory: _sourceStory, descriptionOnly: _descriptionOnly, ...preview } = request;
   return preview;
 }
 
@@ -976,13 +1140,19 @@ function withoutBatchConsent(request: PreparedBatchRequest): ChatBatchRequestPre
     sourceFilePath: _sourceFilePath,
     sourceReviewStates: _sourceReviewStates,
     referenceDigests: _referenceDigests,
+    selectedResourceIds: _selectedResourceIds,
+    resourceDigest: _resourceDigest,
+    attachments: _attachments,
+    resourceInputs: _resourceInputs,
     ...preview
   } = request;
-  return structuredClone(preview);
+  return structuredClone({ ...preview,
+    ...(request.selectedResourceIds.length ? { attachments: request.attachments, resourceInputs: request.resourceInputs } : {}) });
 }
 
 function publicCandidate(candidate: CandidateRecord): ChatCandidate {
   return {
+    message: candidate.message,
     candidateId: candidate.candidateId,
     applyApprovalId: candidate.applyApprovalId,
     requestId: candidate.requestId,
@@ -998,6 +1168,7 @@ function publicCandidate(candidate: CandidateRecord): ChatCandidate {
 
 function publicBatchCandidate(candidate: BatchCandidateRecord): ChatBatchCandidate {
   return {
+    message: candidate.message,
     candidateId: candidate.candidateId,
     applyApprovalId: candidate.applyApprovalId,
     requestId: candidate.requestId,
@@ -1041,7 +1212,8 @@ function assertBatchRequestCurrent(
       throw new Error(`The target edition "${target.editionId}" changed. Review the request again.`);
     }
   }
-  assertReferenceContextAvailable(context.project, request.references ?? []);
+  assertReferenceContextAvailable(context.project, (request.references ?? [])
+    .filter((item) => !request.selectedResourceIds.includes(item.referenceId)));
   const payload = {
     message: request.message,
     editions: request.editions.map(({ editionId, story }) => ({ editionId, story })),
@@ -1073,7 +1245,7 @@ function assertReferenceContextAvailable(project: DemoProject, references: ChatR
       ) {
         throw new Error("A URL Reference must use the exact saved HTTP or HTTPS URL.");
       }
-    } else if (saved.notes !== reference.representation.content) {
+    } else if (reference.representation.type !== "text" || saved.notes !== reference.representation.content) {
       throw new Error("Text Reference context must match the saved Reference notes.");
     }
   }

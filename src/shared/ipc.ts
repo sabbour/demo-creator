@@ -12,6 +12,12 @@ import type {
   ChatUndoResult
 } from "./chat.js";
 import type { ProjectLifecycleApi } from "./project-ipc.js";
+import type { ProjectAutosaveApi } from "./autosave.js";
+import type { ResourceBatch, ResourceEnrichment, ResourceTransfer } from "./resources.js";
+import type { VideoToolsStatus } from "./video-tools.js";
+import type { ChatStreamEvent } from "./chat-stream.js";
+import type { AuthenticatedReferenceReadResult, ImageAnnotationBinding, ResourcePreview } from "./reference-preview.js";
+import type { ImageAnnotationMark, ImageAnnotationSnapshot, StagedImageAnnotations } from "./image-annotations.js";
 
 export const chatBatchIpcChannels = {
   send: "chat:batch-send-message",
@@ -50,10 +56,12 @@ export interface SaveResponse {
 export interface ModelChoice {
   id: string;
   name: string;
+  vendorGroup: "Anthropic" | "OpenAI" | "Google" | "xAI" | "Microsoft" | "Other";
   supportsReasoningEffort: boolean;
   supportedReasoningEfforts: string[];
   defaultReasoningEffort?: string;
   maxContextWindowTokens?: number;
+  vision?: { mediaTypes: string[]; maxImages: number; maxPromptImageSize: number };
 }
 
 export interface CopilotStatus {
@@ -66,7 +74,24 @@ export interface WindowState {
   maximized: boolean;
 }
 
-export interface DesktopApi extends ProjectLifecycleApi {
+export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi {
+  getResourcePreview(referenceId: string, expectedVersion: string): Promise<ResourcePreview>;
+  refreshResourceLink(referenceId: string, expectedVersion: string, allowHttp?: boolean): Promise<DemoReference>;
+  readAuthenticatedReference(referenceId: string): Promise<AuthenticatedReferenceReadResult>;
+  getImageAnnotations(referenceId: string, expectedVersion: string): Promise<ImageAnnotationSnapshot>;
+  stageImageAnnotations(referenceId: string, expectedVersion: string, sourceSha256: string, marks: ImageAnnotationMark[]): Promise<StagedImageAnnotations>;
+  reviewImageAnnotations(referenceId: string, expectedVersion: string, revisionId: string, renderedSha256: string): Promise<ImageAnnotationBinding>;
+  openExternalLink(url: string): Promise<void>;
+  onChatStream(listener: (event: ChatStreamEvent) => void): () => void;
+  getVideoToolsStatus(): Promise<VideoToolsStatus>;
+  detectVideoTools(): Promise<string[]>;
+  selectVideoTools(executable: string): Promise<VideoToolsStatus>;
+  browseVideoTools(): Promise<string | null>;
+  openVideoToolsDownloadGuide(): Promise<VideoToolsStatus>;
+  acquireResources(expectedVersion: string, transfer?: ResourceTransfer, source?: "files" | "paste"): Promise<ResourceBatch>;
+  droppedFilePaths(files: File[]): string[];
+  enrichResources(batchId: string, modelId: string, retry?: boolean): Promise<ResourceEnrichment>;
+  cancelResourceEnrichment(): Promise<void>;
   createProject(project: DemoProject): Promise<{
     snapshot: ProjectSnapshot;
     projectFilePath: string;
@@ -76,7 +101,7 @@ export interface DesktopApi extends ProjectLifecycleApi {
   openRecentProject(projectFilePath: string): Promise<OpenProjectResponse>;
   getRecentProjects(): Promise<RecentProjectsResult>;
   removeRecentProject(projectFilePath: string): Promise<RecentProjectsResult>;
-  reloadProject(): Promise<ProjectSnapshot>;
+  reloadProject(discardUnsaved?: boolean): Promise<ProjectSnapshot>;
   saveProject(project: DemoProject, expectedVersion: string): Promise<SaveResponse>;
   acceptDraft(
     project: DemoProject,
@@ -91,6 +116,7 @@ export interface DesktopApi extends ProjectLifecycleApi {
   openReference(referenceId: string): Promise<void>;
   checkCopilot(): Promise<CopilotStatus>;
   generateDraft(modelId: string): Promise<Story>;
+  generateDescriptionDraft(editionId: string, modelId: string, expectedVersion: string): Promise<ChatSendResult>;
   loadChatState(): Promise<{ state: ChatUiState; notice: string }>;
   saveChatState(state: ChatUiState): Promise<ChatUiState>;
   sendChatRequest(

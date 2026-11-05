@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import type { ModelInfo, SessionConfig } from "@github/copilot-sdk";
+import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
+import { ChatService } from "../src/main/chat-service.js";
+import { ProjectStore } from "../src/main/project-store.js";
+import { StructuredMessageStream } from "../src/main/structured-message-stream.js";
+import type { ChatStreamEvent } from "../src/shared/chat-stream.js";
+import { copilotRequestFailedMessage } from "../src/shared/copilot-errors.js";
+import { makeTestDirectory, sampleProject } from "./helpers.js";
+
+const generatedStory = { cues: [{ id: "new-cue", narration: "A new plan.", actions: [], componentRef: null }] };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+class StreamingClient implements DraftClient {
+  readonly started = deferred<void>();
+  readonly creationStarted = deferred<void>();
+  readonly releaseCreation = deferred<void>();
+  holdCreation = false;
+  readonly result = deferred<unknown>();
+  listener: ((delta: string) => void) | undefined;
+  lateListener: ((delta: string) => void) | undefined;
+  config: SessionConfig | undefined;
+  prompts: string[] = [];
+  aborts = 0;
+  unsubscribed = 0;
+  disconnected = 0;
+  async start() {}
+  async stop() { return []; }
+  async getAuthStatus() { return { isAuthenticated: true, authType: "user" as const }; }
+  async listModels(): Promise<ModelInfo[]> {
+    return [{
+      id: "gpt-6.1-sol", name: "GPT-6.1 Sol",
+      capabilities: { supports: { vision: false, reasoningEffort: true },
+        limits: { max_context_window_tokens: 10000 } },
+      supportedReasoningEfforts: ["medium"]
+    }];
+  }
+  async createSession(config: SessionConfig): Promise<DraftSession> {
+    this.config = config;
+    this.creationStarted.resolve();
+    if (this.holdCreation) await this.releaseCreation.promise;
+    return {
+      onMessageDelta: (listener) => {
+        this.listener = this.lateListener = listener;
+        return () => { this.listener = undefined; this.unsubscribed += 1; };
+      },
+      sendAndWait: async (prompt, schema) => {
+        this.prompts.push(prompt);
+        this.started.resolve();
+        return schema.parse(await this.result.promise);
+      },
+      abort: async () => { this.aborts += 1; },
+      disconnect: async () => { this.disconnected += 1; }
+    };
+  }
+}
+
+async function setup(timeout = 120_000) {
+  const directory = await makeTestDirectory();
+  const projectDirectory = path.join(directory.path, "project");
+  await mkdir(projectDirectory);
+  const store = new ProjectStore();
+  const project = sampleProject();
+  const saved = await store.create(projectDirectory, project);
+  const client = new StreamingClient();
+  const copilot = new CopilotService(directory.path, () => client, undefined, undefined, timeout);
+  await copilot.check();
+  const events: ChatStreamEvent[] = [];
+  const chat = new ChatService(store, copilot, () => false, (event) => events.push(event));
+  return { directory, store, client, copilot, events, chat, saved, project };
+}
+
+test("partial JSON previews only the top-level message across every split and escaped Unicode", () => {
+  const message = '**Hello**\n"quoted" \\ slash / 😀';
+  const wire = JSON.stringify({ story: { message: "DO NOT STREAM", nested: [{ a2uiMessages: "hidden" }] }, message, a2uiMessages: [] });
+  for (let split = 0; split <= wire.length; split += 1) {
+    const stream = new StructuredMessageStream();
+    assert.equal(stream.push(wire.slice(0, split)) + stream.push(wire.slice(split)), message);
+  }
+  const escaped = '{"mess\\u0061ge":"A\\uD83D\\uDE00\\nB","story":{}}';
+  const stream = new StructuredMessageStream();
+  assert.equal(Array.from(escaped, (character) => stream.push(character)).join(""), "A😀\nB");
+  assert.equal(stream.push('{"message":"late"}'), "");
+  assert.equal(new StructuredMessageStream().push('{"story":{"message":"hidden"}}'), "");
+  assert.equal(new StructuredMessageStream().push('{"message":42}'), "");
+  assert.equal(new StructuredMessageStream().push('{"message":"bad\\x"}'), "");
+  assert.equal(new StructuredMessageStream().push(`{"message":"${"x".repeat(16_001)}"}`), "");
+});
+
+test("one fake-SDK call streams ordered Markdown only and publishes a candidate after strict final validation", async () => {
+  const context = await setup();
+  try {
+    const sending = context.chat.sendMessage("Simplify.", "edition-1", "gpt-6.1-sol", "medium");
+    await context.client.started.promise;
+    assert.equal(context.client.config?.streaming, true);
+    await assert.rejects(() => context.copilot.generate("Do not send concurrently.", "gpt-6.1-sol"), /current Copilot request/);
+    context.client.listener?.('{"message":"**Hello**');
+    context.client.listener?.('\\nworld","story":{"cues":[]},"a2uiMessages":[]}');
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "delta"]);
+    assert.deepEqual(context.store.getSavedProject(), context.project);
+    context.client.result.resolve({ message: "**Hello**\nworld", story: generatedStory, a2uiMessages: [] });
+    const result = await sending;
+    assert.equal(result.candidate.message, "**Hello**\nworld");
+    assert.equal(context.client.prompts.length, 1);
+    assert.deepEqual(JSON.parse(context.client.prompts[0]!), {
+      message: "Simplify.", story: context.project.editions[0]!.story
+    });
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "delta", "complete"]);
+    assert.deepEqual(context.events.map((event) => event.sequence), [1, 2, 3, 4]);
+    assert.ok(context.events.every((event) => event.requestId === result.candidate.requestId &&
+      event.projectVersion === context.saved.snapshot.version && event.editionIds.join() === "edition-1"));
+    assert.equal(context.events.some((event) => "story" in event || "prompt" in event || "a2uiMessages" in event), false);
+    context.client.lateListener?.('{"message":"late"}');
+    assert.equal(context.events.length, 4);
+    assert.equal(context.client.unsubscribed, 1);
+    assert.equal(context.client.disconnected, 1);
+  } finally { await context.copilot.stop(); await context.directory.cleanup(); }
+});
+
+test("Stop cancels an unresponsive fake SDK, emits one terminal event and ignores late deltas/results", async () => {
+  const context = await setup();
+  try {
+    const sending = context.chat.sendMessage("Simplify.", "edition-1", "gpt-6.1-sol");
+    await context.client.started.promise;
+    context.client.listener?.('{"message":"Partial');
+    const rejected = assert.rejects(sending, /stopped/);
+    await context.chat.cancelCurrentRequest();
+    await rejected;
+    context.client.lateListener?.(' after stop"}');
+    context.client.result.resolve({ message: "Partial after stop", story: generatedStory, a2uiMessages: [] });
+    await Promise.resolve();
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "cancelled"]);
+    assert.equal(context.client.aborts, 1);
+    assert.equal(context.client.unsubscribed, 1);
+    assert.deepEqual(context.store.getSavedProject(), context.project);
+    await assert.rejects(() => context.chat.refreshCandidate("forged"), /no longer active/);
+  } finally { await context.copilot.stop(); await context.directory.cleanup(); }
+});
+
+test("mid-stream SDK errors and final validation errors never publish a candidate", async () => {
+  for (const invalidFinal of [false, true]) {
+    const context = await setup();
+    try {
+      const sending = context.chat.sendMessage("Simplify.", "edition-1", "gpt-6.1-sol");
+      await context.client.started.promise;
+      context.client.listener?.('{"message":"Unverified preview');
+      const rejected = assert.rejects(sending);
+      if (invalidFinal) context.client.result.resolve({ message: "Unverified preview", story: { cues: [{}] }, a2uiMessages: [] });
+      else context.client.result.reject(new Error("Execution failed: 500 Request ID: private-id"));
+      await rejected;
+      context.client.lateListener?.("late");
+      assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "error"]);
+      const last = context.events.at(-1)!;
+      assert.equal(last.type === "error" && last.message, copilotRequestFailedMessage);
+      assert.equal(JSON.stringify(context.events).includes("private-id"), false);
+      assert.deepEqual(context.store.getSavedProject(), context.project);
+    } finally { await context.copilot.stop(); await context.directory.cleanup(); }
+  }
+});
+
+test("stream timeout aborts, unsubscribes and returns a plain terminal error", async () => {
+  const context = await setup(25);
+  try {
+    const sending = context.chat.sendMessage("Simplify.", "edition-1", "gpt-6.1-sol");
+    const rejected = assert.rejects(sending, /took too long/);
+    await context.client.started.promise;
+    await rejected;
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "error"]);
+    assert.equal(context.client.aborts, 1);
+    assert.equal(context.client.unsubscribed, 1);
+    context.client.lateListener?.('{"message":"late"}');
+    assert.equal(context.events.length, 2);
+  } finally { await context.copilot.stop(); await context.directory.cleanup(); }
+});
+
+test("batch chat streams the same bounded message with explicit stable targets", async () => {
+  const context = await setup();
+  try {
+    const project = context.store.getSavedProject();
+    project.editions.push({ ...structuredClone(project.editions[0]!), id: "edition-2", name: "Second" });
+    const saved = await context.store.save(project, context.saved.snapshot.version);
+    const sending = context.chat.sendBatchMessage("Simplify both.", ["edition-1", "edition-2"], "gpt-6.1-sol", saved.version);
+    await context.client.started.promise;
+    context.client.listener?.('{"message":"Updated **both** editions."');
+    context.client.result.resolve({ message: "Updated **both** editions.", editions: [
+      { editionId: "edition-1", story: generatedStory }, { editionId: "edition-2", story: generatedStory }
+    ] });
+    const result = await sending;
+    assert.equal(result.candidate.message, "Updated **both** editions.");
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "complete"]);
+    assert.ok(context.events.every((event) => event.editionIds.join() === "edition-1,edition-2"));
+    assert.equal(context.client.prompts.length, 1);
+    assert.deepEqual(Object.keys(JSON.parse(context.client.prompts[0]!)).sort(), ["editions", "message"]);
+  } finally { await context.copilot.stop(); await context.directory.cleanup(); }
+});
+
+test("the deadline includes session creation and disconnects a late-created session without sending", async () => {
+  const context = await setup(25);
+  context.client.holdCreation = true;
+  try {
+    const sending = context.chat.sendMessage("Simplify.", "edition-1", "gpt-6.1-sol");
+    const rejected = assert.rejects(sending, /took too long/);
+    await context.client.creationStarted.promise;
+    await rejected;
+    context.client.releaseCreation.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(context.client.prompts, []);
+    assert.equal(context.client.disconnected, 1);
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "error"]);
+  } finally { await context.copilot.stop(); await context.directory.cleanup(); }
+});
+
+test("description-only draft streams its real reply in one call without sending existing story or resources", async () => {
+  const context = await setup();
+  try {
+    const sending = context.chat.generateDescriptionDraft("edition-1", "gpt-6.1-sol", context.saved.snapshot.version);
+    await context.client.started.promise;
+    assert.equal(context.client.config?.streaming, true);
+    context.client.listener?.('{"message":"Here is the **draft**."');
+    context.client.result.resolve({ message: "Here is the **draft**.", story: generatedStory, a2uiMessages: [] });
+    const result = await sending;
+    assert.deepEqual(context.client.prompts, [context.project.description]);
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "complete"]);
+    assert.equal(result.candidate.message, "Here is the **draft**.");
+  } finally { await context.copilot.stop(); await context.directory.cleanup(); }
+});
+
+test("a stale source after preview ends with error, not a validated completion", async () => {
+  const context = await setup();
+  try {
+    const sending = context.chat.sendMessage("Simplify.", "edition-1", "gpt-6.1-sol");
+    const rejected = assert.rejects(sending, /changed|reload/i);
+    await context.client.started.promise;
+    context.client.listener?.('{"message":"Partial');
+    const changed = context.store.getSavedProject();
+    changed.description = "Changed locally.";
+    await context.store.save(changed, context.saved.snapshot.version);
+    context.client.result.resolve({ message: "Partial", story: generatedStory, a2uiMessages: [] });
+    await rejected;
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "error"]);
+  } finally { await context.copilot.stop(); await context.directory.cleanup(); }
+});

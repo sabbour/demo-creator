@@ -1,4 +1,8 @@
-import { planFingerprint, resetReviewState, type DraftComparison } from "../shared/drafts.js";
+import { resetReviewState } from "../shared/drafts.js";
+import { videoToolsSettings } from "./video-tools-settings.js";
+import { renderChatMarkdown } from "./chat-markdown.js";
+import { imageMarkupEditor } from "./image-markup.js";
+import type { AutosaveState } from "../shared/autosave.js";
 import {
   createFluentDropdown,
   fluentBadge,
@@ -7,7 +11,11 @@ import {
   fluentCheckbox,
   fluentCopilotIcon,
   fluentCopilotIconElement,
+  fluentComposerSettings,
   fluentDialogFromElement,
+  fluentDocumentMenu,
+  fluentChatError,
+  fluentChatProgress,
   fluentField,
   fluentIcon,
   fluentIconContainerElement,
@@ -17,12 +25,16 @@ import {
   fluentText,
   fluentTextElement,
   fluentTextarea,
+  fluentSwitch,
   installFluentProvider,
   type FluentDropdownElement,
   type FluentDialogElement,
   type FluentIconName
 } from "./fluent.js";
 import type { A2UIChatAction } from "../shared/a2ui.js";
+import type { ResourceBatch, ResourceRequestDetails, ResourceTransfer } from "../shared/resources.js";
+import type { ResourcePreview } from "../shared/reference-preview.js";
+import { applyResourceMetadata, supportsNativeDocx } from "../shared/resources.js";
 import {
   defaultChatUiState,
   validateCanvasState,
@@ -78,7 +90,6 @@ root.innerHTML = `
     <header class="app-topbar" aria-label="Demo Creator window">
       <div class="titlebar-drag-region topbar-brand">
         <a class="brand" href="#" aria-label="Demo Creator home">
-          <span class="brand-mark" aria-hidden="true">D</span>
           <span>Demo Creator</span>
         </a>
       </div>
@@ -96,6 +107,9 @@ root.innerHTML = `
     </header>
     <div id="workspace" class="workspace">
       <nav id="sidebar" class="sidebar" aria-label="Main navigation"></nav>
+      <div id="projects-rail" class="panel-rail projects-rail" aria-label="Projects panel" hidden>
+        <button id="show-projects" class="button icon-button panel-toggle-button" type="button" aria-label="Show Projects panel" title="Show Projects panel" aria-controls="sidebar" aria-expanded="false"></button>
+      </div>
       <div
         id="projects-splitter"
         class="panel-splitter panel-splitter-projects projects-splitter"
@@ -112,17 +126,13 @@ root.innerHTML = `
           <div class="workspace-command-status">
             <span id="project-label" class="visually-hidden">No project open</span>
             <span id="save-state" class="save-state"></span>
+            <button id="retry-project-save" class="button button-quiet" type="button" hidden>Retry</button>
             <span id="notice" class="notice" role="status" aria-live="polite"></span>
           </div>
           <div class="workspace-command-actions" role="group" aria-label="Workspace controls">
-            <div class="panel-reopen-controls" role="group" aria-label="Show panels">
-              <button id="show-projects" class="button icon-button panel-toggle-button" type="button" aria-label="Show Projects panel" title="Show Projects panel" aria-controls="sidebar" aria-expanded="false" hidden></button>
-              <button id="show-canvas" class="button icon-button panel-toggle-button" type="button" aria-label="Show canvas panel" title="Show canvas panel" aria-controls="canvas-host" aria-expanded="false" hidden></button>
-              <button id="show-chat" class="button icon-button panel-toggle-button" type="button" aria-label="Show Chat panel" title="Show Chat panel" aria-controls="chat-panel" aria-expanded="false" hidden></button>
-            </div>
             <button id="open-project-button" class="button" type="button" aria-label="Open project" title="Open project">Open</button>
             <button id="reload-project-button" class="button button-quiet icon-button hidden" type="button" aria-label="Reload project" title="Reload project">Reload</button>
-            <button id="save-project-button" class="button button-primary" type="button" disabled>Save</button>
+            <span id="project-history-menu"></span>
           </div>
         </div>
         <div class="workspace-body">
@@ -132,11 +142,15 @@ root.innerHTML = `
               <h2 id="canvas-title">Project details</h2>
               <div class="canvas-header-actions">
                 <button id="collapse-canvas" class="text-button icon-button panel-collapse-button panel-toggle-button" type="button" aria-label="Collapse canvas panel" title="Collapse canvas panel" aria-controls="canvas-host" aria-expanded="true"></button>
+                <button id="maximize-canvas" class="button icon-button" type="button" aria-label="Maximize canvas panel" title="Maximize canvas panel" aria-controls="canvas-host" aria-pressed="false"></button>
                 <button id="close-canvas" class="text-button icon-button" type="button" aria-label="Close editor" title="Close editor"></button>
               </div>
             </header>
             <section id="content" class="content"></section>
           </section>
+          <div id="canvas-rail" class="panel-rail canvas-rail" aria-label="Canvas panel" hidden>
+            <button id="show-canvas" class="button icon-button panel-toggle-button" type="button" aria-label="Show canvas panel" title="Show canvas panel" aria-controls="canvas-host" aria-expanded="false"></button>
+          </div>
           <div
             id="chat-splitter"
             class="panel-splitter panel-splitter-chat"
@@ -153,6 +167,7 @@ root.innerHTML = `
               <h2>Chat</h2>
               <div class="chat-header-actions">
                 <button id="collapse-chat" class="button icon-button panel-collapse-button" type="button" aria-label="Collapse Chat panel" title="Collapse Chat panel" aria-controls="chat-panel" aria-expanded="true"></button>
+                <button id="maximize-chat" class="button icon-button" type="button" aria-label="Maximize Chat panel" title="Maximize Chat panel" aria-controls="chat-panel" aria-pressed="false"></button>
                 <button
                   id="chat-connection-status"
                   class="chat-connection-status"
@@ -198,15 +213,26 @@ root.innerHTML = `
                 </div>
                 <div class="chat-composer-toolbar" role="group" aria-label="Message controls">
                   <div class="chat-context-picker">
-                    <button id="chat-context-button" class="button button-quiet icon-button" type="button" aria-label="Choose context" title="Choose context"></button>
+                    <button id="chat-context-button" class="button button-quiet icon-button" type="button" aria-label="Choose context and draft actions" title="Choose context and draft actions"></button>
                     <div id="chat-context-menu" class="chat-context-menu" role="dialog" aria-label="Message context" hidden>
-                      <p id="chat-context-menu-summary"></p>
-                      <label class="field" for="chat-edition">
+                      <button id="chat-mention-action" class="button composer-menu-action" type="button">Mention an edition or reference…</button>
+                      <button id="chat-references-action" class="button composer-menu-action" type="button">Project references…</button>
+                      <details class="composer-context-details">
+                        <summary>Target edition</summary>
+                        <p id="chat-context-menu-summary"></p>
+                        <label class="field" for="chat-edition">
                         <span>Target edition</span>
                         <select id="chat-edition"></select>
-                      </label>
+                        </label>
+                      </details>
+                      <div id="chat-description-draft" class="chat-description-draft" hidden>
+                        <button id="generate-description-draft" class="button composer-menu-action" type="button" title="Generate a draft from the saved project description only">Draft from project description…</button>
+                        <p>Saved description only. Review before sending.</p>
+                      </div>
                     </div>
                   </div>
+                  <div id="chat-settings-controls"></div>
+                  <div class="chat-legacy-controls" hidden>
                   <label class="chat-toolbar-control chat-mode-control" for="chat-mode"><span class="visually-hidden">Mode</span><select id="chat-mode">
                     <option value="interactive">Interactive</option>
                     <option value="plan" disabled>Plan — unavailable: Plan mode does not produce a reviewable candidate</option>
@@ -214,7 +240,8 @@ root.innerHTML = `
                   </select></label>
                   <label class="chat-toolbar-control chat-model-control" for="chat-model"><span class="visually-hidden">Copilot model</span><select id="chat-model"></select></label>
                   <label id="chat-effort-field" class="chat-toolbar-control chat-effort-control" for="chat-effort"><span class="visually-hidden">Reasoning effort</span><select id="chat-effort"></select></label>
-                  <button id="chat-microphone" class="button button-quiet icon-button" type="button" aria-label="Local voice input is not set up" title="Local voice input is not set up" disabled>Mic</button>
+                  </div>
+                  <button id="chat-microphone" class="button button-quiet icon-button" type="button" aria-label="Whisper voice input is unavailable: no local engine is connected" title="Whisper voice input is unavailable: no local engine is connected" disabled>Mic</button>
                   <button id="chat-send" class="button button-primary chat-send-button" type="submit" aria-label="Send message" title="Send message">Send</button>
                 </div>
               </div>
@@ -222,6 +249,9 @@ root.innerHTML = `
               <button id="retry-chat-state" class="text-button hidden" type="button">Retry saving chat and canvas state</button>
             </form>
           </aside>
+          <div id="chat-rail" class="panel-rail chat-rail" aria-label="Chat panel" hidden>
+            <button id="show-chat" class="button icon-button panel-toggle-button" type="button" aria-label="Show Chat panel" title="Show Chat panel" aria-controls="chat-panel" aria-expanded="false"></button>
+          </div>
         </div>
       </div>
     </div>
@@ -229,7 +259,7 @@ root.innerHTML = `
   <dialog id="settings-dialog" class="dialog settings-dialog" aria-labelledby="settings-title">
     <div class="settings-layout">
       <nav class="settings-nav" aria-label="Settings sections">
-        <p class="settings-nav-heading">Settings</p>
+        <p class="settings-nav-title">Settings</p>
         <label class="settings-search" for="settings-search">
           <span id="settings-search-icon" aria-hidden="true"></span>
           <span class="visually-hidden">Search settings</span>
@@ -239,6 +269,7 @@ root.innerHTML = `
           <span id="settings-category-icon" class="nav-icon" aria-hidden="true"></span>
           <span class="nav-label">Copilot</span>
         </div>
+        <div id="settings-category-video" class="settings-nav-item nav-item" role="button" tabindex="0"><span class="nav-label">Video tools</span></div>
         <p id="settings-projects-heading" class="settings-nav-heading">Projects</p>
         <div id="settings-project-list" class="settings-project-list" role="list"></div>
       </nav>
@@ -306,9 +337,8 @@ root.innerHTML = `
   <dialog id="new-project-dialog" class="dialog" aria-labelledby="new-project-title">
     <form id="new-project-form">
       <div class="dialog-heading">
-        <span class="eyebrow">New project</span>
-        <h2 id="new-project-title">Set up your project</h2>
-        <p>Start with a clear name and a description of the demo you want to create.</p>
+        <h2 id="new-project-title">Create a project</h2>
+        <p>Name your demo and describe the story you want to tell. Next, choose where to save it.</p>
       </div>
       <label class="field">
         <span>Project name</span>
@@ -317,7 +347,7 @@ root.innerHTML = `
       <label class="field">
         <span>Project description</span>
         <textarea id="new-project-description" name="description" rows="5" required maxlength="12000"></textarea>
-        <small>This description is the only project data sent if you choose to generate a draft.</small>
+        <small>Creating a project sends nothing to Copilot. Asking for a draft sends only the saved description.</small>
       </label>
       <div class="dialog-actions">
         <button id="cancel-new-project" class="button button-quiet" type="button">Cancel</button>
@@ -325,43 +355,8 @@ root.innerHTML = `
       </div>
     </form>
   </dialog>
-  <dialog id="close-dialog" class="dialog" aria-labelledby="close-project-title">
-    <div class="dialog-heading">
-      <h2 id="close-project-title">Save your changes?</h2>
-      <p id="close-description">Your project has unsaved changes.</p>
-    </div>
-    <p id="close-error" class="error-text" role="alert"></p>
-    <div class="dialog-actions">
-      <button id="cancel-close" class="button button-quiet" type="button">Cancel</button>
-      <button id="discard-and-close" class="button button-quiet" type="button">Discard</button>
-      <button id="save-and-close" class="button button-primary" type="button">Save</button>
-    </div>
-  </dialog>
-  <dialog id="consent-dialog" class="dialog dialog-wide" aria-labelledby="consent-title">
-    <div class="dialog-heading">
-      <span class="eyebrow">Copilot draft</span>
-      <h2 id="consent-title">Review what will be sent</h2>
-      <p>The selected model will receive the project description below, fixed app instructions, and the M1 output schema. It will not receive project or edition names, references, file paths, or media.</p>
-    </div>
-    <blockquote id="consent-description" class="consent-description"></blockquote>
-    <div class="dialog-actions">
-      <button id="cancel-generation" class="button button-quiet" type="button">Cancel</button>
-      <button id="confirm-generation" class="button button-primary" type="button">Send description and generate draft</button>
-    </div>
-  </dialog>
-  <dialog id="chat-dirty-dialog" class="dialog" aria-labelledby="chat-dirty-title">
-    <div class="dialog-heading">
-      <h2 id="chat-dirty-title">Save before chat?</h2>
-      <p>Chat uses the saved story. Save your project edits before you review the message, or cancel.</p>
-    </div>
-    <div class="dialog-actions">
-      <button id="cancel-chat-save" class="button button-quiet" type="button">Cancel</button>
-      <button id="save-chat-continue" class="button button-primary" type="button">Save and continue</button>
-    </div>
-  </dialog>
   <dialog id="preview-dialog" class="dialog preview-dialog" aria-labelledby="preview-title">
     <div class="dialog-heading">
-      <span class="eyebrow">Reference preview</span>
       <h2 id="preview-title">Saved media</h2>
     </div>
     <div id="preview-content" class="preview-content"></div>
@@ -395,7 +390,6 @@ const chatSplitter = mustGet<HTMLElement>("#chat-splitter");
 const projectLabel = mustGet<HTMLElement>("#project-label");
 const saveState = mustGet<HTMLElement>("#save-state");
 const notice = mustGet<HTMLElement>("#notice");
-const saveButton = mustGet<HTMLButtonElement>("#save-project-button");
 const reloadButton = mustGet<HTMLButtonElement>("#reload-project-button");
 const settingsDialog = mustGet<FluentDialogElement>("#settings-dialog");
 const settingsSearchInput = mustGet<HTMLInputElement>("#settings-search");
@@ -408,6 +402,11 @@ const settingsProjectResults = mustGet<HTMLElement>("#settings-project-results")
 const settingsProjectPath = mustGet<HTMLElement>("#settings-project-path");
 const settingsProjectControls = mustGet<HTMLElement>("#settings-project-controls");
 const settingsSearchNoResults = mustGet<HTMLElement>("#settings-search-no-results");
+const settingsVideoCategory = mustGet<HTMLElement>("#settings-category-video");
+const videoToolsPane = videoToolsSettings(window.demoCreator);
+settingsSearchNoResults.before(videoToolsPane.host);
+videoToolsPane.host.hidden = true;
+let videoSettingsSelected = false;
 const copilotStatus = mustGet<HTMLElement>("#copilot-status");
 const checkCopilotButton = mustGet<HTMLButtonElement>("#check-copilot-button");
 const newProjectDialog = mustGet<FluentDialogElement>("#new-project-dialog");
@@ -427,13 +426,6 @@ const migrationCompleteDialog = mustGet<FluentDialogElement>("#project-migration
 const migrationCompleteDescription = mustGet<HTMLElement>("#project-migration-complete-description");
 const migrationCompleteCancel = mustGet<HTMLButtonElement>("#stay-on-source-project");
 const migrationCompleteOpen = mustGet<HTMLButtonElement>("#open-migrated-project");
-const closeDialog = mustGet<FluentDialogElement>("#close-dialog");
-const closeTitle = mustGet<HTMLElement>("#close-project-title");
-const closeDescription = mustGet<HTMLElement>("#close-description");
-const closeError = mustGet<HTMLElement>("#close-error");
-const saveAndCloseButton = mustGet<HTMLButtonElement>("#save-and-close");
-const discardAndCloseButton = mustGet<HTMLButtonElement>("#discard-and-close");
-const consentDialog = mustGet<FluentDialogElement>("#consent-dialog");
 const previewDialog = mustGet<FluentDialogElement>("#preview-dialog");
 const previewContent = mustGet<HTMLElement>("#preview-content");
 const previewError = mustGet<HTMLElement>("#preview-error");
@@ -442,7 +434,6 @@ const canvasTitle = mustGet<HTMLElement>("#canvas-title");
 const chatHistory = mustGet<HTMLElement>("#chat-history");
 const chatLiveCard = mustGet<HTMLElement>("#chat-live-card");
 const chatPreview = mustGet<HTMLElement>("#chat-preview");
-const chatDirtyDialog = mustGet<FluentDialogElement>("#chat-dirty-dialog");
 const chatStateStatus = mustGet<HTMLElement>("#chat-state-status");
 const retryChatStateButton = mustGet<HTMLButtonElement>("#retry-chat-state");
 const chatMessageInput = mustGet<HTMLTextAreaElement>("#chat-message");
@@ -476,9 +467,12 @@ const chatContextEdition = fluentBadge(
   "subtle",
   "chat-context-chip chat-context-edition-chip"
 );
-const chatContextPayload = fluentBadge("Message only", "subtle", "chat-context-chip");
-const chatContextResources = fluentBadge("No resources", "subtle", "chat-context-chip");
-chatContextSummary.append(chatContextEdition, chatContextPayload, chatContextResources);
+chatContextSummary.append(chatContextEdition);
+const composerSettings = fluentComposerSettings({
+  models: [], modelId: "", effort: "", disabled: false,
+  onModel: selectComposerModel, onEffort: selectComposerEffort
+});
+mustGet<HTMLElement>("#chat-settings-controls").append(composerSettings.host);
 
 let project: DemoProject | null = null;
 let savedProject: DemoProject | null = null;
@@ -486,8 +480,16 @@ let activeProjectFilePath: string | null = null;
 let savedFingerprint = "";
 let version = "";
 let view: View = { kind: "project" };
-let projectTreeExpanded = true;
-let candidate: DraftComparison | null = null;
+const unavailableProjects = new Set<string>();
+let chatFailure: { messageId: string; requestId: string; retry(): Promise<void> } | null = null;
+let chatStream: { requestId: string; sequence: number; text: string; terminal: boolean; incomplete: boolean } | null = null;
+let projectAutosaveState: AutosaveState = {
+  status: "saved", savedAt: null, error: null, version: null,
+  pending: false, canUndo: false, canRedo: false
+};
+let autosaveQueue: Promise<void> = Promise.resolve();
+let autosaveQueued = 0;
+let lastQueuedFingerprint = "";
 let copilotReady = false;
 let copilotStatusMessage = "Not checked.";
 let copilotStatusIsError = false;
@@ -498,6 +500,19 @@ let selectedReasoningEffort = "";
 let projectConflict = false;
 let generating = false;
 let saving = false;
+let projectTransitioning = false;
+let resourceBusy = false;
+let resourceEnriching = false;
+let resourceTargetState: "idle" | "unsupported" | "error" = "idle";
+let resourcePolicy: ProjectSettingsState | null = null;
+let resourcePolicyPath = "";
+let resourceNotice = "";
+let resourceIntakeDraft = "";
+let imageMarkupOpen = false;
+const referencePreviews = new Map<string, Promise<ResourcePreview>>();
+let resourceBatch: ResourceBatch | null = null;
+let resourceDetails: ResourceRequestDetails | null = null;
+const selectedResourceContent = new Set<string>();
 let activeSave: Promise<unknown> | null = null;
 let closeRequestActive = false;
 let chatState: ChatUiState | null = null;
@@ -534,7 +549,10 @@ let changesFilter = "";
 let projectsPanelCollapsed = false;
 let canvasPanelCollapsed = false;
 let chatPanelCollapsed = false;
-let projectsPanelWidth = 220;
+let maximizedPanel: "canvas" | "chat" | undefined;
+let panelLayoutBeforeMaximize: { projects: boolean; canvas: boolean; chat: boolean } | undefined;
+const panelFocus = new Map<string, HTMLElement>();
+let projectsPanelWidth = 260;
 let projectsPanelHeight = 112;
 let chatPanelWidth = 400;
 let chatPanelHeight = 320;
@@ -664,7 +682,10 @@ function upgradeStaticControls(container: HTMLElement): void {
     "window-maximize": "maximize",
     "window-close": "dismiss",
     "close-settings": "dismiss",
-    "chat-context-button": "more",
+    "chat-context-button": "add",
+    "chat-mention-action": "link",
+    "chat-references-action": "folder",
+    "generate-description-draft": "edit",
     "chat-microphone": "microphone",
     "chat-send": "send",
     "collapse-projects": "panel-left-contract",
@@ -673,7 +694,9 @@ function upgradeStaticControls(container: HTMLElement): void {
     "collapse-chat": "panel-right-contract",
     "show-projects": "panel-left-expand",
     "show-canvas": "panel-left-expand",
-    "show-chat": "panel-right-expand"
+    "show-chat": "panel-right-expand",
+    "maximize-canvas": "panel-maximize",
+    "maximize-chat": "panel-maximize"
   };
   for (const original of buttons) {
     if (!original.isConnected) {
@@ -710,7 +733,7 @@ function upgradeStaticControls(container: HTMLElement): void {
       }
     }
     const showLabel = original.id === "new-project-button" ||
-      original.id === "open-project-button";
+      original.id === "open-project-button" || className.includes("composer-menu-action");
     const replacement = fluentButton(
       iconById[original.id] && !showLabel ? "" : original.textContent?.trim() ?? "",
       props,
@@ -865,30 +888,47 @@ function setNotice(text: string, isError = false): void {
 function updateHeader(): void {
   projectLabel.textContent = project?.name ?? "No project open";
   saveState.textContent = project
-    ? isDirty() ? "Unsaved changes" : "All changes saved"
+    ? projectAutosaveState.status === "error" ? "Couldn't save ·"
+      : projectAutosaveState.pending || autosaveQueued > 0 || isDirty() ? "Saving…"
+      : projectAutosaveState.savedAt ? `Saved at ${new Date(projectAutosaveState.savedAt).toLocaleTimeString()}` : "Saved"
     : "";
-  saveState.classList.toggle("save-state-dirty", isDirty());
+  saveState.classList.toggle("save-state-dirty", projectAutosaveState.status === "error");
+  const saveDetail = projectAutosaveState.status === "error"
+    ? `Couldn't save. ${projectAutosaveState.error || "The project could not be saved."}`
+    : saveState.textContent ?? "";
+  saveState.setAttribute("aria-label", saveDetail);
+  saveState.title = saveDetail;
+  mustGet<HTMLButtonElement>("#retry-project-save").hidden = !project || projectAutosaveState.status !== "error";
+  mustGet<HTMLElement>("#project-history-menu").replaceChildren(fluentDocumentMenu("Project actions", [
+    { label: "Undo", disabled: !projectAutosaveState.canUndo || isWorkspaceBusy(), onClick: () => run(() => changeProjectHistory("undo")) },
+    { label: "Redo", disabled: !projectAutosaveState.canRedo || isWorkspaceBusy(), onClick: () => run(() => changeProjectHistory("redo")) }
+  ]));
   const workspaceBusy = isWorkspaceBusy();
-  saveButton.disabled = !project || !isDirty() || projectConflict || workspaceBusy;
-  reloadButton.classList.toggle("hidden", !projectConflict);
+  reloadButton.classList.toggle("hidden", !projectConflict && projectAutosaveState.status !== "error");
   const newProjectButton = sidebar.querySelector<HTMLButtonElement>("#new-project-button");
   if (newProjectButton) {
-    newProjectButton.disabled = workspaceBusy;
+    updateFluentButton(newProjectButton, { disabled: workspaceBusy });
   }
-  mustGet<HTMLButtonElement>("#open-project-button").disabled = workspaceBusy;
-  reloadButton.disabled = workspaceBusy;
-  checkCopilotButton.disabled = workspaceBusy || checkingCopilot;
+  updateFluentButton(mustGet<HTMLButtonElement>("#open-project-button"), { disabled: workspaceBusy });
+  updateFluentButton(reloadButton, { disabled: workspaceBusy });
+  updateFluentButton(checkCopilotButton, { disabled: workspaceBusy || checkingCopilot });
+  for (const action of Array.from(document.querySelectorAll<HTMLButtonElement>("button.description-draft-action"))) {
+    updateFluentButton(action, { disabled: Boolean(descriptionDraftDisabledReason()) });
+  }
+  for (const reason of Array.from(document.querySelectorAll<HTMLElement>(".fluent-react-root.description-draft-reason"))) {
+    reason.textContent = descriptionDraftDisabledReason() || "Sends only the saved project description.";
+  }
   lockWorkspace();
 }
 
 function isWorkspaceBusy(): boolean {
-  return saving || generating || chatBusy;
+  return saving || generating || chatBusy || resourceBusy || projectTransitioning || imageMarkupOpen;
 }
 
 function lockWorkspace(): void {
   const locked = isWorkspaceBusy();
   sidebar.inert = locked;
-  workspaceBody.inert = saving || generating;
+  workspaceBody.inert = saving || generating || projectTransitioning;
   chatPanel.inert = locked && !chatRequestActive;
   content.inert = locked;
   workspaceBody.setAttribute("aria-busy", String(locked));
@@ -946,7 +986,7 @@ function button(
     ...(className.includes("chat-send-button") ? { shape: "circular" } : {}),
     ...(options.ariaLabel ? {
       "aria-label": options.ariaLabel,
-      title: options.ariaLabel
+      ...(!className.includes("nav-item") && !className.includes("settings-project-row") ? { title: options.ariaLabel } : {})
     } : {})
   }, options.iconName);
   element.addEventListener("click", () => run(action));
@@ -1046,6 +1086,14 @@ function makeSection(title: string, description?: string): HTMLElement {
   return section;
 }
 
+function emptyState(icon: FluentIconName | "copilot", title: string, description: string): HTMLElement {
+  const state = document.createElement("section");
+  state.className = "empty-state";
+  state.append(icon === "copilot" ? fluentCopilotIcon("empty-state-icon") : fluentIcon(icon, "empty-state-icon"), textElement("h2", title),
+    textElement("p", description));
+  return state;
+}
+
 function changed(edition?: Edition, resetReview = false): void {
   if (resetReview && edition) {
     resetReviewState(edition);
@@ -1060,6 +1108,7 @@ function changed(edition?: Edition, resetReview = false): void {
     chatBatchAppliedChange = null;
     setChatStateMessage("Batch Undo is no longer available because the project changed.");
   }
+  queueProjectEdit();
   updateHeader();
   updateReviewBadge();
   renderChatPanel();
@@ -1091,6 +1140,19 @@ function applySnapshot(
   projectFilePath?: string
 ): void {
   const projectChanged = project?.id !== snapshot.project.id;
+  resourceBatch = null;
+  resourceDetails = null;
+  referencePreviews.clear();
+  if (projectFilePath && projectFilePath !== activeProjectFilePath) {
+    resourcePolicy = null;
+    resourcePolicyPath = "";
+    resourceBatch = null;
+    resourceDetails = null;
+    resourceNotice = "";
+    resourceIntakeDraft = "";
+    referencePreviews.clear();
+    selectedResourceContent.clear();
+  }
   project = structuredClone(snapshot.project);
   savedProject = structuredClone(snapshot.project);
   savedFingerprint = JSON.stringify(project);
@@ -1098,6 +1160,8 @@ function applySnapshot(
     activeProjectFilePath = projectFilePath;
   }
   version = snapshot.version;
+  lastQueuedFingerprint = savedFingerprint;
+  projectAutosaveState = { ...projectAutosaveState, status: "saved", pending: false, error: null, version };
   projectConflict = false;
   if (projectChanged) {
     editionCanvasPanes.clear();
@@ -1107,11 +1171,6 @@ function applySnapshot(
     chatBatchUndoId = null;
     chatMentions.splice(0);
     composerValueBeforeInput = "";
-  }
-  if (!preserveCandidate) {
-    candidate = null;
-  } else if (candidate && !project.editions.some((edition) => edition.id === candidate?.editionId)) {
-    candidate = null;
   }
   const activeEditionId = view.kind === "edition" ? view.id : null;
   if (activeEditionId && !project.editions.some((edition) => edition.id === activeEditionId)) {
@@ -1146,36 +1205,78 @@ function saveProject(nextProject = project): Promise<void> {
   if (!nextProject) {
     return Promise.resolve();
   }
-  return saveWhileLocked(async () => {
-    await metadataSaveQueue;
-    const result = await window.demoCreator.saveProject(nextProject, version);
-    const hadProposal = Boolean(chatCandidate || chatBatchCandidate);
-    chatRequestDetails = null;
-    chatBatchRequestDetails = null;
+  if (nextProject !== project) project = structuredClone(nextProject);
+  queueProjectEdit();
+  return flushProjectEdits();
+}
+
+function receiveAutosaveState(state: AutosaveState): void {
+  projectAutosaveState = state;
+  if (state.version) version = state.version;
+  if (project && state.status === "saved" && !state.pending && autosaveQueued === 0 &&
+      JSON.stringify(project) === lastQueuedFingerprint) {
+    savedProject = structuredClone(project);
+    savedFingerprint = lastQueuedFingerprint;
+  }
+  updateHeader();
+}
+
+function queueProjectEdit(): void {
+  if (!project || !activeProjectFilePath) return;
+  const draft = structuredClone(project);
+  const fingerprint = JSON.stringify(draft);
+  lastQueuedFingerprint = fingerprint;
+  autosaveQueued++;
+  autosaveQueue = autosaveQueue.then(async () => {
+    if (project?.id !== draft.id) return;
+    const state = await window.demoCreator.queueProjectAutosave(draft, version);
+    projectAutosaveState = state;
+    if (state.version) version = state.version;
+  }).catch(error => {
+    projectAutosaveState = { ...projectAutosaveState, status: "error", pending: true,
+      error: error instanceof Error ? error.message : String(error) };
+  }).finally(() => {
+    autosaveQueued--;
+    receiveAutosaveState(projectAutosaveState);
+  });
+}
+
+async function flushProjectEdits(): Promise<void> {
+  await autosaveQueue;
+  const fingerprint = project ? JSON.stringify(project) : "";
+  const result = await window.demoCreator.flushProjectAutosave();
+  receiveAutosaveState(result.state);
+  if (result.state.status === "error") throw new Error(result.state.error || "The project could not be saved.");
+  if (result.snapshot && project?.id === result.snapshot.project.id && JSON.stringify(project) === fingerprint) {
+    savedProject = structuredClone(result.snapshot.project);
+    savedFingerprint = JSON.stringify(savedProject);
+    version = result.snapshot.version;
+    projectConflict = false;
+  }
+  await persistChatState(true);
+  updateHeader();
+}
+
+async function flushBeforeProjectSwitch(): Promise<boolean> {
+  if (!project) return true;
+  try { await flushProjectEdits(); return true; }
+  catch { updateHeader(); return false; }
+}
+
+async function changeProjectHistory(direction: "undo" | "redo"): Promise<void> {
+  if (!project || isWorkspaceBusy()) return;
+  await flushProjectEdits();
+  const result = await (direction === "undo" ? window.demoCreator.undoProjectEdit() : window.demoCreator.redoProjectEdit());
+  receiveAutosaveState(result.state);
+  if (result.state.status === "error") throw new Error(result.state.error || "The project could not be restored.");
+  if (result.snapshot) {
     chatCandidate = null;
     chatBatchCandidate = null;
     chatUndoId = null;
     chatBatchUndoId = null;
-    chatAppliedChange = null;
-    chatBatchAppliedChange = null;
-    project = structuredClone(nextProject);
-    savedProject = structuredClone(nextProject);
-    savedFingerprint = JSON.stringify(project);
-    version = result.version;
-    projectConflict = false;
-    if (hadProposal) {
-      appendChatMessage("assistant", "The project changed. Prepare a new consented request before applying a story proposal.", "historical");
-    }
-    const metadataSaved = await persistChatState(true);
-    setNotice(metadataSaved
-      ? result.warnings.join(" ")
-      : "Project saved; chat and canvas state not saved.", !metadataSaved);
-    updateHeader();
-  });
-}
-
-function confirmDiscard(): boolean {
-  return !isDirty() || window.confirm("Discard your unsaved changes?");
+    applySnapshot(result.snapshot);
+    await persistChatState(true);
+  }
 }
 
 function render(): void {
@@ -1215,6 +1316,20 @@ function syncPanelLayout(): void {
   canvasHost.hidden = canvasPanelCollapsed;
   chatSplitter.hidden = canvasPanelCollapsed || chatPanelCollapsed;
   chatPanel.hidden = chatPanelCollapsed;
+  mustGet<HTMLElement>("#projects-rail").hidden = !projectsPanelCollapsed;
+  mustGet<HTMLElement>("#canvas-rail").hidden = !canvasPanelCollapsed;
+  mustGet<HTMLElement>("#chat-rail").hidden = !chatPanelCollapsed;
+  for (const panel of ["canvas", "chat"] as const) {
+    const maximized = maximizedPanel === panel;
+    const control = mustGet<HTMLButtonElement>(`#maximize-${panel}`);
+    const label = `${maximized ? "Restore" : "Maximize"} ${panel === "chat" ? "Chat" : "canvas"} panel`;
+    updateFluentButton(control, {
+      ariaLabel: label,
+      tooltip: label,
+      icon: maximized ? "panel-restore" : "panel-maximize"
+    });
+    control.setAttribute("aria-pressed", String(maximized));
+  }
 
   const projectsSize = projectsPanelCollapsed
     ? narrow ? Math.min(projectsPanelHeight, projectsMax) : projectsPanelWidth
@@ -1252,6 +1367,12 @@ function updateSplitterValue(
 }
 
 function setPanelCollapsed(panel: "projects" | "canvas" | "chat", collapsed: boolean): void {
+  const host = panel === "projects" ? sidebar : panel === "canvas" ? canvasHost : chatPanel;
+  if (collapsed && document.activeElement instanceof HTMLElement && host.contains(document.activeElement) &&
+      !document.activeElement.id.startsWith("collapse-")) {
+    panelFocus.set(panel, document.activeElement);
+  }
+  restorePanelLayout();
   if (panel === "projects") {
     projectsPanelCollapsed = collapsed;
   } else if (panel === "canvas") {
@@ -1265,7 +1386,43 @@ function setPanelCollapsed(panel: "projects" | "canvas" | "chat", collapsed: boo
     : panel === "canvas"
       ? collapsed ? "show-canvas" : "collapse-canvas"
       : collapsed ? "show-chat" : "collapse-chat";
-  document.getElementById(focusId)?.focus();
+  const previous = panelFocus.get(panel);
+  if (!collapsed && previous?.isConnected && !previous.closest("[hidden]")) {
+    previous.focus();
+  } else {
+    document.getElementById(focusId)?.focus();
+  }
+}
+
+function restorePanelLayout(): void {
+  if (panelLayoutBeforeMaximize) {
+    projectsPanelCollapsed = panelLayoutBeforeMaximize.projects;
+    canvasPanelCollapsed = panelLayoutBeforeMaximize.canvas;
+    chatPanelCollapsed = panelLayoutBeforeMaximize.chat;
+  }
+  maximizedPanel = undefined;
+  panelLayoutBeforeMaximize = undefined;
+}
+
+function togglePanelMaximized(panel: "canvas" | "chat"): void {
+  const restore = maximizedPanel === panel;
+  restorePanelLayout();
+  if (!restore) {
+    panelLayoutBeforeMaximize = {
+      projects: projectsPanelCollapsed, canvas: canvasPanelCollapsed, chat: chatPanelCollapsed
+    };
+    maximizedPanel = panel;
+    projectsPanelCollapsed = true;
+    canvasPanelCollapsed = panel !== "canvas";
+    chatPanelCollapsed = panel !== "chat";
+  }
+  syncPanelLayout();
+  const previous = panelFocus.get(panel);
+  if (previous?.isConnected && !previous.closest("[hidden]")) {
+    previous.focus();
+  } else {
+    mustGet<HTMLButtonElement>(`#maximize-${panel}`).focus();
+  }
 }
 
 function configurePanelSplitter(splitter: HTMLElement, panel: "projects" | "chat"): void {
@@ -1388,9 +1545,19 @@ function renderCanvasHost(): void {
         selectEditionCanvasPane(selectedEditionId, pane), {
           className: `canvas-tab${pane === activePane ? " active" : ""}`
         });
+      const tabLabel = fluentTextElement("span", pane === "editor" ? "Editor" : "Changes", "canvas-tab-label");
+      updateFluentButton(tab, { children: tabLabel });
+      if (pane === "changes") {
+        const changes = chatCandidate?.editionId === selectedEditionId ? chatCandidate.diff
+          : chatBatchCandidate?.editions.find(item => item.editionId === selectedEditionId)?.diff;
+        if (changes?.length) updateFluentButton(tab, { children: [
+          tabLabel, fluentBadgeElement(String(changes.length), "subtle", "changes-count")
+        ] });
+      }
       tab.id = `canvas-tab-${pane}`;
       tab.setAttribute("role", "tab");
       tab.setAttribute("aria-selected", String(pane === activePane));
+      tab.setAttribute("tabindex", pane === activePane ? "0" : "-1");
       tab.setAttribute("aria-controls", "content");
       if (pane === activePane) {
         tab.setAttribute("aria-current", "page");
@@ -1399,7 +1566,7 @@ function renderCanvasHost(): void {
     }
   }
   canvasTabs.hidden = !ownsActiveCanvas;
-  canvasTitle.textContent = selectedEdition
+  canvasTitle.textContent = !project ? "Welcome" : selectedEdition
     ? getMentionDisplayLabel("edition", selectedEdition.id) ?? selectedEdition.name
     : active ? canvasLabel(active) : "No editor open";
   mustGet<HTMLButtonElement>("#close-canvas").hidden = active?.type !== "edition";
@@ -1626,6 +1793,10 @@ function renderChatPanel(): void {
     ...supportedEfforts.map((effort) => ({ value: effort, label: effort }))
   ], selectedReasoningEffort);
   chatEffortSelect.disabled = !activeModel?.supportsReasoningEffort || chatBusy;
+  composerSettings.update({
+    models: modelChoices, modelId: selectedModelId, effort: selectedReasoningEffort,
+    disabled: chatBusy, onModel: selectComposerModel, onEffort: selectComposerEffort
+  });
   const effortField = mustGet<HTMLElement>("#chat-effort-field");
   effortField.hidden = !activeModel?.supportsReasoningEffort;
   chatModelCapabilityDescription.textContent = [
@@ -1651,12 +1822,24 @@ function renderChatPanel(): void {
   const targetEditionName = targetEdition
     ? getMentionDisplayLabel("edition", targetEdition.id) ?? targetEdition.name
     : selection.editionIds.length ? "Missing edition" : selectedEditionName;
+  chatContextSummary.hidden = !project || !selection.editionIds.length;
   chatContextEdition.textContent = selection.editionIds.length > 1
     ? `${selection.editionIds.length} target editions`
     : targetEditionName;
-  chatContextPayload.textContent = selection.editionIds.length > 1
-    ? `${selection.editionIds.length} saved stories`
-    : selection.editionIds.length ? "Message + saved story" : "Message only";
+  mustGet<HTMLElement>("#chat-description-draft").hidden = view.kind !== "edition";
+  updateFluentButton(mustGet<HTMLButtonElement>("#chat-mention-action"), { disabled: !project || chatBusy });
+  updateFluentButton(mustGet<HTMLButtonElement>("#chat-references-action"), { disabled: !project || chatBusy });
+  const draftDisabledReason = !project ? "Open a project."
+    : !copilotReady || !selectedModelId ? "Check Copilot and choose an available model."
+    : !project.description.trim() ? "Add a project description."
+    : project.description !== savedProject?.description ? "The project description is still saving."
+    : isWorkspaceBusy() ? "Wait for the current operation." : "";
+  updateFluentButton(mustGet<HTMLButtonElement>("#generate-description-draft"), {
+    disabled: Boolean(draftDisabledReason),
+    tooltip: draftDisabledReason || "Generate a draft from the saved project description only. Review the exact description before sending."
+  });
+  mustGet<HTMLButtonElement>("#generate-description-draft").setAttribute("aria-description", draftDisabledReason ||
+    "Sends only the saved project description after your approval.");
   mustGet<HTMLElement>("#chat-context-menu-summary").textContent =
     selection.editionIds.length > 1
       ? `Included context: saved stories for ${selection.editionIds.length} target editions.`
@@ -1676,6 +1859,7 @@ function renderChatPanel(): void {
     selectedModelId &&
     chatMessageInput.value.trim() &&
     !chatBusy &&
+    !imageMarkupOpen &&
     !projectConflict
   );
   const sendButton = mustGet<HTMLButtonElement>("#chat-send");
@@ -1692,7 +1876,6 @@ function renderChatPanel(): void {
   } else {
     retryChatStateButton.classList.add("hidden");
   }
-  chatLiveCard.hidden = false;
   chatPreview.hidden = !chatRequestDetails && !chatBatchRequestDetails;
   chatMentionSelect.setOptions(
     getMentionOptions(),
@@ -1709,6 +1892,7 @@ function getSendDisabledReason(canSend: boolean): string {
   if (!project) {
     return "Open a project to send a message";
   }
+  if (imageMarkupOpen) return "Review or cancel image markup before sending";
   const selection = getChatSelection();
   if (selection.error) {
     return selection.error;
@@ -1784,7 +1968,7 @@ function getReferenceRepresentation(
     return { type: "text", content: reference.notes };
   }
   if (reference.kind !== "webPage" && reference.kind !== "figma") {
-    return null;
+    return { type: "resource" };
   }
   try {
     const url = new URL(reference.uri);
@@ -1868,7 +2052,7 @@ function getChatSelection(): {
   const referenceIds = [...new Set(chatMentions
     .filter((mention): mention is Extract<ChatMention, { kind: "reference" }> =>
       mention.kind === "reference")
-    .map((mention) => mention.referenceId))];
+    .map((mention) => mention.referenceId).concat([...selectedResourceContent]))];
   for (const editionId of editionIds) {
     if (project.editions.filter((edition) => edition.id === editionId).length !== 1) {
       return {
@@ -1882,7 +2066,7 @@ function getChatSelection(): {
   for (const referenceId of referenceIds) {
     const matches = project.references.filter((reference) => reference.id === referenceId);
     const representation = matches.length === 1
-      ? getReferenceRepresentation(matches[0]!)
+      ? selectedResourceContent.has(referenceId) ? { type: "resource" as const } : getReferenceRepresentation(matches[0]!)
       : null;
     if (!representation) {
       return {
@@ -1890,6 +2074,11 @@ function getChatSelection(): {
         referenceContexts: [],
         error: "A selected Reference is missing or its saved content is not available for chat. Remove its mention or choose another Reference."
       };
+    }
+    if (representation.type === "resource" &&
+        (matches[0]!.kind === "walkthroughVideo" ||
+          (matches[0]!.uri.toLowerCase().endsWith(".docx") && !supportsNativeDocx(selectedModelId)))) {
+      return { editionIds, referenceContexts: [], error: "Content-aware Send is blocked: video input is unsupported; native DOCX input is verified only for gpt-6.1-sol. Remove the unsupported content selection to continue. The import is preserved." };
     }
     referenceContexts.push({ referenceId, representation });
   }
@@ -1928,7 +2117,7 @@ function refreshChatMentions(): void {
 }
 
 function renderChatScopeDisclosure(selection = getChatSelection()): void {
-  const hasExplicitScope = chatMentions.length > 0 || selection.editionIds.length > 1;
+  const hasExplicitScope = chatMentions.length > 0 || selection.editionIds.length > 1 || selectedResourceContent.size > 0;
   chatScopeDisclosure.hidden = !hasExplicitScope;
   chatScopeDisclosure.classList.toggle("notice-error", Boolean(selection.error));
   if (!hasExplicitScope) {
@@ -1951,6 +2140,7 @@ function renderChatScopeDisclosure(selection = getChatSelection()): void {
     const name = reference?.title || reference?.uri || "Missing Reference";
     return representation.type === "url"
       ? `${name} — exact saved URL, not fetched; context only`
+      : representation.type === "resource" ? `${name} — retained file content; context only`
       : `${name} — saved notes as text; context only`;
   });
   const model = modelChoices.find((choice) => choice.id === selectedModelId)?.name ?? "No model selected";
@@ -2139,51 +2329,164 @@ function positionChatContextMenu(): void {
 }
 
 function renderChatHistory(): void {
+  const previousScrollTop = chatHistory.scrollTop;
   const scrollToEnd = chatHistory.scrollHeight - chatHistory.scrollTop <= chatHistory.clientHeight + 20;
   chatHistory.replaceChildren();
-  if (!chatState?.messages.length) {
-    const empty = document.createElement("div");
-    empty.className = "chat-empty";
-    empty.append(
-      textElement("h3", project ? "Make a story change" : "Open a project to start"),
-      textElement("p", project
-        ? "Chat reviews one edition story. You choose what to send and what to apply."
-        : "Your saved chat and canvas context will appear here.")
-    );
+  if (!chatState?.messages.length && !chatBusy && !generating) {
+    const selection = getChatSelection();
+    const target = selection.editionIds.length === 1
+      ? project?.editions.find((edition) => edition.id === selection.editionIds[0]) : undefined;
+    const empty = emptyState("copilot", target ? `Shape “${target.name}”` : project ? "Choose an edition" : "Start with a project",
+      project
+        ? target ? "Describe what the audience should see and hear. Review the proposed story before you apply it."
+          : "Choose one target edition in the composer before drafting a story."
+        : "Create or open a project, then use Chat to refine an edition.");
+    empty.classList.add("chat-empty");
+    if (target) empty.append(descriptionDraftAction(target), storyPromptExamples());
     chatHistory.append(empty);
     return;
   }
-  for (const entry of chatState.messages) {
+  for (const entry of chatState?.messages ?? []) {
     const item = document.createElement("article");
     item.className = `chat-message chat-message-${entry.role}`;
     item.setAttribute("aria-label", entry.role === "user" ? "Your message" : "Assistant message");
     item.title = formatChatTime(entry.createdAt);
-    if (entry.role === "assistant") {
-      const avatar = document.createElement("span");
-      avatar.className = "chat-message-avatar";
-      avatar.setAttribute("aria-hidden", "true");
-      avatar.append(fluentCopilotIcon("chat-message-mark"));
-      item.append(avatar);
+    const body = document.createElement("div");
+    body.className = "chat-message-body";
+    const disclosure = "\n\nSent: project description only";
+    if (entry.role === "assistant" && entry.outcome === "failed") {
+      const failure = chatFailure?.messageId === entry.id ? chatFailure : null;
+      body.append(fluentChatError(entry.text, failure?.requestId ?? "",
+        () => { if (failure) run(failure.retry); }, !failure || isWorkspaceBusy()));
+    } else if (entry.role === "assistant") body.append(renderChatMarkdown(entry.text, url => run(() => window.demoCreator.openExternalLink(url))));
+    else body.append(textElement("p", entry.text.endsWith(disclosure) ? entry.text.slice(0, -disclosure.length) : entry.text, "chat-message-text"));
+    if (entry.text.endsWith(disclosure)) body.append(textElement("p", "Sent: project description only", "chat-card-context"));
+    if (entry.outcome === "candidate" && chatCandidate &&
+        entry.id === chatState?.messages.filter(message => message.outcome === "candidate").slice(-1)[0]?.id) {
+      const editionId = chatCandidate.editionId;
+      body.classList.add("chat-proposal-summary");
+      body.prepend(textElement("p", `${chatCandidate.story.cues.length} cues · ${chatCandidate.diff.length} changes · ${project?.editions.find(edition => edition.id === editionId)?.name ?? "Edition"}`, "chat-card-context"));
+      body.append(button("Review changes", () => {
+        openCanvas("edition", editionId);
+        selectEditionCanvasPane(editionId, "changes");
+      }));
+      if (chatCandidate.a2uiSurface) {
+        try { body.append(renderA2UIChatSurface(chatCandidate.a2uiSurface)); }
+        catch { body.append(textElement("p", "Interactive content is unavailable.", "chat-card-context")); }
+      }
     }
-    item.append(textElement("p", entry.text, "chat-message-text"));
-    item.append(textElement("span", chatOutcomeLabel(entry.outcome), "chat-message-outcome"));
-    if (entry.cardKind) {
+    if (["not-sent", "interrupted", "historical"].includes(entry.outcome)) body.append(textElement("span", chatOutcomeLabel(entry.outcome), "chat-message-outcome"));
+    if (entry.cardKind && entry.outcome === "historical") {
       const cardNote = textElement(
         "p",
         `Historical ${entry.cardKind.replaceAll("-", " ")}. Controls are inactive.`,
         "historical-card-note"
       );
-      item.append(cardNote);
+      body.append(cardNote);
     }
+    item.append(body);
     chatHistory.append(item);
+  }
+  if (chatStream?.text) {
+    const partial = document.createElement("article");
+    partial.className = `chat-message chat-message-assistant chat-streaming${chatStream.incomplete ? " chat-stream-incomplete" : ""}`;
+    partial.append(renderChatMarkdown(chatStream.text, url => run(() => window.demoCreator.openExternalLink(url))));
+    if (chatStream.incomplete) partial.append(textElement("p", "Incomplete response.", "chat-card-context"));
+    chatHistory.append(partial);
+  } else if (chatBusy || generating) {
+    const progress = document.createElement("article");
+    progress.className = "chat-message chat-message-assistant chat-progress";
+    progress.setAttribute("role", "status");
+    progress.append(fluentChatProgress(generating ? "Drafting the story…" : "Working…"));
+    chatHistory.append(progress);
   }
   if (scrollToEnd) {
     chatHistory.scrollTop = chatHistory.scrollHeight;
+  } else chatHistory.scrollTop = previousScrollTop;
+}
+
+function beginChatStream(editionIds: string[]): () => void {
+  const projectId = project?.id;
+  const projectVersion = version;
+  chatStream = { requestId: "", sequence: 0, text: "", terminal: false, incomplete: false };
+  return window.demoCreator.onChatStream(event => {
+    if (!chatStream || chatStream.terminal || event.projectId !== projectId ||
+        project?.id !== projectId || event.projectVersion !== projectVersion ||
+        event.editionIds.length !== editionIds.length || !event.editionIds.every(id => editionIds.includes(id)) ||
+        event.sequence <= chatStream.sequence) return;
+    if (event.type === "start" && !chatStream.requestId) chatStream.requestId = event.requestId;
+    if (event.requestId !== chatStream.requestId) return;
+    chatStream.sequence = event.sequence;
+    if (event.type === "delta") chatStream.text = (chatStream.text + event.delta).slice(0, 12000);
+    if (["complete", "error", "cancelled"].includes(event.type)) {
+      chatStream.terminal = true;
+      chatStream.incomplete = event.type !== "complete";
+    }
+    renderChatHistory();
+  });
+}
+
+function descriptionDraftDisabledReason(): string {
+  return !project ? "Open a project first."
+    : !project.description.trim() ? "Add a project description first."
+    : project.description !== savedProject?.description
+      ? projectAutosaveState.status === "error" ? "The description could not be saved. Retry saving first." : "Saving the description…"
+    : chatCandidate || chatBatchCandidate ? "Apply or discard the current proposal first."
+    : !copilotReady || !selectedModelId ? "Check Copilot in Settings and choose an available model."
+    : isWorkspaceBusy() ? "Wait for the current operation to finish." : "";
+}
+
+function descriptionDraftAction(edition: Edition): HTMLElement {
+  const action = document.createElement("div");
+  action.className = "description-draft-entry";
+  action.append(button("Draft the story from this description", () => {
+    if (descriptionDraftDisabledReason()) return;
+    openCanvas("edition", edition.id);
+    return requestDraft(edition.id);
+  }, { className: "button button-primary description-draft-action",
+    disabled: Boolean(descriptionDraftDisabledReason()) }),
+  textElement("p", descriptionDraftDisabledReason() || "Sends only the saved project description.",
+    "next-step-note description-draft-reason"),
+  textElement("p",
+    "Copilot receives the saved description, the app’s instructions, and its output schema. References and existing stories are not sent.",
+    "next-step-note"));
+  return action;
+}
+
+function storyPromptExamples(): HTMLElement {
+  const examples = document.createElement("div");
+  examples.className = "story-prompt-examples";
+  if (!project?.description.trim()) return examples;
+  for (const [label, instruction] of [
+    ["Draft a short demo story", "Draft a short demo story"],
+    ["Build a three-cue opening", "Draft three opening cues with narration and planned actions"]
+  ]) {
+    examples.append(button(label!, () => {
+      if (!project || isWorkspaceBusy()) return;
+      const prompt = `${instruction} for this demo:\n\n${project.description}`;
+      const prefix = chatMessageInput.value ? `${chatMessageInput.value}\n\n` : "";
+      if (prefix.length + prompt.length > chatMessageInput.maxLength) {
+        setNotice("The message is too long to add this example. Shorten it first.", true);
+        return;
+      }
+      setPanelCollapsed("chat", false);
+      if (maximizedPanel === "canvas") togglePanelMaximized("canvas");
+      chatMessageInput.focus();
+      chatMessageInput.setSelectionRange(chatMessageInput.value.length, chatMessageInput.value.length);
+      chatMessageInput.setRangeText(`${prefix ? "\n\n" : ""}${prompt}`,
+        chatMessageInput.value.length, chatMessageInput.value.length, "end");
+      chatMessageInput.dispatchEvent(new Event("input", { bubbles: true }));
+    }, { className: "button button-quiet", disabled: isWorkspaceBusy() }));
   }
+  examples.append(textElement("p",
+    "Examples add your description to the message without sending it. Review before Send. Chat also includes the selected saved story and any selected references.",
+    "next-step-note"));
+  return examples;
 }
 
 function renderChatLiveCard(): void {
   chatLiveCard.replaceChildren();
+  chatLiveCard.hidden = false;
   if (chatBatchCandidate) {
     const candidate = chatBatchCandidate;
     const changedEditions = candidate.editions.filter((edition) => edition.diff.length > 0);
@@ -2232,39 +2535,7 @@ function renderChatLiveCard(): void {
     return;
   }
   if (chatCandidate) {
-    const heading = textElement("h3", "Proposed story changes");
-    const editionName = project?.editions.find((edition) => edition.id === chatCandidate?.editionId)?.name ??
-      "Selected edition";
-    chatLiveCard.append(
-      heading,
-      textElement("p", `${editionName} · Review the changes before you apply them.`, "chat-card-context")
-    );
-    if (chatCandidate.a2uiSurface) {
-      try {
-        chatLiveCard.append(renderA2UIChatSurface(chatCandidate.a2uiSurface));
-      } catch {
-        chatLiveCard.append(textElement("p", "Interactive content is unavailable.", "chat-card-context"));
-      }
-    } else if (chatCandidate.a2uiUnavailable) {
-      chatLiveCard.append(textElement("p", "Interactive content is unavailable.", "chat-card-context"));
-    }
-    if (!chatCandidate.diff.length) {
-      chatLiveCard.append(textElement("p", "The proposal does not change the story.", "empty-inline"));
-    }
-    for (const change of chatCandidate.diff) {
-      chatLiveCard.append(renderDiffEntry(change, chatCandidate.editionId));
-    }
-    const actions = document.createElement("div");
-    actions.className = "chat-card-actions";
-    actions.append(button("Discard proposal", discardChatCandidate, {
-      className: "button button-quiet",
-      disabled: chatBusy
-    }));
-    actions.append(button("Apply changes", applyChatProposal, {
-      className: "button button-primary",
-      disabled: isDirty() || projectConflict || chatBusy || chatCandidate.diff.length === 0
-    }));
-    chatLiveCard.append(actions);
+    chatLiveCard.hidden = true;
     return;
   }
   if (chatBatchUndoId) {
@@ -2293,44 +2564,7 @@ function renderChatLiveCard(): void {
     );
     return;
   }
-  const suggestions = document.createElement("div");
-  suggestions.className = "chat-suggestions";
-  suggestions.append(
-    textElement("h3", project ? "Open an editor" : "Editors stay available"),
-    textElement("p", project
-      ? "Use the same project and edition editors from navigation or chat."
-      : "Create or open a project, then use its editors from navigation.")
-  );
-  if (project) {
-    const links = document.createElement("div");
-    links.className = "chat-card-actions";
-    const projectLink = button("Project details", () => openCanvas("project", undefined, undefined, undefined, "chat-open-project"), {
-      className: "text-button",
-      ariaLabel: "Open project details in a canvas"
-    });
-    projectLink.id = "chat-open-project";
-    links.append(projectLink);
-    const referencesLink = button("References", () => openCanvas("references", undefined, undefined, undefined, "chat-open-references"), {
-      className: "text-button",
-      ariaLabel: "Open references in a canvas"
-    });
-    referencesLink.id = "chat-open-references";
-    links.append(referencesLink);
-    for (const edition of project.editions) {
-      const label = getMentionDisplayLabel("edition", edition.id) ?? edition.name;
-      const link = button(`Open ${label}`, () => openCanvas(
-        "edition",
-        edition.id,
-        undefined,
-        undefined,
-        `chat-open-edition-${edition.id}`
-      ), { className: "text-button" });
-      link.id = `chat-open-edition-${edition.id}`;
-      links.append(link);
-    }
-    suggestions.append(links);
-  }
-  chatLiveCard.append(suggestions);
+  chatLiveCard.hidden = true;
 }
 
 function openBatchEditionReview(editionId: string): void {
@@ -2482,7 +2716,7 @@ function renderDiffEntry(
   const kind = textElement("span", kindLabels[change.kind], `chat-diff-kind chat-diff-kind-${change.kind}`);
   kind.prepend(fluentIcon(kindIcons[change.kind]));
   label.append(
-    textElement("strong", change.label),
+    textElement("strong", change.id.endsWith(":component") ? "Hidden data changed" : change.label),
     kind
   );
   article.append(label);
@@ -2499,7 +2733,9 @@ function renderDiffEntry(
     block.append(
       textElement("strong", absent ? "Not present" : side === "before" ? "Before" : afterLabel,
         "chat-diff-value-label"),
-      textElement("p", absent ? "Not present" : value || "(empty)", "chat-diff-value-text")
+      textElement("p", absent ? "Not present" : change.id.endsWith(":component")
+        ? value === "None" ? "No hidden data" : "Stored hidden data"
+        : value.replace(/^Component reference:.*$/gm, "").trim() || "(empty)", "chat-diff-value-text")
     );
     values.append(block);
   }
@@ -2643,7 +2879,9 @@ function renderEditionChanges(edition: Edition): void {
   section.append(status);
 
   if (!changes.length) {
-    section.append(textElement("p", "No changes are available for this edition.", "empty-inline"));
+    section.replaceChildren();
+    section.append(emptyState("edit", "No story changes to review",
+      "Ask for a story change in Chat. The proposal will appear here for review before you apply it."));
     if ((chatUndoId || chatBatchUndoId) && !appliedChange && !batchAppliedEdition) {
       section.append(textElement("p", "Undo is available in chat.", "section-description"));
     }
@@ -2808,6 +3046,24 @@ function renderChatPreview(): void {
   prompt.value = preview.prompt;
   mustGet<HTMLElement>("#chat-instructions-preview").textContent = preview.instructions;
   mustGet<HTMLElement>("#chat-schema-preview").textContent = JSON.stringify(preview.responseSchema, null, 2);
+  document.querySelector("#chat-resource-details")?.remove();
+  if (chatBatchRequestDetails?.resourceInputs?.length) {
+    const details = document.createElement("div");
+    details.id = "chat-resource-details";
+    details.append(textElement("pre", JSON.stringify(chatBatchRequestDetails.resourceInputs, null, 2), "resource-request-details"));
+    for (const blob of chatBatchRequestDetails.attachments ?? []) {
+      if (!blob.mimeType.startsWith("image/")) {
+        details.append(textElement("p", `Original DOCX bytes supplied: ${blob.displayName ?? "Document"}. No text extraction or conversion.`));
+        continue;
+      }
+      const image = document.createElement("img");
+      image.className = "resource-supplied-image";
+      image.alt = `Actual supplied image: ${blob.displayName ?? "Resource"}`;
+      image.src = `data:${blob.mimeType};base64,${blob.data}`;
+      details.append(image);
+    }
+    mustGet<HTMLElement>("#chat-schema-preview").after(details);
+  }
 }
 
 function formatChatTime(value: string): string {
@@ -2987,12 +3243,6 @@ function clearChatRequestDetails(): void {
   mustGet<HTMLElement>("#chat-preview").hidden = true;
 }
 
-async function continueChatAfterSave(): Promise<void> {
-  await saveProject();
-  chatDirtyDialog.close();
-  setNotice("Project saved. Select Send when you are ready.");
-}
-
 async function sendChatRequest(): Promise<void> {
   if (chatRequestActive) {
     await stopChatRequest();
@@ -3006,9 +3256,7 @@ async function sendChatRequest(): Promise<void> {
     throw new Error("Enter a message before you send.");
   }
   if (isDirty()) {
-    chatDirtyDialog.showModal();
-    mustGet<HTMLButtonElement>("#save-chat-continue").focus();
-    return;
+    try { await flushProjectEdits(); } catch { updateHeader(); return; }
   }
   if (projectConflict) {
     throw new Error("Reload the project before you send.");
@@ -3028,6 +3276,8 @@ async function sendChatRequest(): Promise<void> {
   }
   const isBatch = editionIds.length > 1 || selection.referenceContexts.length > 0;
   const generation = ++chatRequestGeneration;
+  let unsubscribeStream = (): void => {};
+  chatFailure = null;
   chatRequestActive = true;
   chatRequestDispatched = false;
   chatBusy = true;
@@ -3058,6 +3308,7 @@ async function sendChatRequest(): Promise<void> {
       throw new Error("Plan mode is not available; select Interactive.");
     }
     chatRequestDispatched = true;
+    unsubscribeStream = beginChatStream(editionIds);
     if (isBatch) {
       const result = await window.demoCreator.sendChatBatchRequest(
         message,
@@ -3097,12 +3348,12 @@ async function sendChatRequest(): Promise<void> {
     if (generation !== chatRequestGeneration) {
       return;
     }
+    chatStream = null;
     updateChatOutcome(activeChatMessageId, "sent");
     appendChatMessage(
       "assistant",
-      isBatch
-        ? `A story update for ${editionIds.length} ${editionIds.length === 1 ? "edition" : "editions"} is ready for review.`
-        : "A story replacement is ready for review.",
+      (isBatch ? chatBatchCandidate?.message : chatCandidate?.message) ||
+        `Proposed ${chatCandidate?.diff.length ?? 0} changes to “${findEdition(editionId).name}”.`,
       "candidate",
       "candidate-diff"
     );
@@ -3120,10 +3371,14 @@ async function sendChatRequest(): Promise<void> {
   } catch (error) {
     if (generation === chatRequestGeneration) {
       updateChatOutcome(activeChatMessageId, chatRequestDispatched ? "failed" : "not-sent");
-      appendChatMessage("assistant", "The request did not produce a proposal. The saved story was not changed.", "failed");
-      throw error;
+      const id = appendChatMessage("assistant", error instanceof Error ? error.message : String(error), "failed");
+      if (id) chatFailure = { messageId: id, requestId: chatRequestDetails?.requestId ?? "", retry: async () => {
+        if (chatMessageInput.value !== message) { chatMessageInput.focus(); return; }
+        await sendChatRequest();
+      } };
     }
   } finally {
+    unsubscribeStream();
     if (generation === chatRequestGeneration) {
       chatBusy = false;
       chatRequestActive = false;
@@ -3140,6 +3395,7 @@ async function stopChatRequest(): Promise<void> {
   const generation = chatRequestGeneration;
   chatRequestGeneration += 1;
   chatRequestActive = false;
+  if (chatStream) { chatStream.terminal = true; chatStream.incomplete = true; }
   setNotice("Stopping the response. Data already sent cannot be recalled.");
   if (activeChatMessageId) {
     updateChatOutcome(activeChatMessageId, chatRequestDispatched ? "interrupted" : "not-sent");
@@ -3154,6 +3410,7 @@ async function stopChatRequest(): Promise<void> {
   } finally {
     if (chatRequestGeneration !== generation) {
       chatBusy = false;
+      generating = false;
       chatRequestDispatched = false;
       activeChatMessageId = "";
       render();
@@ -3220,6 +3477,7 @@ async function applyChatProposal(): Promise<void> {
       project: applied.snapshot.project,
       version: applied.snapshot.version
     });
+    editionCanvasPanes.set(candidate.editionId, "editor");
     openCanvas("edition", candidate.editionId, undefined, undefined, "", true, false);
     appendChatMessage("assistant", "Story changes applied and saved.", "applied", undefined, false);
     setNotice(applied.warnings.join(" ") || "Story changes applied and saved.");
@@ -3412,15 +3670,15 @@ function renderSettingsProjectList(): void {
       className: "settings-project-row",
       ariaLabel: `Settings for ${entry.name}`
     });
-    row.dataset.projectPath = entry.projectFilePath;
-    row.title = entry.projectFilePath;
+    row.setAttribute("data-project-path", entry.projectFilePath);
+    row.setAttribute("aria-description", entry.projectFilePath);
     updateFluentButton(row, {
       children: [
         fluentIconContainerElement("folder", "settings-project-icon"),
-        fluentTextElement("span", entry.name, "settings-project-name"),
-        fluentTextElement("span", entry.projectFilePath, "settings-project-path-label")
+        fluentTextElement("span", entry.name, "settings-project-name")
       ]
     });
+    row.setAttribute("aria-description", entry.projectFilePath);
     if (settingsProjectFilePath &&
         projectPathIdentity(settingsProjectFilePath) === projectPathIdentity(entry.projectFilePath)) {
       row.setAttribute("aria-current", "page");
@@ -3442,8 +3700,13 @@ function applySettingsSearch(): void {
   settingsCategory.hidden = !copilotMatches;
   settingsProjectsHeading.hidden = !projectsMatch;
   settingsProjectList.hidden = !projectsMatch;
-  const hasResults = settingsProjectFilePath ? projectsMatch : copilotMatches;
-  settingsCopilotResults.hidden = Boolean(settingsProjectFilePath) || !copilotMatches;
+  const videoMatches = !query || "video ffmpeg ffprobe decoder download binary path local tools".includes(query);
+  settingsVideoCategory.hidden = !videoMatches;
+  const hasResults = videoSettingsSelected ? videoMatches : settingsProjectFilePath ? projectsMatch : copilotMatches;
+  videoToolsPane.host.hidden = !videoSettingsSelected || !videoMatches;
+  settingsVideoCategory.classList.toggle("active", videoSettingsSelected);
+  settingsVideoCategory.setAttribute("aria-current", videoSettingsSelected ? "page" : "false");
+  settingsCopilotResults.hidden = videoSettingsSelected || Boolean(settingsProjectFilePath) || !copilotMatches;
   settingsProjectResults.hidden = !settingsProjectFilePath || !projectsMatch;
   settingsSearchNoResults.hidden = hasResults;
 }
@@ -3456,7 +3719,7 @@ function updateSettingsCloseControl(): void {
 }
 
 function renderSettingsProjectPane(): void {
-  settingsTitle.textContent = settingsProjectFilePath ? "Project settings" : "Copilot";
+  settingsTitle.textContent = "Copilot";
   settingsProjectControls.replaceChildren();
   settingsProjectPath.textContent = "";
   if (!settingsProjectFilePath) {
@@ -3470,8 +3733,11 @@ function renderSettingsProjectPane(): void {
   const name = isActiveProjectPath(settingsProjectFilePath)
     ? project?.name ?? entry?.name ?? "Project"
     : entry?.name ?? "Project";
-  settingsProjectPath.textContent = `${name}\n${settingsProjectFilePath}`;
-  settingsProjectPath.title = settingsProjectFilePath;
+  settingsTitle.textContent = name;
+  settingsProjectPath.textContent = settingsProjectFilePath;
+  settingsProjectPath.setAttribute("aria-label", settingsProjectFilePath);
+  settingsProjectPath.tabIndex = 0;
+  settingsProjectPath.setAttribute("aria-label", `Project file: ${settingsProjectFilePath}`);
 
   const enrichment = makeSection(
     "Resource metadata",
@@ -3494,10 +3760,10 @@ function renderSettingsProjectPane(): void {
     const copy = document.createElement("div");
     copy.className = "settings-connection-copy";
     copy.append(textElement("h3", "Automatic resource enrichment"));
-    const checkboxField = fluentCheckbox(
+    copy.append(textElement("p", "Generate resource titles and descriptions after import. This setting saves immediately."));
+    const checkboxField = fluentSwitch(
       "Automatically generate resource titles and descriptions",
-      state.autoEnrichResources,
-      "project-enrichment-toggle"
+      state.autoEnrichResources
     );
     const checkbox = checkboxField.querySelector<HTMLInputElement>("input");
     if (!checkbox) {
@@ -3531,6 +3797,18 @@ function renderSettingsProjectPane(): void {
     enrichment.append(row);
   }
   settingsProjectControls.append(enrichment);
+  if (isActiveProjectPath(settingsProjectFilePath)) {
+    const layout = makeSection("Physical edition folders",
+      "Explicitly migrate the saved project to a manifest and one story file per edition. Opening or saving an older project does not migrate it.");
+    layout.classList.add("settings-action-row");
+    const copy = document.createElement("div");
+    copy.className = "settings-action-copy";
+    copy.append(...Array.from(layout.childNodes));
+    layout.append(copy, button("Migrate storage layout", migrateStorageLayout, {
+      className: "button button-quiet", disabled: isWorkspaceBusy() || isDirty()
+    }));
+    settingsProjectControls.append(layout);
+  }
 
   const defaultSection = makeSection(
     "Default edition",
@@ -3609,6 +3887,12 @@ function projectSettingsStatusText(state: ProjectSettingsState): string {
 }
 
 function renderSettingsProjectListSelection(): void {
+  settingsCategory.classList.toggle("active", !settingsProjectFilePath && !videoSettingsSelected);
+  if (settingsProjectFilePath || videoSettingsSelected) {
+    settingsCategory.removeAttribute("aria-current");
+  } else {
+    settingsCategory.setAttribute("aria-current", "page");
+  }
   for (const row of Array.from(settingsProjectList.querySelectorAll<HTMLButtonElement>(".settings-project-row"))) {
     const selected = settingsProjectFilePath !== null &&
       projectPathIdentity(row.dataset.projectPath ?? "") === projectPathIdentity(settingsProjectFilePath);
@@ -3629,13 +3913,14 @@ function setDefaultEdition(editionId: string): void {
   project.defaultEditionId = editionId;
   changed();
   renderSettingsProjectPane();
-  setNotice("Default edition changed. Save the project to keep this change.");
+  setNotice("Default edition changed. Changes save automatically.");
 }
 
 async function requestProjectDelete(projectFilePath: string): Promise<void> {
   if (isWorkspaceBusy() || (isActiveProjectPath(projectFilePath) && blockProjectTransitionForSettings())) {
     return;
   }
+  if (isActiveProjectPath(projectFilePath) && !(await flushBeforeProjectSwitch())) return;
   pendingDeletePath = projectFilePath;
   pendingDeletePlan = null;
   pendingDeleteAction = "delete";
@@ -3872,21 +4157,23 @@ function showProjectLifecycleError(error: unknown, description: string): void {
 
 async function openMigratedProject(): Promise<void> {
   const confirmationId = pendingMigrationConfirmationId;
-  if (!confirmationId || !confirmDiscard()) {
+  if (!confirmationId || isWorkspaceBusy() || !(await flushBeforeProjectSwitch())) {
     return;
   }
-  await flushChatMetadataBeforeProjectSwitch();
-  const result = await window.demoCreator.switchToMigratedProject(confirmationId);
-  pendingMigrationConfirmationId = null;
-  migrationCompleteDialog.close();
-  chatState = null;
-  chatCandidate = null;
-  chatUndoId = null;
-  clearChatRequestDetails();
-  applySnapshot(result.snapshot, false, result.projectFilePath);
-  await refreshRecentProjects();
-  const recoveryNotice = await loadChatState();
-  setNotice([...result.warnings, recoveryNotice].filter(Boolean).join(" ") || "Project copy opened.");
+  await withProjectTransition(async () => {
+    await flushChatMetadataBeforeProjectSwitch();
+    const result = await window.demoCreator.switchToMigratedProject(confirmationId);
+    pendingMigrationConfirmationId = null;
+    migrationCompleteDialog.close();
+    chatState = null;
+    chatCandidate = null;
+    chatUndoId = null;
+    clearChatRequestDetails();
+    applySnapshot(result.snapshot, false, result.projectFilePath);
+    await refreshRecentProjects();
+    const recoveryNotice = await loadChatState();
+    setNotice([...result.warnings, recoveryNotice].filter(Boolean).join(" ") || "Project copy opened.");
+  });
 }
 
 async function saveProjectEnrichmentSetting(value: boolean): Promise<void> {
@@ -3902,6 +4189,7 @@ async function saveProjectEnrichmentSetting(value: boolean): Promise<void> {
       settingsProjectFilePath,
       value
     );
+    if (isActiveProjectPath(settingsProjectFilePath)) resourcePolicy = settingsProjectState;
   } catch (error) {
     settingsProjectError = error instanceof Error ? error.message : String(error);
   } finally {
@@ -3920,6 +4208,7 @@ async function retryProjectEnrichmentSetting(): Promise<void> {
   renderSettingsProjectListSelection();
   try {
     settingsProjectState = await window.demoCreator.retryProjectSettings(settingsProjectFilePath);
+    if (isActiveProjectPath(settingsProjectFilePath)) resourcePolicy = settingsProjectState;
   } catch (error) {
     settingsProjectError = error instanceof Error ? error.message : String(error);
   } finally {
@@ -3929,6 +4218,7 @@ async function retryProjectEnrichmentSetting(): Promise<void> {
 }
 
 async function selectProjectSettings(filePath: string): Promise<void> {
+  videoSettingsSelected = false;
   if (settingsProjectFilePath !== filePath && blockProjectTransitionForSettings()) {
     renderSettingsProjectListSelection();
     return;
@@ -3950,6 +4240,7 @@ async function selectProjectSettings(filePath: string): Promise<void> {
 }
 
 function selectCopilotSettings(): void {
+  videoSettingsSelected = false;
   if (settingsProjectFilePath && blockProjectTransitionForSettings()) {
     return;
   }
@@ -4001,6 +4292,95 @@ async function openSettingsProjectForDefault(filePath: string): Promise<void> {
   }
 }
 
+function bindTreeGroup(toggle: HTMLButtonElement, children: HTMLElement, key: string, initiallyOpen = true): void {
+  let expanded = initiallyOpen;
+  try { expanded = JSON.parse(localStorage.getItem(`project-tree:${key}`) ?? String(initiallyOpen)) === true; } catch { /* Local storage may be unavailable. */ }
+  const update = (): void => {
+    children.hidden = !expanded;
+    const control = toggle.querySelector("button") ?? toggle;
+    control.setAttribute("aria-expanded", String(expanded));
+    if (!children.id) children.id = `tree-${key.replace(/[^a-z0-9]/gi, "-")}`;
+    control.setAttribute("aria-controls", children.id);
+    updateFluentButton(toggle, { icon: expanded ? "chevron-down" : "chevron-right" });
+  };
+  const set = (value: boolean): void => {
+    expanded = value;
+    try { localStorage.setItem(`project-tree:${key}`, String(expanded)); } catch { /* Keep the current session usable. */ }
+    update();
+  };
+  toggle.addEventListener("click", () => set(!expanded));
+  toggle.addEventListener("keydown", event => {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      set(event.key === "ArrowRight");
+    }
+  });
+  update();
+}
+
+function explainTreeLabel(element: HTMLButtonElement, label: string, explanation: string): void {
+  const control = element.querySelector("button") ?? element;
+  control.setAttribute("data-label-title", label);
+  control.setAttribute("data-label-tip", explanation);
+}
+
+function recentProjectTreeRow(entry: RecentProject): HTMLElement {
+  const group = document.createElement("div");
+  group.className = "nav-group recent-project-tree";
+  group.setAttribute("data-project-path", entry.projectFilePath);
+  const row = document.createElement("div");
+  row.className = "project-nav-row";
+  const open = button("", async () => {
+    try {
+      await openRecentProject(entry.projectFilePath);
+      if (isActiveProjectPath(entry.projectFilePath)) {
+        openCanvas("project");
+      }
+    } catch (error) {
+      unavailableProjects.add(projectPathIdentity(entry.projectFilePath));
+      renderSidebar();
+      throw error;
+    }
+  }, { className: "nav-item", ariaLabel: `Open ${entry.name}` });
+  open.setAttribute("aria-description", entry.projectFilePath);
+  updateFluentButton(open, { children: [
+    fluentIconContainerElement("chevron-right", "nav-icon"),
+    fluentIconContainerElement("folder", "nav-icon"),
+    fluentTextElement("span", entry.name, "nav-label")
+  ] });
+  open.querySelector("button")?.setAttribute("aria-expanded", "false");
+  open.addEventListener("keydown", event => {
+    if (event.key === "ArrowRight") { event.preventDefault(); open.click(); }
+  });
+  const menu = document.createElement("div");
+  menu.className = "project-row-menu";
+  menu.setAttribute("role", "menu");
+  menu.hidden = true;
+  const remove = button("Remove from list", () => removeRecentProject(entry.projectFilePath));
+  remove.setAttribute("role", "menuitem");
+  menu.append(remove);
+  const showMenu = (): void => { menu.hidden = !menu.hidden; if (!menu.hidden) remove.focus(); };
+  const more = button("", showMenu, { className: "button icon-button sidebar-action-button", iconName: "more", ariaLabel: `Actions for ${entry.name}` });
+  row.addEventListener("contextmenu", event => { event.preventDefault(); menu.hidden = false; remove.focus(); });
+  row.addEventListener("keydown", event => {
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      event.preventDefault(); menu.hidden = false; remove.focus();
+    }
+    if (event.key === "Escape") { menu.hidden = true; open.focus(); }
+  });
+  menu.addEventListener("focusout", event => { if (!group.contains(event.relatedTarget as Node | null)) menu.hidden = true; });
+  row.append(open, more);
+  group.append(row, menu);
+  if (unavailableProjects.has(projectPathIdentity(entry.projectFilePath))) {
+    const unavailable = document.createElement("div");
+    unavailable.className = "project-unavailable";
+    unavailable.append(textElement("p", "Project is unavailable.", "sidebar-empty"),
+      button("Locate", openProject), button("Remove", () => removeRecentProject(entry.projectFilePath)));
+    group.append(unavailable);
+  }
+  return group;
+}
+
 function renderSidebar(): void {
   sidebar.replaceChildren();
   const heading = document.createElement("div");
@@ -4021,12 +4401,25 @@ function renderSidebar(): void {
     appearance: "transparent"
   });
   collapseProjects.id = "collapse-projects";
-  headingActions.append(collapseProjects, addProject);
-  heading.append(textElement("h2", "Projects"), headingActions);
+  headingActions.append(addProject);
+  const projectList = document.createElement("div");
+  projectList.className = "sidebar-project-list";
+  const sectionToggle = button("Projects", () => {}, {
+    className: "sidebar-section-toggle", ariaLabel: "Projects", appearance: "transparent"
+  });
+  sectionToggle.id = "toggle-projects-section";
+  bindTreeGroup(sectionToggle, projectList, "projects");
+  heading.append(sectionToggle, headingActions);
   sidebar.append(heading);
+  sidebar.append(projectList);
+  const entries = recentProjects.filter(entry => !isActiveProjectPath(entry.projectFilePath));
+  for (const entry of entries) projectList.append(recentProjectTreeRow(entry));
+  if (recentProjectsLoading || recentProjectsError) projectList.append(textElement("p",
+    recentProjectsLoading ? "Loading projects…" : recentProjectsError!, "sidebar-empty"));
   if (!project) {
-    sidebar.append(textElement("p", "Your project workspace will appear here.", "sidebar-empty"));
+    if (!recentProjects.length && !recentProjectsLoading) projectList.append(textElement("p", "No projects yet.", "sidebar-empty"));
     renderSettingsFooter();
+    sidebar.querySelector(".sidebar-footer")?.prepend(collapseProjects);
     return;
   }
   const currentProject = project;
@@ -4075,6 +4468,7 @@ function renderSidebar(): void {
   const primary = document.createElement("div");
   primary.className = "nav-group";
   primary.id = "project-nav-group";
+  if (activeProjectFilePath) primary.setAttribute("data-project-path", activeProjectFilePath);
   const projectName = currentProject.name || "Untitled project";
   const projectHeading = document.createElement("div");
   projectHeading.className = "project-nav-heading";
@@ -4083,31 +4477,15 @@ function renderSidebar(): void {
   projectChildren.id = "project-children";
   projectChildren.setAttribute("role", "group");
   projectChildren.setAttribute("aria-label", `${projectName} items`);
-  const projectToggle = button("", () => {
-    projectTreeExpanded = !projectTreeExpanded;
-    updateProjectTreeToggle();
-  }, {
+  const projectToggle = button("", () => {}, {
     className: "button icon-button sidebar-action-button project-tree-toggle",
-    ariaLabel: `${projectTreeExpanded ? "Collapse" : "Expand"} ${projectName}`,
-    iconName: projectTreeExpanded ? "chevron-down" : "chevron-right",
+    ariaLabel: `Expand or collapse ${projectName}`,
+    iconName: "chevron-down",
     appearance: "transparent"
   });
   projectToggle.id = "toggle-project-tree";
-  const updateProjectTreeToggle = (): void => {
-    const label = `${projectTreeExpanded ? "Collapse" : "Expand"} ${projectName}`;
-    projectChildren.hidden = !projectTreeExpanded;
-    updateFluentButton(projectToggle, {
-      icon: projectTreeExpanded ? "chevron-down" : "chevron-right",
-      tooltip: label,
-      ariaLabel: label
-    });
-    const control = projectToggle.querySelector("button");
-    control?.setAttribute("aria-controls", projectChildren.id);
-    control?.setAttribute("aria-expanded", String(projectTreeExpanded));
-  };
-  updateProjectTreeToggle();
+  bindTreeGroup(projectToggle, projectChildren, `${currentProject.id}:project`);
   const projectTitle = textElement("span", projectName, "project-nav-title");
-  projectTitle.title = projectName;
   const projectFolder = document.createElement("span");
   projectFolder.className = "nav-icon project-folder-icon active";
   projectFolder.setAttribute("aria-hidden", "true");
@@ -4122,7 +4500,7 @@ function renderSidebar(): void {
   addEditionButton.id = "add-edition-nav";
   const addReference = button("", () => {
     openCanvas("references", undefined, undefined, undefined, "add-reference-nav");
-    renderAddLinkForm();
+    focusReferenceInput();
   }, {
     className: "button icon-button sidebar-action-button",
     ariaLabel: "Add reference",
@@ -4131,18 +4509,45 @@ function renderSidebar(): void {
     disabled: isWorkspaceBusy()
   });
   addReference.id = "add-reference-nav";
-  projectHeading.append(projectToggle, projectFolder, projectTitle, addEditionButton);
-  projectChildren.append(navButton("Project details", { kind: "project" }, "project"));
+  projectHeading.append(projectToggle, projectFolder, projectTitle);
+  const details = navButton("Project details", { kind: "project" }, "project");
+  explainTreeLabel(details, "Project details", "Set the project name and description. Copilot uses the description to draft a story.");
+  projectChildren.append(details);
   const referenceRow = document.createElement("div");
-  referenceRow.className = "project-nav-row";
-  referenceRow.append(navButton("References", { kind: "references" }, "references"), addReference);
+  referenceRow.className = "project-nav-row project-reference-group";
+  const referenceList = document.createElement("div");
+  referenceList.className = "project-reference-list";
+  const referenceToggle = button("", () => {}, { className: "button icon-button sidebar-action-button", ariaLabel: "Expand or collapse References", appearance: "transparent" });
+  referenceToggle.id = "toggle-references-tree";
+  bindTreeGroup(referenceToggle, referenceList, `${currentProject.id}:references`, currentProject.references.length <= 5);
+  const referenceNav = navButton("References", { kind: "references" }, "references");
+  explainTreeLabel(referenceNav, "References", "Files and links that give Copilot context. Copilot does not change the original files or links.");
+  referenceRow.append(referenceToggle, referenceNav, addReference);
   projectChildren.append(referenceRow);
+  for (const reference of currentProject.references) {
+    const item = button(reference.title || reference.uri, () => {
+      openCanvas("references");
+    }, { className: "nav-item", ariaLabel: reference.title || reference.uri });
+    updateFluentButton(item, { children: [fluentIconContainerElement("link", "nav-icon"),
+      fluentTextElement("span", reference.title || reference.uri, "nav-label")] });
+    referenceList.append(item);
+  }
+  projectChildren.append(referenceList);
 
   const editions = document.createElement("div");
   editions.className = "project-editions";
-  editions.append(textElement("span", "EDITIONS", "project-editions-heading"));
   const editionList = document.createElement("div");
   editionList.className = "project-edition-list";
+  const editionRow = document.createElement("div");
+  editionRow.className = "project-nav-row";
+  const editionToggle = button("Editions", () => {}, {
+    className: "sidebar-section-toggle project-editions-heading", ariaLabel: "Editions", appearance: "transparent"
+  });
+  editionToggle.id = "toggle-editions-tree";
+  bindTreeGroup(editionToggle, editionList, `${currentProject.id}:editions`);
+  explainTreeLabel(editionToggle, "Editions", "Versions of the demo story for different audiences or lengths. Each edition has its own story.");
+  editionRow.append(editionToggle, addEditionButton);
+  editions.append(editionRow);
   for (const edition of project.editions) {
     editionList.append(navButton(
       getMentionDisplayLabel("edition", edition.id) ?? edition.name,
@@ -4156,33 +4561,48 @@ function renderSidebar(): void {
   editions.append(editionList);
   projectChildren.append(editions);
   primary.append(projectHeading, projectChildren);
-  sidebar.append(primary);
+  if (activeProjectFilePath && recentProjects.some(entry => isActiveProjectPath(entry.projectFilePath))) {
+    const activePath = activeProjectFilePath;
+    const menu = document.createElement("div");
+    menu.className = "project-row-menu";
+    menu.hidden = true;
+    menu.setAttribute("role", "menu");
+    const remove = button("Remove from list", () => removeRecentProject(activePath));
+    menu.append(remove);
+    const show = (): void => { menu.hidden = false; remove.focus(); };
+    projectHeading.addEventListener("contextmenu", event => { event.preventDefault(); show(); });
+    projectHeading.addEventListener("keydown", event => {
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); show(); }
+      if (event.key === "Escape") { menu.hidden = true; projectToggle.focus(); }
+    });
+    menu.addEventListener("focusout", () => { menu.hidden = true; });
+    primary.append(menu);
+  }
+  const activeIndex = recentProjects.findIndex(entry => isActiveProjectPath(entry.projectFilePath));
+  projectList.insertBefore(primary, activeIndex < 0 ? projectList.firstChild : projectList.children[activeIndex] ?? null);
   renderSettingsFooter();
+  sidebar.querySelector(".sidebar-footer")?.prepend(collapseProjects);
 }
 
 function renderContent(): void {
   content.replaceChildren();
   if (chatState && !chatState.activeCanvasInstanceId) {
-    const empty = document.createElement("div");
-    empty.className = "empty-panel";
-    empty.append(
-      textElement("h2", "No editor is open."),
-      textElement("p", "Use project navigation to open an editor.")
-    );
+    const empty = emptyState("document", "Choose what to work on",
+      "Open an edition, project details, or references from Projects. Your chat stays here.");
+    empty.append(button("Open project details", () => openCanvas("project"), {
+      className: "button button-quiet"
+    }));
     content.append(empty);
     return;
   }
   if (!project) {
     const welcome = document.createElement("div");
     welcome.className = "welcome";
-    const mark = textElement("span", "D", "welcome-mark");
-    mark.setAttribute("aria-hidden", "true");
-    welcome.append(mark);
-    welcome.append(textElement("p", "DEMO AUTHORING", "eyebrow"));
-    welcome.append(textElement("h1", "Plan a clear story for your demo."));
+    welcome.append(fluentIcon("document", "welcome-icon"));
+    welcome.append(textElement("h1", "Shape your demo story"));
     welcome.append(textElement(
       "p",
-      "Create a project, add references, and shape an edition with ordered cues and actions.",
+      "Select a project in the list, or create a new project.",
       "welcome-copy"
     ));
     const actions = document.createElement("div");
@@ -4190,52 +4610,6 @@ function renderContent(): void {
     actions.append(button("Create a project", openNewProject, { className: "button button-primary" }));
     actions.append(button("Open a project", openProject, { className: "button button-quiet" }));
     welcome.append(actions);
-    const recent = document.createElement("section");
-    recent.className = "recent-projects";
-    recent.setAttribute("aria-labelledby", "recent-projects-title");
-    recent.append(textElement("h2", "Recent projects", "recent-projects-title"));
-    recent.append(textElement(
-      "p",
-      "Removing a project from this list does not delete its files.",
-      "recent-projects-help"
-    ));
-    const listStatus = textElement(
-      "p",
-      recentProjectsLoading ? "Loading recent projects…" :
-        recentProjectsError ?? (recentProjects.length === 0 ? "No recent projects." : ""),
-      "recent-projects-status"
-    );
-    listStatus.setAttribute("role", recentProjectsError ? "alert" : "status");
-    listStatus.setAttribute("aria-live", "polite");
-    listStatus.classList.toggle("notice-error", Boolean(recentProjectsError));
-    recent.append(listStatus);
-    if (!recentProjectsLoading && recentProjects.length > 0) {
-      const list = document.createElement("ul");
-      list.className = "recent-project-list";
-      for (const entry of recentProjects) {
-        const row = document.createElement("li");
-        row.className = "recent-project-row";
-        const open = button("", () => openRecentProject(entry.projectFilePath), {
-          className: "recent-project-open",
-          ariaLabel: `Open ${entry.name}`
-        });
-        open.title = entry.projectFilePath;
-        open.append(
-          textElement("span", entry.name, "recent-project-name"),
-          textElement("span", entry.projectFilePath, "recent-project-path")
-        );
-        const remove = button("Remove from recent projects", () =>
-          removeRecentProject(entry.projectFilePath), {
-            className: "button button-quiet recent-project-remove",
-            disabled: isWorkspaceBusy(),
-            ariaLabel: `Remove ${entry.name} from recent projects`
-          });
-        row.append(open, remove);
-        list.append(row);
-      }
-      recent.append(list);
-    }
-    welcome.append(recent);
     content.append(welcome);
     return;
   }
@@ -4263,7 +4637,6 @@ function renderProject(): void {
   const heading = document.createElement("div");
   heading.className = "page-heading";
   heading.append(
-    textElement("p", "PROJECT", "eyebrow"),
     textElement("h1", "Project details"),
     textElement("p", "Set the project context and keep its reference library in one place.", "page-description")
   );
@@ -4276,6 +4649,7 @@ function renderProject(): void {
       projectLabel.textContent = value || "Untitled project";
     }
   });
+  name.id = "project-name";
   name.maxLength = 120;
   fields.append(labelFor("Project name", name));
   const description = inputField(project.description, (value) => {
@@ -4287,23 +4661,46 @@ function renderProject(): void {
   description.maxLength = 12000;
   fields.append(labelFor(
     "Project description",
-    description,
-    "Only this description, fixed app instructions, and the output schema are sent when you approve a Copilot draft."
+    description
   ));
   const summary = document.createElement("div");
   summary.className = "summary-strip";
-  summary.append(summaryItem("References", String(project.references.length)));
-  summary.append(summaryItem("Editions", String(project.editions.length)));
-  page.append(heading, fields, summary);
+  const edition = project.editions.find((item) => item.id === project?.defaultEditionId) ?? project.editions[0];
+  summary.append(button(`References · ${project.references.length}`, () => openCanvas("references"),
+    { className: "text-button" }));
+  if (edition) summary.append(button(`Editions · ${project.editions.length}`, () => openCanvas("edition", edition.id),
+    { className: "text-button" }));
+  const next = makeSection("Next steps", "Build the story in an edition. References are optional.");
+  next.classList.add("project-next-steps");
+  const references = document.createElement("div");
+  references.className = "next-step";
+  references.append(textElement("h3", project.references.length ? "References added" : "Add references"),
+    textElement("p", project.references.length ? `${project.references.length} in your library.` : "Add source material to use when you need it.", "next-step-note"),
+    button("Add references", () => {
+      openCanvas("references");
+      focusReferenceInput();
+    }, { className: "button button-quiet" }));
+  next.append(references);
+  if (edition) {
+    const editor = document.createElement("div");
+    editor.className = "next-step";
+    editor.append(textElement("h3", edition.story.cues.length ? "Story started" : "Open your edition"),
+      textElement("p", `“${edition.name}” · ${edition.story.cues.length} cues`, "next-step-note"),
+      button(`Open ${edition.name}`, () => openCanvas("edition", edition.id), { className: "button button-quiet" }));
+    const draft = document.createElement("div");
+    draft.className = "next-step";
+    draft.append(textElement("h3", "Draft a story with Copilot"),
+      descriptionDraftAction(edition),
+      button("Write a message in Chat", () => {
+        openCanvas("edition", edition.id);
+        setPanelCollapsed("chat", false);
+        if (maximizedPanel === "canvas") togglePanelMaximized("canvas");
+        chatMessageInput.focus();
+      }, { className: "text-button" }), storyPromptExamples());
+    next.append(editor, draft);
+  }
+  page.append(heading, fields, summary, next);
   content.append(page);
-}
-
-function summaryItem(label: string, value: string): HTMLElement {
-  const item = document.createElement("div");
-  item.className = "summary-item";
-  item.append(textElement("span", label, "summary-label"));
-  item.append(textElement("strong", value));
-  return item;
 }
 
 function renderReferences(): void {
@@ -4315,31 +4712,125 @@ function renderReferences(): void {
   const heading = document.createElement("div");
   heading.className = "page-heading";
   heading.append(
-    textElement("p", "PROJECT LIBRARY", "eyebrow"),
     textElement("h1", "References"),
     textElement(
       "p",
-      "References belong to the project. Editions link to them by ID. They do not add story cues or actions.",
+      "Keep source material in one place. Link references to editions without changing their stories.",
       "page-description"
     )
   );
-  const actions = document.createElement("div");
-  actions.className = "toolbar-row";
-  actions.append(button("Add link", () => renderAddLinkForm(), { className: "button button-primary" }));
-  actions.append(button("Add screenshot", () => importMedia("screenshot")));
-  actions.append(button("Add walkthrough video", () => importMedia("walkthroughVideo")));
-  page.append(heading, actions);
-
-  const addForm = document.createElement("div");
-  addForm.id = "add-link-form";
-  addForm.className = "inline-form hidden";
-  page.append(addForm);
+  page.append(heading);
+  const model = modelChoices.find((item) => item.id === selectedModelId)?.name || selectedModelId || "No model selected";
+  const policyOn = resourcePolicy?.autoEnrichResources && !resourcePolicy.suspendAutomaticEnrichment;
+  const policy = textElement("p", !resourcePolicy ? "Loading resource sending policy…"
+    : policyOn ? `Automatic enrichment is ON. Added content is sent to ${model} to generate editable titles and descriptions. Links send only their URL. DOCX and video send file metadata only; their contents are not read.`
+    : `Automatic enrichment is OFF or suspended. Imports make no model request. Selected model: ${model}.`, "resource-policy");
+  policy.id = "resource-policy";
+  const sendingPolicy = document.createElement("details");
+  sendingPolicy.className = "resource-sending-policy";
+  sendingPolicy.open = Boolean(policyOn);
+  const policySummary = document.createElement("summary");
+  policySummary.textContent = "Sending policy";
+  sendingPolicy.append(policySummary, policy, button("Project enrichment setting", () => openSettings()));
+  if (activeProjectFilePath && resourcePolicyPath !== activeProjectFilePath) {
+    const filePath = activeProjectFilePath;
+    resourcePolicyPath = filePath;
+    void window.demoCreator.getProjectSettings(filePath).then((state) => {
+      if (activeProjectFilePath !== filePath) return;
+      resourcePolicy = state;
+      if (view.kind === "references") render();
+    }).catch((error: unknown) => {
+      resourceNotice = error instanceof Error ? error.message : String(error);
+      if (view.kind === "references") render();
+    });
+  }
+  const target = document.createElement("div");
+  target.id = "resource-transfer-target";
+  target.className = "resource-transfer-target";
+  target.dataset.state = resourceBusy ? "busy" : resourceTargetState;
+  target.setAttribute("role", "region");
+  target.setAttribute("aria-label", "Add a file or link");
+  target.setAttribute("aria-describedby", "resource-policy");
+  target.setAttribute("aria-busy", String(resourceBusy));
+  target.setAttribute("aria-disabled", String(isWorkspaceBusy() || !resourcePolicy || projectConflict));
+  const intake = inputField(resourceIntakeDraft, value => { resourceIntakeDraft = value; }, {
+    multiline: true, rows: 2, placeholder: "Add a file or link"
+  });
+  intake.id = "resource-intake-input";
+  intake.setAttribute("aria-label", "Add a file or link");
+  intake.disabled = isWorkspaceBusy() || !resourcePolicy || projectConflict;
+  const addInput = async (): Promise<void> => {
+    const text = resourceIntakeDraft.trim();
+    if (!text) { intake.focus(); return; }
+    await acquireResources({ text });
+    if (resourceBatch?.references.length && resourceIntakeDraft.trim() === text) resourceIntakeDraft = "";
+    if (view.kind === "references") render();
+  };
+  intake.addEventListener("keydown", event => {
+    if (event.key === "Enter" && !event.ctrlKey && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      run(addInput);
+    }
+  });
+  const intakeActions = document.createElement("div");
+  intakeActions.className = "resource-intake-actions";
+  intakeActions.append(textElement("span", resourceBusy ? "Adding reference…" : "Paste an image, URL, or text. You can also drop files here.", "resource-intake-hint"));
+  intakeActions.append(button("Browse", () => acquireResources(undefined, "files"), {
+    disabled: isWorkspaceBusy() || !resourcePolicy || projectConflict, iconName: "folder"
+  }));
+  intakeActions.append(button("Add", addInput, {
+    disabled: isWorkspaceBusy() || !resourcePolicy || projectConflict, appearance: "primary", iconName: "add"
+  }));
+  target.append(intake, intakeActions);
+  target.addEventListener("paste", (event) => {
+    event.preventDefault();
+    const text = event.clipboardData?.getData("text/plain");
+    run(() => text && !event.clipboardData?.files.length
+      ? acquireResources({ text }) : acquireResources(undefined, "paste"));
+  });
+  target.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    target.classList.toggle("drag-over", !isWorkspaceBusy() && !projectConflict);
+  });
+  target.addEventListener("dragleave", () => target.classList.remove("drag-over"));
+  target.addEventListener("drop", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const data = event.dataTransfer;
+    if (!data) return;
+    const paths = window.demoCreator.droppedFilePaths(Array.from(data.files));
+    const uriList = data.types.includes("text/uri-list");
+    const text = data.getData(uriList ? "text/uri-list" : "text/plain");
+    run(() => acquireResources({ paths, text, uriList }));
+  });
+  page.append(target);
+  page.append(textElement("p", "Demo Creator fetches the title and preview for links you add.", "resource-link-notice"));
+  page.append(sendingPolicy);
+  const status = textElement("p", resourceNotice, "resource-status");
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  page.append(status);
+  if (resourceEnriching) page.append(button("Cancel enrichment", () => window.demoCreator.cancelResourceEnrichment()));
+  else if (resourceBatch?.references.length) {
+    sendingPolicy.append(button("Generate reference details", () => enrichResourceBatch(true), { disabled: isWorkspaceBusy() }));
+  }
+  if (resourceDetails) {
+    const details = document.createElement("details");
+    details.append(textElement("summary", "Resource request details"));
+    details.append(textElement("pre", JSON.stringify({ ...resourceDetails, attachments: undefined }, null, 2), "resource-request-details"));
+    for (const blob of resourceDetails.attachments) {
+      const image = document.createElement("img");
+      image.className = "resource-supplied-image";
+      image.alt = `Actual supplied image: ${blob.displayName ?? "Resource"}`;
+      image.src = `data:${blob.mimeType};base64,${blob.data}`;
+      details.append(image);
+    }
+    page.append(details);
+  }
 
   if (project.references.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "empty-panel";
-    empty.append(textElement("h2", "No references yet"));
-    empty.append(textElement("p", "Add an HTTP or HTTPS link, or copy a supported image or video into this project."));
+    const empty = emptyState("folder", "Give your story some context",
+      "Add a link or file with the controls above. References stay in your project until you choose how to use them.");
     page.append(empty);
   } else {
     const list = document.createElement("div");
@@ -4352,87 +4843,35 @@ function renderReferences(): void {
   content.append(page);
 }
 
-function renderAddLinkForm(): void {
-  const form = document.querySelector<HTMLElement>("#add-link-form");
-  if (!form) {
-    return;
-  }
-  form.classList.remove("hidden");
-  form.replaceChildren();
-  form.append(textElement("h2", "Add a link"));
-  const kind = selectField([
-    { value: "webPage", label: "Web page" },
-    { value: "figma", label: "Figma" }
-  ], "webPage", () => undefined);
-  const title = inputField("", () => undefined);
-  title.placeholder = "For example, Product overview";
-  const url = inputField("", () => undefined);
-  url.placeholder = "https://";
-  url.type = "url";
-  const notes = inputField("", () => undefined, { multiline: true, rows: 2 });
-  const row = document.createElement("div");
-  row.className = "form-grid";
-  row.append(labelFor("Link type", kind), labelFor("Title", title));
-  form.append(row, labelFor("URL", url), labelFor("Notes", notes));
-  const controls = document.createElement("div");
-  controls.className = "dialog-actions";
-  controls.append(button("Cancel", () => {
-    form.classList.add("hidden");
-    form.replaceChildren();
-  }));
-  controls.append(button("Add link", () => {
-    if (!project) {
-      return;
-    }
-    const value = url.value.trim();
-    if (!value) {
-      url.focus();
-      throw new Error("Enter an HTTP or HTTPS link.");
-    }
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(value);
-    } catch {
-      url.focus();
-      throw new Error("Enter an absolute HTTP or HTTPS link.");
-    }
-    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-      url.focus();
-      throw new Error("Use an HTTP or HTTPS link.");
-    }
-    const reference: DemoReference = {
-      id: newId(),
-      kind: kind.value as "webPage" | "figma",
-      uri: value
-    };
-    const titleValue = title.value.trim();
-    const notesValue = notes.value.trim();
-    if (titleValue) {
-      reference.title = titleValue;
-    }
-    if (notesValue) {
-      reference.notes = notesValue;
-    }
-    project.references.push(reference);
-    changed();
-    render();
-    setNotice("Link added. Save the project to keep this change.");
-  }, { className: "button button-primary" }));
-  form.append(controls);
+function focusReferenceInput(): void {
+  document.querySelector<HTMLTextAreaElement>("#resource-intake-input")?.focus();
 }
 
 function referenceRow(reference: DemoReference): HTMLElement {
   const row = document.createElement("article");
   row.className = "reference-row";
+  row.dataset.referenceId = reference.id;
   const details = document.createElement("div");
   details.className = "reference-details";
   const title = reference.title?.trim() || reference.uri.split("/").at(-1) || reference.uri;
   const heading = document.createElement("div");
   heading.className = "reference-title-row";
   heading.append(textElement("h2", title));
-  heading.append(textElement("span", reference.kind, "kind-badge"));
+  const kind = reference.preview?.kind ?? reference.kind;
+  const kindLabel = kind.startsWith("github-") ? "GitHub"
+    : ({ youtube: "YouTube", vimeo: "Vimeo", loom: "Loom", figma: "Figma",
+      "microsoft-stream": "Microsoft Stream", screenshot: "Image", image: "Image",
+      walkthroughVideo: "Video", video: "Video", document: "Document", webPage: "Link",
+      page: "Link", documentation: "Documentation", pdf: "PDF", office: "Office" } as Record<string, string>)[kind] ?? "Link";
+  heading.append(fluentBadge(kindLabel));
+  if (reference.preview?.status === "sign-in-needed") heading.append(fluentBadge("Needs sign-in to read", "warning"));
+  if (reference.annotations) heading.append(fluentBadge("Marked up"));
   details.append(heading);
-  details.append(textElement("p", reference.uri, "reference-uri"));
+  if (reference.preview?.siteName) details.append(textElement("p", reference.preview.siteName, "reference-site"));
+  const uri = textElement("p", reference.uri, "reference-uri");
+  uri.title = reference.uri;
+  uri.querySelector<HTMLElement>(".fui-Text")?.setAttribute("title", reference.uri);
+  details.append(uri);
   if (reference.notes) {
     details.append(textElement("p", reference.notes, "reference-notes"));
   }
@@ -4452,11 +4891,33 @@ function referenceRow(reference: DemoReference): HTMLElement {
     actions.append(button("Open link", () => window.demoCreator.openReference(reference.id), {
       disabled: !unchanged
     }));
-  } else {
+  } else if (reference.kind !== "document") {
     actions.append(button("Preview", () => showPreview(reference), {
       disabled: !unchanged
     }));
   }
+  if (reference.kind === "screenshot") {
+    actions.append(button("Mark up", () => showImageMarkup(reference), {
+      disabled: !unchanged || isWorkspaceBusy() || Boolean(projectConflict)
+    }));
+  }
+  if (reference.kind === "document" || reference.kind === "walkthroughVideo") {
+    details.append(textElement("p", reference.kind === "walkthroughVideo"
+      ? "Metadata only for enrichment. Video content-aware Send is unsupported and is blocked."
+      : reference.uri.toLowerCase().endsWith(".docx")
+      ? "Metadata only for enrichment. Explicit chat Send supplies original DOCX bytes to gpt-6.1-sol only."
+      : "UTF-8 text content is available for an explicit chat Send.", "resource-availability"));
+  }
+  const selection = fluentCheckbox("Include content in chat Send",
+    selectedResourceContent.has(reference.id), "resource-content-choice");
+  const checkbox = selection.querySelector<HTMLInputElement>("input")!;
+  checkbox.disabled = !unchanged || resourceBusy;
+  checkbox.addEventListener("change", () => {
+    if (checkbox.checked) selectedResourceContent.add(reference.id);
+    else selectedResourceContent.delete(reference.id);
+    renderChatPanel();
+  });
+  details.append(selection);
   actions.append(button("Edit", () => editReference(reference.id)));
   actions.append(button("Remove", () => removeReference(reference.id), {
     disabled: linkedEditions.length > 0
@@ -4464,8 +4925,98 @@ function referenceRow(reference: DemoReference): HTMLElement {
   if (linkedEditions.length > 0) {
     actions.append(textElement("small", "Unlink it from each edition before removal.", "action-hint"));
   }
-  row.append(details, actions);
+  const preview = document.createElement("div");
+  preview.className = "reference-thumbnail";
+  preview.append(fluentIcon(reference.kind === "walkthroughVideo" ? "video" : reference.kind === "screenshot" ? "image" : "link"));
+  preview.setAttribute("aria-label", `${kindLabel} preview`);
+  if (unchanged) {
+    const identity = `${activeProjectFilePath}:${reference.id}:${reference.uri}:${reference.sha256 ?? ""}:${reference.preview?.thumbnail?.sha256 ?? ""}:${reference.annotations?.revisionId ?? ""}`;
+    let request = referencePreviews.get(identity);
+    if (!request) {
+      request = window.demoCreator.getResourcePreview(reference.id, version);
+      referencePreviews.set(identity, request);
+      void request.catch(() => referencePreviews.delete(identity));
+    }
+    void request.then(result => {
+      if (!preview.isConnected || result.referenceId !== reference.id || !result.dataUrl) return;
+      const image = document.createElement("img");
+      image.alt = `${title} preview`;
+      image.src = result.dataUrl;
+      image.addEventListener("error", () => { if (image.parentElement) image.remove(); });
+      preview.append(image);
+    }).catch(() => { preview.title = "Preview unavailable. The original reference is unchanged."; });
+  }
+  row.append(preview, details, actions);
   return row;
+}
+
+async function showImageMarkup(reference: DemoReference): Promise<void> {
+  if (isWorkspaceBusy() || projectConflict) return;
+  imageMarkupOpen = true;
+  updateHeader();
+  renderChatPanel();
+  let shown = false;
+  try {
+    await flushProjectEdits();
+    const filePath = activeProjectFilePath;
+    const source = { uri: reference.uri, sha256: reference.sha256, byteLength: reference.byteLength };
+    let expectedAnnotations = JSON.stringify(reference.annotations ?? null);
+    const snapshot = await window.demoCreator.getImageAnnotations(reference.id, version);
+    if (filePath !== activeProjectFilePath) return;
+    let hasMarks = snapshot.marks.length > 0;
+    const assertCurrent = (): DemoReference => {
+      const current = project?.references.find(item => item.id === reference.id);
+      if (filePath !== activeProjectFilePath || !current || current.uri !== source.uri ||
+          current.sha256 !== source.sha256 || current.byteLength !== source.byteLength ||
+          JSON.stringify(current.annotations ?? null) !== expectedAnnotations) {
+        throw new Error("The source image changed. Close this editor and open the current image.");
+      }
+      return current;
+    };
+    const host = imageMarkupEditor({
+      snapshot,
+      stage: async marks => {
+        await flushProjectEdits();
+        assertCurrent();
+        const staged = await window.demoCreator.stageImageAnnotations(reference.id, version, snapshot.sourceSha256, marks);
+        hasMarks = marks.length > 0;
+        return staged;
+      },
+      save: async staged => {
+        await flushProjectEdits();
+        assertCurrent();
+        const binding = await window.demoCreator.reviewImageAnnotations(
+          reference.id, version, staged.binding.revisionId, staged.binding.renderedSha256);
+        if (hasMarks) assertCurrent().annotations = binding;
+        else delete assertCurrent().annotations;
+        expectedAnnotations = JSON.stringify(hasMarks ? binding : null);
+        changed();
+        await flushProjectEdits();
+        referencePreviews.clear();
+        render();
+        setNotice(hasMarks ? "Marked-up image saved. The original is unchanged." : "Original image selected. Markup is no longer used for Send.");
+        return binding;
+      },
+      close: () => {
+        imageMarkupOpen = false;
+        host.remove();
+        render();
+        const row = Array.from(document.querySelectorAll<HTMLElement>(".reference-row"))
+          .find(item => item.dataset.referenceId === reference.id);
+        const trigger = Array.from(row?.querySelectorAll<HTMLButtonElement>("button") ?? [])
+          .find(item => item.textContent?.trim() === "Mark up");
+        trigger?.focus();
+      }
+    });
+    document.body.append(host);
+    shown = true;
+  } finally {
+    if (!shown) {
+      imageMarkupOpen = false;
+      updateHeader();
+      renderChatPanel();
+    }
+  }
 }
 
 function editReference(referenceId: string): void {
@@ -4482,18 +5033,13 @@ function editReference(referenceId: string): void {
   nativeDialog.append(form);
   const heading = document.createElement("div");
   heading.className = "dialog-heading";
-  heading.append(textElement("span", "REFERENCE", "eyebrow"));
   heading.append(textElement("h2", "Edit reference"));
   heading.append(textElement("p", "The saved file path cannot be changed here. To replace media, add a new reference first."));
   form.append(heading);
   if (reference.kind === "webPage" || reference.kind === "figma") {
-    const kind = selectField([
-      { value: "webPage", label: "Web page" },
-      { value: "figma", label: "Figma" }
-    ], reference.kind, () => undefined);
     const uri = inputField(reference.uri, () => undefined);
     uri.type = "url";
-    form.append(labelFor("Link type", kind), labelFor("URL", uri));
+    form.append(labelFor("URL", uri));
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       run(() => {
@@ -4509,7 +5055,6 @@ function editReference(referenceId: string): void {
         if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
           throw new Error("Use an HTTP or HTTPS link.");
         }
-        reference.kind = kind.value as "webPage" | "figma";
         reference.uri = nextUri;
         if (titleValue) {
           reference.title = titleValue;
@@ -4551,7 +5096,7 @@ function editReference(referenceId: string): void {
       });
     });
   }
-  form.append(labelFor("Title", title), labelFor("Notes", notes));
+  form.append(labelFor("Title", title), labelFor("Description", notes));
   const controls = document.createElement("div");
   controls.className = "dialog-actions";
   controls.append(button("Cancel", () => {
@@ -4580,30 +5125,125 @@ function removeReference(referenceId: string): void {
     throw new Error("Unlink this reference from every edition before you remove it.");
   }
   project.references = project.references.filter((reference) => reference.id !== referenceId);
+  referencePreviews.clear();
+  selectedResourceContent.delete(referenceId);
   changed();
   render();
-  setNotice("Reference removed from the working project. Save to remove its copied file.");
+  setNotice("Reference removed. Changes are saved automatically.");
 }
 
-async function importMedia(kind: "screenshot" | "walkthroughVideo"): Promise<void> {
-  if (!project) {
-    throw new Error("Create or open a project first.");
+async function acquireResources(
+  transfer?: ResourceTransfer, source?: "files" | "paste", initialMetadata?: Pick<DemoReference, "title" | "notes">
+): Promise<void> {
+  if (!project || !activeProjectFilePath || isWorkspaceBusy() || projectConflict || !resourcePolicy) {
+    throw new Error("Open a project and wait for its sending policy and current operations. Resolve any external edit conflict before importing.");
   }
-  const uri = await window.demoCreator.importMedia(kind);
-  if (!uri) {
-    return;
-  }
-  const reference: DemoReference = {
-    id: newId(),
-    kind,
-    uri
-  };
-  reference.title = uri.split("/").at(-1) ?? uri;
-  project.references.push(reference);
-  changed();
+  const filePath = activeProjectFilePath;
+  resourceBusy = true;
   render();
-  setNotice("Media copied into the project. Save the project to keep this reference.");
+  lockWorkspace();
+  try {
+    await flushChatMetadataBeforeProjectSwitch();
+    const batch = await window.demoCreator.acquireResources(version, transfer, source);
+    if (activeProjectFilePath !== filePath) throw new Error("The project changed. No late resources were attached.");
+    const references = structuredClone(batch.references);
+    if (references[0] && initialMetadata) {
+      if (initialMetadata.title) references[0].title = initialMetadata.title;
+      if (initialMetadata.notes) references[0].notes = initialMetadata.notes;
+    }
+    project.references.push(...references);
+    resourceBatch = batch;
+    resourceTargetState = batch.references.length === 0 && batch.failures.length > 0 ? "unsupported" : "idle";
+    resourceDetails = null;
+    resourceNotice = [`${batch.references.length} added.`, batch.notice, batch.failures.map((item) => `${item.displayName ?? `Item ${item.inputIndex + 1}`}: ${item.message}`).join(" ")].filter(Boolean).join(" ");
+    if (batch.references.length) { changed(); await flushProjectEdits(); resourceBatch = batch; }
+  } catch (error) {
+    resourceTargetState = "error";
+    resourceNotice = error instanceof Error ? error.message : String(error);
+    throw error;
+  } finally {
+    resourceBusy = false;
+    lockWorkspace();
+    render();
+  }
+  if (resourceBatch?.references.length) await enrichResourceBatch(false);
+  setNotice(resourceNotice);
 }
+
+async function enrichResourceBatch(retry: boolean): Promise<void> {
+  if (!project || !resourceBatch || resourceBusy) return;
+  const batch = resourceBatch;
+  const failureNotice = batch.failures.map((item) => `${item.displayName ?? `Item ${item.inputIndex + 1}`}: ${item.message}`).join(" ");
+  const filePath = activeProjectFilePath;
+  resourceBusy = true;
+  resourceEnriching = true;
+  render();
+  lockWorkspace();
+  try {
+    const result = await window.demoCreator.enrichResources(batch.batchId, selectedModelId, retry);
+    resourceDetails = result.details;
+    if (filePath !== activeProjectFilePath) return;
+    if (applyResourceMetadata(project.references, batch.references, result.fields)) changed();
+    resourceNotice = [result.notice, failureNotice].filter(Boolean).join(" ");
+  } catch (error) {
+    resourceNotice = `Imports retained. Enrichment did not complete: ${error instanceof Error ? error.message : String(error)} Use Retry to send again. ${failureNotice}`;
+  } finally {
+    resourceBusy = false;
+    resourceEnriching = false;
+    lockWorkspace();
+    render();
+  }
+}
+
+async function migrateStorageLayout(): Promise<void> {
+  if (!project || isDirty() || isWorkspaceBusy()) throw new Error("Wait for project changes to save before copying storage.");
+  await flushChatMetadataBeforeProjectSwitch();
+  const plan = await window.demoCreator.prepareLayoutMigration(version);
+  const dialog = document.createElement("dialog");
+  dialog.id = "layout-migration-dialog";
+  dialog.className = "dialog form-dialog";
+  dialog.append(textElement("h2", "Migrate storage layout?"),
+    textElement("p", `${plan.projectName}: create physical folders for ${plan.editionCount} editions. This changes the saved storage layout. Earlier app versions cannot read the new layout.`));
+  let host: FluentDialogElement;
+  let resolved = false;
+  const finish = async (confirmed: boolean) => {
+    if (resolved) return;
+    resolved = true;
+    host.close();
+    host.remove();
+    const result = await window.demoCreator.confirmLayoutMigration(plan.confirmationId, confirmed);
+    if (result.kind === "migrated") {
+      clearChatRequestDetails();
+      chatCandidate = null;
+      chatBatchCandidate = null;
+      applySnapshot(result.snapshot);
+      await loadChatState();
+      setNotice(`Storage layout migrated. ${result.warnings.join(" ")}`);
+    } else setNotice("Storage migration cancelled. Source files are unchanged.");
+  };
+  const cancel = button("Cancel", () => finish(false));
+  cancel.id = "cancel-layout-migration";
+  const confirm = button("Migrate storage layout", () => finish(true));
+  confirm.id = "confirm-layout-migration";
+  dialog.append(cancel, confirm);
+  document.body.append(dialog);
+  host = fluentDialogFromElement(dialog);
+  host.addEventListener("close", () => { if (!resolved) run(() => finish(false)); });
+  host.showModal();
+}
+
+document.addEventListener("dragover", (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target?.closest("input, textarea, [contenteditable=true]") || event.dataTransfer?.types.includes("Files")) {
+    event.preventDefault();
+  }
+});
+document.addEventListener("drop", (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target?.closest("input, textarea, [contenteditable=true]") || event.dataTransfer?.files.length) {
+    event.preventDefault();
+  }
+});
 
 async function showPreview(reference: DemoReference): Promise<void> {
   previewContent.replaceChildren();
@@ -4647,7 +5287,7 @@ function addEdition(): void {
   view = { kind: "edition", id: edition.id };
   changed();
   render();
-  setNotice("Edition added. Save the project to keep this change.");
+  setNotice("Edition added. Changes save automatically.");
 }
 
 function renderEdition(edition: Edition): void {
@@ -4655,11 +5295,10 @@ function renderEdition(edition: Edition): void {
     return;
   }
   const page = document.createElement("div");
-  page.className = "page";
+  page.className = "page edition-document";
   const heading = document.createElement("div");
   heading.className = "page-heading edition-heading";
   const titleArea = document.createElement("div");
-  titleArea.append(textElement("p", "EDITION", "eyebrow"));
   const nameInput = inputField(edition.name, (value) => {
     edition.name = value;
     changed(edition);
@@ -4671,7 +5310,8 @@ function renderEdition(edition: Edition): void {
       return item.getAttribute("aria-current") === "page";
     });
     if (nav) {
-      nav.textContent = value || "Untitled edition";
+      const label = nav.querySelector<HTMLElement>(".nav-label");
+      if (label) label.textContent = value || "Untitled edition";
     }
   });
   nameInput.id = "edition-title";
@@ -4681,7 +5321,13 @@ function renderEdition(edition: Edition): void {
   const badge = textElement("span", edition.reviewState === "reviewed" ? "Reviewed" : "Draft");
   badge.id = "review-state-badge";
   badge.className = `state-badge ${edition.reviewState}`;
-  heading.append(titleArea, badge);
+  const editionMenu = documentMenu(heading, "Edition actions", [
+    { label: edition.reviewState === "reviewed" ? "Reviewed" : "Mark reviewed",
+      disabled: edition.reviewState === "reviewed" || !edition.story.cues.length || projectConflict || saving,
+      onClick: () => run(() => markReviewed(edition)) },
+    { label: "Remove edition", onClick: () => run(() => removeEdition(edition.id)) }
+  ]);
+  heading.append(titleArea, badge, editionMenu);
   page.append(heading);
 
   const editionDescription = inputField(edition.description ?? "", (value) => {
@@ -4691,14 +5337,20 @@ function renderEdition(edition: Edition): void {
       delete edition.description;
     }
     changed(edition);
-  }, { multiline: true, rows: 3, placeholder: "Optional edition notes" });
+  }, { multiline: true, rows: 2, placeholder: "Add notes for this edition…" });
   page.append(labelFor("Edition description", editionDescription));
 
-  const referenceSection = makeSection(
-    "Reference links",
+  const referenceSection = document.createElement("details");
+  referenceSection.className = "edition-references";
+  const referenceSummary = document.createElement("summary");
+  referenceSummary.textContent = `Reference links · ${edition.referenceIds.length} linked`;
+  referenceSection.append(
+    referenceSummary,
+    textElement("p",
     project.references.length
       ? "Choose project references for this edition."
-      : "Add project references before linking them to this edition."
+      : "Add project references before linking them to this edition.",
+    "section-description")
   );
   const referenceChoices = document.createElement("div");
   referenceChoices.className = "reference-choices";
@@ -4718,6 +5370,7 @@ function renderEdition(edition: Edition): void {
       } else if (!checkbox.checked) {
         edition.referenceIds = edition.referenceIds.filter((id) => id !== reference.id);
       }
+      referenceSummary.textContent = `Reference links · ${edition.referenceIds.length} linked`;
       changed(edition, true);
     });
     referenceChoices.append(checkboxField);
@@ -4729,61 +5382,11 @@ function renderEdition(edition: Edition): void {
     }));
   }
   referenceSection.append(referenceChoices);
-  page.append(referenceSection);
-
-  if (chatCandidate?.editionId === edition.id ||
-      chatBatchCandidate?.editions.some((item) => item.editionId === edition.id)) {
-    page.append(renderEditionChatDiff(edition));
-  }
 
   const storySection = makeSection(
     "Story plan",
     "Cues and planned actions are authoring notes. They do not run the demo."
   );
-  const storyTools = document.createElement("div");
-  storyTools.className = "toolbar-row story-tools";
-  const descriptionSaved = project.description === savedProject?.description;
-  storyTools.append(textElement(
-    "p",
-    descriptionSaved
-      ? "A draft request sends only the saved project description, fixed app instructions, and output schema."
-      : "Save the project description before you request a draft.",
-    "privacy-note"
-  ));
-  const modelSelect = selectField(
-    modelChoices.map((choice) => ({ value: choice.id, label: choice.name })),
-    selectedModelId,
-    (value) => {
-      selectedModelId = value;
-    }
-  );
-  modelSelect.id = "model-choice";
-  modelSelect.disabled = !copilotReady || modelChoices.length === 0;
-  storyTools.append(labelFor("Copilot model", modelSelect));
-  const generateButton = button(
-    generating ? "Generating…" : "Generate draft",
-    requestDraft,
-    {
-      className: "button button-primary",
-      disabled: !copilotReady || !selectedModelId || !project.description.trim() ||
-        !descriptionSaved || generating
-    }
-  );
-  storyTools.append(generateButton);
-  storySection.append(storyTools);
-  if (!copilotReady) {
-    const connectionStatus = textElement(
-      "p",
-      copilotStatusIsError
-        ? `${copilotStatusMessage} Open Settings to check Copilot again.`
-        : "Check Copilot in Settings before requesting a draft.",
-      `generation-connection-status${copilotStatusIsError ? " generation-connection-error" : ""}`
-    );
-    connectionStatus.id = "generation-copilot-status";
-    connectionStatus.setAttribute("role", copilotStatusIsError ? "alert" : "status");
-    generateButton.setAttribute("aria-describedby", connectionStatus.id);
-    storySection.append(connectionStatus);
-  }
   const review = textElement(
     "p",
     edition.reviewState === "reviewed"
@@ -4791,47 +5394,74 @@ function renderEdition(edition: Edition): void {
       : "Review the story and planned actions before you mark this edition as reviewed.",
     "review-note"
   );
-  storySection.append(review);
   const cueList = document.createElement("div");
   cueList.className = "cue-list";
   if (edition.story.cues.length === 0) {
-    cueList.append(textElement(
-      "p",
-      "No cues yet. Add one to start the story plan.",
-      "empty-inline"
-    ));
+    cueList.append(emptyState("edit", "Start with one cue",
+      "A cue pairs what the audience hears with the actions you plan to show. Add a cue below, or ask Chat to help draft the story."));
   }
   edition.story.cues.forEach((cue, index) => {
+    cueList.append(cueInsertion(edition, index));
     cueList.append(renderCue(edition, cue, index));
   });
   const cueActions = document.createElement("div");
   cueActions.className = "section-actions";
-  cueActions.append(button("Add cue", () => {
-    edition.story.cues.push({ id: newId(), narration: "", actions: [] });
-    changed(edition, true);
-    render();
-  }, { className: "button button-quiet" }));
-  cueActions.append(button(
-    edition.reviewState === "reviewed" ? "Reviewed" : "Mark reviewed",
-    () => markReviewed(edition),
-    {
-      className: "button button-primary",
-      disabled: edition.reviewState === "reviewed" || isDirty() || projectConflict || saving
-    }
-  ));
-  if (isDirty()) {
-    cueActions.append(textElement("small", "Save your edits before marking the plan reviewed.", "action-hint"));
-  }
-  cueActions.append(button("Remove edition", () => removeEdition(edition.id), {
-    className: "button button-danger"
-  }));
-  storySection.append(cueList, cueActions);
+  cueActions.append(cueInsertion(edition, edition.story.cues.length));
+  storySection.append(cueList);
+  if (edition.reviewState === "reviewed") storySection.append(review);
+  storySection.append(cueActions);
   page.append(storySection);
 
-  if (candidate?.editionId === edition.id) {
-    page.append(renderCandidate(edition));
-  }
+  page.append(referenceSection);
   content.append(page);
+}
+
+function documentMenu(
+  block: HTMLElement,
+  label: string,
+  actions: Parameters<typeof fluentDocumentMenu>[1]
+): HTMLElement {
+  const menu = fluentDocumentMenu(label, actions);
+  menu.classList.add("document-block-menu");
+  block.addEventListener("keydown", event => {
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      event.preventDefault();
+      event.stopPropagation();
+      menu.querySelector<HTMLButtonElement>("button")?.click();
+    }
+  });
+  block.addEventListener("contextmenu", event => {
+    event.preventDefault();
+    event.stopPropagation();
+    menu.querySelector<HTMLButtonElement>("button")?.click();
+  });
+  return menu;
+}
+
+function cueInsertion(edition: Edition, index: number): HTMLElement {
+  const line = document.createElement("div");
+  line.className = "document-insertion-line";
+  line.append(button("Add cue", () => {
+    const cue: Cue = { id: newId(), narration: "", actions: [] };
+    edition.story.cues.splice(index, 0, cue);
+    changed(edition, true);
+    render();
+    document.getElementById(`cue-narration-${cue.id}`)?.focus();
+  }, { className: "document-insert", iconName: "add", appearance: "transparent" }));
+  return line;
+}
+
+function actionInsertion(edition: Edition, cue: Cue, index: number): HTMLElement {
+  const line = document.createElement("div");
+  line.className = "document-insertion-line";
+  line.append(button("Add action", () => {
+    const action: PlannedAction = { id: newId(), kind: "click", summary: "" };
+    cue.actions.splice(index, 0, action);
+    changed(edition, true);
+    render();
+    document.getElementById(`action-summary-${action.id}`)?.focus();
+  }, { className: "document-insert", iconName: "add", appearance: "transparent" }));
+  return line;
 }
 
 function renderCue(edition: Edition, cue: Cue, index: number): HTMLElement {
@@ -4846,91 +5476,27 @@ function renderCue(edition: Edition, cue: Cue, index: number): HTMLElement {
   card.dataset.cueId = cue.id;
   const top = document.createElement("div");
   top.className = "cue-heading";
-  const selectCue = button(`Cue ${index + 1}`, () => selectCanvasItem(edition.id, cue.id), {
-    className: "canvas-item-select",
-    ariaLabel: `Select cue ${index + 1}`
-  });
-  selectCue.id = `select-cue-${cue.id}`;
-  selectCue.setAttribute("aria-pressed", String(selected));
-  top.append(selectCue);
-  const reorder = document.createElement("div");
-  reorder.className = "reorder-actions";
-  reorder.append(iconButton("chevron-up", () => moveCue(edition, index, -1),
-    `Move cue ${index + 1} up`, index === 0));
-  reorder.append(iconButton("chevron-down", () => moveCue(edition, index, 1),
-    `Move cue ${index + 1} down`, index === edition.story.cues.length - 1));
-  reorder.append(button("Remove", () => removeCue(edition, cue.id), {
-    className: "text-button"
-  }));
-  top.append(reorder);
+  top.append(textElement("h3", `${index + 1}. Cue ${index + 1}`, "cue-title"));
+  top.append(documentMenu(card, `Cue ${index + 1} actions`, [
+    { label: `Select cue ${index + 1}`, onClick: () => selectCanvasItem(edition.id, cue.id) },
+    { label: "Move up", disabled: index === 0, onClick: () => moveCue(edition, index, -1) },
+    { label: "Move down", disabled: index === edition.story.cues.length - 1, onClick: () => moveCue(edition, index, 1) },
+    { label: "Remove cue", onClick: () => removeCue(edition, cue.id) }
+  ]));
   card.append(top);
 
   const narration = inputField(cue.narration, (value) => {
     cue.narration = value;
     changed(edition, true);
   }, { multiline: true, rows: 3, placeholder: "What should the audience hear?" });
+  narration.id = `cue-narration-${cue.id}`;
   card.append(labelFor("Narration", narration));
 
-  const actionsTitle = document.createElement("div");
-  actionsTitle.className = "subsection-heading";
-  actionsTitle.append(textElement("h4", "Planned actions"));
-  actionsTitle.append(button("Add action", () => {
-    cue.actions.push({ id: newId(), kind: "click", summary: "" });
-    changed(edition, true);
-    render();
-  }, { className: "text-button" }));
-  card.append(actionsTitle);
-  if (cue.actions.length === 0) {
-    card.append(textElement("p", "No planned actions for this cue.", "empty-inline"));
-  }
   cue.actions.forEach((action, actionIndex) => {
+    if (actionIndex) card.append(actionInsertion(edition, cue, actionIndex));
     card.append(renderAction(edition, cue, action, actionIndex));
   });
-
-  const details = document.createElement("details");
-  details.className = "component-ref-details";
-  const summary = document.createElement("summary");
-  summary.append(document.createTextNode("Optional Pack component IDs"));
-  const existing = cue.componentRef;
-  const completeComponentRef = Boolean(
-    existing?.packId.trim() && existing.packVersion.trim() && existing.componentId.trim()
-  );
-  const verificationStatus = textElement("span", "Unverified", "component-ref-status");
-  verificationStatus.hidden = !completeComponentRef;
-  summary.append(verificationStatus);
-  details.append(summary);
-  details.append(textElement(
-    "p",
-    "These IDs are stored as an optional reference only. M1 does not resolve a Pack.",
-    "section-description"
-  ));
-  const packId = inputField(existing?.packId ?? "", () => undefined);
-  const packVersion = inputField(existing?.packVersion ?? "", () => undefined);
-  const componentId = inputField(existing?.componentId ?? "", () => undefined);
-  const fields = [
-    ["Pack ID", packId],
-    ["Pack version", packVersion],
-    ["Component ID", componentId]
-  ] as const;
-  const changeRef = () => {
-    const values = {
-      packId: packId.value.trim(),
-      packVersion: packVersion.value.trim(),
-      componentId: componentId.value.trim()
-    };
-    verificationStatus.hidden = !Object.values(values).every(Boolean);
-    if (Object.values(values).some(Boolean)) {
-      cue.componentRef = values;
-    } else {
-      delete cue.componentRef;
-    }
-    changed(edition, true);
-  };
-  for (const [label, control] of fields) {
-    control.addEventListener("input", changeRef);
-    details.append(labelFor(label, control));
-  }
-  card.append(details);
+  card.append(actionInsertion(edition, cue, cue.actions.length));
   return card;
 }
 
@@ -4942,8 +5508,9 @@ function renderAction(
 ): HTMLElement {
   const row = document.createElement("div");
   row.className = "action-row";
+  row.classList.toggle("has-action-target", Boolean(action.target));
   const kind = selectField(
-    actionKinds.map((value) => ({ value, label: value })),
+    actionKinds.map((value) => ({ value, label: value.charAt(0).toUpperCase() + value.slice(1) })),
     action.kind,
     (value) => {
       action.kind = value as PlannedAction["kind"];
@@ -4953,9 +5520,11 @@ function renderAction(
   const summary = inputField(action.summary, (value) => {
     action.summary = value;
     changed(edition, true);
-  }, { placeholder: "Describe the intended action" });
+  }, { multiline: true, rows: 1, placeholder: "Describe the intended action…" });
+  summary.id = `action-summary-${action.id}`;
   const target = inputField(action.target ?? "", (value) => {
     const normalized = value.trim();
+    row.classList.toggle("has-action-target", Boolean(normalized));
     if (normalized) {
       action.target = normalized;
     } else {
@@ -4965,9 +5534,7 @@ function renderAction(
   }, { placeholder: "Optional target" });
   const fields = document.createElement("div");
   fields.className = "action-fields";
-  fields.append(labelFor("Action", kind), labelFor("Summary", summary), labelFor("Target", target));
-  const controls = document.createElement("div");
-  controls.className = "reorder-actions action-order";
+  fields.append(labelFor("Action type", kind), labelFor("Target", target), labelFor("Action summary", summary));
   const activeCanvas = chatState?.canvases.find((canvas) =>
     canvas.instanceId === chatState?.activeCanvasInstanceId
   );
@@ -4975,21 +5542,12 @@ function renderAction(
     activeCanvas.editionId === edition.id &&
     activeCanvas.selectedActionId === action.id;
   row.classList.toggle("action-row-selected", selected);
-  const selectAction = button(`Select action ${index + 1}`, () =>
-    selectCanvasItem(edition.id, cue.id, action.id), {
-      className: "canvas-item-select",
-      ariaLabel: `Select action ${index + 1}`
-    });
-  selectAction.id = `select-action-${action.id}`;
-  selectAction.setAttribute("aria-pressed", String(selected));
-  controls.append(selectAction);
-  controls.append(iconButton("chevron-up", () => moveAction(edition, cue, index, -1),
-    `Move action ${index + 1} up`, index === 0));
-  controls.append(iconButton("chevron-down", () => moveAction(edition, cue, index, 1),
-    `Move action ${index + 1} down`, index === cue.actions.length - 1));
-  controls.append(button("Remove", () => removeAction(edition, cue, action.id), {
-    className: "text-button"
-  }));
+  const controls = documentMenu(row, `Action ${index + 1} actions`, [
+    { label: `Select action ${index + 1}`, onClick: () => selectCanvasItem(edition.id, cue.id, action.id) },
+    { label: "Move up", disabled: index === 0, onClick: () => moveAction(edition, cue, index, -1) },
+    { label: "Move down", disabled: index === cue.actions.length - 1, onClick: () => moveAction(edition, cue, index, 1) },
+    { label: "Remove action", onClick: () => removeAction(edition, cue, action.id) }
+  ]);
   row.append(fields, controls);
   return row;
 }
@@ -5001,8 +5559,10 @@ function moveCue(edition: Edition, index: number, offset: number): void {
   }
   [edition.story.cues[index], edition.story.cues[next]] =
     [edition.story.cues[next]!, edition.story.cues[index]!];
+  const movedCueId = edition.story.cues[next]!.id;
   changed(edition, true);
   render();
+  document.getElementById(`cue-narration-${movedCueId}`)?.focus();
 }
 
 function moveAction(edition: Edition, cue: Cue, index: number, offset: number): void {
@@ -5011,20 +5571,29 @@ function moveAction(edition: Edition, cue: Cue, index: number, offset: number): 
     return;
   }
   [cue.actions[index], cue.actions[next]] = [cue.actions[next]!, cue.actions[index]!];
+  const movedActionId = cue.actions[next]!.id;
   changed(edition, true);
   render();
+  document.getElementById(`action-summary-${movedActionId}`)?.focus();
 }
 
 function removeCue(edition: Edition, cueId: string): void {
+  const index = edition.story.cues.findIndex(cue => cue.id === cueId);
   edition.story.cues = edition.story.cues.filter((cue) => cue.id !== cueId);
   changed(edition, true);
   render();
+  const next = edition.story.cues[Math.min(index, edition.story.cues.length - 1)];
+  if (next) document.getElementById(`cue-narration-${next.id}`)?.focus();
+  else content.querySelector<HTMLButtonElement>(".document-insert")?.focus();
 }
 
 function removeAction(edition: Edition, cue: Cue, actionId: string): void {
+  const index = cue.actions.findIndex(action => action.id === actionId);
   cue.actions = cue.actions.filter((action) => action.id !== actionId);
   changed(edition, true);
   render();
+  const next = cue.actions[Math.min(index, cue.actions.length - 1)];
+  document.getElementById(next ? `action-summary-${next.id}` : `cue-narration-${cue.id}`)?.focus();
 }
 
 function removeEdition(editionId: string): void {
@@ -5081,7 +5650,7 @@ function finishEditionRemoval(editionId: string, defaultEditionId?: string): voi
   view = { kind: "project" };
   changed();
   render();
-  setNotice("Edition removed. Save the project to keep this change.");
+  setNotice("Edition removed. Changes save automatically.");
 }
 
 async function markReviewed(edition: Edition): Promise<void> {
@@ -5099,25 +5668,13 @@ async function markReviewed(edition: Edition): Promise<void> {
   setNotice("Edition marked as reviewed and saved.");
 }
 
-function showCloseDialog(): void {
-  const recoveringMetadata = metadataNeedsRetry;
-  closeTitle.textContent = recoveringMetadata ? "Chat and canvas state is not saved" : "Save your changes?";
-  closeDescription.textContent = recoveringMetadata
-    ? "Retry saving your chat and canvas state before you close, or cancel to keep the app open."
-    : "Your project has unsaved changes.";
-  discardAndCloseButton.hidden = recoveringMetadata;
-  saveAndCloseButton.textContent = recoveringMetadata ? "Retry save and close" : "Save";
-  closeDialog.showModal();
-}
-
 async function handleWindowCloseRequest(): Promise<void> {
   if (closeRequestActive) {
     return;
   }
   closeRequestActive = true;
-  closeError.textContent = "";
   try {
-    if (chatBusy || generating) {
+    if (chatBusy || generating || imageMarkupOpen) {
       setNotice("Wait for the current operation to finish before closing the window.", true);
       await window.demoCreator.resolveWindowClose(false);
       return;
@@ -5133,11 +5690,13 @@ async function handleWindowCloseRequest(): Promise<void> {
       }
     }
     await metadataSaveQueue;
-    if (!isDirty() && !metadataNeedsRetry) {
-      await window.demoCreator.resolveWindowClose(true);
+    if (isDirty()) queueProjectEdit();
+    await autosaveQueue;
+    if (metadataNeedsRetry && !(await persistChatState())) {
+      await window.demoCreator.resolveWindowClose(false);
       return;
     }
-    showCloseDialog();
+    await window.demoCreator.resolveWindowClose(true);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     setNotice(message, true);
@@ -5147,154 +5706,14 @@ async function handleWindowCloseRequest(): Promise<void> {
   }
 }
 
-async function saveAndClose(): Promise<void> {
-  closeError.textContent = "";
-  const saveAndCloseButton = mustGet<HTMLButtonElement>("#save-and-close");
-  saveAndCloseButton.disabled = true;
-  try {
-    if (isDirty()) {
-      await saveProject();
-    } else if (metadataNeedsRetry && !(await persistChatState())) {
-      throw new Error("Chat and canvas state is still not saved. Retry or cancel to keep the app open.");
-    }
-    if (metadataNeedsRetry) {
-      throw new Error("Chat and canvas state is still not saved. Retry or cancel to keep the app open.");
-    }
-    await window.demoCreator.resolveWindowClose(true);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    closeError.textContent = `Could not save your changes. The window will stay open. ${message}`;
-    setNotice(message, true);
-  } finally {
-    saveAndCloseButton.disabled = false;
-  }
-}
-
-async function discardAndClose(): Promise<void> {
-  closeError.textContent = "";
-  if (metadataNeedsRetry) {
-    closeError.textContent = "Save chat and canvas state before you close the app.";
-    return;
-  }
-  closeDialog.close();
-  try {
-    await window.demoCreator.resolveWindowClose(true);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    setNotice(message, true);
-    closeDialog.showModal();
-  }
-}
-
-async function cancelClose(): Promise<void> {
-  closeError.textContent = "";
-  closeDialog.close();
-  try {
-    await window.demoCreator.resolveWindowClose(false);
-  } catch (error) {
-    setNotice(error instanceof Error ? error.message : String(error), true);
-  }
-}
-
-function renderCandidate(edition: Edition): HTMLElement {
-  if (!candidate) {
-    return document.createElement("div");
-  }
-  const section = makeSection(
-    "Draft comparison",
-    "This candidate is separate from the saved plan. Accepting it saves the story and keeps the edition in Draft state."
-  );
-  section.classList.add("candidate-section");
-  const panes = document.createElement("div");
-  panes.className = "comparison-grid";
-  panes.append(storyPane("Current plan", edition.story));
-  panes.append(storyPane("Copilot candidate", candidate.story));
-  section.append(panes);
-  const descriptionChanged = candidate.sourceDescription !== project?.description;
-  if (descriptionChanged) {
-    section.append(textElement(
-      "p",
-      "The project description changed after this draft was created. Discard it and request a new draft.",
-      "notice-error"
-    ));
-  }
-  const actions = document.createElement("div");
-  actions.className = "section-actions";
-  actions.append(button("Discard candidate", () => {
-    candidate = null;
-    render();
-    setNotice("Candidate discarded. The saved plan was not changed.");
-  }));
-  actions.append(button("Accept draft", () => acceptDraft(), {
-    className: "button button-primary",
-    disabled: saving || generating || descriptionChanged
-  }));
-  section.append(actions);
-  return section;
-}
-
-function storyPane(title: string, story: Story): HTMLElement {
-  const pane = document.createElement("div");
-  pane.className = "story-pane";
-  pane.append(textElement("h3", title));
-  if (story.cues.length === 0) {
-    pane.append(textElement("p", "No cues.", "empty-inline"));
-  }
-  story.cues.forEach((cue, index) => {
-    const item = document.createElement("article");
-    item.className = "story-preview-cue";
-    item.append(textElement("strong", `Cue ${index + 1}`));
-    item.append(textElement("p", cue.narration || "No narration."));
-    if (cue.actions.length > 0) {
-      const list = document.createElement("ul");
-      for (const action of cue.actions) {
-        list.append(textElement("li", `${action.kind}: ${action.summary}${action.target ? ` · ${action.target}` : ""}`));
-      }
-      item.append(list);
-    }
-    pane.append(item);
-  });
-  return pane;
-}
-
-async function acceptDraft(): Promise<void> {
-  if (!project || !candidate || isWorkspaceBusy()) {
-    return;
-  }
-  const currentProject = project;
-  const currentCandidate = candidate;
-  await saveWhileLocked(async () => {
-    const result = await window.demoCreator.acceptDraft(currentProject, version, currentCandidate);
-    if (result.kind === "stale") {
-      if (candidate === currentCandidate) {
-        candidate = { ...currentCandidate, fingerprint: result.currentFingerprint };
-      }
-      setNotice("The plan changed since this comparison. Review the refreshed comparison, then accept again.");
-      return;
-    }
-    project = structuredClone(result.snapshot.project);
-    savedProject = structuredClone(result.snapshot.project);
-    savedFingerprint = JSON.stringify(project);
-    version = result.snapshot.version;
-    projectConflict = false;
-    candidate = null;
-    chatCandidate = null;
-    chatUndoId = null;
-    const metadataSaved = await persistChatState(true);
-    setNotice(!metadataSaved
-      ? "Project saved; chat and canvas state not saved."
-      : result.warnings.length
-      ? result.warnings.join(" ")
-      : "Draft accepted and saved. The edition remains in Draft state.", !metadataSaved);
-  });
-}
-
-async function requestDraft(): Promise<void> {
-  if (isWorkspaceBusy() || !project || !copilotReady || !selectedModelId || !project.description.trim()) {
-    return;
-  }
-  mustGet<HTMLElement>("#consent-description").textContent = savedProject?.description ?? "";
-  consentDialog.showModal();
+async function requestDraft(editionId?: string): Promise<void> {
+  if (descriptionDraftDisabledReason()) return;
+  const target = editionId ?? (view.kind === "edition" ? view.id : getChatSelection().editionIds[0]);
+  if (!target || !project?.editions.some(edition => edition.id === target)) return;
+  openCanvas("edition", target);
+  if (maximizedPanel === "canvas") togglePanelMaximized("canvas");
+  setPanelCollapsed("chat", false);
+  await generateDraft();
 }
 
 async function generateDraft(): Promise<void> {
@@ -5305,36 +5724,61 @@ async function generateDraft(): Promise<void> {
   const sourceProjectId = project.id;
   const sourceDescription = savedProject?.description;
   if (!sourceDescription) {
-    throw new Error("Save the project description before you request a draft.");
+    throw new Error("Wait for the project description to save before you request a draft.");
   }
-  const comparison: DraftComparison = {
-    editionId: edition.id,
-    story: { cues: [] },
-    fingerprint: planFingerprint(edition),
-    sourceDescription
-  };
   const modelId = selectedModelId;
+  const generation = ++chatRequestGeneration;
+  let unsubscribeStream = (): void => {};
+  chatFailure = null;
+  const messageId = appendChatMessage("user", `Draft the story for “${edition.name}” from the project description.\n\nSent: project description only`, "pending", undefined, false);
+  activeChatMessageId = messageId ?? "";
   generating = true;
-  consentDialog.close();
+  chatRequestActive = true;
+  chatRequestDispatched = true;
   updateHeader();
   renderContent();
+  renderChatPanel();
   setNotice("Generating a draft from the project description…");
   try {
-    comparison.story = await window.demoCreator.generateDraft(modelId);
+    if (!messageId || !(await persistChatState())) throw new Error("The draft request was not sent because chat could not be saved. Retry saving chat, then try again.");
+    unsubscribeStream = beginChatStream([edition.id]);
+    const result = await window.demoCreator.generateDescriptionDraft(edition.id, modelId, version);
+    if (generation !== chatRequestGeneration) return;
     if (
       !project ||
       project.id !== sourceProjectId ||
-      !project.editions.some((item) => item.id === comparison.editionId)
+      !project.editions.some((item) => item.id === edition.id)
     ) {
       setNotice("The draft was not added because its project or edition is no longer open.", true);
       return;
     }
-    candidate = comparison;
+    chatCandidate = result.candidate;
+    chatRequestDetails = result.details;
+    chatBatchRequestDetails = null;
+    chatAppliedChange = null;
+    chatUndoId = null;
+    chatEditorDiffIndex = 0;
+    chatStream = null;
+    const message = chatState?.messages.find(item => item.id === messageId);
+    if (message) message.outcome = "sent";
+    appendChatMessage("assistant", result.candidate.message ||
+      `Proposed ${result.candidate.story.cues.length} cues for “${edition.name}”. Review the changes before you apply them.`, "candidate");
     setNotice("Draft ready. Compare it with the current plan before you accept it.");
+  } catch (error) {
+    if (generation !== chatRequestGeneration) return;
+    const message = chatState?.messages.find(item => item.id === messageId);
+    if (message) message.outcome = "failed";
+    const errorMessageId = appendChatMessage("assistant", error instanceof Error ? error.message : String(error), "failed");
+    if (errorMessageId) chatFailure = { messageId: errorMessageId, requestId: "", retry: () => requestDraft(edition.id) };
   } finally {
-    generating = false;
-    updateHeader();
-    renderContent();
+    unsubscribeStream();
+    if (generation === chatRequestGeneration) {
+      generating = false;
+      chatRequestActive = false;
+      activeChatMessageId = "";
+      updateHeader();
+      render();
+    }
   }
 }
 
@@ -5349,43 +5793,45 @@ async function createProject(event: SubmitEvent): Promise<void> {
   if (isWorkspaceBusy()) {
     return;
   }
-  if (!confirmDiscard()) {
+  if (!(await flushBeforeProjectSwitch())) {
     return;
   }
-  await flushChatMetadataBeforeProjectSwitch();
-  const name = mustGet<HTMLInputElement>("#new-project-name").value.trim();
-  const description = mustGet<HTMLTextAreaElement>("#new-project-description").value.trim();
-  if (!name || !description) {
-    throw new Error("Enter a project name and description.");
-  }
-  const result = await window.demoCreator.createProject({
-    schemaVersion: 1,
-    id: newId(),
-    name,
-    description,
-    references: [],
-    editions: []
+  await withProjectTransition(async () => {
+    await flushChatMetadataBeforeProjectSwitch();
+    const name = mustGet<HTMLInputElement>("#new-project-name").value.trim();
+    const description = mustGet<HTMLTextAreaElement>("#new-project-description").value.trim();
+    if (!name || !description) {
+      throw new Error("Enter a project name and description.");
+    }
+    const result = await window.demoCreator.createProject({
+      schemaVersion: 1,
+      id: newId(),
+      name,
+      description,
+      references: [],
+      editions: []
+    });
+    if (!result) {
+      return;
+    }
+    newProjectDialog.close();
+    chatState = null;
+    chatCandidate = null;
+    chatUndoId = null;
+    clearChatRequestDetails();
+    applySnapshot(result.snapshot, false, result.projectFilePath);
+    view = { kind: "project" };
+    await refreshRecentProjects();
+    const recoveryNotice = await loadChatState();
+    const metadataSaved = await persistChatState(true);
+    const notices = [
+      !metadataSaved ? "Project saved; chat and canvas state not saved." : "",
+      ...result.warnings,
+      recoveryNotice,
+      metadataSaved && result.warnings.length === 0 && !recoveryNotice ? "Project created and saved." : ""
+    ].filter(Boolean);
+    setNotice(notices.join(" "), !metadataSaved || result.warnings.length > 0);
   });
-  if (!result) {
-    return;
-  }
-  newProjectDialog.close();
-  chatState = null;
-  chatCandidate = null;
-  chatUndoId = null;
-  clearChatRequestDetails();
-  applySnapshot(result.snapshot, false, result.projectFilePath);
-  view = { kind: "project" };
-  await refreshRecentProjects();
-  const recoveryNotice = await loadChatState();
-  const metadataSaved = await persistChatState(true);
-  const notices = [
-    !metadataSaved ? "Project saved; chat and canvas state not saved." : "",
-    ...result.warnings,
-    recoveryNotice,
-    metadataSaved && result.warnings.length === 0 && !recoveryNotice ? "Project created and saved." : ""
-  ].filter(Boolean);
-  setNotice(notices.join(" "), !metadataSaved || result.warnings.length > 0);
 }
 
 async function openProject(): Promise<void> {
@@ -5402,24 +5848,38 @@ async function openProjectWith(
   if (isWorkspaceBusy()) {
     return;
   }
-  if (!confirmDiscard()) {
+  if (!(await flushBeforeProjectSwitch())) {
     return;
   }
-  await flushChatMetadataBeforeProjectSwitch();
-  const result = await open();
-  if (!result) {
-    return;
+  await withProjectTransition(async () => {
+    await flushChatMetadataBeforeProjectSwitch();
+    const result = await open();
+    if (!result) {
+      return;
+    }
+    chatState = null;
+    chatCandidate = null;
+    chatUndoId = null;
+    clearChatRequestDetails();
+    applySnapshot(result.snapshot, false, result.projectFilePath);
+    await refreshRecentProjects();
+    const recoveryNotice = await loadChatState();
+    setNotice([...result.warnings, recoveryNotice, ...(
+      result.warnings.length === 0 && !recoveryNotice ? ["Project opened."] : []
+    )].filter(Boolean).join(" "), result.warnings.length > 0);
+  });
+}
+
+async function withProjectTransition(action: () => Promise<void>): Promise<void> {
+  if (projectTransitioning) throw new Error("Wait for the project transition to finish.");
+  projectTransitioning = true;
+  lockWorkspace();
+  try { await action(); }
+  finally {
+    projectTransitioning = false;
+    updateHeader();
+    render();
   }
-  chatState = null;
-  chatCandidate = null;
-  chatUndoId = null;
-  clearChatRequestDetails();
-  applySnapshot(result.snapshot, false, result.projectFilePath);
-  await refreshRecentProjects();
-  const recoveryNotice = await loadChatState();
-  setNotice([...result.warnings, recoveryNotice, ...(
-    result.warnings.length === 0 && !recoveryNotice ? ["Project opened."] : []
-  )].filter(Boolean).join(" "), result.warnings.length > 0);
 }
 
 async function refreshRecentProjects(): Promise<RecentProjectsResult> {
@@ -5436,6 +5896,7 @@ async function refreshRecentProjects(): Promise<RecentProjectsResult> {
   if (!project) {
     renderContent();
   }
+  renderSidebar();
   return { entries: structuredClone(recentProjects), error: recentProjectsError };
 }
 
@@ -5456,6 +5917,7 @@ async function removeRecentProject(projectFilePath: string): Promise<void> {
     renderSettingsProjectPane();
   }
   renderSettingsProjectList();
+  renderSidebar();
   renderContent();
 }
 
@@ -5463,30 +5925,33 @@ async function reloadProject(): Promise<void> {
   if (isWorkspaceBusy()) {
     return;
   }
-  if (!confirmDiscard()) {
-    return;
-  }
-  await metadataSaveQueue;
-  const pendingChatState = metadataNeedsRetry && chatState
-    ? structuredClone(chatState)
-    : null;
-  const snapshot = await window.demoCreator.reloadProject();
-  chatCandidate = null;
-  chatUndoId = null;
-  clearChatRequestDetails();
-  applySnapshot(snapshot, true);
-  if (pendingChatState && project?.id === pendingChatState.projectId) {
-    const rebased = restoreChatStateAfterReload(pendingChatState, snapshot.version);
-    const metadataSaved = await persistChatState();
-    setNotice(!metadataSaved
-      ? "Project reloaded; chat and canvas state not saved. Retry metadata saving."
-      : rebased
-      ? "Project reloaded from disk. Earlier chat outcomes are historical."
-      : "Project reloaded from disk. Review any draft comparison again.", !metadataSaved);
-    return;
-  }
-  const recoveryNotice = await loadChatState();
-  setNotice(recoveryNotice || "Project reloaded from disk. Review any draft comparison again.");
+  const discardFailedEdits = projectConflict || projectAutosaveState.status === "error";
+  if (discardFailedEdits) {
+    if (!window.confirm("Reload the saved file? This replaces edits that could not be saved.")) return;
+  } else if (!(await flushBeforeProjectSwitch())) return;
+  await withProjectTransition(async () => {
+    await metadataSaveQueue;
+    const pendingChatState = metadataNeedsRetry && chatState
+      ? structuredClone(chatState)
+      : null;
+    const snapshot = await window.demoCreator.reloadProject(discardFailedEdits);
+    chatCandidate = null;
+    chatUndoId = null;
+    clearChatRequestDetails();
+    applySnapshot(snapshot, true);
+    if (pendingChatState && project?.id === pendingChatState.projectId) {
+      const rebased = restoreChatStateAfterReload(pendingChatState, snapshot.version);
+      const metadataSaved = await persistChatState();
+      setNotice(!metadataSaved
+        ? "Project reloaded; chat and canvas state not saved. Retry metadata saving."
+        : rebased
+        ? "Project reloaded from disk. Earlier chat outcomes are historical."
+        : "Project reloaded from disk. Review any draft comparison again.", !metadataSaved);
+      return;
+    }
+    const recoveryNotice = await loadChatState();
+    setNotice(recoveryNotice || "Project reloaded from disk. Review any draft comparison again.");
+  });
 }
 
 async function checkCopilot(): Promise<void> {
@@ -5507,7 +5972,7 @@ async function checkCopilot(): Promise<void> {
   try {
     const result = await window.demoCreator.checkCopilot();
     copilotReady = result.ready;
-    modelChoices = result.models;
+    modelChoices = result.models.filter(model => model.id.toLowerCase() !== "auto");
     if (!modelChoices.some((choice) => choice.id === selectedModelId)) {
       selectedModelId = modelChoices[0]?.id ?? "";
     }
@@ -5546,10 +6011,31 @@ root.addEventListener("click", (event) => {
 
 mustGet<HTMLButtonElement>("#open-project-button").addEventListener("click", () => run(openProject));
 mustGet<HTMLButtonElement>("#reload-project-button").addEventListener("click", () => run(reloadProject));
-mustGet<HTMLButtonElement>("#save-project-button").addEventListener("click", () => run(() => saveProject()));
+mustGet<HTMLButtonElement>("#retry-project-save").addEventListener("click", () => run(() => saveProject()));
 checkCopilotButton.addEventListener("click", () => run(checkCopilot));
 mustGet<HTMLButtonElement>("#chat-connection-status").addEventListener("click", () => {
   openSettings();
+});
+settingsCategory.addEventListener("click", selectCopilotSettings);
+const selectVideoSettings = () => {
+  if (blockProjectTransitionForSettings()) return;
+  selectCopilotSettings();
+  videoSettingsSelected = true;
+  settingsTitle.textContent = "Video tools";
+  settingsCategory.classList.remove("active");
+  settingsCategory.removeAttribute("aria-current");
+  applySettingsSearch();
+  void videoToolsPane.refresh();
+};
+settingsVideoCategory.addEventListener("click", selectVideoSettings);
+settingsVideoCategory.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectVideoSettings(); }
+});
+settingsCategory.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    selectCopilotSettings();
+  }
 });
 settingsSearchInput.addEventListener("input", () => {
   settingsSearchQuery = settingsSearchInput.value.trim().toLocaleLowerCase().replace(/[-_\s]+/g, " ");
@@ -5604,8 +6090,10 @@ newProjectForm.addEventListener("submit", (event) => {
   event.preventDefault();
   run(() => createProject(event));
 });
-mustGet<HTMLButtonElement>("#cancel-generation").addEventListener("click", () => consentDialog.close());
-mustGet<HTMLButtonElement>("#confirm-generation").addEventListener("click", () => run(generateDraft));
+mustGet<HTMLButtonElement>("#generate-description-draft").addEventListener("click", () => {
+  chatContextMenu.hidden = true;
+  run(requestDraft);
+});
 const chatForm = mustGet<HTMLFormElement>("#chat-form");
 chatForm.addEventListener("submit", (event) => {
   event.preventDefault();
@@ -5672,6 +6160,14 @@ chatEditionSelect.addEventListener("change", () => {
   openCanvas("edition", chatSelectedEditionId, undefined, undefined, "chat-edition");
   renderChatPanel();
 });
+function selectComposerModel(value: string): void {
+  chatModelSelect.value = value;
+  chatModelSelect.dispatchEvent(new Event("change"));
+}
+function selectComposerEffort(value: string): void {
+  chatEffortSelect.value = value;
+  chatEffortSelect.dispatchEvent(new Event("change"));
+}
 chatModelSelect.addEventListener("change", () => {
   selectedModelId = chatModelSelect.value;
   selectedReasoningEffort = "";
@@ -5684,12 +6180,22 @@ chatEffortSelect.addEventListener("change", () => {
   selectedReasoningEffort = chatEffortSelect.value;
   renderChatPanel();
 });
+mustGet<HTMLButtonElement>("#chat-references-action").addEventListener("click", () => {
+  chatContextMenu.hidden = true;
+  openCanvas("references");
+});
+mustGet<HTMLButtonElement>("#chat-mention-action").addEventListener("click", () => {
+  chatContextMenu.hidden = true;
+  chatMessageInput.focus();
+  chatMessageInput.setRangeText("@", chatMessageInput.selectionStart, chatMessageInput.selectionEnd, "end");
+  chatMessageInput.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "@" }));
+});
 chatContextButton.addEventListener("click", () => {
   chatContextMenu.hidden = !chatContextMenu.hidden;
   chatContextButton.setAttribute("aria-expanded", String(!chatContextMenu.hidden));
   if (!chatContextMenu.hidden) {
     positionChatContextMenu();
-    chatEditionSelect.querySelector<HTMLButtonElement>('[role="combobox"]')?.focus();
+    mustGet<HTMLButtonElement>("#chat-mention-action").focus();
   }
 });
 window.addEventListener("resize", () => {
@@ -5732,6 +6238,22 @@ mustGet<HTMLButtonElement>("#collapse-canvas").addEventListener("click", () =>
   setPanelCollapsed("canvas", true));
 mustGet<HTMLButtonElement>("#collapse-chat").addEventListener("click", () =>
   setPanelCollapsed("chat", true));
+document.addEventListener("focusin", (event) => {
+  const target = event.target;
+  if (!(target instanceof HTMLElement) || /^(collapse|maximize|show)-/.test(target.id)) {
+    return;
+  }
+  const panel = sidebar.contains(target) ? "projects"
+    : canvasHost.contains(target) ? "canvas"
+    : chatPanel.contains(target) ? "chat" : undefined;
+  if (panel) {
+    panelFocus.set(panel, target);
+  }
+});
+mustGet<HTMLButtonElement>("#maximize-canvas").addEventListener("click", () =>
+  togglePanelMaximized("canvas"));
+mustGet<HTMLButtonElement>("#maximize-chat").addEventListener("click", () =>
+  togglePanelMaximized("chat"));
 mustGet<HTMLButtonElement>("#show-projects").addEventListener("click", () =>
   setPanelCollapsed("projects", false));
 mustGet<HTMLButtonElement>("#show-canvas").addEventListener("click", () =>
@@ -5742,10 +6264,21 @@ canvasTabs.addEventListener("keydown", handleEditionCanvasTabKeydown);
 configurePanelSplitter(projectsSplitter, "projects");
 configurePanelSplitter(chatSplitter, "chat");
 window.addEventListener("resize", syncPanelLayout);
-mustGet<HTMLButtonElement>("#cancel-chat-save").addEventListener("click", () => {
-  chatDirtyDialog.close();
+window.demoCreator.onProjectAutosaveState(receiveAutosaveState);
+window.addEventListener("blur", () => {
+  if (project && isDirty() && !isWorkspaceBusy()) void flushProjectEdits().catch(() => updateHeader());
 });
-mustGet<HTMLButtonElement>("#save-chat-continue").addEventListener("click", () => run(continueChatAfterSave));
+document.addEventListener("keydown", event => {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+  const key = event.key.toLowerCase();
+  if (key !== "z" && key !== "y") return;
+  if (event.target instanceof Element && event.target.closest("input, textarea, [contenteditable=true], [role=textbox]")) return;
+  event.preventDefault();
+  const direction = key === "y" || event.shiftKey ? "redo" : "undo";
+  if (direction === "undo" ? projectAutosaveState.canUndo : projectAutosaveState.canRedo) {
+    run(() => changeProjectHistory(direction));
+  }
+});
 retryChatStateButton.addEventListener("click", () => run(async () => {
   if (await persistChatState()) {
     setChatStateMessage("Chat and canvas state saved.");
@@ -5759,9 +6292,6 @@ mustGet<HTMLButtonElement>("#window-maximize").addEventListener("click", () =>
   run(() => window.demoCreator.toggleMaximizeWindow()));
 mustGet<HTMLButtonElement>("#window-close").addEventListener("click", () =>
   run(() => window.demoCreator.requestWindowClose()));
-mustGet<HTMLButtonElement>("#save-and-close").addEventListener("click", () => void saveAndClose());
-mustGet<HTMLButtonElement>("#discard-and-close").addEventListener("click", () => void discardAndClose());
-mustGet<HTMLButtonElement>("#cancel-close").addEventListener("click", () => void cancelClose());
 window.demoCreator.onWindowStateChanged(({ maximized }) => updateWindowMaximized(maximized));
 window.demoCreator.onWindowCloseRequested(() => void handleWindowCloseRequest());
 void window.demoCreator.getWindowState()

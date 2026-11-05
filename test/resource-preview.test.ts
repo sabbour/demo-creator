@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import { Resvg } from "@resvg/resvg-js";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { ProjectStore } from "../src/main/project-store.js";
+import { ResourcePreviewService } from "../src/main/resource-preview.js";
+import { registerResourcePreviewIpc } from "../src/main/resource-preview-ipc.js";
+import { resourcePreviewChannels } from "../src/shared/reference-preview.js";
+import { VideoToolsStore } from "../src/main/video-tools-store.js";
+import type { VideoRunner } from "../src/main/video-context.js";
+import { makeTestDirectory, sampleProject } from "./helpers.js";
+
+const png = Buffer.from(new Resvg('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24"><rect width="32" height="24" fill="blue"/></svg>').render().asPng());
+const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+test("local image and retained thumbnail previews use verified local bytes and reject changed files or versions", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    await mkdir(path.join(directory.path, "references"));
+    const uri = `references/${randomUUID()}.png`;
+    await writeFile(path.join(directory.path, ...uri.split("/")), png);
+    const project = sampleProject();
+    const imageId = randomUUID(), linkId = randomUUID();
+    project.references = [
+      { id: imageId, kind: "screenshot", uri },
+      { id: linkId, kind: "webPage", uri: "https://example.com/guide", preview: {
+        schemaVersion: 1, sourceUrl: "https://example.com/guide", kind: "page", status: "ready", treatment: "text-only",
+        thumbnail: { uri, mimeType: "image/png", sha256: hash(png), byteLength: png.length }
+      } }
+    ];
+    const store = new ProjectStore(), created = await store.create(directory.path, project);
+    const service = new ResourcePreviewService(store, { requireReady: async () => { throw new Error("not configured"); } });
+    const image = await service.get(imageId, created.snapshot.version);
+    const link = await service.get(linkId, created.snapshot.version);
+    assert.equal(image.mode, "image"); assert.equal(link.mode, "link-thumbnail");
+    assert.equal(image.dataUrl, `data:image/png;base64,${png.toString("base64")}`);
+    assert.equal(link.dataUrl, image.dataUrl);
+    await assert.rejects(service.get(imageId, "0".repeat(64)), /project changed/);
+    await writeFile(path.join(directory.path, ...uri.split("/")), Buffer.from("changed"));
+    const failed = await service.get(linkId, created.snapshot.version);
+    assert.equal(failed.mode, "icon"); assert.equal(failed.dataUrl, undefined); assert.match(failed.notice!, /changed/);
+  } finally { await directory.cleanup(); }
+});
+
+test("video poster uses only verified configured tools, fixed bounded commands, and exact unchanged source", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    await mkdir(path.join(directory.path, "references"));
+    const source = Buffer.alloc(20); source.write("ftyp", 4);
+    const videoPath = path.join(directory.path, "references", "clip.mp4");
+    await writeFile(videoPath, source);
+    const project = sampleProject(), id = randomUUID();
+    project.references = [{ id, kind: "walkthroughVideo", uri: "references/clip.mp4" }];
+    const store = new ProjectStore(), created = await store.create(directory.path, project);
+    let runs = 0;
+    const missing = new ResourcePreviewService(store, { requireReady: async () => { throw new Error("Video tools are not Ready. Set up Video tools in Settings."); } },
+      async () => { runs++; throw new Error("must not execute"); });
+    const fallback = await missing.get(id, created.snapshot.version);
+    assert.equal(fallback.mode, "icon"); assert.match(fallback.notice!, /not Ready/); assert.equal(runs, 0);
+    const tools = path.join(directory.path, "Selected Tools"); await mkdir(tools);
+    for (const name of ["ffmpeg.exe", "ffprobe.exe"]) await writeFile(path.join(tools, name), name);
+    const settings = new VideoToolsStore(path.join(directory.path, "profile"),
+      async (executable) => Buffer.from(`${path.basename(executable, ".exe")} version fixture`));
+    assert.equal((await settings.select(path.join(tools, "ffmpeg.exe"))).state, "ready");
+    const calls: string[][] = [];
+    let mutate = false;
+    const runner: VideoRunner = async (executable, args, options) => {
+      runs++; calls.push(args);
+      assert.equal(path.dirname(executable), tools); assert.equal(options.maxBytes, 1024 * 1024);
+      assert.equal(options.timeoutMs, 20000); options.checkCancelled();
+      assert.equal(args[args.indexOf("-protocol_whitelist") + 1], "file,pipe");
+      if (executable.endsWith("ffprobe.exe")) return Buffer.from(JSON.stringify({
+        format: { duration: "1" }, streams: [{ codec_type: "video", codec_name: "h264", width: 32, height: 24, avg_frame_rate: "30/1" }]
+      }));
+      if (mutate) { const changed = Buffer.from(source); changed[19] = 1; await writeFile(videoPath, changed); }
+      return png;
+    };
+    const previews = new ResourcePreviewService(store, settings, runner);
+    const result = await previews.get(id, created.snapshot.version);
+    assert.equal(result.mode, "video-poster");
+    assert.equal(result.dataUrl, `data:image/png;base64,${png.toString("base64")}`);
+    assert.equal(result.sourceSha256, hash(source)); assert.match(result.notice!, /not a video analysis/);
+    assert.equal(calls[1]![calls[1]!.indexOf("-frames:v") + 1], "1");
+    assert.equal(calls[1]!.includes("-an"), true);
+    assert.equal(calls[1]!.at(-1), "pipe:1");
+    mutate = true;
+    const stale = await previews.get(id, created.snapshot.version);
+    assert.equal(stale.mode, "icon"); assert.equal(stale.dataUrl, undefined); assert.match(stale.notice!, /video changed/);
+    const before = runs;
+    await writeFile(path.join(tools, "ffmpeg.exe"), "changed decoder");
+    const changedTool = await previews.get(id, created.snapshot.version);
+    assert.equal(changedTool.mode, "icon"); assert.equal(runs, before);
+  } finally { await directory.cleanup(); }
+});
+
+test("preview/annotation/authenticated-read IPC checks trust first and binds every request to retained identities", async () => {
+  const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+  const id = randomUUID(), version = "a".repeat(64), revision = randomUUID(), calls: unknown[][] = [];
+  const trusted = { allowed: true };
+  registerResourcePreviewIpc((channel, handler) => handlers.set(channel, handler),
+    (event) => { if (event !== trusted) throw new Error("Untrusted"); },
+    { getOpenProjectContext: () => ({ project: { references: [{ id, kind: "webPage", uri: "https://portal.azure.com" }] } }) } as any,
+    { refreshLink: async (...args) => { calls.push(["refresh", ...args]); return {} as any; } },
+    { get: async (...args) => { calls.push(["preview", ...args]); return {} as any; } },
+    { get: async (...args) => { calls.push(["get", ...args]); return {} as any; },
+      stage: async (...args) => { calls.push(["stage", ...args]); return {} as any; },
+      review: async (...args) => { calls.push(["review", ...args]); return {} as any; } });
+  assert.equal(handlers.size, 6);
+  for (const handler of handlers.values()) assert.throws(() => handler({}, id, version), /Untrusted/);
+  assert.equal(calls.length, 0);
+  await handlers.get(resourcePreviewChannels.preview)!(trusted, id, version);
+  await handlers.get(resourcePreviewChannels.refreshLink)!(trusted, id, version);
+  await handlers.get(resourcePreviewChannels.annotationsGet)!(trusted, id, version);
+  await handlers.get(resourcePreviewChannels.annotationsStage)!(trusted, id, version, version, []);
+  await handlers.get(resourcePreviewChannels.annotationsReview)!(trusted, id, version, revision, version);
+  assert.deepEqual(calls, [["preview", id, version], ["refresh", id, version, false], ["get", id, version],
+    ["stage", id, version, version, []], ["review", id, version, revision, version]]);
+  const unsupported = handlers.get(resourcePreviewChannels.authenticatedRead)!(trusted, id) as { status: string; message: string };
+  assert.equal(unsupported.status, "unsupported"); assert.match(unsupported.message, /No sign-in page was opened/);
+  assert.throws(() => handlers.get(resourcePreviewChannels.authenticatedRead)!(trusted, randomUUID()), /saved link/);
+  assert.throws(() => handlers.get(resourcePreviewChannels.preview)!(trusted, "..\\private", version));
+  assert.throws(() => handlers.get(resourcePreviewChannels.refreshLink)!(trusted, id, version, "true"));
+});

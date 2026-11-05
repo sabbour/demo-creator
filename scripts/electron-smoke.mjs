@@ -10,6 +10,16 @@ const smokeRunId = `${process.pid}-${Date.now()}`;
 const themeOnly = process.argv.includes("--theme-only");
 const c2VisualOnly = process.argv.includes("--c2-visual-only");
 const c4LifecycleOnly = process.argv.includes("--c4-lifecycle-only");
+const autosaveOnly = process.argv.includes("--autosave-only");
+const packagedArgumentIndex = process.argv.indexOf("--packaged");
+const packagedExecutable = packagedArgumentIndex < 0
+  ? undefined
+  : process.argv[packagedArgumentIndex + 1]
+    ? path.resolve(process.argv[packagedArgumentIndex + 1])
+    : (() => { throw new Error("--packaged requires a Windows application path."); })();
+if (packagedExecutable) {
+  await access(packagedExecutable);
+}
 const workspace = path.join(root, "test", `.electron-smoke-workspace-${smokeRunId}`);
 const artifactsDirectory = path.join(root, "test", "artifacts", `smoke-${smokeRunId}`);
 if (c2VisualOnly) {
@@ -59,6 +69,27 @@ await mkdir(recentProjectBDirectory, { recursive: true });
 await mkdir(recentErrorProjectDirectory, { recursive: true });
 await mkdir(path.join(userDataDirectory, "session-data"), { recursive: true });
 await writeFile(marker, markerText, { flag: "wx" });
+if (autosaveOnly) {
+  await writeFile(c2VisualProjectPath, stringifyYaml({
+    schemaVersion: 2,
+    id: "autosave-smoke",
+    name: "Autosave close fixture",
+    description: "Isolated automatic-save fixture.",
+    references: [],
+    editionIds: ["autosave-edition"],
+    defaultEditionId: "autosave-edition",
+    revision: "autosave-fixture-revision"
+  }));
+  await mkdir(path.join(projectDirectory, "editions", "autosave-edition"), { recursive: true });
+  await writeFile(path.join(projectDirectory, "editions", "autosave-edition", "edition.yaml"), stringifyYaml({
+    schemaVersion: 2,
+    id: "autosave-edition",
+    name: "Default",
+    referenceIds: [],
+    reviewState: "draft",
+    story: { cues: [{ id: "autosave-cue", narration: "Original narration.", actions: [] }] }
+  }));
+}
 await writeFile(
   recentProjectAPath,
   stringifyYaml({
@@ -165,11 +196,14 @@ Object.assign(environment, {
   DEMO_CREATOR_SMOKE_USER_DATA: userDataDirectory,
   DEMO_CREATOR_SMOKE_C2_VISUAL_ONLY: c2VisualOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_C4_ONLY: c4LifecycleOnly ? "true" : "false",
+  DEMO_CREATOR_SMOKE_AUTOSAVE_ONLY: autosaveOnly ? "true" : "false",
   DEMO_CREATOR_SMOKE_RECENT_A: recentProjectAPath,
   DEMO_CREATOR_SMOKE_RECENT_B: recentProjectBPath,
   DEMO_CREATOR_SMOKE_RECENT_MISSING: recentMissingPath,
   DEMO_CREATOR_SMOKE_RECENT_ERROR_PROJECT_DIR: recentErrorProjectDirectory,
-  DEMO_CREATOR_SMOKE_OPEN_PROJECTS: JSON.stringify(c2VisualOnly
+  DEMO_CREATOR_SMOKE_OPEN_PROJECTS: JSON.stringify(autosaveOnly
+    ? [c2VisualProjectPath, c2VisualProjectPath, c2VisualProjectPath]
+    : c2VisualOnly
     ? [c2VisualProjectPath]
     : [
         recentProjectAPath,
@@ -179,14 +213,14 @@ Object.assign(environment, {
 });
 
 const require = createRequire(import.meta.url);
-const electronPath = require("electron");
+const electronPath = packagedExecutable ?? require("electron");
 let timedOut = false;
 let timer;
 
 try {
   const exitCode = await new Promise((resolve, reject) => {
     const child = spawn(electronPath, [
-      root,
+      ...(packagedExecutable ? [] : [root]),
       "--m1-electron-smoke",
       ...(themeOnly || c2VisualOnly ? ["--m1-electron-theme-smoke"] : [])
     ], {

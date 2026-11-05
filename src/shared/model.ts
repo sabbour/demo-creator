@@ -1,3 +1,5 @@
+import type { ImageAnnotationBinding, ReferenceLinkMetadata } from "./reference-preview.js";
+
 export const actionKinds = [
   "click",
   "type",
@@ -10,7 +12,7 @@ export const actionKinds = [
 ] as const;
 
 export type ActionKind = (typeof actionKinds)[number];
-export type ReferenceKind = "webPage" | "screenshot" | "figma" | "walkthroughVideo";
+export type ReferenceKind = "webPage" | "screenshot" | "figma" | "walkthroughVideo" | "document";
 export type ReviewState = "draft" | "reviewed";
 
 export interface PackComponentRef {
@@ -43,6 +45,11 @@ export interface DemoReference {
   uri: string;
   title?: string | undefined;
   notes?: string | undefined;
+  byteLength?: number | undefined;
+  sha256?: string | undefined;
+  formatStatus?: "not-inspected" | undefined;
+  preview?: ReferenceLinkMetadata | undefined;
+  annotations?: ImageAnnotationBinding | undefined;
 }
 
 export interface Edition {

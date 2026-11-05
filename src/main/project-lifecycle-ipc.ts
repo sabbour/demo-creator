@@ -30,6 +30,7 @@ export interface ProjectLifecycleIpcOptions {
   openProjectFile: (filePath: string) => Promise<OpenProjectResponse>;
   isProjectBusy: () => boolean;
   clearProjectTransient: () => void;
+  flushPendingProject?: () => Promise<unknown>;
 }
 
 export function registerProjectLifecycleIpcHandlers(options: ProjectLifecycleIpcOptions): void {
@@ -58,6 +59,7 @@ export function registerProjectLifecycleIpcHandlers(options: ProjectLifecycleIpc
       return null;
     }
     assertProjectIdle(options, "Wait for the current operation to finish.");
+    await options.flushPendingProject?.();
     const created = await options.projectStore.withProjectWriteLock(
       () => options.withCurrentProjectSettingsLock(async () => {
         assertProjectIdle(options, "Wait for the current operation to finish.");
@@ -106,6 +108,7 @@ export function registerProjectLifecycleIpcHandlers(options: ProjectLifecycleIpc
       throw new Error("Wait for the current operation to finish before deleting a project.");
     }
     const filePath = await resolveAuthorizedProjectPath(value, options);
+    await options.flushPendingProject?.();
     const result = await options.lifecycle.prepareDelete(filePath);
     pruneExpired(deleteConfirmations);
     if (result.kind === "ready") {
@@ -144,6 +147,7 @@ export function registerProjectLifecycleIpcHandlers(options: ProjectLifecycleIpc
         options.projectStore,
         path.join(confirmation.plan.projectDirectory, "demo.yaml")
       );
+      if (response === 0) await options.flushPendingProject?.();
       const result = await options.lifecycle.confirmDelete(confirmationId, response === 0);
       if (result.kind === "deleted" && wasActive) {
         options.clearProjectTransient();
@@ -161,6 +165,7 @@ export function registerProjectLifecycleIpcHandlers(options: ProjectLifecycleIpc
       throw new Error("Wait for the current operation to finish before migrating a project.");
     }
     const filePath = await resolveAuthorizedProjectPath(value, options);
+    await options.flushPendingProject?.();
     const result = await options.lifecycle.prepareMigration(filePath);
     pruneExpired(migrationConfirmations);
     pruneExpired(migratedProjects);
@@ -199,6 +204,7 @@ export function registerProjectLifecycleIpcHandlers(options: ProjectLifecycleIpc
         await options.lifecycle.confirmMigration(confirmationId, false);
         throw new Error("Wait for the current operation to finish before migrating a project.");
       }
+      if (response === 0) await options.flushPendingProject?.();
       const result = await options.lifecycle.confirmMigration(confirmationId, response === 0);
       if (result.kind === "migrated") {
         const catalog = await options.recentProjects.remember(

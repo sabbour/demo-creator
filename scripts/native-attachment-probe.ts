@@ -7,8 +7,10 @@ import { Resvg } from "@resvg/resvg-js";
 import { clientOptions, runtimePaths, sessionOptions } from "../src/main/copilot.js";
 
 const model = "gpt-6.1-sol";
+const docxBlobOnly = process.argv.includes("--docx-blob-only");
 const root = path.resolve("test-results");
-const oncePath = path.join(root, "native-attachment-probe-once.lock.json");
+const oncePath = path.join(root, docxBlobOnly ? "native-attachment-docx-blob-authorized-20261105.lock.json"
+  : "native-attachment-docx-video-authorized-20261105.lock.json");
 const runId = randomUUID();
 const outputDirectory = path.join(root, `native-attachment-probes-${runId}`);
 const runtimeDirectory = path.join(outputDirectory, "runtime");
@@ -297,19 +299,27 @@ async function main(): Promise<void> {
     }
   }
 
-  const { markers, fixtures } = await createFixtures();
+  const { markers, fixtures: generatedFixtures } = await createFixtures();
+  const fixtures = generatedFixtures.filter(({ key }) => key === "docx" || (!docxBlobOnly && key === "video"));
+  if (fixtures.length !== (docxBlobOnly ? 1 : 2)) throw new Error("The requested synthetic fixture set is incomplete.");
   const artifactEvidence = await Promise.all(fixtures.map(async (fixture) => ({
     key: fixture.key,
     displayName: fixture.displayName,
     source: fixture.source,
     validation: fixture.validation,
     file: await digest(fixture.filePath),
-    sdkAttachment: {
+    sdkAttachment: docxBlobOnly ? {
+      type: "blob" as const,
+      data: (await readFile(fixture.filePath)).toString("base64"),
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      displayName: fixture.displayName
+    } : {
       type: "file" as const,
       path: fixture.filePath,
       displayName: fixture.displayName
     },
-    prompt: fixture.prompt
+    prompt: fixture.prompt,
+    expectedAnswer: markers[fixture.key]
   })));
 
   const paths = runtimePaths(runtimeDirectory, runId);
@@ -356,6 +366,13 @@ async function main(): Promise<void> {
       await persistEvidence(evidencePath, evidence);
       throw new Error("The stored Copilot user sign-in was not available; no model requests were sent.");
     }
+    const models = await client.listModels();
+    (evidence.clientConfig as Record<string, unknown>).modelListCalls = 1;
+    const selectedModel = models.find(({ id }) => id === model);
+    evidence.selectedModel = selectedModel ?? null;
+    if (!selectedModel || (selectedModel.policy && selectedModel.policy.state !== "enabled")) {
+      throw new Error("gpt-6.1-sol is unavailable. No model requests were sent.");
+    }
 
     await writeFile(oncePath, `${JSON.stringify({
       runId,
@@ -396,6 +413,10 @@ async function main(): Promise<void> {
         error: null,
         comprehension: "not-assessable"
       };
+      result.sessionConfig = config;
+      const attachment = artifactEvidence.find(({ key }) => key === fixture.key)!.sdkAttachment;
+      result.request = { prompt: fixture.prompt, attachments: [attachment] };
+      result.timeoutMs = timeoutMs;
       let session;
       try {
         session = await client.createSession(config);
@@ -444,13 +465,13 @@ async function main(): Promise<void> {
 
         const response = await session.sendAndWait({
           prompt: fixture.prompt,
-          attachments: [{
-            type: "file",
-            path: fixture.filePath,
-            displayName: fixture.displayName
-          }]
+          attachments: [attachment]
         }, timeoutMs);
         const responseText = response?.data.content ?? null;
+        result.rawResponse = response ?? null;
+        result.retainedFileAfterSend = await digest(fixture.filePath);
+        result.exactExpectedAnswer = markerValue;
+        result.expectedAnswerMatches = responseText?.trim() === markerValue;
         result.transport = responseText === null ? "no assistant message returned" : "assistant response returned";
         result.responseText = responseText;
         result.userMessageEvents = userMessageEvents;

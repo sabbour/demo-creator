@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, rename, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -473,6 +473,7 @@ test("failed ownership registry writes leave Delete disabled", async () => {
         throw new Error("Injected registry write failure.");
       }
     });
+
     const created = await lifecycle.createDedicated(projectsDirectory, sampleProject());
     assert.equal(created.ownershipRegistered, false);
     assert.ok(created.warnings.some((warning) => /Delete is disabled/.test(warning)));
@@ -484,4 +485,61 @@ test("failed ownership registry writes leave Delete disabled", async () => {
   } finally {
     await testDirectory.cleanup();
   }
+});
+
+test("physical project copy retains edition bytes and original opaque DOCX bytes", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    const context = await setup(directory.path, await makeFakeTrash(directory.path));
+    const created = await context.lifecycle.createDedicated(context.projectsDirectory, sampleProject());
+    const root = path.dirname(created.projectFilePath);
+    await mkdir(path.join(root, "references"));
+    const bytes = Buffer.from("opaque DOCX with no parsing");
+    await writeFile(path.join(root, "references", "original.docx"), bytes);
+    const project = created.snapshot.project;
+    project.references.push({
+      id: "document", kind: "document", uri: "references/original.docx",
+      byteLength: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
+      formatStatus: "not-inspected", notes: "Original author resource."
+    });
+    await context.projectStore.save(project, created.snapshot.version);
+    await context.recentProjects.remember(project.name, created.projectFilePath);
+    const sourceManifest = await readFile(created.projectFilePath);
+    const sourceEdition = await readFile(path.join(root, "editions", "edition-1", "edition.yaml"));
+    const prepared = await context.lifecycle.prepareMigration(created.projectFilePath);
+    assert.equal(prepared.kind, "ready");
+    if (prepared.kind !== "ready") return;
+    assert.ok(prepared.copiedFiles.includes("editions/edition-1/edition.yaml"));
+    assert.ok(prepared.copiedFiles.includes("references/original.docx"));
+    const copied = await context.lifecycle.confirmMigration(prepared.confirmationId, true);
+    assert.equal(copied.kind, "migrated");
+    if (copied.kind !== "migrated") return;
+    assert.deepEqual(await readFile(copied.projectFilePath), sourceManifest);
+    assert.deepEqual(await readFile(path.join(copied.destinationDirectory, "editions", "edition-1", "edition.yaml")), sourceEdition);
+    assert.deepEqual(await readFile(path.join(copied.destinationDirectory, "references", "original.docx")), bytes);
+    assert.deepEqual((await new ProjectStore().open(copied.projectFilePath)).project, project);
+    const deletion = await context.lifecycle.prepareDelete(created.projectFilePath);
+    assert.equal(deletion.kind, "ready");
+    if (deletion.kind !== "ready") return;
+    assert.ok(deletion.plan.contents.some((entry) => entry.relativePath === "references/original.docx"));
+    assert.ok(deletion.plan.contents.some((entry) => entry.relativePath === "editions/edition-1/edition.yaml"));
+    await writeFile(path.join(root, "editions", "edition-1", "edition.yaml"), "external edit");
+    const result = await context.lifecycle.confirmDelete(deletion.plan.confirmationId, true);
+    assert.equal(result.kind, "failed");
+    assert.equal(await readFile(path.join(root, "editions", "edition-1", "edition.yaml"), "utf8"), "external edit");
+    assert.deepEqual(await readFile(path.join(root, "references", "original.docx")), bytes);
+  } finally { await directory.cleanup(); }
+});
+
+test("owned physical folders still refuse unrelated edition and recovery paths", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    const context = await setup(directory.path, await makeFakeTrash(directory.path));
+    const created = await context.lifecycle.createDedicated(context.projectsDirectory, sampleProject());
+    const root = path.dirname(created.projectFilePath);
+    await mkdir(path.join(root, "editions", "unindexed"));
+    const extra = await context.lifecycle.prepareDelete(created.projectFilePath);
+    assert.equal(extra.kind, "unavailable");
+    if (extra.kind === "unavailable") assert.match(extra.reason, /unindexed/);
+  } finally { await directory.cleanup(); }
 });

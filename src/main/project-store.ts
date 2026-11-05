@@ -14,8 +14,12 @@ import {
 import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import type { DemoProject, DemoReference, ReferenceKind } from "../shared/model.js";
-import { extension, isProjectReferencePath, parseProjectYaml, stringifyProjectYaml, validateProject } from "../shared/validation.js";
+import { extension, isProjectReferencePath, parseProjectYaml, referenceSchema, stringifyProjectYaml, validateProject } from "../shared/validation.js";
 import { assertMediaFile, readMedia } from "./safe-media.js";
+import { assertProjectReferenceFile, projectReferenceFiles, type ProjectReferenceFile } from "./project-reference-files.js";
+import type { LayoutMigrationPlan, LayoutMigrationResult } from "../shared/project-ipc.js";
+import { encodePhysicalProject, readProjectLayout } from "./project-layout.js";
+import { commitProjectTransaction, recoverProjectTransaction, stageProjectTransaction, withProjectDiskLock } from "./project-transaction.js";
 
 export interface ProjectSnapshot {
   project: DemoProject;
@@ -39,6 +43,10 @@ interface OpenProjectState {
   snapshot: ProjectSnapshot;
 }
 
+export type ProjectStoreChange =
+  | { kind: "opened" | "saved"; context: OpenProjectContext }
+  | { kind: "closed" };
+
 export class ExternalProjectEditError extends Error {
   constructor() {
     super("This project changed outside Demo Creator. Reload it before you save.");
@@ -49,6 +57,16 @@ export class ExternalProjectEditError extends Error {
 export class ProjectStore {
   private current: OpenProjectState | undefined;
   private saveQueue: Promise<void> = Promise.resolve();
+  private readonly changeListeners = new Set<(change: ProjectStoreChange) => void>();
+  private retainedProjects: (() => DemoProject[]) | undefined;
+  private readonly stagedReferenceFiles = new Map<string, ProjectReferenceFile[]>();
+  private layoutMigration: {
+    plan: LayoutMigrationPlan;
+    transactionId: string;
+    version: string;
+    assetsHash: string;
+    filePath: string;
+  } | undefined;
 
   constructor(
     private readonly renameFile: typeof rename = rename,
@@ -56,7 +74,7 @@ export class ProjectStore {
     private readonly copyMediaFile: typeof copyFile = copyFile
   ) {}
 
-  async create(directory: string, value: unknown): Promise<{ snapshot: ProjectSnapshot; warnings: string[] }> {
+  async create(directory: string, value: unknown, layoutVersion: 1 | 2 = 1): Promise<{ snapshot: ProjectSnapshot; warnings: string[] }> {
     let project = validateProject(value);
     if (project.editions.length === 0 && project.defaultEditionId === undefined) {
       const editionId = randomUUID();
@@ -79,6 +97,27 @@ export class ProjectStore {
       throw new Error("Choose a folder for the project.");
     }
     const filePath = path.join(canonicalDirectory, "demo.yaml");
+    if (layoutVersion === 2) {
+      return withProjectDiskLock(canonicalDirectory, async () => {
+        await recoverProjectTransaction(canonicalDirectory, () => validateLayoutFiles(canonicalDirectory), this.renameFile);
+        try {
+          await lstat(filePath);
+          throw new Error("The project file already exists.");
+        } catch (error) {
+          if (code(error) !== "ENOENT") throw error;
+        }
+        await validateProjectFiles(project, canonicalDirectory);
+        const files = encodePhysicalProject(project);
+        const transactionId = await stageProjectTransaction(canonicalDirectory, project.id, new Map(), files);
+        const warnings = await commitProjectTransaction(canonicalDirectory, transactionId,
+          () => validateLayoutFiles(canonicalDirectory), this.renameFile);
+        const layout = await readProjectLayout(canonicalDirectory);
+        const snapshot = { project: layout.project, version: layout.version };
+        this.current = { filePath, directory: canonicalDirectory, snapshot };
+        this.publishChange("opened");
+        return { snapshot: structuredClone(snapshot), warnings };
+      });
+    }
     const temporaryPath = siblingTempPath(filePath);
     const contents = Buffer.from(stringifyProjectYaml(project), "utf8");
     let linked = false;
@@ -102,6 +141,7 @@ export class ProjectStore {
     const version = hash(contents);
     const snapshot = { project: structuredClone(project), version };
     this.current = { filePath, directory: canonicalDirectory, snapshot };
+    this.publishChange("opened");
     return { snapshot: structuredClone(snapshot), warnings };
   }
 
@@ -109,18 +149,21 @@ export class ProjectStore {
     if (path.basename(filePath).toLowerCase() !== "demo.yaml") {
       throw new Error("Open a project file named demo.yaml.");
     }
-    const fileInfo = await lstat(filePath);
-    if (!fileInfo.isFile() || fileInfo.isSymbolicLink()) {
-      throw new Error("The project file must be a regular file, not a link.");
-    }
-    const canonicalFile = await realpath(filePath);
-    const directory = await realpath(path.dirname(canonicalFile));
-    const bytes = await readFile(canonicalFile);
-    const project = parseProjectYaml(bytes.toString("utf8"));
-    await validateProjectFiles(project, directory);
-    const snapshot = { project, version: hash(bytes) };
-    this.current = { filePath: canonicalFile, directory, snapshot };
-    return structuredClone(snapshot);
+    const directory = await realpath(path.dirname(filePath));
+    const canonicalFile = path.join(directory, path.basename(filePath));
+    return withProjectDiskLock(directory, async () => {
+      await recoverProjectTransaction(directory, () => validateLayoutFiles(directory), this.renameFile);
+      const fileInfo = await lstat(canonicalFile);
+      if (!fileInfo.isFile() || fileInfo.isSymbolicLink()) {
+        throw new Error("The project file must be a regular file, not a link.");
+      }
+      const layout = await readProjectLayout(directory);
+      await validateProjectFiles(layout.project, directory);
+      const snapshot = { project: layout.project, version: layout.version };
+      this.current = { filePath: canonicalFile, directory, snapshot };
+      this.publishChange("opened");
+      return structuredClone(snapshot);
+    });
   }
 
   async reload(): Promise<ProjectSnapshot> {
@@ -129,7 +172,78 @@ export class ProjectStore {
   }
 
   async save(value: unknown, expectedVersion: string): Promise<SaveResult> {
-    return this.serializeSave(async () => this.saveUnlocked(value, expectedVersion));
+    return this.serializeSave(async () => {
+      const result = await this.saveUnlocked(value, expectedVersion);
+      this.publishChange("saved");
+      return result;
+    });
+  }
+
+  onDidChange(listener: (change: ProjectStoreChange) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => this.changeListeners.delete(listener);
+  }
+
+  retainHistoryFiles(provider: () => DemoProject[]): void {
+    this.retainedProjects = provider;
+  }
+
+  getRetainedReferenceFiles(projectFilePath: string): ProjectReferenceFile[] {
+    if (!this.current || pathIdentity(this.current.filePath) !== pathIdentity(projectFilePath)) return [];
+    const files = [
+      ...(this.retainedProjects?.() ?? []).flatMap(projectReferenceFiles),
+      ...[...this.stagedReferenceFiles.values()].flat()
+    ];
+    return structuredClone([...new Map(files.map((file) =>
+      [mediaPathIdentity(this.current!.directory, file.uri), file])).values()]);
+  }
+
+  async registerStagedReferenceFiles(projectFilePath: string, value: DemoReference): Promise<void> {
+    return this.serializeSave(async () => {
+      const current = this.requireCurrent();
+      if (pathIdentity(current.filePath) !== pathIdentity(projectFilePath)) {
+        throw new Error("Staged reference files must belong to the open project.");
+      }
+      const { key, files } = stagedBinding(current.snapshot.project, value);
+      for (const file of files) {
+        const existing = [...this.stagedReferenceFiles.values()].flat().find((registered) =>
+          mediaPathIdentity(current.directory, registered.uri) === mediaPathIdentity(current.directory, file.uri));
+        if (existing && !sameReferenceFile(existing, file)) {
+          throw new Error(`Staged reference "${file.uri}" already has a different byte identity.`);
+        }
+        await assertProjectReferenceFile(await resolveMediaPath(current.directory, file.uri), file);
+      }
+      this.stagedReferenceFiles.set(key, structuredClone(files));
+    });
+  }
+
+  async retireStagedReferenceFiles(projectFilePath: string, value: DemoReference): Promise<void> {
+    return this.serializeSave(async () => {
+      const current = this.requireCurrent();
+      if (pathIdentity(current.filePath) !== pathIdentity(projectFilePath)) {
+        throw new Error("Staged reference files must belong to the open project.");
+      }
+      const { key, files } = stagedBinding(current.snapshot.project, value);
+      if (!this.stagedReferenceFiles.has(key)) {
+        throw new Error("This staged reference binding is not registered.");
+      }
+      await assertCurrentVersion(current);
+      const pinned = new Set([
+        ...[current.snapshot.project, ...(this.retainedProjects?.() ?? [])].flatMap(projectReferenceFiles),
+        ...[...this.stagedReferenceFiles].filter(([binding]) => binding !== key).flatMap(([, files]) => files)
+      ].map((file) => mediaPathIdentity(current.directory, file.uri)));
+      const removable = files.filter((file) => !pinned.has(mediaPathIdentity(current.directory, file.uri)));
+      for (const file of removable) {
+        await assertProjectReferenceFile(await resolveMediaPath(current.directory, file.uri), file);
+      }
+      for (const file of removable) {
+        await assertCurrentVersion(current);
+        const filePath = await resolveMediaPath(current.directory, file.uri);
+        await assertProjectReferenceFile(filePath, file);
+        await this.unlinkFile(filePath);
+      }
+      this.stagedReferenceFiles.delete(key);
+    });
   }
 
   withProjectWriteLock<T>(action: () => Promise<T>): Promise<T> {
@@ -166,7 +280,7 @@ export class ProjectStore {
   async preview(referenceId: string): Promise<{ mimeType: string; dataUrl: string }> {
     const current = this.requireCurrent();
     const reference = current.snapshot.project.references.find((item) => item.id === referenceId);
-    if (!reference || reference.kind === "webPage" || reference.kind === "figma") {
+    if (!reference || reference.kind === "webPage" || reference.kind === "figma" || reference.kind === "document") {
       throw new Error("This reference has no local media preview.");
     }
     const filePath = await resolveMediaPath(current.directory, reference.uri);
@@ -218,7 +332,61 @@ export class ProjectStore {
     const current = this.current;
     if (current && pathIdentity(current.filePath) === pathIdentity(projectFilePath)) {
       this.current = undefined;
+      this.publishChange("closed");
     }
+  }
+
+  async prepareLayoutMigration(expectedVersion: string): Promise<LayoutMigrationPlan> {
+    return this.serializeSave(async () => {
+      const current = this.requireCurrent();
+      return withProjectDiskLock(current.directory, async () => {
+        await recoverProjectTransaction(current.directory, () => validateLayoutFiles(current.directory), this.renameFile);
+        await this.assertCurrentVersion(expectedVersion);
+        const source = await readProjectLayout(current.directory);
+        if (source.layoutVersion !== 1) throw new Error("This project already uses physical edition folders.");
+        await validateProjectFiles(source.project, current.directory);
+        const assetsHash = await referenceBytesHash(source.project, current.directory);
+        const files = encodePhysicalProject(source.project);
+        const transactionId = await stageProjectTransaction(current.directory, source.project.id, source.files, files);
+        await this.assertCurrentVersion(expectedVersion);
+        const plan = {
+          confirmationId: randomUUID(),
+          projectName: source.project.name,
+          editionCount: source.project.editions.length,
+          expiresAt: Date.now() + 5 * 60 * 1000
+        };
+        this.layoutMigration = { plan, transactionId, version: expectedVersion, assetsHash, filePath: current.filePath };
+        return structuredClone(plan);
+      });
+    });
+  }
+
+  async confirmLayoutMigration(confirmationId: string, confirmed: boolean): Promise<LayoutMigrationResult> {
+    return this.serializeSave(async () => {
+      const migration = this.layoutMigration;
+      this.layoutMigration = undefined;
+      if (!migration || migration.plan.confirmationId !== confirmationId) throw new Error("The layout migration plan is missing.");
+      const current = this.requireCurrent();
+      if (current.filePath !== migration.filePath) throw new Error("Reopen the source project and prepare migration again.");
+      return withProjectDiskLock(current.directory, async () => {
+        if (!confirmed || migration.plan.expiresAt < Date.now()) {
+          await recoverProjectTransaction(current.directory, () => validateLayoutFiles(current.directory), this.renameFile);
+          if (confirmed) throw new Error("The layout migration plan expired. Prepare it again.");
+          return { kind: "cancelled" };
+        }
+        await this.assertCurrentVersion(migration.version);
+        await validateProjectFiles(current.snapshot.project, current.directory);
+        if (await referenceBytesHash(current.snapshot.project, current.directory) !== migration.assetsHash) {
+          throw new Error("A source reference changed after the layout migration was prepared.");
+        }
+        const warnings = await commitProjectTransaction(current.directory, migration.transactionId,
+          () => validateLayoutFiles(current.directory), this.renameFile);
+        const layout = await readProjectLayout(current.directory);
+        current.snapshot = { project: layout.project, version: layout.version };
+        this.publishChange("saved");
+        return { kind: "migrated", snapshot: structuredClone(current.snapshot), warnings };
+      });
+    });
   }
 
   private async saveUnlocked(value: unknown, expectedVersion: string): Promise<SaveResult> {
@@ -228,44 +396,47 @@ export class ProjectStore {
     }
     const project = validateProject(value);
     await validateProjectFiles(project, current.directory);
-    const lockPath = `${current.filePath}.lock`;
-    let lock;
-    try {
-      lock = await open(lockPath, "wx", 0o600);
-    } catch (error) {
-      if (code(error) === "EEXIST") {
-        throw new Error("Another save is in progress, or a previous save left a lock file. Close other editors before continuing.");
-      }
-      throw error;
-    }
-
-    const oldProject = current.snapshot.project;
-    const temporaryPath = siblingTempPath(current.filePath);
-    let saved = false;
-    try {
-      await lock.writeFile(`${process.pid}\n`, "utf8");
-      await lock.sync();
+    return withProjectDiskLock(current.directory, async () => {
+      await recoverProjectTransaction(current.directory, () => validateLayoutFiles(current.directory), this.renameFile);
       await assertCurrentVersion(current);
-
-      const contents = Buffer.from(stringifyProjectYaml(project), "utf8");
-      await writeAndValidate(temporaryPath, contents, current.directory, project);
-      await assertCurrentVersion(current);
-      await this.renameFile(temporaryPath, current.filePath);
-      saved = true;
-
-      const version = hash(contents);
-      current.snapshot = { project: structuredClone(project), version };
-      return {
-        version,
-        warnings: await removeUnusedMedia(current.directory, oldProject, project, this.unlinkFile)
-      };
-    } finally {
-      if (!saved) {
-        await rm(temporaryPath, { force: true }).catch(() => undefined);
+      const source = await readProjectLayout(current.directory);
+      if (source.layoutVersion === 2) {
+        const files = encodePhysicalProject(project);
+        const transactionId = await stageProjectTransaction(current.directory, project.id, source.files, files);
+        await assertCurrentVersion(current);
+        await validateProjectFiles(project, current.directory);
+        const warnings = await commitProjectTransaction(current.directory, transactionId,
+          () => validateLayoutFiles(current.directory), this.renameFile);
+        const installed = await readProjectLayout(current.directory);
+        current.snapshot = { project: installed.project, version: installed.version };
+        warnings.push(...await removeUnusedMedia(current.directory, source.project, project, this.unlinkFile, this.retainedProjects?.()));
+        return { version: installed.version, warnings };
       }
-      await lock.close().catch(() => undefined);
-      await unlink(lockPath).catch(() => undefined);
-    }
+
+      const oldProject = current.snapshot.project;
+      const temporaryPath = siblingTempPath(current.filePath);
+      let saved = false;
+      try {
+        await assertCurrentVersion(current);
+
+        const contents = Buffer.from(stringifyProjectYaml(project), "utf8");
+        await writeAndValidate(temporaryPath, contents, current.directory, project);
+        await assertCurrentVersion(current);
+        await this.renameFile(temporaryPath, current.filePath);
+        saved = true;
+
+        const version = hash(contents);
+        current.snapshot = { project: structuredClone(project), version };
+        return {
+          version,
+          warnings: await removeUnusedMedia(current.directory, oldProject, project, this.unlinkFile, this.retainedProjects?.())
+        };
+      } finally {
+        if (!saved) {
+          await rm(temporaryPath, { force: true }).catch(() => undefined);
+        }
+      }
+    });
   }
 
   private serializeSave<T>(action: () => Promise<T>): Promise<T> {
@@ -274,12 +445,37 @@ export class ProjectStore {
     return result;
   }
 
+  private publishChange(kind: "opened" | "saved" | "closed"): void {
+    if (kind !== "saved") this.stagedReferenceFiles.clear();
+    for (const listener of this.changeListeners) {
+      // Observers cannot turn a verified disk commit into a reported failure.
+      try {
+        listener(kind === "closed" ? { kind } : { kind, context: this.getOpenProjectContext() });
+      } catch { /* observer only */ }
+    }
+  }
+
   private requireCurrent(): { filePath: string; directory: string; snapshot: ProjectSnapshot } {
     if (!this.current) {
       throw new Error("Create or open a project first.");
     }
     return this.current;
   }
+}
+
+function stagedBinding(project: DemoProject, value: DemoReference): { key: string; files: ProjectReferenceFile[] } {
+  const reference = referenceSchema.parse(value);
+  const auxiliaryUris = new Set([
+    reference.preview?.thumbnail?.uri, reference.annotations?.recordUri, reference.annotations?.renderedUri
+  ]);
+  const files = projectReferenceFiles({ ...project, references: [reference] })
+    .filter((file) => file.uri !== reference.uri && auxiliaryUris.has(file.uri) && file.sha256 !== undefined);
+  return { key: JSON.stringify([reference.id, files]), files };
+}
+
+function sameReferenceFile(left: ProjectReferenceFile, right: ProjectReferenceFile): boolean {
+  return left.kind === right.kind && left.sha256 === right.sha256 && left.byteLength === right.byteLength &&
+    left.mimeType === right.mimeType;
 }
 
 async function writeAndValidate(
@@ -305,8 +501,13 @@ async function writeAndValidate(
 }
 
 async function assertCurrentVersion(current: OpenProjectState): Promise<void> {
-  const bytes = await readFile(current.filePath);
-  if (hash(bytes) !== current.snapshot.version) {
+  let version;
+  try {
+    version = (await readProjectLayout(current.directory)).version;
+  } catch {
+    throw new ExternalProjectEditError();
+  }
+  if (version !== current.snapshot.version) {
     throw new ExternalProjectEditError();
   }
 }
@@ -328,12 +529,8 @@ async function ensureReferencesDirectory(projectDirectory: string): Promise<stri
 }
 
 export async function validateProjectFiles(project: DemoProject, directory: string): Promise<void> {
-  for (const reference of project.references) {
-    if (reference.kind === "webPage" || reference.kind === "figma") {
-      continue;
-    }
-    const filePath = await resolveMediaPath(directory, reference.uri);
-    await assertMediaFile(filePath, reference.kind);
+  for (const file of projectReferenceFiles(project)) {
+    await assertProjectReferenceFile(await resolveMediaPath(directory, file.uri), file);
   }
 }
 
@@ -379,13 +576,15 @@ async function removeUnusedMedia(
   directory: string,
   previous: DemoProject,
   next: DemoProject,
-  unlinkFile: typeof unlink
+  unlinkFile: typeof unlink,
+  retained: DemoProject[] = []
 ): Promise<string[]> {
+  const previousFiles = projectReferenceFiles(previous);
   const stillUsed = new Set(
-    localMediaReferences(next).map((reference) => mediaPathIdentity(directory, reference.uri))
+    [next, ...retained].flatMap(projectReferenceFiles).map((reference) => mediaPathIdentity(directory, reference.uri))
   );
   const removed = new Map(
-    localMediaReferences(previous)
+    previousFiles
       .map((reference) => [mediaPathIdentity(directory, reference.uri), reference.uri] as const)
       .filter(([identity]) => !stillUsed.has(identity))
   );
@@ -393,6 +592,9 @@ async function removeUnusedMedia(
   for (const uri of removed.values()) {
     try {
       const filePath = await resolveMediaPath(directory, uri);
+      for (const file of previousFiles.filter((file) => mediaPathIdentity(directory, file.uri) === mediaPathIdentity(directory, uri))) {
+        await assertProjectReferenceFile(filePath, file);
+      }
       await unlinkFile(filePath);
     } catch (error) {
       if (code(error) !== "ENOENT") {
@@ -413,10 +615,17 @@ function pathIdentity(filePath: string): string {
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
-function localMediaReferences(project: DemoProject): DemoReference[] {
-  return project.references.filter((reference) =>
-    reference.kind === "screenshot" || reference.kind === "walkthroughVideo"
-  );
+async function validateLayoutFiles(directory: string): Promise<void> {
+  const layout = await readProjectLayout(directory);
+  await validateProjectFiles(layout.project, directory);
+}
+
+async function referenceBytesHash(project: DemoProject, directory: string): Promise<string> {
+  const assets: Array<[string, string]> = [];
+  for (const reference of projectReferenceFiles(project)) {
+    assets.push([reference.uri, hash(await readFile(await resolveMediaPath(directory, reference.uri)))]);
+  }
+  return hash(Buffer.from(JSON.stringify(assets)));
 }
 
 function siblingTempPath(filePath: string): string {

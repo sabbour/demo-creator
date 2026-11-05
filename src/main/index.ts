@@ -1,26 +1,45 @@
-import { app, BrowserWindow, dialog, ipcMain, screen, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, screen, shell } from "electron";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { CopilotService } from "./copilot.js";
+import { z } from "zod";
+import { ResourceService } from "./resource-service.js";
+import { LinkMetadataService } from "./link-metadata.js";
+import { ResourcePreviewService } from "./resource-preview.js";
+import { ImageAnnotationService } from "./image-annotations.js";
+import { registerResourcePreviewIpc } from "./resource-preview-ipc.js";
+import { configureAuthorVideoTools } from "./video-context.js";
+import { VideoToolsStore } from "./video-tools-store.js";
+import { registerVideoToolsIpc } from "./video-tools-ipc.js";
+import { resourceTransferInputs, windowsCopiedFiles } from "./resource-transfer.js";
+import type { ResourceIntakeInput } from "./resource-intake.js";
 import { ChatMetadataStore } from "./chat-metadata-store.js";
 import { registerChatBatchIpcHandlers } from "./chat-ipc.js";
 import { ChatService } from "./chat-service.js";
+import { chatStreamChannel } from "../shared/chat-stream.js";
+import { registerExternalLinks } from "./external-links.js";
 import { acceptCandidate, type DraftComparison } from "../shared/drafts.js";
 import type { Story } from "../shared/model.js";
 import type { OpenProjectResponse } from "../shared/ipc.js";
 import { ProjectStore } from "./project-store.js";
+import { ProjectAutosave } from "./project-autosave.js";
+import { flushAutosaveBeforeClose, registerProjectAutosaveIpc } from "./project-autosave-ipc.js";
+import { autosaveIpcChannels } from "../shared/autosave.js";
 import { ProjectLifecycleStore } from "./project-lifecycle-store.js";
 import { ProjectSettingsStore } from "./project-settings-store.js";
 import { registerProjectLifecycleIpcHandlers } from "./project-lifecycle-ipc.js";
+import { projectIpcChannels } from "../shared/project-ipc.js";
 import { RecentProjectsStore } from "./recent-projects-store.js";
 import { isTrustedAppWindow } from "./trusted-app-window.js";
 import { validateStory } from "../shared/validation.js";
 import {
   runElectronCloseSmoke,
+  runElectronAutosaveSuccessSmoke,
   runElectronDiscardSmoke,
   runElectronRecentErrorSmoke,
   runElectronSmoke,
+  runPackagedPhysicalReopenSmoke,
   runElectronThemeSmoke,
   createElectronSmokeDraftClientFactory
 } from "./electron-smoke.js";
@@ -28,6 +47,7 @@ import {
 const electronSmoke = process.argv.includes("--m1-electron-smoke");
 const electronThemeSmoke = process.argv.includes("--m1-electron-theme-smoke");
 const electronSmokeC4Only = electronSmoke && process.env.DEMO_CREATOR_SMOKE_C4_ONLY === "true";
+const electronAutosaveOnly = electronSmoke && process.env.DEMO_CREATOR_SMOKE_AUTOSAVE_ONLY === "true";
 const smokeProjectDirectory = electronSmoke
   ? requiredString(process.env.DEMO_CREATOR_SMOKE_PROJECT_DIR, "Smoke project folder")
   : undefined;
@@ -55,7 +75,7 @@ const smokeOpenProjectPaths = electronSmoke
   : [];
 let smokeCreatedProjectFilePath: string | undefined;
 let smokeMediaSelections = 0;
-let smokePhase: "workspace" | "close-save" | "discard" | "recent-error" = "workspace";
+let smokePhase: "workspace" | "close-save" | "autosave-success" | "discard" | "recent-error" = "workspace";
 let smokeFinished = false;
 let smokeRecentWriteFailure = false;
 let smokeFailNextTrash = electronSmokeC4Only;
@@ -63,6 +83,8 @@ let smokeCancelNextProjectOpen = false;
 let smokeDraft: Promise<Story> | undefined;
 let smokeSaveBarrier: { started: () => void; wait: Promise<void> } | null = null;
 let smokeMetadataFailureMarker: string | undefined;
+let smokeCloseResponses: number[] = [];
+const smokeClosePrompts: Array<{ reason: string; buttons: string[] }> = [];
 
 function holdNextSmokeDraft(): { resolve: (story: Story) => void; reject: (error: Error) => void } {
   let resolve!: (story: Story) => void;
@@ -162,14 +184,52 @@ const copilot = new CopilotService(
   electronSmoke ? createElectronSmokeDraftClientFactory() : undefined,
   app.isPackaged ? process.resourcesPath : undefined
 );
-const chat = new ChatService(projectStore, copilot);
+const resources = new ResourceService(projectStore, projectSettingsStore, copilot,
+  electronSmoke ? undefined : new LinkMetadataService());
+const videoTools = new VideoToolsStore(app.getPath("userData"));
+const annotations = new ImageAnnotationService(projectStore);
+registerResourcePreviewIpc(
+  (channel, handler) => ipcMain.handle(channel, handler),
+  (event) => requireTrustedAppWindow(event as Electron.IpcMainInvokeEvent),
+  projectStore, resources, new ResourcePreviewService(projectStore, videoTools), annotations
+);
+configureAuthorVideoTools(() => videoTools.requireReady());
+registerVideoToolsIpc(
+  (channel, handler) => ipcMain.handle(channel, handler),
+  (event) => requireTrustedAppWindow(event as Electron.IpcMainInvokeEvent),
+  videoTools,
+  async () => {
+    const result = await dialog.showOpenDialog({ title: "Choose FFmpeg (FFprobe must be in the same folder)",
+      properties: ["openFile"], filters: [{ name: "FFmpeg executable", extensions: ["exe"] }] });
+    return result.canceled ? null : result.filePaths[0] ?? null;
+  },
+  async (url) => { await shell.openExternal(url); }
+);
+const chat = new ChatService(projectStore, copilot, () => resources.isBusy, (event) => {
+  if (mainWindow && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send(chatStreamChannel, event);
+});
+function projectOperationBusy(): boolean { return chat.isBusy || resources.isBusy; }
+const autosave = new ProjectAutosave(projectStore, {
+  beforeSave: async () => {
+    if (projectOperationBusy()) {
+      throw Object.assign(new Error("Wait for the current project operation to finish."), { code: "EBUSY" });
+    }
+    await waitForSmokeSave();
+  },
+  onSaved: async () => {
+    chat.invalidateForProjectWrite();
+    const context = projectStore.getOpenProjectContext();
+    const catalog = await recentProjects.renameExisting(context.filePath, context.project.name);
+    return catalog.error ? ["The project was saved, but its recent-project name was not updated."] : [];
+  }
+});
 const chatMetadata = new ChatMetadataStore(app.getPath("userData"), async (source, destination) => {
   if (electronSmoke && smokeMetadataFailureMarker) {
     if (!smokeCreatedProjectFilePath) {
       throw new Error("The smoke project file path was not recorded.");
     }
-    const yaml = await readFile(smokeCreatedProjectFilePath, "utf8");
-    if (yaml.includes(smokeMetadataFailureMarker)) {
+    const savedProject = projectStore.getOpenProjectContext().project;
+    if (JSON.stringify(savedProject).includes(JSON.stringify(smokeMetadataFailureMarker).slice(1, -1))) {
       smokeMetadataFailureMarker = undefined;
       throw Object.assign(new Error("Injected metadata save failure."), { code: "EIO" });
     }
@@ -180,6 +240,44 @@ let mainWindow: BrowserWindow | null = null;
 let closing = false;
 let closeRequested = false;
 let allowCloseOnce = false;
+let quitRequested = false;
+let shutdownFlushing = false;
+
+registerProjectAutosaveIpc(ipcMain, autosave, requireTrustedAppWindow, (state) => {
+  if (mainWindow && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(autosaveIpcChannels.changed, state);
+  }
+});
+
+async function beforeGuardedProjectWrite(): Promise<void> {
+  await autosave.flush();
+  await waitForSmokeSave();
+}
+
+async function flushForClose(window: BrowserWindow | null): Promise<boolean> {
+  return flushAutosaveBeforeClose(autosave, async (reason) => {
+    const options: Electron.MessageBoxOptions = {
+      type: "warning",
+      title: "Couldn't save",
+      message: "The latest project changes could not be saved.",
+      detail: reason,
+      buttons: ["Retry", "Quit without saving", "Cancel"],
+      defaultId: 0,
+      cancelId: 2,
+      noLink: true
+    };
+    if (electronSmoke) {
+      smokeClosePrompts.push({ reason, buttons: options.buttons! });
+      const response = smokeCloseResponses.shift();
+      if (response === undefined) throw new Error("The smoke reached an unexpected failed-save close prompt.");
+      return response === 0 ? "retry" : response === 1 ? "discard" : "cancel";
+    }
+    const { response } = window && !window.isDestroyed()
+      ? await dialog.showMessageBox(window, options)
+      : await dialog.showMessageBox(options);
+    return response === 0 ? "retry" : response === 1 ? "discard" : "cancel";
+  });
+}
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -187,6 +285,10 @@ function message(error: unknown): string {
 
 function showOpenDialog(options: Electron.OpenDialogOptions): Promise<Electron.OpenDialogReturnValue> {
   if (electronSmoke) {
+    if (electronSmokeC4Only && options.title === "Add resource files") {
+      return Promise.resolve({ canceled: false, bookmarks: [], filePaths:
+        ["resource.docx", "resource.txt", "legacy.doc"].map((name) => path.join(smokeProjectDirectory!, name)) });
+    }
     if (options.title === "Open Demo Creator project" && smokeCancelNextProjectOpen) {
       smokeCancelNextProjectOpen = false;
       return Promise.resolve({ canceled: true, filePaths: [], bookmarks: [] });
@@ -202,7 +304,7 @@ function showOpenDialog(options: Electron.OpenDialogOptions): Promise<Electron.O
       : requestedProjectPath ?? smokeCreatedProjectFilePath ?? projectFilePlaceholder;
     const filePath = options.title === "Choose a folder for the new project"
       ? smokePhase === "recent-error" ? smokeRecentErrorProjectDirectory : smokeProjectDirectory
-      : options.title === "Choose reference media"
+      : options.title === "Choose reference media" || options.title === "Add resource files"
         ? ++smokeMediaSelections === 1
           ? smokeMediaPath
           : smokeExternalSvgPath
@@ -273,18 +375,21 @@ async function withCurrentProjectSettingsLock<T>(action: () => Promise<T>): Prom
 }
 
 async function openProjectFile(filePath: string): Promise<OpenProjectResponse> {
-  if (chat.isBusy) {
+  if (projectOperationBusy()) {
     throw new Error("Wait for the current chat request to finish.");
   }
+  await autosave.flush();
   const snapshot = await projectStore.withProjectWriteLock(
     () => withCurrentProjectSettingsLock(async () => {
-      if (chat.isBusy) {
+      if (projectOperationBusy()) {
         throw new Error("Wait for the current chat request to finish.");
       }
       return projectStore.open(filePath);
     })
   );
   chat.clearTransient();
+  resources.clear();
+  annotations.clear();
   const context = projectStore.getOpenProjectContext();
   return {
     snapshot,
@@ -352,6 +457,8 @@ function createWindow(): void {
     closeRequested = false;
     allowCloseOnce = false;
     chat.clearTransient();
+    resources.clear();
+    annotations.clear();
     if (mainWindow === window) {
       mainWindow = null;
     }
@@ -372,6 +479,18 @@ function createWindow(): void {
             console.error("[electron-smoke] focused theme check failed:", error);
             app.exit(1);
           });
+      } else if (electronAutosaveOnly && smokePhase === "workspace") {
+        void runElectronCloseSmoke(
+          window, smokeProjectDirectory, holdNextSmokeSave,
+          (responses) => { smokeCloseResponses = responses; },
+          () => smokeClosePrompts
+        ).then(() => {
+          smokePhase = "autosave-success";
+          createWindow();
+        }).catch((error: unknown) => {
+          console.error("[electron-smoke] autosave close checks failed:", error);
+          app.exit(1);
+        });
       } else if (smokePhase === "workspace") {
         void runElectronSmoke(
           window,
@@ -397,26 +516,52 @@ function createWindow(): void {
               app.quit();
               return;
             }
-            smokePhase = "close-save";
-            createWindow();
+            return runPackagedPhysicalReopenSmoke(path.dirname(smokeProjectDirectory!))
+              .then(() => {
+                smokePhase = "close-save";
+                createWindow();
+              });
           })
           .catch((error: unknown) => {
             console.error("[electron-smoke] failed:", error);
             app.exit(1);
           });
       } else if (smokePhase === "close-save") {
-        void runElectronCloseSmoke(window, smokeProjectDirectory, holdNextSmokeSave)
+        void runElectronCloseSmoke(
+          window, smokeProjectDirectory, holdNextSmokeSave,
+          (responses) => { smokeCloseResponses = responses; },
+          () => smokeClosePrompts
+        )
           .then(() => {
-            smokePhase = "discard";
+            smokePhase = "autosave-success";
             createWindow();
           })
           .catch((error: unknown) => {
             console.error("[electron-smoke] save/cancel close flow failed:", message(error));
             app.exit(1);
           });
-      } else if (smokePhase === "discard") {
-        void runElectronDiscardSmoke(window, smokeProjectDirectory)
+      } else if (smokePhase === "autosave-success") {
+        void runElectronAutosaveSuccessSmoke(window, smokeProjectDirectory, () => smokeClosePrompts.length)
           .then(() => {
+            smokePhase = "discard";
+            createWindow();
+          })
+          .catch((error: unknown) => {
+            console.error("[electron-smoke] successful autosave close failed:", error);
+            app.exit(1);
+          });
+      } else if (smokePhase === "discard") {
+        void runElectronDiscardSmoke(
+          window, smokeProjectDirectory,
+          (responses) => { smokeCloseResponses = responses; },
+          () => smokeClosePrompts
+        )
+          .then(() => {
+            if (electronAutosaveOnly) {
+              smokeFinished = true;
+              app.quit();
+              return;
+            }
             smokePhase = "recent-error";
             return writeFile(
               path.join(smokeUserDataDirectory!, "recent-projects.json"),
@@ -424,6 +569,7 @@ function createWindow(): void {
             );
           })
           .then(() => {
+            if (electronAutosaveOnly) return;
             recentProjects = new RecentProjectsStore(smokeUserDataDirectory!);
             createWindow();
           })
@@ -483,16 +629,23 @@ ipcMain.handle("window:close-response", async (event, allowClose: unknown) => {
     return;
   }
   if (allowClose) {
+    if (!await flushForClose(window)) {
+      closeRequested = false;
+      quitRequested = false;
+      return;
+    }
     await projectStore.withProjectWriteLock(
       () => withCurrentProjectSettingsLock(async () => {
         closeRequested = false;
         allowCloseOnce = true;
         window.close();
+        if (quitRequested) app.quit();
       })
     );
     return;
   }
   closeRequested = false;
+  quitRequested = false;
 });
 
 registerProjectLifecycleIpcHandlers({
@@ -518,10 +671,13 @@ registerProjectLifecycleIpcHandlers({
     return result.canceled ? null : result.filePaths[0] ?? null;
   },
   withCurrentProjectSettingsLock,
+  flushPendingProject: () => autosave.flush(),
   openProjectFile,
-  isProjectBusy: () => chat.isBusy,
+  isProjectBusy: projectOperationBusy,
   clearProjectTransient: () => {
     chat.clearTransient();
+    resources.clear();
+    annotations.clear();
     if (electronSmoke && smokePhase === "workspace" && projectStore.hasOpenProject()) {
       smokeCreatedProjectFilePath = projectStore.getOpenProjectContext().filePath;
     }
@@ -529,7 +685,7 @@ registerProjectLifecycleIpcHandlers({
 });
 
 ipcMain.handle("project:open", async () => {
-  if (chat.isBusy) {
+  if (projectOperationBusy()) {
     throw new Error("Wait for the current chat request to finish.");
   }
   const result = await showOpenDialog({
@@ -562,33 +718,39 @@ ipcMain.handle("recent:remove", async (event, filePath: unknown) => {
   return recentProjects.remove(requiredString(filePath, "Project file path"));
 });
 
-ipcMain.handle("project:reload", async () => {
-  if (chat.isBusy) {
+ipcMain.handle("project:reload", async (event, discardUnsaved: unknown) => {
+  requireTrustedAppWindow(event);
+  if (discardUnsaved !== undefined && typeof discardUnsaved !== "boolean") {
+    throw new Error("Choose whether to discard the unsaved draft before reloading.");
+  }
+  if (projectOperationBusy()) {
     throw new Error("Wait for the current chat request to finish.");
+  }
+  if (discardUnsaved === true) {
+    await autosave.discardAfterCurrentSave();
+  } else {
+    await autosave.flush();
   }
   const snapshot = await projectStore.withProjectWriteLock(
     () => withCurrentProjectSettingsLock(() => projectStore.reload())
   );
   chat.clearTransient();
+  resources.clear();
+  annotations.clear();
   return snapshot;
 });
 
-ipcMain.handle("project:save", async (_event, project: unknown, expectedVersion: unknown) => {
-  await waitForSmokeSave();
-  if (chat.isBusy) {
+ipcMain.handle("project:save", async (event, project: unknown, expectedVersion: unknown) => {
+  requireTrustedAppWindow(event);
+  if (projectOperationBusy()) {
     throw new Error("Wait for the current chat request to finish.");
   }
   const version = requiredString(expectedVersion, "Project version");
-  const saved = await projectStore.save(project, version);
-  chat.invalidateForProjectWrite();
-  const context = projectStore.getOpenProjectContext();
-  const catalog = await recentProjects.renameExisting(context.filePath, context.project.name);
+  autosave.queue(project, version);
+  const saved = await autosave.flush();
   return {
-    ...saved,
-    warnings: [
-      ...saved.warnings,
-      ...(catalog.error ? ["The project was saved, but its recent-project name was not updated."] : [])
-    ]
+    version: saved.snapshot!.version,
+    warnings: saved.warnings
   };
 });
 
@@ -601,10 +763,10 @@ ipcMain.handle(
     if (acceptance.kind === "stale") {
       return acceptance;
     }
-    if (chat.isBusy) {
+    if (projectOperationBusy()) {
       throw new Error("Wait for the current chat request to finish.");
     }
-    await waitForSmokeSave();
+    await beforeGuardedProjectWrite();
     const result = await projectStore.save(acceptance.project, version);
     chat.invalidateForProjectWrite();
     return {
@@ -616,6 +778,7 @@ ipcMain.handle(
 );
 
 ipcMain.handle("reference:import", async (_event, kind: unknown) => {
+  if (projectOperationBusy()) throw new Error("Wait for the current project operation to finish.");
   if (kind !== "screenshot" && kind !== "walkthroughVideo") {
     throw new Error("Choose a supported media type.");
   }
@@ -636,6 +799,81 @@ ipcMain.handle("reference:import", async (_event, kind: unknown) => {
   return projectStore.importMedia(kind, result.filePaths[0]);
 });
 
+ipcMain.handle("resource:acquire", async (event, expectedVersion: unknown, transfer: unknown, source: unknown) => {
+  requireTrustedAppWindow(event);
+  if (projectOperationBusy()) throw new Error("Wait for the current project operation to finish.");
+  const version = requiredString(expectedVersion, "Project version");
+  const initial = projectStore.getOpenProjectContext();
+  await projectStore.assertCurrentVersion(version);
+  let inputs: ResourceIntakeInput[];
+  if (source === "files") {
+    const result = await showOpenDialog({ title: "Add resource files", properties: ["openFile", "multiSelections"],
+      filters: [{ name: "Supported resources", extensions: ["png", "jpg", "jpeg", "webp", "svg", "mp4", "webm", "md", "markdown", "txt", "docx"] }] });
+    inputs = result.canceled ? [] : result.filePaths.map((filePath) => ({ type: "file", path: filePath }));
+  } else if (source === "paste") {
+    const paths = windowsCopiedFiles(clipboard.readBuffer("CF_HDROP"));
+    if (paths.length) inputs = resourceTransferInputs({ paths });
+    else {
+      const image = clipboard.readImage();
+      inputs = !image.isEmpty() ? [{ type: "image", bytes: image.toPNG() }]
+        : resourceTransferInputs({ text: clipboard.readText() });
+    }
+  } else {
+    const value = z.object({ paths: z.array(z.string().min(1)).optional(),
+      text: z.string().optional(), uriList: z.boolean().optional() }).strict().parse(transfer);
+    inputs = resourceTransferInputs({
+      ...(value.paths ? { paths: value.paths } : {}),
+      ...(value.text !== undefined ? { text: value.text } : {}),
+      ...(value.uriList !== undefined ? { uriList: value.uriList } : {})
+    });
+  }
+  if (projectStore.getOpenProjectContext().filePath !== initial.filePath || projectOperationBusy()) {
+    throw new Error("The project changed before intake. Add the resources again.");
+  }
+  return resources.acquire(version, inputs);
+});
+
+ipcMain.handle("resource:enrich", async (event, batchId: unknown, modelId: unknown, retry: unknown) => {
+  const window = requireTrustedAppWindow(event);
+  if (chat.isBusy) throw new Error("Wait for the current chat request to finish.");
+  let confirmed = false;
+  if (retry === true) {
+    const context = projectStore.getOpenProjectContext();
+    const setting = await projectSettingsStore.load(context.filePath);
+    if (!setting.autoEnrichResources || setting.suspendAutomaticEnrichment) {
+      const choice = await dialog.showMessageBox(window, { type: "question", buttons: ["Send once", "Cancel"],
+        defaultId: 1, cancelId: 1, message: "Generate resource titles and descriptions once?",
+        detail: `Send this imported batch to ${requiredString(modelId, "Model")}. URLs are not fetched. DOCX and video use metadata only. Automatic enrichment stays OFF.` });
+      if (choice.response !== 0) return { details: null, fields: [], notice: "Enrichment cancelled. No request was sent." };
+      confirmed = true;
+    }
+  }
+  if (typeof modelId !== "string") throw new Error("Choose a model for resource enrichment.");
+  return resources.enrich(requiredString(batchId, "Resource batch"), modelId, retry === true, confirmed);
+});
+
+ipcMain.handle("resource:cancel", async (event) => {
+  requireTrustedAppWindow(event);
+  await resources.cancel();
+});
+
+ipcMain.handle(projectIpcChannels.layoutMigrationPrepare, async (event, expectedVersion: unknown) => {
+  requireTrustedAppWindow(event);
+  if (projectOperationBusy()) throw new Error("Wait for the current project operation to finish.");
+  await autosave.flush();
+  return projectStore.prepareLayoutMigration(requiredString(expectedVersion, "Project version"));
+});
+
+ipcMain.handle(projectIpcChannels.layoutMigrationConfirm, async (event, confirmationId: unknown, confirmed: unknown) => {
+  requireTrustedAppWindow(event);
+  if (projectOperationBusy()) throw new Error("Wait for the current project operation to finish.");
+  if (typeof confirmed !== "boolean") throw new Error("Confirm or cancel the layout migration.");
+  await autosave.flush();
+  const result = await projectStore.confirmLayoutMigration(requiredString(confirmationId, "Migration confirmation"), confirmed);
+  if (result.kind === "migrated") { chat.clearTransient(); resources.clear(); annotations.clear(); }
+  return result;
+});
+
 ipcMain.handle("reference:preview", async (_event, referenceId: unknown) => {
   return projectStore.preview(requiredString(referenceId, "Reference ID"));
 });
@@ -645,11 +883,15 @@ ipcMain.handle("reference:open", async (_event, referenceId: unknown) => {
   await shell.openExternal(url);
 });
 
+registerExternalLinks(ipcMain, requireTrustedAppWindow, (url) => shell.openExternal(url));
+
 ipcMain.handle("copilot:check", async () => {
+  if (projectOperationBusy()) throw new Error("Wait for the current project operation to finish.");
   return copilot.check();
 });
 
 ipcMain.handle("copilot:generate", async (_event, modelId: unknown) => {
+  if (resources.isBusy) throw new Error("Wait for resource enrichment to finish.");
   if (electronSmoke) {
     requiredString(modelId, "Model");
     const pending = smokeDraft;
@@ -668,6 +910,12 @@ ipcMain.handle("chat-state:load", (event) => {
   return chatMetadata.load(projectStore.getOpenProjectContext());
 });
 
+ipcMain.handle("copilot:generate-description-draft", async (event, editionId: unknown, modelId: unknown, expectedVersion: unknown) => {
+  requireTrustedAppWindow(event);
+  if (projectOperationBusy()) throw new Error("Wait for the current project operation to finish.");
+  return chat.generateDescriptionDraft(editionId, modelId, expectedVersion);
+});
+
 ipcMain.handle("chat-state:save", async (event, state: unknown) => {
   requireTrustedAppWindow(event);
   const context = projectStore.getOpenProjectContext();
@@ -681,6 +929,7 @@ ipcMain.handle(
   "chat:send-message",
   async (event, messageText: unknown, editionId: unknown, modelId: unknown, reasoningEffort: unknown) => {
   requireTrustedAppWindow(event);
+  if (resources.isBusy) throw new Error("Wait for resource enrichment to finish.");
   return chat.sendMessage(messageText, editionId, modelId, reasoningEffort);
 });
 
@@ -709,17 +958,17 @@ ipcMain.handle("chat:candidate-discard", (event, candidateId: unknown) => {
 
 ipcMain.handle("chat:candidate-apply", async (event, candidateId: unknown, approvalId: unknown) => {
   requireTrustedAppWindow(event);
-  await waitForSmokeSave();
+  await beforeGuardedProjectWrite();
   return chat.applyCandidate(candidateId, approvalId);
 });
 
 ipcMain.handle("chat:undo", async (event, undoId: unknown) => {
   requireTrustedAppWindow(event);
-  await waitForSmokeSave();
+  await beforeGuardedProjectWrite();
   return chat.undoChange(undoId);
 });
 
-registerChatBatchIpcHandlers(ipcMain, chat, requireTrustedAppWindow, waitForSmokeSave);
+registerChatBatchIpcHandlers(ipcMain, chat, requireTrustedAppWindow, beforeGuardedProjectWrite);
 
 if (hasSingleInstanceLock) {
   app.on("second-instance", () => {
@@ -743,10 +992,21 @@ if (hasSingleInstanceLock) {
       return;
     }
     event.preventDefault();
-    closing = true;
-    void copilot.stop()
-      .catch((error: unknown) => console.error("Copilot cleanup failed during shutdown:", error))
-      .finally(() => app.quit());
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      quitRequested = true;
+      mainWindow.close();
+      return;
+    }
+    if (quitRequested && closeRequested) return;
+    if (shutdownFlushing) return;
+    shutdownFlushing = true;
+    void flushForClose(null).then(async (canClose) => {
+      if (!canClose) { quitRequested = false; return; }
+      closing = true;
+      await copilot.stop().catch((error: unknown) => console.error("Copilot cleanup failed during shutdown:", error));
+      app.quit();
+    }).catch((error: unknown) => console.error("Could not flush the project during shutdown:", error))
+      .finally(() => { shutdownFlushing = false; });
   });
   app.on("window-all-closed", () => {
     if (electronSmoke && !smokeFinished) {

@@ -1,6 +1,8 @@
 import { isAlias, isMap, isScalar, isSeq, parseAllDocuments, stringify } from "yaml";
 import { z } from "zod";
 import { actionKinds, type DemoProject, type Edition, type Story } from "./model.js";
+import { a2uiChatMessagesSchema } from "./a2ui.js";
+import { imageAnnotationBindingSchema, referenceLinkMetadataSchema } from "./reference-preview.js";
 
 const nonBlankString = z.string().min(1).refine((value) => value.trim().length > 0);
 const idSchema = nonBlankString;
@@ -43,35 +45,58 @@ export const generatedStorySchema = storySchema.extend({
 }).strict();
 
 export const generatedChatResponseSchema = z.object({
+  message: z.string().max(16_000),
   story: generatedStorySchema,
-  a2uiMessages: z.array(z.unknown())
+  a2uiMessages: z.array(z.string()).max(32)
 }).strict();
 
 const generatedChatResponseEnvelopeSchema = z.object({
+  message: z.string().max(16_000),
   story: z.unknown(),
   a2uiMessages: z.unknown().optional()
 }).strict();
 
 export interface GeneratedChatResponse {
+  message: string;
   story: Story;
   a2uiMessages: unknown;
 }
 
 export function normalizeGeneratedChatResponse(value: unknown): GeneratedChatResponse {
   const response = generatedChatResponseEnvelopeSchema.parse(value);
+  let messages: unknown = response.a2uiMessages;
+  if (Array.isArray(messages) && messages.every((message) => typeof message === "string")) {
+    try {
+      messages = messages.map((message: string) => JSON.parse(message) as unknown);
+    } catch {
+      messages = undefined;
+    }
+  }
+  const parsedMessages = a2uiChatMessagesSchema.safeParse(messages);
   return {
+    message: response.message,
     story: normalizeGeneratedStory(response.story),
-    a2uiMessages: response.a2uiMessages
+    a2uiMessages: parsedMessages.success ? parsedMessages.data : undefined
   };
 }
 
-const referenceSchema = z.object({
+export const referenceSchema = z.object({
   id: idSchema,
-  kind: z.enum(["webPage", "screenshot", "figma", "walkthroughVideo"]),
+  kind: z.enum(["webPage", "screenshot", "figma", "walkthroughVideo", "document"]),
   uri: nonBlankString,
   title: z.string().optional(),
-  notes: z.string().optional()
+  notes: z.string().optional(),
+  byteLength: z.number().int().nonnegative().optional(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  formatStatus: z.literal("not-inspected").optional(),
+  preview: referenceLinkMetadataSchema.optional(),
+  annotations: imageAnnotationBindingSchema.optional()
 }).strict().superRefine((reference, context) => {
+  if (reference.kind === "document" &&
+      (reference.byteLength === undefined || reference.sha256 === undefined ||
+       reference.formatStatus !== "not-inspected")) {
+    context.addIssue({ code: "custom", message: "A document needs its byte length, SHA-256, and inspection status." });
+  }
   if (reference.kind === "webPage" || reference.kind === "figma") {
     try {
       const url = new URL(reference.uri);
@@ -87,7 +112,7 @@ const referenceSchema = z.object({
   const fileExtension = extension(reference.uri);
   const allowed = reference.kind === "screenshot"
     ? [".png", ".jpg", ".jpeg", ".webp", ".svg"]
-    : [".mp4", ".webm"];
+    : reference.kind === "document" ? [".docx", ".md", ".markdown", ".txt"] : [".mp4", ".webm"];
 
   if (!isProjectReferencePath(reference.uri)) {
     context.addIssue({
@@ -104,7 +129,7 @@ const referenceSchema = z.object({
   }
 });
 
-const editionSchema = z.object({
+export const editionSchema = z.object({
   schemaVersion: z.literal(1),
   id: idSchema,
   name: nonBlankString,
@@ -233,6 +258,10 @@ export function validateReviewedPlan(edition: Edition): void {
 }
 
 export function parseProjectYaml(source: string): DemoProject {
+  return validateProject(parsePlainYaml(source));
+}
+
+export function parsePlainYaml(source: string): unknown {
   let documents;
   try {
     documents = parseAllDocuments(source, {
@@ -266,7 +295,7 @@ export function parseProjectYaml(source: string): DemoProject {
   } catch (error) {
     throw new Error(`Could not read YAML data: ${errorMessage(error)}`);
   }
-  return validateProject(data);
+  return data;
 }
 
 export function stringifyProjectYaml(project: DemoProject): string {

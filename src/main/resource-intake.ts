@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants, createReadStream } from "node:fs";
-import { copyFile, lstat, mkdir, realpath, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isProjectReferencePath } from "../shared/validation.js";
-import { assertMediaFile, readMedia } from "./safe-media.js";
+import { assertDocumentFile, readDocument, assertMediaFile, readMedia } from "./safe-media.js";
 
 export type ResourceIntakeInput =
   | { type: "file"; path: string }
+  | { type: "image"; bytes: Buffer; mimeType?: "image/png" | "image/jpeg" | "image/webp" }
   | { type: "url"; value: string };
 
 export type ResourceIntakeSuccess =
@@ -29,7 +30,8 @@ export type ResourceIntakeSuccess =
       byteLength: number;
       sha256: string;
       formatStatus: "not-inspected";
-      content: { status: "unsupported"; reason: "DOCX input is not verified for the selected model" };
+      content: { status: "unsupported"; reason: "DOCX input is not verified for the selected model" }
+        | { status: "not-supplied"; reason: "model supply is outside intake" };
     }
   | {
       inputIndex: number;
@@ -58,7 +60,7 @@ export async function intakeResources(
   const result: ResourceIntakeResult = { successes: [], failures: [] };
   for (const [inputIndex, input] of inputs.entries()) {
     try {
-      result.successes.push(input.type === "file"
+      result.successes.push(input.type === "image" ? await intakeImage(projectDirectory, input.bytes, inputIndex, input.mimeType) : input.type === "file"
         ? await intakeFile(projectDirectory, input, inputIndex)
         : intakeUrl(input, inputIndex));
     } catch (error) {
@@ -71,6 +73,23 @@ export async function intakeResources(
     }
   }
   return result;
+}
+
+async function intakeImage(projectDirectory: string, bytes: Buffer, inputIndex: number,
+  mimeType: "image/png" | "image/jpeg" | "image/webp" = "image/png"): Promise<ResourceIntakeSuccess> {
+  const directory = await ensureReferencesDirectory(projectDirectory);
+  const extension = mimeType === "image/jpeg" ? "jpg" : mimeType === "image/webp" ? "webp" : "png";
+  const destination = path.join(directory, `${randomUUID()}.${extension}`);
+  try {
+    await writeFile(destination, bytes, { flag: "wx" });
+    await assertMediaFile(destination, "screenshot");
+  } catch (error) {
+    await rm(destination, { force: true }).catch(() => undefined);
+    throw error;
+  }
+  return { inputIndex, type: "file", kind: "screenshot",
+    uri: `references/${path.basename(destination)}`, displayName: "Clipboard image",
+    content: { status: "not-supplied", reason: "model supply is outside intake" } };
 }
 
 function intakeUrl(input: Extract<ResourceIntakeInput, { type: "url" }>, inputIndex: number): ResourceIntakeSuccess {
@@ -105,10 +124,16 @@ async function intakeFile(
   if (fileExtension === ".doc") {
     throw new Error("Word .doc files are not supported. Use a .docx file.");
   }
-  if (fileExtension === ".docx") {
+  if ([".docx", ".md", ".markdown", ".txt"].includes(fileExtension)) {
+    await assertDocumentFile(input.path);
+    const sourceDigest = await digestFile(input.path);
     const retained = await retainSourceFile(projectDirectory, input.path, fileExtension);
     try {
+      await readDocument(retained.destination);
       const { byteLength, sha256 } = await digestFile(retained.destination);
+      if (sourceDigest.byteLength !== byteLength || sourceDigest.sha256 !== sha256) {
+        throw new Error("The document changed while it was copied. Add it again.");
+      }
       return {
         inputIndex,
         type: "file",
@@ -118,7 +143,9 @@ async function intakeFile(
         byteLength,
         sha256,
         formatStatus: "not-inspected",
-        content: { status: "unsupported", reason: "DOCX input is not verified for the selected model" }
+        content: fileExtension === ".docx"
+          ? { status: "unsupported", reason: "DOCX input is not verified for the selected model" }
+          : { status: "not-supplied", reason: "model supply is outside intake" }
       };
     } catch (error) {
       await rm(retained.destination, { force: true }).catch(() => undefined);
