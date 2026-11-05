@@ -1,0 +1,597 @@
+import { z } from "zod";
+import type { A2UIChatAction, A2UIChatSurface } from "./a2ui.js";
+import type { DemoProject, Story } from "./model.js";
+import { normalizeGeneratedStory, storySchema, validateStory } from "./validation.js";
+
+export const chatRoles = ["user", "assistant"] as const;
+export const chatOutcomes = [
+  "pending",
+  "sent",
+  "not-sent",
+  "candidate",
+  "applied",
+  "discarded",
+  "undone",
+  "failed",
+  "interrupted",
+  "historical"
+] as const;
+export const chatCardKinds = ["suggestion", "choice", "send-consent", "candidate-diff", "deep-link"] as const;
+export const canvasTypes = ["project", "references", "edition"] as const;
+
+const nonBlank = z.string().min(1).refine((value) => value.trim().length > 0);
+
+export interface ChatHistoryEntry {
+  id: string;
+  role: (typeof chatRoles)[number];
+  text: string;
+  createdAt: string;
+  outcome: (typeof chatOutcomes)[number];
+  cardKind?: (typeof chatCardKinds)[number] | undefined;
+}
+
+export interface CanvasContext {
+  instanceId: string;
+  type: (typeof canvasTypes)[number];
+  projectId: string;
+  editionId?: string | undefined;
+  selectedCueId?: string | undefined;
+  selectedActionId?: string | undefined;
+}
+
+export interface ChatUiState {
+  schemaVersion: 1;
+  projectId: string;
+  projectVersion: string;
+  messages: ChatHistoryEntry[];
+  canvases: CanvasContext[];
+  activeCanvasInstanceId: string | null;
+  selectedEditionId: string | null;
+}
+
+export interface ChatRequestPreview {
+  requestId: string;
+  consentId: string;
+  projectId: string;
+  editionId: string;
+  editionName: string;
+  projectVersion: string;
+  modelId: string;
+  prompt: string;
+  instructions: string;
+  responseSchema: Record<string, unknown>;
+  reasoningEffort?: string;
+  contextWindowTokens?: number;
+}
+
+export type ChatRequestDetails = Omit<ChatRequestPreview, "consentId">;
+
+export interface ChatSendResult {
+  candidate: ChatCandidate;
+  details: ChatRequestDetails;
+}
+
+export interface ChatCandidate {
+  candidateId: string;
+  applyApprovalId: string;
+  requestId: string;
+  projectId: string;
+  editionId: string;
+  projectVersion: string;
+  story: Story;
+  diff: StoryDiffEntry[];
+  a2uiSurface?: A2UIChatSurface;
+  a2uiUnavailable?: boolean;
+}
+
+export interface ChatA2UIActionAuthorization {
+  action: A2UIChatAction;
+  projectId: string;
+  editionId: string;
+}
+
+export interface ChatApplyResult {
+  snapshot: { project: DemoProject; version: string };
+  warnings: string[];
+  undoId: string;
+}
+
+export interface ChatUndoResult {
+  snapshot: { project: DemoProject; version: string };
+  warnings: string[];
+}
+
+export type ChatReferenceRepresentation =
+  | { type: "text"; content: string }
+  | { type: "url"; url: string }
+  | { type: "attachment"; mimeType: string; sha256: string };
+
+export interface ChatReferenceContext {
+  referenceId: string;
+  representation: ChatReferenceRepresentation;
+}
+
+export interface ChatBatchPromptPayload {
+  message: string;
+  editions: Array<{ editionId: string; story: Story }>;
+  references?: ChatReferenceContext[];
+}
+
+export interface ChatBatchRequestTarget {
+  editionId: string;
+  editionName: string;
+  story: Story;
+}
+
+export interface ChatBatchRequestPreview {
+  requestId: string;
+  consentId: string;
+  projectId: string;
+  projectVersion: string;
+  modelId: string;
+  message: string;
+  editions: ChatBatchRequestTarget[];
+  references?: ChatReferenceContext[];
+  prompt: string;
+  instructions: string;
+  responseSchema: Record<string, unknown>;
+  reasoningEffort?: string;
+  contextWindowTokens?: number;
+}
+
+export type ChatBatchRequestDetails = Omit<ChatBatchRequestPreview, "consentId">;
+
+export interface ChatBatchCandidateEdition {
+  editionId: string;
+  editionName: string;
+  story: Story;
+  diff: StoryDiffEntry[];
+}
+
+export interface ChatBatchCandidate {
+  candidateId: string;
+  applyApprovalId: string;
+  requestId: string;
+  projectId: string;
+  projectVersion: string;
+  editions: ChatBatchCandidateEdition[];
+}
+
+export interface ChatBatchSendResult {
+  candidate: ChatBatchCandidate;
+  details: ChatBatchRequestDetails;
+}
+
+const referenceRepresentationSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("text"), content: z.string().min(1) }).strict(),
+  z.object({
+    type: z.literal("url"),
+    url: nonBlank.refine(isHttpUrl, "Reference URLs must use HTTP or HTTPS.")
+  }).strict(),
+  z.object({
+    type: z.literal("attachment"),
+    mimeType: nonBlank,
+    sha256: z.string().regex(/^[a-f0-9]{64}$/)
+  }).strict()
+]);
+
+const chatBatchPromptSchema = z.object({
+  message: z.string().min(1).max(12000),
+  editions: z.array(z.object({
+    editionId: nonBlank,
+    story: z.unknown()
+  }).strict()).min(1),
+  references: z.array(z.object({
+    referenceId: nonBlank,
+    representation: referenceRepresentationSchema
+  }).strict()).min(1).optional()
+}).strict().refine(
+  ({ editions, references }) => editions.length > 1 || Boolean(references?.length),
+  "A one-edition batch requires at least one selected Reference."
+);
+
+export function validateChatBatchPrompt(value: unknown): ChatBatchPromptPayload {
+  const parsed = chatBatchPromptSchema.parse(value);
+  if (!parsed.message.trim()) {
+    throw new Error("Enter a chat message of 1 to 12,000 characters.");
+  }
+  const editionIds = new Set<string>();
+  const editions = parsed.editions.map(({ editionId, story }) => {
+    if (editionIds.has(editionId)) {
+      throw new Error(`The target edition "${editionId}" appears more than once.`);
+    }
+    editionIds.add(editionId);
+    return { editionId, story: validateStory(story) };
+  });
+  const referenceIds = new Set<string>();
+  for (const reference of parsed.references ?? []) {
+    if (referenceIds.has(reference.referenceId)) {
+      throw new Error(`The reference "${reference.referenceId}" appears more than once.`);
+    }
+    referenceIds.add(reference.referenceId);
+  }
+  return {
+    message: parsed.message,
+    editions,
+    ...(parsed.references ? { references: parsed.references } : {})
+  };
+}
+
+export function validateChatBatchResult(
+  value: unknown,
+  requestedEditionIds: string[]
+): { editions: Array<{ editionId: string; story: Story }> } {
+  return normalizeChatBatchResult(value, requestedEditionIds, validateStory);
+}
+
+export function normalizeGeneratedChatBatchResult(
+  value: unknown,
+  requestedEditionIds: string[]
+): { editions: Array<{ editionId: string; story: Story }> } {
+  return normalizeChatBatchResult(value, requestedEditionIds, normalizeGeneratedStory);
+}
+
+function normalizeChatBatchResult(
+  value: unknown,
+  requestedEditionIds: string[],
+  normalizeStory: (story: unknown) => Story
+): { editions: Array<{ editionId: string; story: Story }> } {
+  const result = z.object({
+    editions: z.array(z.object({
+      editionId: nonBlank,
+      story: z.unknown()
+    }).strict())
+  }).strict().parse(value);
+  if (
+    requestedEditionIds.length < 1 ||
+    requestedEditionIds.some((id) => !nonBlank.safeParse(id).success) ||
+    new Set(requestedEditionIds).size !== requestedEditionIds.length
+  ) {
+    throw new Error("The requested batch must contain unique stable IDs for at least one edition.");
+  }
+  if (result.editions.length !== requestedEditionIds.length) {
+    throw new Error("The generated batch must contain exactly one result for every target edition.");
+  }
+
+  const requested = new Set(requestedEditionIds);
+  const generated = new Map<string, Story>();
+  for (const edition of result.editions) {
+    if (!requested.has(edition.editionId)) {
+      throw new Error(`The generated batch contains an unrequested edition "${edition.editionId}".`);
+    }
+    if (generated.has(edition.editionId)) {
+      throw new Error(`The generated batch contains edition "${edition.editionId}" more than once.`);
+    }
+    generated.set(edition.editionId, normalizeStory(edition.story));
+  }
+  if (generated.size !== requested.size || requestedEditionIds.some((id) => !generated.has(id))) {
+    throw new Error("The generated batch is missing a target edition.");
+  }
+  return {
+    editions: requestedEditionIds.map((editionId) => ({
+      editionId,
+      story: generated.get(editionId)!
+    }))
+  };
+}
+
+const chatHistoryEntrySchema = z.object({
+  id: nonBlank,
+  role: z.enum(chatRoles),
+  text: z.string().max(12000),
+  createdAt: z.string().datetime(),
+  outcome: z.enum(chatOutcomes),
+  cardKind: z.enum(chatCardKinds).optional()
+}).strict();
+
+const canvasContextSchema = z.object({
+  instanceId: nonBlank,
+  type: z.enum(canvasTypes),
+  projectId: nonBlank,
+  editionId: nonBlank.optional(),
+  selectedCueId: nonBlank.optional(),
+  selectedActionId: nonBlank.optional()
+}).strict().superRefine((canvas, context) => {
+  if (canvas.type !== "edition" && (canvas.editionId || canvas.selectedCueId || canvas.selectedActionId)) {
+    context.addIssue({ code: "custom", message: "Only an edition canvas can contain story selections." });
+  }
+  if ((canvas.selectedCueId || canvas.selectedActionId) && !canvas.editionId) {
+    context.addIssue({ code: "custom", message: "A story selection needs an edition canvas." });
+  }
+});
+
+const chatUiStateSchema = z.object({
+  schemaVersion: z.literal(1),
+  projectId: nonBlank,
+  projectVersion: z.string().regex(/^[a-f0-9]{64}$/),
+  messages: z.array(chatHistoryEntrySchema).max(200),
+  canvases: z.array(canvasContextSchema),
+  activeCanvasInstanceId: nonBlank.nullable(),
+  selectedEditionId: nonBlank.nullable()
+}).strict().superRefine((state, context) => {
+  const instanceIds = new Set<string>();
+  const canvasKeys = new Set<string>();
+  for (const canvas of state.canvases) {
+    if (instanceIds.has(canvas.instanceId)) {
+      context.addIssue({ code: "custom", message: `Duplicate canvas instance "${canvas.instanceId}".` });
+    }
+    instanceIds.add(canvas.instanceId);
+    if (canvas.projectId !== state.projectId) {
+      context.addIssue({ code: "custom", message: "A canvas belongs to another project." });
+    }
+    const key = canvas.type === "edition" ? `${canvas.type}:${canvas.editionId ?? ""}` : canvas.type;
+    if (canvasKeys.has(key)) {
+      context.addIssue({ code: "custom", message: `Duplicate canvas "${key}".` });
+    }
+    canvasKeys.add(key);
+  }
+  if (state.activeCanvasInstanceId && !instanceIds.has(state.activeCanvasInstanceId)) {
+    context.addIssue({ code: "custom", message: "The active canvas instance does not exist." });
+  }
+});
+
+export interface StoryDiffEntry {
+  id: string;
+  kind: "added" | "removed" | "changed" | "moved";
+  subject: "cue" | "action";
+  cueId: string;
+  actionId?: string;
+  label: string;
+  before: string;
+  after: string;
+}
+
+export function validateChatUiState(value: unknown): ChatUiState {
+  return chatUiStateSchema.parse(value);
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export function validateCanvasState(state: ChatUiState, project: DemoProject): ChatUiState {
+  const validated = validateChatUiState(state);
+  if (validated.projectId !== project.id) {
+    throw new Error("Chat state belongs to another project.");
+  }
+  const editions = new Map(project.editions.map((edition) => [edition.id, edition]));
+  const canvases = validated.canvases.filter((canvas) => {
+    if (canvas.type !== "edition") {
+      return true;
+    }
+    const edition = canvas.editionId ? editions.get(canvas.editionId) : undefined;
+    if (!edition) {
+      return false;
+    }
+    const cue = canvas.selectedCueId
+      ? edition.story.cues.find((item) => item.id === canvas.selectedCueId)
+      : undefined;
+    if (canvas.selectedCueId && !cue) {
+      delete canvas.selectedCueId;
+      delete canvas.selectedActionId;
+    } else if (canvas.selectedActionId && !cue?.actions.some((item) => item.id === canvas.selectedActionId)) {
+      delete canvas.selectedActionId;
+    }
+    return true;
+  });
+  const activeCanvasInstanceId = canvases.some((canvas) =>
+    canvas.instanceId === validated.activeCanvasInstanceId
+  ) ? validated.activeCanvasInstanceId : canvases[0]?.instanceId ?? null;
+  const selectedEditionId = editions.has(validated.selectedEditionId ?? "")
+    ? validated.selectedEditionId
+    : null;
+  return validateChatUiState({ ...validated, canvases, activeCanvasInstanceId, selectedEditionId });
+}
+
+export function defaultChatUiState(projectId: string, projectVersion: string, instanceId: string): ChatUiState {
+  return validateChatUiState({
+    schemaVersion: 1,
+    projectId,
+    projectVersion,
+    messages: [],
+    canvases: [{ instanceId, type: "project", projectId }],
+    activeCanvasInstanceId: instanceId,
+    selectedEditionId: null
+  });
+}
+
+export function buildStoryDiff(before: Story, after: Story): StoryDiffEntry[] {
+  const validBefore = storySchema.parse(before);
+  const validAfter = storySchema.parse(after);
+  const changes: StoryDiffEntry[] = [];
+  const beforeCues = new Map(validBefore.cues.map((cue, index) => [cue.id, { cue, index }]));
+  const afterCues = new Map(validAfter.cues.map((cue, index) => [cue.id, { cue, index }]));
+  const orderedCueIds = [
+    ...validBefore.cues.map((cue) => cue.id),
+    ...validAfter.cues.map((cue) => cue.id).filter((id) => !beforeCues.has(id))
+  ];
+
+  for (const cueId of orderedCueIds) {
+    const previous = beforeCues.get(cueId);
+    const next = afterCues.get(cueId);
+    const label = `Cue ${cueId}`;
+    if (!previous && next) {
+      changes.push({
+        id: `cue:${cueId}:added`,
+        kind: "added",
+        subject: "cue",
+        cueId,
+        label,
+        before: "",
+        after: describeCue(next.cue)
+      });
+      continue;
+    }
+    if (previous && !next) {
+      changes.push({
+        id: `cue:${cueId}:removed`,
+        kind: "removed",
+        subject: "cue",
+        cueId,
+        label,
+        before: describeCue(previous.cue),
+        after: ""
+      });
+      continue;
+    }
+    if (!previous || !next) {
+      continue;
+    }
+    if (previous.index !== next.index) {
+      changes.push({
+        id: `cue:${cueId}:order`,
+        kind: "moved",
+        subject: "cue",
+        cueId,
+        label: `${label} order`,
+        before: String(previous.index + 1),
+        after: String(next.index + 1)
+      });
+    }
+    if (previous.cue.narration !== next.cue.narration) {
+      changes.push({
+        id: `cue:${cueId}:narration`,
+        kind: "changed",
+        subject: "cue",
+        cueId,
+        label: `${label} narration`,
+        before: previous.cue.narration,
+        after: next.cue.narration
+      });
+    }
+    const previousComponent = JSON.stringify(previous.cue.componentRef ?? null);
+    const nextComponent = JSON.stringify(next.cue.componentRef ?? null);
+    if (previousComponent !== nextComponent) {
+      changes.push({
+        id: `cue:${cueId}:component`,
+        kind: "changed",
+        subject: "cue",
+        cueId,
+        label: `${label} component reference`,
+        before: previousComponent === "null" ? "None" : previousComponent,
+        after: nextComponent === "null" ? "None" : nextComponent
+      });
+    }
+    diffActions(cueId, previous.cue.actions, next.cue.actions, changes);
+  }
+  return changes;
+}
+
+function diffActions(
+  cueId: string,
+  before: Story["cues"][number]["actions"],
+  after: Story["cues"][number]["actions"],
+  changes: StoryDiffEntry[]
+): void {
+  const oldActions = new Map(before.map((action, index) => [action.id, { action, index }]));
+  const newActions = new Map(after.map((action, index) => [action.id, { action, index }]));
+  const orderedIds = [
+    ...before.map((action) => action.id),
+    ...after.map((action) => action.id).filter((id) => !oldActions.has(id))
+  ];
+  for (const actionId of orderedIds) {
+    const previous = oldActions.get(actionId);
+    const next = newActions.get(actionId);
+    const label = `Action ${actionId} in cue ${cueId}`;
+    if (!previous && next) {
+      changes.push({
+        id: `action:${actionId}:added`,
+        kind: "added",
+        subject: "action",
+        cueId,
+        actionId,
+        label,
+        before: "",
+        after: describeAction(next.action)
+      });
+      continue;
+    }
+    if (previous && !next) {
+      changes.push({
+        id: `action:${actionId}:removed`,
+        kind: "removed",
+        subject: "action",
+        cueId,
+        actionId,
+        label,
+        before: describeAction(previous.action),
+        after: ""
+      });
+      continue;
+    }
+    if (!previous || !next) {
+      continue;
+    }
+    if (previous.index !== next.index) {
+      changes.push({
+        id: `action:${actionId}:order`,
+        kind: "moved",
+        subject: "action",
+        cueId,
+        actionId,
+        label: `${label} order`,
+        before: String(previous.index + 1),
+        after: String(next.index + 1)
+      });
+    }
+    const oldAction = previous.action;
+    const newAction = next.action;
+    if (oldAction.kind !== newAction.kind) {
+      changes.push({
+        id: `action:${actionId}:kind`,
+        kind: "changed",
+        subject: "action",
+        cueId,
+        actionId,
+        label: `${label} kind`,
+        before: oldAction.kind,
+        after: newAction.kind
+      });
+    }
+    if (oldAction.summary !== newAction.summary) {
+      changes.push({
+        id: `action:${actionId}:summary`,
+        kind: "changed",
+        subject: "action",
+        cueId,
+        actionId,
+        label: `${label} summary`,
+        before: oldAction.summary,
+        after: newAction.summary
+      });
+    }
+    if (oldAction.target !== newAction.target) {
+      changes.push({
+        id: `action:${actionId}:target`,
+        kind: "changed",
+        subject: "action",
+        cueId,
+        actionId,
+        label: `${label} target`,
+        before: oldAction.target ?? "None",
+        after: newAction.target ?? "None"
+      });
+    }
+  }
+}
+
+function describeCue(cue: Story["cues"][number]): string {
+  return [
+    `Narration: ${cue.narration}`,
+    ...cue.actions.map((action) => `Action: ${describeAction(action)}`),
+    `Component reference: ${cue.componentRef ? JSON.stringify(cue.componentRef) : "None"}`
+  ].join("\n");
+}
+
+function describeAction(action: Story["cues"][number]["actions"][number]): string {
+  return [
+    `Kind: ${action.kind}`,
+    `Summary: ${action.summary}`,
+    `Target: ${action.target ?? "None"}`
+  ].join("\n");
+}

@@ -1,0 +1,58 @@
+{
+  "name": "demo-creator",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Windows desktop authoring workspace for Demo Creator M1 and M1b",
+  "main": "dist/main/index.js",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "scripts": {
+    "build": "node scripts\\build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test\\*.test.ts",
+    "smoke:electron": "npm run build && node scripts\\electron-smoke.mjs",
+    "start": "electron .",
+    "package:win": "npm run build && electron-builder --win dir"
+  },
+  "dependencies": {
+    "@fluentui/react-components": "9.75.1",
+    "@fluentui/react-icons": "2.0.345",
+    "@github/copilot-sdk": "1.0.28",
+    "@resvg/resvg-js": "2.6.2",
+    "ajv": "8.17.1",
+    "ajv-formats": "3.0.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "electron": "42.11.18",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3"
+  },
+  "build": {
+    "appId": "com.democreation.authoring",
+    "productName": "Demo Creator",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/@github/copilot-sdk/**/*",
+      "node_modules/@github/copilot-sdk-win32-x64/**/*",
+      "node_modules/@resvg/resvg-js/**/*"
+    ],
+    "win": {
+      "target": "dir"
+    }
+  }
+}

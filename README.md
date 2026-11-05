@@ -1,16 +1,21 @@
 # Demo Creator
 
-Demo Creator is a proposed standalone desktop and web app that turns a short
-brief into a polished, narrated product demo. One source per edition compiles
-to a hosted interactive site with narrated, stage, and record modes; a narrated
-film; and presenter assets. Every screen is a faithful, full-screen recreation
-of a real Microsoft product.
+The wider Demo Creator pipeline is proposed as a desktop and web app that
+turns a short brief into a narrated product demo. One source per edition would
+compile to a hosted site, a narrated film, and presenter assets. The current
+M1 app is a Windows desktop workspace for projects, references, editions, and
+planned stories. The bounded M1b implementation in this worktree adds
+consented chat editing and persistent canvases that host the M1 editors. The
+wider demo experience aims to recreate real Microsoft product screens. M1 and
+M1b do not include playback or later pipeline stages.
 
 ## Status
 
-This repository contains a proposal only. Nothing is implemented, tested, or
-deployed. Every specification and architecture decision record (ADR) has the
-status **Proposed**, and every acceptance criterion is **Planned**.
+The wider pipeline and broader chat design remain proposals. The bounded M1b
+contract is approved. The M1 and M1b implementations are in the current
+worktree; they are not released or deployed. See the
+[M1 and M1b authoring guide](docs/how-to/author-m1-projects.md) for setup and
+use.
 
 ## Documentation map
 
@@ -51,8 +56,12 @@ status **Proposed**, and every acceptance criterion is **Planned**.
 | [ADR 0006: Drive zoom and cursor motion from frames on a virtual clock](docs/architecture/decisions/0006-frame-driven-zoom-and-virtual-cursor.md) | Proposed |
 | [ADR 0007: Connect services through a wizard with least-privilege identities](docs/architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md) | Proposed |
 | [ADR 0008: Steer demos through chat with A2UI surfaces and canvases](docs/architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md) | Proposed |
+| [ADR 0009: Store M1 projects in a local YAML file](docs/architecture/decisions/0009-m1-project-file-layout.md) | Accepted |
+| [ADR 0010: Use Electron and the official Copilot SDK for M1 authoring](docs/architecture/decisions/0010-m1-electron-and-copilot-sdk.md) | Accepted |
 
 **Authoring**
 
 - [Write Demo Creator documentation](docs/authoring/README.md): templates and
   where each document type lives
+- [Create and edit an M1 project with chat and canvases](docs/how-to/author-m1-projects.md):
+  install, launch, add references, plan an edition, and use M1b chat

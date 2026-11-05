@@ -1,0 +1,40 @@
+{
+  "protocolVersion": "1.0",
+  "upstreamStatus": "Release Candidate",
+  "repository": "https://github.com/google/A2UI",
+  "revision": "d42d7bc19a54ac704480266a935b5e8738c1be7c",
+  "upstreamDirectory": "specification/v1_0",
+  "runtimeSchemaFetch": false,
+  "files": [
+    {
+      "path": "agent_to_renderer.json",
+      "sha256": "b1cacb676785a3f25b7429f2fa3a72c1dd554738f2c2d3f00aaa41fcd45b360c"
+    },
+    {
+      "path": "catalog_definition.json",
+      "sha256": "836a48b2deb7ae76c3b68cb4e79c2faa24cba36d4d5396474894796797364d44"
+    },
+    {
+      "path": "common_types.json",
+      "sha256": "8225a34c954537abef057f7cd599fa59361fce2dbbe89349ddf3fe49cc914c15"
+    },
+    {
+      "path": "renderer_to_agent.json",
+      "sha256": "58ecde02101f0f37566b5e238dc6ef6af628c3ff312fce0e17ab7670b7215465"
+    },
+    {
+      "path": "basic_catalog.json",
+      "sha256": "c9144af19eac9be3256315663dd50b9f010b34beef7a705d17fff50ce0d6bd47"
+    }
+  ],
+  "fixtures": [
+    {
+      "path": "test/fixtures/a2ui/v1_0/contact_form_example.jsonl",
+      "sha256": "66abd2473e608e65f24aabf8abf337e246f5451f55ae82563c01ee8f2e8b0c78"
+    },
+    {
+      "path": "test/fixtures/a2ui/v1_0/testing_catalog.json",
+      "sha256": "12a5f4dc96b7973596035f92ab5af2d6cd6be1045d32a71a72e55426a4d54807"
+    }
+  ]
+}

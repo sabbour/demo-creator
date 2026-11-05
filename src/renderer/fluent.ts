@@ -1,0 +1,964 @@
+import React, { type ReactElement, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { flushSync } from "react-dom";
+import {
+  Badge,
+  Button,
+  Checkbox,
+  Combobox,
+  Dialog,
+  DialogSurface,
+  DialogTitle,
+  Dropdown,
+  Field,
+  FluentProvider,
+  Input,
+  Label,
+  Option,
+  Text,
+  Textarea,
+  Tooltip,
+  webDarkTheme,
+  webLightTheme
+} from "@fluentui/react-components";
+import {
+  AddRegular,
+  ArrowUpRegular,
+  ArrowMoveRegular,
+  ArrowSyncRegular,
+  ArrowUndoRegular,
+  CheckmarkRegular,
+  ChevronDownRegular,
+  ChevronRightRegular,
+  ChevronUpRegular,
+  DeleteRegular,
+  DismissRegular,
+  DocumentRegular,
+  EditRegular,
+  FolderOpenRegular,
+  LinkRegular,
+  MicRegular,
+  MoreHorizontalRegular,
+  PanelLeftContractRegular,
+  PanelLeftExpandRegular,
+  PanelRightContractRegular,
+  PanelRightExpandRegular,
+  SaveRegular,
+  SearchRegular,
+  SettingsRegular,
+  SquareMultipleRegular,
+  SquareRegular,
+  StopRegular,
+  SubtractRegular,
+  WarningRegular
+} from "@fluentui/react-icons";
+import { copilotIconPaths } from "./icons.js";
+
+export const fluentIcons = {
+  add: AddRegular,
+  move: ArrowMoveRegular,
+  sync: ArrowSyncRegular,
+  undo: ArrowUndoRegular,
+  maximize: SquareRegular,
+  restore: SquareMultipleRegular,
+  check: CheckmarkRegular,
+  "chevron-down": ChevronDownRegular,
+  "chevron-right": ChevronRightRegular,
+  "chevron-up": ChevronUpRegular,
+  delete: DeleteRegular,
+  dismiss: DismissRegular,
+  document: DocumentRegular,
+  edit: EditRegular,
+  folder: FolderOpenRegular,
+  link: LinkRegular,
+  microphone: MicRegular,
+  more: MoreHorizontalRegular,
+  "panel-left-contract": PanelLeftContractRegular,
+  "panel-left-expand": PanelLeftExpandRegular,
+  "panel-right-contract": PanelRightContractRegular,
+  "panel-right-expand": PanelRightExpandRegular,
+  save: SaveRegular,
+  search: SearchRegular,
+  send: ArrowUpRegular,
+  settings: SettingsRegular,
+  stop: StopRegular,
+  subtract: SubtractRegular,
+  warning: WarningRegular
+} as const;
+
+export type FluentIconName = keyof typeof fluentIcons;
+
+const colorScheme = matchMedia("(prefers-color-scheme: dark)");
+let activeTheme = colorScheme.matches
+  ? webDarkTheme
+  : webLightTheme;
+const mountedRoots = new Set<MountedRoot>();
+const themeProviders = new Set<HTMLElement>();
+const buttonUpdates = new WeakMap<HTMLButtonElement, {
+  setTooltip(value: string): void;
+  setIcon(name?: FluentIconName): void;
+  setState(state: { disabled?: boolean; ariaLabel?: string }): void;
+  update(update: {
+    tooltip?: string;
+    icon?: FluentIconName | undefined;
+    disabled?: boolean;
+    ariaLabel?: string;
+    children?: ReactNode;
+  }): void;
+}>();
+let rootsObserver: MutationObserver | undefined;
+
+interface MountedRoot {
+  container: HTMLElement;
+  root: Root;
+  render(): void;
+}
+
+export interface FluentDialogElement extends HTMLDivElement {
+  readonly open: boolean;
+  showModal(): void;
+  close(): void;
+  remove(): void;
+}
+
+function themeVariables<T extends object>(theme: T): string {
+  return Object.entries(theme)
+    .map(([name, value]) => `--${name}:${String(value)};`)
+    .join("");
+}
+
+function mountFluentRoot(
+  container: HTMLElement,
+  renderNode: () => ReactNode
+): MountedRoot {
+  const root = createRoot(container);
+  const mounted: MountedRoot = {
+    container,
+    root,
+    render: () => {
+      flushSync(() => {
+        root.render(
+          React.createElement(
+            FluentProvider,
+            { theme: activeTheme, dir: "ltr", targetDocument: document },
+            renderNode()
+          )
+        );
+      });
+    }
+  };
+  mountedRoots.add(mounted);
+  mounted.render();
+  const provider = container.querySelector<HTMLElement>(".fui-FluentProvider");
+  if (!provider) {
+    throw new Error("Fluent UI did not mount a provider.");
+  }
+  themeProviders.add(provider);
+  setProviderTheme(provider, activeTheme);
+  return mounted;
+}
+
+function createFluentHost(className = ""): HTMLDivElement {
+  const host = document.createElement("div");
+  host.className = `fluent-react-root${className ? ` ${className}` : ""}`;
+  host.style.display = "contents";
+  return host;
+}
+
+function createFluentNode(
+  renderNode: () => ReactNode,
+  className = ""
+): { host: HTMLDivElement; mounted: MountedRoot } {
+  const host = createFluentHost(className);
+  return { host, mounted: mountFluentRoot(host, renderNode) };
+}
+
+function installThemeStyles(): void {
+  let styles = document.querySelector<HTMLStyleElement>("#fui-theme-tokens");
+  if (!styles) {
+    styles = document.createElement("style");
+    styles.id = "fui-theme-tokens";
+    document.head.append(styles);
+  }
+  styles.textContent = `:root { color-scheme: ${activeTheme === webDarkTheme ? "dark" : "light"}; ${themeVariables(activeTheme)} }`;
+}
+
+function setProviderTheme(provider: HTMLElement, theme: typeof activeTheme): void {
+  for (const [name, value] of Object.entries(theme)) {
+    provider.style.setProperty(`--${name}`, String(value));
+  }
+  provider.style.colorScheme = theme === webDarkTheme ? "dark" : "light";
+}
+
+export function installFluentProvider(root: HTMLElement): void {
+  rootsObserver ??= new MutationObserver(() => {
+    for (const mounted of mountedRoots) {
+      if (!mounted.container.isConnected) {
+        mountedRoots.delete(mounted);
+        mounted.root.unmount();
+      }
+    }
+    for (const provider of themeProviders) {
+      if (!provider.isConnected) {
+        themeProviders.delete(provider);
+      }
+    }
+  });
+  rootsObserver.observe(document.documentElement, { childList: true, subtree: true });
+  const appContent = Array.from(root.childNodes);
+  root.replaceChildren();
+  let moved = false;
+  const surface = React.createElement("div", {
+    className: "fluent-app-surface",
+    ref: (element: HTMLDivElement | null) => {
+      if (element && !moved) {
+        element.append(...appContent);
+        moved = true;
+      }
+    }
+  });
+  const mounted = mountFluentRoot(root, () => surface);
+  root.classList.add("fluent-app-root");
+  installThemeStyles();
+  colorScheme.addEventListener("change", (event) => {
+    activeTheme = event.matches ? webDarkTheme : webLightTheme;
+    installThemeStyles();
+    for (const provider of themeProviders) {
+      setProviderTheme(provider, activeTheme);
+    }
+  });
+  mounted.container.classList.add("fluent-app-root");
+}
+
+export function fluentNode(element: ReactElement): HTMLElement {
+  return createFluentNode(() => element).host;
+}
+
+export function fluentText<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  value: string,
+  className = ""
+): HTMLElementTagNameMap[K] {
+  let text = value;
+  const { host, mounted } = createFluentNode(
+    () => fluentTextElement(tag, text, className),
+    className
+  );
+  const component = host.querySelector<HTMLElement>(".fui-Text");
+  if (!component) {
+    throw new Error("Fluent UI did not render text.");
+  }
+  bindHostClassName(host, component);
+  Object.defineProperty(host, "textContent", {
+    configurable: true,
+    get: () => text,
+    set: (value: string | null) => {
+      text = value ?? "";
+      mounted.render();
+    }
+  });
+  return host as HTMLElementTagNameMap[K];
+}
+
+export function fluentTextElement<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  value: string,
+  className = ""
+): ReactElement {
+  return React.createElement(Text, { as: tag as "span", className }, value);
+}
+
+export function fluentIconContainerElement(
+  name: FluentIconName,
+  className = ""
+): ReactElement {
+  return React.createElement(
+    "span",
+    { className, "aria-hidden": true },
+    fluentIconElement(name)
+  );
+}
+
+export function fluentLabel(value: string, htmlFor?: string): HTMLLabelElement {
+  const host = fluentNode(React.createElement(Label, { htmlFor }, value));
+  return host as unknown as HTMLLabelElement;
+}
+
+export function fluentBadge(
+  value: string,
+  color: "brand" | "danger" | "informative" | "severe" | "subtle" | "success" | "warning" = "subtle",
+  className = ""
+): HTMLDivElement {
+  let text = value;
+  const wrapText = className.split(/\s+/).includes("chat-context-chip");
+  const { host, mounted } = createFluentNode(
+    () => React.createElement(
+      Badge,
+      { appearance: "tint", color, className },
+      wrapText
+        ? React.createElement("span", { className: "chat-context-chip-label" }, text)
+        : text
+    ),
+    className
+  );
+  const component = host.querySelector<HTMLElement>(".fui-Badge");
+  if (!component) {
+    throw new Error("Fluent UI did not render a badge.");
+  }
+  bindHostClassName(host, component);
+  Object.defineProperty(host, "textContent", {
+    configurable: true,
+    get: () => text,
+    set: (value: string | null) => {
+      text = value ?? "";
+      mounted.render();
+    }
+  });
+  return host;
+}
+
+export function fluentIcon(name: FluentIconName, className = ""): HTMLElement {
+  return fluentNode(fluentIconElement(name, className));
+}
+
+export function fluentIconElement(name: FluentIconName, className = ""): ReactElement {
+  const Icon = fluentIcons[name];
+  return React.createElement(Icon, { className, "aria-hidden": true });
+}
+
+export function fluentCopilotIcon(className = ""): HTMLElement {
+  return fluentNode(fluentCopilotIconElement(className));
+}
+
+export function fluentCopilotIconElement(className = ""): ReactElement {
+  return React.createElement(
+    "svg",
+    {
+      className,
+      viewBox: "0 0 24 24",
+      fill: "currentColor",
+      "data-icon": "copilot",
+      "aria-hidden": true,
+      focusable: "false"
+    },
+    ...copilotIconPaths.map((path, index) =>
+      React.createElement("path", { d: path, key: index })
+    )
+  );
+}
+
+export function fluentBadgeElement(
+  value: string,
+  color: "brand" | "danger" | "informative" | "severe" | "subtle" | "success" | "warning",
+  className: string,
+  children?: ReactNode,
+  options: Pick<React.ComponentProps<typeof Badge>, "appearance" | "shape" | "size"> = {}
+): ReactElement {
+  return React.createElement(
+    Badge,
+    { appearance: "tint", color, className, "aria-hidden": true, ...options },
+    children ?? value
+  );
+}
+
+export function fluentButton(
+  children: ReactNode,
+  props: Record<string, unknown> = {},
+  iconName?: FluentIconName
+): HTMLButtonElement {
+  let tooltip = typeof props.title === "string" ? props.title : "";
+  let currentIcon = iconName;
+  let currentChildren = children;
+  const buttonProps = { ...props };
+  delete buttonProps.title;
+  delete buttonProps.icon;
+  const renderButton = (): ReactElement => {
+    const icon = currentIcon
+      ? React.createElement(fluentIcons[currentIcon], { "aria-hidden": true })
+      : undefined;
+    const resolvedButtonProps = {
+      ...buttonProps,
+      ...(icon ? { icon } : {})
+    } as React.ComponentProps<typeof Button>;
+    const button = React.createElement(
+      Button,
+      resolvedButtonProps,
+      ...(Array.isArray(currentChildren) ? currentChildren : [currentChildren])
+    );
+    return tooltip
+      ? React.createElement(
+          Tooltip,
+          { content: tooltip, relationship: "description", withArrow: true },
+          button
+        )
+      : button;
+  };
+  const { host, mounted } = createFluentNode(
+    renderButton,
+    "fluent-button-host"
+  );
+  const control = host.querySelector<HTMLButtonElement>("button");
+  if (!control) {
+    throw new Error("Fluent UI did not render a button.");
+  }
+  const updates = {
+    setTooltip(value: string) {
+      updates.update({ tooltip: value });
+    },
+    setIcon(name?: FluentIconName) {
+      updates.update({ icon: name });
+    },
+    setState(state: { disabled?: boolean; ariaLabel?: string }) {
+      updates.update(state);
+    },
+    update(update: {
+      tooltip?: string;
+      icon?: FluentIconName | undefined;
+      disabled?: boolean;
+      ariaLabel?: string;
+      children?: ReactNode;
+    }) {
+      if ("tooltip" in update) {
+        tooltip = update.tooltip ?? "";
+      }
+      if ("icon" in update) {
+        currentIcon = update.icon;
+      }
+      if (update.disabled !== undefined) {
+        buttonProps.disabled = update.disabled;
+      }
+      if (update.ariaLabel !== undefined) {
+        buttonProps["aria-label"] = update.ariaLabel;
+      }
+      if ("children" in update) {
+        currentChildren = update.children;
+      }
+      mounted.render();
+    }
+  };
+  buttonUpdates.set(control, updates);
+  buttonUpdates.set(host as unknown as HTMLButtonElement, updates);
+  bindButtonHost(host, control, () => tooltip, updates.setTooltip);
+  return host as unknown as HTMLButtonElement;
+}
+
+export function fluentInput(
+  props: Record<string, unknown> = {}
+): HTMLSpanElement {
+  const { value, ...otherProps } = props;
+  const defaultValue = typeof value === "string" ? value : undefined;
+  return fluentNode(
+    React.createElement(Input, {
+      ...otherProps,
+      ...(defaultValue !== undefined ? { defaultValue } : {})
+    } as React.ComponentProps<typeof Input>)
+  ) as HTMLSpanElement;
+}
+
+export function fluentTextarea(
+  props: Record<string, unknown> = {}
+): HTMLSpanElement {
+  const { value, ...otherProps } = props;
+  const defaultValue = typeof value === "string" ? value : undefined;
+  return fluentNode(
+    React.createElement(Textarea, {
+      ...otherProps,
+      ...(defaultValue !== undefined ? { defaultValue } : {})
+    } as React.ComponentProps<typeof Textarea>)
+  ) as HTMLSpanElement;
+}
+
+export function fluentCheckbox(
+  label: string,
+  checked = false,
+  className = ""
+): HTMLSpanElement {
+  return fluentNode(
+    React.createElement(Checkbox, { label, defaultChecked: checked, className })
+  ) as HTMLSpanElement;
+}
+
+function bindHostClassName(host: HTMLElement, component: HTMLElement): void {
+  Object.defineProperties(host, {
+    className: {
+      configurable: true,
+      get: () => component.className,
+      set: (value: string) => {
+        component.className = value;
+        host.setAttribute("class", `fluent-react-root ${value}`);
+      }
+    },
+    classList: {
+      configurable: true,
+      get: () => component.classList
+    }
+  });
+}
+
+function bindButtonHost(
+  host: HTMLElement,
+  button: HTMLButtonElement,
+  getTooltip: () => string,
+  setTooltip: (value: string) => void
+): void {
+  const nativeSetAttribute = host.setAttribute.bind(host);
+  Object.defineProperties(host, {
+    id: {
+      configurable: true,
+      get: () => button.id,
+      set: (value: string) => {
+        button.id = value;
+      }
+    },
+    className: {
+      configurable: true,
+      get: () => button.className,
+      set: (value: string) => {
+        button.className = value;
+        nativeSetAttribute("class", `fluent-react-root fluent-button-host`);
+      }
+    },
+    classList: {
+      configurable: true,
+      get: () => button.classList
+    },
+    disabled: {
+      configurable: true,
+      get: () => button.disabled,
+      set: (value: boolean) => {
+        button.disabled = value;
+      }
+    },
+    type: {
+      configurable: true,
+      get: () => button.type,
+      set: (value: string) => {
+        button.type = value as HTMLButtonElement["type"];
+      }
+    },
+    title: {
+      configurable: true,
+      get: getTooltip,
+      set: setTooltip
+    },
+    textContent: {
+      configurable: true,
+      get: () => button.textContent,
+      set: (value: string | null) => {
+        button.textContent = value;
+      }
+    },
+    setAttribute: {
+      configurable: true,
+      value: (name: string, value: string) => {
+        if (name.toLowerCase() === "title") {
+          setTooltip(value);
+        } else {
+          button.setAttribute(name, value);
+        }
+      }
+    },
+    getAttribute: {
+      configurable: true,
+      value: (name: string) => name.toLowerCase() === "title"
+        ? getTooltip() || null
+        : button.getAttribute(name)
+    },
+    removeAttribute: {
+      configurable: true,
+      value: (name: string) => {
+        if (name.toLowerCase() === "title") {
+          setTooltip("");
+        } else {
+          button.removeAttribute(name);
+        }
+      }
+    },
+    addEventListener: {
+      configurable: true,
+      value: button.addEventListener.bind(button)
+    },
+    removeEventListener: {
+      configurable: true,
+      value: button.removeEventListener.bind(button)
+    },
+    focus: {
+      configurable: true,
+      value: button.focus.bind(button)
+    },
+    click: {
+      configurable: true,
+      value: button.click.bind(button)
+    }
+  });
+}
+
+export function setFluentTooltip(button: HTMLButtonElement, value: string): void {
+  buttonUpdates.get(button)?.setTooltip(value);
+  button.removeAttribute("title");
+}
+
+export function setFluentButtonIcon(
+  button: HTMLButtonElement,
+  name?: FluentIconName
+): void {
+  buttonUpdates.get(button)?.setIcon(name);
+}
+
+export function setFluentButtonState(
+  button: HTMLButtonElement,
+  state: { disabled?: boolean; ariaLabel?: string }
+): void {
+  buttonUpdates.get(button)?.setState(state);
+}
+
+export function updateFluentButton(
+  button: HTMLButtonElement,
+  update: {
+    tooltip?: string;
+    icon?: FluentIconName | undefined;
+    disabled?: boolean;
+    ariaLabel?: string;
+    children?: ReactNode;
+  }
+): void {
+  buttonUpdates.get(button)?.update(update);
+}
+
+export interface FluentDropdownOption {
+  value: string;
+  label: string;
+  disabled?: boolean;
+}
+
+export interface FluentDropdownElement extends HTMLDivElement {
+  value: string;
+  disabled: boolean;
+  setOptions(options: FluentDropdownOption[], selectedValue?: string): void;
+}
+
+interface FluentDropdownController {
+  host: FluentDropdownElement;
+  options: FluentDropdownOption[];
+  value: string;
+  disabled: boolean;
+  ariaLabel: string;
+  onChange(value: string): void;
+  render(): void;
+  resetSearch(): void;
+}
+
+function FluentDropdownView({
+  controller,
+  searchable
+}: {
+  controller: FluentDropdownController;
+  searchable: boolean;
+}): ReactElement {
+  const [query, setQuery] = React.useState<string | undefined>();
+  controller.resetSearch = () => setQuery(undefined);
+  const selected = controller.options.find((option) => option.value === controller.value);
+  const normalizedQuery = query?.trim().toLocaleLowerCase();
+  const visibleOptions = normalizedQuery
+    ? controller.options.filter((option) =>
+        option.label.toLocaleLowerCase().includes(normalizedQuery) ||
+        option.value.toLocaleLowerCase().includes(normalizedQuery)
+      )
+    : controller.options;
+  const options = visibleOptions.map((option) =>
+    React.createElement(
+      Option,
+      {
+        key: option.value,
+        value: option.value,
+        text: option.label,
+        ...(option.disabled ? { disabled: true } : {})
+      },
+      option.label
+    )
+  );
+  const handleOptionSelect: NonNullable<
+    React.ComponentProps<typeof Dropdown>["onOptionSelect"]
+  > = (_event, data) => {
+    if (typeof data.optionValue !== "string") {
+      return;
+    }
+    controller.value = data.optionValue;
+    setQuery(undefined);
+    controller.render();
+    controller.host.dispatchEvent(new Event("change", { bubbles: true }));
+    controller.onChange(data.optionValue);
+  };
+  if (searchable) {
+    return React.createElement(
+      Combobox,
+      {
+        appearance: "outline",
+        "aria-label": controller.ariaLabel,
+        value: query ?? selected?.label ?? "",
+        selectedOptions: selected ? [selected.value] : [],
+        disabled: controller.disabled,
+        freeform: false,
+        onChange: (event) => setQuery(event.currentTarget.value),
+        onOptionSelect: handleOptionSelect
+      },
+      ...options
+    );
+  }
+  return React.createElement(
+    Dropdown,
+    {
+      appearance: "outline",
+      "aria-label": controller.ariaLabel,
+      value: selected?.label ?? "",
+      selectedOptions: selected ? [selected.value] : [],
+      disabled: controller.disabled,
+      onOptionSelect: handleOptionSelect
+    },
+    ...options
+  );
+}
+
+export function createFluentDropdown(
+  options: FluentDropdownOption[],
+  selectedValue: string,
+  onChange: (value: string) => void,
+  ariaLabel: string,
+  searchable = false
+): FluentDropdownElement {
+  let mounted: MountedRoot;
+  const host = createFluentHost("fluent-dropdown-host") as FluentDropdownElement;
+  const controller: FluentDropdownController = {
+    host,
+    options,
+    value: selectedValue,
+    disabled: false,
+    ariaLabel,
+    onChange,
+    render: () => mounted.render(),
+    resetSearch: () => undefined
+  };
+  mounted = mountFluentRoot(host, () =>
+    React.createElement(FluentDropdownView, { controller, searchable })
+  );
+  Object.defineProperties(host, {
+    id: {
+      configurable: true,
+      get: () => host.getAttribute("id") ?? "",
+      set: (value: string) => {
+        host.setAttribute("id", value);
+      }
+    },
+    value: {
+      configurable: true,
+      get: () => controller.value,
+      set: (value: string) => {
+        controller.value = value;
+        controller.resetSearch();
+        controller.render();
+      }
+    },
+    disabled: {
+      configurable: true,
+      get: () => controller.disabled,
+      set: (value: boolean) => {
+        controller.disabled = value;
+        controller.render();
+      }
+    },
+    setOptions: {
+      configurable: true,
+      value: (next: FluentDropdownOption[], selected?: string) => {
+        controller.options = next;
+        if (selected !== undefined) {
+          controller.value = selected;
+        } else if (!next.some((option) => option.value === controller.value)) {
+          controller.value = next.find((option) => !option.disabled)?.value ?? "";
+        }
+        controller.resetSearch();
+        controller.render();
+      }
+    }
+  });
+  host.setAttribute("aria-label", ariaLabel);
+  return host;
+}
+
+export function fluentDialogFromElement(
+  original: HTMLDialogElement
+): FluentDialogElement {
+  const dialogId = original.id;
+  const className = original.className;
+  const labelledBy = original.getAttribute("aria-labelledby") ?? undefined;
+  const settingsHeader = dialogId === "settings-dialog"
+    ? original.querySelector<HTMLElement>(".settings-header")
+    : null;
+  const settingsTitle = settingsHeader?.querySelector<HTMLElement>("#settings-title")?.textContent?.trim();
+  settingsHeader?.remove();
+  const contentNodes = Array.from(original.childNodes);
+  const host = createFluentHost("fluent-dialog-controller");
+  original.replaceWith(host);
+
+  let mounted: MountedRoot;
+  let surface: FluentDialogElement | undefined;
+  let open = false;
+  let disposed = false;
+  let contentMoved = false;
+  let returnFocus: HTMLElement | null = null;
+  const setPortalVisibility = (visible: boolean): void => {
+    const portal = surface?.parentElement;
+    if (portal?.hasAttribute("data-portal-node")) {
+      portal.style.visibility = visible ? "visible" : "hidden";
+    }
+  };
+  const close = (): void => {
+    if (!open || disposed) {
+      return;
+    }
+    open = false;
+    mounted.render();
+    setPortalVisibility(false);
+    surface?.dispatchEvent(new Event("close"));
+    returnFocus?.focus();
+    returnFocus = null;
+  };
+  const bindSurface = (element: HTMLDivElement | null): void => {
+    if (!element) {
+      return;
+    }
+    surface = element as FluentDialogElement;
+    setPortalVisibility(open);
+    Object.defineProperties(surface, {
+      open: {
+        configurable: true,
+        get: () => open
+      },
+      showModal: {
+        configurable: true,
+        value: () => {
+          if (open || disposed) {
+            return;
+          }
+          returnFocus = document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null;
+          surface?.removeAttribute("aria-hidden");
+          open = true;
+          setPortalVisibility(true);
+          mounted.render();
+          surface?.querySelector<HTMLElement>(
+            'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"]):not([data-tabster-dummy])'
+          )?.focus();
+        }
+      },
+      close: {
+        configurable: true,
+        value: close
+      },
+      remove: {
+        configurable: true,
+        value: () => {
+          if (disposed) {
+            return;
+          }
+          disposed = true;
+          mountedRoots.delete(mounted);
+          mounted.root.unmount();
+          host.remove();
+        }
+      }
+    });
+  };
+  const attachContent = (element: HTMLDivElement | null): void => {
+    if (element && !contentMoved) {
+      element.append(...contentNodes);
+      contentMoved = true;
+    }
+  };
+  const dialogTitle = settingsTitle
+    ? React.createElement(
+        "header",
+        { className: "settings-header" },
+        React.createElement(
+          DialogTitle,
+          { id: labelledBy },
+          settingsTitle
+        )
+      )
+    : null;
+  const settingsCloseButton = settingsTitle
+    ? React.createElement(Button, {
+        id: "close-settings",
+        appearance: "subtle",
+        className: "settings-close",
+        "aria-label": "Close settings",
+        title: "Close settings",
+        icon: React.createElement(DismissRegular)
+      })
+    : null;
+  mounted = mountFluentRoot(host, () =>
+    React.createElement(
+      Dialog,
+      {
+        open,
+        modalType: "modal",
+        inertTrapFocus: true,
+        unmountOnClose: false,
+        children: React.createElement(
+          DialogSurface,
+          {
+            id: dialogId,
+            className,
+            "aria-labelledby": labelledBy,
+            ref: bindSurface
+          },
+          dialogTitle,
+          settingsCloseButton,
+          React.createElement("div", { ref: attachContent })
+        ),
+        onOpenChange: (_event, data) => {
+          if (!data.open && data.type === "escapeKeyDown") {
+            close();
+          }
+        }
+      }
+    )
+  );
+  if (!surface) {
+    throw new Error("Fluent UI did not mount the dialog surface.");
+  }
+  return surface;
+}
+
+export function fluentField(
+  label: string,
+  control: HTMLElement,
+  hint?: string
+): HTMLElement {
+  const controlId = control.id || `field-${crypto.randomUUID()}`;
+  control.id = controlId;
+  const field = fluentNode(
+    React.createElement(
+      Field,
+      {
+        className: "field",
+        label,
+        ...(hint ? { hint } : {})
+      },
+      React.createElement("span", { "data-field-control": "" })
+    )
+  );
+  const fieldLabel = field.querySelector<HTMLLabelElement>(".fui-Field__label");
+  if (fieldLabel && control.classList.contains("fluent-dropdown-host")) {
+    const combo = control.querySelector<HTMLElement>('[role="combobox"]');
+    if (combo) {
+      fieldLabel.id ||= `fluent-label-${crypto.randomUUID()}`;
+      combo.setAttribute("aria-labelledby", fieldLabel.id);
+    }
+  } else if (fieldLabel) {
+    fieldLabel.htmlFor = controlId;
+  }
+  field.querySelector("[data-field-control]")?.append(control);
+  bindHostClassName(field, field.querySelector<HTMLElement>(".fui-Field") ?? field);
+  return field;
+}

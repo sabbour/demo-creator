@@ -1,0 +1,223 @@
+import { spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { stringify as stringifyYaml } from "yaml";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const smokeRunId = `${process.pid}-${Date.now()}`;
+const themeOnly = process.argv.includes("--theme-only");
+const c2VisualOnly = process.argv.includes("--c2-visual-only");
+const workspace = path.join(root, "test", `.electron-smoke-workspace-${smokeRunId}`);
+const artifactsDirectory = path.join(root, "test", "artifacts", `smoke-${smokeRunId}`);
+if (c2VisualOnly) {
+  console.log(`[electron-smoke] C2 screenshots: ${artifactsDirectory}`);
+}
+const marker = path.join(workspace, ".demo-creator-electron-smoke");
+const markerText = "Owned by npm run smoke:electron\n";
+const projectDirectory = path.join(workspace, "project");
+const c2VisualProjectPath = path.join(projectDirectory, "demo.yaml");
+const userDataDirectory = path.join(workspace, "user-data");
+const recentProjectADirectory = path.join(workspace, "recent-a");
+const recentProjectBDirectory = path.join(workspace, "recent-b");
+const recentErrorProjectDirectory = path.join(workspace, "recent-error-project");
+const recentProjectAPath = path.join(recentProjectADirectory, "demo.yaml");
+const recentProjectBPath = path.join(recentProjectBDirectory, "demo.yaml");
+const recentMissingPath = path.join(workspace, "missing-project", "demo.yaml");
+const recentListPath = path.join(userDataDirectory, "recent-projects.json");
+const mediaPath = path.join(workspace, "source.png");
+const externalSvgPath = path.join(workspace, "external.svg");
+
+let workspaceExists = false;
+try {
+  await access(workspace);
+  workspaceExists = true;
+} catch (error) {
+  if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") {
+    throw error;
+  }
+}
+
+if (workspaceExists) {
+  let existingMarker;
+  try {
+    existingMarker = await readFile(marker, "utf8");
+  } catch {
+    throw new Error(`Refusing to replace unowned smoke path: ${workspace}`);
+  }
+  if (existingMarker !== markerText) {
+    throw new Error(`Refusing to replace unowned smoke path: ${workspace}`);
+  }
+  await rm(workspace, { recursive: true, force: true });
+}
+
+await mkdir(projectDirectory, { recursive: true });
+await mkdir(path.join(recentProjectADirectory, "references"), { recursive: true });
+await mkdir(recentProjectBDirectory, { recursive: true });
+await mkdir(recentErrorProjectDirectory, { recursive: true });
+await mkdir(path.join(userDataDirectory, "session-data"), { recursive: true });
+await writeFile(marker, markerText, { flag: "wx" });
+await writeFile(
+  recentProjectAPath,
+  stringifyYaml({
+    schemaVersion: 1,
+    id: "smoke-recent-a",
+    name: "Recent A",
+    description: "Recent-project smoke fixture A.",
+    references: [],
+    editions: []
+  })
+);
+await writeFile(
+  recentProjectBPath,
+  stringifyYaml({
+    schemaVersion: 1,
+    id: "smoke-recent-b",
+    name: "Recent B",
+    description: "Recent-project smoke fixture B.",
+    references: [],
+    editions: []
+  })
+);
+await writeFile(path.join(recentProjectADirectory, "references", "preserved.png"), Buffer.from([
+  137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0
+]));
+await writeFile(recentListPath, `${JSON.stringify({
+  schemaVersion: 1,
+  entries: [
+    { name: "Unavailable project", projectFilePath: recentMissingPath },
+    { name: "Recent A", projectFilePath: recentProjectAPath },
+    { name: "Recent B", projectFilePath: recentProjectBPath }
+  ]
+}, null, 2)}\n`);
+if (c2VisualOnly) {
+  await writeFile(
+    c2VisualProjectPath,
+    stringifyYaml({
+      schemaVersion: 1,
+      id: "c2-visual-project",
+      name: "Visual shell check with a project name long enough to fade",
+      description: "Isolated authoring-shell fixture.",
+      references: [],
+      editions: [{
+        schemaVersion: 1,
+        id: "c2-visual-edition",
+        name: "Launch edition with a long name that fades",
+        referenceIds: [],
+        reviewState: "draft",
+        story: {
+          cues: [
+            {
+              id: "c2-visual-cue",
+              narration: "Introduce the demo with a clear first step.",
+              actions: []
+            },
+            {
+              id: "c2-visual-cue-remove",
+              narration: "Show the project outline before the summary.",
+              actions: []
+            },
+            {
+              id: "c2-visual-cue-move",
+              narration: "End with the planned next step.",
+              actions: []
+            }
+          ]
+        }
+      }]
+    })
+  );
+}
+await writeFile(mediaPath, Buffer.from([
+  137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0
+]));
+await writeFile(
+  externalSvgPath,
+  '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://example.test/asset.png"/></svg>'
+);
+
+const environment = {};
+for (const name of [
+  "APPDATA",
+  "COMSPEC",
+  "HOME",
+  "LOCALAPPDATA",
+  "PATH",
+  "PATHEXT",
+  "SYSTEMROOT",
+  "TEMP",
+  "TMP",
+  "USERPROFILE",
+  "WINDIR"
+]) {
+  const key = Object.keys(process.env).find((candidate) => candidate.toUpperCase() === name);
+  if (key && process.env[key]) {
+    environment[name] = process.env[key];
+  }
+}
+Object.assign(environment, {
+  DEMO_CREATOR_SMOKE_PROJECT_DIR: projectDirectory,
+  DEMO_CREATOR_SMOKE_ARTIFACTS: artifactsDirectory,
+  DEMO_CREATOR_SMOKE_MEDIA_PATH: mediaPath,
+  DEMO_CREATOR_SMOKE_EXTERNAL_SVG_PATH: externalSvgPath,
+  DEMO_CREATOR_SMOKE_USER_DATA: userDataDirectory,
+  DEMO_CREATOR_SMOKE_C2_VISUAL_ONLY: c2VisualOnly ? "true" : "false",
+  DEMO_CREATOR_SMOKE_RECENT_A: recentProjectAPath,
+  DEMO_CREATOR_SMOKE_RECENT_B: recentProjectBPath,
+  DEMO_CREATOR_SMOKE_RECENT_MISSING: recentMissingPath,
+  DEMO_CREATOR_SMOKE_RECENT_ERROR_PROJECT_DIR: recentErrorProjectDirectory,
+  DEMO_CREATOR_SMOKE_OPEN_PROJECTS: JSON.stringify(c2VisualOnly
+    ? [c2VisualProjectPath]
+    : [
+        recentProjectAPath,
+        recentProjectBPath,
+        path.join(projectDirectory, "demo.yaml")
+      ])
+});
+
+const require = createRequire(import.meta.url);
+const electronPath = require("electron");
+let timedOut = false;
+let timer;
+
+try {
+  const exitCode = await new Promise((resolve, reject) => {
+    const child = spawn(electronPath, [
+      root,
+      "--m1-electron-smoke",
+      ...(themeOnly || c2VisualOnly ? ["--m1-electron-theme-smoke"] : [])
+    ], {
+      cwd: root,
+      env: environment,
+      stdio: "inherit"
+    });
+    timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+    }, 120_000);
+    timer.unref();
+    child.once("error", reject);
+    child.once("close", (code, signal) => {
+      resolve(code ?? (signal ? 1 : 0));
+    });
+  });
+  if (timedOut) {
+    throw new Error("Electron smoke timed out after 120 seconds.");
+  }
+  if (exitCode !== 0) {
+    throw new Error(`Electron smoke exited with code ${exitCode}.`);
+  }
+  console.log(`[electron-smoke] screenshots saved to ${artifactsDirectory}`);
+} finally {
+  clearTimeout(timer);
+  try {
+    if ((await readFile(marker, "utf8")) === markerText) {
+      await rm(workspace, { recursive: true, force: true });
+    }
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") {
+      throw error;
+    }
+  }
+}

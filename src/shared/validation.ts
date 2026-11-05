@@ -1,0 +1,362 @@
+import { isAlias, isMap, isScalar, isSeq, parseAllDocuments, stringify } from "yaml";
+import { z } from "zod";
+import { actionKinds, type DemoProject, type Edition, type Story } from "./model.js";
+
+const nonBlankString = z.string().min(1).refine((value) => value.trim().length > 0);
+const idSchema = nonBlankString;
+
+const componentRefSchema = z.object({
+  packId: nonBlankString,
+  packVersion: nonBlankString,
+  componentId: nonBlankString
+}).strict();
+
+export const actionSchema = z.object({
+  id: idSchema,
+  kind: z.enum(actionKinds),
+  summary: nonBlankString,
+  target: z.string().optional()
+}).strict();
+
+export const cueSchema = z.object({
+  id: idSchema,
+  narration: z.string(),
+  actions: z.array(actionSchema),
+  componentRef: componentRefSchema.optional()
+}).strict();
+
+export const storySchema = z.object({
+  cues: z.array(cueSchema)
+}).strict();
+
+const generatedActionSchema = actionSchema.extend({
+  target: z.string().nullable()
+}).strict();
+
+const generatedCueSchema = cueSchema.extend({
+  actions: z.array(generatedActionSchema),
+  componentRef: componentRefSchema.nullable()
+}).strict();
+
+export const generatedStorySchema = storySchema.extend({
+  cues: z.array(generatedCueSchema)
+}).strict();
+
+export const generatedChatResponseSchema = z.object({
+  story: generatedStorySchema,
+  a2uiMessages: z.array(z.unknown())
+}).strict();
+
+const generatedChatResponseEnvelopeSchema = z.object({
+  story: z.unknown(),
+  a2uiMessages: z.unknown().optional()
+}).strict();
+
+export interface GeneratedChatResponse {
+  story: Story;
+  a2uiMessages: unknown;
+}
+
+export function normalizeGeneratedChatResponse(value: unknown): GeneratedChatResponse {
+  const response = generatedChatResponseEnvelopeSchema.parse(value);
+  return {
+    story: normalizeGeneratedStory(response.story),
+    a2uiMessages: response.a2uiMessages
+  };
+}
+
+const referenceSchema = z.object({
+  id: idSchema,
+  kind: z.enum(["webPage", "screenshot", "figma", "walkthroughVideo"]),
+  uri: nonBlankString,
+  title: z.string().optional(),
+  notes: z.string().optional()
+}).strict().superRefine((reference, context) => {
+  if (reference.kind === "webPage" || reference.kind === "figma") {
+    try {
+      const url = new URL(reference.uri);
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        context.addIssue({ code: "custom", path: ["uri"], message: "Use an HTTP or HTTPS link." });
+      }
+    } catch {
+      context.addIssue({ code: "custom", path: ["uri"], message: "Enter an absolute HTTP or HTTPS link." });
+    }
+    return;
+  }
+
+  const fileExtension = extension(reference.uri);
+  const allowed = reference.kind === "screenshot"
+    ? [".png", ".jpg", ".jpeg", ".webp", ".svg"]
+    : [".mp4", ".webm"];
+
+  if (!isProjectReferencePath(reference.uri)) {
+    context.addIssue({
+      code: "custom",
+      path: ["uri"],
+      message: "Local media must use a path under references/."
+    });
+  } else if (!allowed.includes(fileExtension)) {
+    context.addIssue({
+      code: "custom",
+      path: ["uri"],
+      message: `This reference kind does not support ${fileExtension || "this file type"}.`
+    });
+  }
+});
+
+const editionSchema = z.object({
+  schemaVersion: z.literal(1),
+  id: idSchema,
+  name: nonBlankString,
+  referenceIds: z.array(idSchema),
+  reviewState: z.enum(["draft", "reviewed"]),
+  story: storySchema,
+  description: z.string().optional()
+}).strict();
+
+const projectSchema = z.object({
+  schemaVersion: z.literal(1),
+  id: idSchema,
+  name: nonBlankString,
+  description: nonBlankString,
+  references: z.array(referenceSchema),
+  editions: z.array(editionSchema),
+  defaultEditionId: idSchema.optional()
+}).strict();
+
+const allowedYamlTags = new Set([
+  "tag:yaml.org,2002:map",
+  "tag:yaml.org,2002:seq",
+  "tag:yaml.org,2002:str",
+  "tag:yaml.org,2002:int",
+  "tag:yaml.org,2002:float",
+  "tag:yaml.org,2002:bool",
+  "tag:yaml.org,2002:null"
+]);
+
+export function isProjectReferencePath(uri: string): boolean {
+  if (!uri.startsWith("references/") || uri.includes("\\") || uri.includes("\0")) {
+    return false;
+  }
+  const parts = uri.split("/");
+  return parts.length > 1 && parts.slice(1).every((part) =>
+    part.length > 0 && part !== "." && part !== ".." && !part.includes(":")
+  );
+}
+
+export function extension(uri: string): string {
+  const leaf = uri.split("/").at(-1) ?? "";
+  const index = leaf.lastIndexOf(".");
+  return index < 0 ? "" : leaf.slice(index).toLowerCase();
+}
+
+export function validateStory(value: unknown): Story {
+  const parsed = storySchema.safeParse(value);
+  if (!parsed.success) {
+    throw new Error(formatIssues(parsed.error.issues));
+  }
+
+  const ids = new Set<string>();
+  for (const [cueIndex, cue] of parsed.data.cues.entries()) {
+    addUniqueId(ids, cue.id, `story.cues[${cueIndex}].id`);
+    for (const [actionIndex, action] of cue.actions.entries()) {
+      addUniqueId(ids, action.id, `story.cues[${cueIndex}].actions[${actionIndex}].id`);
+    }
+  }
+  return parsed.data;
+}
+
+export function normalizeGeneratedStory(value: unknown): Story {
+  const generated = generatedStorySchema.parse(value);
+  return validateStory({
+    cues: generated.cues.map(({ componentRef, actions, ...cue }) => ({
+      ...cue,
+      actions: actions.map(({ target, ...action }) => ({
+        ...action,
+        ...(target === null ? {} : { target })
+      })),
+      ...(componentRef === null ? {} : { componentRef })
+    }))
+  });
+}
+
+export function validateProject(value: unknown): DemoProject {
+  const parsed = projectSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new Error(formatIssues(parsed.error.issues));
+  }
+
+  const project = parsed.data;
+  const referenceIds = new Set<string>();
+  for (const reference of project.references) {
+    addUniqueId(referenceIds, reference.id, `references.${reference.id}`);
+  }
+
+  const editionIds = new Set<string>();
+  for (const edition of project.editions) {
+    addUniqueId(editionIds, edition.id, `editions.${edition.id}`);
+    const linkedIds = new Set<string>();
+    for (const referenceId of edition.referenceIds) {
+      if (!referenceIds.has(referenceId)) {
+        throw new Error(`Edition "${edition.name}" links to missing reference "${referenceId}".`);
+      }
+      addUniqueId(linkedIds, referenceId, `editions.${edition.id}.referenceIds`);
+    }
+
+    validateStory(edition.story);
+    if (edition.reviewState === "reviewed") {
+      validateReviewedPlan(edition);
+    }
+  }
+
+  if (project.defaultEditionId && !editionIds.has(project.defaultEditionId)) {
+    throw new Error(`The default edition "${project.defaultEditionId}" is not in this project.`);
+  }
+
+  return project;
+}
+
+export function validateReviewedPlan(edition: Edition): void {
+  if (edition.story.cues.length === 0) {
+    throw new Error(`Edition "${edition.name}" needs at least one cue before review.`);
+  }
+  for (const [cueIndex, cue] of edition.story.cues.entries()) {
+    if (cue.narration.trim().length === 0) {
+      throw new Error(`Cue ${cueIndex + 1} needs narration before review.`);
+    }
+    for (const [actionIndex, action] of cue.actions.entries()) {
+      if (action.summary.trim().length === 0) {
+        throw new Error(`Action ${actionIndex + 1} in cue ${cueIndex + 1} needs a summary before review.`);
+      }
+    }
+  }
+}
+
+export function parseProjectYaml(source: string): DemoProject {
+  let documents;
+  try {
+    documents = parseAllDocuments(source, {
+      version: "1.2",
+      schema: "core",
+      strict: true,
+      uniqueKeys: true,
+    });
+  } catch (error) {
+    throw new Error(`Could not parse YAML: ${errorMessage(error)}`);
+  }
+  if (documents.length !== 1) {
+    throw new Error("A project file must contain one YAML document.");
+  }
+
+  const document = documents[0];
+  if (!document) {
+    throw new Error("The project file is empty.");
+  }
+  if (document.errors.length > 0 || document.warnings.length > 0) {
+    const issue = document.errors[0] ?? document.warnings[0];
+    throw new Error(`Could not parse YAML: ${issue?.message ?? "Invalid YAML."}`);
+  }
+
+  assertPlainYaml(document.contents);
+  assertIntegerVersionNodes(document.contents);
+
+  let data: unknown;
+  try {
+    data = document.toJS({ maxAliasCount: 0 });
+  } catch (error) {
+    throw new Error(`Could not read YAML data: ${errorMessage(error)}`);
+  }
+  return validateProject(data);
+}
+
+export function stringifyProjectYaml(project: DemoProject): string {
+  const validated = validateProject(project);
+  return stringify(validated, { indent: 2, lineWidth: 0 });
+}
+
+function assertPlainYaml(node: unknown): void {
+  if (node === null || node === undefined) {
+    throw new Error("The project file must contain plain YAML data.");
+  }
+  if (isAlias(node)) {
+    throw new Error("YAML aliases are not supported.");
+  }
+  if (isScalar(node)) {
+    if (node.tag && !allowedYamlTags.has(node.tag)) {
+      throw new Error(`YAML tag "${node.tag}" is not supported.`);
+    }
+    return;
+  }
+  if (isSeq(node)) {
+    if (node.tag && !allowedYamlTags.has(node.tag)) {
+      throw new Error(`YAML tag "${node.tag}" is not supported.`);
+    }
+    for (const item of node.items) {
+      assertPlainYaml(item);
+    }
+    return;
+  }
+  if (isMap(node)) {
+    if (node.tag && !allowedYamlTags.has(node.tag)) {
+      throw new Error(`YAML tag "${node.tag}" is not supported.`);
+    }
+    for (const pair of node.items) {
+      if (!isScalar(pair.key) || typeof pair.key.value !== "string") {
+        throw new Error("Project mappings must use string keys.");
+      }
+      assertPlainYaml(pair.value);
+    }
+    return;
+  }
+  throw new Error("The project file must contain plain mappings, lists, and scalar values.");
+}
+
+function assertIntegerVersionNodes(node: unknown): void {
+  if (isSeq(node)) {
+    for (const item of node.items) {
+      assertIntegerVersionNodes(item);
+    }
+    return;
+  }
+  if (!isMap(node)) {
+    return;
+  }
+
+  for (const pair of node.items) {
+    if (isScalar(pair.key) && pair.key.value === "schemaVersion") {
+      if (!isScalar(pair.value) || typeof pair.value.value !== "number" ||
+          !Number.isInteger(pair.value.value) ||
+          pair.value.tag === "tag:yaml.org,2002:float" ||
+          isDecimalFloatSource(pair.value.source)) {
+        throw new Error("schemaVersion must be an integer YAML value.");
+      }
+    }
+    assertIntegerVersionNodes(pair.value);
+  }
+}
+
+function isDecimalFloatSource(source: string | null | undefined): boolean {
+  if (!source) {
+    return false;
+  }
+  const normalized = source.replaceAll("_", "");
+  return /[.eE]/.test(normalized) &&
+    /^[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?$/.test(normalized);
+}
+
+function addUniqueId(ids: Set<string>, id: string, field: string): void {
+  if (ids.has(id)) {
+    throw new Error(`Duplicate ID "${id}" at ${field}.`);
+  }
+  ids.add(id);
+}
+
+function formatIssues(issues: Array<{ path: PropertyKey[]; message: string }>): string {
+  return issues
+    .map((issue) => `${issue.path.map(String).join(".") || "project"}: ${issue.message}`)
+    .join("; ");
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

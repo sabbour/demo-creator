@@ -1,0 +1,110 @@
+import { z } from "zod";
+
+export const a2uiCatalogId = "demo-creator.chat.v1";
+
+const id = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
+const noData = z.object({}).strict();
+const emptyArguments = noData;
+
+const textComponent = z.object({
+  id,
+  component: z.literal("Text"),
+  text: z.string().max(4000),
+  variant: z.enum(["caption", "body"]).optional(),
+}).strict();
+
+const rowComponent = z.object({
+  id,
+  component: z.literal("Row"),
+  children: z.array(id).min(1).max(16),
+  justify: z.enum(["center", "end", "spaceAround", "spaceBetween", "spaceEvenly", "start", "stretch"]).optional(),
+  align: z.enum(["start", "center", "end", "stretch"]).optional()
+}).strict();
+
+const columnComponent = z.object({
+  id,
+  component: z.literal("Column"),
+  children: z.array(id).min(1).max(16),
+  justify: z.enum(["start", "center", "end", "spaceBetween", "spaceAround", "spaceEvenly", "stretch"]).optional(),
+  align: z.enum(["center", "end", "start", "stretch"]).optional()
+}).strict();
+
+const buttonComponent = z.object({
+  id,
+  component: z.literal("Button"),
+  child: id,
+  variant: z.enum(["default", "primary", "borderless"]).optional(),
+  action: z.object({
+    functionCall: z.object({
+      "@call": z.enum(["reviewStory", "openCurrentEditor"]),
+      catalogId: z.literal(a2uiCatalogId).optional(),
+      args: emptyArguments
+    }).strict()
+  }).strict()
+}).strict();
+
+export const a2uiChatComponentSchema = z.discriminatedUnion("component", [
+  textComponent,
+  rowComponent,
+  columnComponent,
+  buttonComponent
+]);
+
+const componentList = z.array(a2uiChatComponentSchema).min(1).max(64);
+const surfaceId = id;
+
+const createSurface = z.object({
+  version: z.literal("1.0"),
+  createSurface: z.object({
+    surfaceId,
+    catalogId: z.literal(a2uiCatalogId),
+    sendDataModel: z.literal(false).optional(),
+    components: componentList.optional(),
+    dataModel: noData.optional()
+  }).strict()
+}).strict();
+
+const updateComponents = z.object({
+  version: z.literal("1.0"),
+  updateComponents: z.object({
+    surfaceId,
+    components: componentList
+  }).strict()
+}).strict();
+
+const updateDataModel = z.object({
+  version: z.literal("1.0"),
+  updateDataModel: z.object({
+    surfaceId,
+    path: z.enum(["", "/"]).optional(),
+    value: noData.or(z.null())
+  }).strict()
+}).strict();
+
+const deleteSurface = z.object({
+  version: z.literal("1.0"),
+  deleteSurface: z.object({ surfaceId }).strict()
+}).strict();
+
+export const a2uiChatMessageSchema = z.union([
+  createSurface,
+  updateComponents,
+  updateDataModel,
+  deleteSurface
+]);
+
+export const a2uiChatMessagesSchema = z.array(a2uiChatMessageSchema).max(32);
+
+export type A2UIChatComponent = z.infer<typeof a2uiChatComponentSchema>;
+export type A2UIChatMessage = z.infer<typeof a2uiChatMessageSchema>;
+export type A2UIChatMessages = z.infer<typeof a2uiChatMessagesSchema>;
+export type A2UIChatAction = "reviewStory" | "openCurrentEditor";
+
+export interface A2UIChatSurface {
+  requestId: string;
+  projectVersion: string;
+  sequence: number;
+  surfaceId: string;
+  root: "root";
+  components: A2UIChatComponent[];
+}

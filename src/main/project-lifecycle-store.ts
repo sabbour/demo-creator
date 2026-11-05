@@ -1,0 +1,1141 @@
+import { createHash, randomUUID } from "node:crypto";
+import { constants as fsConstants, createReadStream } from "node:fs";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm
+} from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+import type { RecentProject, RecentProjectsResult } from "../shared/ipc.js";
+import type {
+  PrepareProjectDeleteResult,
+  PrepareProjectMigrationResult,
+  ProjectDeletePlan,
+  ProjectDeleteResult,
+  ProjectMigrationResult
+} from "../shared/project-ipc.js";
+import type { DemoProject } from "../shared/model.js";
+import { extension, parseProjectYaml, validateProject } from "../shared/validation.js";
+import { assertMediaFile } from "./safe-media.js";
+import { ProjectSettingsStore } from "./project-settings-store.js";
+import { ProjectStore, validateProjectFiles, type ProjectSnapshot } from "./project-store.js";
+
+export type {
+  PrepareProjectDeleteResult,
+  PrepareProjectMigrationResult,
+  ProjectDeletePlan,
+  ProjectDeleteResult,
+  ProjectMigrationResult
+} from "../shared/project-ipc.js";
+
+const ownershipFileName = ".demo-creator-owner.json";
+const ownershipRegistryName = "project-ownership.json";
+const planLifetimeMs = 5 * 60 * 1000;
+
+interface OwnershipRecord {
+  canonicalPath: string;
+  projectId: string;
+  creationToken: string;
+  device: string;
+  inode: string;
+}
+
+interface OwnershipDocument {
+  schemaVersion: 1;
+  entries: OwnershipRecord[];
+}
+
+interface PathIdentity {
+  path: string;
+  kind: "directory" | "file";
+  device: string;
+  inode: string;
+}
+
+interface ContentIdentity {
+  relativePath: string;
+  sizeBytes: number;
+  sha256: string;
+  device: string;
+  inode: string;
+}
+
+interface SourceAsset {
+  uri: string;
+  sha256: string;
+  sizeBytes: number;
+  device: string;
+  inode: string;
+}
+
+interface SourceSnapshot {
+  projectFilePath: string;
+  directoryPath: string;
+  project: DemoProject;
+  projectBytes: Buffer;
+  projectSha256: string;
+  directoryIdentity: PathIdentity;
+  assets: SourceAsset[];
+}
+
+interface DeletePlanState {
+  projectFilePath: string;
+  directoryPath: string;
+  record: OwnershipRecord;
+  directoryAndAncestors: PathIdentity[];
+  contents: ContentIdentity[];
+  catalogEntryPresent: boolean;
+  expiresAt: number;
+}
+
+interface MigrationPlanState {
+  source: SourceSnapshot;
+  destinationParent: string;
+  destinationParentAndAncestors: PathIdentity[];
+  destinationPath: string;
+  expiresAt: number;
+}
+
+export interface ProjectLifecycleOptions {
+  userDataDirectory: string;
+  homeDirectory?: string;
+  projectStore: ProjectStore;
+  recentProjects: Pick<RecentProjectsStorePort, "find" | "remove">;
+  settingsStore: ProjectSettingsStore;
+  trashItem?: (directoryPath: string) => Promise<void>;
+  protectedRoots?: string[];
+  protectedSubtrees?: string[];
+  renameOwnershipFile?: typeof rename;
+}
+
+interface RecentProjectsStorePort {
+  find(projectFilePath: string): Promise<RecentProject | null>;
+  remove(projectFilePath: string): Promise<RecentProjectsResult>;
+}
+
+export class ProjectLifecycleStore {
+  private readonly registryPath: string;
+  private readonly trashItem: ((directoryPath: string) => Promise<void>) | undefined;
+  private readonly protectedRoots: string[];
+  private readonly protectedSubtrees: string[];
+  private readonly protectedPathsConfigured: boolean;
+  private readonly renameOwnershipFile: typeof rename;
+  private readonly projectStore: ProjectStore;
+  private readonly recentProjects: Pick<RecentProjectsStorePort, "find" | "remove">;
+  private readonly settingsStore: ProjectSettingsStore;
+  private readonly deletePlans = new Map<string, DeletePlanState>();
+  private readonly migrationPlans = new Map<string, MigrationPlanState>();
+  private ownershipQueue: Promise<void> = Promise.resolve();
+
+  constructor(options: ProjectLifecycleOptions) {
+    this.registryPath = path.join(options.userDataDirectory, ownershipRegistryName);
+    this.projectStore = options.projectStore;
+    this.recentProjects = options.recentProjects;
+    this.settingsStore = options.settingsStore;
+    this.trashItem = options.trashItem;
+    this.protectedPathsConfigured =
+      (options.protectedRoots?.length ?? 0) > 0 &&
+      (options.protectedSubtrees?.length ?? 0) > 0;
+    this.protectedRoots = [
+      options.userDataDirectory,
+      options.homeDirectory ?? homedir(),
+      ...(options.protectedRoots ?? [])
+    ].map(normalizePath);
+    this.protectedSubtrees = [
+      options.userDataDirectory,
+      ...(options.protectedSubtrees ?? [])
+    ].map(normalizePath);
+    this.renameOwnershipFile = options.renameOwnershipFile ?? rename;
+  }
+
+  async createDedicated(parentDirectory: string, value: unknown): Promise<{
+    snapshot: ProjectSnapshot;
+    projectFilePath: string;
+    warnings: string[];
+    ownershipRegistered: boolean;
+  }> {
+    const project = validateProject(value);
+    const parent = await inspectPathComponents(parentDirectory, "directory");
+    const directoryPath = path.join(parent.path, `${folderName(project.name)}-${randomUUID()}`);
+    this.assertSafeTarget(directoryPath);
+    await assertPathIdentities(parent.components);
+    await mkdir(directoryPath, { recursive: false });
+
+    const created = await this.projectStore.create(directoryPath, project);
+    const projectFilePath = path.join(await realpath(directoryPath), "demo.yaml");
+    const warnings = [...created.warnings];
+    let ownershipRegistered = false;
+    try {
+      await this.registerOwnership(path.dirname(projectFilePath), created.snapshot.project.id);
+      ownershipRegistered = true;
+    } catch (error) {
+      warnings.push(`The project was created, but ownership could not be recorded: ${errorMessage(error)} Delete is disabled for this folder.`);
+    }
+    return { ...created, projectFilePath, warnings, ownershipRegistered };
+  }
+
+  async prepareDelete(projectFilePath: string): Promise<PrepareProjectDeleteResult> {
+    if (!this.trashItem) {
+      return { kind: "unavailable", reason: "Recycle Bin support is not configured. Delete is disabled." };
+    }
+    if (!this.protectedPathsConfigured) {
+      return { kind: "unavailable", reason: "Protected path checks are not configured. Delete is disabled." };
+    }
+
+    try {
+      const authorized = await this.authorizeProjectPath(projectFilePath);
+      const source = await readProject(projectFilePath);
+      const record = await this.findOwnershipRecord(source.directoryPath);
+      if (!record || record.projectId !== source.project.id) {
+        return {
+          kind: "unavailable",
+          reason: "This project has no matching app-owned folder record. Migrate it to a dedicated folder before Delete."
+        };
+      }
+
+      this.assertSafeTarget(source.directoryPath);
+      await verifyOwnerMarker(source.directoryPath, record);
+      const ownership = await inspectPathComponents(source.directoryPath, "directory");
+      assertStrongIdentity(ownership.final);
+      if (ownership.final.device !== record.device || ownership.final.inode !== record.inode) {
+        throw new Error("The project folder identity does not match its ownership record.");
+      }
+      const contents = await collectOwnedContents(source.directoryPath, source.project);
+      const confirmationId = randomUUID();
+      const expiresAt = Date.now() + planLifetimeMs;
+      this.deletePlans.set(confirmationId, {
+        projectFilePath: source.projectFilePath,
+        directoryPath: source.directoryPath,
+        record,
+        directoryAndAncestors: ownership.components,
+        contents,
+        catalogEntryPresent: authorized.catalogEntryPresent,
+        expiresAt
+      });
+      return {
+        kind: "ready",
+        plan: {
+          confirmationId,
+          projectName: source.project.name,
+          projectDirectory: source.directoryPath,
+          contents: contents.map(({ relativePath, sizeBytes }) => ({ relativePath, sizeBytes })),
+          expiresAt
+        }
+      };
+    } catch (error) {
+      return { kind: "unavailable", reason: errorMessage(error) };
+    }
+  }
+
+  async confirmDelete(confirmationId: string, confirmed: boolean): Promise<ProjectDeleteResult> {
+    if (typeof confirmationId !== "string" || !confirmationId.trim() || typeof confirmed !== "boolean") {
+      return {
+        kind: "failed",
+        reason: "The project delete confirmation is invalid.",
+        partial: false,
+        stopUsingProject: false,
+        catalogRetained: true
+      };
+    }
+    const plan = this.deletePlans.get(confirmationId);
+    this.deletePlans.delete(confirmationId);
+    if (!plan) {
+      return {
+        kind: "failed",
+        reason: "This delete plan is missing, expired, or already used.",
+        partial: false,
+        stopUsingProject: false,
+        catalogRetained: true
+      };
+    }
+    if (!confirmed) {
+      return { kind: "cancelled" };
+    }
+    return this.projectStore.withProjectWriteLock(() => this.confirmDeletePlan(plan));
+  }
+
+  private async confirmDeletePlan(plan: DeletePlanState): Promise<ProjectDeleteResult> {
+    const trashItem = this.trashItem;
+    if (Date.now() > plan.expiresAt || !trashItem) {
+      return this.failedDelete(plan, "The delete plan expired or Recycle Bin support is unavailable.", false);
+    }
+
+    return this.settingsStore.withProjectSettingsLock(plan.projectFilePath, async (settings) => {
+      if (settings.status === "pending" || settings.status === "error") {
+        return this.failedDelete(plan, "Resolve the project settings error before deleting this project.", false);
+      }
+
+      try {
+        const authorized = await this.authorizeProjectPath(plan.projectFilePath);
+        if (!authorized.catalogEntryPresent && !this.isActiveProject(plan.projectFilePath)) {
+          throw new Error("This project is no longer in recent projects or open.");
+        }
+        await this.verifyDeletePlan(plan);
+      } catch (error) {
+        const unchanged = await this.deleteTargetStillMatches(plan).catch(() => false);
+        if (!unchanged) {
+          this.projectStore.closeIfCurrentPath(plan.projectFilePath);
+        }
+        return this.failedDelete(plan, errorMessage(error), false, !unchanged);
+      }
+
+      try {
+        await trashItem(plan.directoryPath);
+      } catch (error) {
+        const unchanged = await this.deleteTargetStillMatches(plan).catch(() => false);
+        const stopUsingProject = !unchanged;
+        if (stopUsingProject) {
+          this.projectStore.closeIfCurrentPath(plan.projectFilePath);
+        }
+        return this.failedDelete(
+          plan,
+          `Recycle Bin move failed: ${errorMessage(error)}${unchanged ? "" : " The folder may have changed; normal project use is stopped."}`,
+          !unchanged,
+          stopUsingProject
+        );
+      }
+
+      if (await pathExists(plan.directoryPath)) {
+        const unchanged = await this.deleteTargetStillMatches(plan).catch(() => false);
+        const stopUsingProject = !unchanged;
+        if (stopUsingProject) {
+          this.projectStore.closeIfCurrentPath(plan.projectFilePath);
+        }
+        return this.failedDelete(
+          plan,
+          "The Recycle Bin call returned, but the project folder is still present. No successful deletion is reported.",
+          !unchanged,
+          stopUsingProject
+        );
+      }
+
+      this.projectStore.closeIfCurrentPath(plan.projectFilePath);
+      const warnings: string[] = [];
+      try {
+        await this.removeOwnershipRecord(plan.record);
+      } catch {
+        warnings.push("The folder moved to the Recycle Bin, but its ownership record could not be removed.");
+      }
+
+      let catalogRemoved = true;
+      if (plan.catalogEntryPresent) {
+        const removal = await this.recentProjects.remove(plan.projectFilePath);
+        if (removal.error) {
+          catalogRemoved = false;
+          warnings.push("The folder moved to the Recycle Bin, but the recent-project entry could not be removed.");
+        }
+      }
+      return {
+        kind: "deleted",
+        projectDirectory: plan.directoryPath,
+        catalogRemoved,
+        warnings
+      };
+    });
+  }
+
+  async prepareMigration(projectFilePath: string): Promise<PrepareProjectMigrationResult> {
+    try {
+      await this.authorizeProjectPath(projectFilePath);
+      const source = await captureSource(projectFilePath);
+      const parent = await inspectPathComponents(path.dirname(source.directoryPath), "directory");
+      const destinationPath = path.join(parent.path, `${folderName(source.project.name)}-${randomUUID()}`);
+      this.assertSafeTarget(destinationPath);
+      if (isWithin(source.directoryPath, destinationPath) || isWithin(destinationPath, source.directoryPath)) {
+        throw new Error("The migrated project must use a separate sibling folder.");
+      }
+      const confirmationId = randomUUID();
+      this.migrationPlans.set(confirmationId, {
+        source,
+        destinationParent: parent.path,
+        destinationParentAndAncestors: parent.components,
+        destinationPath,
+        expiresAt: Date.now() + planLifetimeMs
+      });
+      return {
+        kind: "ready",
+        confirmationId,
+        sourceDirectory: source.directoryPath,
+        destinationDirectory: destinationPath,
+        projectName: source.project.name,
+        copiedFiles: ["demo.yaml", ...source.assets.map((asset) => asset.uri)],
+        expiresAt: Date.now() + planLifetimeMs
+      };
+    } catch (error) {
+      return { kind: "unavailable", reason: errorMessage(error) };
+    }
+  }
+
+  async confirmMigration(confirmationId: string, confirmed: boolean): Promise<ProjectMigrationResult> {
+    const plan = this.migrationPlans.get(confirmationId);
+    this.migrationPlans.delete(confirmationId);
+    if (!plan) {
+      return {
+        kind: "failed",
+        destinationDirectory: "",
+        reason: "This migration plan is missing, expired, or already used.",
+        ownershipRegistered: false
+      };
+    }
+    if (!confirmed) {
+      return { kind: "cancelled" };
+    }
+    return this.projectStore.withProjectWriteLock(() => this.migrateWithPlan(plan));
+  }
+
+  private async migrateWithPlan(plan: MigrationPlanState): Promise<ProjectMigrationResult> {
+    if (Date.now() > plan.expiresAt) {
+      return {
+        kind: "failed",
+        destinationDirectory: plan.destinationPath,
+        reason: "The migration plan expired. The source project was not changed.",
+        ownershipRegistered: false
+      };
+    }
+
+    let destinationCreated = false;
+    try {
+      const authorized = await this.authorizeProjectPath(plan.source.projectFilePath);
+      if (!authorized.catalogEntryPresent && !this.isActiveProject(plan.source.projectFilePath)) {
+        throw new Error("This project is no longer in recent projects or open.");
+      }
+      await verifySourceSnapshot(plan.source);
+      await assertPathIdentities(plan.destinationParentAndAncestors);
+      this.assertSafeTarget(plan.destinationPath);
+      await mkdir(plan.destinationPath, { recursive: false });
+      destinationCreated = true;
+
+      const createdDirectories = new Map<string, PathIdentity[]>();
+      const destinationIdentity = await inspectPathComponents(plan.destinationPath, "directory");
+      createdDirectories.set(normalizePath(destinationIdentity.path), destinationIdentity.components);
+      await assertPathIdentities(destinationIdentity.components);
+      await writeExclusive(path.join(plan.destinationPath, "demo.yaml"), plan.source.projectBytes);
+      for (const asset of plan.source.assets) {
+        const destination = path.join(plan.destinationPath, ...asset.uri.split("/"));
+        const parentDirectories = await ensureMigrationAssetDirectories(plan.destinationPath, asset.uri, createdDirectories);
+        await assertPathIdentities(parentDirectories);
+        const sourceAssetPath = path.join(plan.source.directoryPath, ...asset.uri.split("/"));
+        const sourceAssetIdentity = await inspectPathComponents(sourceAssetPath, "file");
+        if (sourceAssetIdentity.final.device !== asset.device ||
+            sourceAssetIdentity.final.inode !== asset.inode) {
+          throw new Error(`The source reference "${asset.uri}" identity changed before copying.`);
+        }
+        await assertMediaFile(sourceAssetIdentity.path, mediaKindFromPath(asset.uri)!);
+        await copyFile(sourceAssetIdentity.path, destination, fsConstants.COPYFILE_EXCL);
+        const copiedIdentity = await inspectPathComponents(destination, "file");
+        const copiedHash = await hashFile(copiedIdentity.path);
+        if (copiedHash.sha256 !== asset.sha256 || copiedHash.sizeBytes !== asset.sizeBytes) {
+          throw new Error(`The copied reference "${asset.uri}" did not match the source snapshot.`);
+        }
+        const sourceAfterCopy = await inspectPathComponents(sourceAssetPath, "file");
+        if (sourceAfterCopy.final.device !== asset.device || sourceAfterCopy.final.inode !== asset.inode ||
+            (await hashFile(sourceAfterCopy.path)).sha256 !== asset.sha256) {
+          throw new Error(`The source reference "${asset.uri}" changed while copying.`);
+        }
+      }
+
+      const copied = await readProject(path.join(plan.destinationPath, "demo.yaml"));
+      if (copied.projectSha256 !== plan.source.projectSha256 ||
+          JSON.stringify(copied.project) !== JSON.stringify(plan.source.project)) {
+        throw new Error("The copied project did not match the validated source.");
+      }
+      await validateProjectFiles(copied.project, copied.directoryPath);
+      await verifySourceSnapshot(plan.source);
+      await this.settingsStore.copyForProjectMigration(
+        plan.source.projectFilePath,
+        path.join(plan.destinationPath, "demo.yaml")
+      );
+      await this.registerOwnership(plan.destinationPath, copied.project.id);
+      return {
+        kind: "migrated",
+        projectFilePath: path.join(plan.destinationPath, "demo.yaml"),
+        destinationDirectory: plan.destinationPath,
+        project: copied.project,
+        warnings: []
+      };
+    } catch (error) {
+      return {
+        kind: "failed",
+        destinationDirectory: destinationCreated ? plan.destinationPath : "",
+        reason: `${errorMessage(error)} The source was not changed, and the copy has no confirmed ownership record.`,
+        ownershipRegistered: false
+      };
+    }
+  }
+
+  private async authorizeProjectPath(projectFilePath: string): Promise<{ catalogEntryPresent: boolean }> {
+    if (typeof projectFilePath !== "string" || !path.isAbsolute(projectFilePath) ||
+        path.basename(projectFilePath).toLowerCase() !== "demo.yaml") {
+      throw new Error("Choose a project from the recent list or the open project.");
+    }
+    const entry = await this.recentProjects.find(projectFilePath);
+    if (!entry && !this.isActiveProject(projectFilePath)) {
+      throw new Error("This project is no longer in recent projects or open.");
+    }
+    return { catalogEntryPresent: entry !== null };
+  }
+
+  private isActiveProject(projectFilePath: string): boolean {
+    if (!this.projectStore.hasOpenProject()) {
+      return false;
+    }
+    return samePath(
+      this.projectStore.getOpenProjectContext().filePath,
+      projectFilePath
+    );
+  }
+
+  private async findOwnershipRecord(directoryPath: string): Promise<OwnershipRecord | null> {
+    const entries = await this.readOwnershipRegistry();
+    return entries.find((entry) => samePath(entry.canonicalPath, directoryPath)) ?? null;
+  }
+
+  private async registerOwnership(directoryPath: string, projectId: string): Promise<void> {
+    await this.serializeOwnership(async () => {
+      await ensureRegularDirectory(path.dirname(this.registryPath));
+      const folder = await inspectPathComponents(directoryPath, "directory");
+      assertStrongIdentity(folder.final);
+      this.assertSafeTarget(folder.path);
+      const source = await readProject(path.join(folder.path, "demo.yaml"));
+      if (source.project.id !== projectId) {
+        throw new Error("The project ID changed before ownership was recorded.");
+      }
+      await collectOwnedContents(folder.path, source.project, false);
+      const record: OwnershipRecord = {
+        canonicalPath: folder.path,
+        projectId,
+        creationToken: randomUUID(),
+        device: folder.final.device,
+        inode: folder.final.inode
+      };
+      const entries = await this.readOwnershipRegistry();
+      if (entries.some((entry) => samePath(entry.canonicalPath, folder.path))) {
+        throw new Error("This project folder already has an ownership record.");
+      }
+
+      await writeExclusive(
+        path.join(folder.path, ownershipFileName),
+        serializeOwnershipRecord(record)
+      );
+      await this.writeOwnershipRegistry([...entries, record]);
+    });
+  }
+
+  private async removeOwnershipRecord(record: OwnershipRecord): Promise<void> {
+    await this.serializeOwnership(async () => {
+      const entries = await this.readOwnershipRegistry();
+      const next = entries.filter((entry) =>
+        !(samePath(entry.canonicalPath, record.canonicalPath) &&
+          entry.creationToken === record.creationToken)
+      );
+      if (next.length !== entries.length) {
+        await this.writeOwnershipRegistry(next);
+      }
+    });
+  }
+
+  private async readOwnershipRegistry(): Promise<OwnershipRecord[]> {
+    try {
+      const info = await lstat(this.registryPath);
+      if (!info.isFile() || info.isSymbolicLink()) {
+        throw new Error("The ownership registry must be a regular file.");
+      }
+      return parseOwnershipDocument(await readFile(this.registryPath, "utf8")).entries;
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") {
+        return [];
+      }
+      throw new Error(`The project ownership registry is unreadable: ${errorMessage(error)}`);
+    }
+  }
+
+  private async writeOwnershipRegistry(entries: OwnershipRecord[]): Promise<void> {
+    const document: OwnershipDocument = { schemaVersion: 1, entries };
+    const bytes = Buffer.from(`${JSON.stringify(document, null, 2)}\n`, "utf8");
+    const temporaryPath = path.join(
+      path.dirname(this.registryPath),
+      `.${path.basename(this.registryPath)}.${randomUUID()}.tmp`
+    );
+    let handle: FileHandle | undefined;
+    let committed = false;
+    try {
+      handle = await open(temporaryPath, "wx", 0o600);
+      await handle.writeFile(bytes);
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
+
+      const written = await readFile(temporaryPath);
+      if (JSON.stringify(parseOwnershipDocument(written.toString("utf8"))) !== JSON.stringify(document)) {
+        throw new Error("The temporary ownership registry did not match the validated data.");
+      }
+      try {
+        await replaceOwnershipFile(this.renameOwnershipFile, temporaryPath, this.registryPath);
+      } catch (error) {
+        const current = await readFile(this.registryPath).catch(() => Buffer.alloc(0));
+        if (!current.equals(bytes)) {
+          throw error;
+        }
+      }
+      committed = true;
+    } finally {
+      await handle?.close().catch(() => undefined);
+      if (!committed) {
+        await rm(temporaryPath, { force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  private async verifyDeletePlan(plan: DeletePlanState): Promise<void> {
+    this.assertSafeTarget(plan.directoryPath);
+    const currentFolder = await inspectPathComponents(plan.directoryPath, "directory");
+    assertPathIdentityListsEqual(plan.directoryAndAncestors, currentFolder.components);
+    if (!samePath(currentFolder.path, plan.directoryPath) ||
+        currentFolder.final.device !== plan.record.device ||
+        currentFolder.final.inode !== plan.record.inode) {
+      throw new Error("The confirmed project folder identity changed.");
+    }
+
+    const currentRecord = await this.findOwnershipRecord(plan.directoryPath);
+    if (!currentRecord || !sameOwnershipRecord(currentRecord, plan.record)) {
+      throw new Error("The project ownership record changed after confirmation.");
+    }
+    await verifyOwnerMarker(plan.directoryPath, plan.record);
+    const source = await readProject(plan.projectFilePath);
+    if (source.project.id !== plan.record.projectId) {
+      throw new Error("The project ID changed after confirmation.");
+    }
+    const contents = await collectOwnedContents(plan.directoryPath, source.project);
+    assertContentListsEqual(plan.contents, contents);
+  }
+
+  private async deleteTargetStillMatches(plan: DeletePlanState): Promise<boolean> {
+    if (!(await pathExists(plan.directoryPath))) {
+      return false;
+    }
+    await this.verifyDeletePlan(plan);
+    return true;
+  }
+
+  private failedDelete(
+    plan: DeletePlanState,
+    reason: string,
+    partial: boolean,
+    stopUsingProject = false
+  ): ProjectDeleteResult {
+    return {
+      kind: "failed",
+      projectDirectory: plan.directoryPath,
+      reason,
+      partial,
+      stopUsingProject,
+      catalogRetained: true
+    };
+  }
+
+  private assertSafeTarget(directoryPath: string): void {
+    const target = normalizePath(directoryPath);
+    const root = path.parse(target).root;
+    if (samePath(target, root)) {
+      throw new Error("A drive or share root cannot be a project target.");
+    }
+    for (const protectedRoot of this.protectedRoots) {
+      if (samePath(target, protectedRoot) || isWithin(target, protectedRoot)) {
+        throw new Error("A protected folder or one of its parent folders cannot be a project target.");
+      }
+    }
+    for (const protectedSubtree of this.protectedSubtrees) {
+      if (samePath(target, protectedSubtree) || isWithin(protectedSubtree, target)) {
+        throw new Error("A project inside a protected workspace cannot be deleted.");
+      }
+    }
+  }
+
+  private serializeOwnership<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.ownershipQueue.then(action, action);
+    this.ownershipQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+}
+
+async function readProject(projectFilePath: string): Promise<SourceSnapshot> {
+  const file = await inspectPathComponents(projectFilePath, "file");
+  if (path.basename(file.path).toLowerCase() !== "demo.yaml") {
+    throw new Error("Open a project file named demo.yaml.");
+  }
+  const projectBytes = await readFile(file.path);
+  const project = parseProjectYaml(projectBytes.toString("utf8"));
+  const directoryPath = path.dirname(file.path);
+  await validateProjectFiles(project, directoryPath);
+  const directory = await inspectPathComponents(directoryPath, "directory");
+  return {
+    projectFilePath: file.path,
+    directoryPath: directory.path,
+    project,
+    projectBytes,
+    projectSha256: sha256(projectBytes),
+    directoryIdentity: directory.final,
+    assets: await captureAssets(project, directory.path)
+  };
+}
+
+async function captureSource(projectFilePath: string): Promise<SourceSnapshot> {
+  return readProject(projectFilePath);
+}
+
+async function captureAssets(project: DemoProject, directoryPath: string): Promise<SourceAsset[]> {
+  const uniqueUris = new Map<string, string>();
+  for (const reference of project.references) {
+    if (reference.kind === "screenshot" || reference.kind === "walkthroughVideo") {
+      uniqueUris.set(reference.uri, reference.kind);
+    }
+  }
+
+  const assets: SourceAsset[] = [];
+  for (const [uri, kind] of uniqueUris) {
+    const filePath = path.join(directoryPath, ...uri.split("/"));
+    const identity = await inspectPathComponents(filePath, "file");
+    await assertMediaFile(identity.path, kind as "screenshot" | "walkthroughVideo");
+    const bytesHash = await hashFile(identity.path);
+    const verifiedIdentity = await inspectPathComponents(identity.path, "file");
+    if (verifiedIdentity.final.device !== identity.final.device ||
+        verifiedIdentity.final.inode !== identity.final.inode) {
+      throw new Error(`The source reference "${uri}" changed while it was read.`);
+    }
+    assets.push({
+      uri,
+      sha256: bytesHash.sha256,
+      sizeBytes: bytesHash.sizeBytes,
+      device: verifiedIdentity.final.device,
+      inode: verifiedIdentity.final.inode
+    });
+  }
+  return assets;
+}
+
+async function verifySourceSnapshot(expected: SourceSnapshot): Promise<void> {
+  const current = await captureSource(expected.projectFilePath);
+  if (!samePath(current.directoryPath, expected.directoryPath) ||
+      current.projectSha256 !== expected.projectSha256 ||
+      current.directoryIdentity.device !== expected.directoryIdentity.device ||
+      current.directoryIdentity.inode !== expected.directoryIdentity.inode ||
+      current.assets.length !== expected.assets.length) {
+    throw new Error("The source project changed after the migration plan was made.");
+  }
+  for (const [index, asset] of current.assets.entries()) {
+    const previous = expected.assets[index];
+    if (!previous || asset.uri !== previous.uri || asset.sha256 !== previous.sha256 ||
+        asset.sizeBytes !== previous.sizeBytes || asset.device !== previous.device ||
+        asset.inode !== previous.inode) {
+      throw new Error("A source reference changed after the migration plan was made.");
+    }
+  }
+}
+
+async function collectOwnedContents(
+  directoryPath: string,
+  project: DemoProject,
+  requireMarker = true
+): Promise<ContentIdentity[]> {
+  const rootEntries = await readdir(directoryPath);
+  const allowedRootEntries = new Set(["demo.yaml", ownershipFileName, "references"]);
+  if (rootEntries.some((entry) => !allowedRootEntries.has(entry)) ||
+      !rootEntries.includes("demo.yaml") || (requireMarker && !rootEntries.includes(ownershipFileName))) {
+    throw new Error("The project folder contains unexpected files or directories.");
+  }
+
+  const contents: ContentIdentity[] = [];
+  contents.push(await inspectContent(path.join(directoryPath, "demo.yaml"), "demo.yaml"));
+  if (rootEntries.includes(ownershipFileName)) {
+    contents.push(await inspectContent(
+      path.join(directoryPath, ownershipFileName),
+      ownershipFileName
+    ));
+  }
+
+  const assetKinds = new Map<string, "screenshot" | "walkthroughVideo">();
+  for (const reference of project.references) {
+    if (reference.kind === "screenshot" || reference.kind === "walkthroughVideo") {
+      assetKinds.set(reference.uri, reference.kind);
+    }
+  }
+
+  const referencesDirectory = path.join(directoryPath, "references");
+  if (rootEntries.includes("references")) {
+    const referenceDirectoryIdentity = await inspectPathComponents(referencesDirectory, "directory");
+    const expectedPaths = new Set(assetKinds.keys());
+    const foundPaths = new Set<string>();
+    await walkReferences(referencesDirectory, "references", assetKinds, foundPaths, contents);
+    for (const uri of expectedPaths) {
+      if (!foundPaths.has(uri)) {
+        throw new Error(`Project reference "${uri}" is missing from the owned folder.`);
+      }
+    }
+    if (referenceDirectoryIdentity.final.kind !== "directory") {
+      throw new Error("The project references path is not a regular folder.");
+    }
+  } else if (assetKinds.size > 0) {
+    throw new Error("The project references folder is missing.");
+  }
+  return contents.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
+}
+
+async function walkReferences(
+  directory: string,
+  relativeDirectory: string,
+  assetKinds: Map<string, "screenshot" | "walkthroughVideo">,
+  foundPaths: Set<string>,
+  contents: ContentIdentity[]
+): Promise<number> {
+  const entries = await readdir(directory, { withFileTypes: true });
+  let fileCount = 0;
+  for (const entry of entries) {
+    const fullPath = path.join(directory, entry.name);
+    const relativePath = `${relativeDirectory}/${entry.name}`;
+    if (entry.isSymbolicLink()) {
+      throw new Error(`The project folder contains a symbolic link at "${relativePath}".`);
+    }
+    if (entry.isDirectory()) {
+      const identity = await inspectPathComponents(fullPath, "directory");
+      contents.push({
+        relativePath: `${relativePath}/`,
+        sizeBytes: 0,
+        sha256: "",
+        device: identity.final.device,
+        inode: identity.final.inode
+      });
+      if (await walkReferences(fullPath, relativePath, assetKinds, foundPaths, contents) === 0) {
+        throw new Error(`The project folder contains an empty directory at "${relativePath}".`);
+      }
+      continue;
+    }
+    if (!entry.isFile()) {
+      throw new Error(`The project folder contains an unexpected file at "${relativePath}".`);
+    }
+    if (foundPaths.has(relativePath)) {
+      throw new Error(`The project folder contains a duplicate asset path "${relativePath}".`);
+    }
+    foundPaths.add(relativePath);
+    const kind = assetKinds.get(relativePath) ?? mediaKindFromPath(relativePath);
+    if (!kind) {
+      throw new Error(`The project folder contains unsupported media at "${relativePath}".`);
+    }
+    await assertMediaFile(fullPath, kind);
+    contents.push(await inspectContent(fullPath, relativePath));
+    fileCount += 1;
+  }
+  return fileCount;
+}
+
+function mediaKindFromPath(filePath: string): "screenshot" | "walkthroughVideo" | null {
+  const fileExtension = extension(filePath);
+  if ([".png", ".jpg", ".jpeg", ".webp", ".svg"].includes(fileExtension)) {
+    return "screenshot";
+  }
+  if ([".mp4", ".webm"].includes(fileExtension)) {
+    return "walkthroughVideo";
+  }
+  return null;
+}
+
+async function inspectContent(filePath: string, relativePath: string): Promise<ContentIdentity> {
+  const identity = await inspectPathComponents(filePath, "file");
+  const hashed = await hashFile(identity.path);
+  return {
+    relativePath,
+    sizeBytes: hashed.sizeBytes,
+    sha256: hashed.sha256,
+    device: identity.final.device,
+    inode: identity.final.inode
+  };
+}
+
+async function verifyOwnerMarker(directoryPath: string, expected: OwnershipRecord): Promise<void> {
+  const markerPath = path.join(directoryPath, ownershipFileName);
+  await inspectPathComponents(markerPath, "file");
+  const marker = parseOwnershipMarker(await readFile(markerPath, "utf8"));
+  if (!sameOwnershipRecord(marker, expected)) {
+    throw new Error("The project ownership marker does not match the registry.");
+  }
+}
+
+async function inspectPathComponents(
+  targetPath: string,
+  expectedType: "directory" | "file"
+): Promise<{ path: string; components: PathIdentity[]; final: PathIdentity }> {
+  if (typeof targetPath !== "string" || !path.isAbsolute(targetPath)) {
+    throw new Error("A canonical absolute path is required.");
+  }
+  const absolutePath = path.normalize(path.resolve(targetPath));
+  const parsed = path.parse(absolutePath);
+  const paths = [parsed.root];
+  let current = parsed.root;
+  for (const part of absolutePath.slice(parsed.root.length).split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    paths.push(current);
+  }
+
+  const components: PathIdentity[] = [];
+  for (const [index, componentPath] of paths.entries()) {
+    const info = await lstat(componentPath, { bigint: true });
+    if (info.isSymbolicLink()) {
+      throw new Error(`The path contains a symbolic link: "${componentPath}".`);
+    }
+    const final = index === paths.length - 1;
+    if (!final && !info.isDirectory()) {
+      throw new Error(`A path component is not a regular folder: "${componentPath}".`);
+    }
+    if (final && expectedType === "directory" && !info.isDirectory()) {
+      throw new Error("The project target must be a regular folder.");
+    }
+    if (final && expectedType === "file" && !info.isFile()) {
+      throw new Error("The project file must be a regular file.");
+    }
+    components.push({
+      path: componentPath,
+      kind: info.isDirectory() ? "directory" : "file",
+      device: info.dev.toString(),
+      inode: info.ino.toString()
+    });
+  }
+
+  const canonicalPath = await realpath(absolutePath);
+  if (!samePath(canonicalPath, absolutePath)) {
+    throw new Error("The project path resolves through a link or alias.");
+  }
+  return { path: canonicalPath, components, final: components[components.length - 1]! };
+}
+
+async function assertPathIdentities(expected: PathIdentity[]): Promise<void> {
+  const current = await inspectPathComponents(
+    expected[expected.length - 1]!.path,
+    expected[expected.length - 1]!.kind
+  );
+  assertPathIdentityListsEqual(expected, current.components);
+}
+
+async function ensureRegularDirectory(directory: string): Promise<void> {
+  const info = await lstat(directory);
+  if (!info.isDirectory() || info.isSymbolicLink()) {
+    throw new Error(`The storage folder is not a regular directory: "${directory}".`);
+  }
+}
+
+async function writeExclusive(filePath: string, bytes: Buffer): Promise<void> {
+  const handle = await open(filePath, "wx", 0o600);
+  try {
+    await handle.writeFile(bytes);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function ensureMigrationAssetDirectories(
+  root: string,
+  uri: string,
+  createdDirectories: Map<string, PathIdentity[]>
+): Promise<PathIdentity[]> {
+  let current = root;
+  for (const part of uri.split("/").slice(0, -1)) {
+    current = path.join(current, part);
+    const key = normalizePath(current);
+    const known = createdDirectories.get(key);
+    if (known) {
+      await assertPathIdentities(known);
+      continue;
+    }
+    await mkdir(current, { recursive: false });
+    const identity = await inspectPathComponents(current, "directory");
+    createdDirectories.set(key, identity.components);
+  }
+  return createdDirectories.get(normalizePath(current))!;
+}
+
+async function replaceOwnershipFile(
+  renameFile: typeof rename,
+  source: string,
+  destination: string
+): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await renameFile(source, destination);
+      return;
+    } catch (error) {
+      if (process.platform !== "win32" || errorCode(error) !== "EPERM" || attempt === 4) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+}
+
+function parseOwnershipDocument(source: string): OwnershipDocument {
+  let value: unknown;
+  try {
+    value = JSON.parse(source);
+  } catch {
+    throw new Error("The ownership registry contains invalid JSON.");
+  }
+  if (!isRecord(value) || !hasExactKeys(value, ["schemaVersion", "entries"]) ||
+      value.schemaVersion !== 1 || !Array.isArray(value.entries)) {
+    throw new Error("The ownership registry has an unsupported or invalid format.");
+  }
+  const entries = value.entries.map(parseOwnershipRecord);
+  const paths = entries.map((entry) => normalizePath(entry.canonicalPath));
+  if (new Set(paths).size !== paths.length) {
+    throw new Error("The ownership registry contains duplicate folder paths.");
+  }
+  return { schemaVersion: 1, entries };
+}
+
+function parseOwnershipRecord(value: unknown): OwnershipRecord {
+  if (!isRecord(value) || !hasExactKeys(value, [
+    "canonicalPath", "projectId", "creationToken", "device", "inode"
+  ]) || typeof value.canonicalPath !== "string" || !path.isAbsolute(value.canonicalPath) ||
+      typeof value.projectId !== "string" || !value.projectId.trim() ||
+      typeof value.creationToken !== "string" || !value.creationToken.trim() ||
+      typeof value.device !== "string" || typeof value.inode !== "string") {
+    throw new Error("A project ownership record is invalid.");
+  }
+  return {
+    canonicalPath: path.normalize(path.resolve(value.canonicalPath)),
+    projectId: value.projectId,
+    creationToken: value.creationToken,
+    device: value.device,
+    inode: value.inode
+  };
+}
+
+function parseOwnershipMarker(source: string): OwnershipRecord {
+  let value: unknown;
+  try {
+    value = JSON.parse(source);
+  } catch {
+    throw new Error("The project ownership marker contains invalid JSON.");
+  }
+  if (!isRecord(value) || !hasExactKeys(value, [
+    "schemaVersion", "canonicalPath", "projectId", "creationToken", "device", "inode"
+  ]) || value.schemaVersion !== 1) {
+    throw new Error("The project ownership marker has an unsupported or invalid format.");
+  }
+  const { schemaVersion: _schemaVersion, ...record } = value;
+  return parseOwnershipRecord(record);
+}
+
+function serializeOwnershipRecord(record: OwnershipRecord): Buffer {
+  return Buffer.from(`${JSON.stringify({ schemaVersion: 1, ...record }, null, 2)}\n`, "utf8");
+}
+
+function sameOwnershipRecord(left: OwnershipRecord, right: OwnershipRecord): boolean {
+  return samePath(left.canonicalPath, right.canonicalPath) &&
+    left.projectId === right.projectId &&
+    left.creationToken === right.creationToken &&
+    left.device === right.device &&
+    left.inode === right.inode;
+}
+
+function assertPathIdentityListsEqual(expected: PathIdentity[], current: PathIdentity[]): void {
+  if (expected.length !== current.length || expected.some((identity, index) => {
+    const next = current[index];
+    return !next || !samePath(identity.path, next.path) || identity.kind !== next.kind ||
+      identity.device !== next.device || identity.inode !== next.inode;
+  })) {
+    throw new Error("A project path component changed after confirmation.");
+  }
+}
+
+function assertContentListsEqual(expected: ContentIdentity[], current: ContentIdentity[]): void {
+  if (expected.length !== current.length || expected.some((entry, index) => {
+    const next = current[index];
+    return !next || entry.relativePath !== next.relativePath ||
+      entry.sizeBytes !== next.sizeBytes || entry.sha256 !== next.sha256 ||
+      entry.device !== next.device || entry.inode !== next.inode;
+  })) {
+    throw new Error("The project contents changed after confirmation.");
+  }
+}
+
+function assertStrongIdentity(identity: PathIdentity): void {
+  if (identity.kind !== "directory" || identity.device === "0" || identity.inode === "0") {
+    throw new Error("This platform cannot prove the project folder identity. Delete is disabled.");
+  }
+}
+
+function folderName(name: string): string {
+  const safe = name.trim()
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-")
+    .replace(/[. ]+$/g, "")
+    .slice(0, 80);
+  return safe || "Project";
+}
+
+function normalizePath(filePath: string): string {
+  const normalized = path.normalize(path.resolve(filePath));
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function samePath(left: string, right: string): boolean {
+  return normalizePath(left) === normalizePath(right);
+}
+
+function isWithin(parent: string, child: string): boolean {
+  const relativePath = path.relative(parent, child);
+  return relativePath !== "" && relativePath !== ".." &&
+    !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath);
+}
+
+function sha256(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function hasExactKeys(value: Record<string, unknown>, expected: string[]): boolean {
+  const keys = Object.keys(value).sort();
+  const sortedExpected = [...expected].sort();
+  return keys.length === sortedExpected.length && keys.every((key, index) => key === sortedExpected[index]);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorCode(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null && "code" in error
+    ? String((error as NodeJS.ErrnoException).code)
+    : undefined;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await lstat(filePath);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
+
+async function hashFile(filePath: string): Promise<{ sha256: string; sizeBytes: number }> {
+  const digest = createHash("sha256");
+  let sizeBytes = 0;
+  for await (const chunk of createReadStream(filePath)) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    digest.update(bytes);
+    sizeBytes += bytes.length;
+  }
+  return { sha256: digest.digest("hex"), sizeBytes };
+}

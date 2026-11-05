@@ -18,6 +18,8 @@ coverage/
 test-results/
 playwright-report/
 blob-report/
+test/artifacts/
+test/.electron-smoke-workspace/
 
 # Caches
 .cache/

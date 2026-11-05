@@ -1,0 +1,91 @@
+import type { DemoProject } from "./model.js";
+
+export const projectIpcChannels = {
+  projectCreate: "project:create",
+  projectSettingsLoad: "project-settings:load",
+  projectSettingsSet: "project-settings:set-auto-enrichment",
+  projectSettingsRetry: "project-settings:retry",
+  projectDeletePrepare: "project:delete-prepare",
+  projectDeleteConfirm: "project:delete-confirm",
+  projectMigrationPrepare: "project:migration-prepare",
+  projectMigrationConfirm: "project:migration-confirm",
+  projectMigrationSwitch: "project:migration-switch"
+} as const;
+
+export interface ProjectSettingsState {
+  autoEnrichResources: boolean;
+  status: "default" | "saved" | "pending" | "error";
+  suspendAutomaticEnrichment: boolean;
+  error: string | null;
+}
+
+export interface ProjectDeletePlan {
+  confirmationId: string;
+  projectName: string;
+  projectDirectory: string;
+  contents: Array<{ relativePath: string; sizeBytes: number }>;
+  expiresAt: number;
+}
+
+export type PrepareProjectDeleteResult =
+  | { kind: "ready"; plan: ProjectDeletePlan }
+  | { kind: "unavailable"; reason: string };
+
+export type ProjectDeleteResult =
+  | { kind: "cancelled" }
+  | {
+      kind: "deleted";
+      projectDirectory: string;
+      catalogRemoved: boolean;
+      warnings: string[];
+    }
+  | {
+      kind: "failed";
+      projectDirectory?: string;
+      reason: string;
+      partial: boolean;
+      stopUsingProject: boolean;
+      catalogRetained: boolean;
+    };
+
+export type PrepareProjectMigrationResult =
+  | {
+      kind: "ready";
+      confirmationId: string;
+      sourceDirectory: string;
+      destinationDirectory: string;
+      projectName: string;
+      copiedFiles: string[];
+      expiresAt: number;
+    }
+  | { kind: "unavailable"; reason: string };
+
+export type ProjectMigrationResult =
+  | { kind: "cancelled" }
+  | {
+      kind: "migrated";
+      projectFilePath: string;
+      destinationDirectory: string;
+      project: DemoProject;
+      warnings: string[];
+    }
+  | {
+      kind: "failed";
+      destinationDirectory: string;
+      reason: string;
+      ownershipRegistered: false;
+    };
+
+export interface ProjectLifecycleApi {
+  getProjectSettings(projectFilePath: string): Promise<ProjectSettingsState>;
+  setProjectAutoEnrichment(projectFilePath: string, value: boolean): Promise<ProjectSettingsState>;
+  retryProjectSettings(projectFilePath: string): Promise<ProjectSettingsState>;
+  prepareProjectDelete(projectFilePath: string): Promise<PrepareProjectDeleteResult>;
+  confirmProjectDelete(confirmationId: string): Promise<ProjectDeleteResult>;
+  prepareProjectMigration(projectFilePath: string): Promise<PrepareProjectMigrationResult>;
+  confirmProjectMigration(confirmationId: string): Promise<ProjectMigrationResult>;
+  switchToMigratedProject(confirmationId: string): Promise<{
+    snapshot: { project: DemoProject; version: string };
+    warnings: string[];
+  }>;
+}

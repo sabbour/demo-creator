@@ -3,12 +3,19 @@
 This overview is for contributors who design, review, or build Demo Creator.
 It describes the proposed structure of the whole system: its goals,
 boundaries, building blocks, main runtime flows, target deployment, shared
-concepts, and decisions. Demo Creator isn't implemented. Every view in this
-document is a proposal, not a description of source code or a running
-deployment.
+concepts, and decisions. The wider system remains proposed. The current
+worktree includes the approved M1 authoring app; the M1 specification records
+its fixture, package, and source-runtime SDK evidence and the checks that
+remain open. Limited M1 decisions are approved: the logical Demo schema,
+model generation with author review, YAML storage, HTTP(S) links plus PNG,
+JPEG, WebP, SVG, MP4, and WebM reference files, and a Windows Electron app
+using TypeScript/Node.js with the official `@github/copilot-sdk`. M1 uses
+current stored Copilot sign-in and live available-model selection, without
+provider fallback or token configuration. These decisions do not approve the
+wider pipeline or future M2 Pack compatibility contract.
 
-**Tailoring note.** This overview keeps all 12 arc42 sections. Because nothing
-is built yet, it tailors them for a proposed system:
+**Tailoring note.** This overview keeps all 12 arc42 sections. Because the
+wider system remains proposed, it tailors them for a target system:
 
 - Detailed requirements live in the [specifications](#specifications); this
   overview links them instead of copying them.
@@ -24,7 +31,7 @@ is built yet, it tailors them for a proposed system:
 
 | Specification | Scope |
 | --- | --- |
-| [Demo authoring pipeline](../specs/demo-authoring-pipeline.md) | Inputs, data model, pipeline stages, capture slot, and authoring interface |
+| [Demo authoring pipeline](../specs/demo-authoring-pipeline.md) | M1 Demo schema and authoring; later pipeline stages, capture slot, and authoring interface |
 | [AI decision layer](../specs/ai-decision-layer.md) | Model roles, confidence-based autonomy, decision catalog, preference memory, and citations |
 | [Product packs](../specs/product-packs.md) | Pack contents, pack builder, drift watch, starter packs, and licensing |
 | [Live capture browser](../specs/live-capture-browser.md) | App-owned profile, captures, agent loop, and safety |
@@ -36,9 +43,13 @@ is built yet, it tailors them for a proposed system:
 
 ## 1. Introduction and Goals
 
-Demo Creator is a Windows desktop app in its first release. It uses Microsoft
-Edge for live capture and a local FFmpeg binary for rendering. Demo Creator has
-no web version in the first release.
+The approved M1 target is a Windows Electron desktop app using
+TypeScript/Node.js. M1 covers project and edition authoring, references, and
+review of planned story and actions only; it has no playback, Pack Builder,
+capture, or publish operation. Packs, capture, and the first playable preview
+belong to M2 in the [approved roadmap](../specs/milestone-roadmap.md).
+The later pipeline proposes Microsoft Edge for live capture and a local FFmpeg
+binary for rendering. Demo Creator has no web version in the first release.
 
 The app turns a short brief into a polished, narrated product demo. One source
 per edition compiles to a hosted interactive site with narrated, stage, and
@@ -110,8 +121,8 @@ flowchart LR
 | Neighbor | Exchange | Channel and trust boundary |
 | --- | --- | --- |
 | Demo author | Briefs, edits, approvals, sign-ins | Windows desktop app |
-| GitHub and GitHub Copilot | LLM generation; storage of project repositories and packs | HTTPS with the author's GitHub sign-in; see the [setup wizard](../specs/setup-and-connections-wizard.md#github-and-github-copilot) |
-| Microsoft Foundry | Decisions from Microsoft-Decision-1; optional LLM generation | HTTPS with keyless Entra ID authentication; redacted state only |
+| GitHub and GitHub Copilot | M1 generation; later project repositories and packs | M1 uses the official SDK and stored Copilot sign-in under [ADR 0010](./decisions/0010-m1-electron-and-copilot-sdk.md). Later repository connections remain a [setup wizard](../specs/setup-and-connections-wizard.md#github-and-github-copilot) proposal; M1 does not use `gh` authentication fallback. |
+| Microsoft Foundry | Later decisions from Microsoft-Decision-1; optional later LLM generation | HTTPS with keyless Entra ID authentication; redacted state only. Not an M1 provider or fallback. |
 | Azure AI Speech | Narration text out; audio and word boundaries in | HTTPS with keyless Entra ID authentication where possible |
 | Azure Retail Prices API | Price queries | Public HTTPS; no authentication |
 | Microsoft Graph | Film and asset uploads, hashes, sharing links | HTTPS with the author's Entra ID sign-in |
@@ -127,6 +138,9 @@ choreography model, and permission management in any tenant.
 | Goal | Approach | Trade-off | Decision |
 | --- | --- | --- | --- |
 | Outputs agree | One source per edition compiles to the site, the film, and presenter assets. | A stricter data model; no hand edits to films. | [ADR 0001](./decisions/0001-single-source-story-compiles-to-site-and-film.md) |
+| M1 project authoring | A local `demo.yaml` holds the approved logical schema, with project references and edition plans. | One save boundary; needs safe YAML parsing and is not suited to concurrent edits. | [ADR 0009](./decisions/0009-m1-project-file-layout.md) |
+| M1 desktop and model access | Windows Electron with TypeScript/Node.js and the official Copilot SDK; stored Copilot sign-in and live available-model selection only. | Requires compatible Windows packaging and verified SDK controls; no provider fallback or token configuration. | [ADR 0010](./decisions/0010-m1-electron-and-copilot-sdk.md) |
+| M1 story planning | A model drafts only from `project.description`, fixed system instructions, and the M1 output schema; the author reviews and explicitly accepts a separate candidate before it replaces a saved plan. | No other project or edition data enters generation. Marking the saved plan reviewed remains a separate author action. | [M1 draft flow](../specs/demo-authoring-pipeline.md#m1-model-draft-and-author-review) |
 | Fast, controlled AI | LLMs generate; Microsoft-Decision-1 makes closed-ended calls with confidence bands. | Depends on a Foundry deployment; thresholds need labeled data. | [ADR 0002](./decisions/0002-llm-generation-with-decision-model-control.md) |
 | Trustworthy quality | Deterministic gates are final; models explain and propose. | Some properties need careful measures. | [ADR 0003](./decisions/0003-deterministic-gates-are-authoritative.md) |
 | Fidelity | Packs built from live captures and graded by tests. | Capture and test infrastructure. | [ADR 0004](./decisions/0004-packs-built-from-live-product-captures.md) |
@@ -135,10 +149,22 @@ choreography model, and permission management in any tenant.
 | Safe access | A connections wizard with least-privilege delegated identities. | More consent steps. | [ADR 0007](./decisions/0007-connections-wizard-and-least-privilege-identities.md) |
 | Steer in plain language | Chat with A2UI cards from a trusted catalog, plus canvases that the agent and author share. | Catalog and canvas contracts to maintain; A2UI is still evolving. | [ADR 0008](./decisions/0008-chat-with-a2ui-surfaces-and-canvases.md) |
 
-The planned implementation language is TypeScript on Node.js, so the
-authoring UI, the player, the capture controller, and the render worker can
-share code. FFmpeg assembles and encodes films. These choices aren't recorded
-in ADRs yet.
+The M1 desktop and model integration choices are accepted in ADR 0010.
+Generation runs with an app-owned empty working directory and
+`availableTools: []`, without built-in MCP servers, discovered configuration
+or skills, hooks, additional instructions or instruction files, memory,
+retrieval, attachments, or prior conversation context. The implementation must preserve
+stored Copilot sign-in while preventing token/environment/`gh` fallback.
+Inspect the actual SDK API during implementation rather than inventing control
+options. If the required credential or context boundary cannot be enforced,
+block generation rather than relax it.
+
+SDK tool and prompt controls are not an OS sandbox. They do not isolate the
+runtime's process, filesystem, or network permissions. See the
+[M1 context boundary](../specs/demo-authoring-pipeline.md#m1-copilot-connection-and-context-boundary).
+The wider TypeScript code-sharing approach, FFmpeg rendering, and AI/setup
+alternatives remain later proposals; they do not add a provider or full agent
+runtime to M1.
 
 ## 5. Building Block View
 
@@ -198,6 +224,29 @@ message order.*
 | Job monitor | Tracks every long-running job, shows progress, and detects stalls | Job status and progress events | [Chat and agent UI](../specs/chat-and-agent-ui.md#background-work-visibility) |
 
 ## 6. Runtime View
+
+**M1: Model draft to author-reviewed plan.**
+
+1. The app starts the official SDK runtime, checks stored Copilot sign-in with
+   `getAuthStatus`, and obtains the live model choices with `listModels`.
+   The author selects an available model. A failed connection or model listing
+   blocks generation only; there is no provider, token, or `gh` fallback.
+2. The author requests generation through a fresh SDK session using only
+   `project.description`, fixed system instructions, and the M1 output
+   schema. No other project or edition data enters the request, including
+   names, edition descriptions, references, paths, attachments, or the
+   serialized project.
+3. The app validates the candidate and shows it for review without changing
+   the saved plan. The author can discard it.
+4. Explicit **Accept draft** saves the candidate through the project store as
+   `draft`. Replacing an existing plan requires reviewing that replacement;
+   a changed current plan needs renewed acceptance.
+5. The author separately marks the saved plan reviewed. A request, output
+   validation, or save failure preserves the last good saved plan and review
+   state. Manual editing remains available when generation is unavailable.
+
+This M1 flow does not run later stages or establish a chat/agent runtime.
+The following scenarios describe later pipeline proposals.
 
 **Scenario 1: Brief to quick draft (normal).**
 
@@ -276,6 +325,15 @@ recovery).**
 
 This is a target topology. Nothing is deployed.
 
+For M1, the Windows workstation runs only the Electron authoring workspace,
+YAML project store, reference previews, and official SDK generation integration.
+The SDK uses its bundled Windows runtime and current stored Copilot sign-in.
+The research baseline is v1.0.28 at commit
+`fa108e71ee3025663e0dac20f2a071055d3a6b14`, with Node.js requirement
+`^20.19 || >=22.12`; the selected Electron build and packaged runtime must be
+checked during implementation. See ADR 0010 for sources. The other services
+and workers below belong to later pipeline proposals.
+
 | Node | Runs | Notes |
 | --- | --- | --- |
 | Author's Windows workstation | Windows desktop app with the project store, pipeline orchestrator, timing and gate engines, render worker, capture slot, Microsoft Edge capture browser, connection service, and local FFmpeg binary | Holds project source, the app-owned browser profile, and the operating system credential store. |
@@ -284,9 +342,12 @@ This is a target topology. Nothing is deployed.
 | OneDrive or SharePoint | Delivered films, sidecars, and presenter assets | Destination chosen in the setup wizard. |
 | GitHub | Project repositories, packs, and Copilot models | Account and host chosen in the setup wizard. |
 
-**Identity and secrets.** Every service call uses the author's delegated
-identity. Tokens live in the operating system credential store; the
-per-workspace settings file holds identifiers only. See
+**Identity and secrets.** M1 delegates stored Copilot sign-in handling to the
+official SDK; the app neither copies that credential into its settings nor
+accepts token configuration. The runtime environment must prevent token and
+`gh` fallback without removing the stored sign-in. Later service calls use the
+author's delegated identity. Tokens live in the operating system credential
+store; the per-workspace settings file holds identifiers only. See
 [ADR 0007](./decisions/0007-connections-wizard-and-least-privilege-identities.md).
 
 ## 8. Crosscutting Concepts
@@ -340,12 +401,17 @@ per-workspace settings file holds identifiers only. See
 | [ADR 0005](./decisions/0005-app-owned-capture-browser-profile.md) | Capture live references with an app-owned browser profile | Proposed |
 | [ADR 0006](./decisions/0006-frame-driven-zoom-and-virtual-cursor.md) | Drive zoom and cursor motion from frames on a virtual clock | Proposed |
 | [ADR 0007](./decisions/0007-connections-wizard-and-least-privilege-identities.md) | Connect services through a wizard with least-privilege identities | Proposed |
-| [ADR 0008](./decisions/0008-chat-with-a2ui-surfaces-and-canvases.md) | Steer demos through chat with A2UI surfaces and canvases | Proposed |
+| [ADR 0008](./decisions/0008-chat-with-a2ui-surfaces-and-canvases.md) | Steer demos through chat with A2UI surfaces and canvases | Accepted for the bounded M1b baseline; the user-directed chat/Fluent revision and wider capabilities remain Proposed |
+| [ADR 0009](./decisions/0009-m1-project-file-layout.md) | Store M1 projects in a local YAML file; replaces the unapproved JSON proposal | Accepted for M1 YAML storage; implementation and fixture tests are present; full UI acceptance remains open |
+| [ADR 0010](./decisions/0010-m1-electron-and-copilot-sdk.md) | Use Windows Electron/TypeScript/Node.js and the official Copilot SDK for description-only M1 drafting | Accepted for the explicit M1 desktop and generation choices; package and fake-SDK checks pass; live SDK and full UI acceptance remain open |
+| [ADR 0011](./decisions/0011-bounded-resource-context-and-enrichment.md) | Supply bounded resource representations with purpose-specific story consent and default-ON metadata enrichment | Proposed; no implementation or format-comprehension evidence |
+| [ADR 0012](./decisions/0012-local-composer-dictation.md) | Transcribe composer dictation through a main-owned local process | Proposed; no installed engine/model or speech acceptance evidence |
 
 ## 10. Quality Requirements
 
 | Scenario | Context and stimulus | Affected block and response | Measure | Verification state |
 | --- | --- | --- | --- | --- |
+| M1 generation isolation | An author requests a draft | SDK integration excludes tools, discovered context, and all project data except `project.description`; uses fixed system instructions, the output schema, stored Copilot sign-in, and the selected live-listed model | No token/environment/`gh` or provider fallback; candidate stays separate until acceptance; failures preserve saved state. SDK controls are not an OS sandbox. | Partial: fake-SDK tests cover request and configuration controls; source-runtime auth and live model listing pass; generation remains unverified |
 | Timing accuracy | Preflight on the virtual clock after any edit | Gate engine checks every action | Each action fires once, in order, with drift under 100 ms | Planned |
 | No dead air | Timeline layout of any cue | Timing and gate engines | No idle period over 5 s unless the cue describes the held screen | Planned |
 | Cap compliance | Final render request | Gate engine | Runtime at or under the edition's cap | Planned |
@@ -373,7 +439,8 @@ per-workspace settings file holds identifiers only. See
 | 6 | HD voices can report word boundaries past the WAV end. | Timing errors at cue ends. | Verified zero padding rule in the [pipeline](../specs/demo-authoring-pipeline.md#pipeline-stages). |
 | 7 | A future web version's capture and render location is undefined. | Feature gaps if a web version is added. | Decide in a future ADR. |
 | 8 | Sign-ins expire during long operations. | Interrupted delivery. | Re-validate before operations; degrade to local delivery. |
-| 9 | The A2UI specification is still evolving; v1.0 is a release candidate. | Catalog and renderer changes on upgrade. | Pin a version; decide between the A2UI renderer libraries and a custom renderer. See [Chat and agent UI](../specs/chat-and-agent-ui.md#open-questions-and-decisions). |
+| 9 | A2UI 1.0 is a Release Candidate, and the full bounded renderer acceptance is not complete. | Users could mistake a candidate protocol or a partial implementation for stable, complete support. | Keep the upstream status visible; pin schemas and fixtures, validate the app catalog, and finish renderer/action tests before claiming full support. See [Chat and agent UI](../specs/chat-and-agent-ui.md#a2ui-in-the-conversation). |
+| M1 prerequisite | The actual SDK controls and packaged Windows runtime are not yet validated. | Authentication fallback or discovered context could violate the accepted M1 boundary; packaging could block generation. | The implementation owner must inspect the SDK API, verify stored-sign-in preservation and context exclusion, and test the packaged runtime. Block generation if a required boundary cannot be enforced; see [ADR 0010](./decisions/0010-m1-electron-and-copilot-sdk.md). |
 
 ## 12. Glossary
 

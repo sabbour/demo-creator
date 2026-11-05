@@ -1,0 +1,974 @@
+import assert from "node:assert/strict";
+import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { ChatMetadataStore, projectContextForMetadata } from "../src/main/chat-metadata-store.js";
+import { ChatService } from "../src/main/chat-service.js";
+import type { CopilotService } from "../src/main/copilot.js";
+import { ExternalProjectEditError, ProjectStore } from "../src/main/project-store.js";
+import {
+  defaultChatUiState,
+  type ChatUiState
+} from "../src/shared/chat.js";
+import { a2uiCatalogId } from "../src/shared/a2ui.js";
+import type { Story } from "../src/shared/model.js";
+import { parseProjectYaml, stringifyProjectYaml } from "../src/shared/validation.js";
+import { makeTestDirectory, sampleProject } from "./helpers.js";
+
+type ChatResponder = (prompt: string) => Promise<unknown>;
+type ChatBatchResponder = (prompt: string) => Promise<unknown>;
+
+function fakeCopilot(responder?: ChatResponder): {
+  copilot: CopilotService;
+  prompts: string[];
+  setResponder: (next: ChatResponder) => void;
+  setBatchResponder: (next: ChatBatchResponder) => void;
+} {
+  const prompts: string[] = [];
+  let respond: ChatResponder = responder ?? (async (prompt) => {
+    const payload = JSON.parse(prompt) as { story: Story };
+    const story = structuredClone(payload.story);
+    story.cues[0]!.narration = "A revised introduction.";
+    return { story, a2uiMessages: [] };
+  });
+  let respondBatch: ChatBatchResponder = async (prompt) => {
+    const payload = JSON.parse(prompt) as { editions: Array<{ editionId: string; story: Story }> };
+    return {
+      editions: payload.editions.map(({ editionId, story }) => {
+        const revised = structuredClone(story);
+        revised.cues[0]!.narration = `Revised ${editionId}.`;
+        return { editionId, story: revised };
+      })
+    };
+  };
+  const copilot = {
+    isModelAvailable: (modelId: string) => modelId === "model-1",
+    getModelChoice: () => undefined,
+    generateChat: async (prompt: string) => {
+      prompts.push(prompt);
+      return respond(prompt);
+    },
+    generateChatBatch: async (prompt: string) => {
+      prompts.push(prompt);
+      return respondBatch(prompt);
+    }
+  } as unknown as CopilotService;
+  return {
+    copilot,
+    prompts,
+    setResponder: (next) => {
+      respond = next;
+    },
+    setBatchResponder: (next) => {
+      respondBatch = next;
+    }
+  };
+}
+
+async function setupProject(renameFile?: typeof rename): Promise<{
+  directory: string;
+  projectDirectory: string;
+  projectFile: string;
+  store: ProjectStore;
+  version: string;
+  testDirectory: Awaited<ReturnType<typeof makeTestDirectory>>;
+}> {
+  const testDirectory = await makeTestDirectory();
+  const projectDirectory = path.join(testDirectory.path, "project");
+  await mkdir(projectDirectory);
+  const store = new ProjectStore(renameFile);
+  const created = await store.create(projectDirectory, sampleProject());
+  return {
+    directory: testDirectory.path,
+    projectDirectory,
+    projectFile: path.join(projectDirectory, "demo.yaml"),
+    store,
+    version: created.snapshot.version,
+    testDirectory
+  };
+}
+
+function addSecondEdition(project: ReturnType<ProjectStore["getSavedProject"]>): void {
+  project.editions.push({
+    schemaVersion: 1,
+    id: "edition-2",
+    name: "Other edition",
+    referenceIds: [],
+    reviewState: "reviewed",
+    story: { cues: [{ id: "cue-2", narration: "Keep this story.", actions: [] }] }
+  });
+}
+
+function addThirdEdition(project: ReturnType<ProjectStore["getSavedProject"]>): void {
+  project.editions.push({
+    schemaVersion: 1,
+    id: "edition-3",
+    name: "Third edition",
+    referenceIds: [],
+    reviewState: "reviewed",
+    story: { cues: [{ id: "cue-3", narration: "Keep the third story.", actions: [] }] }
+  });
+}
+
+test("chat sends only the consented message and selected edition story, then applies and undoes a reviewed replacement", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    project.editions[0]!.reviewState = "reviewed";
+    addSecondEdition(project);
+    const saved = await setup.store.save(project, setup.version);
+    const copilot = fakeCopilot();
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const selected = setup.store.getSavedProject().editions[0]!;
+    const originalYaml = await readFile(setup.projectFile);
+    const message = "Make the opening cue simpler.";
+    const preview = await chat.prepareRequest(message, selected.id, "model-1");
+
+    assert.deepEqual(JSON.parse(preview.prompt), { message, story: selected.story });
+    assert.deepEqual(Object.keys(JSON.parse(preview.prompt) as object).sort(), ["message", "story"]);
+    assert.equal(preview.editionName, selected.name);
+    assert.equal(preview.projectVersion, saved.version);
+    await assert.rejects(() => chat.sendPreparedRequest("wrong-consent"), /approval is missing/);
+
+    const candidate = await chat.sendPreparedRequest(preview.consentId);
+    assert.equal(copilot.prompts.length, 1);
+    assert.equal(copilot.prompts[0], preview.prompt);
+    assert.deepEqual(await readFile(setup.projectFile), originalYaml);
+    assert.ok(candidate.diff.some((entry) => entry.cueId === "cue-1"));
+
+    await assert.rejects(
+      () => chat.applyCandidate(candidate.candidateId, "forged-approval"),
+      /apply approval is missing/
+    );
+    assert.deepEqual(await readFile(setup.projectFile), originalYaml);
+    const applied = await chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId);
+    const afterApply = parseProjectYaml(await readFile(setup.projectFile, "utf8"));
+    assert.equal(afterApply.editions[0]?.story.cues[0]?.narration, "A revised introduction.");
+    assert.equal(afterApply.editions[0]?.reviewState, "draft");
+    assert.deepEqual(afterApply.editions[1], project.editions[1]);
+    assert.equal(afterApply.name, project.name);
+    await assert.rejects(
+      () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+      /no longer active/
+    );
+
+    const undone = await chat.undoChange(applied.undoId);
+    const afterUndo = parseProjectYaml(await readFile(setup.projectFile, "utf8"));
+    assert.deepEqual(afterUndo.editions[0]?.story, selected.story);
+    assert.equal(afterUndo.editions[0]?.reviewState, "reviewed");
+    assert.equal(undone.snapshot.version, setup.store.getOpenProjectContext().version);
+    await assert.rejects(() => chat.undoChange(applied.undoId), /Undo is no longer available/);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("batch chat applies A and B in one save, leaves C unchanged, and undoes the whole batch", async () => {
+  let failRename = false;
+  const setup = await setupProject(async (source, destination) => {
+    if (failRename) {
+      failRename = false;
+      throw new Error("Forced batch replacement failure.");
+    }
+    await rename(source, destination);
+  });
+  try {
+    const project = setup.store.getSavedProject();
+    project.editions[0]!.reviewState = "reviewed";
+    addSecondEdition(project);
+    addThirdEdition(project);
+    project.references.push({
+      id: "reference-1",
+      kind: "webPage",
+      uri: "https://example.test/guide",
+      title: "Guide",
+      notes: "Saved reference notes."
+    });
+    project.editions[0]!.referenceIds = ["reference-1"];
+    project.editions[2]!.referenceIds = ["reference-1"];
+    const saved = await setup.store.save(project, setup.version);
+    const originalProject = setup.store.getSavedProject();
+    const originalYaml = await readFile(setup.projectFile);
+    const copilot = fakeCopilot();
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const saveProject = setup.store.save.bind(setup.store);
+    let saveCalls = 0;
+    setup.store.save = async (value, expectedVersion) => {
+      saveCalls += 1;
+      return saveProject(value, expectedVersion);
+    };
+
+    const message = "Simplify editions A and B.";
+    const preview = await chat.prepareBatchRequest(
+      message,
+      ["edition-1", "edition-2"],
+      "model-1",
+      saved.version
+    );
+    assert.deepEqual(JSON.parse(preview.prompt), {
+      message,
+      editions: [
+        { editionId: "edition-1", story: originalProject.editions[0]!.story },
+        { editionId: "edition-2", story: originalProject.editions[1]!.story }
+      ]
+    });
+    assert.deepEqual(preview.editions.map(({ editionId }) => editionId), ["edition-1", "edition-2"]);
+    assert.equal(preview.projectVersion, saved.version);
+    assert.equal("sourceFilePath" in preview, false);
+    assert.equal(preview.prompt.includes(setup.projectFile), false);
+    assert.deepEqual(await readFile(setup.projectFile), originalYaml);
+
+    const candidate = await chat.sendPreparedBatchRequest(preview.consentId);
+    assert.deepEqual(copilot.prompts, [preview.prompt]);
+    assert.deepEqual(candidate.editions.map(({ editionId }) => editionId), ["edition-1", "edition-2"]);
+    assert.equal("projectFilePath" in candidate, false);
+
+    failRename = true;
+    await assert.rejects(
+      () => chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId),
+      /Forced batch replacement failure/
+    );
+    assert.deepEqual(await readFile(setup.projectFile), originalYaml);
+    assert.equal(saveCalls, 1);
+
+    const refreshed = await chat.refreshBatchCandidate(candidate.candidateId);
+    const applied = await chat.applyBatchCandidate(refreshed.candidateId, refreshed.applyApprovalId);
+    assert.equal(saveCalls, 2);
+    const afterApply = parseProjectYaml(await readFile(setup.projectFile, "utf8"));
+    assert.equal(afterApply.editions[0]?.story.cues[0]?.narration, "Revised edition-1.");
+    assert.equal(afterApply.editions[1]?.story.cues[0]?.narration, "Revised edition-2.");
+    assert.deepEqual(afterApply.editions[2], originalProject.editions[2]);
+    assert.deepEqual(afterApply.editions.map(({ referenceIds }) => referenceIds),
+      originalProject.editions.map(({ referenceIds }) => referenceIds));
+    assert.deepEqual(afterApply.references, originalProject.references);
+    assert.equal(afterApply.editions[0]?.reviewState, "draft");
+    assert.equal(afterApply.editions[1]?.reviewState, "draft");
+    await assert.rejects(
+      () => chat.applyBatchCandidate(candidate.candidateId, refreshed.applyApprovalId),
+      /no longer active/
+    );
+    assert.equal(saveCalls, 2);
+
+    const appliedYaml = await readFile(setup.projectFile);
+    failRename = true;
+    await assert.rejects(() => chat.undoBatchChange(applied.undoId), /Forced batch replacement failure/);
+    assert.deepEqual(await readFile(setup.projectFile), appliedYaml);
+    assert.equal(saveCalls, 3);
+
+    const undone = await chat.undoBatchChange(applied.undoId);
+    assert.equal(saveCalls, 4);
+    assert.deepEqual(undone.snapshot.project, originalProject);
+    assert.deepEqual(parseProjectYaml(await readFile(setup.projectFile, "utf8")), originalProject);
+    await assert.rejects(() => chat.undoBatchChange(applied.undoId), /no longer available/);
+    assert.equal(saveCalls, 4);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("selected Reference context does not change batch targets or edition links", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    addSecondEdition(project);
+    project.references.push({
+      id: "reference-1",
+      kind: "webPage",
+      uri: "https://example.test/guide",
+      notes: "Saved reference notes."
+    });
+    project.editions[0]!.referenceIds = ["reference-1"];
+    const saved = await setup.store.save(project, setup.version);
+    const before = setup.store.getSavedProject();
+    const copilot = fakeCopilot();
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const references = [{
+      referenceId: "reference-1",
+      representation: { type: "text" as const, content: "Saved reference notes." }
+    }];
+    const preview = await chat.prepareBatchRequest(
+      "Use the reference as context for A and B.",
+      ["edition-1", "edition-2"],
+      "model-1",
+      saved.version,
+      undefined,
+      references
+    );
+    const payload = JSON.parse(preview.prompt) as {
+      message: string;
+      editions: Array<{ editionId: string; story: Story }>;
+      references: typeof references;
+    };
+    assert.deepEqual(payload.editions.map(({ editionId }) => editionId), ["edition-1", "edition-2"]);
+    assert.deepEqual(payload.references, references);
+    assert.deepEqual(preview.references, references);
+    assert.equal(preview.projectVersion, saved.version);
+
+    const candidate = await chat.sendPreparedBatchRequest(preview.consentId);
+    assert.deepEqual(candidate.editions.map(({ editionId }) => editionId), ["edition-1", "edition-2"]);
+    const applied = await chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId);
+    assert.deepEqual(applied.snapshot.project.references, before.references);
+    assert.deepEqual(
+      applied.snapshot.project.editions.map(({ referenceIds }) => referenceIds),
+      before.editions.map(({ referenceIds }) => referenceIds)
+    );
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("one target with a selected Reference uses one atomic batch Apply and Undo", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    addSecondEdition(project);
+    project.references.push({
+      id: "reference-1",
+      kind: "webPage",
+      uri: "https://example.test/guide",
+      notes: "Saved reference notes."
+    });
+    const saved = await setup.store.save(project, setup.version);
+    const before = setup.store.getSavedProject();
+    const originalYaml = await readFile(setup.projectFile);
+    const copilot = fakeCopilot();
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const message = "Use the selected Reference for edition one.";
+    const references = [{
+      referenceId: "reference-1",
+      representation: { type: "text" as const, content: "Saved reference notes." }
+    }];
+    const preview = await chat.prepareBatchRequest(
+      message,
+      ["edition-1"],
+      "model-1",
+      saved.version,
+      undefined,
+      references
+    );
+    assert.deepEqual(JSON.parse(preview.prompt), {
+      message,
+      editions: [{ editionId: "edition-1", story: before.editions[0]!.story }],
+      references
+    });
+    assert.deepEqual(preview.references, references);
+
+    const saveProject = setup.store.save.bind(setup.store);
+    let saveCalls = 0;
+    setup.store.save = async (value, expectedVersion) => {
+      saveCalls += 1;
+      return saveProject(value, expectedVersion);
+    };
+    const candidate = await chat.sendPreparedBatchRequest(preview.consentId);
+    assert.deepEqual(candidate.editions.map(({ editionId }) => editionId), ["edition-1"]);
+    assert.deepEqual(await readFile(setup.projectFile), originalYaml,
+      "A one-target Reference response must not change the saved project before Apply.");
+
+    const applied = await chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId);
+    assert.equal(saveCalls, 1, "One batch Apply must call ProjectStore.save once.");
+    const expected = structuredClone(before);
+    const target = expected.editions.find((edition) => edition.id === "edition-1");
+    assert.ok(target);
+    target.story.cues[0]!.narration = "Revised edition-1.";
+    target.reviewState = "draft";
+    assert.deepEqual(applied.snapshot.project, expected);
+    assert.deepEqual(await parseProjectYaml(await readFile(setup.projectFile, "utf8")), expected);
+    assert.deepEqual(
+      applied.snapshot.project.editions.find((edition) => edition.id === "edition-2"),
+      before.editions.find((edition) => edition.id === "edition-2"),
+      "The unselected edition must remain unchanged."
+    );
+
+    const undone = await chat.undoBatchChange(applied.undoId);
+    assert.equal(saveCalls, 2, "One batch Undo must call ProjectStore.save once.");
+    assert.deepEqual(undone.snapshot.project, before);
+    assert.deepEqual(parseProjectYaml(await readFile(setup.projectFile, "utf8")), before);
+    await assert.rejects(() => chat.undoBatchChange(applied.undoId), /no longer available/);
+    assert.equal(saveCalls, 2);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("batch requests reject malformed, duplicate, missing, and stale stable targets", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    addSecondEdition(project);
+    const saved = await setup.store.save(project, setup.version);
+    const copilot = fakeCopilot();
+    const chat = new ChatService(setup.store, copilot.copilot);
+
+    const changedDisclosure = setup.store.getSavedProject();
+    changedDisclosure.name = "Changed after disclosure.";
+    const refreshed = await setup.store.save(changedDisclosure, saved.version);
+    await assert.rejects(
+      () => chat.prepareBatchRequest(
+        "Change both editions.",
+        ["edition-1", "edition-2"],
+        "model-1",
+        saved.version
+      ),
+      /project changed after the target disclosure/
+    );
+
+    for (const invalidTargets of [
+      ["edition-1"],
+      ["edition-1", "edition-1"],
+      ["edition-1", "missing-edition"],
+      ["edition-1", null],
+      null
+    ]) {
+      await assert.rejects(
+        () => chat.prepareBatchRequest(
+          "Change both editions.",
+          invalidTargets,
+          "model-1",
+          refreshed.version
+        )
+      );
+    }
+
+    const preview = await chat.prepareBatchRequest(
+      "Change both editions.",
+      ["edition-1", "edition-2"],
+      "model-1",
+      refreshed.version
+    );
+    const changed = setup.store.getSavedProject();
+    changed.editions = changed.editions.filter((edition) => edition.id !== "edition-2");
+    await setup.store.save(changed, refreshed.version);
+    await assert.rejects(
+      () => chat.sendPreparedBatchRequest(preview.consentId),
+      (error: unknown) => error instanceof ExternalProjectEditError
+    );
+    assert.deepEqual(copilot.prompts, []);
+    assert.deepEqual(setup.store.getSavedProject().editions.map(({ id }) => id), ["edition-1"]);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("batch preparation stays busy until its saved revision check finishes", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    addSecondEdition(project);
+    const saved = await setup.store.save(project, setup.version);
+    const copilot = fakeCopilot();
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const assertVersion = setup.store.assertCurrentVersion.bind(setup.store);
+    let markStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const waiting = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    setup.store.assertCurrentVersion = async (version) => {
+      markStarted();
+      await waiting;
+      return assertVersion(version);
+    };
+
+    const sending = chat.sendBatchMessage(
+      "Change both editions.",
+      ["edition-1", "edition-2"],
+      "model-1",
+      saved.version
+    );
+    await started;
+    assert.equal(chat.isBusy, true);
+    await chat.cancelCurrentRequest();
+    release();
+    await assert.rejects(sending, /stopped before it was sent/);
+    assert.deepEqual(copilot.prompts, []);
+    assert.equal(chat.isBusy, false);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("batch results reject malformed, partial, duplicate, and extra editions as a whole", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    addSecondEdition(project);
+    const saved = await setup.store.save(project, setup.version);
+    const originalYaml = await readFile(setup.projectFile);
+    const copilot = fakeCopilot();
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const story = project.editions[0]!.story;
+    const revised = structuredClone(story);
+    revised.cues[0]!.narration = "A revised story.";
+    const cases: unknown[] = [
+      { editions: [{ editionId: "edition-1", story: revised }] },
+      { editions: [
+        { editionId: "edition-1", story: revised },
+        { editionId: "edition-1", story: revised }
+      ] },
+      { editions: [
+        { editionId: "edition-1", story: revised },
+        { editionId: "edition-2", story: revised },
+        { editionId: "edition-3", story: revised }
+      ] },
+      { editions: [
+        { editionId: "edition-1", story: revised },
+        { editionId: "edition-2", story: {} }
+      ] },
+      {
+        editions: [
+          { editionId: "edition-1", story: revised },
+          { editionId: "edition-2", story: revised }
+        ],
+        extra: true
+      },
+      {
+        editions: [
+          { editionId: "edition-1", story: revised, extra: true },
+          { editionId: "edition-2", story: revised }
+        ]
+      }
+    ];
+
+    for (const result of cases) {
+      copilot.setBatchResponder(async () => result);
+      const preview = await chat.prepareBatchRequest(
+        "Change both editions.",
+        ["edition-1", "edition-2"],
+        "model-1",
+        saved.version
+      );
+      await assert.rejects(() => chat.sendPreparedBatchRequest(preview.consentId));
+      assert.equal(chat.isBusy, false);
+      assert.deepEqual(await readFile(setup.projectFile), originalYaml);
+    }
+    assert.equal(copilot.prompts.length, cases.length);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("chat consent is one-use and rejects source changes before the SDK request", async () => {
+  const setup = await setupProject();
+  try {
+    const copilot = fakeCopilot();
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const cancelled = await chat.prepareRequest("Make one change.", "edition-1", "model-1");
+    chat.cancelPreparedRequest(cancelled.consentId);
+    await assert.rejects(() => chat.sendPreparedRequest(cancelled.consentId), /approval is missing/);
+    assert.deepEqual(copilot.prompts, []);
+
+    const changed = await chat.prepareRequest("Make another change.", "edition-1", "model-1");
+    const externalEdit = setup.store.getSavedProject();
+    externalEdit.editions[0]!.story.cues[0]!.narration = "Changed before consent.";
+    await setup.store.save(externalEdit, setup.store.getOpenProjectContext().version);
+    await assert.rejects(
+      () => chat.sendPreparedRequest(changed.consentId),
+      (error: unknown) => error instanceof ExternalProjectEditError
+    );
+    assert.deepEqual(copilot.prompts, []);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("chat rejects a changed on-disk source while a proposal is being generated", async () => {
+  const setup = await setupProject();
+  try {
+    let markStarted!: () => void;
+    let resolveResponse!: (story: unknown) => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const response = new Promise<unknown>((resolve) => {
+      resolveResponse = resolve;
+    });
+    const copilot = fakeCopilot(async () => {
+      markStarted();
+      return response;
+    });
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const project = setup.store.getSavedProject();
+    const preview = await chat.prepareRequest("Change the introduction.", "edition-1", "model-1");
+    const sending = chat.sendPreparedRequest(preview.consentId);
+    await started;
+    project.name = "External edit";
+    await writeFile(setup.projectFile, stringifyProjectYaml(project), "utf8");
+    resolveResponse({ story: project.editions[0]!.story, a2uiMessages: [] });
+
+    await assert.rejects(sending, (error: unknown) => error instanceof ExternalProjectEditError);
+    assert.deepEqual(copilot.prompts, [preview.prompt]);
+    assert.equal(chat.isBusy, false);
+    await assert.rejects(() => chat.refreshCandidate("missing"), /no longer active/);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("chat rejects a proposal when the source changes during review", async () => {
+  const setup = await setupProject();
+  try {
+    const chat = new ChatService(setup.store, fakeCopilot().copilot);
+    const originalStory = setup.store.getSavedProject().editions[0]!.story;
+    const preview = await chat.prepareRequest("Change the introduction.", "edition-1", "model-1");
+    const candidate = await chat.sendPreparedRequest(preview.consentId);
+    const externalEdit = setup.store.getSavedProject();
+    externalEdit.name = "External edit during review";
+    await writeFile(setup.projectFile, stringifyProjectYaml(externalEdit), "utf8");
+
+    await assert.rejects(
+      () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+      (error: unknown) => error instanceof ExternalProjectEditError
+    );
+    const saved = parseProjectYaml(await readFile(setup.projectFile, "utf8"));
+    assert.equal(saved.name, "External edit during review");
+    assert.deepEqual(saved.editions[0]?.story, originalStory);
+    assert.equal(chat.isBusy, false);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("invalid generated stories cannot become candidates or change the saved project", async () => {
+  const setup = await setupProject();
+  try {
+    const copilot = fakeCopilot(async () => ({
+      story: {
+        cues: [
+          { id: "duplicate", narration: "First.", actions: [] },
+          { id: "duplicate", narration: "Second.", actions: [] }
+        ]
+      },
+      a2uiMessages: []
+    }));
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const originalYaml = await readFile(setup.projectFile);
+    const preview = await chat.prepareRequest("Add another cue.", "edition-1", "model-1");
+    await assert.rejects(() => chat.sendPreparedRequest(preview.consentId), /duplicate/i);
+    assert.deepEqual(await readFile(setup.projectFile), originalYaml);
+    assert.equal(chat.isBusy, false);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("A2UI actions require the current candidate, source revision, and declared button binding", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    const story = project.editions[0]!.story;
+    const copilot = fakeCopilot(async () => ({
+      story,
+      a2uiMessages: [
+        {
+          version: "1.0",
+          createSurface: { surfaceId: "surface", catalogId: a2uiCatalogId }
+        },
+        {
+          version: "1.0",
+          updateComponents: {
+            surfaceId: "surface",
+            components: [
+              { id: "root", component: "Column", children: ["button"] },
+              {
+                id: "button",
+                component: "Button",
+                child: "label",
+                action: {
+                  functionCall: {
+                    "@call": "reviewStory",
+                    catalogId: a2uiCatalogId,
+                    args: {}
+                  }
+                }
+              },
+              { id: "label", component: "Text", text: "Review in editor" }
+            ]
+          }
+        }
+      ]
+    }));
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const preview = await chat.prepareRequest("Review the current story.", "edition-1", "model-1");
+    const candidate = await chat.sendPreparedRequest(preview.consentId);
+    assert.ok(candidate.a2uiSurface);
+    assert.equal(candidate.a2uiSurface.requestId, candidate.requestId);
+    assert.equal(candidate.a2uiSurface.projectVersion, candidate.projectVersion);
+
+    await assert.rejects(() => chat.authorizeA2UIAction(
+      "different-request",
+      candidate.projectVersion,
+      "reviewStory"
+    ));
+    await assert.rejects(() => chat.authorizeA2UIAction(
+      candidate.requestId,
+      candidate.projectVersion,
+      "openCurrentEditor"
+    ));
+    assert.deepEqual(await chat.authorizeA2UIAction(
+      candidate.requestId,
+      candidate.projectVersion,
+      "reviewStory"
+    ), {
+      action: "reviewStory",
+      projectId: candidate.projectId,
+      editionId: candidate.editionId
+    });
+
+    const changed = setup.store.getSavedProject();
+    changed.name = "Changed source";
+    await setup.store.save(changed, candidate.projectVersion);
+    await assert.rejects(() => chat.authorizeA2UIAction(
+      candidate.requestId,
+      candidate.projectVersion,
+      "reviewStory"
+    ));
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("invalid A2UI does not hide a valid story candidate", async () => {
+  const setup = await setupProject();
+  try {
+    const story = setup.store.getSavedProject().editions[0]!.story;
+    story.cues[0]!.narration = "A valid story change.";
+    const copilot = fakeCopilot(async () => ({
+      story,
+      a2uiMessages: [{
+        version: "1.0",
+        createSurface: { surfaceId: "surface" }
+      }]
+    }));
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const preview = await chat.prepareRequest("Change the opening.", "edition-1", "model-1");
+    const candidate = await chat.sendPreparedRequest(preview.consentId);
+
+    assert.equal(candidate.story.cues[0]?.narration, "A valid story change.");
+    assert.equal(candidate.a2uiSurface, undefined);
+    assert.equal(candidate.a2uiUnavailable, true);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("failed YAML replacement keeps the candidate reviewable and preserves the saved source", async () => {
+  let failRename = false;
+  const setup = await setupProject(async (source, destination) => {
+    if (failRename) {
+      failRename = false;
+      throw new Error("Forced project replacement failure.");
+    }
+    await rename(source, destination);
+  });
+  try {
+    const copilot = fakeCopilot();
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const before = await readFile(setup.projectFile);
+    const preview = await chat.prepareRequest("Simplify the first cue.", "edition-1", "model-1");
+    const candidate = await chat.sendPreparedRequest(preview.consentId);
+
+    failRename = true;
+    await assert.rejects(
+      () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+      /Forced project replacement failure/
+    );
+    assert.deepEqual(await readFile(setup.projectFile), before);
+    assert.equal((await readdir(setup.projectDirectory)).some((name) => name.endsWith(".tmp")), false);
+
+    const refreshed = await chat.refreshCandidate(candidate.candidateId);
+    const applied = await chat.applyCandidate(refreshed.candidateId, refreshed.applyApprovalId);
+    assert.notEqual(applied.snapshot.version, setup.version);
+    assert.equal(parseProjectYaml(await readFile(setup.projectFile, "utf8")).editions[0]?.story.cues[0]?.narration,
+      "A revised introduction.");
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("undo refuses to overwrite a later save", async () => {
+  const setup = await setupProject();
+  try {
+    const chat = new ChatService(setup.store, fakeCopilot().copilot);
+    const preview = await chat.prepareRequest("Simplify the first cue.", "edition-1", "model-1");
+    const candidate = await chat.sendPreparedRequest(preview.consentId);
+    const applied = await chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId);
+
+    const manualEdit = setup.store.getSavedProject();
+    manualEdit.name = "Newer saved project";
+    await setup.store.save(manualEdit, applied.snapshot.version);
+    await assert.rejects(() => chat.undoChange(applied.undoId), /Undo is no longer available/);
+
+    const final = parseProjectYaml(await readFile(setup.projectFile, "utf8"));
+    assert.equal(final.name, "Newer saved project");
+    assert.equal(final.editions[0]?.story.cues[0]?.narration, "A revised introduction.");
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+function metadataState(projectId: string, version: string): ChatUiState {
+  const state = defaultChatUiState(projectId, version, "project-canvas");
+  state.canvases.push({
+    instanceId: "edition-canvas",
+    type: "edition",
+    projectId,
+    editionId: "edition-1",
+    selectedCueId: "cue-1",
+    selectedActionId: "action-1"
+  });
+  state.activeCanvasInstanceId = "edition-canvas";
+  state.selectedEditionId = "edition-1";
+  state.messages.push({
+    id: "message-1",
+    role: "user",
+    text: "Make the first cue simpler.",
+    createdAt: new Date().toISOString(),
+    outcome: "pending"
+  });
+  return state;
+}
+
+test("chat metadata restores stable canvas selection and marks pending requests interrupted", async () => {
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const metadata = new ChatMetadataStore(userData);
+    const state = metadataState(context.project.id, context.version);
+    await metadata.save(context, state);
+
+    const restored = await metadata.load(context);
+    assert.equal(restored.state.activeCanvasInstanceId, "edition-canvas");
+    assert.deepEqual(
+      restored.state.canvases.find((canvas) => canvas.instanceId === "edition-canvas"),
+      state.canvases[1]
+    );
+    assert.equal(restored.state.messages[0]?.outcome, "interrupted");
+    assert.match(restored.notice, /interrupted/i);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("unknown stored card kinds cannot restore active chat controls", async () => {
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const metadata = new ChatMetadataStore(userData);
+    const state = metadataState(context.project.id, context.version);
+    state.messages[0]!.cardKind = "candidate-diff";
+    await metadata.save(context, state);
+
+    const metadataDirectory = path.join(userData, "m1b-chat");
+    const [fileName] = await readdir(metadataDirectory);
+    assert.ok(fileName);
+    const filePath = path.join(metadataDirectory, fileName);
+    const record = JSON.parse(await readFile(filePath, "utf8")) as {
+      messages: Array<Record<string, unknown>>;
+    };
+    record.messages[0]!.cardKind = "script";
+    await writeFile(filePath, JSON.stringify(record), "utf8");
+
+    const restored = await metadata.load(context);
+    assert.equal(restored.state.messages.length, 0);
+    assert.equal(restored.state.canvases[0]?.type, "project");
+    assert.match(restored.notice, /could not be read/i);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("metadata save failure preserves the previous record and removes its temporary file", async () => {
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const metadata = new ChatMetadataStore(userData);
+    const original = metadataState(context.project.id, context.version);
+    await metadata.save(context, original);
+    const replacement = structuredClone(original);
+    replacement.messages[0]!.text = "A replacement message.";
+    await metadata.save(context, replacement);
+
+    const failing = new ChatMetadataStore(userData, async () => {
+      throw new Error("Forced metadata replacement failure.");
+    });
+    const next = structuredClone(replacement);
+    next.messages[0]!.text = "A newer message.";
+    await assert.rejects(() => failing.save(context, next), /Forced metadata replacement failure/);
+    assert.equal((await metadata.load(context)).state.messages[0]?.text, replacement.messages[0]?.text);
+    const metadataDirectory = path.join(userData, "m1b-chat");
+    assert.equal((await readdir(metadataDirectory)).some((name) => name.endsWith(".tmp")), false);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("metadata replacement retries a transient Windows sharing error", async (t) => {
+  if (process.platform !== "win32") {
+    t.skip("Windows rename sharing errors are platform-specific.");
+    return;
+  }
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const metadata = new ChatMetadataStore(userData);
+    const original = metadataState(context.project.id, context.version);
+    await metadata.save(context, original);
+
+    let attempts = 0;
+    const retrying = new ChatMetadataStore(userData, async (source, destination) => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw Object.assign(new Error("Transient sharing violation."), { code: "EPERM" });
+      }
+      await rename(source, destination);
+    });
+    const updated = structuredClone(original);
+    updated.messages[0]!.text = "Saved after retry.";
+    await retrying.save(context, updated);
+    assert.equal(attempts, 2);
+    assert.equal((await metadata.load(context)).state.messages[0]?.text, "Saved after retry.");
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("metadata recovers missing canvas targets and marks old outcomes historical after a project revision", async () => {
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const metadata = new ChatMetadataStore(userData);
+    const state = metadataState(context.project.id, context.version);
+    state.messages[0]!.outcome = "applied";
+    await metadata.save(context, state);
+
+    const changedProject = structuredClone(context.project);
+    changedProject.editions = [];
+    const newerContext = projectContextForMetadata(
+      context.filePath,
+      changedProject,
+      "a".repeat(64)
+    );
+    const recovered = await metadata.load(newerContext);
+    assert.equal(recovered.state.canvases.length, 1);
+    assert.equal(recovered.state.canvases[0]?.type, "project");
+    assert.equal(recovered.state.activeCanvasInstanceId, recovered.state.canvases[0]?.instanceId);
+    assert.equal(recovered.state.messages[0]?.outcome, "historical");
+    assert.match(recovered.notice, /changed after|no longer exist/i);
+    assert.deepEqual(parseProjectYaml(await readFile(setup.projectFile, "utf8")), context.project);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});

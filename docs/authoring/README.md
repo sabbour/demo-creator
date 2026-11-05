@@ -18,7 +18,7 @@ then tailor the copy.
 | Reader question | Use this template | Home in this repository |
 | --- | --- | --- |
 | How do I learn this by doing it? | [Tutorial or getting started](./templates/tutorial.md) | Not used yet |
-| How do I complete this task? | [How-to](./templates/how-to.md) | Not used yet |
+| How do I complete this task? | [How-to](./templates/how-to.md) | `docs/how-to/` |
 | What does this command, setting, field, or response mean? | [Reference](./templates/reference.md) | Not used yet |
 | Why does this work this way? | [Explanation](./templates/explanation.md) | `docs/architecture/` |
 | Why did this fail, and what can I safely do? | [Troubleshooting](./templates/troubleshooting.md) | Not used yet |
@@ -26,9 +26,9 @@ then tailor the copy.
 | What behavior should change, and how will we know it works? | [Specification](./templates/specification.md) | `docs/specs/` |
 | Why did we choose this architectural approach? | [Architecture decision record (ADR)](./templates/adr.md) | `docs/architecture/decisions/` |
 
-Demo Creator has no shipped behavior, so it has no tutorials, how-to guides,
-reference pages, or troubleshooting articles yet. Add them only after the
-behavior they describe exists.
+The [M1 authoring guide](../how-to/author-m1-projects.md) describes the
+implemented behavior in the current worktree. Add tutorials, reference pages,
+and troubleshooting articles only after the behavior they describe exists.
 
 ## Homes in this repository
 

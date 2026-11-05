@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://demo-creator.invalid/a2ui/v1_0/catalog.json",
+  "protocolVersion": "1.0",
+  "title": "Demo Creator Chat Catalog",
+  "description": "A bounded catalog for story review and editor navigation.",
+  "catalogId": "demo-creator.chat.v1",
+  "components": {
+    "Text": {
+      "type": "object",
+      "properties": {
+        "component": { "const": "Text" },
+        "text": { "$ref": "common_types.json#/$defs/DynamicString" },
+        "variant": { "enum": ["caption", "body"] }
+      },
+      "required": ["component", "text"]
+    },
+    "Row": {
+      "type": "object",
+      "properties": {
+        "component": { "const": "Row" },
+        "children": { "$ref": "common_types.json#/$defs/ChildList" },
+        "justify": { "enum": ["center", "end", "spaceAround", "spaceBetween", "spaceEvenly", "start", "stretch"] },
+        "align": { "enum": ["start", "center", "end", "stretch"] }
+      },
+      "required": ["component", "children"]
+    },
+    "Column": {
+      "type": "object",
+      "properties": {
+        "component": { "const": "Column" },
+        "children": { "$ref": "common_types.json#/$defs/ChildList" },
+        "justify": { "enum": ["start", "center", "end", "spaceBetween", "spaceAround", "spaceEvenly", "stretch"] },
+        "align": { "enum": ["center", "end", "start", "stretch"] }
+      },
+      "required": ["component", "children"]
+    },
+    "Button": {
+      "type": "object",
+      "allOf": [
+        { "$ref": "common_types.json#/$defs/Checkable" },
+        {
+          "type": "object",
+          "properties": {
+            "component": { "const": "Button" },
+            "child": { "$ref": "common_types.json#/$defs/Child" },
+            "variant": { "enum": ["default", "primary", "borderless"] },
+            "action": { "$ref": "common_types.json#/$defs/Action" }
+          },
+          "required": ["component", "child", "action"]
+        }
+      ]
+    }
+  },
+  "functions": {
+    "reviewStory": {
+      "type": "object",
+      "description": "Open the current story proposal in the editor.",
+      "returnType": "void",
+      "allowedCallers": "rendererOnly",
+      "requiresUserActivation": true,
+      "properties": {
+        "@call": { "const": "reviewStory" },
+        "args": { "type": "object", "properties": {}, "additionalProperties": false }
+      },
+      "required": ["@call", "args"]
+    },
+    "openCurrentEditor": {
+      "type": "object",
+      "description": "Open the current edition editor without changing project data.",
+      "returnType": "void",
+      "allowedCallers": "rendererOnly",
+      "requiresUserActivation": true,
+      "properties": {
+        "@call": { "const": "openCurrentEditor" },
+        "args": { "type": "object", "properties": {}, "additionalProperties": false }
+      },
+      "required": ["@call", "args"]
+    }
+  },
+  "$defs": {
+    "anyComponent": {
+      "oneOf": [
+        { "$ref": "#/components/Text" },
+        { "$ref": "#/components/Row" },
+        { "$ref": "#/components/Column" },
+        { "$ref": "#/components/Button" }
+      ]
+    },
+    "anyFunction": {
+      "oneOf": [
+        { "$ref": "#/functions/reviewStory" },
+        { "$ref": "#/functions/openCurrentEditor" }
+      ]
+    }
+  }
+}
