@@ -131,9 +131,14 @@ The per-send preview and confirmation below describe the implemented baseline.
 CHAT-40 replaces those steps in the proposed revision. It does not remove
 Apply, clean-save requirements, exact payload binding, or SDK isolation.
 
-- **CHAT-35:** Keep M1 **Generate draft** unchanged: only the saved
-  `project.description`, fixed app instructions, and the M1 response schema
-  enter that request. M1b chat is a separate, explicitly consented request
+- **CHAT-35:** Keep M1 **Generate draft** separate and description-only: only
+  the saved `project.description`, fixed app instructions, and the M1 response
+  schema enter that request. Clicking **Generate draft** posts a visible chat
+  message for the request with a separate disclosure line whose exact text is
+  `project description only`, then starts one request immediately without a
+  confirmation dialog. Keep the result as a reviewable candidate; only
+  explicit **Apply** saves it, and **Discard** leaves saved data unchanged.
+  M1b chat is a separate, explicitly consented request
   path. Its only variable model input is the JSON object
   `{ "message": authorMessage, "story": selectedEdition.story }`, serialized
   once as the user prompt. The selected story is the minimal context for this
@@ -180,8 +185,9 @@ Apply, clean-save requirements, exact payload binding, or SDK isolation.
   detailed diagnostics and **Check Copilot** for retry or refresh. This check
   sends no project content and does not start generation or a chat request.
   Keep the per-send consent rules in CHAT-35 unchanged.
-  No alternate provider, explicit token, environment-token or `gh` auth
-  fallback, or hard-coded replacement model is allowed. The no-resume rule
+  Never offer the `Auto` model. No alternate provider, explicit token,
+  environment-token or `gh` auth fallback, or hard-coded replacement model is
+  allowed. The no-resume rule
   remains for M1 **Generate draft** and the accepted M1b baseline. The
   Proposed canvas-capable chat path may retain or resume only its owning
   session to restore registered canvas instances under CHAT-50; it must not
@@ -223,7 +229,11 @@ Apply, clean-save requirements, exact payload binding, or SDK isolation.
   executable actions or UI. Normalize and validate it with the existing story
   validators, including unique cue/action IDs. Keep the candidate outside
   `demo.yaml`. Build a before/after diff in the app, covering cue/action
-  additions, removals, ordering, narration, targets, and component references.
+  additions, removals, ordering, narration, and targets. M1 must not display
+  Pack component IDs or other Pack UI in the editor or candidate diff. Keep
+  `componentRef` in the schema and stored data, and preserve its existing value
+  exactly through unrelated edits and candidate Apply; do not create or remove
+  it in M1.
   Only **Apply changes** after author review can save the candidate;
   **Discard** leaves the project unchanged. Sending consent does not grant
   apply consent.
@@ -358,21 +368,72 @@ they explicitly replace.
   optional and never grants permission to apply changes.
 
   Retain the exact `{message, story}` variable input when no resources are
-  selected. Keep M1 **Generate draft** description-only. Selected resources
-  follow `PIPE-RESOURCE-9` through `11` in the
+  selected. Keep M1 **Generate draft** description-only and follow the
+  visible-chat disclosure and immediate-send behavior in CHAT-35. Selected
+  resources follow `PIPE-RESOURCE-9` through `15` in the
   [resource proposal](./demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed);
-  selection alone sends nothing. Do not attach history, canvas state,
-  unselected resources, resolved links, paths, or ambient runtime context.
+  selection alone sends nothing. Video analysis must finish as a reviewable
+  evidence artifact before the author can select its evidence for a story
+  request. **Send** does not start video extraction or an Azure Speech call.
+  Do not attach history, canvas state, unselected resources, unselected
+  fetched metadata, unselected or unreviewed page content, paths, or ambient runtime
+  context.
   Inspect details must describe the payload actually sent, not a reconstruction
   from later edits.
 
-  A Send gesture authorizes only one request. Main prepares an immutable
-  snapshot and dispatches it within the same operation, after checking the
+  If a request explicitly includes a URL reference, the first **Send** starts
+  local page capture or presents current reviewed evidence for public and
+  authenticated pages. Show a request-scoped activity such as
+  **Reading Azure portal page…** and a
+  **Cancel** action. Do not call the model yet. After the author reviews the
+  exact redacted capture, require **Send with reviewed page** to dispatch the
+  model request. Cancel stops capture, deletes unredacted temporary data, and
+  sends nothing. Show the capture timestamp when reusing reviewed cached
+  evidence, and offer **Refresh** when it is stale.
+
+  If a model response asks to read another URL reference, show a suggestion.
+  Do not start a browser capture or follow-up request from the model response
+  alone. The author must choose the reference, review its capture, and confirm
+  the follow-up Send.
+
+  Interactive chat uses one SDK model call with bounded response streaming.
+  The stream may display only the Markdown `message` field after a bounded
+  parser identifies it in the root assistant response. Do not display raw
+  JSON, partial Story data, or partial A2UI data. The final response remains
+  authoritative. Create a candidate only after the complete response passes
+  the response schema and Story validation. Validate each A2UI message
+  separately; suppress an invalid A2UI surface without rejecting an
+  otherwise valid Story candidate. Activate only a surface that passes
+  A2UI validation.
+
+  Consume only SDK `assistant.message_delta` events whose `messageId` matches
+  the active root response. Ignore tool, subagent, and reasoning events.
+  Bind each app-owned event to `requestId`, `projectId`, `projectVersion`,
+  `editionIds`, and a per-request `sequence` that starts at 1. Event types are
+  `start`, `delta`, `complete`, `error`, and `cancelled`. The renderer
+  subscribes through `onChatStream()` and removes the listener when it no
+  longer needs events. **Stop** uses the existing `cancelChatRequest` path.
+  A request has a 120-second deadline. Suppress late events after completion,
+  cancellation, failure, or a stale project change.
+
+  M1 **Generate draft** uses the same bounded Markdown stream and response
+  envelope, but remains description-only. The model receives only the
+  project description, fixed draft instructions, and Story schema in one
+  call; it receives no selected resources, prior chat, or other project
+  context. The candidate remains unavailable until its complete Story passes
+  validation. A Markdown link opens only after an explicit click through the
+  trusted external-link action, and only for an HTTP(S) URL with no embedded
+  credentials.
+
+  A Send gesture authorizes only one request. For requests without URL
+  references, main prepares an immutable snapshot and
+  dispatches it within the same operation, after checking the
   model/settings, canonical project path/ID, edition, clean saved revision,
   and any selected resource bytes. The renderer cannot grant a reusable
   consent ID or change a prepared payload. A stale snapshot sends nothing:
   show the changed context and require another deliberate Send. Do not add a
-  confirmation dialog to a normal valid send. Keep Save or Cancel for dirty
+  confirmation dialog to a normal valid send. Page-capture review is
+  the only extra preflight. Keep Save or Cancel for dirty
   project edits; after Save, return to the composer without sending
   automatically. Cancel preserves the message and edits.
 
@@ -412,13 +473,22 @@ they explicitly replace.
   | Changed field | Amber treatment, edit icon, `Changed` label | Clearly labelled Before and After; removed text uses red `−`, inserted text green `+` |
   | Moved cue or action | Amber treatment, move icon, `Moved` label | Old and new order, linked by stable item ID; do not imply deletion/recreation |
 
-  Cover narration, action kind/summary/target, component references, additions,
-  removals, and cue/action ordering. Show empty values explicitly. Use stable
-  IDs, never row position, to match source to candidate. Expose all changes
-  before Apply, including items outside the current selection. Changes that
-  are both moved and edited carry both labels. Use word/line highlights for
-  text and field-level Before/After for structured values; raw YAML is not
-  the primary authoring view.
+  Cover narration, action kind/summary/target, additions, removals, and
+  cue/action ordering. Show empty values explicitly. Use stable IDs, never row
+  position, to match source to candidate. Expose all changes before Apply,
+  including items outside the current selection. Changes that are both moved
+  and edited carry both labels. Use word/line highlights for text and
+  field-level Before/After for structured values; raw YAML is not the primary
+  authoring view. M1 must not display Pack component IDs, Pack fields, pickers,
+  badges, or other Pack UI in the editor or diff. Keep existing `componentRef`
+  values in storage and preserve them unchanged across candidate review and
+  Apply.
+
+  Use a document-first reading state inspired by Microsoft Loop. Keep story
+  content primary and reveal row-level editing controls on pointer hover or
+  keyboard focus. Do not make controls hover-only: every control must be
+  keyboard reachable and show visible focus. Keep essential review actions
+  visible. This visual direction does not add Loop collaboration or sync.
 
   A sticky editor review bar identifies the edition, source revision, change
   counts, and **Apply changes** / **Discard**. Apply accepts the whole change
@@ -677,9 +747,13 @@ they explicitly replace.
   counts computed from those differences. Show the actual corresponding diff.
   Distinguish proposed from applied changes. Selecting an item opens its
   associated editor or diff and preserves unsaved work. Reuse the current
-  guarded Apply, Discard, and Undo boundaries. Do not imply Git staging,
-  commit, or revert. Use only change data the current model supplies; report
-  any wider project diff gap instead of showing invented changes.
+  guarded Apply, Discard, and Undo boundaries. The proposed local project
+  history extension adds named **Save version** checkpoints, history compare,
+  and restore as a reviewable project change; see the
+  [project version history specification](./project-version-history-and-github-publishing.md).
+  Do not imply arbitrary file staging or rewrite Git history. Use only change
+  data the current model supplies; report any wider project diff gap instead
+  of showing invented changes.
 
 #### Cross-edition chat and canvas scope (Proposed)
 
@@ -758,18 +832,28 @@ implementation checks remain Planned.
 
   The story objects in the shape above stand for the full validated saved
   Stories, not empty objects. Use a strict `representation` union:
-  `{ "type": "text", "content": "..." }` for extracted text;
-  `{ "type": "url", "url": "..." }` for an exact, unfetched URL; or
-  `{ "type": "attachment", "mimeType": "...", "sha256": "..." }` for exact
-  validated bytes sent as a matching SDK blob attachment. Never put a file
-  path in the model payload. Bind each attachment digest and Reference ID in
-  the main-process request snapshot.
+
+  - `{ "type": "text", "content": "..." }` for extracted text.
+  - `{ "type": "url", "url": "...", "metadata": {} }` for the URL and
+    selected, validated public metadata. The metadata object contains only
+    kind, title, site, and allowlisted oEmbed text fields. It contains no
+    thumbnail bytes or URL, scripts, or page body.
+  - `{ "type": "attachment", "mimeType": "...", "sha256": "..." }` for exact
+    validated bytes sent as a matching SDK blob attachment.
+  - `{ "type": "pageEvidence", "capturedAt": "...", "tenantLabel": "...",
+    "visibleText": "...", "accessibilityText": "...", "screenshots": [] }`
+    for reviewed, redacted screenshot attachments under `PIPE-RESOURCE-15`.
+    It never includes browser state or raw tenant/subscription IDs.
+
+  Never put a file path in the model payload. Bind each attachment digest and
+  Reference ID in the main-process request snapshot.
 
   Include `references` only when the author selected References and every
   selected item has a bounded, verified representation under
   [PIPE-RESOURCE-10](./demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed).
-  The representation is the exact text or unfetched URL, or a reference to
-  the exact validated SDK attachment bytes; it never includes a file path.
+  The representation is exact text, a URL with selected validated public
+  metadata, reviewed authenticated page evidence, or a reference to exact
+  validated SDK attachment bytes; it never includes a file path.
   Do not include an empty `references` property. Preserve author mention order
   in `editions`, remove duplicate target IDs, and resolve all IDs against one
   validated saved project. A Reference mention is context only and never
@@ -1236,21 +1320,44 @@ Extend those boundaries for chat rather than changing the M1 generation input.
   task-relevant policy; do not assume an SDK skill-loading API. Neither path
   enables general tools, MCP, discovery, or an extension loader. Extend the
   main-owned wrapper only for supported effort, `abort()`, and the declared
-  canvas methods. The initial implementation may continue using
-  `sendAndWait`; do not claim live protocol streaming from a completed JSON
-  response.
-- **Response envelope (Proposed).** Interactive requests use a strict
-  `{ "story": Story, "a2uiMessages": A2UIMessage[] }` response schema. Plan
-  requests use `{ "plan": string, "a2uiMessages": A2UIMessage[] }`, with plan text limited to
-  12,000 characters and no Story. No other fields are accepted. A2UI may be
-  an empty array. Update the fixed instructions/schema and Request details
-  together; the variable no-resource prompt stays exactly `{message, story}`.
-  Validate the Story using existing normalization/validators independently
-  of the UI array. An invalid Story produces no candidate; an invalid UI
-  array produces no surface, but does not hide a valid Story from the
-  editor. A malformed top-level response fails the request. Plain old
-  Story-only responses are supported only by the explicit baseline adapter,
-  never guessed as a successful response for the new envelope.
+  canvas methods and streaming. Interactive chat uses one SDK model call. Set
+  the SDK's `streaming` option and consume only root
+  `assistant.message_delta` events that match the active `messageId`. Ignore
+  tool, subagent, and reasoning events.
+- **Response envelope (Proposed).** Interactive single-edition requests use
+  the strict response
+  `{ "message": string, "story": Story, "a2uiMessages": string[] }`.
+  `message` is Markdown with a 16,000-character limit. Each `a2uiMessages`
+  item is a JSON-encoded A2UI message string. Decode and validate each item
+  with the strict A2UI schema before use. Multi-edition requests use the
+  strict response `{ "message": string, "editions": [...] }`; each edition ID
+  must match one requested target exactly once, and each Story must pass the
+  existing Story schema. The Markdown `message` also has a 16,000-character
+  limit. Reject unrequested fields. The variable no-resource prompt stays
+  exactly `{message, story}`. M1 **Generate draft** keeps its Story-only
+  response schema and does not stream model prose.
+
+  Use a bounded incremental root-message JSON parser to display only the
+  Markdown `message` field. Never display raw JSON, partial Story data, or
+  partial A2UI data. The final strict response is authoritative. A malformed,
+  incomplete, or oversized response produces no candidate or surface. Create
+  a candidate only after full Story validation. Activate an A2UI surface only
+  after decoding and validating every message. For Markdown links, invoke the
+  trusted external-link action only after an explicit click, and only for an
+  HTTP(S) URL with no embedded credentials.
+- **App-owned stream contract (Proposed).** Emit each event with
+  `requestId`, `projectId`, `projectVersion`, `editionIds`, `sequence`, and
+  `type`. Sequence starts at 1 for each request and increases by 1. `start`
+  has no payload; `delta` has a `delta` string; `complete` has the final
+  `message`; `error` has an error `message`; `cancelled` has no payload.
+  Expose `onChatStream()` with an unsubscribe function. **Stop** uses the
+  existing `cancelChatRequest` operation. Stop the request at 120 seconds.
+  Suppress duplicate and late events after completion, cancellation, failure,
+  or a stale project/version binding. Stream status and text never authorize
+  Apply, activate an unvalidated surface, or write project data.
+- **Plan response (Proposed).** Plan mode remains unavailable as stated in
+  CHAT-43. Its existing plan schema does not enable streaming, candidate
+  creation, or Autopilot.
 - **Ownership.** Main owns request/candidate identity, revision binding,
   protocol validation, and action authorization. The Fluent renderer owns
   only presentation and user gestures. The canvas host owns instances and
@@ -1297,8 +1404,9 @@ Tests validate the app catalog against the upstream catalog-definition schema
 and validate the official contact-form fixture against the upstream message
 schema. These checks do not make A2UI 1.0 a stable release.
 
-The model returns an array of upstream A2UI 1.0 messages in
-`a2uiMessages`. Main accepts at most one surface per response and supports
+Each `a2uiMessages` item contains a JSON-encoded upstream A2UI 1.0 message.
+Main decodes and validates the complete array before accepting at most one
+surface per response. It supports
 `createSurface`, `updateComponents`, `updateDataModel`, and `deleteSurface`.
 The full protocol defines other message types, but this profile rejects them.
 The renderer does not send A2UI actions back to the model.
@@ -1413,15 +1521,23 @@ authorized implementation/validation task; none occurs during this design.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| Send is one deliberate action with exact, disclosed context (CHAT-40). | Fake SDK: Enter and Send each dispatch once with exact no-resource `{message, story}`, displayed instructions/schema/model/effort, and no ambient data. Opening Request details never gates Send. For selected resources, compare prompt and attachment bytes/digests with the disclosed snapshot. M1 Generate draft stays description-only. | Planned |
+| Send is one deliberate action with exact, disclosed context (CHAT-40). | Fake SDK: Enter and Send each dispatch once with exact no-resource `{message, story}`, displayed instructions/schema/model/effort, and no ambient data. Opening Request details never gates Send. For selected resources, compare prompt and attachment bytes/digests with the disclosed snapshot. URL references must finish local capture and redaction review before a separate **Send with reviewed page**. M1 Generate draft stays description-only. | Planned |
+| M1 Generate draft posts its disclosure and runs without a confirmation dialog (CHAT-35). | In Electron with a fake SDK, click **Generate draft** and verify one visible chat message with a separate `project description only` disclosure line, one request, and no modal. Check the request includes only `project.description`; confirm the candidate remains separate until explicit **Apply** or **Discard**. | Planned |
+| Description-only draft streams only its bounded Markdown field (CHAT-35, 40). | With a deferred fake SDK response, click **Generate draft**. Confirm that the request remains description-only and that only matching root `message` deltas appear as Markdown. Invalid or canceled results show no candidate; no Story or A2UI data appears in the stream. | Planned |
+| Interactive streaming shows only bounded Markdown and never previews unvalidated output (CHAT-40). | Feed valid, split, malformed, oversized, truncated, and reordered root-message deltas plus tool, subagent, and reasoning events. Confirm only the matching root `message` field appears as Markdown; no raw JSON, Story, or A2UI data appears. Confirm no candidate becomes active before the final response schema and Story validation pass. Validate A2UI messages separately: suppress invalid surfaces without rejecting a valid Story. Verify the 16,000-character message limit and exact single-edition and batch response shapes. | Planned |
+| URL references are read before Send and need author review (CHAT-40, PIPE-RESOURCE-15). | Use a fake WebView2 reader and fake model. Confirm the first Send shows **Reading Azure portal page…** or a public-page status, emits no model call, and can be canceled. Verify local redaction, exact capture review, explicit **Send with reviewed page**, timestamped cache reuse, stale refresh, and no automatic capture when the model suggests another reference. | Planned |
+| Stream events remain bound to one request and stop safely (CHAT-40). | Test event sequence starting at 1, project/version/edition binding, unsubscribe, Stop, the 120-second deadline, stale project changes, duplicate terminal events, and late deltas after every terminal state. Confirm no late candidate, surface, or source write. | Planned |
+| Markdown links require a safe explicit action (CHAT-40). | Render Markdown with HTTP(S), credential-bearing, non-HTTP(S), malformed, and plain-text URLs. Confirm only an explicit click on a valid HTTP(S) URL without credentials invokes the trusted external-link action. | Planned |
 | Composer keyboard and request failures preserve work (CHAT-40). | Test IME active/end events, key code 229, repeated Enter, Ctrl+Enter/Shift+Enter, popup Enter, empty input, dirty-save Cancel/Save, changed model/revision/resource bytes, missing readiness, duplicate send, and retry. Assert no unintended send, no silent save, and preserved text. | Planned |
 | Stop cannot produce late changes (CHAT-40). | Hold a fake SDK request, Stop, release a response/action after abort succeeds or fails, then reopen. Assert no candidate, write, action, or automatic resend; cleanup is attempted and errors shown. | Planned |
-| The actual edition editor displays every proposed field and order change (CHAT-41). | Fixture with added/removed/moved cues/actions, changed narration/kind/summary/target/component reference, empty fields, and a moved-and-edited item. Check editor-local old/new values, colors plus icons/labels, counts, Next/Previous, and unchanged saved/dirty source before Apply. | Planned |
+| The actual edition editor displays every proposed M1 field and order change (CHAT-41). | Fixture with added/removed/moved cues/actions, changed narration/kind/summary/target, empty fields, and a moved-and-edited item. Check editor-local old/new values, colors plus icons/labels, counts, Next/Previous, and unchanged saved/dirty source before Apply. Confirm Pack fields are absent from the diff. | Planned |
+| M1 hides Pack UI and preserves stored `componentRef` values (CHAT-37, 41). | Seed a project with an existing `componentRef`. Check that the editor and candidate diff show no Pack ID, field, picker, badge, or Pack status. Edit narration and Apply a candidate; verify the stored `componentRef` is unchanged. | Planned |
+| The editor uses a document-first reading state with keyboard-accessible controls (CHAT-41). | Check the resting editor with no row controls obscuring story content. Reveal row controls with pointer hover and keyboard focus; tab to each control, verify visible focus, and perform each action without a pointer. Confirm essential review actions remain visible. | Planned |
 | Review controls preserve save and selection safety (CHAT-41). | Apply/Discard/Undo from the editor, including duplicate gestures, dirty buffers, external version changes, failed YAML and metadata saves, removed selection, refresh, and reload. Assert one whole-set save, Draft state, other-edition preservation, source-first metadata, guarded Undo, and stable canvas/selection/focus. | Planned |
 | Genuine pinned A2UI messages render through the bounded catalog (CHAT-7–13, 42). | Verify the pinned 1.0 schema/catalog/fixture digests; validate the app catalog and official fixture against upstream schemas. Feed supported `createSurface`/`updateComponents`/`updateDataModel`/`deleteSurface` batches through the strict response and host candidate boundary. Verify Fluent components and main-authorized accessible Button actions. | Planned |
 | Invalid A2UI cannot render executable content or act (CHAT-42). | Test wrong version/catalog/request/revision/sequence, unknown fields/types/actions, raw markup, dynamic paths, cycles, missing/duplicate/shared/unreachable nodes, invalid lifecycle, hostile action context, and limits at/over each ceiling. Verify inert notice and content-free diagnostics; a valid Story still opens in the editor. | Planned |
 | UI actions cannot cross request or approval boundaries (CHAT-42). | Forge/replay action IPC requests, change source or Button bindings, delete the surface, Stop, Apply, Discard, switch project, and reopen. Assert no dispatch, send, mic access, external effect, or implicit Apply/Undo. Valid navigation actions affect only the bound existing canvas. | Planned |
-| Modes and model/settings use only delivered capabilities (CHAT-43–44). | Fake live lists with effort support/value variations, absent limits, disabled models, empty/error/refresh states. Check local search, real IDs/names, accurate context-window units, no fake large-window switch, effort passed to SDK, and incompatible effort reset. Plan cannot produce a candidate; Autopilot is disabled. | Planned |
+| Modes and model/settings use only delivered capabilities (CHAT-43–44). | Fake live lists with effort support/value variations, absent limits, disabled models, empty/error/refresh states, and an `Auto` entry. Check local search, real IDs/names, `Auto` is never offered, accurate context-window units, no fake large-window switch, effort passed to SDK, and incompatible effort reset. Plan cannot produce a candidate; Autopilot is disabled. | Planned |
 | Chat matches the supplied reference without showing the agent name (CHAT-36, 43). | Compare the transcript and composer with the supplied reference. Verify flat assistant prose with no visible agent-name header or chip, pale right-aligned user bubbles, generous spacing, compact collapsed summaries backed by real events, context chips above the broad rounded composer, and its compact plus/mode/model/mic/dark Send toolbar. Check the slightly overlapping green/yellow logo badge. Verify accessible role/status names remain present, and no fabricated identity, activity, count, or progress appears. | Planned |
 | Composer and editor review are accessible and responsive (CHAT-32, 41, 43–44). | Keyboard and screen-reader checks at 640/720/800/1280 CSS pixels and 200% zoom, in light/dark/high-contrast/forced-colors. Verify toolbar order, text growth, visible Send/Stop/mic state, focus, no page overflow, and understandable diff labels without color. | Planned |
 | Fluent UI 2 covers the complete app (CHAT-46). | Inventory all existing screens and control states, including editors, resources, navigation, Settings, dialogs, badges/icons, and A2UI output. Check mounted official Fluent components, provider/tokens, and Fluent System Icons against the inventory. Fail completion for custom lookalikes, emoji, or unstyled app `<select>` controls; exclude only documented system UI. | Planned |
@@ -1434,10 +1550,10 @@ authorized implementation/validation task; none occurs during this design.
 | A packaged local engine works within the proposed limits (CHAT-45). | After explicit setup approval, verify pinned runtime/model provenance, terms, Windows package execution, offline transcription from a synthetic audio fixture, cancellation, measured peak resources, and scratch cleanup. Real microphone UX is a separate explicitly authorized device check. SDK/type fixtures alone do not prove this. | Planned |
 | All three panels collapse, reopen, and resize without losing work (CHAT-47). | In Electron, collapse and reopen Projects, canvas workspace, and Chat. Resize each splitter by pointer and keyboard; check bounds, accessible values, minimum sizes, focus, recoverability, and no overflow at 640/720/800/1280 CSS pixels and 200% zoom. Confirm editor and composer state remains intact. | Planned |
 | The tabbed canvas host preserves editor state and exposes only delivered types (CHAT-48). | Switch between Editor and Changes while unsaved edits and selections exist. Confirm Activity is marked Proposed until implemented; Preview and Renders do not appear as inactive controls. | Planned |
-| Changes shows real Demo Creator diffs and safe actions (CHAT-49). | Use a real candidate with added, changed, removed, and moved story items. Verify filtering, hierarchy, counts, before/proposed and before/saved labels, changed-item navigation, and guarded Apply/Discard/Undo. Confirm no Git actions or fabricated project changes appear. | Planned |
+| Changes shows real Demo Creator diffs and safe actions (CHAT-49). | Use a real candidate with added, changed, removed, and moved story items. Verify filtering, hierarchy, counts, before/proposed and before/saved labels, changed-item navigation, and guarded Apply/Discard/Undo. For the proposed project-history extension, verify named local checkpoints, committed-versus-working-tree state, compare, and restore through the guarded project-store path; confirm no arbitrary file staging or history rewrite appears. | Planned |
 | Navigation respects project and edition ownership (CHAT-53). | Open project details and References, then switch edition-owned Editor/Changes tabs and restore old metadata. Confirm no peer project/reference/edition-navigation canvas tabs, no transferred canvas identity, and preserved edits/selection/scroll. | Planned |
 | Chat mentions preserve explicit targets and bounded context (CHAT-54). | Fake SDK plus Electron: use the accessible picker and keyboard; insert and remove edition and Reference mentions at the caret; verify literal and pasted `@` text stays plain until selection. Test duplicate names, rename, delete, stale IDs, and project changes. Confirm edition mentions resolve by ID as update targets; selected References are context only, show exact included content in optional Request details, and never broaden to linked or unselected content. Unsupported or unavailable Reference content blocks Send instead of being omitted. Selection never sends or applies. | Planned |
-| Chat updates explicit targets across inactive editions safely (CHAT-54). | Fake SDK plus Electron: target A and B while C is active. Assert the exact `{message, editions}` payload, optional selected-reference representation, and strict `{editions}` result; reject missing, duplicate, extra, or invalid results as a whole. Also target only A with one selected Reference; assert the one-item request and result, unchanged non-targets, one guarded Apply, and one guarded Undo. Verify that one target with no References keeps the exact legacy `{message, story}` shape. Review each target in its edition-owned canvas. Test ambiguity, dirty work, stale source, failed save/Undo, duplicate Apply, tab switches, restart, and unchanged C. Assert no implicit send, partial save, or replay. | Planned |
+| Chat updates explicit targets across inactive editions safely (CHAT-54). | Fake SDK plus Electron: target A and B while C is active. Assert the exact `{message, editions}` request and strict `{message, editions}` result; reject missing, duplicate, extra, or invalid results as a whole. Also target only A with one selected Reference; assert the one-item request and result, unchanged non-targets, one guarded Apply, and one guarded Undo. Verify that one target with no References keeps the exact legacy `{message, story}` request shape. Review each target in its edition-owned canvas. Test ambiguity, dirty work, stale source, failed save/Undo, duplicate Apply, tab switches, restart, and unchanged C. Assert no implicit send, partial save, or replay. | Planned |
 | Dynamic canvases use the verified SDK session contract (CHAT-15–21, 33, 36, 38–39, 50). | With a fake SDK, test list/listOpen/open/close/action.invoke, type/provider/instance/session identity, same-instance focus, new instances for the same document, invalid input and cross-session rejection. Test agent/user round trips, unsaved-conflict protection, reconnect, resume through `openCanvases`, and no turn from local edits. Assert `action.invoke` raw JSON validation, app-owned rendering, and no replayed action or approval. | Planned |
 | Agent activity uses real identities and events across all three panels (CHAT-24–26). | Use fixture events with and without parent IDs, elapsed time, results, errors, and input requests. Verify one run identity across Chat, Activity, and Projects; details start collapsed; missing events show Unknown; history is read-only and does not resume or replay. Assert no invented progress, agents, costs, tokens, or controls. | Planned |
 | Four first-party skills are available by default and apply only when relevant (CHAT-51). | With test sessions, verify that only the four named first-party skills are default-enabled, with owning-session scope, task-relevant activation, visible source/version/license and activation outcome, and failure reporting. Use output fixtures with facts, warnings, safety qualifiers, identifiers, code, paths, and numbers. Assert humanization cannot change them or conflict with applicable writing guidance. Verify provenance and licenses before packaging; do not claim ASD-STE certification. | Planned |

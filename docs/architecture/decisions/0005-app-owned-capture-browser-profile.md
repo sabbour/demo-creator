@@ -53,6 +53,9 @@ the identities that the
 [setup and connections wizard](../../specs/setup-and-connections-wizard.md)
 manages. Details are in the
 [live capture browser specification](../../specs/live-capture-browser.md).
+This decision covers M2 capture. It does not choose the request-time
+authenticated-reference path proposed in
+[ADR 0014](./0014-authenticated-reference-capture.md).
 
 ## Consequences
 
@@ -70,3 +73,4 @@ manages. Details are in the
 - [ADR 0002: Generate content with language models and make closed-ended calls with a decision model](./0002-llm-generation-with-decision-model-control.md)
 - [ADR 0004: Build product packs from live product captures](./0004-packs-built-from-live-product-captures.md)
 - [ADR 0007: Connect services through a wizard with least-privilege identities](./0007-connections-wizard-and-least-privilege-identities.md)
+- [ADR 0014: Authenticated reference capture](./0014-authenticated-reference-capture.md)

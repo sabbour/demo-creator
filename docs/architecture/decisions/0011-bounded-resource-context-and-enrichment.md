@@ -1,26 +1,30 @@
 # ADR 0011: Supply bounded resource representations with purpose-specific send rules
 
-**Status:** Proposed. The author requested resource runtime supply and
-automatic title/description enrichment ON by default, with a per-project OFF
-setting. This record proposes the detailed context and trust boundary; it
-does not claim implementation, tested format comprehension, or permission to
-send real content during design work.
+**Status:** Accepted for the bounded resource architecture, including
+PIPE-RESOURCE-12, on 2026-11-05.
 
-The author has since made bounded product choices: support `.docx` only for
-Word and show a clear error for `.doc`; let the selected model interpret the
-original `.docx` natively, with no local parsing, text extraction/conversion,
-or parser dependencies; let the selected underlying model interpret video
-only through a verified SDK/model representation; and
-do not use still-frame substitution, model fallback, or URL fetching for that
-video path. These choices do not approve this Proposed architecture or prove
-that a model or SDK supports the required representation.
+The author-directed two-stage link flow, image annotations, and authenticated
+reference capture are proposed amendments. They do not change the accepted
+video decision. The authenticated browser choice remains gated by the
+`spikes\webview2-host` spike in ADR 0014.
+
+The author has chosen `.docx` as the only supported Word format, with native
+selected-model interpretation of the original file and no local parsing,
+text extraction/conversion, or parser dependencies. On 2026-11-05, the author
+asked for a plan-first, high-fidelity video extractor and allowed Azure Speech
+as a possible online service for audio extracted locally. On 2026-11-05 at
+11:02 Pacific Time, the author approved the high-fidelity video architecture
+in this ADR. Acceptance records the design decision; it does not approve an
+Azure integration, service calls, or implementation with author media.
 
 ## Context
 
 Resources must accept pasted/dropped images, videos, `.docx` files, and
 HTTP(S) references. The author also wants editable LLM-generated titles and
-descriptions when adding content. URLs remain references without downloads,
-and link creation must not require a type/category choice.
+descriptions when adding content. Link creation must not require a
+type/category choice. The author later approved a two-stage URL flow:
+anonymous metadata at add time, then browser-based page reading at request
+time after author review.
 
 The current library is `DemoProject.references`, with edition ID links.
 Existing local media is copied into the project. M1 generation sends only
@@ -48,26 +52,48 @@ it can fill resource metadata, not request arbitrary reads or change a story.
    It neither proves binary format comprehension nor preserves the current
    no-tools context boundary. It is not the proposed approach.
 3. **Prepare bounded, format-aware resource payloads in the main process.**
-   Use exact decoded text, validated image blobs, and unfetched URL strings.
+   Use exact decoded text, validated image blobs, and validated public link
+   metadata. Read page content only through a separate request-time capture
+   after author review.
    Support only `.docx` among Word files and reject `.doc`. Supply original
    `.docx` bytes as a native file attachment for selected-model interpretation
-   only through a verified SDK/model contract. Verify both the native `.docx`
-   and selected-model video representations before enabling their content
-   routes; do not parse or extract DOCX locally.
+   only through a verified SDK/model contract. Prepare selected videos locally
+   as timestamped, source-linked evidence; send only selected frame images to
+   the chosen image model and, with separate consent, extracted audio to Azure
+   Speech. Do not send native video or unrelated project content. Do not parse
+   or extract DOCX locally.
    Apply different send rules for metadata enrichment and story requests.
    This requires narrow adapters and capability checks but keeps the actual
    data supplied visible and limits model authority.
-4. **Extract DOCX text locally with ZIP/XML parsers.** This would add parser
+4. **Use fixed sparse frames and Windows offline speech recognition.**
+   This is a smaller local-only path, but uniform samples can miss brief UI
+   changes, and offline recognizer availability, languages, packaging, and
+   accuracy need validation. The paused implementation uses six samples and
+   an en-US-only recognizer seam; those values are not accepted product limits.
+5. **Use adaptive, evidence-linked extraction with Azure Speech for audio.**
+   Combine local scene/state-change selection and OCR with an explicit Azure
+   fast-transcription request for locally extracted audio. This adds service
+   configuration, consent, cost, and data-handling requirements, but returns
+   timestamped speech evidence without sending the video. This is the
+   recommended plan, not an approved or implemented capability.
+6. **Send the whole video to a cloud video model or use a public media URL.**
+   This expands the data sent, depends on a verified video-capable model, and
+   does not fit the existing bounded attachment boundary. It is not
+   recommended.
+7. **Extract DOCX text locally with ZIP/XML parsers.** This would add parser
    dependencies, container-processing safeguards, and a converted-text
    representation instead of the original file. The author explicitly
    rejected local parsing; this is not the chosen approach.
 
 ## Decision
 
-Propose option 3. Keep the existing reference library, main-process file
-ownership, validated save path, stored-user Copilot sign-in, selected model,
-and fresh isolated sessions. Do not enable tools, discovery, directory
-attachments, whole-project context, URL downloads, or another provider.
+Keep option 3 for general resource handling and use option 5 for video
+analysis. The video architecture is Accepted; its implementation and
+acceptance evidence remain open. Keep the existing reference
+library, main-process file ownership, validated save path, stored-user Copilot
+sign-in, selected model, and fresh isolated sessions. Do not enable tools,
+discovery, directory attachments, whole-project context, URL body downloads
+at add time, or a general provider framework.
 
 The [Resources specification](../../specs/demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed)
 owns the exact format routes, supported inputs, prompt/attachment inspection,
@@ -92,15 +118,89 @@ unverified representation blocks the relevant content-aware Send with a clear
 error and preserves the imported copy. Do not switch models, fetch a URL, or
 substitute locally converted text.
 
-For video, use the original validated MP4/WebM bytes only if both the
-installed SDK transport and the currently selected model have a verified
-video-input contract and compatible limits. Verify the exact submitted
-representation with a synthetic fixture. This establishes transport, not
-model comprehension. Do not select or substitute still frames or a
-transcript, switch models, fetch a URL, or send only a path, title, or poster
-as video content. If no verified route exists, block the selected
-video-context request with a clear error and preserve the imported reference.
-Local video preview remains separate from model input.
+The [Resources specification](../../specs/demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed)
+owns the accepted evidence stages, data shape, limits, and acceptance plan.
+In brief, run author-configured FFprobe/FFmpeg locally, bind tool execution to
+saved versions and SHA-256 hashes, and bind every result to the retained
+source hash. After an explicit author action, detect PATH or WinGet candidates,
+or let the author browse to their paths in Settings. Detection does not execute
+or select tools. Require explicit **Use detected** or Browse, then verify the
+selected pair before saving it in app-owned `userData`. Do not bundle the
+reported decoder pair or download/install binaries automatically. Changed
+binary bytes fail closed. Show official Windows links and `winget` instructions
+for author-led setup. Extraction never executes a tool through implicit
+`PATH` lookup.
+Select frames adaptively around visible screen-state changes. Combine local
+OCR with a selected image-capable model.
+Keep regular coverage anchors, preserve source timestamps, and choose
+before/change/after evidence for important visible transitions. Keep full
+frames and source-linked crops; do not make a dense contact sheet the sole
+record. The model may describe visible evidence, but every claim must be
+labelled as observed or inferred and point to its source frame or OCR record.
+Cursor movement is not proof of a click. Screenshots do not reveal hidden
+application state or editable source assets.
+
+The recommended audio route is to decode the selected audio locally, classify
+absent/silent/unclear/audio-bearing cases, then send only the extracted audio
+to a configured Azure Speech fast-transcription endpoint after explicit
+consent. Do not send the video, use a public URL, create Blob storage, or add
+a general provider framework. The Microsoft fast-transcription API documents
+word and segment timestamps, language selection, diarization, stereo
+channels, and phrase lists for Azure Transcribe. Its service-level file limit
+is less than five hours and 500 MB; the app needs a lower measured cap.
+Fast transcription is synchronous and faster than real time. Batch
+transcription is asynchronous and can take up to 24 hours, so it is not the
+recommended interactive path. See
+[Azure fast transcription](https://learn.microsoft.com/azure/ai-services/speech-service/fast-transcription-create)
+and [batch transcription](https://learn.microsoft.com/azure/ai-services/speech-service/batch-transcription).
+These documents describe service features, not the user's resource readiness.
+
+The author reports Azure Speech access, but Demo Creator has no STT
+integration. Integrations reports the local backend Phase A–B handoff and
+decoder Settings slice complete; quality acceptance remains open. The author's
+screen recording is approved for local tests only; it must not be sent to a
+model or cloud service without separate authorization. Live Azure Speech
+calls, model calls with author media, and Azure resource changes need separate
+authorization. The app's configured resource, region, endpoint, identity
+permissions, quota, price, and data-handling path must be verified before
+enabling the route. No service call, Azure resource change, or personal-media
+upload is authorized by this plan. The author's permission to consider Azure
+Speech does not mean that audio may be sent without a clear, per-analysis
+disclosure and consent.
+
+Integrations chose author-provided decoder tools instead of an application
+bundle. The reported FFmpeg 9.0.2 pair is GPLv3 and 455,444,480 bytes. Settings
+verifies that selected adjacent binaries have the same build and that their
+SHA-256 hashes stay unchanged before and after the bounded check, then records
+their versions and hashes in `userData`. Runtime extraction uses only this
+verified pair and rejects changed bytes. The app does not execute tools through
+implicit `PATH` lookup or download/install them. `THIRD_PARTY_NOTICES.md` is
+included in distribution. This choice avoids bundling the reported pair; it
+does not replace review of the exact build's license and source-compliance
+duties.
+
+Integrations reports a fixed decoder manifest with hash verification, adaptive
+and uniform frame evidence, Windows local OCR, and conservative full-channel
+audio classification. It also reports the separate Settings tool-provider
+slice complete: a main-owned `userData` store, trusted IPC/preload, Settings UI,
+explicit candidate detection and author selection, bounded verification, and
+Ready/Failed/Not set up/Downloading states. The reported 86/86 affected tests,
+typecheck/build, isolated Electron smoke, and installed-pair verification
+passed. Evidence is in
+`test-results\video-tools-settings-smoke-1793911254222\` and
+`test-results\external-video-tools-real-verification\verification.json`.
+The reported distribution has no decoder executables. No real download, app
+restart, release-package rebuild, or cloud/model call occurred. The unfinished
+direct video model transport was removed. Local extraction is separate from
+automatic enrichment, and story Send stays hard-blocked for video evidence.
+
+Keep local offline recognition as a measured alternative, not the default and
+not a setup prerequisite. The current paused implementation seam is en-US
+only, and its synthetic accuracy and packaged runtime are not validated.
+Microphone dictation remains a separate proposal: cloud versus offline
+recognition is not decided, and no mic path is enabled. Reuse of a verified
+recognizer is a future option, not a provider abstraction or current
+requirement. See [ADR 0012](./0012-local-composer-dictation.md).
 
 Automatic enrichment is **ON by default**, as directed by the author. Show
 the selected model and outbound-content disclosure on Resources before adding
@@ -134,9 +234,31 @@ not a blanket replacement of its consent rules or ADR 0010.
 The [M1/M1b completion plan](../../specs/milestone-roadmap.md#m1m1b-completion-plan)
 assigns current Resources work to C5, policy/settings to C4, and physical
 storage to C6. D2–D4 and D6 name the affected ownership, representation,
-format, and recovery work. These current requests are not deferred to M2;
-their detailed architecture remains Proposed until resolved. This ADR does
-not authorize live model calls or downloads during planning.
+format, and recovery work. These current requests are not deferred to M2.
+The high-fidelity video architecture was approved on 2026-11-05 at 11:02
+Pacific Time. This ADR does not authorize live model calls, downloads, runtime
+installation, or Windows setting changes.
+
+### Proposed two-stage reference amendment
+
+The author proposes a lightweight anonymous metadata fetch when a URL is
+added. It returns only kind, title, site, thumbnail, and oEmbed fields. It
+does not use browser cookies, fetch the page body, or save metadata from a
+sign-in page. At request time, a selected reference can be read through the
+authenticated browser path in ADR 0014. That capture occurs before the model
+call; the author reviews the redacted evidence and confirms **Send with
+reviewed page**. A model suggestion to read a reference does not start a
+capture by itself.
+
+For annotated images, keep original bytes unchanged and store marks in a
+source-bound sidecar. When marks exist, send only the current, reviewed,
+flattened image. When no marks exist, retain the existing selected-image
+route. The
+[Resources specification](../../specs/demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed)
+defines the exact metadata-fetch bounds, sign-in detection, mark schema,
+cache, review, cancellation, and model payload. These changes remain
+**Proposed**. The prior unfetched-URL rule is replaced only if this amendment
+is approved; no implementation or acceptance claim follows from this ADR.
 
 ## Consequences
 
@@ -147,14 +269,21 @@ not authorize live model calls or downloads during planning.
 - Default ON sends new content without a per-import approval; the disclosure,
   model selection, durable OFF state, and strict metadata-only scope are
   therefore required, not optional polish.
-- Native original-file `.docx` supply and the verified selected-model video
-  route remain Planned. The author choices settle scope, not implementation
-  or capability; storing those files alone does not complete them. DOCX
-  parser dependencies and local extraction are not implementation work for
-  this contract.
+- Native original-file `.docx` supply remains Planned. The accepted video
+  architecture is not integrated or verified in a Windows package. Azure Speech
+  access does not prove a configured service or app integration. DOCX parser
+  dependencies and local extraction are not implementation work for this
+  contract.
+- Azure fast transcription is the recommended video-audio option, not a
+  configured connection. A local offline recognizer is an alternative to
+  benchmark. Microphone dictation remains a separate proposal; cloud versus
+  offline use, any shared recognizer, and installed-language support remain
+  open.
 - SDK types and fake transport tests cannot prove model comprehension.
-  Synthetic live verification needs separate authorization. No live send,
-  dependency change, or source implementation accompanies this proposal.
+  Synthetic live verification needs separate authorization. Integrations
+  paused an unfinished backend attempt; its asynchronous speech path and
+  packaged behavior are not validated and must be reconciled to this proposal
+  before work resumes. No live send or Azure resource change is authorized.
 - Folder deletion remains limited to dedicated app-owned project folders.
   The D2 ownership registry and explicit copy migration for shared/legacy
   projects are specified in the pipeline but are not implemented. This ADR
@@ -169,4 +298,6 @@ not authorize live model calls or downloads during planning.
 - [ADR 0008: Chat with A2UI surfaces and canvases](./0008-chat-with-a2ui-surfaces-and-canvases.md)
   and the [consented M1b request](../../specs/chat-and-agent-ui.md#consented-outbound-request).
   Extend only the explicitly selected resource-bearing story path.
+- [ADR 0014: Authenticated reference capture](./0014-authenticated-reference-capture.md).
+  The selected WebView2 host remains Proposed until its spike passes.
 - [Architecture overview](../overview.md#9-architecture-decisions).

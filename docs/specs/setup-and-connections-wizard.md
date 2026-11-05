@@ -19,7 +19,7 @@ separate permissions:
 | GitHub and GitHub Copilot | Copilot models for LLM generation; GitHub for storing project repositories and packs. |
 | Microsoft 365 | Microsoft Graph access to OneDrive and SharePoint for films, sidecars, and reference libraries. |
 | Azure | Creating or using the Azure Static Web Apps resource that hosts the site, and deploying to it. |
-| Microsoft Foundry | Azure AI Speech for TTS, Microsoft-Decision-1 for decisions, and an optional LLM deployment. |
+| Microsoft Foundry | Azure AI Speech for TTS and proposed video speech-to-text, Microsoft-Decision-1 for decisions, and an optional LLM deployment. |
 
 Earlier hand-built work found these problems late: a delivery sign-in expired
 in the middle of an upload, and an app registration could read a library but
@@ -75,6 +75,7 @@ Requirement IDs use the prefix `SET`.
   | Story drafting, component generation, and explanations | GitHub Copilot models, or a Microsoft Foundry LLM deployment |
   | Closed-ended decisions | Microsoft Foundry with Microsoft-Decision-1 |
   | TTS synthesis | Microsoft Foundry with Azure AI Speech |
+  | Video speech transcription (Proposed) | An existing, verified Azure AI Speech resource and the author's per-analysis audio consent |
   | Site publish | Azure with a Static Web Apps resource |
   | Delivery to OneDrive or SharePoint | Microsoft 365 with a destination folder |
   | Storing projects and packs on GitHub | GitHub |
@@ -92,7 +93,9 @@ Requirement IDs use the prefix `SET`.
   generation.
 - **SET-7:** The wizard shows which account and host are in use. It supports
   several accounts, including GitHub Enterprise hosts, and the author chooses
-  one per workspace.
+  one per workspace. Per-project repository creation, publishing, and transfer
+  permissions are specified in the
+  [project version history specification](./project-version-history-and-github-publishing.md).
 
 ### Microsoft 365
 
@@ -138,7 +141,11 @@ Requirement IDs use the prefix `SET`.
   project, or creates them.
 - **SET-18:** The wizard provisions or attaches Azure AI Speech for TTS with
   word-boundary events. It checks that every voice in the workspace's casts,
-  including HD voices, is available in the resource's region.
+  including HD voices, is available in the resource's region. A future video
+  transcription path must test the actual speech-to-text API, region, and
+  identity permissions; a working TTS check does not prove speech-to-text is
+  ready. Video analysis may use only an existing configured Speech resource.
+  It does not create, deploy, or change Azure resources.
 - **SET-19:** The wizard deploys or attaches Microsoft-Decision-1.
 - **SET-20:** The wizard optionally deploys or attaches an LLM deployment as an
   alternative to GitHub Copilot models.
@@ -147,7 +154,9 @@ Requirement IDs use the prefix `SET`.
 - **SET-22:** The wizard prefers Microsoft Entra ID (keyless) authentication
   for Speech and model calls. It uses a key only when keyless authentication
   isn't available for that resource, and then stores the key only in the
-  operating system credential store.
+  operating system credential store. The proposed speech-to-text check must
+  verify the authentication path used by the actual transcription endpoint;
+  it must not treat TTS readiness as sufficient.
 
 ### Least privilege and safety
 
@@ -220,6 +229,7 @@ Requirement IDs use the prefix `SET`.
 | No token, key, or secret appears in workspace files, project files, logs, or review metadata. | Scan after a full setup and a sample publish, with seeded known secrets. | Planned |
 | No resource is created without an approved confirmation that shows names, region, tier, and expected cost. | Test that declines each confirmation and checks that no create request was sent. | Planned |
 | Each feature whose connection isn't Connected is disabled and shows the reason. | UI test for every row of the feature table. | Planned |
+| Video transcription is Ready only after its actual speech-to-text endpoint, region, identity, and supported locale pass a separate check against an existing Azure Speech resource; the check creates or changes no Azure resource. | Use a fake endpoint for readiness failures. Any separately authorized live check must use synthetic audio, not an author's media. Confirm a TTS-only resource test does not enable video transcription. | Planned |
 | An existing `gh` sign-in is detected and offered, and its token isn't copied to the app's store. | Test with a signed-in GitHub CLI. | Planned |
 | A cast voice unavailable in the Speech region is named and TTS stays disabled. | Test with an HD voice and a region that lacks it. | Planned |
 | An expired Microsoft 365 sign-in during delivery leads to local delivery and a cloud copy marked not verified. | Test that expires the token mid-upload. | Planned |
@@ -244,6 +254,9 @@ it never acquires it silently.
 4. Which Static Web Apps plan does the wizard suggest by default?
 5. Does the Microsoft 365 connection call Microsoft Graph directly, or go
    through WorkIQ?
+6. Can an existing Azure AI Speech connection use fast speech-to-text in the
+   selected region with the app's approved identity, and what per-request
+   pricing and data-handling disclosure must the video analysis show?
 
 Related decisions:
 [ADR 0002](../architecture/decisions/0002-llm-generation-with-decision-model-control.md),

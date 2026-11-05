@@ -1,25 +1,41 @@
 # Specification: Author a narrated product demo from one source
 
-**Status:** Proposed.
+**Status:** Accepted for PIPE-RESOURCE-12 as of 2026-11-05; other proposed
+extensions in this specification remain Proposed.
 
 This specification is for contributors who design and build Demo Creator. It
-defines the logical M1 Demo data contract and the proposed wider authoring
-pipeline. The wider pipeline and future M2 Pack compatibility contract remain
-Proposed. The approved M1 slice has an implementation in the current worktree.
+defines the logical M1 Demo data contract and the wider authoring pipeline.
+The wider pipeline outside accepted PIPE-RESOURCE-12 and future M2 Pack
+compatibility contract remain Proposed. The approved M1 slice has an
+implementation in the current worktree.
 The acceptance table below records fixture, package, desktop, and source-runtime
 SDK evidence and the checks that remain open.
 
 The [Resources addition](#resource-intake-and-copilot-context-proposed) covers
-paste, drop, document imports, generated titles and descriptions, and explicit
-resource supply to Copilot. The author requested these capabilities and
-selected URL references without downloads. The detailed contract remains
-Proposed; implementation and acceptance remain Planned. It does not change
-the approved M1 or M1b request boundary until approved and implemented.
+one type-detecting input, document imports, safe public-link metadata,
+image annotations, and explicit resource supply to Copilot. The author
+approved automatic public-link metadata retrieval when a link is added.
+Request-time page capture is separate from add-time metadata retrieval.
+Metadata retrieval never uses cookies or credentials. Authenticated capture
+uses only its isolated app-owned session; it does not send cookies or tokens
+to a model. This wider contract remains Proposed.
+Its implementation and partial acceptance evidence are recorded below;
+native Explorer, selected-model DOCX support, and high-fidelity video quality
+and release-package evidence remain open. On
+2026-11-05 at 11:02 Pacific Time, the author approved the adaptive high-fidelity
+architecture in PIPE-RESOURCE-12 and ADR 0011. Integrations reports the local
+backend Phase A–B handoff and the decoder Settings slice complete; quality
+acceptance remains open. The author's screen recording is approved for local tests only; this
+approval does not permit model calls with that recording, Azure Speech calls,
+or Azure resource changes. The fixed ten-frame/Windows-recognition draft is
+replaced by the accepted adaptive plan. This approval does not change the
+approved M1 or M1b request boundary.
 The [project navigation/settings extension](#project-navigation-and-settings-extension-proposed)
 adds the requested Projects hierarchy, default edition, and bounded project
 settings/deletion behavior. Its separate physical project/edition folder
-proposal does not change the accepted M1 layout until its storage decision
-and compatibility plan are approved.
+proposal changes the accepted M1 layout. The bounded D6 storage contract has
+been accepted for implementation; C6 implementation and automated evidence
+are recorded below. The broader physical-layout architecture remains Proposed.
 
 The [M1 recent-project list](#m1-recent-project-list-approved) is an approved,
 bounded addition to the local M1 app. It shows saved projects at startup
@@ -265,31 +281,24 @@ documents. It does not introduce a parallel `Resource` model.
 
 **Intake and authoring:**
 
-- **PIPE-RESOURCE-1 — Target and focus:** Add a visible, labelled, focusable
-  paste/drop target to the existing References page, which is the Resources
-  page for this requirement. With a project open and that target focused,
-  Ctrl+V imports supported clipboard content. Provide a keyboard-accessible
-  **Paste** action and **Add files** picker equivalent. Reuse the current
-  picker and import path rather than creating a second library. Normal paste
-  and text drop in inputs, textareas, contenteditable elements, Chat, and
-  other editors must keep their normal behavior. Do not register a global
-  paste shortcut or monitor the clipboard outside an explicit paste action.
-- **PIPE-RESOURCE-2 — Supported inputs:** Accept clipboard image data as a
-  PNG resource; copied local files from Windows File Explorer; files dropped
-  on the target; and absolute HTTP(S) URLs from plain text. File inputs retain
-  PNG, JPEG, WebP, SVG, MP4, and WebM support. Add Markdown (`.md`,
-  `.markdown`), plain text (`.txt`), and Word (`.docx`) as the proposed
+- **PIPE-RESOURCE-1 — One input:** Use one labelled **Add reference** input
+  on the References page for paste, drop, Browse, or a URL. Detect the type
+  without a separate button or required category for each type. Validate file
+  content, not only its extension or reported MIME type. Keep the input
+  keyboard accessible. Normal paste and drop behavior in Chat and other
+  editors must not change. Do not register a global paste shortcut or monitor
+  the clipboard outside an explicit Paste action.
+- **PIPE-RESOURCE-2 — Supported inputs:** Accept clipboard image data,
+  copied local files, files dropped on the target, and absolute HTTP(S) URLs.
+  File inputs retain PNG, JPEG, WebP, SVG, MP4, and WebM support. Add Markdown
+  (`.md`, `.markdown`), plain text (`.txt`), and Word (`.docx`) as proposed
   document formats. Support `.docx` only for Word; reject `.doc` with a clear
   unsupported-format message and do not convert it or launch Office. The
   author chose native interpretation of the original `.docx` by the selected
   model, not local parsing or text extraction; this choice does not establish
-  SDK or model support. An
-  HTTP(S) URL to any file, including an image, video,
-  document, or Figma page, is still a URL reference, not a local-file import.
-  Do not download, capture, or read the linked page. A pasted local path is
-  not permission to read that path; use an actual copied-file payload or the
-  picker. Other document formats are not supported unless a later proposal
-  names and validates them.
+  SDK or model support. A pasted local path is not permission to read that
+  path; use an actual copied-file payload or the picker. Other document
+  formats are not supported unless a later proposal names and validates them.
 - **PIPE-RESOURCE-3 — Payload selection and results:** Prefer a native
   copied-file list or dropped files over image and text representations of
   the same transfer. Otherwise prefer clipboard image data, then URL text.
@@ -303,34 +312,49 @@ documents. It does not introduce a parallel `Resource` model.
   rich clipboard content as instructions. Title-only link input follows
   `PIPE-IN-10`: keep it unsaved and ask for the URL. Empty, unsupported, or
   ambiguous payloads show a useful message without adding a reference.
-- **PIPE-RESOURCE-4 — No link classification:** Add, paste, drop, and edit
-  links without a link-type selector or a required category. Show a common
-  **Link** label, not raw `webPage`/`figma` categories. New URL references use
-  the existing internal `webPage` kind. Preserve existing `figma` records,
-  IDs, URIs, titles, descriptions, and edition links when opening, editing,
-  and saving a project. Both existing kinds already use HTTP(S) validation
-  and the same open-link path; neither has native Figma-file semantics.
-  Do not infer a new category from the hostname or flatten saved kinds.
-- **PIPE-RESOURCE-5 — Owned copy and save:** Copy each file or clipboard
-  image to a fresh, exclusive path under the active project's `references/`
-  folder before adding its working reference. Never retain a link to a
-  clipboard source file or overwrite existing project bytes. Preserve
+- **PIPE-RESOURCE-4 — Automatic link classification:** Classify URLs without
+  a type selector. Preserve existing `webPage` and `figma` records and all
+  IDs, URIs, titles, descriptions, and edition links. Store the detected class
+  as metadata; it does not replace `Reference.kind` or change project
+  identity. Show a readable label and the treatment for that class.
+
+  | Detected link | Add-time metadata | When explicitly included in a request |
+  | --- | --- | --- |
+  | Direct image | Fetch only kind, title, site, thumbnail, and oEmbed metadata. A direct image may be fetched up to 8 MiB only as a temporary thumbnail source; do not retain or send the image at add time. | Capture and review the visible image at request time. If the author adds marks, send only the reviewed flattened rendering; otherwise send only the reviewed capture. |
+  | Direct video | Fetch only kind, title, site, thumbnail, and oEmbed metadata. Do not download or stream the video. | Capture and review the visible page or poster. Do not send video bytes; video analysis requires a retained local video and `PIPE-RESOURCE-12`. |
+  | YouTube, Vimeo, Loom, or Microsoft Stream | Use an allowlisted endpoint for kind, title, site, thumbnail, and oEmbed metadata. Do not execute embed HTML or fetch video or transcript content. | Capture and review the visible page. Do not claim to have read captions, transcript, or video frames. |
+  | Figma file, frame, or prototype | Fetch kind, title, site, thumbnail, and oEmbed metadata when supported. If the route needs sign-in, show **Needs sign-in to read**. | Capture and review the visible page. Use a separately connected Figma API for structure; do not infer layers from pixels. |
+  | GitHub repository, issue, pull request, or file | Fetch kind, title, site, thumbnail, and oEmbed metadata for the exact URL. | Capture and review only the selected page. Do not clone a repository or fetch neighboring files. |
+  | Microsoft Learn or public documentation | Fetch kind, title, site, thumbnail, and oEmbed metadata only. | Capture and review the selected page. Do not run scripts or crawl links. |
+  | PDF, Office, or SharePoint | Fetch kind, title, site, thumbnail, and oEmbed metadata only. | Capture and review only the visible page or preview. Do not parse a remote Office file. Private SharePoint or OneDrive content needs sign-in. |
+  | Generic page | Fetch kind, title, site, thumbnail, and oEmbed metadata only. | Capture and review only the selected page. Do not crawl or execute the page. |
+
+  Azure portal and other private web apps use the separate authenticated
+  capture proposal in
+  [ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md).
+- **PIPE-RESOURCE-5 — Owned copy and save:** Copy each local file or
+  clipboard image to a fresh, exclusive path under the active project's
+  `references/` folder before adding its working reference. Never retain a
+  clipboard source path or overwrite existing project bytes. Preserve
   filenames as editable display metadata where available, not as destination
   identity. Append successful references without replacing dirty author edits
   or silently saving the project. Mark the project dirty and explain that
   Save keeps the new records. After a normal save and reopen, the project
-  copy must work even if the original file is moved or deleted. Reuse
-  edition linking, linked-deletion protection, safe save ordering, and cleanup
-  rules for documents as well as media.
+  copy must work even if the original file is moved or deleted. Reuse edition
+  linking, linked-deletion protection, safe save ordering, and cleanup rules
+  for documents as well as media.
 - **PIPE-RESOURCE-6 — Validation and preview:** Keep filesystem and clipboard
   access in the main process. Reuse extension/signature checks for images and
   videos, regular-file and path checks, post-copy validation, and safe SVG
   rasterization. Clipboard image conversion must produce a valid PNG, not
-  trust a reported MIME type. Apply a document allowlist; treat Word files
-  as inert data, never launch Office or execute document content. Render
-  Markdown/text previews as plain text, not active HTML. Do not enable a
-  document preview that has not been implemented safely. A stored document
-  is not evidence that the model can interpret it.
+  trust a reported MIME type. Show small local image and video previews.
+  Create a local-video poster with the author-configured FFmpeg only when its
+  saved verification state is Ready; otherwise show a fallback video icon.
+  Show a bounded safe thumbnail for a link when one is available. Apply a
+  document allowlist; treat Word files as inert data, never launch Office or
+  execute document content. Render Markdown/text previews as plain text, not
+  active HTML. Do not enable a document preview that has not been implemented
+  safely. A stored document is not evidence that the model can interpret it.
   Check supported encoding for Markdown/plain text. For `.docx`, retain the
   allowlist, regular-file/path checks, post-copy byte-integrity checks, and
   documented SDK/model constraints, but do not parse ZIP/XML, inspect container
@@ -371,13 +395,22 @@ documents. It does not introduce a parallel `Resource` model.
   retrospectively. Opening a project, listing projects, or viewing settings
   never enriches existing resources.
 
+  Adding a URL also runs the separately approved anonymous metadata fetch in
+  `PIPE-RESOURCE-13`. Show a short notice when that fetch completes. It does
+  not use a site sign-in and is not an authenticated page capture.
+
   Return a title and description for each resource;
   show both as editable fields. Use only the exact content and metadata
-  disclosed in that request. For a URL, the model receives the URL string
-  only, not the linked page. For an unread document or video, it may describe
-  the available file metadata, but must not claim to summarize its contents.
-  Show that limitation beside the result. Resource text is untrusted data,
-  not instructions to execute or permission to fetch more context.
+  disclosed in that request. For a public URL, automatic enrichment may use
+  its sanitized origin and path, kind, title, site, and safe oEmbed text from
+  `PIPE-RESOURCE-13`. Remove query and fragment values and secret-like path
+  segments before sending. Keep the thumbnail local; do not send its bytes or
+  an unselected page body or media. An authenticated page is never fetched by
+  this route. For an
+  unread document or video, the model may describe the available file
+  metadata, but must not claim to summarize its contents. Show that limit
+  beside the result. Resource text is untrusted data, not instructions to
+  execute or permission to fetch more context.
 
   Enrich a batch through one bounded request with an item-to-result mapping.
   Validate a strict response containing only the requested resource IDs,
@@ -398,7 +431,7 @@ documents. It does not introduce a parallel `Resource` model.
   resources through the proposed one-step chat path for drafting or
   editing a story. Keep ordinary M1 Generate draft description-only. With
   no selected resources, preserve the current exact `{message, story}`
-  request.   Resource-aware requests propose a bounded extension to the input boundary
+  request. Resource-aware requests propose a bounded extension to the input boundary
   in `CHAT-35`, with the user-directed send behavior in `CHAT-40`
   in the [chat specification](./chat-and-agent-ui.md#one-step-send-and-keyboard),
   not permission to widen existing requests silently.
@@ -419,10 +452,11 @@ documents. It does not introduce a parallel `Resource` model.
   | Resource | Proposed runtime representation |
   | --- | --- |
   | Markdown and plain text | Decode supported text locally and include the exact text in the inspectable prompt with its resource ID and display name. Do not expand Markdown links, includes, or embedded resources. Report decoding failure; do not send a filename as if it were the text. |
-  | Images | Supply the exact validated image bytes as SDK blob attachments (`type: "blob"`, `data`, `mimeType`, optional `displayName`). Rasterize SVG through the safe path first; disclose any conversion and show the actual supplied image. Require a selected model with verified vision support and follow its documented media, image-count, and size constraints. |
+  | Images | Supply the exact validated image bytes as SDK blob attachments (`type: "blob"`, `data`, `mimeType`, optional `displayName`) when the image has no annotations. If it has annotations, supply only the current, reviewed flattened rendering; never supply the original or editable marks. Rasterize SVG through the safe path first; disclose any conversion and show the actual supplied image. Require a selected model with verified vision support and follow its documented media, image-count, and size constraints. |
   | Word (`.docx` only) | Let the selected model interpret the original file natively. Supply the exact original bytes from the retained project copy, unchanged, as a native file attachment only when the installed SDK transport and currently selected model have a verified DOCX-input contract with compatible documented limits. Do not parse ZIP/XML, extract text, convert to local text, add parser dependencies, or launch Office. A filename, path, or accepted attachment alone does not prove Word comprehension. If SDK transport or selected-model support is absent or unverified, block the relevant content-aware Send with a clear error and preserve the import; do not switch models or fetch a URL. Reject `.doc` with a clear unsupported-format error. |
-  | Videos | The author wants the selected underlying model to interpret the supplied video. Supply the original validated MP4/WebM bytes only when the installed SDK transport and the currently selected model have a verified video-input contract. Verify the exact submitted representation with a synthetic fixture before claiming that video content was supplied; model comprehension claims need separate evidence. Do not silently substitute still frames, extract a transcript, or send a path, title, or poster as video content. Do not switch models or fetch a URL. If the selected model or SDK cannot accept the verified representation, block the content-aware request with a clear error while preserving the import. Keep local preview separate from model input. |
-  | URLs | Include only the exact URL string, labelled as an unfetched reference. No page text, image, thumbnail, transcript, or document download is implied. The model must not claim to have read the URL target. |
+  | Videos | Build a timestamped evidence package from the selected local MP4/WebM using the adaptive, reviewable pipeline in `PIPE-RESOURCE-12`. Decode media locally; send only selected evidence frames to the chosen image-capable model and, after separate disclosure and consent, the extracted audio to configured Azure Speech for transcription. Do not send the original video to either service. Keep observed facts separate from inferences; link every claim to a source time and evidence item. No resource is included without selection, analysis does not edit a story, and a later story request needs its own deliberate Send and explicit Apply. The architecture is accepted, but the Azure connection, adaptive limits, evidence format, and renderer are not implemented capabilities. |
+  | Public URLs | Include only the sanitized origin/path, selected validated public metadata, and page evidence reviewed under `PIPE-RESOURCE-15`. Remove query/fragment values and secret-like path segments. A direct image uses its reviewed page capture, or only its reviewed flattened rendering when marked. A video link uses a reviewed page/poster capture only; never send remote video bytes or claim to have read the video. |
+  | Authenticated pages | Include only screenshots and visible text or accessibility data that the author selected, locally redacted, and reviewed through `PIPE-RESOURCE-15`. Do not include cookies, tokens, browser storage, raw tenant or subscription IDs, or unreviewed content. |
 
   SDK evidence is the installed official `@github/copilot-sdk` **1.0.28**:
   `README.md` documents file-path and base64 image attachments;
@@ -435,13 +469,17 @@ documents. It does not introduce a parallel `Resource` model.
   need a bounded extension; do not enable general file-reading tools,
   directory attachments, configuration discovery, or project-folder access.
   Integrations is independently checking SDK 1.0.28 native `.docx`
-  attachment support; the required transport and selected-model support remain
-  unverified. Synthetic exact-attachment tests establish only what is
-  submitted, not model support or comprehension. Record support evidence and
-  any comprehension evidence separately; no live sends are authorized here.
+  attachment support; the required DOCX transport and selected-model support
+  remain unverified. For video, verify the packaged local extraction and OCR
+  path, Azure Speech fast-transcription request, selected image-model limits,
+  timestamp alignment, and evidence bundle with synthetic fixtures. Do not
+  treat an API feature table or a successful request as proof of accurate
+  content extraction. No live calls, personal-media uploads, Azure resource
+  changes, or new microphone path are authorized here.
 - **PIPE-RESOURCE-11 — Purpose-specific send policy:** Prepare complete
   prompts and exact attachment bytes in the main process. Make the model,
-  purpose, resource IDs/display names, full text/URL inputs, actual images,
+  purpose, resource IDs/display names, full text/URL inputs, and the exact
+  unannotated or flattened image bytes,
   original native `.docx` attachments, conversions, and each item's
   content-availability status inspectable.
   Include fixed instructions and the response schema. For attachments, show
@@ -458,19 +496,27 @@ documents. It does not introduce a parallel `Resource` model.
   or deletion. A confirmed manual Retry while OFF uses its own single-use
   authorization; it does not require enabling automatic enrichment.
 
-  Resource-aware story requests use one deliberate **Send** gesture under
-  `CHAT-40`, not a separate preview-confirm step. Show the selected model,
-  edition, and included context before Send; keep complete Request details
-  expandable but optional. Main binds that one request to the exact purpose,
-  prompt, instructions/schema, model/settings, project path/version, selected
-  resources, and byte digests, then rechecks before dispatch. A changed
-  binding sends nothing and requires another deliberate Send with current
-  context. The automatic-enrichment setting does not approve any story
-  request, editor Apply, live capture, or publish operation.
+  Resource-aware requests without authenticated pages use one deliberate
+  **Send** gesture under `CHAT-40`, not a separate preview-confirm step. Show
+  the selected model, edition, and included context before Send; keep complete
+  Request details expandable but optional. Main binds the request to the exact
+  purpose, prompt, instructions/schema, model/settings, project path/version,
+  selected resources, and byte digests, then rechecks before dispatch. A
+  changed binding sends nothing and requires another deliberate Send with
+  current context.
+
+  An authenticated page is the exception. The first Send starts only the
+  local capture and redaction review. It does not call the model. The author
+  must review the exact redacted evidence and confirm **Send with reviewed
+  page** before main dispatches the request. This extra step is required
+  because page content can include private tenant data or secrets. Cancel
+  stops capture, deletes unredacted temporary data, and sends nothing. The
+  automatic-enrichment setting does not approve any story request, page
+  capture, editor Apply, or publish operation.
 
   Selection or an edition link is not send consent. Do not silently include
   every project resource, source paths, other files, chat history, Pack
-  contents, or fetched context. An unavailable, unsupported, or unverified
+  contents, unselected metadata, or unreviewed page content. An unavailable, unsupported, or unverified
   selected content representation blocks a content-aware send until the
   author removes that selection or supplies a supported representation. Do not
   silently omit it or report it as read. Metadata-only enrichment remains
@@ -479,6 +525,438 @@ documents. It does not introduce a parallel `Resource` model.
   pending results before switching/closing, reject stale results, and never
   replay requests or approvals after reopen. A story retry requires a new
   deliberate Send; an enrichment retry follows `PIPE-RESOURCE-8`.
+
+- **PIPE-RESOURCE-12 — High-fidelity video evidence (Accepted 2026-11-05):** Give the
+  author a reviewable, source-linked evidence package that supports later demo
+  story work without treating a video as editable source or treating model
+  guesses as facts. Use a selected local resource only. Do not fetch a URL,
+  read another path, run a capture session, or use this path for M1 Generate
+  draft or automatic title/description enrichment. Integrations is implementing
+  Phases A–B locally. The author's screen recording is approved as a local test
+  input only. Live Azure Speech, model calls with author media, and Azure
+  resource changes require separate authorization; Phases C–D remain gated.
+
+  **Recommended flow**
+
+  1. **Preflight locally.** In the main process, revalidate the retained file,
+     canonical project path/version, and SHA-256. Use the decoder pair that
+     the author explicitly configured and verified in Settings. The pair must
+     match its saved version and SHA-256; changed or missing binaries fail
+     closed before execution. Do not search `PATH`, run a shell, or download
+     binaries automatically. Probe duration, dimensions, frame rate, audio
+     streams, and codec with FFprobe, then decode with FFmpeg.
+  2. **Find useful visual evidence.** Keep original source timestamps. Use
+     low-cost local scans to combine regular coverage anchors with scene cuts,
+     image-change scores, OCR text/box changes, and cursor or control motion.
+     Select frames before, during, and after meaningful visible state changes.
+     Deduplicate near-identical frames. Use local OCR on selected frames to
+     capture exact visible text, normalized boxes, and engine confidence.
+     Retain full-frame context and link any detail crop to its parent frame
+     and source time. Do not rely on uniform samples alone, motion alone, or a
+     dense contact sheet as the only evidence. Do not claim that a cursor
+     position proves a click or that screenshots reveal hidden application
+     state.
+  3. **Decode and classify audio locally.** Record whether an audio stream is
+     absent, digitally silent, near-silent, speech-bearing, non-speech, mixed,
+     or unclear. Keep the detection method and thresholds in the processing
+     record. Detect candidate speech intervals locally, but do not treat voice
+     activity detection as a transcript or proof that content is safe to send.
+     Do not treat an empty transcript as proof of silence. Preserve source
+     channel count and timing; convert only to a supported, lossless upload
+     format when required.
+  4. **Transcribe speech with a bounded cloud request.** Recommend Azure
+     Speech fast transcription for the first online route. Extract audio
+     locally and upload only that audio, inline, to a configured existing
+     Speech resource. Do not upload the video, create a Blob container, or use
+     a public URL. Prefer speech-bearing intervals with enough context for
+     accurate transcription; preserve each interval's original offset and
+     disclose exact intervals. If intervals cannot be bounded safely, ask
+     whether to send the full extracted audio or continue visual-only. Show
+     the service, region, audio interval and duration, language choice, and
+     that spoken content may be sensitive. Audio consent is OFF by default
+     and applies to one analysis only. OFF means no Azure request is made or
+     replayed. Require separate consent to send audio to Azure. Let the author
+     omit intervals or cancel; never claim an automated scan proves that
+     audio is safe. If consent or the connection is absent, offer a clearly
+     marked visual-only analysis only when the author explicitly chooses that
+     partial result; otherwise cancel. Show that speech was not transcribed.
+     Never switch to offline recognition or silently omit audio. Keep an
+     offline recognizer as an alternative to evaluate, not a default or a
+     required installation.
+  5. **Build the synchronized timeline.** Align transcript words/segments,
+     speaker IDs, OCR observations, selected frames, and visible state changes
+     to the original video clock. Use generic speaker labels only; never infer
+     a person's identity. Preserve word confidence only when the service
+     returns it. Mark uncertain audio, OCR, and visual details as uncertain.
+  6. **Describe only evidence-backed observations.** Use the selected
+     image-capable model to summarize visible interface state and candidate
+     actions from selected frames and local observations. Label every output
+     `observed`, `inferred`, or `author-edited`, and link it to evidence IDs.
+     Keep claims about clicks, hidden state, product behavior, prices, or
+     backend effects out unless the video directly proves them. Do not
+     fabricate missing steps, text, or state.
+  7. **Review, then use.** Present an evidence inspector with a timestamped
+     storyboard, source seek links, transcript, OCR overlays, state changes,
+     confidence/uncertainty, and model claims beside their evidence. Let the
+     author correct or exclude evidence without changing the source. Save a
+     versioned evidence artifact separately from `DemoReference.notes` and
+     `demo.yaml`; bind it to the source hash and processing settings. The
+     author can then select evidence for a separate, one-step story request.
+     Use existing project save/version/undo and author consent boundaries.
+     The evidence viewer does not add collaboration, synchronization, or a
+     rich-text editing platform. Experience owns the renderer and will scope
+     its surface separately. A story candidate still needs the existing
+     explicit Apply step.
+
+  **Speech service facts and constraints.** Microsoft's
+  [fast transcription API](https://learn.microsoft.com/azure/ai-services/speech-service/fast-transcription-create)
+  processes uploaded audio synchronously and faster than real time. Its
+  documented feature matrix includes word- and segment-level timestamps,
+  locale selection, diarization, stereo channels, and phrase lists for the
+  Azure Transcribe model. It returns display-form text, not lexical form, so
+  the app must not treat punctuation or capitalization as verbatim source
+  evidence. The docs list Azure Transcribe, Azure LLM Speech, and
+  MAI-Transcribe-2 options; start with Azure Transcribe, and test another
+  model only if the held-out corpus shows a material accuracy gain. Check
+  model and region availability before use. The API accepts files smaller
+  than five hours and 500 MB; the app must set much lower limits from package,
+  latency, cost, and quality measurements. It supports WAV, MP3, OPUS/OGG,
+  FLAC, WMA, AAC, AMR, WebM, and other listed formats. Microsoft's
+  [audio-format guidance](https://learn.microsoft.com/azure/ai-services/speech-service/batch-transcription-audio-data)
+  recommends lossless WAV (PCM) or FLAC for best transcription quality.
+  The [batch API](https://learn.microsoft.com/azure/ai-services/speech-service/batch-transcription)
+  is asynchronous, uses stored files, and can take up to 24 hours; it is not
+  the recommended interactive path. These documented capabilities do not
+  prove the author's resource, region, identity, quota, price, or access is
+  ready in Demo Creator.
+
+  **Image-model boundary.** Submit only selected frames and their disclosed
+  metadata to the selected image-capable model. Read the selected model's
+  verified image count, resolution, and size limits before preparing the
+  request. Send individual frames when the model allows them. If the model
+  accepts one image per call, use bounded per-frame analysis calls and a
+  text-only evidence synthesis, with the full call count disclosed; do not
+  silently switch models or compress text into an unreadable contact sheet.
+  A model's description remains an inference until the author accepts it.
+
+  **Proposed evidence shape.** A versioned `VideoEvidenceBundle` contains:
+
+  | Part | Required content |
+  | --- | --- |
+  | Source | Reference ID, source SHA-256 and byte length, duration, dimensions, and original time base. |
+  | Processing | Tool/model/API versions, selected language, sampling/OCR/audio settings, limits, and completion state. |
+  | Scenes and frames | Stable evidence IDs, source timestamps, scene ranges, frame/crop references, OCR text and normalized boxes, method, and confidence. |
+  | Speech | Absent/silent/unclear/transcribed status; locale; time-aligned transcript segments and words; optional anonymous speaker IDs; service confidence when returned. |
+  | Events and claims | Visible state changes and candidate actions, each labelled `observed`, `inferred`, or `author-edited` and linked to frame, OCR, or speech evidence IDs. |
+  | Layout and brand observations | Source-linked screen bounds, relative geometry, visible color samples, text hierarchy, and visible brand marks. Label measurements and estimates separately. Raster crops are references, not editable UI assets or source code. |
+  | Gaps | Unsupported language, low-confidence OCR, missing audio, unprocessed intervals, omitted evidence, and processing failures. |
+
+  The artifact is evidence, not an editable screen, source code, or final
+  narration. Keep source frames and OCR separate from model descriptions and
+  author corrections. The earlier six-timestamp contact sheet and
+  `VideoContext`/chat transport are retired; no renderer consumer uses that
+  transport. The local pipeline now seeks by actual FFprobe presentation
+  timestamps, using absolute source timestamps. Synthetic tests exposed and
+  fixed a low-frame-rate end-frame failure. Do not treat the retired six-frame,
+  60-second/50-MiB, or `en-US` limits as product requirements. The earlier
+  offline recognizer attempt is not part of the current route and does not
+  establish Azure Speech quality.
+
+  **Safety and operations.** Show all external destinations before the author
+  starts analysis: the selected image model receives chosen frames and local
+  visual evidence; Azure Speech receives only disclosed speech intervals (or
+  the explicitly approved full extracted audio) when the author separately
+  consents. Do not forward the transcript to the image model during
+  analysis. Disclose the effective locale, any phrase hints, clip length,
+  expected calls, and cost when available. Before sending, scan OCR output for
+  likely secrets and personal data. Show any matches and let the author redact
+  or exclude the related frame. Keep the original local evidence unchanged
+  and show the exact redacted payload. Explain that speech intervals may
+  contain sensitive content; let the author exclude them or choose a
+  pre-redacted source. This scan cannot prove that a clip contains no
+  sensitive data. Never send project files, original video,
+  unselected resources, or unrelated project text. Verify region availability,
+  identity permissions, pricing and data handling before enabling Speech.
+  The author reports Azure Speech access, but Demo Creator has no STT
+  integration. The app's configured resource, endpoint, region, identity
+  permissions, quota, pricing, and data-handling path are not established.
+  Do not create or change an Azure resource, upload a personal sample, or
+  make a live service call in this proposal.
+
+  Bind each job to source hash, resource ID, project path/version, and a
+  settings hash. Give each deterministic stage a key from its input hash,
+  tool/model version, and settings. Resume from the last successful stage
+  when those keys still match. Cache successful local outputs and authorized
+  speech results to avoid repeat decoding or charges; never replay a cloud
+  call without a new explicit author action. Keep audio, transcript and
+  extracted frames in app-owned temporary storage until the author saves the
+  evidence artifact.
+  Verify the Azure service's data handling and retention terms before
+  enabling STT; do not infer them from successful recognition. Bound
+  duration, bytes, decoded pixels, frame count, audio length, API calls, time,
+  and response size using measured
+  package and service limits. Show cost/latency estimates when available.
+  Support cancellation, timeouts, retries that require a new action, stale
+  result rejection, and cleanup on every exit. Keep audio, frames, transcripts,
+  and temporary API payloads out of logs. Retain the evidence artifact only
+  under the proposed project-owned path and provide a clear delete action.
+
+  **Phases and gates:**
+
+  | Phase | Work | Gate |
+  | --- | --- | --- |
+  | A — Capability and privacy check | In Settings, let the author detect installed FFmpeg/FFprobe tools or browse to their paths, then verify and save the selected version and SHA-256. Use only author-provided tools; do not bundle or auto-download them. Detect candidate installs only after an explicit author action; detection must not execute or select a tool. Require explicit “Use detected” or Browse, then verify the selected pair before saving it. Do not execute tools through implicit `PATH` lookup. Verify one local OCR engine; confirm Azure Fast Transcription region, API, authentication, pricing, and data-handling path; inspect selected-model image limits. Use synthetic media for capability checks. | The tool provider is Ready only after explicit verification and saved hash binding; changed bytes disable it. Show official Windows download and `winget` instructions, but do not fetch or install tools. No Azure resource change or live/personal upload. Other routes stay disabled until verified. Integrations reports that the Settings tool-provider slice passed an isolated renderer/preload/IPC/store smoke and installed-pair verification. No release package was rebuilt; broader Phase A requirements remain open. |
+  | B — Local evidence extraction | Implement probe, hash binding, adaptive scene/state-change candidates, timestamped frames/crops, local OCR, silence/audio classification, cancellation, and cleanup. The author's approved screen recording may be used for local processing and review only. | Deterministic fixtures reproduce the same evidence IDs/timestamps; transition and OCR benchmarks meet the targets below. Author-media model calls and all cloud calls remain unauthorized. Integrations reports the backend Phase A–B handoff complete; held-out quality evidence and broader acceptance remain open. |
+  | C — Speech transcription | Add the consented Azure fast-transcription call for extracted audio, locale choice/detection, supported phrase hints, timestamp alignment, and clear partial/failure states. Evaluate offline only as a separately measured alternative. | Synthetic audio tests validate transcript/word timing, language failures, speaker labels, retries, and no duplicate calls. Live Azure Speech calls, including any author media, and Azure resource changes require separate authorization. |
+  | D — Evidence review | Build the timeline/storyboard inspector and evidence-linked claim review. Add the selected image model only after local extraction and limits are measured. | Authors can correct or exclude evidence; every generated claim points to source evidence and remains a candidate. Model calls with author media require separate authorization. |
+  | E — Demo authoring | Let the author select reviewed evidence for a separate story request. Preserve one-step Send, exact disclosure, stale binding, structured diff, and explicit Apply/Discard. | Existing no-resource `{message, story}` behavior remains exact; no analysis operation edits story data. |
+  | Later M2 use | Consider consuming the same versioned evidence artifact in capture/pack/playback workflows. | Separate M2 approval and compatibility decision required; no M2 implementation is authorized here. |
+
+  **Implementation status:** Integrations has completed a backend-only
+  Phase A–B handoff for local testing. The extractor runs as a separate,
+  explicit local operation. It is not exposed to the renderer or called by
+  resource intake or automatic enrichment. Video and DOCX automatic
+  enrichment remains metadata-only. Story Send hard-errors before any request
+  when video content is selected. The retired direct video/model/ASR
+  transport and shared `VideoContext` contract have no renderer consumer.
+  That earlier backend handoff did not include a renderer change, app restart,
+  package refresh, cloud call, or dependency change. Integrations later reported
+  a separate Settings tool-provider slice complete; the evidence is summarized
+  below.
+
+  The current backend entry point is
+  `extractRetainedVideoEvidence(store, resourceId, expectedVersion, { toolDirectory, workDirectory, outputDirectory, packaged, checkCancelled? })`.
+  It returns a `LocalVideoEvidence` record with `schemaVersion: 1`, source,
+  project, version, and settings bindings; tool hashes and versions; actual
+  source presentation timestamps; adaptive and uniform frame evidence;
+  normalized OCR boxes with null confidence; parent-linked crops;
+  exact-duplicate links; audio classification and activity candidates; limits,
+  gaps, and measurements. The options provide tool, work, and output
+  directories, a packaged-mode flag, and an optional cancellation check.
+  This local record is not a persisted project artifact or a renderer API.
+  Phase D must define and implement explicit review, delete, and persistence
+  behavior before a UI can consume it.
+
+  Local limits are 60 seconds, 50 MiB, 8,294,400 decoded pixels, and 60 fps;
+  at most one audio stream, stereo, and 48 kHz; eight adaptive frames plus
+  eight uniform benchmark frames; 1,920-pixel maximum frame width; 8 MiB per
+  image; 80 MiB of evidence; 24 MiB of PCM; 20 seconds per subprocess;
+  180 seconds per job; and a 64 MiB FFmpeg maximum single allocation. These
+  are current backend bounds, not approved final product limits.
+
+  **Decoder distribution:** The author chose explicit setup in Settings
+  instead of bundling FFmpeg/FFprobe. After an explicit author action, Settings
+  can list PATH or WinGet candidates. Discovery does not execute or select a
+  tool. The author must choose **Use detected** or browse to a path, then
+  verify the selected pair before saving it. Verification runs adjacent
+  binaries with a 30-second bound and checks that both files are the same
+  build and that their SHA-256 hashes stay unchanged before and after the
+  check. The app saves their versions and hashes in app-owned `userData`.
+  Extraction uses only the verified saved provider; it never executes tools
+  through implicit `PATH` lookup. Changed file bytes fail verification before
+  extraction. Settings shows Not set up, Downloading, Ready, or Failed states.
+  Downloading provides browser instructions only; the app does not download
+  or install tools. It also provides official Windows links and `winget`
+  instructions.
+
+  The reported FFmpeg 9.0.2 pair is GPLv3 and 455,444,480 bytes.
+  `THIRD_PARTY_NOTICES.md` is included in distribution. The author-provided
+  model avoids bundling that pair; it does not establish that every
+  user-installed build meets licensing, source-disclosure, or policy
+  obligations. Review the exact tool build and distribution terms before a
+  release. Integrations reports no decoder executables in the distribution,
+  but did not rebuild the release package. Development and packaged app paths
+  require a verified, author-configured provider.
+
+  **Local test evidence (2026-11-05):** Integrations reports a final local run
+  using the author's approved recording. The source duration was 27.466633
+  seconds, and its SHA-256 was
+  `75cd9fe7a9eeb038ed50f889402f83183edbf45b03d34a2badb5c259dd961096`.
+  It recorded 65 automatic image-change candidates. The strongest events,
+  near 6.783 and 10.783 seconds, are browser pointer-lock overlay appearance
+  and fade; they are not labelled as product actions. OCR read visible
+  dashboard text, including Caldova, Factory overview, Plant2, and Line07
+  warnings; the engine returned no confidence score. Both audio channels
+  contained exact digital zero. The run took 38.426 seconds. Sampled Node
+  parent RSS was 154,415,104 bytes; sampled process-tree working-set peak was
+  259,596,288 bytes. These values are different memory measures, and child
+  peak memory was not measured.
+
+  Evidence is in
+  `test-results\high-fidelity-video-local-20261105-measured\`:
+  `evidence.json`, `quality-summary.json`, `quality-review.json`,
+  `capability-check.json`, `memory-samples.json`, and separate frame/crop
+  files. Integrations reports 77/77 focused tests across resource, video,
+  intake, safe-media, Copilot, chat, chat IPC, and settings, plus typecheck
+  and build passing. The final Settings tool-provider slice reports 86/86
+  affected tests, typecheck, and build passing. Its isolated Electron smoke
+  covered the renderer, preload, IPC, and store, including candidate detection
+  without execution, explicit selection, browse, save, focus restore, stale
+  hashes, failure, download guidance, clear, and compact layout. Verification
+  of an already-installed pair also passed under an isolated profile. Evidence
+  is in `test-results\video-tools-settings-smoke-1793911254222\`
+  (`handoff.json`, `result.json`, and screenshots); the real-pair check is in
+  `test-results\external-video-tools-real-verification\verification.json`.
+  The reported distribution contains no decoder executables. No actual network
+  download, app restart, cloud/model call, or release-package rebuild occurred.
+  These local results do not establish released-package behavior or the planned
+  quality targets.
+
+  Synthetic Windows OCR exactly matched three known strings. On a synthetic
+  `ALPHA` → `BETA` → `GAMMA` sequence with a nonzero container clock,
+  adaptive extraction found both labelled transitions at 0-second error.
+  Uniform sampling at the same eight-frame budget had errors of 0.375 and
+  0.125 seconds. Actual FFprobe presentation timestamps and absolute-timestamp
+  seeking fixed a low-frame-rate end-frame failure. Evidence is in
+  `test-results\high-fidelity-validation\independent-verification.json`.
+  Selected `gpt-6.1-sol` still allows one image and 3 MiB per prompt, so the
+  extractor cannot send all frames in one request. Duplicate-image reuse does
+  not yet provide semantic near-duplicate grouping.
+
+  Audible material is classified as `unclear`, with activity candidates; the
+  extractor does not claim speech or omit the material. The author's recording
+  contains exact digital silence, so it provides no speech-recognition
+  evidence.
+
+  **Quality acceptance (all Planned):** Build a held-out, permissioned test set
+  from synthetic screen recordings and clips approved for the specific test
+  method. The author's screen recording is approved for local processing and
+  review only, not for cloud Speech or image-model calls. Use synthetic clips
+  for speech targets. Two reviewers label UI state transitions, legible text,
+  spoken words, and unsupported claims. Compare adaptive extraction with uniform sampling at
+  equal frame and API-call budgets. Planned targets are:
+  at least 90% recall of reviewer-labelled important state changes with event
+  timestamps within 500 ms; character error rate at or below 5% for legible
+  OCR text; word error rate at or below 10% for clean supported-language
+  speech and at or below 20% for representative noisy speech; and at least
+  95% of generated visual/action claims supported by their linked evidence.
+  The reviewed output must contain zero claims of hidden state or a click
+  without direct evidence. Track transcript timing error, false scene changes,
+  omitted important steps, p50/p95 latency, service cost per clip, local
+  peak memory, cancellation time, and cleanup failures. These are planned
+  targets, not measured results; calibrate them before treating any phase as
+  accepted.
+
+- **PIPE-RESOURCE-13 — Anonymous public-link metadata:** When the author adds
+  a URL, classify it and fetch only lightweight anonymous metadata: kind,
+  title, site, thumbnail, and safe oEmbed fields (`title`, `provider_name`,
+  `author_name`, `type`, and a validated `thumbnail_url`). Use content type
+  for classification, but do not retain page text or descriptions. For a
+  direct image, allow one bounded fetch only to make a local thumbnail; the
+  fetched image is temporary and is not retained or sent at add time. Do not
+  reuse the author's browser session, send cookies or credentials, execute
+  page scripts, crawl links, or fetch remote video content. Fetch a direct
+  image only as a temporary thumbnail source, up to 8 MiB; retain only the
+  thumbnail, up to 1 MiB. Allow HTTPS by default; allow HTTP only after an
+  explicit author choice and warning.
+  Reject credential-bearing URLs. Resolve DNS before each request, pin the
+  approved public address, and block loopback, private, link-local, reserved,
+  and metadata-service addresses. Recheck scheme, host, and address after
+  every redirect; allow at most 5 redirects. Enforce a 10-second
+  total deadline, a 1 MiB HTML response limit, an 8 MiB direct-image response
+  limit for thumbnail creation, and a 1 MiB thumbnail limit. Sniff content
+  before parsing or rendering. Use an allowlist for oEmbed providers; ignore
+  embed HTML and unlisted fields. Retain the source URL, final safe URL,
+  retrieval time, detected type, and fetched fields as metadata. Do not
+  replace later author edits. Show a short visible notice that public link
+  details were fetched without sign-in. If the response is HTTP 401/403,
+  redirects to `login.microsoftonline.com` or a known Figma sign-in page, or
+  contains a recognized sign-in-required page, do not store login-page
+  metadata; mark the reference **Needs sign-in to read**. On failure, keep
+  the reference and show the reason; do not retry silently or treat the URL
+  as page content. Any additional decoded-size limits remain open.
+- **PIPE-RESOURCE-14 — Image annotations:** Let the author add a rectangle,
+  arrow, highlight, text label, redact, or blur mark to a retained image. Keep
+  the original bytes unchanged. Store marks in a versioned sidecar bound to
+  the reference ID, original SHA-256, and source dimensions; use normalized
+  coordinates and deterministic rendering. Store the flattened annotated
+  image as a separate derived file. If marks exist, block Send until the
+  current flattened rendering is shown and the author reviews it. Send only
+  that rendering, never the original or editable marks. If there are no
+  marks, keep the existing selected validated-image route; do not require an
+  empty-mark render or additional review solely for an unannotated image.
+  Changed source bytes or stale rendering block Send until the author
+  rechecks the image. Use an opaque fill for secret redaction; blur is not
+  secure redaction. Treat annotation JSON and the flattened image as
+  app-managed auxiliary files. Register each staged file's exact hash and
+  length in an in-memory ownership registry after a successful write. Reset
+  that registry on project open, reload, or close. When a staged annotation
+  replaces an earlier one, retire only old files that are not pinned by the
+  current project data, Undo history, or another staged reference. First
+  validate every candidate file's registered ownership, hash, and length.
+  Then check its current version and bytes again immediately before unlinking
+  it. If the registry is absent after restart, a binding is unknown, or a
+  file is unknown or changed, preserve it and refuse deletion. Do not infer
+  ownership from file contents or scan the project for unclaimed files.
+- **PIPE-RESOURCE-15 — Public and authenticated page references:** The author chose
+  WebView2 hosted inside Electron through a native add-on as the proposed
+  direction. Keep this requirement Proposed until the one-workday
+  Integrations spike in `spikes\webview2-host` proves go/no-go. The spike is
+  the first implementation step; do not build the host before it passes.
+  Use the reported Edge-only feature flag
+  `--enable-features=msSingleSignOnOSForPrimaryAccountIsShared`; it is
+  undocumented and may change. If the spike fails, stop and use the
+  app-owned Edge app window fallback in ADR 0014. The spike must not change a
+  tenant, export cookies, or log token or cookie values. The author performs
+  any sign-in. The PRT-backed browser session is sensitive: keep it in an
+  isolated app-owned user-data folder, never export cookies, and clear the
+  folder on disconnect or sign-out. Do not store passwords or tokens in the
+  app credential store.
+
+  Split URL handling into two stages. At add time, `PIPE-RESOURCE-13` fetches
+  only anonymous metadata. At execution time, capture page content only when
+  the author includes that URL reference in a chat or draft request, or
+  chooses to read a URL suggested by the model. This rule applies to public
+  and authenticated pages. Show a suggestion for a model-proposed reference;
+  do not capture it automatically. Keep the original URL on the device for
+  navigation. Before a model request, send only its sanitized origin and path,
+  without query/fragment values or secret-like path segments.
+
+  Require a visible, explicit per-site **Connect** action and a separate
+  **Disconnect** action before sign-in. Public pages need no sign-in, but
+  still require the same explicit request and capture review. Capture only
+  the author-supplied page after the
+  author approves navigation. The app must not click controls that change
+  data, submit forms, run commands, or perform other mutations. Wait for
+  bounded network idle and app-specific readiness signals. For Azure portal,
+  record visible blade titles, breadcrumb, resource type, and command bar.
+  Capture a bounded viewport or full-page screenshot, accessibility tree,
+  and visible text from the main page and same-origin frames. Cross-origin
+  frame pixels may appear in screenshots; do not extract their DOM or text.
+
+  Run this capture before the model request. Show a request-scoped chat
+  activity such as **Reading Azure portal page…** and allow **Cancel**.
+  Redact locally, then show the exact capture and detected sensitive values
+  for author review and markup. Detect and mask subscription IDs, access
+  keys, secrets in connection strings, and email addresses. Do not send raw
+  tenant or subscription IDs. The author must confirm **Send with reviewed
+  page** before the model call. If the author cancels or does not confirm,
+  delete the unredacted temporary capture and send no model request.
+
+  Cache only reviewed, redacted captures and record their capture time,
+  source hash, and safe tenant-context label. Show the timestamp when the app
+  reuses a capture and offer explicit **Refresh**. A changed page, tenant,
+  subscription, or source makes the cache stale. The freshness period remains
+  an open implementation limit. Never reuse a stale capture without a new
+  capture and review.
+
+  If the model response suggests reading another URL reference,
+  show a separate author action. Do not start a browser capture or follow-up
+  model request from the model response alone. The author must choose the
+  reference, review its capture, and confirm the follow-up Send. Never send
+  cookies, tokens, browser storage, or unreviewed content.
+
+  Return a structured page summary with page type, key UI regions, visible
+  controls and data, author-approved navigation path, a safe tenant-context
+  label, and links to source evidence. Label each claim observed or inferred.
+  Record capture time and source hash. A page, tenant, subscription, or
+  source change makes the result stale. Refresh and re-analyze only after an
+  explicit author action; preserve the prior approved result until the
+  author applies its replacement. Use a Figma REST API for connected file
+  and frame structure when available; use oEmbed only for supported public
+  previews. Microsoft Graph and GitHub API access require separate sign-in
+  and scope consent. These provider integrations are not part of anonymous
+  metadata retrieval.
 
 **Future M2 integration:**
 
@@ -724,8 +1202,9 @@ not evidence that the new navigation or settings exist.
   This D2 directory-ownership migration is separate from the D6
   version-1-to-version-2 storage migration in ADR 0009.
 
-  Until the ownership registry, marker, identity checks, migration, and trash
-  recovery are accepted and implemented, refuse folder Delete. Do not add a
+  The ownership registry, marker, identity checks, migration, and trash
+  recovery have implementation and automated evidence. Keep folder Delete
+  unavailable for targets that do not pass ownership checks. Do not add a
   blanket permission to adopt or delete old folders.
 - **PIPE-PROJECT-DELETE-3 — Active work and outcomes:** Resolve targets from
   the selected main-owned catalog entry or validated active context, not a
@@ -762,20 +1241,27 @@ not evidence that the new navigation or settings exist.
    URIs, titles, notes, paths, attachments, media, or content fetched from
    references. Do not serialize the whole project into the request. Changing
    or linking references must not trigger generation.
+   When the author clicks **Generate draft**, post a visible chat message for
+   that request with a separate disclosure line whose exact text is
+   `project description only`. Start one generation request immediately; do
+   not show a confirmation dialog or modal.
 2. The model returns a candidate `Story` with ordered cues and planned
    actions. The app validates it against the M1 schema, including required
    fields, action kinds, and edition-scoped ID uniqueness. The model cannot
    change project references, edition links, or review state. Model output is
-   data, not code or executable actions.
+   data, not code or executable actions. The output schema retains nullable
+   `componentRef` for compatibility, but M1 ignores that candidate value when
+   applying a draft: preserve the saved `componentRef` exactly, or leave it
+   absent if the saved story has no value.
 3. Keep the candidate outside the saved project while the author reviews it.
    Show its cue order, narration, and planned actions. If a plan already
    exists, show the proposed replacement beside the current plan. Generation
    alone must never replace an authored plan.
-4. The author can discard the candidate without changing the saved plan.
-   Only explicit **Accept draft** applies the validated candidate and saves
-   the edition with `reviewState: draft`. If the current plan changed since
-   the comparison, refresh the comparison and require acceptance again. Use
-   the same validated save path as manual edits.
+4. The author can **Discard** the candidate without changing the saved plan.
+   Only explicit **Apply** applies the validated candidate and saves the
+   edition with `reviewState: draft`. If the current plan changed since the
+   comparison, refresh the comparison and require acceptance again. Use the
+   same validated save path as manual edits.
 5. Accepting a draft does not mark the edition reviewed. The author must
    explicitly mark the saved plan reviewed under the data-model rules below.
    A failed request, invalid output, or failed save keeps the last good saved
@@ -783,7 +1269,8 @@ not evidence that the new navigation or settings exist.
 
 Generation requires a ready model connection; a missing or failed connection
 blocks generation only. The author can still edit, validate, save, and review
-the plan.
+the plan. Offer only selectable models from the live list; never offer the
+`Auto` model.
 
 #### M1 Copilot connection and context boundary
 
@@ -794,11 +1281,12 @@ the plan.
   provider. An unavailable sign-in blocks generation; it does not select
   another credential source.
 - **PIPE-M1-AI-2:** Start `CopilotClient`, check `getAuthStatus`, and obtain the
-  live model list with `listModels`. Let the author select an available model.
-  Create a fresh session with `createSession` for each draft and use
-  `sendAndWait` to obtain the candidate. Do not resume a session with prior
-  conversation history. If authentication, model listing, or the selected
-  model fails, report the failure without silently choosing another model.
+  live model list with `listModels`. Let the author select an available model,
+  but never offer `Auto`. Create a fresh session with `createSession` for each
+  draft and use `sendAndWait` to obtain the candidate. Do not resume a session
+  with prior conversation history. If authentication, model listing, or the
+  selected model fails, report the failure without silently choosing another
+  model.
 - **PIPE-M1-AI-3:** Run the SDK runtime with an isolated, app-owned empty
   working directory, not the project or repository folder. Set
   `availableTools: []`. Disable built-in MCP servers, configuration discovery,
@@ -918,6 +1406,12 @@ milestones.
 | `Cue` | Required stable edition-scoped `id`, `narration` text (which may be empty while the edition is `draft`), and ordered `actions`; `actions` may be empty. Optional `componentRef` identifies the screen or other visual component. |
 | `PlannedAction` | Required stable edition-scoped `id`, `kind` (`click`, `type`, `select`, `scroll`, `altTab`, `zoom`, `hover`, or `hold`), and non-empty `summary`; optional `target`. It records author intent only and is not executable choreography. When present, `target` names a stable target declared by the cue's component. |
 | `PackComponentRef` | Required `packId`, exact `packVersion`, and stable `componentId`. It identifies a reusable Pack component, not a project reference. A cue may omit it while no Pack is available. |
+
+M1 retains `PackComponentRef` in the schema and stored data for round-trip
+compatibility. M1 editors and candidate diffs must not display or edit Pack
+IDs, fields, pickers, badges, or other Pack UI. Preserve an existing
+`componentRef` exactly during ordinary edits and candidate Apply. Do not create
+or remove it in M1. Packs and Pack UI are M2 work.
 
 IDs are non-empty, case-sensitive strings. An ID stays stable when its record
 is edited. Edition IDs must be unique within the project. Each
@@ -1129,8 +1623,8 @@ authoring behavior and does not change the project or story data contract.
 | PIPE-M1-UI-1 | Project editor | Create and edit the project name and description. |
 | PIPE-M1-UI-2 | Project references | Add, edit, and remove project references. Show which editions link to each reference. Ask for a URL when a web reference has a title but no URL. |
 | PIPE-M1-UI-3 | Edition editor | Create, rename, and edit editions. Link or unlink project references by selecting existing project references. |
-| PIPE-M1-UI-4 | Story planner | Request a model draft; add, edit, reorder, and remove cues and their planned actions. Show the cue order, narration, action kind, target when present, and action summary. |
-| PIPE-M1-UI-5 | Plan review | Show a candidate beside the current plan when replacement is proposed; let the author discard or explicitly accept it. Show the saved story and actions in order and let the author separately mark the edition reviewed. Show the draft state again after a story, action, or reference-link edit. |
+| PIPE-M1-UI-4 | Story planner | Request a model draft; add, edit, reorder, and remove cues and their planned actions. Show the cue order, narration, action kind, target when present, and action summary. Use a document-first reading state: keep story content primary and reveal row-level controls on pointer hover or keyboard focus. Do not make controls hover-only; keep them keyboard reachable with visible focus. Do not show Pack component IDs, fields, pickers, badges, or other Pack UI in M1. |
+| PIPE-M1-UI-5 | Plan review | Show a candidate beside the current plan when replacement is proposed; let the author **Discard** or explicitly **Apply** it. Show the saved story and actions in order and let the author separately mark the edition reviewed. Show the draft state again after a story, action, or reference-link edit. Keep existing Pack component fields in the schema and preserve them unchanged across load, unrelated edits, candidate review, Apply, and save; never render them as M1 editor or diff content. Keep essential review actions visible while row-level controls follow the document-first hover/focus behavior. |
 | PIPE-M1-UI-6 | App shell | Use a custom title bar with Demo Creator branding and Fluent 2 as the design language. Keep the title bar limited to branding, project identity, and custom minimize, maximize/restore, and close controls. Put **New project**, **Open**, and **Save** in a compact workspace command area outside the draggable title bar. Put **Settings** at the bottom of the sidebar and make it available with or without an open project. Open a minimal, keyboard-accessible two-pane Settings dialog with only a **Copilot** section. Keep **Check Copilot** and connection diagnostics in Settings. When Copilot blocks generation, show its diagnostic beside the disabled **Generate draft** button and direct the author to Settings. Show save state and other operation status or errors in the workspace command area, not in the title bar. Apply Fluent 2 typography, spacing, neutral and semantic color tokens, corner radii, interaction states, visible focus, and consistent monochrome outline icons. Use the official [Fluent 2 guidance](https://fluent2.microsoft.design/) and the public [Copilot Desktop screenshot](https://github.com/user-attachments/assets/50f215b5-f708-444e-83f7-3303bfa97963) and [video](https://youtu.be/SsFU0w3KrI4?t=2705) as close visual references for the frame, pane hierarchy, navigation, spacing, and neutral surfaces. Keep the main pane white, the navigation compact and gray-blue, its selected row tinted, and its dividers thin. Keep the shell usable at smaller supported window widths. The current navigation target is about 248 CSS pixels; this is a proposed value, not a measurement from either reference. Keep Demo Creator branding and the approved M1 workflows. Provide a draggable blank/title area and keyboard-reachable window controls with visible focus. Keep controls outside the drag region. Preserve native resizing, Snap Layouts, title-bar double-click, and Windows shortcuts. Route custom close, Alt+F4, and other native close requests through one gate. If work is dirty, offer Save, Discard, and Cancel. A failed save or Cancel keeps the window and edits. Wait for an active save to finish before closing. Use narrow allowlisted IPC actions only from the trusted app window, and request a normal window close rather than force-exiting. Do not copy GitHub branding, assets, or source. |
 
 #### Later pipeline interface
@@ -1168,7 +1662,10 @@ proposals.
   edition record contains its story plan and reference IDs, not copied
   references. See [ADR 0009](../architecture/decisions/0009-m1-project-file-layout.md)
   for `demo.yaml`, safe YAML parsing, and media/save ordering. Later pipeline
-  data and outputs remain outside the M1 contract.
+  data and outputs remain outside the M1 contract. Per-project Git history,
+  checkpoint, and GitHub publishing behavior is a separate proposal in the
+  [project version history specification](./project-version-history-and-github-publishing.md);
+  it does not follow from the physical folder layout alone.
 - **Recent-project metadata (Approved).** The main process owns one
   `recent-projects.json` file under Electron `app.getPath("userData")`.
   Its shape is `{ "schemaVersion": 1, "entries": [...] }`; each
@@ -1249,8 +1746,8 @@ proposals.
   | Domain/schema | `src\shared\model.ts`, `validation.ts`: document references, `defaultEditionId`, valid links, and unchanged legacy round trips. Do not reuse the media-kind fallback as document validation. |
   | Project/files/catalog | `src\main\index.ts`, `project-store.ts`, `recent-projects-store.ts`: shared picker/paste/drop copy, snapshot/path checks, document save/open/cleanup, catalog rename refresh, and only a proved-safe trash plan. Reuse trusted-window checks and validated catalog targets. |
   | Settings | Follow `src\main\chat-metadata-store.ts` ownership/atomic-write patterns for a separate, narrowly scoped project-settings store. Do not put OFF in recent entries or in chat state that recovery resets. |
-  | Safe content | `src\main\safe-media.ts`: existing media signature checks, inert previews, safe image conversion, document allowlist/path/copy-integrity checks, applicable documented SDK/model constraints, and explicit format failures. No local DOCX parsing/extraction/conversion or parser dependencies. No general crawler, OCR/transcription service, or arbitrary runtime file-reading tool is authorized by this proposal. |
-  | Model/runtime | `src\main\copilot.ts`, `chat-service.ts`, `src\shared\chat.ts`: retain live model capabilities, accept exact prepared image/text payloads and original `.docx` attachments only through verified SDK/model support, separate enrichment from story consent, validate results, and reject stale/abandoned work. Keep stored-user sign-in, model choice, and no-tools isolation. |
+  | Safe content | `src\main\safe-media.ts` and the proposed `PIPE-RESOURCE-12` media worker: existing media signature checks, inert previews, safe image conversion, document allowlist/path/copy-integrity checks, author-configured decoder/OCR validation, audio extraction, and applicable model/service constraints. No local DOCX parsing/extraction/conversion or parser dependencies. Permit OCR and speech transcription only for an explicitly selected local video under the proposed analysis consent; no general crawler or arbitrary runtime file-reading tool. |
+  | Model/runtime | `src\main\copilot.ts`, `chat-service.ts`, `src\shared\chat.ts`: retain live model capabilities, accept selected and disclosed video evidence frames/text only through verified image support, and original `.docx` attachments only through verified SDK/model support. Keep Azure Speech audio transfer as a separate consent-bound request. Separate enrichment from analysis and story consent, validate results, and reject stale/abandoned work. Keep stored-user sign-in, model choice, and no-tools isolation. |
   | Checks | Extend `test\project-store.test.ts`, `validation.test.ts`, `safe-media.test.ts`, `trusted-app-window.test.ts`, `copilot.test.ts`, `chat.test.ts`, catalog tests, and `src\main\electron-smoke.ts`; add narrow settings/native-attachment/ownership fixtures only where new behavior needs them. |
 
 - **Stable targets.** Choreography refers to elements only through
@@ -1258,10 +1755,14 @@ proposals.
   [Product packs](./product-packs.md#fixture-schema-and-stable-targets).
 - **Speech service.** TTS uses Azure AI Speech through the Microsoft Foundry
   connection that the
-  [setup and connections wizard](./setup-and-connections-wizard.md) configures.
+  [setup and connections wizard](./setup-and-connections-wizard.md) proposes.
   The app sends narration text and voice names, and receives audio and
   word-boundary events. It sends no other project data. Synthesis doesn't
-  start until the wizard reports the connection as ready.
+  start until the wizard reports the connection as ready. Video STT is a
+  separate proposal: after explicit analysis consent, it may send only the
+  locally extracted audio to an already configured Speech endpoint. The app
+  has no STT integration, and TTS readiness alone does not establish STT
+  readiness.
 - **Retail prices.** The app reads public price data from the Azure Retail
   Prices API. The API needs no authentication.
 - **Language and decision models.** All model calls go through the
@@ -1371,15 +1872,17 @@ separate from this smoke and from live SDK checks.
 | Reference removal and media replacement save the YAML change before deleting old media and delete it only if no remaining project reference uses the same file. | Replace a reference's media and remove a reference, both with and without another reference using the old media. On Windows, use case variants such as `Screen.png` and `screen.png` for one path. Simulate YAML save and media deletion failures. Confirm new-media-before-save and save-before-delete order, preservation of old media on save failure and of shared media after success, and a reported deletion failure with an orphan file but no broken live reference. | Verified for the tested cases by `npm test` and `npm run smoke:electron`: store fixtures check failed-save ordering, replacement, deletion warnings, shared media, and Windows case variants. The Electron smoke confirms media stays on disk until a successful UI save. It does not simulate power loss or every write-interruption point. |
 | Adding, editing, or linking a reference does not change story cues or actions. | Save before and after each reference operation; compare cue and action data. | Verified by `npm run smoke:electron`: the smoke edits a reference title and notes, adds a link after the story exists, and links a screenshot. It compares the saved story after each operation. |
 | An author can create, edit, reorder, and remove cues and planned actions, then review the saved plan. | UI test covering each operation and the review view. | Verified by `npm run smoke:electron`: the smoke reorders cues and actions, checks saved order, removes a cue and an action, edits an action, and reviews the saved plan. |
+| The M1 story planner uses a document-first reading state with keyboard-accessible row controls. | Check the resting editor with no row controls obscuring story content. Reveal row controls with pointer hover and keyboard focus; tab to each control, verify visible focus, and perform each action without a pointer. Confirm essential review actions remain visible. | Planned |
 | Editing a cue, action, or edition reference link resets `reviewState` to `draft`. | State-transition test for each edit type. | Verified by `npm run smoke:electron`: after review, the smoke unlinks and relinks a reference and edits narration and an action. Each edit resets the badge to Draft, and the smoke checks the saved state. |
 | Duplicate IDs, dangling reference links, paths outside `references/`, and unsupported schema versions are reported without changing the source. | Validation tests with one invalid input for each case, including an unsupported project version and an unsupported edition version; compare the source before and after validation. | Verified by `npm test` (`test/validation.test.ts`): fixtures reject duplicate reference, edition, cue, and action IDs; unknown or duplicate edition links; escaped media paths; and unsupported project or edition versions. These validation fixtures do not test preservation of a user's on-disk source file. |
-| A `PackComponentRef` with any missing field stays in the working edit and fails validation on save; clearing all three fields removes the optional reference. | In the editor, clear one field and confirm the remaining values stay visible after validation fails. Then clear all three fields and confirm the reference is removed and the project saves. | Verified by `npm run smoke:electron`; it retained the other fields after an incomplete save, then saved successfully after all fields were cleared. |
-| A shaped `PackComponentRef` with no known Pack is reported as unverified. | Resolver test with no Pack installed. | Verified for M1's no-resolution behavior by `npm run smoke:electron`: a complete tuple shows **Unverified** in the editor because M1 does not resolve Packs. The label is hidden while any field is blank; validation still reports an incomplete tuple. No Pack resolution occurs. |
+| M1 hides Pack UI and preserves stored `PackComponentRef` values unchanged. | Seed a project with a complete `componentRef`; open the M1 editor and candidate diff and confirm no Pack IDs, fields, pickers, badges, or Pack status appear. Return a candidate with a different or null `componentRef`, apply a narration change, and verify the saved value remains exactly as it was; verify a candidate cannot create the field when the source has none. | Planned |
+| An incomplete stored `PackComponentRef` fails validation without M1 field editing or source rewrite. | Seed an incomplete tuple. Confirm no Pack field UI appears, validation reports the invalid tuple, and a failed save leaves the source bytes unchanged. | Planned |
 | A reviewed edition has at least one cue, non-empty narration for each cue, and a non-empty summary for each action. | Review-state validation test with each required field missing. | Verified by `npm test` (`test/validation.test.ts`): fixtures reject an empty reviewed plan, blank cue narration, and a blank action summary. |
 | The Windows Electron app can use the official SDK and its bundled Windows runtime with a compatible Node.js version. | Package and launch the app on Windows; check the SDK's actual Node.js requirement and the packaged runtime. This requires a packaged-app check, not only a stub. | Partial; Electron 42.11.18 reports Node.js 24.19.0, which meets the SDK requirement. Source tests verify that packaged options select the unpacked Windows runtime and development options retain SDK default resolution. An `ELECTRON_RUN_AS_NODE` probe using `release-verified-m1-sdk-fixes-20261104\win-unpacked` passed `client.start()` and `client.stop()` with the bundled runtime. That package also completed one live GUI generation using stored Copilot sign-in. The latest package, `release-m1-final-20261104\win-unpacked`, built successfully and launched to the M1 no-project screen. The final package's SDK flow was not verified. |
 | Generation uses the current stored Copilot sign-in, with no token configuration, environment-token authentication, `gh` fallback, or alternate provider. | With isolated test credentials, cover a valid, missing, and expired stored Copilot sign-in, including a competing token environment and signed-in `gh`. Confirm the stored sign-in is preserved and failures block generation without fallback. A live SDK check must establish authentication behavior. | Partial; fake-SDK fixtures reject `gh-cli` and token environment auth. The packaged GUI `release-verified-m1-sdk-fixes-20261104\win-unpacked` used the stored Copilot sign-in successfully for one live synthetic request. Missing or expired sign-in and competing credential cases were not tested. |
-| The author selects from the live available-model list; SDK policy states marked disabled or unconfigured are not selectable. If a listed model rejects generation, the app shows the error and does not select a replacement. | Stub model entries with enabled, disabled, and unconfigured policy states. Confirm the unavailable entries are not selectable. Return an unsupported-model error for an enabled `auto` entry; confirm the error remains visible and no other model is used. Keep fixture results separate from live SDK evidence. | Partial; `npm test` (`test/copilot.test.ts`) checks policy filtering and passes an unsupported `auto` error through without a fallback. `npm run smoke:electron` checks that a generation failure stays visible and does not create a candidate. The packaged GUI `release-verified-m1-sdk-fixes-20261104\win-unpacked` displayed 20 live models after policy filtering; the user selected GPT-6.1 Sol. The live run did not test the unsupported-`auto` failure branch. |
+| The author selects from the live available-model list; SDK policy states marked disabled or unconfigured are not selectable, and `Auto` is never offered. If a listed model rejects generation, the app shows the error and does not select a replacement. | Stub model entries with enabled, disabled, unconfigured, and `Auto` entries. Confirm unavailable entries and `Auto` are not selectable. Confirm a selected-model error remains visible and no other model is used. Keep fixture results separate from live SDK evidence. | Planned; existing tests cover policy filtering and an unsupported `auto` error without fallback, but do not establish that `Auto` is absent from the model choices. The packaged GUI `release-verified-m1-sdk-fixes-20261104\win-unpacked` displayed 20 models after policy filtering; that run did not verify the new `Auto` exclusion. |
 | Generation receives only `project.description`, fixed system instructions, and a strict M1 response schema, with no other project or edition data. The SDK schema requires nullable `target` and `componentRef` fields; the app removes nulls before product validation. | With a stub model, give project and edition names, the edition description, and reference IDs, URIs, titles, notes, paths, attachments, and media distinct values absent from `project.description`. Assert that the request contains only `project.description` and the fixed instructions. Inspect the JSON Schema for required nullable `target` and `componentRef` fields. Return null values and confirm normalization produces a valid product story with optional fields omitted. | Partial; `npm test` (`test/copilot.test.ts`) inspects the generated JSON Schema, checks the description-only request, and verifies null normalization before product validation. After the nullable schema fix, the packaged GUI submitted only the saved synthetic `project.description` as project-specific data, with user permission: `Show a gardener how to plan a small herb garden in two steps`. GPT-6.1 Sol returned a candidate with 2 cues and 3 actions. While the candidate was visible, `test\artifacts\m1-live-garden\demo.yaml` still contained `cues: []`. No live sentinel-file isolation test was run. |
+| Generate draft posts a visible chat message with a `project description only` disclosure, sends immediately without a confirmation dialog, and keeps the result reviewable with explicit Apply/Discard. | In Electron with a fake SDK, click **Generate draft** and verify one visible request message and disclosure line, one request, and no confirmation dialog. Check the request includes only `project.description`, then verify the candidate stays separate from saved data until **Apply**; **Discard** leaves saved data unchanged. | Planned |
 | A fresh SDK session has no model tools, built-in MCP servers, discovered configuration or skills, hooks, additional instructions or instruction files, memory, retrieval, attachments, or prior conversation context. | Inspect the actual SDK controls and test them with isolated sentinel files/configuration and a prior session. Verify `availableTools: []`, the app-owned empty working directory, and no context or tool leakage without breaking stored sign-in. Block generation if a required boundary cannot be enforced. SDK integration checks do not prove OS sandboxing. | Partial; SDK configuration and fake-session fixtures check the requested controls. Tests confirm generation disconnects the SDK session without calling `deleteSession` while session storage is disabled, reports disconnect errors, and removes the app-owned temporary session directory. They also verify that `check()` reports startup/auth errors with stop and temp-root cleanup failures, and that `stop()` reports non-empty SDK stop errors while still attempting root removal. The before-quit handler logs stop failures before quitting; the smoke checks normal close but does not inject a shutdown failure. One packaged live request used the app's SDK session, but no sentinel-file or prior-session isolation test was run. These controls are not an OS sandbox. |
 | A valid candidate cannot replace a saved plan until explicit acceptance and cannot become reviewed through acceptance alone. | Stub a draft; discard it and compare the saved file. Accept it and verify `draft`, then explicitly review it without navigating away. Edit the current plan after comparison and confirm acceptance must be renewed. | Verified for the tested flows by fixtures and one packaged live run. In `release-verified-m1-sdk-fixes-20261104\win-unpacked`, the saved YAML stayed at `cues: []` while the candidate was visible. After an acceptance click (the user may have clicked during Computer Use interruptions), the YAML contained 2 cues and 3 actions with `reviewState: draft`. The coordinator then selected **Mark reviewed**; the GUI reported `Edition marked as reviewed and saved`, and the YAML showed `reviewState: reviewed` with the same story. No second live request was made. Fixture tests still cover discard, stale comparisons, changed source text, and invalid stories. |
 | A pending draft cannot attach to a different project or a deleted edition. | Hold generation on a deferred result. Confirm project, edition, and navigation changes are blocked until the request settles. Confirm an unavailable source project or edition cannot receive a late result. | Verified by `npm run smoke:electron`: with a local deferred draft, the smoke uses test-only bypasses to remove the source edition and open a different project while generation is pending. The late result is rejected, no candidate appears, and both saved YAML files remain unchanged. The smoke does not send project data to Copilot. |
@@ -1404,27 +1907,37 @@ and project settings have separate acceptance criteria and remain Proposed.
 | Recent-project IPC stays local and restricted. | Reject an untrusted sender, invalid entry input, and a target not in the main-owned list. Inspect model-request fixtures for absence of recent names and paths. Confirm no writes to project source or M1b metadata from list operations. | Partial; trusted-window tests reject untrusted senders, and recent-open handlers resolve targets from the main-owned list. The smoke checks list actions do not alter project or M1b data and that listing sends no model request. Invalid IPC payload and post-startup prompt-isolation checks remain untested. |
 
 The following criteria cover the Proposed Resources, navigation, settings,
-and default-edition extensions only. Existing M1/M1b evidence does not verify
-them. Use synthetic projects, fake model responses, and an injected trash
-adapter; do not send author files or recycle real project directories.
+default-edition, and physical-layout extensions only. Existing M1/M1b evidence
+does not verify them. Use synthetic projects, fake model responses, and an
+injected trash adapter; do not send author files or recycle real project
+directories.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| Paste, drop, and Add files share supported imports without hijacking editors (`PIPE-RESOURCE-1`–`3`, `7`). | Electron fixtures paste a screenshot, copy image/video/document files from real Windows File Explorer, drop multiple files and URL lists, and use the picker. Verify precedence/deduplication, transfer order, visible per-item results, unsupported/title-only input, keyboard access, drag-over/disabled/error states, and no import/navigation for off-target drops. Paste/drop text normally in every editor and Chat. Native Explorer interoperability needs a real Windows check, not only synthetic DOM events. | Planned |
-| Links need no category and existing projects retain semantics (`PIPE-RESOURCE-4`). | Add/paste/drop/edit URLs including Figma and direct media/document URLs; assert no type selector, fetch, thumbnail, or download. Round-trip a legacy `figma` record with stable ID/links and test HTTP(S) scheme validation. | Planned |
-| Owned copies, `.docx`, and previews survive save/reopen (`PIPE-RESOURCE-5`, `6`). | Round-trip every supported format, delete or move external originals, then reopen. Compare original `.docx` bytes with the retained project copy; assert no local ZIP/XML parsing, text extraction/conversion, or parser dependencies. Cover media MIME/signature mismatch, bad text encoding, unsafe SVG/Markdown, native `.docx` attachment failures and a clear `.doc` rejection, non-regular files, escaped/reparse paths, same-name collisions, shared local references, and copy/YAML/cleanup failures. Test the safety checks and any documented SDK/model boundaries without allocating hostile fixtures. | Planned |
-| Intake cannot cross projects or overwrite dirty work (`PIPE-RESOURCE-7`). | Defer copying, then attempt save, reload, switch, close, and duplicate intake. Force same-ID projects at different paths and a late response after context invalidation. Assert preserved edits/saved bytes, no wrong-project resource, and normal metadata/close gates. | Planned |
-| Metadata enrichment is ON by default and respects OFF (`PIPE-RESOURCE-8`, `11`). | With a fake SDK, add one file and a batch with missing/ON/OFF settings. Verify default ON dispatch, visible disclosure/model, exact request inputs/results, no extra opt-in prompt, saved OFF after restart/migration, no retroactive or reopen sends, one disclosed batch request, manual Retry behavior, and no model substitution. Inject no-model, send, response-validation, cancellation, and persistence failures; imports remain. | Planned |
-| Enrichment cannot overwrite later author edits or change story (`PIPE-RESOURCE-8`). | Hold a result, edit title/description, change resource bytes, remove it, turn OFF, switch, or delete its project, then release the result. Check per-field/source guards, stable IDs/URIs, unchanged story/actions/review state, explicit error, and no replay after restart. | Planned |
-| Runtime representations are exact and honest (`PIPE-RESOURCE-9`–`11`). | Inspect fake SDK inputs for exact Markdown/text, URL-only context, converted image bytes/MIME/digests, and no source paths/unselected files. For synthetic `.docx` fixtures, compare the exact native attachment bytes, MIME type, byte count, and digest with the retained original and request disclosure; test attachment failure and `.doc` rejection. Exercise documented selected-model vision and attachment constraints. For `.docx` and video, require a verified SDK and selected-model input contract; unsupported or unverified representation blocks Send, preserves the import, and never switches models, fetches URLs, converts DOCX to text, or substitutes video still frames. Verify original MP4/WebM bytes separately. Synthetic transport tests prove only submission, not model support or comprehension; record SDK/model support evidence and any separately authorized synthetic comprehension check separately. No live send is authorized by this criterion. | Planned |
-| Story Send and editor review stay separate from automatic enrichment (`PIPE-RESOURCE-9`, `11`). | Assert unchanged description-only M1 drafting and no-resource `{message, story}` prompts. Inspect selected-resource details, then Send once without a preview-confirm gate. Cancel before dispatch, change each bound input, Stop, retry, and reopen. Confirm no unintended request/replay, editor-local structured diffs, and explicit Apply/Discard with version checks and `draft` state; enrichment cannot authorize either step. | Planned |
+| Paste, drop, and Add files share supported imports without hijacking editors (`PIPE-RESOURCE-1`–`3`, `7`). | Electron fixtures paste a screenshot, copy image/video/document files from real Windows File Explorer, drop multiple files and URL lists, and use the picker. Verify precedence/deduplication, transfer order, visible per-item results, unsupported/title-only input, keyboard access, drag-over/disabled/error states, and no import/navigation for off-target drops. Paste/drop text normally in every editor and Chat. Native Explorer interoperability needs a real Windows check, not only synthetic DOM events. | Partial; fixture/Electron evidence covers resource intake and exact text/image payloads. Real Windows Explorer clipboard/drop interoperability remains unverified. |
+| Links use one type-detecting input and preserve existing records (`PIPE-RESOURCE-1`, `4`). | Add URLs for every listed class through the single input. Verify the detected class, readable label, **Needs sign-in to read** state, and preserved legacy `webPage`/`figma` IDs and edition links. | Planned |
+| Add-time metadata fetch is anonymous, bounded, and SSRF-safe (`PIPE-RESOURCE-13`). | Use a fake network and DNS resolver for public/private/loopback addresses, rebinding, credentials, HTTP choice, at most 5 redirects, 401/403, Azure/Figma login redirects, malformed content, and exact 10-second, 1 MiB HTML, 8 MiB direct-image, and 1 MiB thumbnail limits. Assert only kind/title/site/thumbnail/oEmbed are retained, login-page metadata is never stored, no cookies/scripts/crawl/video fetch occur, and the notice is accurate. | Planned |
+| Image marks preserve source bytes and control the model payload (`PIPE-RESOURCE-14`). | Test each mark type, deterministic flattening, source-hash mismatch, sidecar save/delete, and reviewed-render changes. With marks, assert Send blocks until the exact flattened output is current and reviewed and sends no original/sidecar. With zero marks, assert the validated original route still works without an empty-render gate. Verify secret redaction uses an opaque fill. For replacement, prove that current project data, Undo history, and other staged references pin shared files; verify that only registered unpinned files are retired after the all-candidate check and the immediate version/byte recheck. Verify restart, unknown bindings, unknown files, and changed hashes refuse deletion and preserve bytes. | Partial; Integrations reports 117/117 focused tests and typecheck passing, including staged-file registration/retirement, shared-file pinning, and recovery-file preservation. Experience reports the final typecheck and build passed, with References fixtures for all six mark tools, review-before-binding autosave, no pre-review YAML binding, Send locking with composer preservation, Undo/Redo, failure retention, clear-all original-image behavior, and stale-source restaging without rewriting the primary source. Evidence: `test-results\references-20261105\tests.log`, `test\artifacts\renderer-references-1793914551457`, and `test\artifacts\renderer-shell-1793914535585`. These are fixture and build results, not native annotation-dialog acceptance or live model/network evidence; those checks remain open. |
+| Page capture is request-bound, reviewed, and cancellable (`PIPE-RESOURCE-15`). | First run the isolated `spikes\webview2-host` sign-in/Conditional Access go/no-go test; do not build the host before a pass. Use synthetic Azure-like, Figma-like, public-page, cross-origin-frame, delayed-ready, and sensitive-text pages. Verify the capture runs before model dispatch, shows chat activity and timestamp, redacts before review, requires **Send with reviewed page**, deletes temporary data on Cancel, and never sends cookies/tokens/raw tenant IDs. Test cache staleness, explicit Refresh, Disconnect clearing the isolated profile, and model-suggested references requiring author action. | Planned |
+| Owned copies, `.docx`, and previews survive save/reopen (`PIPE-RESOURCE-5`, `6`). | Round-trip every supported format, delete or move external originals, then reopen. Compare original `.docx` bytes with the retained project copy; assert no local ZIP/XML parsing, text extraction/conversion, or parser dependencies. Cover media MIME/signature mismatch, bad text encoding, unsafe SVG/Markdown, native `.docx` attachment failures and a clear `.doc` rejection, non-regular files, escaped/reparse paths, same-name collisions, shared local references, and copy/YAML/cleanup failures. Test the safety checks and any documented SDK/model boundaries without allocating hostile fixtures. | Partial; text and opaque `.docx` resources persist and reopen without the original files. Synthetic DOCX fixtures verify the original attachment payload and disclosure without local parsing or conversion. Native selected-model DOCX support, full hostile-input coverage, and any live send remain unverified. |
+| Intake cannot cross projects or overwrite dirty work (`PIPE-RESOURCE-7`). | Defer copying, then attempt save, reload, switch, close, and duplicate intake. Force same-ID projects at different paths and a late response after context invalidation. Assert preserved edits/saved bytes, no wrong-project resource, and normal metadata/close gates. | Partial; cancellation and stale outcomes are covered. Remaining transition and same-ID isolation cases are not established by this evidence. |
+| Metadata enrichment is ON by default and respects OFF (`PIPE-RESOURCE-8`, `11`). | With a fake SDK, add one file and a batch with missing/ON/OFF settings. Verify default ON dispatch, visible disclosure/model, exact request inputs/results, no extra opt-in prompt, saved OFF after restart/migration, no retroactive or reopen sends, one disclosed batch request, manual Retry behavior, and no model substitution. Inject no-model, send, response-validation, cancellation, and persistence failures; imports remain. | Partial; fixture/Electron evidence covers strict metadata mapping, OFF policy, cancellation, and stale outcomes. The remaining batch, restart, retry, and full failure-path checks are not established here. |
+| Enrichment cannot overwrite later author edits or change story (`PIPE-RESOURCE-8`). | Hold a result, edit title/description, change resource bytes, remove it, turn OFF, switch, or delete its project, then release the result. Check per-field/source guards, stable IDs/URIs, unchanged story/actions/review state, explicit error, and no replay after restart. | Partial; stale-result and author-edit protection are covered, and intake/enrichment leave story content unchanged. The remaining resource mutation and restart cases are not established here. |
+| Runtime representations are exact and honest (`PIPE-RESOURCE-9`–`15`). | Inspect fake SDK inputs for exact Markdown/text, selected public metadata, reviewed page evidence, the unannotated or flattened image bytes/MIME/digests, and no source paths, cookies, tokens, unselected files, or unreviewed content. For synthetic `.docx` fixtures, compare exact native attachment bytes and metadata with the retained original; test attachment failure and `.doc` rejection. Exercise documented model limits. Unsupported or unverified representations block Send; never switch models, fetch a URL body at add time, or convert DOCX to text. Synthetic transport tests prove submission only, not model comprehension. | Planned for the proposed metadata, annotation, and authenticated-page routes. Prior text/image/DOCX fixture evidence does not establish those routes. Native selected-model DOCX support remains unverified; content-aware DOCX Send stays blocked. |
+| Adaptive extraction improves demo-relevant evidence at a fixed budget (`PIPE-RESOURCE-12`). | On held-out synthetic clips, compare adaptive scene/state-change selection with uniform sampling at equal frame and model-call budgets. Use the author's recording for local extraction and review only. Measure important-transition recall and timestamp error; verify selected frames include useful before/change/after context and are not one unreadable contact sheet. Include static screens, fast cursor motion, subtle text changes, transitions, overlays, and dropped/duplicated frames. Do not send author media to a model or cloud service without separate authorization. | Planned; Integrations reports the local author-clip run in `test-results\high-fidelity-video-local-20261105-measured\evidence.json` and `quality-summary.json` (source SHA-256 `75cd9fe7a9eeb038ed50f889402f83183edbf45b03d34a2badb5c259dd961096`): 27.466633-second clip, 65 candidates, strongest overlay events near 6.783 and 10.783 seconds, 38.426-second run. Sampled Node RSS was 154,415,104 bytes; process-tree sampled working set was 259,596,288 bytes; child peak memory is unknown. In a synthetic nonzero-clock fixture, adaptive extraction found both labelled transitions at 0-second error; uniform eight-frame sampling had 0.375- and 0.125-second errors. Actual FFprobe presentation timestamps and absolute-timestamp seeking fixed a low-frame-rate end-frame failure. The author-clip before/change/after selection and held-out two-reviewer recall remain open. |
+| OCR and model observations preserve provenance and uncertainty (`PIPE-RESOURCE-12`). | Compare local OCR text, normalized boxes, and confidence with reviewer labels. Verify every generated visible-state/action claim links to source frame/OCR evidence and is labelled observed or inferred. Check that the system does not claim hidden state, invent text, or infer a click from cursor position alone. | Planned; the local author-clip OCR reads visible dashboard text, but its confidence is null. Synthetic Windows OCR matched 3 known strings exactly in `test-results\high-fidelity-validation\independent-verification.json`. The 65-candidate author-clip output includes pointer-lock overlay appearance/fade, not verified product actions. Reviewer-labelled OCR quality and model-claim checks remain open. |
+| Local audio classification identifies exact silence without dropping channels (`PIPE-RESOURCE-12`). | Use synthetic stereo fixtures with exact digital silence, near-silence, speech on either channel, music, and mixed audio. Verify channel-preserving measurements, classification thresholds, timing, and clear unknown states. | Planned; the author recording has exact digital zero in both stereo channels. The runtime returns `unclear` with activity candidates for audible material instead of claiming speech or omitting it. Other audio classes and thresholds remain unverified. |
+| Speech analysis is synchronized, accurate, and consent-bound (`PIPE-RESOURCE-12`). | Use synthetic supported-language speech with word-level references, product terms, silence, near-silence, music, overlapping speakers, and noisy speech. Verify Azure fast-transcription locale/timestamp/diarization/phrase-list options where supported, word timing against source time, transcript quality targets, and anonymous speaker IDs. Inspect outbound calls: only consented, disclosed speech intervals (or explicitly approved full extracted audio) and phrase hints may reach the configured Speech endpoint; preserve every interval's original offset; never send the video or an unselected resource. Test default-OFF and per-analysis consent, visual-only choice, no offline fallback, no replay after reopen, missing connection/region/language, timeout, service failure, explicit retry, and cancellation. | Planned |
+| The evidence artifact is reproducible and usable for authoring (`PIPE-RESOURCE-12`). | Re-run extraction with the same source hash and settings; verify stable evidence IDs, source timestamps, tool/model/API provenance, cache behavior, and no duplicate cloud call. Re-run after a source or setting change and reject stale output. Inspect storyboard playback, transcript/OCR correction, evidence inclusion/exclusion, artifact deletion, and the separate story Send/Apply flow. Confirm analysis never edits `demo.yaml` or `DemoReference.notes`. | Planned |
+| Processing stays within measured resource, privacy, and cleanup limits (`PIPE-RESOURCE-12`). | Benchmark supported durations/resolutions and derive source-byte, decoded-pixel, adaptive-frame, audio, call-count, response-size, memory, latency, and cost limits. Verify author-configured tool provenance/hash, no shell invocation or implicit PATH execution during extraction, no logs with content, cleanup after success/failure/timeout/cancel/exit, stale-result rejection, and no Azure resource changes. | Planned; the backend handoff reports 77/77 focused tests and typecheck/build passing. The final Settings tool-provider slice reports 86/86 affected tests, typecheck/build, an isolated renderer/preload/IPC/store Electron smoke, and isolated installed-pair verification passing. Evidence: `test-results\video-tools-settings-smoke-1793911254222\handoff.json`, `result.json`, and screenshots; installed-pair check: `test-results\external-video-tools-real-verification\verification.json`. The reported distribution has no decoder executables. No actual network download, app restart, cloud/model call, or release-package rebuild occurred. The GPLv3 decoder pair's exact distribution compliance remains a release review item; the app does not bundle it. Selected `gpt-6.1-sol` accepts one image and 3 MiB per prompt, so the planned request design must bound per-frame calls. Held-out review, semantic near-duplicate grouping, child peak memory, and released package behavior remain open. |
+| Story Send and editor review stay separate from enrichment and page capture (`PIPE-RESOURCE-9`, `11`, `15`). | Assert description-only M1 drafting, its bounded Markdown stream, and exact no-resource `{message, story}` context. For URL references, verify first Send starts only local reading; require review and a separate **Send with reviewed page** before the model call. Cancel, Stop, change bound inputs, retry, and reopen. Confirm no unintended request/replay, editor-local structured diffs, explicit Apply/Discard with version checks, and `draft` state. | Planned |
 | Settings has distinct global and per-project navigation (`PIPE-PROJECT-UI-3`). | Open Settings without a project and with same-name known projects. Select inactive project settings while the active project is dirty; assert no project-file read/open/save or model call. Test keyboard/focus, independent scrolling, narrow layout, toggle persistence, pending-save guards, unreadable settings, and OFF-write failure. | Planned |
 | The main Projects tree and its menu reuse guarded operations (`PIPE-PROJECT-UI-1`, `2`). | Check + create/open, normal row Open, exactly the five approved menu actions, inactive expansion, nested edition selection/create, keyboard expand/collapse, active markers, empty/error states, and no duplicate Editions list. Rename through normal edit/save; confirm only name/catalog display changes, no filesystem move or recency change. Remove retains YAML/assets/chat/settings and does not close or re-add the project. | Planned |
 | Default edition identity and legacy behavior are safe (`PIPE-PROJECT-UI-4`). | Create and reopen a project: expect Default selected, stable `defaultEditionId`, and a draft empty story. Rename it, choose another default, save/reopen with prior canvas state, and test non-default/default/last-edition deletion and cancellation. Legacy projects with zero/multiple editions remain unchanged; dangling IDs fail without rewrite. | Planned |
-| New projects use the proposed project/edition folder layout only after its ADR is accepted (`PIPE-PROJECT-UI-5`). | Create a project and inspect the canonical root, manifest, project references, edition index, and stable-ID edition folders. Rename and reorder editions; confirm their paths do not change. Inject invalid files and interrupted multi-file saves; assert recovery reports the exact state and never acknowledges a partial save. | Planned |
-| Version-1 nested-YAML projects remain compatible; storage migration is explicit (`PIPE-PROJECT-UI-5`). | Open, edit, save, and reopen version-1 projects with zero, one, and multiple editions without conversion. Separately test explicit version-1-to-version-2 migration: cancellation, source change, staged failure, interruption before/after manifest commit, recovery, and older-app open. Compare original bytes and media; assert no silent conversion or loss. | Planned |
+| New projects use the bounded project/edition folder layout (`PIPE-PROJECT-UI-5`). | Create a project and inspect the canonical root, manifest, project references, edition index, and stable-ID edition folders. Rename and reorder editions; confirm their paths do not change. Inject invalid files and interrupted multi-file saves; assert recovery reports the exact state and never acknowledges a partial save. | Verified for C6's automated scope: physical-layout tests passed 26/26, including staging and pre-manifest ENOSPC failures, unchanged source bytes, recovery, retry, and third-hash refusal. The focused Electron smoke confirmed migration Cancel preserves source bytes; Confirm preserves stories and saved OFF policy, and adds the first `defaultEditionId` only when a legacy project lacks one. Open/save does not migrate. Final package and native-shell acceptance remains tracked in the [roadmap](./milestone-roadmap.md#m1m1b-completion-plan). |
+| Version-1 nested-YAML projects remain compatible; storage migration is explicit (`PIPE-PROJECT-UI-5`). | Open, edit, save, and reopen version-1 projects with zero, one, and multiple editions without conversion. Separately test explicit version-1-to-version-2 migration: cancellation, source change, staged failure, interruption before/after manifest commit, recovery, and older-app open. Compare original bytes and media; assert no silent conversion or loss. | Partial; legacy saves remain unchanged. Migration Cancel preserves exact source bytes. Confirm preserves stories and saved OFF policy and adds `defaultEditionId` only when missing. No data migration occurs on open or save. Broader older-app and source-change cases remain unverified. |
 | Delete affects only a dedicated app-owned project folder (`PIPE-PROJECT-DELETE-1`–`3`). | Create a fresh project under a selected parent and verify the app creates a unique child folder and durable ownership record. With fake trash and filesystem-identity adapters, test exact confirmation, Cancel, missing or mismatched registry/marker tokens, path/identity swap, unknown folder entries, protected roots, junctions/symlinks, dirty/busy/runtime guards, unavailable trash, partial moves, and catalog failure. Verify a shared/legacy folder cannot be deleted until an explicit copy migration validates source and destination; cancellation/failure leaves source bytes unchanged and does not register ownership. Assert no permanent fallback, late mutation, or replay. A separately isolated Windows Recycle Bin check remains required. | Planned |
-| The version 2 folder layout commits and recovers as one project (`PIPE-PROJECT-UI-5`). | Validate manifest and edition schema versions, exact ordered ID/file agreement, added/removed editions, unknown fields, and source-version conflicts. Inject interruption after journal publication, each edition replacement, manifest replacement, and cleanup. Restart: old manifest hash must roll back; new manifest hash must roll forward; any other hash must preserve files and block writes. After interruptions on both rollback and roll-forward paths, externally change an affected `edition.yaml` to a third hash; assert recovery detects it before any mutation, preserves every live file and all staged backups, and blocks writes. Also test an unexpected staging or affected live path. Verify byte-for-byte version-1 compatibility, explicit migration cancellation/source-change/failure, successful full validation before switch, and rejection by an older reader without rewrite. | Planned |
+| The version 2 folder layout commits and recovers as one project (`PIPE-PROJECT-UI-5`). | Validate manifest and edition schema versions, exact ordered ID/file agreement, added/removed editions, unknown fields, and source-version conflicts. Inject interruption after journal publication, each edition replacement, manifest replacement, and cleanup. Restart: old manifest hash must roll back; new manifest hash must roll forward; any other hash must preserve files and block writes. After interruptions on both rollback and roll-forward paths, externally change an affected `edition.yaml` to a third hash; assert recovery detects it before any mutation, preserves every live file and all staged backups, and blocks writes. Also test an unexpected staging or affected live path. Verify byte-for-byte version-1 compatibility, explicit migration cancellation/source-change/failure, successful full validation before switch, and rejection by an older reader without rewrite. | Verified for C6's automated scope: physical-layout tests passed 26/26, including manifest-last staging, journal recovery, third-hash refusal, unchanged source bytes, and retry after staging and pre-manifest ENOSPC failures. Final package and native-shell checks remain tracked in the [roadmap](./milestone-roadmap.md#m1m1b-completion-plan). |
 | M2 reference packs are reserved for the real Pack capability (`PIPE-RESOURCE-M2-1`). | In M1/M1b, verify no fake enabled control or Pack schema/scaffolding. At M2, test adding an accepted pinned Pack through the approved Demo/Pack contract without moving Pack references or auto-sending its contents. | Planned |
 
 The following criteria remain planned for later milestones:
@@ -1459,13 +1972,14 @@ it does not scan for older projects or import OS history. Existing projects
 enter the list through normal successful create or open. The project schema
 and M1b metadata remain unchanged. This bounded local Electron change does
 not require a new ADR. The separately proposed Projects tree, row actions,
-rename, and project settings are not approved by that addition. The proposed
-physical project/edition layout changes the accepted M1 storage contract and
-requires a reviewed amendment to
-[ADR 0009](../architecture/decisions/0009-m1-project-file-layout.md) before
-implementation or migration.
+rename, and project settings are not approved by that catalog addition. The
+bounded D6 storage contract in
+[ADR 0009](../architecture/decisions/0009-m1-project-file-layout.md) was
+accepted for C1, and its C6 implementation and automated evidence are recorded
+above. The broader physical-layout architecture remains Proposed.
 
-The Resources/project extension also remains Proposed. Upgrade the schema,
+The Resources/project extension outside accepted PIPE-RESOURCE-12 remains
+Proposed. Upgrade the schema,
 main/preload boundary, renderer, and request adapters together before writing
 document records or `defaultEditionId`. Read legacy projects without modifying
 them; no source migration is implied by listing, opening, or selecting settings.
@@ -1474,18 +1988,28 @@ an explicit OFF through reopen and settings migration. Disclose the effective
 policy before the first addition in an upgraded project. Existing resources
 are not sent retrospectively. The author chose `.docx` only for Word, with
 native selected-model interpretation of the original file and no local
-DOCX parsing/extraction/conversion or parser dependencies, and selected-model
-video interpretation through a verified representation. These choices do not
-prove SDK transport, model support, or comprehension. Unsupported or unverified
-representations block the relevant content-aware Send while retaining imports.
-The author also chose dedicated app-owned project folders for folder Delete;
-the ownership registry, explicit legacy migration, and recovery still require
-review and implementation. This change authorizes no live send, deletion,
-deployment, dependency installation, or M2 implementation.
+DOCX parsing/extraction/conversion or parser dependencies. Native video input
+is not the chosen route. The high-fidelity video evidence architecture was
+accepted on 2026-11-05. Integrations reports the local backend Phase A–B handoff and decoder Settings slice complete; quality acceptance remains open, and
+the author's screen recording is approved for local testing only. No selected
+frames, extracted audio, transcript, or derived evidence is sent to a model or
+cloud service without separate authorization and the disclosed analysis flow.
+Azure Speech access does not prove a configured endpoint, region,
+permissions, quota, price, or app integration. No live call, personal-media
+upload, Azure resource change, microphone capture, or M2 implementation is
+authorized.
+The author also chose dedicated app-owned project folders for folder Delete.
+The ownership registry, explicit legacy migration, and recovery have
+implementation and automated evidence; final package and native-shell
+acceptance remain open in the
+[roadmap](./milestone-roadmap.md#m1m1b-completion-plan). This change
+authorizes no live send, deletion, deployment, dependency installation, or M2
+implementation.
 
 ## Open questions and decisions
 
-The Resources/project additions remain Proposed, as recorded in
+The Resources/project additions remain Proposed except for the accepted
+PIPE-RESOURCE-12 video architecture, as recorded in
 [ADR 0011](../architecture/decisions/0011-bounded-resource-context-and-enrichment.md).
 The author choices recorded for this proposal are URL references without
 downloads, no manual link type, paste/drop/files, editable LLM titles and
@@ -1493,31 +2017,57 @@ descriptions, automatic enrichment **ON by default** with a per-project OFF
 setting, Projects navigation/settings, nested editions, a selectable default
 edition, and confirmed Recycle Bin deletion distinct from Remove from list.
 The author further chose dedicated app-owned folders as the only folder-Delete
-target, `.docx` as the only supported Word format with native selected-model
+target and `.docx` as the only supported Word format, with native selected-model
 interpretation of original bytes rather than local parsing/extraction or
-parser dependencies, and video interpretation by the selected underlying
-model when its SDK/model representation is verified. These product choices
-do not approve the proposed architecture or prove capability. They are not
-permission to send content or delete real files during design work. The
-roadmap assigns adding accepted reference Packs
-to M2. Its [completion plan](./milestone-roadmap.md#m1m1b-completion-plan)
-keeps current closeout work separate from the proposed storage migration.
+parser dependencies. On 2026-11-05 at 11:02 Pacific Time, the author approved
+the high-fidelity, evidence-linked video architecture and Azure Speech as a
+proposed route for locally extracted audio. This accepts the design, not Azure
+integration or content transmission. Azure resource, region, identity, quota,
+pricing, and data-handling readiness remain unknown. Integrations reports the
+local backend Phase A–B handoff and decoder Settings slice complete; quality
+acceptance remains open. The author's screen recording is approved for local
+tests only. Live Azure Speech, model calls with author media, and Azure
+resource changes need separate authorization. The approved architecture
+does not authorize installation, OS changes, deletion, or deployment. The roadmap
+assigns adding accepted reference Packs to M2. Its
+[completion plan](./milestone-roadmap.md#m1m1b-completion-plan) keeps current
+closeout work separate from the proposed storage migration.
 
 Remaining implementation evidence and contract review:
 
-1. **D1 and D6 technical proposals — Lead:** Review the exact multi-edition
+1. **D1 and D6 bounded contracts — Lead:** The detailed multi-edition
    request/result and whole-batch Apply/Undo contract in ADR 0008, and the
    schema-version, journal, restart-recovery, and migration contract in ADR
-   0009. Both are Proposed and block C3/C6 until accepted.
-2. **D2 ownership implementation — Lead/Pipeline:** Review and implement the
-   ownership registry, dedicated-folder creation, explicit copy migration
-   for legacy/shared projects, identity rechecks, and recoverable Recycle Bin
-   behavior. Until then, folder Delete remains disabled for unproved targets.
-3. **D3 video evidence — Integrations:** Verify an exact original MP4/WebM
-   representation supported by the installed SDK and the selected model.
-   Do not substitute still frames, switch models, fetch a URL, or claim model
-   comprehension from transport evidence alone. If support is absent, show an
-   error and keep the import.
+   0009, were accepted for the bounded C1 scope. The wider ADRs remain
+   Proposed. C3 acceptance remains open; C6 automated acceptance is complete,
+   with final package and native-shell checks tracked in the roadmap.
+2. **D2 ownership evidence — Lead/Pipeline:** The ownership registry,
+   dedicated-folder creation, explicit copy migration for legacy/shared
+   projects, identity rechecks, and recoverable Recycle Bin behavior have
+   implementation and automated evidence. Final package and native Windows
+   Recycle Bin acceptance remain open; folder Delete stays disabled for
+   unproved targets.
+3. **D3 high-fidelity video evidence — Lead / Integrations:** Architecture
+   approved 2026-11-05 at 11:02 Pacific Time; Integrations is implementing
+   Phases A–B locally. The author's screen recording is approved for local
+   test use only. Compare adaptive event-focused frame selection with uniform
+   sampling at equal budgets.
+   Verify author-configured FFmpeg/FFprobe and a local OCR engine, then benchmark
+   timestamped state changes, visible text, Azure Speech fast transcription of
+   locally extracted audio, and selected-model visual claims on a
+   reviewer-labelled corpus. Azure Speech and image-model calls require
+   separate, exact disclosure and explicit analysis consent. Confirm
+   supported region, identity, quota, cost, data handling, language, and
+   model limits; Azure Speech access does not prove app readiness. Require
+   source-linked evidence, uncertainty labels, no unsupported click/hidden
+   state claims, and quality targets in PIPE-RESOURCE-12. Preserve the current
+   story Send and Apply boundary. Offline recognition is an alternative to
+   benchmark, not a required installation or default. The video plan does not
+   enable microphone capture or decide cloud versus offline dictation; any
+   shared speech engine needs its own proposal and approval. No live call,
+   personal-media upload, Azure resource change, or OS setting change is
+   authorized. Acceptance criteria remain Planned. M2 use remains a separate
+   future decision.
 4. **D4 native document representation — Integrations:** Independently verify
    SDK 1.0.28 native `.docx` transport and selected-model support with documented
    limits. Use synthetic exact-attachment tests for original bytes/disclosure;
