@@ -54,7 +54,7 @@ function fakeCopilot(responder?: ChatResponder): {
     },
     generateChatBatch: async (prompt: string) => {
       prompts.push(prompt);
-      return { message: "Review the proposed changes.", ...await respondBatch(prompt) as object };
+      return await respondBatch(prompt);
     }
   } as unknown as CopilotService;
   return {
@@ -290,6 +290,11 @@ test("batch chat applies A and B in one save, leaves C unchanged, and undoes the
     assert.deepEqual(copilot.prompts, [preview.prompt]);
     assert.deepEqual(candidate.editions.map(({ editionId }) => editionId), ["edition-1", "edition-2"]);
     assert.equal("projectFilePath" in candidate, false);
+    await assert.rejects(
+      () => chat.sendPreparedBatchRequest(preview.consentId),
+      /approval is missing or no longer active/
+    );
+    assert.deepEqual(copilot.prompts, [preview.prompt], "A consumed batch approval must not replay the SDK request.");
 
     failRename = true;
     await assert.rejects(
@@ -374,6 +379,7 @@ test("selected Reference context does not change batch targets or edition links"
 
     const candidate = await chat.sendPreparedBatchRequest(preview.consentId);
     assert.deepEqual(candidate.editions.map(({ editionId }) => editionId), ["edition-1", "edition-2"]);
+    assert.equal(candidate.message, "Prepared changes for 2 editions.");
     const applied = await chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId);
     assert.deepEqual(applied.snapshot.project.references, before.references);
     assert.deepEqual(
@@ -429,6 +435,7 @@ test("one target with a selected Reference uses one atomic batch Apply and Undo"
     };
     const candidate = await chat.sendPreparedBatchRequest(preview.consentId);
     assert.deepEqual(candidate.editions.map(({ editionId }) => editionId), ["edition-1"]);
+    assert.equal(candidate.message, "Prepared changes for 1 edition.");
     assert.deepEqual(await readFile(setup.projectFile), originalYaml,
       "A one-target Reference response must not change the saved project before Apply.");
 
@@ -512,6 +519,87 @@ test("batch requests reject malformed, duplicate, missing, and stale stable targ
     );
     assert.deepEqual(copilot.prompts, []);
     assert.deepEqual(setup.store.getSavedProject().editions.map(({ id }) => id), ["edition-1"]);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("batch Apply rejects a proposal after an external project write", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    addSecondEdition(project);
+    const saved = await setup.store.save(project, setup.version);
+    const copilot = fakeCopilot();
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const preview = await chat.prepareBatchRequest(
+      "Change both editions.",
+      ["edition-1", "edition-2"],
+      "model-1",
+      saved.version
+    );
+    const candidate = await chat.sendPreparedBatchRequest(preview.consentId);
+
+    const externalEdit = setup.store.getSavedProject();
+    externalEdit.name = "External edit after batch review.";
+    await setup.store.save(externalEdit, saved.version);
+    const externallySavedYaml = await readFile(setup.projectFile);
+
+    await assert.rejects(
+      () => chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId),
+      (error: unknown) => error instanceof ExternalProjectEditError
+    );
+    assert.deepEqual(await readFile(setup.projectFile), externallySavedYaml,
+      "A stale batch Apply must preserve the newer project revision.");
+    assert.equal(copilot.prompts.length, 1);
+    await assert.rejects(
+      () => chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId),
+      /no longer active/
+    );
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("batch Undo refuses to overwrite a later project write", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    addSecondEdition(project);
+    const saved = await setup.store.save(project, setup.version);
+    const copilot = fakeCopilot();
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const saveProject = setup.store.save.bind(setup.store);
+    let saveCalls = 0;
+    setup.store.save = async (value, expectedVersion) => {
+      saveCalls += 1;
+      return saveProject(value, expectedVersion);
+    };
+    const preview = await chat.prepareBatchRequest(
+      "Change both editions.",
+      ["edition-1", "edition-2"],
+      "model-1",
+      saved.version
+    );
+    const candidate = await chat.sendPreparedBatchRequest(preview.consentId);
+    const applied = await chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId);
+
+    const externalEdit = setup.store.getSavedProject();
+    externalEdit.name = "External edit after batch Apply.";
+    await setup.store.save(externalEdit, applied.snapshot.version);
+    const externallySavedYaml = await readFile(setup.projectFile);
+    const savesBeforeUndo = saveCalls;
+
+    await assert.rejects(
+      () => chat.undoBatchChange(applied.undoId),
+      /Batch Undo is no longer available because the saved project changed/
+    );
+    assert.equal(saveCalls, savesBeforeUndo, "Stale Undo must not save over a newer project revision.");
+    assert.deepEqual(await readFile(setup.projectFile), externallySavedYaml);
+    const finalProject = parseProjectYaml(await readFile(setup.projectFile, "utf8"));
+    assert.equal(finalProject.name, "External edit after batch Apply.");
+    assert.equal(finalProject.editions[0]?.story.cues[0]?.narration, "Revised edition-1.");
+    assert.equal(finalProject.editions[1]?.story.cues[0]?.narration, "Revised edition-2.");
   } finally {
     await setup.testDirectory.cleanup();
   }

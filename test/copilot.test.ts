@@ -135,7 +135,7 @@ class FakeClient implements DraftClient {
           return { message: "Review the proposed changes.", ...(this.chatResponse as object ?? { story: generatedStory, a2uiMessages: [] }) };
         }
         if (schema === generatedChatBatchResponseSchema) {
-          return { message: "Review the proposed changes.", ...(this.chatResponse as object ?? { editions: [] }) };
+          return this.chatResponse ?? { editions: [] };
         }
         return generatedStory;
       },
@@ -383,7 +383,7 @@ test("session settings isolate generation to one description and a fixed schema"
         try {
           assert.equal((await service.check()).ready, true);
           const response = await service.generateChatBatch(prompt, "model-live");
-          assert.deepEqual(response, { message: "Review the proposed changes.", editions: [{ editionId: "edition-a", story }] });
+          assert.deepEqual(response, { editions: [{ editionId: "edition-a", story }] });
           assert.equal(fake.prompt, prompt);
           assert.equal(fake.schema, generatedChatBatchResponseSchema);
 
@@ -436,6 +436,13 @@ test("session settings isolate generation to one description and a fixed schema"
               { editionId: "edition-b", story: generatedStory }
             ],
             extra: true
+          },
+          {
+            editions: [
+              { editionId: "edition-a", story: generatedStory },
+              { editionId: "edition-b", story: generatedStory }
+            ],
+            message: "An unauthorized model summary."
           }
         ];
         try {

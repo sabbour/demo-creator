@@ -300,7 +300,7 @@ test("native DOCX chat sends exact opaque blobs only on the verified available m
     const document = batch.references[0]!;
     f.respond(async (prompt) => {
       const request = JSON.parse(prompt) as { editions: Array<{ editionId: string; story: { cues: Array<Record<string, unknown>> } }> };
-      return { message: "Review the document-based proposal.", editions: request.editions.map((item) => ({
+      return { editions: request.editions.map((item) => ({
         editionId: item.editionId,
         story: { cues: item.story.cues.map((cue) => ({ ...cue, narration: "Synthetic document answer",
           componentRef: cue.componentRef ?? null,
@@ -414,7 +414,7 @@ test("image chat uses exact blobs, exposes their digest, and refuses changed byt
     const saved = await f.store.save(project, f.snapshot.version);
     f.respond(async (prompt) => {
       const request = JSON.parse(prompt) as { editions: Array<{ editionId: string; story: { cues: Array<Record<string, unknown>> } }> };
-      return { message: "Review the image-based proposal.", editions: request.editions.map((item) => ({
+      return { editions: request.editions.map((item) => ({
         editionId: item.editionId,
         story: { cues: item.story.cues.map((cue) => ({ ...cue, narration: "Changed from exact image content.",
           componentRef: cue.componentRef ?? null,
@@ -458,7 +458,7 @@ test("annotated chat blocks unreviewed content, sends only reviewed PNG bytes, a
     saved = await f.store.save(project, saved.version);
     f.respond(async (prompt) => {
       const request = JSON.parse(prompt) as { editions: Array<{ editionId: string; story: { cues: Array<Record<string, unknown>> } }> };
-      return { message: "Review the redacted-image proposal.", editions: request.editions.map((item) => ({
+      return { editions: request.editions.map((item) => ({
         editionId: item.editionId, story: { cues: item.story.cues.map((cue) => ({ ...cue, narration: "Changed from the reviewed image.",
           componentRef: cue.componentRef ?? null,
           actions: (cue.actions as Array<Record<string, unknown>>).map((action) => ({ ...action, target: action.target ?? null })) })) }

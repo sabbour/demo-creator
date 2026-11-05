@@ -182,7 +182,7 @@ test("stream timeout aborts, unsubscribes and returns a plain terminal error", a
   } finally { await context.copilot.stop(); await context.directory.cleanup(); }
 });
 
-test("batch chat streams the same bounded message with explicit stable targets", async () => {
+test("batch chat accepts editions-only results and streams an app-owned summary", async () => {
   const context = await setup();
   try {
     const project = context.store.getSavedProject();
@@ -190,13 +190,19 @@ test("batch chat streams the same bounded message with explicit stable targets",
     const saved = await context.store.save(project, context.saved.snapshot.version);
     const sending = context.chat.sendBatchMessage("Simplify both.", ["edition-1", "edition-2"], "gpt-6.1-sol", saved.version);
     await context.client.started.promise;
-    context.client.listener?.('{"message":"Updated **both** editions."');
-    context.client.result.resolve({ message: "Updated **both** editions.", editions: [
+    assert.notEqual(context.client.config?.streaming, true);
+    assert.equal(context.client.listener, undefined);
+    context.client.result.resolve({ editions: [
       { editionId: "edition-1", story: generatedStory }, { editionId: "edition-2", story: generatedStory }
     ] });
     const result = await sending;
-    assert.equal(result.candidate.message, "Updated **both** editions.");
-    assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "complete"]);
+    assert.equal(result.candidate.message, "Prepared changes for 2 editions.");
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "complete"]);
+    const completion = context.events.at(-1);
+    assert.equal(completion?.type, "complete");
+    if (completion?.type === "complete") {
+      assert.equal(completion.message, result.candidate.message);
+    }
     assert.ok(context.events.every((event) => event.editionIds.join() === "edition-1,edition-2"));
     assert.equal(context.client.prompts.length, 1);
     assert.deepEqual(Object.keys(JSON.parse(context.client.prompts[0]!)).sort(), ["editions", "message"]);

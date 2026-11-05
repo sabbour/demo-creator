@@ -162,7 +162,6 @@ class ElectronSmokeDraftClient implements DraftClient {
             assert.equal(payload.references.length, 1);
           }
           return {
-            message: "Review the proposed changes.",
             editions: payload.editions.map(({ editionId, story: sourceStory }) => {
               const story = validateStory(sourceStory);
               const firstCue = story.cues[0];
@@ -301,44 +300,59 @@ export async function runElectronSmoke(
   await captureSmokeScreenshot(window, "m1b-copilot-checking.png");
   await waitFor(
     window,
-    'document.querySelector(".welcome .recent-projects-status") && ' +
-      '!document.querySelector(".recent-projects-status").textContent.includes("Loading")',
+    '(() => { const list = document.querySelector(".sidebar-project-list"); ' +
+      'return list && (list.querySelectorAll(".recent-project-tree").length === 3 || ' +
+      '[...list.querySelectorAll(".sidebar-empty")].some((item) => !item.textContent?.includes("Loading"))); })()',
     "recent-project startup list"
   );
   const recentStartup = await evaluate(window, `return {
     projectLabel: document.querySelector("#project-label")?.textContent,
-    status: document.querySelector(".recent-projects-status")?.textContent,
-    rows: [...document.querySelectorAll(".recent-project-row")].map((row) => ({
-      name: row.querySelector(".recent-project-name")?.textContent,
-      path: row.querySelector(".recent-project-path")?.textContent,
-      openLabel: row.querySelector(".recent-project-open")?.getAttribute("aria-label"),
-      removeLabel: row.querySelector(".recent-project-remove")?.getAttribute("aria-label")
+    loadingOrError: [...document.querySelectorAll(".sidebar-project-list .sidebar-empty")]
+      .map((item) => item.textContent?.trim()),
+    rows: [...document.querySelectorAll(".sidebar-project-list .recent-project-tree")].map((row) => ({
+      name: row.querySelector(".nav-label")?.textContent,
+      path: row.getAttribute("data-project-path"),
+      openLabel: row.querySelector('[aria-label^="Open "]')?.getAttribute("aria-label"),
+      openPath: row.querySelector('[aria-label^="Open "]')?.getAttribute("aria-description"),
+      actionsLabel: row.querySelector('[aria-label^="Actions for "]')?.getAttribute("aria-label")
     }))
   };`);
   assert.deepEqual(recentStartup, {
     projectLabel: "No project open",
-    status: "",
+    loadingOrError: [],
     rows: [
       {
         name: "Unavailable project",
         path: recentProjectPaths.missing,
         openLabel: "Open Unavailable project",
-        removeLabel: "Remove Unavailable project from recent projects"
+        openPath: recentProjectPaths.missing,
+        actionsLabel: "Actions for Unavailable project"
       },
       {
         name: "Recent A",
         path: recentProjectPaths.first,
         openLabel: "Open Recent A",
-        removeLabel: "Remove Recent A from recent projects"
+        openPath: recentProjectPaths.first,
+        actionsLabel: "Actions for Recent A"
       },
       {
         name: "Recent B",
         path: recentProjectPaths.second,
         openLabel: "Open Recent B",
-        removeLabel: "Remove Recent B from recent projects"
+        openPath: recentProjectPaths.second,
+        actionsLabel: "Actions for Recent B"
       }
     ]
   }, "Startup must list saved names and full paths in persisted order without opening a project.");
+  await evaluate(window, `document.querySelector('[aria-label="Actions for Recent A"]')?.click(); return true;`);
+  assert.deepEqual(await evaluate(window, `const row = [...document.querySelectorAll(".sidebar-project-list .recent-project-tree")]
+    .find((item) => item.querySelector(".nav-label")?.textContent === "Recent A");
+  const menu = row?.querySelector('[role="menu"]');
+  const remove = menu?.querySelector('[role="menuitem"]');
+  return { visible: !!menu && !menu.hidden, label: remove?.textContent?.trim(), role: remove?.getAttribute("role") };`),
+  { visible: true, label: "Remove from list", role: "menuitem" },
+  "Recent project actions must expose the accessible Remove from list menu item.");
+  await evaluate(window, `document.querySelector('[aria-label="Actions for Recent A"]')?.click(); return true;`);
   assert.deepEqual(await evaluate(window, "return window.demoCreator.getRecentProjects();"), {
     entries: [
       { name: "Unavailable project", projectFilePath: recentProjectPaths.missing },

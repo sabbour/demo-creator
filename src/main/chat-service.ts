@@ -432,12 +432,10 @@ export class ChatService {
           const beforeSend = this.projectStore.getOpenProjectContext();
           assertBatchRequestCurrent(request, beforeSend, this.copilot.isModelAvailable(request.modelId));
           await this.assertResourceBytesCurrent(request, beforeSend);
-        },
-        stream.delta
+        }
       );
-      const { message: assistantMessage, ...generatedBatch } = generated;
       const result = validateChatBatchResult(
-        generatedBatch,
+        generated,
         request.editions.map(({ editionId }) => editionId)
       );
       if (this.abandonedRequestId === request.requestId) {
@@ -481,7 +479,7 @@ export class ChatService {
         };
       });
       const record: BatchCandidateRecord = {
-        message: assistantMessage,
+        message: `Prepared changes for ${request.editions.length} ${request.editions.length === 1 ? "edition" : "editions"}.`,
         candidateId: randomUUID(),
         applyApprovalId: randomUUID(),
         requestId: request.requestId,

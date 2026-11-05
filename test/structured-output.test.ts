@@ -33,6 +33,9 @@ test("every SDK response schema has typed nodes and closed objects with all prop
   const emitted = generatedChatResponseSchema.toJSONSchema() as JsonSchema;
   const properties = emitted.properties as Record<string, JsonSchema>;
   assert.deepEqual(Object.keys(properties).sort(), ["a2uiMessages", "message", "story"]);
+  const batchProperties = generatedChatBatchResponseSchema.toJSONSchema().properties as Record<string, JsonSchema>;
+  assert.deepEqual(Object.keys(batchProperties), ["editions"]);
+  assert.equal(generatedChatBatchResponseSchema.safeParse({ editions: [], message: "extra" }).success, false);
   assert.equal((properties.a2uiMessages!.items as JsonSchema).type, "string");
   properties.a2uiMessages!.items = {};
   assert.throws(() => assertStrictSchema(emitted), /response.a2uiMessages.items must have type or anyOf/);
