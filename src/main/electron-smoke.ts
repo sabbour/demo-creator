@@ -1132,8 +1132,8 @@ export async function runElectronSmoke(
     folderColor: getComputedStyle(document.querySelector("#project-nav-group .project-folder-icon")).color,
     folderFill: getComputedStyle(document.querySelector("#project-nav-group .project-folder-icon svg")).fill,
     folderStroke: getComputedStyle(document.querySelector("#project-nav-group .project-folder-icon svg")).stroke,
-    projectHeadingSize: parseFloat(getComputedStyle(document.querySelector("#sidebar .sidebar-header h2")).fontSize),
-    projectHeadingWeight: getComputedStyle(document.querySelector("#sidebar .sidebar-header h2")).fontWeight,
+    projectHeadingSize: parseFloat(getComputedStyle(document.querySelector("#toggle-projects-section")).fontSize),
+    projectHeadingWeight: getComputedStyle(document.querySelector("#toggle-projects-section")).fontWeight,
     projectNameSize: parseFloat(getComputedStyle(document.querySelector("#project-nav-group .project-nav-heading .fui-Text.project-nav-title")).fontSize),
     editionsHeadingSize: parseFloat(getComputedStyle(document.querySelector(".project-editions-heading")).fontSize),
     editionsHeadingWeight: getComputedStyle(document.querySelector(".project-editions-heading")).fontWeight,
@@ -1156,10 +1156,12 @@ export async function runElectronSmoke(
     "The project folder must keep its Fluent fill.");
   assert.equal(projectNavigation.folderStroke, "none",
     "Navigation icons must not receive an extra stroke.");
-  assert.equal(projectNavigation.projectHeadingSize, projectNavigation.projectNameSize,
-    "The compact Projects heading and project name must use the same body size.");
-  assert.equal(projectNavigation.projectHeadingWeight, "600",
-    "Section headings must use semibold text.");
+  assert.equal(projectNavigation.projectHeadingSize, projectNavigation.editionsHeadingSize,
+    "Projects and Editions section controls must use the same text size.");
+  assert.equal(projectNavigation.projectHeadingWeight, "400",
+    "The Projects section control must use regular text.");
+  assert.ok(projectNavigation.projectHeadingSize < projectNavigation.projectNameSize,
+    "The Projects section control must be smaller than the project name.");
   assert.ok(projectNavigation.editionsHeadingSize < projectNavigation.editionNameSize,
     "The Editions heading must be smaller than edition names.");
   assert.equal(projectNavigation.editionsHeadingWeight, "400",

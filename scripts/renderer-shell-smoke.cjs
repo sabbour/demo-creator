@@ -40,6 +40,17 @@ async function verify() {
   const scenario = process.env.RENDERER_SHELL_SCENARIO ?? "shell";
   assert.ok(run.startsWith(path.join(root, "test", "artifacts") + path.sep));
   app.setPath("userData", path.join(run, "profile"));
+  const safeProcessTypes = new Set(["Browser", "GPU", "Utility", "Zygote", "Sandbox helper", "GPU helper",
+    "Renderer", "Plugin", "Network Service", "Audio Service", "Video Capture", "Storage Service", "Service Worker", "Unknown"]);
+  const safeProcessReasons = new Set(["clean-exit", "abnormal-exit", "killed", "crashed", "oom", "launch-failed", "integrity-failure"]);
+  const processExitSummary = (type, details) => ({
+    type: safeProcessTypes.has(type) ? type : "Unknown",
+    reason: safeProcessReasons.has(details.reason) ? details.reason : "unknown",
+    exitCode: Number.isSafeInteger(details.exitCode) ? details.exitCode : null
+  });
+  app.on("child-process-gone", (_event, details) => {
+    console.error("child-process-gone", processExitSummary(details.type, details));
+  });
   const project = {
     schemaVersion: 1, id: "layout-fixture", name: "Product launch",
     description: "An isolated renderer fixture.",
@@ -349,6 +360,9 @@ async function verify() {
   window.webContents.on("console-message", (event) => {
     if (event.level === "error") errors.push(event.message);
   });
+  window.webContents.on("render-process-gone", (_event, details) => {
+    console.error("render-process-gone", processExitSummary("Renderer", details));
+  });
   const evaluate = (source) => window.webContents.executeJavaScript(`(() => { ${source} })()`);
   const wait = async (source) => {
     for (let attempt = 0; attempt < 100; attempt++) {
@@ -375,7 +389,23 @@ async function verify() {
   };
   const capture = async (name) => {
     await new Promise((resolve) => setTimeout(resolve, 100));
-    await fs.writeFile(path.join(run, `${name}.png`), (await window.webContents.capturePage()).toPNG());
+    let image;
+    try {
+      image = await window.webContents.capturePage();
+    } catch (error) {
+      let state = { visible: null, minimized: null, focused: null, contentBounds: null };
+      try {
+        state = {
+          visible: window.isVisible(),
+          minimized: window.isMinimized(),
+          focused: window.isFocused(),
+          contentBounds: window.getContentBounds()
+        };
+      } catch {}
+      console.error("capturePage rejected", { capture: name, ...state });
+      throw error;
+    }
+    await fs.writeFile(path.join(run, `${name}.png`), image.toPNG());
   };
   const captureComposer = async (name) => {
     await new Promise((resolve) => setTimeout(resolve, 120));
