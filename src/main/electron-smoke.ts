@@ -1413,22 +1413,9 @@ export async function runElectronSmoke(
   ]);
   await clickDocumentMenuAction(window, "Cue 1 actions", "Move down");
   await clickDocumentMenuAction(window, "Action 1 actions", "Move down");
-  await evaluate(window, `
-    const secondAction = document.querySelectorAll(".cue-card")[0]
-      ?.querySelectorAll(".action-row")[1]
-      ?.querySelector("button.text-button");
-    if (!secondAction) throw new Error("The second action remove control is missing.");
-    secondAction.click();
-    return true;
-  `);
+  await clickDocumentMenuAction(window, "Action 2 actions", "Remove action");
   await waitFor(window, 'document.querySelectorAll(".action-row").length === 1', "action removal");
-  await evaluate(window, `
-    const secondCue = document.querySelectorAll(".cue-card")[1]
-      ?.querySelector(".cue-heading button.text-button");
-    if (!secondCue) throw new Error("The second cue remove control is missing.");
-    secondCue.click();
-    return true;
-  `);
+  await clickDocumentMenuAction(window, "Cue 2 actions", "Remove cue");
   await waitFor(window, 'document.querySelectorAll(".cue-card").length === 1', "cue removal");
   await save(window);
   const editedStory = findEdition(await readProject(projectFile), firstAddedEditionName).story;
