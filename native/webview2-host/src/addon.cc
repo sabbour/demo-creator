@@ -1,0 +1,1216 @@
+#include <napi.h>
+#include <windows.h>
+#include <wrl.h>
+#include <ole2.h>
+#include <cstdio>
+#include <cstring>
+#include <cmath>
+#include <memory>
+#include <optional>
+#include <string>
+#include "WebView2.h"
+#include "WebView2EnvironmentOptions.h"
+
+using Microsoft::WRL::Callback;
+using Microsoft::WRL::ComPtr;
+using Microsoft::WRL::Make;
+
+namespace {
+
+constexpr size_t kMaxFixtureBytes = 256 * 1024;
+constexpr size_t kMaxCaptureBytes = 8 * 1024 * 1024;
+const wchar_t kHostClass[] = L"DemoCreatorReferenceBrowserHost";
+
+struct CaptureViewportMetrics {
+  int expectedWidth;
+  int expectedHeight;
+  int pngWidth;
+  int pngHeight;
+  std::optional<double> scaleFactor;
+  std::optional<UINT> captureDpi;
+  std::optional<double> rasterizationScale;
+  std::optional<HRESULT> rasterizationScaleHresult;
+  std::optional<int> controllerWidth;
+  std::optional<int> controllerHeight;
+  std::optional<HRESULT> controllerBoundsHresult;
+};
+
+std::wstring ToWide(const std::string& value) {
+  if (value.empty()) return L"";
+  const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                                        static_cast<int>(value.size()), nullptr, 0);
+  if (count <= 0) return L"";
+  std::wstring result(static_cast<size_t>(count), L'\0');
+  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
+                      static_cast<int>(value.size()), result.data(), count);
+  return result;
+}
+
+std::string ToUtf8(LPCWSTR value) {
+  if (!value) return "";
+  const int count = WideCharToMultiByte(CP_UTF8, 0, value, -1, nullptr, 0, nullptr, nullptr);
+  if (count <= 1) return "";
+  std::string result(static_cast<size_t>(count), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, value, -1, result.data(), count, nullptr, nullptr);
+  result.resize(static_cast<size_t>(count - 1));
+  return result;
+}
+
+bool EnsureHostClass() {
+  static bool registered = false;
+  if (registered) return true;
+  WNDCLASSEXW windowClass{};
+  windowClass.cbSize = sizeof(windowClass);
+  windowClass.lpfnWndProc = DefWindowProcW;
+  windowClass.hInstance = GetModuleHandleW(nullptr);
+  windowClass.lpszClassName = kHostClass;
+  windowClass.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+  if (!RegisterClassExW(&windowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    return false;
+  }
+  registered = true;
+  return true;
+}
+
+struct Pending {
+  explicit Pending(Napi::Env env) : deferred(Napi::Promise::Deferred::New(env)) {}
+  Napi::Promise::Deferred deferred;
+  bool settled = false;
+};
+
+using PendingPtr = std::shared_ptr<Pending>;
+
+template <typename F>
+void InJs(Napi::Env env, F&& action) {
+  Napi::HandleScope scope(env);
+  Napi::AsyncContext context(env, "reference-browser-host");
+  Napi::CallbackScope callbackScope(env, context);
+  action();
+}
+
+void Resolve(const PendingPtr& pending, Napi::Value value) {
+  if (!pending || pending->settled) return;
+  pending->settled = true;
+  pending->deferred.Resolve(value);
+}
+
+void Reject(const PendingPtr& pending, const char* message) {
+  if (!pending || pending->settled) return;
+  pending->settled = true;
+  Napi::Env env = pending->deferred.Env();
+  pending->deferred.Reject(Napi::Error::New(env, message).Value());
+}
+
+void RejectInJs(const PendingPtr& pending, const char* message) {
+  if (!pending) return;
+  InJs(pending->deferred.Env(), [&] { Reject(pending, message); });
+}
+
+std::string HresultText(HRESULT result) {
+  char text[11]{};
+  std::snprintf(text, sizeof(text), "0x%08lX",
+                static_cast<unsigned long>(static_cast<uint32_t>(result)));
+  return text;
+}
+
+std::string NativeFailureMessage(const char* phase, const char* step, HRESULT result,
+                                 int webErrorStatus, int httpStatus) {
+  std::string message = std::string("WebView2 phase=") + phase + " step=" + step +
+                        " hresult=" + HresultText(result);
+  if (webErrorStatus >= 0) message += " webErrorStatus=" + std::to_string(webErrorStatus);
+  if (httpStatus >= 0) message += " httpStatus=" + std::to_string(httpStatus);
+  return message;
+}
+
+std::string UriScheme(LPCWSTR uri) {
+  if (!uri) return "";
+  size_t length = 0;
+  while (length < 16 && uri[length] && uri[length] != L':') ++length;
+  if (length == 0 || length == 16 || uri[length] != L':') return "";
+  std::string scheme;
+  scheme.reserve(length);
+  for (size_t index = 0; index < length; ++index) {
+    const wchar_t value = uri[index];
+    if (!((value >= L'A' && value <= L'Z') || (value >= L'a' && value <= L'z') ||
+          (index > 0 && value >= L'0' && value <= L'9') ||
+          (index > 0 && (value == L'+' || value == L'.' || value == L'-')))) {
+      return "";
+    }
+    scheme.push_back(static_cast<char>(value >= L'A' && value <= L'Z'
+        ? value - L'A' + L'a' : value));
+  }
+  return scheme;
+}
+
+std::string DataMimePrefix(LPCWSTR uri) {
+  if (UriScheme(uri) != "data") return "";
+  const wchar_t* metadata = uri + 5;
+  size_t length = 0;
+  while (length < 256 && metadata[length] && metadata[length] != L',') ++length;
+  if (length == 256 || metadata[length] != L',') return "";
+  size_t mimeLength = 0;
+  while (mimeLength < length && metadata[mimeLength] != L';') ++mimeLength;
+  if (mimeLength == 0 || mimeLength > 64) return "";
+  size_t slashCount = 0;
+  std::string mime;
+  mime.reserve(mimeLength);
+  for (size_t index = 0; index < mimeLength; ++index) {
+    const wchar_t value = metadata[index];
+    if (value == L'/') {
+      if (index == 0 || index + 1 == mimeLength || ++slashCount > 1) return "";
+    } else if (!((value >= L'A' && value <= L'Z') || (value >= L'a' && value <= L'z') ||
+                 (value >= L'0' && value <= L'9') ||
+                 value == L'!' || value == L'#' || value == L'$' || value == L'&' ||
+                 value == L'^' || value == L'_' || value == L'.' || value == L'+' ||
+                 value == L'-')) {
+      return "";
+    }
+    mime.push_back(static_cast<char>(value >= L'A' && value <= L'Z'
+        ? value - L'A' + L'a' : value));
+  }
+  return slashCount == 1 ? mime : "";
+}
+
+bool IsPng(const uint8_t* data, size_t length, uint32_t* width, uint32_t* height) {
+  static const uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
+  if (!data || length < 24 || memcmp(data, signature, sizeof(signature)) != 0 ||
+      memcmp(data + 12, "IHDR", 4) != 0) {
+    return false;
+  }
+  *width = (static_cast<uint32_t>(data[16]) << 24) |
+           (static_cast<uint32_t>(data[17]) << 16) |
+           (static_cast<uint32_t>(data[18]) << 8) | data[19];
+  *height = (static_cast<uint32_t>(data[20]) << 24) |
+            (static_cast<uint32_t>(data[21]) << 16) |
+            (static_cast<uint32_t>(data[22]) << 8) | data[23];
+  return *width > 0 && *height > 0 && *width <= 32768 && *height <= 32768;
+}
+
+class ProcessWaitWorker final : public Napi::AsyncWorker {
+ public:
+  ProcessWaitWorker(Napi::Env env, HANDLE process, DWORD timeout, PendingPtr pending)
+      : Napi::AsyncWorker(env), process_(process), timeout_(timeout), pending_(std::move(pending)) {}
+
+  ~ProcessWaitWorker() override {
+    if (process_) CloseHandle(process_);
+  }
+
+  void Execute() override {
+    exited_ = WaitForSingleObject(process_, timeout_) == WAIT_OBJECT_0;
+  }
+
+  void OnOK() override {
+    Resolve(pending_, Napi::Boolean::New(Env(), exited_));
+  }
+
+  void OnError(const Napi::Error&) override {
+    Resolve(pending_, Napi::Boolean::New(Env(), false));
+  }
+
+ private:
+  HANDLE process_ = nullptr;
+  DWORD timeout_ = 0;
+  bool exited_ = false;
+  PendingPtr pending_;
+};
+
+}  // namespace
+
+class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
+ public:
+  static Napi::Object Init(Napi::Env env, Napi::Object exports) {
+    const auto constructor = DefineClass(env, "WebView2Host", {
+      InstanceMethod("init", &WebView2Host::InitWebView),
+      InstanceMethod("loadFixture", &WebView2Host::LoadFixture),
+      InstanceMethod("setBounds", &WebView2Host::SetBounds),
+      InstanceMethod("setVisible", &WebView2Host::SetVisible),
+      InstanceMethod("focus", &WebView2Host::Focus),
+      InstanceMethod("releaseFocus", &WebView2Host::ReleaseFocus),
+      InstanceMethod("captureLocal", &WebView2Host::CaptureLocal),
+      InstanceMethod("reportCaptureViewportMismatch", &WebView2Host::ReportCaptureViewportMismatch),
+      InstanceMethod("state", &WebView2Host::State),
+      InstanceMethod("onTabOut", &WebView2Host::OnTabOut),
+      InstanceMethod("onProcessFailure", &WebView2Host::OnProcessFailure),
+      InstanceMethod("onDiagnostic", &WebView2Host::OnDiagnostic),
+      InstanceMethod("close", &WebView2Host::Close),
+      InstanceMethod("waitForProcessExit", &WebView2Host::WaitForProcessExit)
+    });
+    exports.Set("WebView2Host", constructor);
+    exports.Set("runtimeVersion", Napi::Function::New(env, RuntimeVersion));
+    return exports;
+  }
+
+  explicit WebView2Host(const Napi::CallbackInfo& info) : Napi::ObjectWrap<WebView2Host>(info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 2 || !info[0].IsBuffer() || !info[1].IsString()) {
+      Napi::TypeError::New(env, "Expected the native window handle and owned profile path.")
+          .ThrowAsJavaScriptException();
+      return;
+    }
+    const auto handle = info[0].As<Napi::Buffer<uint8_t>>();
+    if (handle.Length() < sizeof(HWND)) {
+      Napi::TypeError::New(env, "The native window handle is invalid.").ThrowAsJavaScriptException();
+      return;
+    }
+    parent_ = *reinterpret_cast<HWND*>(handle.Data());
+    userDataFolder_ = ToWide(info[1].As<Napi::String>().Utf8Value());
+    if (!parent_ || userDataFolder_.empty()) {
+      Napi::TypeError::New(env, "The native window handle or owned profile path is invalid.")
+          .ThrowAsJavaScriptException();
+    }
+  }
+
+  ~WebView2Host() override {
+    CloseNative();
+    MaybeUninitializeCom();
+  }
+
+ private:
+  void EmitDiagnostic(const char* phase, const char* step, std::optional<HRESULT> result,
+                      const std::string& uriScheme = "", const std::string& mimePrefix = "",
+                      int webErrorStatus = -1, int httpStatus = -1,
+                      const CaptureViewportMetrics* viewport = nullptr) {
+    if (!diagnostic_) return;
+    Napi::Env env = diagnostic_.Env();
+    InJs(env, [&] {
+      Napi::Object event = Napi::Object::New(env);
+      event.Set("phase", Napi::String::New(env, phase));
+      event.Set("step", Napi::String::New(env, step));
+      event.Set("hresult", result
+          ? Napi::Value(Napi::String::New(env, HresultText(*result)))
+          : Napi::Value(env.Null()));
+      event.Set("cancelledUriScheme", uriScheme.empty()
+          ? Napi::Value(env.Null()) : Napi::Value(Napi::String::New(env, uriScheme)));
+      event.Set("mimePrefix", mimePrefix.empty()
+          ? Napi::Value(env.Null()) : Napi::Value(Napi::String::New(env, mimePrefix)));
+      event.Set("webErrorStatus", webErrorStatus < 0
+          ? Napi::Value(env.Null()) : Napi::Value(Napi::Number::New(env, webErrorStatus)));
+      event.Set("httpStatus", httpStatus < 0
+          ? Napi::Value(env.Null()) : Napi::Value(Napi::Number::New(env, httpStatus)));
+      if (viewport) {
+        event.Set("expectedWidth", Napi::Number::New(env, viewport->expectedWidth));
+        event.Set("expectedHeight", Napi::Number::New(env, viewport->expectedHeight));
+        event.Set("pngWidth", Napi::Number::New(env, viewport->pngWidth));
+        event.Set("pngHeight", Napi::Number::New(env, viewport->pngHeight));
+        event.Set("scaleFactor", viewport->scaleFactor
+            ? Napi::Value(Napi::Number::New(env, *viewport->scaleFactor))
+            : Napi::Value(env.Null()));
+        event.Set("captureDpi", viewport->captureDpi
+            ? Napi::Value(Napi::Number::New(env, *viewport->captureDpi))
+            : Napi::Value(env.Null()));
+        event.Set("rasterizationScale", viewport->rasterizationScale
+            ? Napi::Value(Napi::Number::New(env, *viewport->rasterizationScale))
+            : Napi::Value(env.Null()));
+        event.Set("rasterizationScaleHresult", viewport->rasterizationScaleHresult
+            ? Napi::Value(Napi::String::New(env, HresultText(*viewport->rasterizationScaleHresult)))
+            : Napi::Value(env.Null()));
+        event.Set("controllerWidth", viewport->controllerWidth
+            ? Napi::Value(Napi::Number::New(env, *viewport->controllerWidth))
+            : Napi::Value(env.Null()));
+        event.Set("controllerHeight", viewport->controllerHeight
+            ? Napi::Value(Napi::Number::New(env, *viewport->controllerHeight))
+            : Napi::Value(env.Null()));
+        event.Set("controllerBoundsHresult", viewport->controllerBoundsHresult
+            ? Napi::Value(Napi::String::New(env, HresultText(*viewport->controllerBoundsHresult)))
+            : Napi::Value(env.Null()));
+      }
+      diagnostic_.Call({event});
+    });
+  }
+
+  void RejectNative(const PendingPtr& pending, const char* phase, const char* step,
+                    HRESULT result, int webErrorStatus = -1, int httpStatus = -1) {
+    EmitDiagnostic(phase, step, result, "", "", webErrorStatus, httpStatus);
+    const std::string message =
+        NativeFailureMessage(phase, step, result, webErrorStatus, httpStatus);
+    RejectInJs(pending, message.c_str());
+  }
+
+  Napi::Value ThrowNative(Napi::Env env, const char* phase, const char* step, HRESULT result) {
+    EmitDiagnostic(phase, step, result);
+    Napi::Error::New(env, NativeFailureMessage(phase, step, result, -1, -1))
+        .ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+
+  HRESULT FailAt(const char* step, HRESULT result) {
+    if (FAILED(result)) failureStep_ = step;
+    return result;
+  }
+
+  static Napi::Value RuntimeVersion(const Napi::CallbackInfo& info) {
+    LPWSTR version = nullptr;
+    const HRESULT result = GetAvailableCoreWebView2BrowserVersionString(nullptr, &version);
+    if (FAILED(result) || !version) return info.Env().Null();
+    const std::string value = ToUtf8(version);
+    CoTaskMemFree(version);
+    return value.empty() ? info.Env().Null() : Napi::String::New(info.Env(), value);
+  }
+
+  Napi::Value InitWebView(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 0 || closed_ || initPending_) {
+      Napi::TypeError::New(env, "The browser cannot be initialized in its current state.")
+          .ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(comResult)) {
+      return ThrowNative(env, "init", "initialize-com", comResult);
+    }
+    comInitialized_ = true;
+    if (!parent_) {
+      MaybeUninitializeCom();
+      return ThrowNative(env, "init", "validate-parent-window", E_HANDLE);
+    }
+    if (!IsWindow(parent_)) {
+      MaybeUninitializeCom();
+      return ThrowNative(env, "init", "validate-parent-window",
+                         HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
+    }
+    if (!EnsureHostClass()) {
+      const DWORD error = GetLastError();
+      MaybeUninitializeCom();
+      return ThrowNative(env, "init", "register-host-class",
+                         error ? HRESULT_FROM_WIN32(error) : E_FAIL);
+    }
+
+    hostWindow_ = CreateWindowExW(
+        0, kHostClass, L"", WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+        0, 0, 0, 0, parent_, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!hostWindow_) {
+      const DWORD error = GetLastError();
+      MaybeUninitializeCom();
+      return ThrowNative(env, "init", "create-child-window",
+                         error ? HRESULT_FROM_WIN32(error) : E_FAIL);
+    }
+
+    initPending_ = std::make_shared<Pending>(env);
+    Ref();
+    initRefHeld_ = true;
+    const Napi::Promise promise = initPending_->deferred.Promise();
+    auto options = Make<CoreWebView2EnvironmentOptions>();
+    options->put_AllowSingleSignOnUsingOSPrimaryAccount(FALSE);
+    const HRESULT result = CreateCoreWebView2EnvironmentWithOptions(
+        nullptr, userDataFolder_.c_str(), options.Get(),
+        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+            [this, env](HRESULT status, ICoreWebView2Environment* environment) -> HRESULT {
+              if (closed_) {
+                FinishInitRef();
+                return S_OK;
+              }
+              if (FAILED(status) || !environment) {
+                RejectNative(initPending_, "init", "create-environment",
+                             FAILED(status) ? status : E_FAIL);
+                FinishInitRef();
+                return S_OK;
+              }
+              environment_ = environment;
+              const HRESULT createResult = environment_->CreateCoreWebView2Controller(
+                  hostWindow_,
+                  Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                      [this, env](HRESULT controllerStatus, ICoreWebView2Controller* controller) -> HRESULT {
+                        if (closed_) {
+                            if (controller) {
+                              ComPtr<ICoreWebView2> lateView;
+                              if (SUCCEEDED(controller->get_CoreWebView2(&lateView)) && lateView) {
+                                lateView->get_BrowserProcessId(&browserProcessId_);
+                              }
+                              controller->Close();
+                            }
+                            FinishInitRef();
+                            return S_OK;
+                          }
+                        if (FAILED(controllerStatus) || !controller) {
+                            RejectNative(initPending_, "init", "create-controller",
+                                         FAILED(controllerStatus) ? controllerStatus : E_FAIL);
+                            FinishInitRef();
+                            return S_OK;
+                          }
+                          controller_ = controller;
+                          HRESULT setupResult = FailAt(
+                              "get-webview", controller_->get_CoreWebView2(&webView_));
+                          if (SUCCEEDED(setupResult) && webView_) {
+                            webView_->get_BrowserProcessId(&browserProcessId_);
+                          } else if (SUCCEEDED(setupResult)) {
+                            setupResult = FailAt("get-webview", E_FAIL);
+                          }
+                          if (SUCCEEDED(setupResult)) setupResult = InstallPolicy();
+                          if (FAILED(setupResult)) {
+                            RejectNative(initPending_, "init", failureStep_, setupResult);
+                            FinishInitRef();
+                            return S_OK;
+                        }
+                        Napi::Env callbackEnv = initPending_->deferred.Env();
+                        InJs(callbackEnv, [&] {
+                          auto state = StateObject(callbackEnv);
+                          Resolve(initPending_, state);
+                        });
+                        initPending_.reset();
+                        FinishInitRef();
+                        return S_OK;
+                      }).Get());
+              if (FAILED(createResult)) {
+                RejectNative(initPending_, "init", "start-controller", createResult);
+                FinishInitRef();
+              }
+              return S_OK;
+            }).Get());
+    if (FAILED(result)) {
+      RejectNative(initPending_, "init", "start-environment", result);
+      FinishInitRef();
+      return promise;
+    }
+    return promise;
+  }
+
+  HRESULT InstallPolicy() {
+    failureStep_ = "get-settings";
+    ComPtr<ICoreWebView2Settings> settings;
+    HRESULT result = webView_->get_Settings(&settings);
+    if (FAILED(result)) return result;
+    if (FAILED(result = FailAt("disable-script", settings->put_IsScriptEnabled(FALSE))) ||
+        FAILED(result = FailAt("disable-web-message", settings->put_IsWebMessageEnabled(FALSE))) ||
+        FAILED(result = FailAt("disable-devtools", settings->put_AreDevToolsEnabled(FALSE))) ||
+        FAILED(result = FailAt("disable-context-menu", settings->put_AreDefaultContextMenusEnabled(FALSE))) ||
+        FAILED(result = FailAt("disable-status-bar", settings->put_IsStatusBarEnabled(FALSE)))) {
+      return result;
+    }
+    ComPtr<ICoreWebView2Settings2> settings2;
+    if (FAILED(result = FailAt("query-host-object-settings", settings.As(&settings2))) ||
+        FAILED(result = FailAt("disable-host-objects", settings2->put_AreHostObjectsAllowed(FALSE)))) {
+      return result;
+    }
+    result = FailAt("create-blocked-response", environment_->CreateWebResourceResponse(
+        nullptr, 403, L"Blocked", L"Content-Length: 0\r\n", &blockedResponse_));
+    if (FAILED(result)) return result;
+    if (!blockedResponse_) return FailAt("create-blocked-response", E_FAIL);
+    result = FailAt("add-all-resource-filter", webView_->AddWebResourceRequestedFilter(
+        L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL));
+    if (FAILED(result)) return result;
+    failureStep_ = "register-navigation-starting";
+    result = webView_->add_NavigationStarting(
+        Callback<ICoreWebView2NavigationStartingEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+              LPWSTR uri = nullptr;
+              const HRESULT uriResult = args->get_Uri(&uri);
+              const bool allow = SUCCEEDED(uriResult) && uri && loadPending_ && !initialNavigationSeen_ &&
+                                 (wcscmp(uri, L"about:blank") == 0 ||
+                                  (UriScheme(uri) == "data" &&
+                                   DataMimePrefix(uri) == "text/html"));
+              if (allow) {
+                initialNavigationSeen_ = true;
+                CoTaskMemFree(uri);
+                return S_OK;
+              }
+              const std::string scheme = UriScheme(uri);
+              const std::string mimePrefix = DataMimePrefix(uri);
+              const HRESULT cancelResult = args->put_Cancel(TRUE);
+              EmitDiagnostic("load", FAILED(uriResult) ? "read-navigation-uri" : "cancel-navigation",
+                             FAILED(uriResult) ? uriResult : cancelResult, scheme, mimePrefix);
+              CoTaskMemFree(uri);
+              if (FAILED(cancelResult) && loadPending_) {
+                PendingPtr pending = loadPending_;
+                RejectNative(pending, "load", "cancel-navigation", cancelResult);
+                loadPending_.reset();
+                FinishLoadRef();
+              }
+              return cancelResult;
+            }).Get(), &navigationToken_);
+    if (FAILED(result)) return result;
+    hasNavigationToken_ = true;
+
+    failureStep_ = "register-frame-navigation-starting";
+    result = webView_->add_FrameNavigationStarting(
+        Callback<ICoreWebView2NavigationStartingEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+              LPWSTR uri = nullptr;
+              const HRESULT uriResult = args->get_Uri(&uri);
+              const std::string scheme = UriScheme(uri);
+              const std::string mimePrefix = DataMimePrefix(uri);
+              const HRESULT cancelResult = args->put_Cancel(TRUE);
+              EmitDiagnostic("load", FAILED(uriResult) ? "read-frame-uri" : "cancel-frame-navigation",
+                             FAILED(uriResult) ? uriResult : cancelResult, scheme, mimePrefix);
+              CoTaskMemFree(uri);
+              return cancelResult;
+            }).Get(), &frameNavigationToken_);
+    if (FAILED(result)) return result;
+    hasFrameNavigationToken_ = true;
+
+    failureStep_ = "register-navigation-completed";
+    result = webView_->add_NavigationCompleted(
+        Callback<ICoreWebView2NavigationCompletedEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+              if (!loadPending_) return S_OK;
+              BOOL succeeded = FALSE;
+              HRESULT statusResult = args->get_IsSuccess(&succeeded);
+              COREWEBVIEW2_WEB_ERROR_STATUS webError = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
+              const HRESULT webErrorResult = args->get_WebErrorStatus(&webError);
+              Napi::Env env = loadPending_->deferred.Env();
+              if (FAILED(statusResult) || FAILED(webErrorResult) ||
+                  !succeeded || !initialNavigationSeen_) {
+                const HRESULT failure = FAILED(statusResult) ? statusResult
+                    : FAILED(webErrorResult) ? webErrorResult : S_OK;
+                RejectNative(loadPending_, "load", "navigation-completed", failure,
+                             SUCCEEDED(webErrorResult) ? static_cast<int>(webError) : -1,
+                             lastHttpStatus_);
+              } else {
+                InJs(env, [&] {
+                  loaded_ = true;
+                  Resolve(loadPending_, Napi::Boolean::New(env, true));
+                });
+              }
+              loadPending_.reset();
+              FinishLoadRef();
+              return S_OK;
+            }).Get(), &navigationCompletedToken_);
+    if (FAILED(result)) return result;
+    hasNavigationCompletedToken_ = true;
+
+    failureStep_ = "query-response-events";
+    result = webView_.As(&webView2_);
+    if (FAILED(result)) return result;
+    failureStep_ = "register-response-received";
+    result = webView2_->add_WebResourceResponseReceived(
+        Callback<ICoreWebView2WebResourceResponseReceivedEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2WebResourceResponseReceivedEventArgs* args) -> HRESULT {
+              ComPtr<ICoreWebView2WebResourceResponseView> response;
+              HRESULT responseResult = args->get_Response(&response);
+              if (FAILED(responseResult) || !response) {
+                EmitDiagnostic("load", "read-http-response",
+                               FAILED(responseResult) ? responseResult : E_FAIL);
+                return S_OK;
+              }
+              int statusCode = 0;
+              responseResult = response->get_StatusCode(&statusCode);
+              if (FAILED(responseResult)) {
+                EmitDiagnostic("load", "read-http-status", responseResult);
+                return S_OK;
+              }
+              lastHttpStatus_ = static_cast<int>(statusCode);
+              return S_OK;
+            }).Get(), &responseReceivedToken_);
+    if (FAILED(result)) return result;
+    hasResponseReceivedToken_ = true;
+
+    failureStep_ = "register-web-resource-requested";
+    result = webView_->add_WebResourceRequested(
+        Callback<ICoreWebView2WebResourceRequestedEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+              const HRESULT responseResult = blockedResponse_
+                  ? args->put_Response(blockedResponse_.Get()) : E_FAIL;
+              if (FAILED(responseResult)) {
+                EmitDiagnostic("load", "block-web-resource", responseResult);
+              }
+              return responseResult;
+            }).Get(), &resourceToken_);
+    if (FAILED(result)) return result;
+    hasResourceToken_ = true;
+
+    failureStep_ = "register-permission-requested";
+    result = webView_->add_PermissionRequested(
+        Callback<ICoreWebView2PermissionRequestedEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT {
+              return args->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+            }).Get(), &permissionToken_);
+    if (FAILED(result)) return result;
+    hasPermissionToken_ = true;
+
+    failureStep_ = "register-new-window-requested";
+    result = webView_->add_NewWindowRequested(
+        Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+              return args->put_Handled(TRUE);
+            }).Get(), &newWindowToken_);
+    if (FAILED(result)) return result;
+    hasNewWindowToken_ = true;
+
+    failureStep_ = "register-process-failed";
+    result = webView_->add_ProcessFailed(
+        Callback<ICoreWebView2ProcessFailedEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*) -> HRESULT {
+              processFailed_ = true;
+              loaded_ = false;
+              Napi::Env env = Env();
+              InJs(env, [&] {
+                Reject(loadPending_, "The browser process failed.");
+                Reject(capturePending_, "The browser process failed.");
+              });
+              loadPending_.reset();
+              FinishLoadRef();
+              if (processFailure_) {
+                InJs(env, [&] { processFailure_.Call({}); });
+              }
+              return S_OK;
+            }).Get(), &processFailedToken_);
+    if (FAILED(result)) return result;
+    hasProcessFailedToken_ = true;
+
+    failureStep_ = "register-move-focus-requested";
+    result = controller_->add_MoveFocusRequested(
+        Callback<ICoreWebView2MoveFocusRequestedEventHandler>(
+            [this](ICoreWebView2Controller*, ICoreWebView2MoveFocusRequestedEventArgs* args) -> HRESULT {
+              COREWEBVIEW2_MOVE_FOCUS_REASON reason = COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+              args->get_Reason(&reason);
+              args->put_Handled(TRUE);
+              SetFocus(parent_);
+              if (tabOut_ && (reason == COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT ||
+                              reason == COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS)) {
+                Napi::Env env = tabOut_.Env();
+                InJs(env, [&] {
+                  const char* direction = reason == COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT
+                      ? "next" : "previous";
+                  tabOut_.Call({Napi::String::New(env, direction)});
+                });
+              }
+              return S_OK;
+            }).Get(), &moveFocusToken_);
+    if (FAILED(result)) return result;
+    hasMoveFocusToken_ = true;
+
+    failureStep_ = "query-download-api";
+    result = webView_.As(&webView4_);
+    if (FAILED(result)) return result;
+    failureStep_ = "register-download-starting";
+    result = webView4_->add_DownloadStarting(
+        Callback<ICoreWebView2DownloadStartingEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT {
+              return args->put_Cancel(TRUE);
+            }).Get(), &downloadToken_);
+    if (FAILED(result)) return result;
+    hasDownloadToken_ = true;
+
+    failureStep_ = "query-certificate-api";
+    result = webView_.As(&webView14_);
+    if (FAILED(result)) return result;
+    failureStep_ = "register-certificate-error";
+    result = webView14_->add_ServerCertificateErrorDetected(
+        Callback<ICoreWebView2ServerCertificateErrorDetectedEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2ServerCertificateErrorDetectedEventArgs* args) -> HRESULT {
+              return args->put_Action(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL);
+            }).Get(), &certificateToken_);
+    if (FAILED(result)) return result;
+    hasCertificateToken_ = true;
+
+    failureStep_ = "query-external-uri-api";
+    result = webView_.As(&webView18_);
+    if (FAILED(result)) return result;
+    failureStep_ = "register-external-uri";
+    result = webView18_->add_LaunchingExternalUriScheme(
+        Callback<ICoreWebView2LaunchingExternalUriSchemeEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2LaunchingExternalUriSchemeEventArgs* args) -> HRESULT {
+              return args->put_Cancel(TRUE);
+            }).Get(), &externalSchemeToken_);
+    if (FAILED(result)) return result;
+    hasExternalSchemeToken_ = true;
+
+    failureStep_ = "set-initial-bounds";
+    RECT bounds{0, 0, width_, height_};
+    if (FAILED(result = FailAt("set-initial-bounds", controller_->put_Bounds(bounds))) ||
+        FAILED(result = FailAt("hide-initial-view", controller_->put_IsVisible(FALSE)))) {
+      return result;
+    }
+    return FailAt("update-rasterization-scale", UpdateRasterizationScale());
+  }
+
+  Napi::Value LoadFixture(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 1 || !info[0].IsString() || !webView_ || closed_ ||
+        loaded_ || loadPending_) {
+      Napi::TypeError::New(env, "A registered fixture is required before loading.")
+          .ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    const std::string utf8 = info[0].As<Napi::String>().Utf8Value();
+    if (utf8.empty() || utf8.size() > kMaxFixtureBytes) {
+      Napi::RangeError::New(env, "The local fixture is invalid.").ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    const std::wstring html = ToWide(utf8);
+    if (html.empty()) {
+      Napi::TypeError::New(env, "The local fixture is not valid UTF-8.").ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    loadPending_ = std::make_shared<Pending>(env);
+    initialNavigationSeen_ = false;
+    lastHttpStatus_ = -1;
+    Ref();
+    loadRefHeld_ = true;
+    const Napi::Promise promise = loadPending_->deferred.Promise();
+    const HRESULT result = webView_->NavigateToString(html.c_str());
+    if (FAILED(result)) {
+      RejectNative(loadPending_, "load", "navigate-to-string", result);
+      loadPending_.reset();
+      FinishLoadRef();
+      return promise;
+    }
+    return promise;
+  }
+
+  Napi::Value SetBounds(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 4 || !webView_) {
+      Napi::TypeError::New(env, "The browser bounds are invalid.").ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    int values[4]{};
+    for (size_t index = 0; index < 4; ++index) {
+      if (!info[index].IsNumber()) {
+        Napi::TypeError::New(env, "The browser bounds are invalid.").ThrowAsJavaScriptException();
+        return env.Undefined();
+      }
+      const double value = info[index].As<Napi::Number>().DoubleValue();
+      if (value < 0 || value > 32768 || value != static_cast<int>(value)) {
+        Napi::RangeError::New(env, "The browser bounds are outside the allowed range.")
+            .ThrowAsJavaScriptException();
+        return env.Undefined();
+      }
+      values[index] = static_cast<int>(value);
+    }
+    x_ = values[0];
+    y_ = values[1];
+    width_ = values[2];
+    height_ = values[3];
+    if (!hostWindow_ || !IsWindow(hostWindow_) ||
+        !SetWindowPos(hostWindow_, nullptr, x_, y_, width_, height_,
+                      SWP_NOZORDER | SWP_NOACTIVATE)) {
+      return Napi::Boolean::New(env, false);
+    }
+    if (controller_) {
+      RECT bounds{0, 0, width_, height_};
+      if (FAILED(controller_->put_Bounds(bounds)) ||
+          FAILED(controller_->NotifyParentWindowPositionChanged()) ||
+          FAILED(UpdateRasterizationScale())) {
+        return Napi::Boolean::New(env, false);
+      }
+    }
+    return Napi::Boolean::New(env, true);
+  }
+
+  Napi::Value SetVisible(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 1 || !info[0].IsBoolean()) {
+      Napi::TypeError::New(env, "The browser visibility value is invalid.").ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    const bool visible = info[0].As<Napi::Boolean>().Value() &&
+                         width_ > 0 && height_ > 0 && !closed_;
+    if (!hostWindow_ || !IsWindow(hostWindow_)) return Napi::Boolean::New(env, false);
+    if (!visible) ShowWindow(hostWindow_, SW_HIDE);
+    if (controller_ && FAILED(controller_->put_IsVisible(visible ? TRUE : FALSE))) {
+      return Napi::Boolean::New(env, false);
+    }
+    if (visible) ShowWindow(hostWindow_, SW_SHOWNA);
+    return Napi::Boolean::New(env, true);
+  }
+
+  Napi::Value Focus(const Napi::CallbackInfo& info) {
+    if (info.Length() != 0 || !controller_ || closed_ || !loaded_) {
+      return Napi::Boolean::New(info.Env(), false);
+    }
+    return Napi::Boolean::New(info.Env(),
+      SUCCEEDED(controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)));
+  }
+
+  Napi::Value ReleaseFocus(const Napi::CallbackInfo& info) {
+    if (info.Length() != 0) return Napi::Boolean::New(info.Env(), false);
+    const HWND focused = SetFocus(parent_);
+    return Napi::Boolean::New(info.Env(), focused != nullptr || GetFocus() == parent_);
+  }
+
+  Napi::Value CaptureLocal(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 0 || !webView_ || closed_ || !loaded_ || processFailed_ ||
+        capturePending_) {
+      Napi::TypeError::New(env, "The local browser capture is not available.")
+          .ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    ComPtr<IStream> stream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) {
+      Napi::Error::New(env, "The local capture buffer could not be created.")
+          .ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    capturePending_ = std::make_shared<Pending>(env);
+    Ref();
+    captureRefHeld_ = true;
+    const Napi::Promise promise = capturePending_->deferred.Promise();
+    const HRESULT result = webView_->CapturePreview(
+        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, stream.Get(),
+        Callback<ICoreWebView2CapturePreviewCompletedHandler>(
+            [this, env, stream](HRESULT captureResult) -> HRESULT {
+              auto pending = capturePending_;
+              if (!pending) {
+                FinishCaptureRef();
+                return S_OK;
+              }
+              if (closed_ || processFailed_ || FAILED(captureResult)) {
+                if (FAILED(captureResult)) {
+                  EmitDiagnostic("capture", "capture-preview", captureResult);
+                }
+                InJs(env, [&] { Reject(pending, "The local browser capture failed."); });
+                capturePending_.reset();
+                FinishCaptureRef();
+                return S_OK;
+              }
+              STATSTG stat{};
+              HGLOBAL memory = nullptr;
+              if (FAILED(stream->Stat(&stat, STATFLAG_NONAME)) ||
+                  stat.cbSize.QuadPart <= 0 ||
+                  stat.cbSize.QuadPart > static_cast<ULONGLONG>(kMaxCaptureBytes) ||
+                  FAILED(GetHGlobalFromStream(stream.Get(), &memory))) {
+                InJs(env, [&] { Reject(pending, "The browser capture exceeds the 8 MiB limit."); });
+                capturePending_.reset();
+                FinishCaptureRef();
+                return S_OK;
+              }
+              const size_t length = static_cast<size_t>(stat.cbSize.QuadPart);
+              auto* bytes = static_cast<uint8_t*>(GlobalLock(memory));
+              uint32_t width = 0;
+              uint32_t height = 0;
+              if (!bytes || !IsPng(bytes, length, &width, &height)) {
+                if (bytes) GlobalUnlock(memory);
+                InJs(env, [&] { Reject(pending, "The browser returned an invalid PNG."); });
+                capturePending_.reset();
+                FinishCaptureRef();
+                return S_OK;
+              }
+              InJs(env, [&] {
+                auto resultBuffer = Napi::Buffer<uint8_t>::Copy(env, bytes, length);
+                Resolve(pending, resultBuffer);
+              });
+              GlobalUnlock(memory);
+              capturePending_.reset();
+              FinishCaptureRef();
+              return S_OK;
+            }).Get());
+    if (FAILED(result)) {
+      EmitDiagnostic("capture", "capture-preview-start", result);
+      Reject(capturePending_, "The local browser capture could not be started.");
+      capturePending_.reset();
+      FinishCaptureRef();
+      return promise;
+    }
+    return promise;
+  }
+
+  Napi::Value ReportCaptureViewportMismatch(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 5 || !info[4].IsNumber() && !info[4].IsNull()) {
+      Napi::TypeError::New(env, "The capture viewport metrics are invalid.")
+          .ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+
+    int values[4]{};
+    for (size_t index = 0; index < 4; ++index) {
+      if (!info[index].IsNumber()) {
+        Napi::TypeError::New(env, "The capture viewport metrics are invalid.")
+            .ThrowAsJavaScriptException();
+        return env.Undefined();
+      }
+      const double value = info[index].As<Napi::Number>().DoubleValue();
+      if (!std::isfinite(value) || value < 1 || value > 32768 ||
+          value != static_cast<int>(value)) {
+        Napi::RangeError::New(env, "The capture viewport metrics are invalid.")
+            .ThrowAsJavaScriptException();
+        return env.Undefined();
+      }
+      values[index] = static_cast<int>(value);
+    }
+
+    CaptureViewportMetrics viewport;
+    viewport.expectedWidth = values[0];
+    viewport.expectedHeight = values[1];
+    viewport.pngWidth = values[2];
+    viewport.pngHeight = values[3];
+    if (info[4].IsNumber()) {
+      const double scaleFactor = info[4].As<Napi::Number>().DoubleValue();
+      if (!std::isfinite(scaleFactor) || scaleFactor < 0.5 || scaleFactor > 4) {
+        Napi::RangeError::New(env, "The capture viewport metrics are invalid.")
+            .ThrowAsJavaScriptException();
+        return env.Undefined();
+      }
+      viewport.scaleFactor = scaleFactor;
+    }
+
+    if (hostWindow_ && IsWindow(hostWindow_)) {
+      const UINT dpi = GetDpiForWindow(hostWindow_);
+      if (dpi > 0) viewport.captureDpi = dpi;
+    }
+
+    if (controller_) {
+      ComPtr<ICoreWebView2Controller3> controller3;
+      HRESULT result = controller_.As(&controller3);
+      viewport.rasterizationScaleHresult = result;
+      if (SUCCEEDED(result) && controller3) {
+        double scale;
+        result = controller3->get_RasterizationScale(&scale);
+        viewport.rasterizationScaleHresult = result;
+        if (SUCCEEDED(result)) viewport.rasterizationScale = scale;
+      }
+
+      RECT bounds{};
+      result = controller_->get_Bounds(&bounds);
+      viewport.controllerBoundsHresult = result;
+      if (SUCCEEDED(result)) {
+        viewport.controllerWidth = bounds.right - bounds.left;
+        viewport.controllerHeight = bounds.bottom - bounds.top;
+      }
+    }
+
+    EmitDiagnostic("capture", "viewport-mismatch", std::nullopt, "", "", -1, -1,
+                   &viewport);
+    return env.Undefined();
+  }
+
+  Napi::Value State(const Napi::CallbackInfo& info) {
+    if (info.Length() != 0) {
+      Napi::TypeError::New(info.Env(), "The browser state request is invalid.")
+          .ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+    return StateObject(info.Env());
+  }
+
+  Napi::Object StateObject(Napi::Env env) {
+    auto state = Napi::Object::New(env);
+    state.Set("ready", Napi::Boolean::New(env, webView_ && controller_ && !closed_));
+    state.Set("loaded", Napi::Boolean::New(env, loaded_));
+    state.Set("processFailed", Napi::Boolean::New(env, processFailed_));
+    return state;
+  }
+
+  Napi::Value OnTabOut(const Napi::CallbackInfo& info) {
+    if (info.Length() != 1 || !info[0].IsFunction()) {
+      Napi::TypeError::New(info.Env(), "A tab-out listener is required.")
+          .ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+    tabOut_ = Napi::Persistent(info[0].As<Napi::Function>());
+    return info.Env().Undefined();
+  }
+
+  Napi::Value OnProcessFailure(const Napi::CallbackInfo& info) {
+    if (info.Length() != 1 || !info[0].IsFunction()) {
+      Napi::TypeError::New(info.Env(), "A process-failure listener is required.")
+          .ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+    processFailure_ = Napi::Persistent(info[0].As<Napi::Function>());
+    return info.Env().Undefined();
+  }
+
+  Napi::Value OnDiagnostic(const Napi::CallbackInfo& info) {
+    if (info.Length() != 1 || !info[0].IsFunction()) {
+      Napi::TypeError::New(info.Env(), "A diagnostic listener is required.")
+          .ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+    diagnostic_ = Napi::Persistent(info[0].As<Napi::Function>());
+    return info.Env().Undefined();
+  }
+
+  Napi::Value Close(const Napi::CallbackInfo& info) {
+    if (info.Length() != 0) {
+      Napi::TypeError::New(info.Env(), "The browser close request is invalid.")
+          .ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+    if (closed_) return Napi::Boolean::New(info.Env(), false);
+    closed_ = true;
+    InJs(info.Env(), [&] {
+      Reject(initPending_, "The browser was closed.");
+      Reject(loadPending_, "The browser was closed.");
+      Reject(capturePending_, "The browser was closed.");
+    });
+    return Napi::Boolean::New(info.Env(), CloseNative());
+  }
+
+  Napi::Value WaitForProcessExit(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 1 || !info[0].IsNumber()) {
+      Napi::TypeError::New(env, "The process wait limit is invalid.").ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    const double limit = info[0].As<Napi::Number>().DoubleValue();
+    if (!std::isfinite(limit) || limit < 0 || limit > 5000 ||
+        limit != static_cast<DWORD>(limit) || browserProcessId_ == 0) {
+      return Napi::Boolean::New(env, false);
+    }
+    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                 FALSE, browserProcessId_);
+    if (!process) return Napi::Boolean::New(env, false);
+    auto pending = std::make_shared<Pending>(env);
+    auto* worker = new ProcessWaitWorker(env, process, static_cast<DWORD>(limit), pending);
+    worker->Queue();
+    return pending->deferred.Promise();
+  }
+
+  HRESULT UpdateRasterizationScale() {
+    if (!controller_ || !hostWindow_) return E_FAIL;
+    ComPtr<ICoreWebView2Controller3> controller3;
+    HRESULT result = controller_.As(&controller3);
+    if (FAILED(result)) return result;
+    const UINT dpi = GetDpiForWindow(hostWindow_);
+    const double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
+    return controller3->put_RasterizationScale(scale);
+  }
+
+  bool CloseNative() {
+    if (closeAttempted_) return nativeCloseSucceeded_;
+    bool succeeded = true;
+    closed_ = true;
+    if (webView_) {
+      if (hasNavigationToken_ && FAILED(webView_->remove_NavigationStarting(navigationToken_))) succeeded = false;
+      if (hasFrameNavigationToken_ && FAILED(webView_->remove_FrameNavigationStarting(frameNavigationToken_))) succeeded = false;
+      if (hasNavigationCompletedToken_ && FAILED(webView_->remove_NavigationCompleted(navigationCompletedToken_))) succeeded = false;
+      if (hasResourceToken_ && FAILED(webView_->remove_WebResourceRequested(resourceToken_))) succeeded = false;
+      if (hasPermissionToken_ && FAILED(webView_->remove_PermissionRequested(permissionToken_))) succeeded = false;
+      if (hasNewWindowToken_ && FAILED(webView_->remove_NewWindowRequested(newWindowToken_))) succeeded = false;
+      if (hasProcessFailedToken_ && FAILED(webView_->remove_ProcessFailed(processFailedToken_))) succeeded = false;
+    }
+    if (webView4_ && hasDownloadToken_ &&
+        FAILED(webView4_->remove_DownloadStarting(downloadToken_))) succeeded = false;
+    if (webView14_ && hasCertificateToken_ &&
+        FAILED(webView14_->remove_ServerCertificateErrorDetected(certificateToken_))) {
+      succeeded = false;
+    }
+    if (webView18_ && hasExternalSchemeToken_ &&
+        FAILED(webView18_->remove_LaunchingExternalUriScheme(externalSchemeToken_))) {
+      succeeded = false;
+    }
+    if (webView2_ && hasResponseReceivedToken_ &&
+        FAILED(webView2_->remove_WebResourceResponseReceived(responseReceivedToken_))) {
+      succeeded = false;
+    }
+    if (controller_ && hasMoveFocusToken_ &&
+        FAILED(controller_->remove_MoveFocusRequested(moveFocusToken_))) {
+      succeeded = false;
+    }
+    if (controller_ && FAILED(controller_->Close())) succeeded = false;
+    webView_.Reset();
+    webView2_.Reset();
+    webView4_.Reset();
+    webView14_.Reset();
+    webView18_.Reset();
+    controller_.Reset();
+    environment_.Reset();
+    blockedResponse_.Reset();
+    if (hostWindow_) {
+      if (DestroyWindow(hostWindow_)) {
+        hostWindow_ = nullptr;
+      } else {
+        succeeded = false;
+      }
+    }
+    tabOut_.Reset();
+    processFailure_.Reset();
+    diagnostic_.Reset();
+    FinishLoadRef();
+    loaded_ = false;
+    closeAttempted_ = true;
+    nativeCloseSucceeded_ = succeeded;
+    MaybeUninitializeCom();
+    return succeeded;
+  }
+
+  void FinishInitRef() {
+    if (initRefHeld_) {
+      initRefHeld_ = false;
+      Unref();
+    }
+    initPending_.reset();
+    MaybeUninitializeCom();
+  }
+
+  void FinishLoadRef() {
+    if (loadRefHeld_) {
+      loadRefHeld_ = false;
+      Unref();
+    }
+    MaybeUninitializeCom();
+  }
+
+  void FinishCaptureRef() {
+    if (captureRefHeld_) {
+      captureRefHeld_ = false;
+      Unref();
+    }
+    MaybeUninitializeCom();
+  }
+
+  void MaybeUninitializeCom() {
+    if (comInitialized_ && nativeCloseSucceeded_ &&
+        !initRefHeld_ && !loadRefHeld_ && !captureRefHeld_) {
+      comInitialized_ = false;
+      CoUninitialize();
+    }
+  }
+
+  HWND parent_ = nullptr;
+  HWND hostWindow_ = nullptr;
+  std::wstring userDataFolder_;
+  ComPtr<ICoreWebView2Environment> environment_;
+  ComPtr<ICoreWebView2WebResourceResponse> blockedResponse_;
+  ComPtr<ICoreWebView2Controller> controller_;
+  ComPtr<ICoreWebView2> webView_;
+  ComPtr<ICoreWebView2_2> webView2_;
+  ComPtr<ICoreWebView2_4> webView4_;
+  ComPtr<ICoreWebView2_14> webView14_;
+  ComPtr<ICoreWebView2_18> webView18_;
+  Napi::FunctionReference tabOut_;
+  Napi::FunctionReference processFailure_;
+  Napi::FunctionReference diagnostic_;
+  PendingPtr initPending_;
+  PendingPtr loadPending_;
+  PendingPtr capturePending_;
+  EventRegistrationToken navigationToken_{};
+  EventRegistrationToken frameNavigationToken_{};
+  EventRegistrationToken navigationCompletedToken_{};
+  EventRegistrationToken responseReceivedToken_{};
+  EventRegistrationToken resourceToken_{};
+  EventRegistrationToken permissionToken_{};
+  EventRegistrationToken newWindowToken_{};
+  EventRegistrationToken processFailedToken_{};
+  EventRegistrationToken moveFocusToken_{};
+  EventRegistrationToken downloadToken_{};
+  EventRegistrationToken certificateToken_{};
+  EventRegistrationToken externalSchemeToken_{};
+  UINT32 browserProcessId_ = 0;
+  int x_ = 0;
+  int y_ = 0;
+  int width_ = 0;
+  int height_ = 0;
+  int lastHttpStatus_ = -1;
+  const char* failureStep_ = "initialize";
+  bool comInitialized_ = false;
+  bool initRefHeld_ = false;
+  bool loadRefHeld_ = false;
+  bool captureRefHeld_ = false;
+  bool closed_ = false;
+  bool closeAttempted_ = false;
+  bool nativeCloseSucceeded_ = false;
+  bool loaded_ = false;
+  bool processFailed_ = false;
+  bool initialNavigationSeen_ = false;
+  bool hasNavigationToken_ = false;
+  bool hasFrameNavigationToken_ = false;
+  bool hasNavigationCompletedToken_ = false;
+  bool hasResponseReceivedToken_ = false;
+  bool hasResourceToken_ = false;
+  bool hasPermissionToken_ = false;
+  bool hasNewWindowToken_ = false;
+  bool hasProcessFailedToken_ = false;
+  bool hasMoveFocusToken_ = false;
+  bool hasDownloadToken_ = false;
+  bool hasCertificateToken_ = false;
+  bool hasExternalSchemeToken_ = false;
+};
+
+Napi::Object InitAll(Napi::Env env, Napi::Object exports) {
+  return WebView2Host::Init(env, exports);
+}
+
+NODE_API_MODULE(webview2_host, InitAll)
