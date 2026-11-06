@@ -158,7 +158,10 @@ async function verify() {
     savedProjects.push(structuredClone(next));
     return { version: `fixture-v${savedProjects.length + 1}`, warnings: [] };
   });
-  handle("chat-state:load", () => ({ state, notice: "" }));
+  handle("chat-state:load", async () => {
+    if (scenario === "references") await new Promise(resolve => setTimeout(resolve, 300));
+    return { state, notice: "" };
+  });
   handle("chat-state:save", (next) => (state = { ...next, projectVersion: autosaveVersion }));
   handle("project:autosave-state", () => autosave);
   handle("project:autosave-queue", next => {
@@ -362,7 +365,9 @@ async function verify() {
       const rect = element.getBoundingClientRect();
       if (!rect.width || !rect.height) throw new Error("Hidden control: " + ${JSON.stringify(selector)});
       const x = Math.round(rect.x + rect.width / 2), y = Math.round(rect.y + rect.height / 2);
-      if (!element.contains(document.elementFromPoint(x, y))) throw new Error("Obscured control: " + ${JSON.stringify(selector)} + " " + document.elementFromPoint(x, y)?.outerHTML.slice(0, 400));
+      const hit = document.elementFromPoint(x, y);
+      if (!element.contains(hit)) throw new Error("Obscured control: " + ${JSON.stringify(selector)} +
+        "; inert ancestor: " + (element.closest("[inert]")?.id || "none"));
       element.focus();
       element.click();
     `);
@@ -698,6 +703,7 @@ async function verify() {
         context.fillStyle = "#0078d4"; context.fillRect(64, 300, 240, 40);
         return canvas.toDataURL("image/png");`);
       await click("#open-project-button");
+      await wait('document.querySelector("#nav-references") && !document.querySelector("#sidebar").inert');
       await click("#nav-references");
       await wait('document.querySelector("#resource-intake-input") && !document.querySelector("#resource-intake-input").disabled');
       assert.equal(await evaluate('return [...document.querySelectorAll("#content button")].some(button => ["Add screenshot", "Add walkthrough video", "Add link", "Paste"].includes(button.textContent.trim()));'), false);
