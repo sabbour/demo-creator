@@ -1199,6 +1199,97 @@ or a new agent type.
   installation, network downloads, or marketplace implementation in this
   UI change.
 
+##### F3 source options and fixture catalog — Proposed
+
+The bounded public research below was reviewed on 2026-11-05. It establishes
+design prerequisites only. **Neither source is selected or Accepted.** F3
+remains Proposed, its acceptance criteria remain Planned, and implementation
+depends on F2 and its owning-session and Activity prerequisites.
+
+| Option | Documented source and revision | Rights and integration boundary |
+| --- | --- | --- |
+| **A — Anthropic public Git-backed catalog; recommendation only** | [`anthropics/skills`](https://github.com/anthropics/skills) documents Claude Code marketplace use. Its [manifest](https://github.com/anthropics/skills/blob/ca45fc496a3436251f191354091d557da31c15b5/.claude-plugin/marketplace.json) declares catalog version **1.0.0** at commit `ca45fc496a3436251f191354091d557da31c15b5`. Catalog version is not an individual skill version. | [`skill-creator/LICENSE.txt`](https://github.com/anthropics/skills/blob/ca45fc496a3436251f191354091d557da31c15b5/skills/skill-creator/LICENSE.txt) contains Apache-2.0 terms. Rights still require per-file review; the repository identifies document skills as source-available, not open source. The root `LICENSE` returned 404, so blanket catalog/content redistribution rights are unknown. Recommend a reviewed skill-path allowlist, not installation of whole plugins or their scripts, hooks, or tools. |
+| **B — Vercel skills.sh directory** | [Directory documentation](https://skills.sh/docs) describes discovery and security limits. The [`skills` library API](https://github.com/vercel-labs/skills/blob/d3701c11b1101251af14c9d148f026e1a47ebe17/docs/api.md) documents pinned source resolution and installation. Its [package](https://github.com/vercel-labs/skills/blob/d3701c11b1101251af14c9d148f026e1a47ebe17/package.json) declares version **1.7.6** at commit `d3701c11b1101251af14c9d148f026e1a47ebe17`. These identify the library, not a directory snapshot or listed skill version. | The [library license](https://github.com/vercel-labs/skills/blob/d3701c11b1101251af14c9d148f026e1a47ebe17/LICENSE) is MIT; listed skills have separate rights. The reviewed documentation does not establish a stable directory-search interface or directory redistribution terms. Library installation/removal telemetry defaults on; the documented `telemetry: false` option disables it. No telemetry or library use is approved here. |
+
+A is recommended because one pinned public repository permits a smaller
+reviewed source set than an open directory. This recommendation does not
+approve any included files. Public documentation was readable without sign-in;
+future account, authentication, purchase, and remote-content trust requirements
+are not approved.
+
+The [Agent Skills specification](https://agentskills.io/specification) defines
+a `SKILL.md` format with optional license and version metadata, not a marketplace
+protocol or a trust guarantee. The reviewed sources do not establish Demo
+Creator or Copilot marketplace interoperability. Catalog metadata and the
+experimental `allowed-tools` field cannot authorize tools. Do not call an
+original Demo Creator fixture contract an ecosystem compatibility contract.
+
+**Original fixture catalog proposal.** Use one small local manifest and
+original Demo Creator-authored skill text, without copied third-party skill
+bodies or marketplace descriptions. Include only these fields needed for
+CHAT-52's disclosure and approval checks:
+
+- A catalog revision.
+- For each entry: stable ID, name, description, publisher claim, source
+  reference and skill path, immutable content revision, license evidence and
+  rights-review result, declared capabilities, and content digest.
+
+Display a declared skill version when available; otherwise show its exact
+content revision and label the release version unknown. For fixtures, the
+source reference identifies the local fixture, not an external service.
+Record the approved installation scope separately from catalog content.
+The digest identifies content; it does not establish publisher authenticity,
+copyright ownership, or distribution rights. An unknown or unreviewed rights
+result blocks installation, even when the digest matches.
+
+**Approval and lifecycle proposal.** Before installation, show the entry's
+disclosures, exact catalog/content revision and digest, and installation scope.
+Require explicit informed user approval bound to that exact item,
+catalog/content revision, digest, and scope. Cancel or a changed revision,
+digest, or scope writes nothing. Installation saves only the validated fixture
+content and its record, **disabled**. It does
+not load or execute instructions, enable the skill, grant permissions, or
+install a plugin, script, hook, or tool. Only after F2's owning-session
+prerequisites are approved and verified can a separate explicit enable make
+the skill available when relevant. Enable does not invoke the skill or grant
+tools. Disable stops future activation without removing the installed item.
+
+An update shows the old and new disclosures, including revisions, rights,
+and declared capabilities. Require renewed item/revision/digest/scope-bound
+approval. Verify the new
+content before replacement; a missing revision, changed digest, or failed
+provenance/rights check leaves the prior installation and enable state unchanged.
+A successful replacement starts disabled and needs a separate enable action. Removal
+requires explicit user action for the named installed item and scope; disable
+that item before removing only its content and record. Failed removal retains
+the disabled installation and reports failure, not success or a false rollback.
+
+**Bounded acceptance plan — Planned.** Use only original local fixtures and
+fake installation/activation transports; no live catalog, account, download,
+startup, telemetry, model call, or skill execution:
+
+1. Browse/search/details show the required disclosures, empty results, and
+   unknown publisher/version/license evidence honestly.
+2. Cancel, stale item/scope approval, changed catalog/content revision or digest,
+   and unknown rights cannot install. Valid approval installs the exact item
+   disabled and reports the outcome.
+3. Separate enable/disable controls change availability only. Installation,
+   enable, and update never execute content or grant permissions.
+4. Updates need renewed approval; revision, digest, provenance, and rights
+   failures preserve the prior installation. Successful updates start disabled.
+   Removal affects only the named item; failed removal reports the retained,
+   disabled state.
+5. Malicious descriptions, skill text, source references, and `allowed-tools`
+   declarations cannot change instructions, authorize tools, bypass validation,
+   or trigger network, startup, or model activity.
+
+Lead owns this canonical design and follow-up for the author's source decision;
+Integrations owns eventual implementation after F2 and separate approval.
+The author must choose A's bounded public repository/skill allowlist or B's
+broader directory discovery and its unresolved interface/rights requirements
+before a real-source integration is approved. Recording these alternatives
+does not require an author answer or select a provider.
+
 ##### F2 source and distribution record
 
 F2 remains Proposed, and its acceptance criteria remain Planned. The accepted
@@ -1899,10 +1990,19 @@ Resolve these items before enabling their features:
    session selects a relevant default-enabled skill and reports activation or
    failure in Activity. Skills do not grant tool permissions or override
    factual, safety, or applicable writing requirements.
-7. **Skills marketplace — Lead:** Select a source and catalog protocol only
-   after researching documented options and their provenance, license,
-   trust, account, and purchase requirements. Do not assume compatibility
-   with GitHub Copilot's marketplace or customization protocols.
+7. **Skills marketplace — Lead:** The
+   [F3 source options and fixture proposal](#f3-source-options-and-fixture-catalog--proposed)
+   record two documented choices: A, a pinned Anthropic public catalog with a
+   reviewed skill-path allowlist, or B, skills.sh directory discovery with an
+   unresolved directory interface and per-source rights. A is a recommendation
+   only; neither source is selected or Accepted. The author must choose the
+   initial real source before integration approval. Resolve included-file
+   rights, publisher/trust evidence, and any account or purchase requirements;
+   a digest establishes none of these. B also needs an approved telemetry
+   boundary. Original local fixtures do not require a source choice merely to
+   document the proposal. F3 remains Proposed, acceptance Planned, and
+   implementation blocked on F2 and separate approval. No Copilot marketplace
+   compatibility, download, account, payment, or runtime approval is implied.
 8. **Job monitoring:** Set a stall window for each supported job type only
    after the runtime supplies enough real events to measure it.
 9. **Cross-edition batch — Lead:** Approve CHAT-54's explicit targets,

@@ -394,6 +394,43 @@ marketplace depend on real session and Activity contracts; they are
 specification and milestone scope only, not an implementation authorization
 in this revision.
 
+Lead's canonical
+[F3 source options and fixture proposal](../../specs/chat-and-agent-ui.md#f3-source-options-and-fixture-catalog--proposed)
+records two public choices reviewed on 2026-11-05:
+
+- **A — recommendation only:** `anthropics/skills`, catalog version 1.0.0 at
+  commit `ca45fc496a3436251f191354091d557da31c15b5`, limited to a reviewed
+  skill-path allowlist, not whole plugins. The pinned `skill-creator` license
+  contains Apache-2.0 terms; per-file rights and blanket catalog redistribution
+  rights remain unresolved. Document skills are source-available, not open source.
+- **B:** skills.sh directory discovery; the documented Vercel `skills` library
+  is version 1.7.6 at commit `d3701c11b1101251af14c9d148f026e1a47ebe17`,
+  under MIT. That license does not cover listed skills. A stable directory-search
+  interface and directory redistribution terms are not established by the
+  reviewed documentation. Library installation/removal telemetry defaults on;
+  no telemetry or library use is approved.
+
+**Neither source is selected or Accepted.** The author must choose the initial
+real source and resolve its rights/trust/account boundary before integration
+approval. The Agent Skills file format does not establish marketplace or
+Copilot interoperability. Recommend A's smaller review boundary without
+approving its content or granting account, purchase, download, or runtime access.
+
+The proposed first check uses a small original Demo Creator-owned local fixture
+manifest, not an external catalog adapter. The linked specification defines its
+required fields and Planned acceptance checks. Content digests identify bytes,
+not publisher authenticity, copyright, or distribution rights. Require informed
+item/revision/digest/scope-bound installation approval; installation starts
+disabled and never executes content or grants tools. Enable is separate from
+invocation and remains subject to F2's owning-session contract. Updates require
+renewed approval and verification before replacement, preserve the prior
+installation on verification failure, and start disabled after replacement.
+Disable the named item before explicit scoped removal; report failed removal
+as a retained disabled installation. Untrusted catalog/skill content cannot
+authorize tools or bypass validation. F3 remains Proposed, acceptance Planned,
+and implementation blocked on F2 and separate approval. Lead owns the canonical
+follow-up; Integrations owns eventual implementation.
+
 Local dictation has a separate proposed process-boundary decision in
 [ADR 0012](./0012-local-composer-dictation.md). It inserts editable text only;
 it never sends a transcript automatically.
