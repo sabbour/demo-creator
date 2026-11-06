@@ -1167,11 +1167,11 @@ export async function runElectronSmoke(
   assert.equal(projectNavigation.editionsHeadingWeight, "400",
     "The quiet Editions label must use regular text.");
   assert.equal(projectNavigation.projectNameWhiteSpace, "nowrap");
-  assert.match(projectNavigation.projectNameMask, /calc\(100% - 36px\)/,
-    "Long project names must fade over the final 36 pixels.");
+  assert.equal(projectNavigation.projectNameMask, "none",
+    "Fitting project names must not fade.");
   assert.equal(projectNavigation.editionNameWhiteSpace, "nowrap");
-  assert.match(projectNavigation.editionNameMask, /calc\(100% - 36px\)/,
-    "Long edition names must fade over the final 36 pixels.");
+  assert.equal(projectNavigation.editionNameMask, "none",
+    "Fitting edition names must not fade.");
   assert.equal(projectNavigation.projectRowHeight, projectNavigation.editionRowHeight,
     "Project and edition rows must have the same height.");
   assert.equal(projectNavigation.editionTitle, projectNavigation.editionName,
@@ -3433,6 +3433,7 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
     name: string;
     whiteSpace: string;
     mask: string;
+    editionMask: string;
     folderIcon: boolean;
     sidebarClientWidth: number;
     sidebarScrollWidth: number;
@@ -3481,6 +3482,7 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
     name: document.querySelector("#project-nav-group .project-nav-heading .fui-Text.project-nav-title")?.textContent,
     whiteSpace: getComputedStyle(document.querySelector("#project-nav-group .project-nav-heading .fui-Text.project-nav-title")).whiteSpace,
     mask: getComputedStyle(document.querySelector("#project-nav-group .project-nav-heading .fui-Text.project-nav-title")).maskImage,
+    editionMask: getComputedStyle(editionLabel).maskImage,
     folderIcon: Boolean(document.querySelector("#project-nav-group .project-folder-icon svg")),
     sidebarClientWidth: document.querySelector("#sidebar").clientWidth,
     sidebarScrollWidth: document.querySelector("#sidebar").scrollWidth,
@@ -3554,6 +3556,8 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
   });
   assert.match(longProjectName.mask, /linear-gradient/,
     "Long project names must fade at the row edge.");
+  assert.match(longProjectName.editionMask, /linear-gradient/,
+    "Long edition names must fade at the row edge.");
   assert.ok(longProjectName.projectTitleScrollWidth > longProjectName.projectTitleClientWidth,
     "Long project names must be clipped inside their faded label.");
   assert.ok(longProjectName.projectTitleRight <= longProjectName.projectHeadingRight + 1,
