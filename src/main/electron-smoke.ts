@@ -990,7 +990,7 @@ export async function runElectronSmoke(
     document.activeElement?.id === "resource-intake-input" &&
     document.querySelectorAll(".reference-row").length === 0
   `, "empty Reference intake");
-  await clickButton(window, "Add screenshot");
+  await clickButton(window, "Browse");
   await waitFor(window, 'document.querySelectorAll(".reference-row").length === 1', "media import");
   console.log("[electron-smoke] imported media");
   await save(window);
@@ -1280,7 +1280,7 @@ export async function runElectronSmoke(
     callback({ cancel: true });
   });
   await evaluate(window, "performance.clearResourceTimings(); return true;");
-  await clickButton(window, "Add screenshot");
+  await clickButton(window, "Browse");
   await waitFor(
     window,
     'document.querySelector(".resource-status")?.textContent.includes("active or external content")',
@@ -1709,13 +1709,27 @@ export async function runElectronSmoke(
     `A user must not edit a story while generation is pending. ${JSON.stringify(storyAfterBlockedGenerationEdit)}`);
   assert.equal(await evaluate(window, 'return document.querySelector("#canvas-title")?.textContent;'), "Edition 3");
   pendingDraft.release();
-  await waitFor(window, 'document.querySelector(".candidate-section")', "draft comparison");
+  await waitFor(window, `
+    document.querySelector("#notice")?.textContent.includes("Draft ready") &&
+    [...document.querySelectorAll("#chat-history .chat-proposal-summary button")]
+      .some((button) => button.textContent?.trim() === "Review changes")
+  `, "draft ready to review");
+  await clickButton(window, "Review changes");
+  await waitFor(window, `
+    const buttons = [...document.querySelectorAll("#changes-view .changes-actions button")];
+    document.querySelector("#changes-view .changes-summary")?.textContent?.startsWith("Proposed") &&
+      buttons.some((button) => button.textContent?.trim() === "Discard") &&
+      buttons.some((button) => button.textContent?.trim() === "Apply changes" && !button.disabled)
+  `, "draft proposal review");
   assert.deepEqual(electronSmokeDescriptionPrompts.slice(descriptionPromptCount),
     ["Persist a reviewed demo plan."],
     "The draft must complete after one description-only model request.");
   const beforeDiscard = await readProject(projectFile);
-  await clickButton(window, "Discard candidate");
-  await waitFor(window, '!document.querySelector(".candidate-section")', "candidate discard");
+  await clickButton(window, "Discard");
+  await waitFor(window, `
+    document.querySelector("#changes-view .changes-summary")?.textContent === "No proposed changes" &&
+    document.querySelectorAll("#changes-view .changes-actions button").length === 0
+  `, "discarded draft proposal");
   assert.deepEqual(
     findEdition(await readProject(projectFile), secondAddedEditionName).story,
     findEdition(beforeDiscard, secondAddedEditionName).story
@@ -1746,7 +1760,9 @@ export async function runElectronSmoke(
     ["Persist a reviewed demo plan."],
     "A failed draft attempt must not retry or send extra model requests.");
   assert.equal(await evaluate(window, 'return document.querySelector("#notice")?.textContent.includes("Smoke generation failure.");'), true);
-  assert.equal(await evaluate(window, `return !document.querySelector(".candidate-section") &&
+  assert.equal(await evaluate(window, `return document.querySelector("#changes-view .changes-summary")?.textContent === "No proposed changes" &&
+    ![...document.querySelectorAll("#changes-view .changes-actions button")]
+      .some((button) => button.textContent?.trim() === "Apply changes") &&
     !document.querySelector(".workspace-body").inert &&
     !document.querySelector("#sidebar").inert &&
     !document.querySelector("#content").inert &&
@@ -1773,53 +1789,65 @@ export async function runElectronSmoke(
     "stale comparison generation"
   );
   staleDraft.release();
-  await waitFor(window, 'document.querySelector(".candidate-section")', "stale draft comparison");
+  await waitFor(window, `
+    document.querySelector("#notice")?.textContent.includes("Draft ready") &&
+    [...document.querySelectorAll("#chat-history .chat-proposal-summary button")]
+      .some((button) => button.textContent?.trim() === "Review changes")
+  `, "stale draft ready to review");
   assert.deepEqual(electronSmokeDescriptionPrompts.slice(stalePromptCount),
     ["Persist a reviewed demo plan."],
     "A stale-candidate draft must finish after one model request.");
+  await clickButton(window, "Review changes");
   await waitFor(window, `
-    [...document.querySelectorAll(".candidate-section button")]
-      .some((button) => button.textContent?.trim() === "Accept draft" && !button.disabled)
-  `, "stale draft acceptance ready");
+    const buttons = [...document.querySelectorAll("#changes-view .changes-actions button")];
+    document.querySelector("#changes-view .changes-summary")?.textContent?.startsWith("Proposed") &&
+      buttons.some((button) => button.textContent?.trim() === "Apply changes" && !button.disabled)
+  `, "stale draft proposal review");
+  await clickSelector(window, "#canvas-tab-editor");
   await setInput(
     window,
     'textarea[placeholder="What should the audience hear?"]',
     0,
     "Edited after comparison."
   );
-  await clickButton(window, "Accept draft");
-  try {
-    await waitFor(
-      window,
-      'document.querySelector("#notice")?.textContent.includes("The plan changed since this comparison")',
-      "stale comparison refresh"
-    );
-  } catch (error) {
-    const state = await evaluate(window, `
-      return {
-        notice: document.querySelector("#notice")?.textContent,
-        editor: document.querySelector('#content textarea[placeholder="What should the audience hear?"]')?.value,
-        canvas: document.querySelector("#canvas-title")?.textContent,
-        dirty: document.querySelector("#save-state")?.textContent,
-        acceptDisabled: [...document.querySelectorAll(".candidate-section button")]
-          .find((button) => button.textContent?.trim() === "Accept draft")?.disabled,
-        busy: document.querySelector(".workspace-body")?.getAttribute("aria-busy")
-      };
-    `);
-    throw new Error(`${error instanceof Error ? error.message : String(error)} ${JSON.stringify(state)}`);
-  }
-  assert.equal(await evaluate(window, `
-    const accept = [...document.querySelectorAll(".candidate-section button")]
-      .find((button) => button.textContent?.trim() === "Accept draft");
-    return Boolean(accept && !accept.disabled) &&
-      document.querySelector("#save-state")?.textContent === "Saving…";
-  `), true);
+  await save(window);
+  const savedBeforeStaleApply = await readProject(projectFile);
+  assert.equal(
+    findEdition(savedBeforeStaleApply, secondAddedEditionName).story.cues[0]?.narration,
+    "Edited after comparison."
+  );
+  await clickSelector(window, "#canvas-tab-changes");
+  await waitFor(window, `
+    [...document.querySelectorAll("#changes-view .changes-actions button")]
+      .some((button) => button.textContent?.trim() === "Apply changes" && !button.disabled)
+  `, "stale proposal ready after the manual save");
+  const beforeFirstStaleApply = await readFile(projectFile);
+  await clickButton(window, "Apply changes");
+  await waitFor(window, `
+    document.querySelector("#notice")?.textContent.includes("The plan changed since this comparison") &&
+    [...document.querySelectorAll("#changes-view .changes-actions button")]
+      .some((button) => button.textContent?.trim() === "Apply changes" && !button.disabled)
+  `, "stale comparison refresh");
+  assert.deepEqual(await readFile(projectFile), beforeFirstStaleApply,
+    "The first stale Apply must refresh the comparison without writing the generated story.");
+  const refreshedDiff = await evaluate<Array<{ before: string; after: string }>>(window, `
+    return [...document.querySelectorAll("#changes-view .chat-diff-entry")].map((entry) => ({
+      before: entry.querySelector(".chat-diff-before .chat-diff-value-text")?.textContent?.trim() ?? "",
+      after: entry.querySelector(".chat-diff-after .chat-diff-value-text")?.textContent?.trim() ?? ""
+    }));
+  `);
+  assert.ok(refreshedDiff.some(({ before }) => before === "Edited after comparison."),
+    "The refreshed comparison must show the saved manual edit as Before.");
+  assert.ok(refreshedDiff.some(({ after }) => after === generatedStory.cues[0]?.narration),
+    "The refreshed comparison must retain the same generated story as the proposal.");
 
   const savedBeforeCandidateFailure = await readProject(projectFile);
   const failedCandidateSave = holdNextSave();
-  await clickButton(window, "Accept draft");
+  await clickButton(window, "Apply changes");
   await failedCandidateSave.started;
-  assert.equal(await evaluate(window, `return document.querySelector(".workspace-body").inert &&
+  assert.equal(await evaluate(window, `return !document.querySelector(".workspace-body").inert &&
+    document.querySelector("#sidebar").inert &&
+    document.querySelector("#content").inert &&
     document.querySelector("#chat-panel").inert &&
     document.querySelector("#open-project-button").disabled;`), true);
   failedCandidateSave.fail(new Error("Smoke candidate save failure."));
@@ -1829,11 +1857,13 @@ export async function runElectronSmoke(
     "candidate save failure"
   );
   assert.equal(await evaluate(window, `
-    const accept = [...document.querySelectorAll(".candidate-section button")]
-      .find((button) => button.textContent?.trim() === "Accept draft");
-    return Boolean(accept && !accept.disabled) &&
+    const apply = [...document.querySelectorAll("#changes-view .changes-actions button")]
+      .find((button) => button.textContent?.trim() === "Apply changes");
+    return Boolean(apply && !apply.disabled) &&
+      document.querySelector("#changes-view .changes-summary")?.textContent?.startsWith("Proposed") &&
       !document.querySelector(".workspace-body").inert &&
       !document.querySelector("#chat-panel").inert &&
+      !document.querySelector("#sidebar").inert &&
       !document.querySelector("#content").inert &&
       !document.querySelector("#open-project-button").disabled;
   `), true);
@@ -1843,13 +1873,18 @@ export async function runElectronSmoke(
   );
   console.log("[electron-smoke] failed candidate saves keep the comparison and saved edition available for retry");
 
-  await clickButton(window, "Accept draft");
+  await clickButton(window, "Apply changes");
   await waitFor(
     window,
-    'document.querySelector("#notice")?.textContent.includes("Draft accepted and saved")',
-    "draft acceptance"
+    'document.querySelector("#notice")?.textContent.includes("Story changes applied and saved.")',
+    "draft Apply"
   );
-  assert.equal(await evaluate(window, 'return !document.querySelector(".candidate-section");'), true);
+  assert.equal(await evaluate(window, `
+    document.querySelector("#canvas-tab-editor")?.getAttribute("aria-selected") === "true" &&
+      !document.querySelector("#changes-view") &&
+      ![...document.querySelectorAll("#chat-history .chat-proposal-summary button")]
+        .some((button) => button.textContent?.trim() === "Review changes")
+  `), true);
   assert.equal(await evaluate(window, 'return document.querySelector("#review-state-badge")?.textContent;'), "Draft");
   await clickButton(window, "Mark reviewed");
   await waitFor(
@@ -1872,7 +1907,7 @@ export async function runElectronSmoke(
   await mkdir(path.dirname(screenshotPath), { recursive: true });
   await writeFile(screenshotPath, (await window.webContents.capturePage()).toPNG());
   console.log(`[electron-smoke] saved workspace screenshot to ${screenshotPath}`);
-  console.log("[electron-smoke] deferred generation, discard/failure safety, stale acceptance, and review-state saves passed");
+  console.log("[electron-smoke] deferred generation, discard/failure safety, stale comparison refresh, explicit second Apply, and review-state saves passed");
 
   await clickReferences(window);
   assert.equal(await removeReferenceIsDisabled(window), true);
@@ -1989,14 +2024,27 @@ export async function runElectronSmoke(
   lateDraft.release();
   await waitFor(
     window,
-    'document.querySelector(".candidate-section") && document.querySelector("#notice")?.textContent.includes("Draft ready")',
+    `document.querySelector("#notice")?.textContent.includes("Draft ready") &&
+      [...document.querySelectorAll("#chat-history .chat-proposal-summary button")]
+        .some((button) => button.textContent?.trim() === "Review changes")`,
     "late-result draft comparison"
   );
   assert.equal(await evaluate(window, `
-    return document.querySelector(".candidate-section") &&
+    return document.querySelector(".chat-proposal-summary") &&
+      [...document.querySelectorAll(".chat-proposal-summary button")]
+        .some((button) => button.textContent?.trim() === "Review changes") &&
       document.querySelector("#project-label")?.textContent === "Electron Smoke Project";
   `), true, "The late result must remain attached to its original project.");
-  await clickButton(window, "Discard candidate");
+  await clickButton(window, "Review changes");
+  await waitFor(window, `
+    document.querySelector("#changes-view .changes-summary")?.textContent?.startsWith("Proposed") &&
+    [...document.querySelectorAll("#changes-view .changes-actions button")]
+      .some((button) => button.textContent?.trim() === "Discard")
+  `, "late-result proposal review");
+  await clickButton(window, "Discard");
+  await waitFor(window,
+    'document.querySelector("#changes-view .changes-summary")?.textContent === "No proposed changes"',
+    "late-result discard");
   assert.deepEqual(await readProject(projectFile), savedBeforeLateGeneration);
   assert.deepEqual(electronSmokeDescriptionPrompts, Array(4).fill("Persist a reviewed demo plan."),
     "Each Generate Draft action must send exactly one saved project description.");

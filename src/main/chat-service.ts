@@ -33,6 +33,7 @@ import { copilotErrorMessage } from "../shared/copilot-errors.js";
 
 interface PreparedRequest extends ChatRequestPreview {
   sourceStory: Story;
+  sourceFilePath: string;
   descriptionOnly?: true;
 }
 
@@ -47,6 +48,10 @@ interface PreparedBatchRequest extends ChatBatchRequestPreview {
 }
 
 interface CandidateRecord extends ChatCandidate {
+  descriptionOnly?: {
+    projectFilePath: string;
+    description: string;
+  };
   beforeStory: Story;
   beforeReviewState: "draft" | "reviewed";
   diffDigest: string;
@@ -167,7 +172,8 @@ export class ChatService {
       responseSchema: generatedStorySchemaForPreview(),
       ...(typeof reasoningEffort === "string" ? { reasoningEffort } : {}),
       ...(typeof contextWindowTokens === "number" ? { contextWindowTokens } : {}),
-      sourceStory
+      sourceStory,
+      sourceFilePath: context.filePath
     };
     this.preparedBatch = undefined;
     this.prepared = prepared;
@@ -551,6 +557,7 @@ export class ChatService {
       if (
         current.project.id !== request.projectId ||
         current.version !== request.projectVersion ||
+        (request.descriptionOnly && current.filePath !== request.sourceFilePath) ||
         !this.copilot.isModelAvailable(request.modelId)
       ) {
         throw new Error("The project, edition, model, or saved version changed. Review the request again.");
@@ -588,7 +595,8 @@ export class ChatService {
       const after = this.projectStore.getOpenProjectContext();
       if (
         after.project.id !== request.projectId ||
-        after.version !== request.projectVersion
+        after.version !== request.projectVersion ||
+        (request.descriptionOnly && after.filePath !== request.sourceFilePath)
       ) {
         throw new Error("The project changed while the proposal was being generated. Reload and prepare a new request.");
       }
@@ -614,7 +622,10 @@ export class ChatService {
         ...(a2uiUnavailable ? { a2uiUnavailable: true } : {}),
         beforeStory: structuredClone(request.sourceStory),
         beforeReviewState: afterEdition.reviewState,
-        diffDigest: digest(diff)
+        diffDigest: digest(diff),
+        ...(request.descriptionOnly ? {
+          descriptionOnly: { projectFilePath: request.sourceFilePath, description: request.prompt }
+        } : {})
       };
       this.candidate = record;
       stream.complete(record.message);
@@ -686,19 +697,42 @@ export class ChatService {
     const candidate = this.requireCandidate(candidateId);
     const current = this.projectStore.getOpenProjectContext();
     await this.projectStore.assertCurrentVersion(current.version);
-    if (current.project.id !== candidate.projectId || current.version !== candidate.projectVersion) {
+    if (candidate.descriptionOnly && (
+      current.filePath !== candidate.descriptionOnly.projectFilePath ||
+      current.project.id !== candidate.projectId ||
+      current.project.description !== candidate.descriptionOnly.description
+    )) {
+      this.candidate = undefined;
+      throw new Error("The project or its description changed. Prepare a new description-only draft.");
+    }
+    if (!candidate.descriptionOnly &&
+        (current.project.id !== candidate.projectId || current.version !== candidate.projectVersion)) {
       this.candidate = undefined;
       throw new Error("This proposal is stale. Reload the project and prepare a new consented request.");
     }
     const edition = current.project.editions.find((item) => item.id === candidate.editionId);
-    if (!edition || JSON.stringify(edition.story) !== JSON.stringify(candidate.beforeStory)) {
+    if (!edition || (
+      JSON.stringify(edition.story) !== JSON.stringify(candidate.beforeStory) &&
+      (!candidate.descriptionOnly || current.version === candidate.projectVersion)
+    )) {
       this.candidate = undefined;
       throw new Error("The selected story changed. Prepare a new consented request.");
     }
     const diff = buildStoryDiff(candidate.beforeStory, candidate.story);
-    if (digest(diff) !== candidate.diffDigest) {
+    if (
+      digest(diff) !== candidate.diffDigest ||
+      JSON.stringify(candidate.story) !== JSON.stringify(validateStory(candidate.story))
+    ) {
       this.candidate = undefined;
       throw new Error("The displayed change proposal is invalid. Prepare a new consented request.");
+    }
+    if (candidate.descriptionOnly && current.version !== candidate.projectVersion) {
+      candidate.beforeStory = structuredClone(edition.story);
+      candidate.beforeReviewState = edition.reviewState;
+      candidate.projectVersion = current.version;
+      candidate.diff = buildStoryDiff(candidate.beforeStory, candidate.story);
+      candidate.diffDigest = digest(candidate.diff);
+      delete candidate.a2uiSurface;
     }
     candidate.applyApprovalId = randomUUID();
     return publicCandidate(candidate);
@@ -843,9 +877,24 @@ export class ChatService {
     this.busy = true;
     try {
       const context = this.projectStore.getOpenProjectContext();
-      await this.projectStore.assertCurrentVersion(candidate.projectVersion);
-      if (context.project.id !== candidate.projectId || context.version !== candidate.projectVersion) {
-        throw new Error("The change proposal is stale. Reload the project and review a fresh comparison.");
+      if (candidate.descriptionOnly) {
+        await this.projectStore.assertCurrentVersion(context.version);
+        if (
+          context.filePath !== candidate.descriptionOnly.projectFilePath ||
+          context.project.id !== candidate.projectId ||
+          context.project.description !== candidate.descriptionOnly.description
+        ) {
+          this.candidate = undefined;
+          throw new Error("The project or its description changed. Prepare a new description-only draft.");
+        }
+        if (context.version !== candidate.projectVersion) {
+          throw new Error("The plan changed since this comparison. Review the refreshed comparison and apply again.");
+        }
+      } else {
+        await this.projectStore.assertCurrentVersion(candidate.projectVersion);
+        if (context.project.id !== candidate.projectId || context.version !== candidate.projectVersion) {
+          throw new Error("The change proposal is stale. Reload the project and review a fresh comparison.");
+        }
       }
       const edition = context.project.editions.find((item) => item.id === candidate.editionId);
       const diff = buildStoryDiff(candidate.beforeStory, candidate.story);
@@ -1096,7 +1145,7 @@ export class ChatService {
     }
     this.prepared = undefined;
     this.preparedBatch = undefined;
-    this.candidate = undefined;
+    if (!this.candidate?.descriptionOnly) this.candidate = undefined;
     this.batchCandidate = undefined;
     this.undo = undefined;
     this.batchUndo = undefined;
@@ -1129,7 +1178,12 @@ export class ChatService {
 }
 
 function withoutSourceStory(request: PreparedRequest): ChatRequestPreview {
-  const { sourceStory: _sourceStory, descriptionOnly: _descriptionOnly, ...preview } = request;
+  const {
+    sourceStory: _sourceStory,
+    sourceFilePath: _sourceFilePath,
+    descriptionOnly: _descriptionOnly,
+    ...preview
+  } = request;
   return preview;
 }
 

@@ -145,7 +145,7 @@ describe playback, Pack Builder, live capture, or publishing.
    least one cue, narration for every cue, and a summary for each action.
    Editing a cue, action, or reference link returns the edition to Draft.
 
-## Generate and accept a draft
+## Generate and apply a draft
 
 1. Wait for the project description to save. The app saves edits automatically.
    A draft request uses only that saved description, fixed app instructions,
@@ -156,17 +156,22 @@ describe playback, Pack Builder, live capture, or publishing.
    retry. Read the status, then choose a model from the available list in the
    edition editor or chat panel.
 
-3. Open an edition and select **Generate draft**. Review the consent dialog.
-   It shows the description that will be sent. Select **Send description and
-   generate draft** only when you want to send it.
+3. Open an edition and select **Generate draft**. The app sends one request
+   with only the saved project description. It shows a separate chat message
+   with the disclosure `Sent: project description only`. It does not open a
+   consent dialog.
 
-4. Compare the candidate with the current plan. Select **Discard candidate**
-   to leave the project unchanged. Select **Accept draft** to save the story
-   and keep the edition in Draft state.
+4. Select **Review changes** in the chat message to open the edition's
+   **Changes** view. Review the **Before** and **Proposed** values. Select
+   **Discard** to leave the saved project unchanged. Select **Apply changes**
+   to save the proposed story. The edition stays in Draft state.
 
-5. If the plan changed after the comparison, review the refreshed comparison
-   and select **Accept draft** again. Mark the saved plan reviewed as a
-   separate step.
+5. If you edit and save the story after the comparison, the first
+   **Apply changes** refreshes the comparison but does not save the proposed
+   story. Review the new comparison, then select **Apply changes** again to
+   apply it. This refresh works only for the same project while its saved
+   description stays unchanged. Mark the saved plan reviewed as a separate
+   step.
 
 ## Use chat and canvases
 
@@ -260,9 +265,14 @@ confirm dragging, Snap Layout hover, title-bar double-click, and **Alt+F4**.
   another model automatically, and the saved plan remains unchanged. Keep
   authoring manually or try again after the reported connection or model issue
   is resolved.
-- **A chat proposal is stale or invalid:** The app rejects the proposal and
-  keeps the saved story. Reload the project if another app changed `demo.yaml`.
-  Select the current edition and References, then send a new request.
+- **A description-only draft is stale:** If you edit and save its story in
+  Demo Creator, the first **Apply changes** refreshes the comparison and does
+  not save the proposed story. Review the refreshed comparison and select
+  **Apply changes** again. The app rejects the draft if the project or its
+  saved description changed.
+- **An ordinary chat or batch proposal is stale or invalid:** The app rejects
+  the proposal and keeps the saved story. Reload the project if another app
+  changed `demo.yaml`. Then prepare a new request.
 - **Chat or canvas state does not save:** If the app says the project saved but
   chat state did not, the story is already in `demo.yaml`. Select **Retry
   saving chat and canvas state**. This saves local history and canvas context;
