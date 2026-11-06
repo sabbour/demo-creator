@@ -1,6 +1,8 @@
 # ADR 0013: Give each project explicit local Git history
 
-**Status:** Proposed.
+**Status:** Proposed, with the bounded Stage 1 initialization policy accepted
+by the author on 2026-11-05. Implementation, testing, and C8 acceptance are
+not established by that decision; Stage 2 remains Proposed.
 
 ## Context
 
@@ -8,6 +10,13 @@ The author wants each project to have a local Git repository that can later
 publish to GitHub under a selected account or organization. Projects are
 moving to a physical folder layout. The author has also approved autosave as a
 separate direction.
+
+The local Stage 1 contract is bounded in the linked specification, which
+records the author's 2026-11-05 `ask_user` choice to initialize version
+history automatically for new projects. That bounded policy is accepted;
+it does not approve an automatic first content commit, install a Git engine,
+establish implementation/testing or C8 acceptance, or grant Stage 2 remote
+publishing or account permissions.
 
 The architecture must separate autosave from version history. Autosave writes
 the current validated project to disk. A named commit records an explicit
@@ -71,17 +80,38 @@ profiles; this ADR does not treat that proposal as implemented evidence.
 ## Decision
 
 Recommend option 1: use a pinned `isomorphic-git` dependency in the main
-process for local Git, checkpoint, history, and Git transport. Validate its
-Windows behavior, supported merge and diff operations, license, package size,
-and maintenance status before implementation. Do not invoke a shell or
-repository hooks. If the library cannot meet the required GitHub or
-conflict-handling contract, stop and revisit the engine choice rather than
-adding an unreviewed fallback.
+process for local Git, checkpoint, and history. Git transport and merge
+requirements belong to Stage 2. No Git engine is declared in the current
+runtime dependencies; do not repurpose unrelated subprocess wrappers.
+Validate exact-byte local trees, atomic ref updates, Windows behavior,
+license/notices, package size, and maintenance status in the first local
+slice. This review performs no install or live lookup. Do not invoke a shell
+or repository hooks. If the library fails the bounded local contract, stop
+and revisit the engine choice. Validate Stage 2 transport separately before
+remote implementation; a remote limitation must not introduce an unreviewed
+fallback or silently widen Stage 1.
 
-Use one Git repository at each version 2 project root. Initialize it for new
-version 2 projects; add it to existing version 2 projects only after explicit
-author opt-in. Keep version 1 projects unchanged until the author separately
-migrates them.
+Use one app-managed Git repository at a standalone version-2 project root.
+Automatically initialize it for new dedicated projects after successful
+project creation, subject to repository safety checks. This follows the
+author's accepted choice, replacing the unchecked creation-time
+recommendation. Initialization creates no commit; the first content
+checkpoint still requires explicit **Save version**. Existing projects
+require explicit **Enable version history**, including after an explicit
+copy or migration into a fresh dedicated folder. Refuse unmanaged existing
+or parent repositories, worktrees,
+submodules, links, and indirection rather than adding an adoption/nesting
+flow. Keep version 1 projects unchanged until the author separately migrates
+them and then enables history.
+
+Bind managed Git state to the store's canonical `demo.yaml` path, project ID,
+filesystem/repository identity, full layout `version`, and expected branch
+tip. A manifest revision, project name, copied ID, or Git commit ID cannot
+replace those guards. Record managed repository identity in main-owned app
+data, separately from directory ownership. Do not extend D2 Delete or
+ownership-copy migration to accept `.git`; their existing refusal preserves
+the repository. Use one initially unborn `refs/heads/main` and fixed local
+commit identity, without inferring an account.
 
 Track only the project manifest, edition files, app-generated ignore rules,
 and approved reference metadata. This includes public-link metadata and
@@ -95,9 +125,23 @@ branches per edition.
 
 Autosave writes validated files through the project store and creates no
 commit. **Save version** creates an explicit named checkpoint. Apply, Mark
-reviewed, and Undo never commit automatically. The Changes canvas compares
-commits and working-tree changes. Restore creates an ordinary reviewable
-change and a later commit; it never rewrites history.
+reviewed, Undo, and Redo never commit automatically. The Changes canvas compares
+commits and working-tree changes. Build each checkpoint tree from the exact
+validated allowlist, not the current index or arbitrary project files.
+Flush pending edits before preparing the checkpoint; expire its review if
+source, sidecars, or the branch tip changes. Publish one atomic ref update
+from the expected tip and verify uncertain outcomes before retry.
+
+Restore creates a whole-project Changes candidate. Explicit Apply uses the
+store's revision checks and journal, writes a fresh manifest revision, and
+does not create a commit. Only a later, separate **Save version** can do
+that. Read-only history and compare do not save or initialize the project.
+Restore reuses existing, hash-validated reference assets and sidecars; it
+blocks if they are missing or changed, even when Git contains a sidecar.
+It does not fetch or regenerate media. The store needs a narrow restore
+path that skips ordinary unreferenced-media cleanup so excluded bytes remain
+unchanged. Do not route a whole-project restore through the current
+story-only candidate API or bypass the store with Git checkout.
 
 For GitHub, reuse the existing host/account connection model but require the
 author to select the account, host, owner, repository, and visibility for each
@@ -118,6 +162,12 @@ defines behavior, acceptance, and the proposed M1c milestone.
 - Project history remains local and usable without a GitHub connection.
 - Explicit commits provide named checkpoints without changing autosave or
   editor Undo semantics.
+- Stage 1 needs only local Git and a bounded store/Changes extension, not a
+  publishing connection, new schema, automatic commit observer, Git CLI,
+  branch manager, or generic version-control framework.
+- History-enabled folders remain ineligible for the current D2 Delete and
+  ownership-copy migration flows. This keeps their repository bytes intact
+  without weakening the existing ownership allowlist.
 - Excluding all retained media and authenticated page captures keeps local
   evidence and private snapshots out of remote repositories, but a clone may
   not contain the media named in its reference metadata or be able to rebuild
@@ -130,6 +180,15 @@ defines behavior, acceptance, and the proposed M1c milestone.
   network operation is approved by this proposal.
 - The proposed milestone depends on version 2 physical folders and approved
   autosave behavior. It remains separate from M2 Pack repository publishing.
+- Stage 1 architecture/readiness is GO once the existing autosave/Undo
+  verification supplies passing prerequisite evidence. The initialization
+  choice is resolved and needs no repeated approval; no other material
+  Stage 1 product choice remains open. The bounded first slice is offline
+  engine validation, automatic initialization for new dedicated projects,
+  explicit enable for existing projects, and explicit checkpoints.
+  History/compare and guarded restore follow within Stage 1. Acceptance
+  criteria remain Planned; this GO is not implementation, testing, or C8
+  author acceptance and grants no Stage 2 permissions.
 
 ## Related decisions
 
