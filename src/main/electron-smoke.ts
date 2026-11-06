@@ -7,18 +7,36 @@ import type { DemoProject, Edition, Story } from "../shared/model.js";
 import {
   chatBatchInstructions,
   chatStoryInstructions,
+  descriptionChatInstructions,
   type DraftClient,
   type DraftClientFactory,
   type DraftSession
 } from "./copilot.js";
 import type { CopilotClientOptions, GetAuthStatusResponse, ModelInfo, SessionConfig } from "@github/copilot-sdk";
-import { validateStory } from "../shared/validation.js";
+import { generatedChatResponseSchema, validateStory } from "../shared/validation.js";
 import { readProjectLayout } from "./project-layout.js";
 import { ProjectStore } from "./project-store.js";
 import { copilotIconPaths } from "../renderer/icons.js";
 
 export const electronSmokeChatPrompts: string[] = [];
 export const electronSmokeChatBatchPrompts: string[] = [];
+const electronSmokeDescriptionPrompts: string[] = [];
+const smokeDescriptionStory: Story = {
+  cues: [{
+    id: "smoke-generated-cue",
+    narration: "Generated narration for the smoke test.",
+    actions: [{
+      id: "smoke-generated-action",
+      kind: "click",
+      summary: "Open the saved project."
+    }]
+  }]
+};
+const smokeDescriptionResponse = {
+  message: "Review the proposed changes.",
+  story: smokeDescriptionStory,
+  a2uiMessages: []
+};
 let smokeAuthChecks = 0;
 let smokeChatRequestBarrier: { started: () => void; wait: Promise<void> } | null = null;
 const smokeArtifactsDirectory = process.env.DEMO_CREATOR_SMOKE_ARTIFACTS
@@ -125,7 +143,19 @@ class ElectronSmokeDraftClient implements DraftClient {
     assert.equal(config.requestCanvasRenderer, false);
     assert.deepEqual(await readdir(config.workingDirectory ?? ""), []);
     return {
-      sendAndWait: async (prompt) => {
+      sendAndWait: async (prompt, schema) => {
+        if (config.systemMessage?.content === descriptionChatInstructions) {
+          assert.equal(schema, generatedChatResponseSchema);
+          assert.equal(prompt, "Persist a reviewed demo plan.");
+          electronSmokeDescriptionPrompts.push(prompt);
+          const barrier = smokeChatRequestBarrier;
+          smokeChatRequestBarrier = null;
+          if (barrier) {
+            barrier.started();
+            await barrier.wait;
+          }
+          return structuredClone(smokeDescriptionResponse);
+        }
         const payload = JSON.parse(prompt) as {
           message: string;
           story?: Story;
@@ -240,7 +270,7 @@ export async function runElectronSmoke(
     release: () => void;
     fail: (error: Error) => void;
   },
-  holdNextDraft: () => { resolve: (story: Story) => void; reject: (error: Error) => void },
+  _holdNextDraft: () => { resolve: (story: Story) => void; reject: (error: Error) => void },
   failNextMetadataSaveAfterSourceContains: (marker: string) => void,
   recentProjectPaths: { first: string; second: string; missing: string },
   failNextRecentWrite: () => void,
@@ -362,6 +392,8 @@ export async function runElectronSmoke(
     error: null
   });
   assert.equal(electronSmokeChatPrompts.length, 0, "Listing recent projects must not send a model request.");
+  assert.equal(electronSmokeDescriptionPrompts.length, 0,
+    "Listing recent projects must not send a project-description request.");
   await waitFor(
     window,
     'document.querySelector("#copilot-status")?.textContent === "No stored Copilot sign-in is available. You can still edit and save projects."',
@@ -416,7 +448,8 @@ export async function runElectronSmoke(
       noProject: document.querySelector("#project-label")?.textContent === "No project open",
       status: document.querySelector("#copilot-status")?.textContent,
       focusedControl: document.activeElement?.id,
-      oneSection: document.querySelectorAll(".settings-nav .settings-nav-item").length === 1,
+      categories: [...document.querySelectorAll(".settings-nav .settings-nav-item")]
+        .map((item) => ({ id: item.id, current: item.getAttribute("aria-current") })),
       fluentSurface: dialog.classList.contains("fui-DialogSurface"),
       fluentCheckButton: button.classList.contains("fui-Button"),
       visible: rect.width > 0 && rect.height > 0,
@@ -427,7 +460,10 @@ export async function runElectronSmoke(
     noProject: true,
     status: "No stored Copilot sign-in is available. You can still edit and save projects.",
     focusedControl: "close-settings",
-    oneSection: true,
+    categories: [
+      { id: "settings-category-copilot", current: "page" },
+      { id: "settings-category-video", current: "false" }
+    ],
     fluentSurface: true,
     fluentCheckButton: true,
     visible: true,
@@ -473,6 +509,10 @@ export async function runElectronSmoke(
   window.webContents.sendInputEvent({ type: "keyUp", keyCode: "TAB" });
   await waitFor(window, 'document.activeElement?.id === "settings-category-copilot"',
     "Copilot category Tab focus");
+  window.webContents.sendInputEvent({ type: "keyDown", keyCode: "TAB" });
+  window.webContents.sendInputEvent({ type: "keyUp", keyCode: "TAB" });
+  await waitFor(window, 'document.activeElement?.id === "settings-category-video"',
+    "Video tools category Tab focus");
   const projectSettingsCount = await evaluate<number>(
     window,
     `return document.querySelectorAll("#settings-project-list button").length;`
@@ -528,25 +568,46 @@ export async function runElectronSmoke(
   assert.deepEqual(await evaluate(window, `return {
     width: window.innerWidth,
     documentWidth: document.documentElement.scrollWidth,
-    rowsFit: [...document.querySelectorAll(".recent-project-row")]
-      .every((row) => row.scrollWidth <= row.clientWidth),
-    controlsReachable: [...document.querySelectorAll(".recent-project-row button")]
-      .every((button) => button.tabIndex === 0 && button.getClientRects().length > 0),
-    pathsAccessible: [...document.querySelectorAll(".recent-project-path")]
-      .every((element) => {
-        const style = getComputedStyle(element);
-        const button = element.closest("button");
-        return Boolean(element.textContent.trim() && element.getClientRects().length &&
-          button?.getAttribute("aria-description") === element.textContent &&
-          (style.overflowWrap === "anywhere" ||
-            (style.textOverflow === "ellipsis" && style.overflowX === "hidden")));
-      })
+    rows: [...document.querySelectorAll(".sidebar-project-list .recent-project-tree")].map((group) => {
+      const row = group.querySelector(".project-nav-row");
+      const buttons = [...(row?.querySelectorAll("button") ?? [])];
+      const open = buttons.find((button) => button.getAttribute("aria-label")?.startsWith("Open "));
+      return {
+        name: group.querySelector(".nav-label")?.textContent?.trim(),
+        path: group.getAttribute("data-project-path"),
+        rowFits: Boolean(row && row.scrollWidth <= row.clientWidth),
+        controlsReachable: buttons.length === 2 &&
+          buttons.every((button) => button.tabIndex === 0 && button.getClientRects().length > 0),
+        pathAccessible: Boolean(group.getAttribute("data-project-path") &&
+          open?.getAttribute("aria-description") === group.getAttribute("data-project-path"))
+      };
+    })
   };`), {
     width: 640,
     documentWidth: 640,
-    rowsFit: true,
-    controlsReachable: true,
-    pathsAccessible: true
+    rows: [
+      {
+        name: "Unavailable project",
+        path: recentProjectPaths.missing,
+        rowFits: true,
+        controlsReachable: true,
+        pathAccessible: true
+      },
+      {
+        name: "Recent A",
+        path: recentProjectPaths.first,
+        rowFits: true,
+        controlsReachable: true,
+        pathAccessible: true
+      },
+      {
+        name: "Recent B",
+        path: recentProjectPaths.second,
+        rowFits: true,
+        controlsReachable: true,
+        pathAccessible: true
+      }
+    ]
   }, "Recent-project rows must fit at 640 CSS pixels and expose keyboard-accessible controls.");
   window.setContentSize(originalWidth, originalHeight);
   const originalRecentBytes = await readFile(path.join(userDataDirectory, "recent-projects.json"));
@@ -554,7 +615,7 @@ export async function runElectronSmoke(
   await waitFor(window, 'document.querySelector("#notice")?.classList.contains("notice-error")', "missing recent project error");
   assert.deepEqual(await evaluate(window, `return {
     projectLabel: document.querySelector("#project-label")?.textContent,
-    rows: document.querySelectorAll(".recent-project-row").length
+    rows: document.querySelectorAll(".sidebar-project-list .recent-project-tree").length
   };`), {
     projectLabel: "No project open",
     rows: 3
@@ -563,20 +624,20 @@ export async function runElectronSmoke(
   assert.deepEqual(await readFile(path.join(userDataDirectory, "recent-projects.json")), originalRecentBytes);
 
   failNextRecentWrite();
-  await clickSelector(window, 'button[aria-label="Remove Recent A from recent projects"]');
+  await removeRecentProjectFromRow(window, recentProjectPaths.first, "Recent A");
   await waitFor(
     window,
-    'document.querySelector(".recent-projects-status")?.textContent.includes("could not be saved")',
+    '[...document.querySelectorAll(".sidebar-project-list .sidebar-empty")].some((item) => item.textContent?.toLowerCase().includes("could not be saved"))',
     "failed recent-project removal"
   );
-  assert.equal(await evaluate(window, `return document.querySelectorAll(".recent-project-row").length;`), 3);
+  assert.equal(await evaluate(window, `return document.querySelectorAll(".sidebar-project-list .recent-project-tree").length;`), 3);
   assert.deepEqual(await readFile(path.join(userDataDirectory, "recent-projects.json")), originalRecentBytes);
   assert.deepEqual(await snapshotDirectory(path.dirname(recentProjectPaths.first)), recentAState);
   assert.equal(await snapshotDirectory(recentChatStatePath), null,
     "Removing a recent entry must not create or change M1b chat metadata.");
 
-  await clickSelector(window, 'button[aria-label="Remove Recent A from recent projects"]');
-  await waitFor(window, 'document.querySelectorAll(".recent-project-row").length === 2', "remove recent project");
+  await removeRecentProjectFromRow(window, recentProjectPaths.first, "Recent A");
+  await waitFor(window, 'document.querySelectorAll(".sidebar-project-list .recent-project-tree").length === 2', "remove recent project");
   assert.deepEqual(await evaluate(window, "return window.demoCreator.getRecentProjects();"), {
     entries: [
       { name: "Unavailable project", projectFilePath: recentProjectPaths.missing },
@@ -915,14 +976,20 @@ export async function runElectronSmoke(
   await waitFor(window, '!document.querySelector("#new-project-dialog")?.open', "invalid form cancellation");
   console.log("[electron-smoke] invalid project name did not change recent-project order or current project");
 
+  await saveProjectResourceEnrichmentOff(window, projectFile);
   await clickReferences(window);
   console.log("[electron-smoke] opened references");
   await clickSelector(window, "#add-reference-nav");
-  await waitFor(window, '!document.querySelector("#add-link-form")?.classList.contains("hidden")',
-    "inline Add reference action");
-  await clickButton(window, "Cancel");
-  await waitFor(window, 'document.querySelector("#add-link-form")?.classList.contains("hidden")',
-    "inline Add reference cancellation");
+  await waitFor(window, `
+    document.querySelector("#resource-intake-input") &&
+    [...document.querySelectorAll(".resource-intake-actions button")]
+      .some((button) => button.textContent?.trim() === "Add")
+  `, "Reference intake");
+  await clickButton(window, "Add");
+  await waitFor(window, `
+    document.activeElement?.id === "resource-intake-input" &&
+    document.querySelectorAll(".reference-row").length === 0
+  `, "empty Reference intake");
   await clickButton(window, "Add screenshot");
   await waitFor(window, 'document.querySelectorAll(".reference-row").length === 1', "media import");
   console.log("[electron-smoke] imported media");
@@ -1183,35 +1250,27 @@ export async function runElectronSmoke(
   assert.equal(referenceProject.references[0]?.notes, "Updated screenshot notes");
   assert.deepEqual(findEdition(referenceProject, firstAddedEditionName).story, storyBeforeReferenceChanges);
 
-  await clickButton(window, "Add link");
-  await waitFor(
-    window,
-    '!document.querySelector("#add-link-form")?.classList.contains("hidden")',
-    "add link form"
-  );
-  await setInput(window, 'input[placeholder="For example, Product overview"]', 0, "Reference guide");
-  await clickSelector(window, "#add-link-form .button-primary");
-  await waitFor(
-    window,
-    'document.querySelector("#notice")?.classList.contains("notice-error")',
-    "title-only link validation"
-  );
-  assert.equal(await evaluate(window, `
-    return document.querySelector("#notice")?.textContent.includes("Enter an HTTP or HTTPS link.") &&
-      document.activeElement?.getAttribute("placeholder") === "https://";
-  `), true);
-  assert.equal(await evaluate(window, `
-    return document.querySelectorAll(".reference-row").length === 1 &&
-      document.querySelector("#save-state")?.textContent?.startsWith("Saved");
-  `), true);
-  assert.equal((await readProject(projectFile)).references.length, 1);
-  await setInput(window, 'input[placeholder="https://"]', 0, "https://example.test/guide");
-  await clickSelector(window, "#add-link-form .button-primary");
+  await setInput(window, "#resource-intake-input", 0, "https://example.test/guide");
+  await clickButton(window, "Add");
   await waitFor(window, 'document.querySelectorAll(".reference-row").length === 2', "valid link addition");
+  await evaluate(window, `
+    const row = [...document.querySelectorAll(".reference-row")]
+      .find((item) => item.querySelector(".reference-uri")?.textContent?.trim() === "https://example.test/guide");
+    const edit = [...(row?.querySelectorAll("button") ?? [])]
+      .find((button) => button.textContent?.trim() === "Edit");
+    if (!edit) throw new Error("The new Reference edit control is missing.");
+    edit.click();
+    return true;
+  `);
+  await waitFor(window, 'document.querySelector("[role=dialog].form-dialog")?.open', "link reference details");
+  await setInput(window, '[role="dialog"].form-dialog input:not([type="url"])', 0, "Reference guide");
+  await clickButton(window, "Save reference details");
+  await waitFor(window, '!document.querySelector("[role=dialog].form-dialog")', "link reference details save");
   await save(window);
   referenceProject = await readProject(projectFile);
   const guideReference = referenceProject.references.find((reference) => reference.title === "Reference guide");
   assert.equal(guideReference?.uri, "https://example.test/guide");
+  assert.equal(referenceProject.references.length, 2);
   assert.deepEqual(findEdition(referenceProject, firstAddedEditionName).story, storyBeforeReferenceChanges);
 
   const externalSvgRequests: string[] = [];
@@ -1251,12 +1310,12 @@ export async function runElectronSmoke(
     storyBeforeReferenceChanges
   );
 
-  await clickSelector(window, 'button[aria-label="Move cue 2 up"]');
+  await clickDocumentMenuAction(window, "Cue 2 actions", "Move up");
   assert.deepEqual(await evaluate<string[]>(window, `
     return [...document.querySelectorAll('textarea[placeholder="What should the audience hear?"]')]
       .map((input) => input.value);
   `), ["Second cue narration.", "First cue narration."]);
-  await clickSelector(window, 'button[aria-label="Move action 2 up"]');
+  await clickDocumentMenuAction(window, "Action 2 actions", "Move up");
   assert.deepEqual(await evaluate<string[]>(window, `
     return [...document.querySelectorAll('textarea[id^="action-summary-"]')]
       .map((input) => input.value);
@@ -1271,8 +1330,8 @@ export async function runElectronSmoke(
     "Second planned action.",
     "First planned action."
   ]);
-  await clickSelector(window, 'button[aria-label="Move cue 1 down"]');
-  await clickSelector(window, 'button[aria-label="Move action 1 down"]');
+  await clickDocumentMenuAction(window, "Cue 1 actions", "Move down");
+  await clickDocumentMenuAction(window, "Action 1 actions", "Move down");
   await evaluate(window, `
     const secondAction = document.querySelectorAll(".cue-card")[0]
       ?.querySelectorAll(".action-row")[1]
@@ -1568,29 +1627,52 @@ export async function runElectronSmoke(
     "model selection after Settings check"
   );
   assert.equal(await evaluate(window, 'return !document.querySelector("#generation-copilot-status");'), true);
-  const generatedStory: Story = {
-    cues: [{
-      id: "smoke-generated-cue",
-      narration: "Generated narration for the smoke test.",
-      actions: [{
-        id: "smoke-generated-action",
-        kind: "click",
-        summary: "Open the saved project."
-      }]
-    }]
-  };
-  const pendingDraft = holdNextDraft();
+  const generatedStory = smokeDescriptionStory;
+  const descriptionPromptCount = electronSmokeDescriptionPrompts.length;
+  const storyPromptCount = electronSmokeChatPrompts.length;
+  const batchPromptCount = electronSmokeChatBatchPrompts.length;
+  const chatMessageCount = await evaluate<number>(
+    window,
+    `return document.querySelectorAll("#chat-history .chat-message").length;`
+  );
+  const userMessageCount = await evaluate<number>(
+    window,
+    `return document.querySelectorAll("#chat-history .chat-message-user").length;`
+  );
+  const pendingDraft = holdNextSmokeChatRequest();
   await clickSelector(window, "#chat-context-button");
   await clickSelector(window, "#generate-description-draft");
-  await waitFor(window, 'document.querySelector("#consent-dialog")?.open', "generation consent");
-  assert.equal(await evaluate(window, 'return document.querySelector("#consent-description").textContent;'),
-    "Persist a reviewed demo plan.");
-  await clickButton(window, "Send description and generate draft");
+  await pendingDraft.started;
   await waitFor(
     window,
     'document.querySelector("#notice")?.textContent.includes("Generating a draft")',
     "deferred generation"
   );
+  assert.deepEqual(electronSmokeDescriptionPrompts.slice(descriptionPromptCount),
+    ["Persist a reviewed demo plan."],
+    "Draft generation must send exactly one request with only the saved project description.");
+  assert.equal(electronSmokeChatPrompts.length, storyPromptCount,
+    "Draft from description must not send a single-edition story request.");
+  assert.equal(electronSmokeChatBatchPrompts.length, batchPromptCount,
+    "Draft from description must not send a batch story request.");
+  await waitFor(window, `
+    document.querySelectorAll("#chat-history .chat-message").length === ${chatMessageCount + 1} &&
+    document.querySelectorAll("#chat-history .chat-message-user").length === ${userMessageCount + 1}
+  `, "description-only chat message");
+  assert.deepEqual(await evaluate(window, `return (() => {
+    const message = [...document.querySelectorAll("#chat-history .chat-message-user")].at(-1);
+    return {
+      text: message?.querySelector(".chat-message-text")?.textContent?.trim(),
+      context: message?.querySelector(".chat-card-context")?.textContent?.trim(),
+      visible: Boolean(message?.getClientRects().length),
+      openDialogs: [...document.querySelectorAll("dialog[open]")].map((dialog) => dialog.id)
+    };
+  })()`), {
+    text: "Draft the story for “Edition 3” from the project description.",
+    context: "Sent: project description only",
+    visible: true,
+    openDialogs: []
+  }, "The request must appear as a separate visible chat message without a consent modal.");
   assert.equal(await evaluate(window, `
     return document.querySelector("#new-project-button").disabled &&
       document.querySelector("#open-project-button").disabled &&
@@ -1605,9 +1687,9 @@ export async function runElectronSmoke(
     const story = document.querySelector("#content textarea[placeholder='What should the audience hear?']");
     if (!story) throw new Error("The story editor is missing.");
     story.focus();
-    document.querySelector("#chat-open-project")?.click();
     return story.value;
   `);
+  await clickProjectDetailsNavWhileBusy(window);
   window.webContents.insertText("Blocked edit");
   const storyAfterBlockedGenerationEdit = await evaluate<{
     value: string | undefined;
@@ -1626,8 +1708,11 @@ export async function runElectronSmoke(
   assert.equal(storyAfterBlockedGenerationEdit.value, lockedStoryValue,
     `A user must not edit a story while generation is pending. ${JSON.stringify(storyAfterBlockedGenerationEdit)}`);
   assert.equal(await evaluate(window, 'return document.querySelector("#canvas-title")?.textContent;'), "Edition 3");
-  pendingDraft.resolve(generatedStory);
+  pendingDraft.release();
   await waitFor(window, 'document.querySelector(".candidate-section")', "draft comparison");
+  assert.deepEqual(electronSmokeDescriptionPrompts.slice(descriptionPromptCount),
+    ["Persist a reviewed demo plan."],
+    "The draft must complete after one description-only model request.");
   const beforeDiscard = await readProject(projectFile);
   await clickButton(window, "Discard candidate");
   await waitFor(window, '!document.querySelector(".candidate-section")', "candidate discard");
@@ -1636,22 +1721,30 @@ export async function runElectronSmoke(
     findEdition(beforeDiscard, secondAddedEditionName).story
   );
 
-  const failedDraft = holdNextDraft();
+  const failedPromptCount = electronSmokeDescriptionPrompts.length;
+  const failedDraft = holdNextSmokeChatRequest();
   await clickSelector(window, "#chat-context-button");
   await clickSelector(window, "#generate-description-draft");
-  await waitFor(window, 'document.querySelector("#consent-dialog")?.open', "retry consent");
-  await clickButton(window, "Send description and generate draft");
+  await failedDraft.started;
+  assert.deepEqual(electronSmokeDescriptionPrompts.slice(failedPromptCount),
+    ["Persist a reviewed demo plan."],
+    "A failed draft attempt must make exactly one description-only request.");
+  assert.equal(await evaluate(window, 'return document.querySelectorAll("dialog[open]").length;'), 0,
+    "Draft retry must not open a consent modal.");
   await waitFor(
     window,
     'document.querySelector("#notice")?.textContent.includes("Generating a draft")',
     "failed deferred generation"
   );
-  failedDraft.reject(new Error("Smoke generation failure."));
+  failedDraft.fail(new Error("Smoke generation failure."));
   await waitFor(
     window,
     'document.querySelector("#notice")?.classList.contains("notice-error")',
     "generation failure"
   );
+  assert.deepEqual(electronSmokeDescriptionPrompts.slice(failedPromptCount),
+    ["Persist a reviewed demo plan."],
+    "A failed draft attempt must not retry or send extra model requests.");
   assert.equal(await evaluate(window, 'return document.querySelector("#notice")?.textContent.includes("Smoke generation failure.");'), true);
   assert.equal(await evaluate(window, `return !document.querySelector(".candidate-section") &&
     !document.querySelector(".workspace-body").inert &&
@@ -1664,18 +1757,26 @@ export async function runElectronSmoke(
     findEdition(beforeDiscard, secondAddedEditionName).story
   );
 
-  const staleDraft = holdNextDraft();
+  const stalePromptCount = electronSmokeDescriptionPrompts.length;
+  const staleDraft = holdNextSmokeChatRequest();
   await clickSelector(window, "#chat-context-button");
   await clickSelector(window, "#generate-description-draft");
-  await waitFor(window, 'document.querySelector("#consent-dialog")?.open', "stale comparison consent");
-  await clickButton(window, "Send description and generate draft");
+  await staleDraft.started;
+  assert.deepEqual(electronSmokeDescriptionPrompts.slice(stalePromptCount),
+    ["Persist a reviewed demo plan."],
+    "A stale-candidate attempt must make exactly one description-only request.");
+  assert.equal(await evaluate(window, 'return document.querySelectorAll("dialog[open]").length;'), 0,
+    "A stale-candidate draft must not open a consent modal.");
   await waitFor(
     window,
     'document.querySelector("#notice")?.textContent.includes("Generating a draft")',
     "stale comparison generation"
   );
-  staleDraft.resolve(generatedStory);
+  staleDraft.release();
   await waitFor(window, 'document.querySelector(".candidate-section")', "stale draft comparison");
+  assert.deepEqual(electronSmokeDescriptionPrompts.slice(stalePromptCount),
+    ["Persist a reviewed demo plan."],
+    "A stale-candidate draft must finish after one model request.");
   await waitFor(window, `
     [...document.querySelectorAll(".candidate-section button")]
       .some((button) => button.textContent?.trim() === "Accept draft" && !button.disabled)
@@ -1850,11 +1951,16 @@ export async function runElectronSmoke(
 
   await clickEdition(window, secondAddedEditionName);
   const savedBeforeLateGeneration = await readProject(projectFile);
-  const lateDraft = holdNextDraft();
+  const latePromptCount = electronSmokeDescriptionPrompts.length;
+  const lateDraft = holdNextSmokeChatRequest();
   await clickSelector(window, "#chat-context-button");
   await clickSelector(window, "#generate-description-draft");
-  await waitFor(window, 'document.querySelector("#consent-dialog")?.open', "late-result consent");
-  await clickButton(window, "Send description and generate draft");
+  await lateDraft.started;
+  assert.deepEqual(electronSmokeDescriptionPrompts.slice(latePromptCount),
+    ["Persist a reviewed demo plan."],
+    "A late-result attempt must make exactly one description-only request.");
+  assert.equal(await evaluate(window, 'return document.querySelectorAll("dialog[open]").length;'), 0,
+    "A late-result draft must not open a consent modal.");
   await waitFor(
     window,
     'document.querySelector("#notice")?.textContent.includes("Generating a draft")',
@@ -1875,12 +1981,12 @@ export async function runElectronSmoke(
   }, "Generation must lock authoring and project navigation.");
   await evaluate(window, `
     document.querySelector("#open-project-button")?.click();
-    document.querySelector("#chat-open-project")?.click();
     return true;
   `);
+  await clickProjectDetailsNavWhileBusy(window);
   assert.equal(await evaluate(window, 'return document.querySelector("#canvas-title")?.textContent;'), "Edition 3",
     "A blocked navigation attempt must not change the active canvas.");
-  lateDraft.resolve(generatedStory);
+  lateDraft.release();
   await waitFor(
     window,
     'document.querySelector(".candidate-section") && document.querySelector("#notice")?.textContent.includes("Draft ready")',
@@ -1892,6 +1998,8 @@ export async function runElectronSmoke(
   `), true, "The late result must remain attached to its original project.");
   await clickButton(window, "Discard candidate");
   assert.deepEqual(await readProject(projectFile), savedBeforeLateGeneration);
+  assert.deepEqual(electronSmokeDescriptionPrompts, Array(4).fill("Persist a reviewed demo plan."),
+    "Each Generate Draft action must send exactly one saved project description.");
   console.log("[electron-smoke] generation locks editor and project navigation; late results stay in the original project");
 
   await reopen(window);
@@ -5005,6 +5113,123 @@ async function clickSelector(window: BrowserWindow, selector: string): Promise<v
   `);
 }
 
+async function removeRecentProjectFromRow(
+  window: BrowserWindow,
+  projectFilePath: string,
+  projectName: string
+): Promise<void> {
+  await evaluate(window, `
+    const row = [...document.querySelectorAll(".sidebar-project-list .recent-project-tree")]
+      .find((item) => item.getAttribute("data-project-path") === ${JSON.stringify(projectFilePath)});
+    const actions = [...(row?.querySelectorAll(".project-nav-row button") ?? [])]
+      .find((button) => button.getAttribute("aria-label") === ${JSON.stringify(`Actions for ${projectName}`)});
+    if (!actions) throw new Error("The recent-project actions control is missing.");
+    actions.click();
+    return true;
+  `);
+  await waitFor(window, `(() => {
+    const row = [...document.querySelectorAll(".sidebar-project-list .recent-project-tree")]
+      .find((item) => item.getAttribute("data-project-path") === ${JSON.stringify(projectFilePath)});
+    const menu = row?.querySelector('[role="menu"]');
+    return Boolean(menu && !menu.hidden);
+  })()`, `actions menu for ${projectName}`);
+  assert.equal(await evaluate(window, `
+    const row = [...document.querySelectorAll(".sidebar-project-list .recent-project-tree")]
+      .find((item) => item.getAttribute("data-project-path") === ${JSON.stringify(projectFilePath)});
+    const item = row?.querySelector('[role="menu"] [role="menuitem"]');
+    return item?.textContent?.trim() ?? "";
+  `), "Remove from list", "Recent-project removal must use the row's accessible menu item.");
+  await evaluate(window, `
+    const row = [...document.querySelectorAll(".sidebar-project-list .recent-project-tree")]
+      .find((item) => item.getAttribute("data-project-path") === ${JSON.stringify(projectFilePath)});
+    row?.querySelector('[role="menu"] [role="menuitem"]')?.click();
+    return true;
+  `);
+}
+
+async function clickDocumentMenuAction(
+  window: BrowserWindow,
+  menuLabel: string,
+  actionLabel: string
+): Promise<void> {
+  await clickSelector(window, `button[aria-label=${JSON.stringify(menuLabel)}]`);
+  await waitFor(window, `(() => {
+    const menu = [...document.querySelectorAll('[role="menu"]')]
+      .find((item) => item.getAttribute("aria-label") === ${JSON.stringify(menuLabel)});
+    const action = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])]
+      .find((item) => item.textContent?.trim() === ${JSON.stringify(actionLabel)});
+    return Boolean(action && action.getAttribute("aria-disabled") !== "true" &&
+      !(action instanceof HTMLButtonElement && action.disabled));
+  })()`, `${menuLabel} ${actionLabel} menu item`);
+  await evaluate(window, `
+    const menu = [...document.querySelectorAll('[role="menu"]')]
+      .find((item) => item.getAttribute("aria-label") === ${JSON.stringify(menuLabel)});
+    const action = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])]
+      .find((item) => item.textContent?.trim() === ${JSON.stringify(actionLabel)});
+    action?.click();
+    return true;
+  `);
+}
+
+async function clickProjectDetailsNavWhileBusy(window: BrowserWindow): Promise<void> {
+  assert.deepEqual(await evaluate(window, `return (() => {
+    const control = document.querySelector("#nav-project");
+    return {
+      id: control?.id,
+      label: control?.getAttribute("aria-label"),
+      inSidebar: Boolean(control && document.querySelector("#sidebar")?.contains(control))
+    };
+  })()`), {
+    id: "nav-project",
+    label: "Project details",
+    inSidebar: true
+  }, "The busy-navigation check must use the actual Project details control.");
+  await evaluate(window, 'document.querySelector("#nav-project").click(); return true;');
+}
+
+async function saveProjectResourceEnrichmentOff(
+  window: BrowserWindow,
+  projectFilePath: string
+): Promise<void> {
+  const promptCountsBefore = {
+    story: electronSmokeChatPrompts.length,
+    batch: electronSmokeChatBatchPrompts.length,
+    description: electronSmokeDescriptionPrompts.length
+  };
+  await clickSelector(window, "#settings-button");
+  await waitFor(window, 'document.querySelector("#settings-dialog")?.open', "project Settings");
+  await waitFor(window, 'document.querySelector("#project-enrichment-toggle")', "project enrichment setting");
+  assert.equal(await evaluate(window, `
+    return document.querySelector("#settings-project-path")?.textContent === ${JSON.stringify(projectFilePath)}
+  `), true, "Settings must target the open project.");
+  const setting = await evaluate<{ checked: boolean; status: string }>(window, `return {
+    checked: document.querySelector("#project-enrichment-toggle")?.checked,
+    status: document.querySelector("#project-enrichment-status")?.textContent
+  };`);
+  if (setting.checked) {
+    await clickSelector(window, "#project-enrichment-toggle");
+  } else if (setting.status !== "Saved: Off.") {
+    await clickSelector(window, "#project-enrichment-toggle");
+    await waitFor(window, 'document.querySelector("#project-enrichment-status")?.textContent === "Saved: On."',
+      "save enrichment On before saving it Off");
+    await clickSelector(window, "#project-enrichment-toggle");
+  }
+  await waitFor(window, 'document.querySelector("#project-enrichment-status")?.textContent === "Saved: Off."',
+    "saved enrichment OFF");
+  const savedSetting = await evaluate<{ autoEnrichResources: boolean }>(
+    window,
+    `return window.demoCreator.getProjectSettings(${JSON.stringify(projectFilePath)});`
+  );
+  assert.equal(savedSetting.autoEnrichResources, false, "The project must save automatic resource enrichment as OFF.");
+  await clickSelector(window, "#close-settings");
+  await waitFor(window, '!document.querySelector("#settings-dialog")?.open', "project Settings close");
+  assert.deepEqual({
+    story: electronSmokeChatPrompts.length,
+    batch: electronSmokeChatBatchPrompts.length,
+    description: electronSmokeDescriptionPrompts.length
+  }, promptCountsBefore, "Changing the project setting must not send a model request.");
+}
+
 async function clickSelectorByPointer(window: BrowserWindow, selector: string): Promise<void> {
   const target = await evaluate<{
     x: number;
@@ -5134,18 +5359,13 @@ async function addChatLink(window: BrowserWindow, title: string, url: string): P
   const previousCount = await evaluate<number>(window, `
     return document.querySelectorAll(".reference-row").length;
   `);
+  const storyPromptCount = electronSmokeChatPrompts.length;
+  const batchPromptCount = electronSmokeChatBatchPrompts.length;
+  const descriptionPromptCount = electronSmokeDescriptionPrompts.length;
   await clickSelector(window, "#add-reference-nav");
-  await waitFor(window, '!document.querySelector("#add-link-form")?.classList.contains("hidden")',
-    "Add link form");
-  await typeIntoInput(window, '#add-link-form input[placeholder="For example, Product overview"]', title);
-  await typeIntoInput(window, '#add-link-form input[placeholder="https://"]', url);
-  await evaluate(window, `
-    const button = [...document.querySelectorAll("#add-link-form button")]
-      .find((item) => item.textContent?.trim() === "Add link");
-    if (!button || button.disabled) throw new Error("The Add link form button is unavailable.");
-    button.click();
-    return true;
-  `);
+  await waitFor(window, 'document.querySelector("#resource-intake-input")', "Reference intake");
+  await setInput(window, "#resource-intake-input", 0, url);
+  await clickButton(window, "Add");
   try {
     await waitFor(window, `
       document.querySelectorAll(".reference-row").length === ${previousCount + 1}
@@ -5155,19 +5375,42 @@ async function addChatLink(window: BrowserWindow, title: string, url: string): P
       return {
         rowCount: document.querySelectorAll(".reference-row").length,
         rows: [...document.querySelectorAll(".reference-row")].map((row) => row.textContent?.trim()),
-        formHidden: document.querySelector("#add-link-form")?.classList.contains("hidden"),
-        inputs: [...document.querySelectorAll("#add-link-form input")].map((input) => input.value),
+        intake: document.querySelector("#resource-intake-input")?.value,
         notice: document.querySelector("#notice")?.textContent,
         saveState: document.querySelector("#save-state")?.textContent
       };
     `));
     throw error;
   }
-  const rowText = await evaluate<string>(window, `
-    return document.querySelector(".reference-row")?.textContent?.trim() ?? "";
+  await evaluate(window, `
+    const row = [...document.querySelectorAll(".reference-row")]
+      .find((item) => item.querySelector(".reference-uri")?.textContent?.trim() === ${JSON.stringify(url)});
+    const edit = [...(row?.querySelectorAll("button") ?? [])]
+      .find((button) => button.textContent?.trim() === "Edit");
+    if (!edit) throw new Error("The Reference edit control is missing.");
+    edit.click();
+    return true;
   `);
-  assert.ok(rowText.includes(title), `The saved link row must show ${title}; it showed ${rowText}.`);
+  await waitFor(window, 'document.querySelector("[role=dialog].form-dialog")?.open',
+    `edit Reference details for ${title}`);
+  await setInput(window, '[role="dialog"].form-dialog input:not([type="url"])', 0, title);
+  await clickButton(window, "Save reference details");
+  await waitFor(window, '!document.querySelector("[role=dialog].form-dialog")', `save Reference details for ${title}`);
   await save(window);
+  assert.deepEqual(await evaluate(window, `
+    const row = [...document.querySelectorAll(".reference-row")]
+      .find((item) => item.querySelector(".reference-uri")?.textContent?.trim() === ${JSON.stringify(url)});
+    return {
+      title: row?.querySelector(".reference-title-row h2")?.textContent?.trim(),
+      url: row?.querySelector(".reference-uri")?.textContent?.trim()
+    };
+  `), { title, url }, `The saved Reference must keep its exact URL and edited title.`);
+  assert.equal(electronSmokeChatPrompts.length, storyPromptCount,
+    "Adding a Reference must not send an implicit single-edition story request.");
+  assert.equal(electronSmokeChatBatchPrompts.length, batchPromptCount,
+    "Adding a Reference must not send an implicit batch story request.");
+  assert.equal(electronSmokeDescriptionPrompts.length, descriptionPromptCount,
+    "Adding a Reference must not send a project-description draft request.");
 }
 
 async function insertMentionByKeyboard(
