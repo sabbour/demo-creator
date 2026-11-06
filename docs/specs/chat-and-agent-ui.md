@@ -1167,10 +1167,14 @@ or a new agent type.
 
   Base the Microsoft skill on the
   [official Microsoft Writing Style Guide](https://learn.microsoft.com/en-us/style-guide/welcome/).
-  Do not claim that a skill already exists or is bundled. Verify the guide's
-  version and license before distribution. The exact `humanize` source,
-  version, and license are open; do not invent or install one. Verify each
-  bundled skill's source and license before packaging.
+  Write a small original skill with links to the authoritative guidance; do
+  not claim that this skill already exists or is bundled. On 2026-11-05, the
+  author accepted `blader/humanizer` 3.1.0 as the exact source for the proposed
+  `humanize` capability. This accepts the source choice only, not distribution
+  permission or implementation. Verify each bundled skill's complete source
+  and distribution rights before packaging; the
+  [F2 source record](#f2-source-and-distribution-record) separates verified
+  licenses from unresolved content rights.
 
   Preserve facts, warnings, safety qualifiers, technical identifiers, code,
   paths, numbers, and user intent. Skill guidance cannot override safety,
@@ -1194,6 +1198,47 @@ or a new agent type.
   specification and milestone request only; it does not authorize skill
   installation, network downloads, or marketplace implementation in this
   UI change.
+
+##### F2 source and distribution record
+
+F2 remains Proposed, and its acceptance criteria remain Planned. The accepted
+Humanizer source choice does not clear redistribution of the skill or its
+upstream content. These immutable revisions record the public sources reviewed;
+they are not evidence of installed, built, tested, or bundled skills.
+
+| Skill | Verified public source and revision | License scope and distribution boundary |
+| --- | --- | --- |
+| `impeccable` | Paul Bakaus, 4.8.0, commit [`c3bb418ee38ee49a6b999b7752c1368f3123a2bd`](https://github.com/pbakaus/impeccable/commit/c3bb418ee38ee49a6b999b7752c1368f3123a2bd). | Its own work has an [Apache-2.0 license](https://raw.githubusercontent.com/pbakaus/impeccable/c3bb418ee38ee49a6b999b7752c1368f3123a2bd/LICENSE). Retain the license, copyright, applicable [NOTICE](https://github.com/pbakaus/impeccable/blob/c3bb418ee38ee49a6b999b7752c1368f3123a2bd/NOTICE.md), and notices of changes. The NOTICE identifies platform references derived from `ehmo/platform-design-skills`; retain that source's separate [MIT terms](https://raw.githubusercontent.com/ehmo/platform-design-skills/dc2be825d8b439caea78e9eaa8fb3ac23b0ff3e9/LICENSE). Those grants do not establish rights to third-party source content their contributors do not own, or clear a complete executable/plugin distribution. |
+| `simple-technical-english` | Public source by Andrew Escobar, commit [`36548a2259cc1d15b99b56db53875ea954059089`](https://github.com/andesco/simple-technical-english-skill/commit/36548a2259cc1d15b99b56db53875ea954059089). No release version was verified; equivalence to a private installed copy was not checked. | [MIT](https://raw.githubusercontent.com/andesco/simple-technical-english-skill/36548a2259cc1d15b99b56db53875ea954059089/LICENSE-MIT) covers original skill instructions and clarity examples, not the entire source. The [root notice](https://github.com/andesco/simple-technical-english-skill/blob/36548a2259cc1d15b99b56db53875ea954059089/NOTICE.md) and [rules notice](https://github.com/andesco/simple-technical-english-skill/blob/36548a2259cc1d15b99b56db53875ea954059089/rules/NOTICE.md) exclude ASD-derived `rules/` from MIT. The minimum planned distribution is an MIT-only variant that omits those rules and repairs all references to them, with MIT copyright and permission notices retained. That variant is not built; full-source distribution remains blocked by unresolved ASD content rights. |
+| Microsoft Writing Style Guide skill, not yet built | Microsoft documentation archive, commit [`c6945c32294e845a84b192a094fb1b7c2c452a6a`](https://github.com/MicrosoftDocs/microsoft-style-guide/commit/c6945c32294e845a84b192a094fb1b7c2c452a6a), dated 2024-11-13. | The archive's [explicit notice](https://raw.githubusercontent.com/MicrosoftDocs/microsoft-style-guide/c6945c32294e845a84b192a094fb1b7c2c452a6a/ThirdPartyNotices) grants [CC BY 4.0](https://raw.githubusercontent.com/MicrosoftDocs/microsoft-style-guide/c6945c32294e845a84b192a094fb1b7c2c452a6a/LICENSE) for documentation and separate [MIT terms](https://raw.githubusercontent.com/MicrosoftDocs/microsoft-style-guide/c6945c32294e845a84b192a094fb1b7c2c452a6a/LICENSE-CODE) for code. Create small original instructions with authoritative links. If archive text is adapted, retain attribution, source and license links, and change indications. Do not apply the code license to guide text or claim Microsoft endorsement. |
+| Proposed `humanize` capability; selected upstream skill is `humanizer` | **Source choice: Accepted**, 2026-11-05. Siqi Chen's `blader/humanizer` 3.1.0, commit [`0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0`](https://github.com/blader/humanizer/commit/0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0); the pinned [skill metadata](https://raw.githubusercontent.com/blader/humanizer/0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0/SKILL.md) identifies that name and version. | Its [MIT declaration](https://raw.githubusercontent.com/blader/humanizer/0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0/LICENSE) is verified, but its guidance references Wikipedia's “Signs of AI writing.” Rights and compliance for Wikipedia-derived text remain unresolved; neither an MIT-only bundle nor full redistribution is cleared. Source acceptance does not approve installation, execution, skill adaptation, or bundling. |
+
+The remaining copyright boundaries are packaging blockers, not technical
+approval requests:
+
+- **ASD-derived rules:** The [official ASD notice](https://www.asd-ste100.org/STE_downloads.html)
+  reserves rights, grants no permission, and says individual permission requests
+  will not receive a reply. Local availability, a free copy, attribution, or
+  silence does not clear redistribution. To include derived rules, establish
+  applicable reproduction rights from the current edition's copyright statement;
+  otherwise keep the planned MIT-only variant free of that material.
+- **Microsoft live guidance:** The [live welcome page](https://learn.microsoft.com/en-us/style-guide/welcome/)
+  reported source revision `e19faaaf06ae8153f1312ff58bfd021dcb25efeb`, not the
+  older public archive above. The archive's license is not proof of terms for
+  every current live page. [Microsoft Learn terms](https://learn.microsoft.com/en-us/legal/termsofuse)
+  distinguish explicit document licenses from general site restrictions.
+  Verify separate terms before copying current text; do not copy the whole
+  live guide under an assumed MIT grant.
+- **Wikipedia-derived Humanizer text:** Identify any reused or adapted passages,
+  their exact source revisions, and applicable terms. [Wikimedia terms, section 7](https://foundation.wikimedia.org/wiki/Policy:Terms_of_Use)
+  require attribution and applicable share-alike terms for reused or adapted
+  text. Preserve source/history links and required license and change notices.
+  The skill author's MIT declaration does not replace those obligations.
+
+Lead owns the canonical source/license contract in this record.
+Integrations owns eventual runtime implementation after F1 and resolution of
+the applicable distribution blockers. License research and source acceptance
+are not evidence that the proposed variants or integrations exist.
 
 ### Chat steering
 
@@ -1727,7 +1772,7 @@ authorized implementation/validation task; none occurs during this design.
 | Reconnect and cold resume cannot replay work (CHAT-33, 50). | Native-runtime fixture before cold-resume enablement: re-register declarations/provider for a completed owner, resume with `continuePendingWork: false`, reconcile `openCanvases` and live instances, and preserve local buffers. Test missing/deleted/stale targets, failed recovery, interrupted/uncertain requests, tool/permission work, duplicate delivery, and retired epochs. Assert denial of resumed permissions/external tools, no second Send, replayed request/action/mutation/approval, persisted transient URL, or duplicate panel. | Planned; cold resume is unverified |
 | Activity distinguishes SDK facts from app facts (CHAT-24–26, 50). | Fixture `onEvent` during session creation, before create resolves, plus root/tool/subagent events, app preparation/candidate/save outcomes, and transport loss. Verify early binding, deduplication, separate source/timestamps, correct owner/request/epoch and edition scope, one shared run across panels, and collapsed details with visible error/input state. App stream start/complete must never become invented SDK events. | Planned |
 | Incomplete Activity remains truthful and safe (CHAT-24–26). | Omit identity, relationships, time, or terminal events; supply chronological `parentId` chains without agent-parent evidence. Assert Unknown/incomplete and no fabricated tree, completion, progress, counts, costs, or controls. Retain the last known fact on disconnect; a retained owner must not look like active generation. Reject late-owner attribution and hide reasoning, tool payloads, sensitive diagnostics, and project content. Restored activity is read-only with no replay. | Planned |
-| Four first-party skills are available by default and apply only when relevant (CHAT-51). | With test sessions, verify that only the four named first-party skills are default-enabled, with owning-session scope, task-relevant activation, visible source/version/license and activation outcome, and failure reporting. Use output fixtures with facts, warnings, safety qualifiers, identifiers, code, paths, and numbers. Assert humanization cannot change them or conflict with applicable writing guidance. Verify provenance and licenses before packaging; do not claim ASD-STE certification. | Planned |
+| Four first-party skills are available by default and apply only when relevant (CHAT-51). | With test sessions, verify that only the four named first-party skills are default-enabled, with owning-session scope, task-relevant activation, visible source/version/license and activation outcome, and failure reporting. Use output fixtures with facts, warnings, safety qualifiers, identifiers, code, paths, and numbers. Assert humanization cannot change them or conflict with applicable writing guidance. Before packaging, verify the source record, included-file license scope, required notices, absence of excluded ASD material and broken references, attribution for adapted Microsoft text, and resolution of Wikipedia-derived text rights. Humanizer source acceptance alone does not pass these checks; do not claim ASD-STE certification. | Planned |
 | The skills marketplace requires informed, explicit user action (CHAT-52). | Test browse/search/details, source/publisher/version/license/capability disclosure, install approval, enable/disable, update, removal, and failure reporting with an isolated fixture catalog. Assert installation alone does not execute or enable content, grant permissions, or change instructions; untrusted skill text cannot authorize tools. Do not contact a marketplace or download content in this test. | Planned |
 
 ### Historical implemented M1b baseline
@@ -1842,11 +1887,14 @@ Resolve these items before enabling their features:
    Fluent packages in Electron and complete the mounted-control inventory,
    theme updates, keyboard, accessibility, and visual checks. Pins or static
    markup do not prove completion.
-5. **Bundled skills — Lead:** Verify the source, version, and license for
-   `impeccable` and `simple-technical-english`. Record the Microsoft Writing
-   Style Guide version and distribution terms before building its skill.
-   Select and verify the exact `humanize` source and license before bundling;
-   those details are open.
+5. **Bundled skills — Lead:** Maintain the
+   [F2 source/license contract](#f2-source-and-distribution-record).
+   The author accepted `blader/humanizer` 3.1.0 as the exact source, not its
+   distribution. Resolve included-file copyright boundaries, the planned
+   MIT-only STE variant's exclusions and repaired references, Microsoft
+   attribution where text is adapted, and Wikipedia-derived text rights before
+   packaging. Integrations owns eventual runtime implementation after F1 and
+   those checks; F2 remains Proposed and its acceptance remains Planned.
 6. **Skill activation — Lead/implementation owner:** Define how the owning
    session selects a relevant default-enabled skill and reports activation or
    failure in Activity. Skills do not grant tool permissions or override

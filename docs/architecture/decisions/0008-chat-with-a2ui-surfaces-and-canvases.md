@@ -355,8 +355,27 @@ official [Microsoft Writing Style Guide](https://learn.microsoft.com/en-us/style
 and `humanize`. Default-enabled means available to the owning session when
 relevant; it does not force each skill to rewrite every output. Report
 activation and failure in Activity. Verify source, version, and license
-before distribution. The Microsoft skill does not yet exist, and the exact
-`humanize` source and license remain open.
+before distribution. The Microsoft skill does not yet exist. On 2026-11-05,
+the author accepted `blader/humanizer` 3.1.0 at commit
+[`0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0`](https://github.com/blader/humanizer/commit/0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0)
+as the exact source for the proposed `humanize` capability. **Accepted applies
+only to this source choice**, not distribution permission or implementation.
+F2 remains Proposed, and its acceptance criteria remain Planned.
+
+Lead owns the canonical
+[F2 source/license contract](../../specs/chat-and-agent-ui.md#f2-source-and-distribution-record);
+Integrations owns eventual runtime implementation after F1 and the applicable
+distribution checks. Retain Impeccable's Apache-2.0 and applicable MIT notices.
+STE's MIT grant excludes ASD-derived rules; the minimum planned variant omits
+them and repairs references, but that variant is not built. The Microsoft
+skill must use small original instructions and authoritative links; adapted
+text from the verified CC BY 4.0 archive needs attribution and change notices,
+and its license does not establish terms for every current live page.
+Humanizer's MIT declaration does not clear Wikipedia-derived text rights or
+replace applicable attribution and share-alike obligations. Those content
+rights remain packaging blockers, not a reason to reopen the accepted source
+choice. No private installed-copy equivalence or complete bundle clearance is
+claimed.
 
 Preserve facts, warnings, safety qualifiers, identifiers, code, paths, and
 numbers. Skill instructions cannot override truth, safety, user instructions,
