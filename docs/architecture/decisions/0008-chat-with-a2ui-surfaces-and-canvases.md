@@ -371,11 +371,21 @@ them and repairs references, but that variant is not built. The Microsoft
 skill must use small original instructions and authoritative links; adapted
 text from the verified CC BY 4.0 archive needs attribution and change notices,
 and its license does not establish terms for every current live page.
-Humanizer's MIT declaration does not clear Wikipedia-derived text rights or
-replace applicable attribution and share-alike obligations. Those content
-rights remain packaging blockers, not a reason to reopen the accepted source
-choice. No private installed-copy equivalence or complete bundle clearance is
-claimed.
+Humanizer's MIT declaration covers original contributions, not all underlying
+content rights. The source record establishes a conditional MIT-original plus
+CC BY-SA 4.0 route for covered Wikipedia material, with concrete overlap
+locations and observed Wikipedia revisions; it does not establish
+passage-level clearance. Retain applicable copyright, permission, attribution,
+source/history, license, and change notices; covered adaptations require
+applicable share-alike terms without conflicting downstream restrictions.
+Immutable pins help provenance but are not automatic legal conditions, and
+GFDL is not a universal fallback. Lead still owns the
+retained-passage/source-history/notice schedule, including quoted examples and additional terms,
+for coordinator review before any later rights update. The author must approve
+the bounded distribution plan before packaging; the accepted source choice
+does not supply that approval. These are packaging blockers, separate from
+F1 runtime readiness, not a reason to reopen the accepted source choice.
+No private installed-copy equivalence or complete bundle clearance is claimed.
 
 Preserve facts, warnings, safety qualifiers, identifiers, code, paths, and
 numbers. Skill instructions cannot override truth, safety, user instructions,

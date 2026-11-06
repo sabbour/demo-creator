@@ -1369,7 +1369,7 @@ they are not evidence of installed, built, tested, or bundled skills.
 | `impeccable` | Paul Bakaus, 4.8.0, commit [`c3bb418ee38ee49a6b999b7752c1368f3123a2bd`](https://github.com/pbakaus/impeccable/commit/c3bb418ee38ee49a6b999b7752c1368f3123a2bd). | Its own work has an [Apache-2.0 license](https://raw.githubusercontent.com/pbakaus/impeccable/c3bb418ee38ee49a6b999b7752c1368f3123a2bd/LICENSE). Retain the license, copyright, applicable [NOTICE](https://github.com/pbakaus/impeccable/blob/c3bb418ee38ee49a6b999b7752c1368f3123a2bd/NOTICE.md), and notices of changes. The NOTICE identifies platform references derived from `ehmo/platform-design-skills`; retain that source's separate [MIT terms](https://raw.githubusercontent.com/ehmo/platform-design-skills/dc2be825d8b439caea78e9eaa8fb3ac23b0ff3e9/LICENSE). Those grants do not establish rights to third-party source content their contributors do not own, or clear a complete executable/plugin distribution. |
 | `simple-technical-english` | Public source by Andrew Escobar, commit [`36548a2259cc1d15b99b56db53875ea954059089`](https://github.com/andesco/simple-technical-english-skill/commit/36548a2259cc1d15b99b56db53875ea954059089). No release version was verified; equivalence to a private installed copy was not checked. | [MIT](https://raw.githubusercontent.com/andesco/simple-technical-english-skill/36548a2259cc1d15b99b56db53875ea954059089/LICENSE-MIT) covers original skill instructions and clarity examples, not the entire source. The [root notice](https://github.com/andesco/simple-technical-english-skill/blob/36548a2259cc1d15b99b56db53875ea954059089/NOTICE.md) and [rules notice](https://github.com/andesco/simple-technical-english-skill/blob/36548a2259cc1d15b99b56db53875ea954059089/rules/NOTICE.md) exclude ASD-derived `rules/` from MIT. The minimum planned distribution is an MIT-only variant that omits those rules and repairs all references to them, with MIT copyright and permission notices retained. That variant is not built; full-source distribution remains blocked by unresolved ASD content rights. |
 | Microsoft Writing Style Guide skill, not yet built | Microsoft documentation archive, commit [`c6945c32294e845a84b192a094fb1b7c2c452a6a`](https://github.com/MicrosoftDocs/microsoft-style-guide/commit/c6945c32294e845a84b192a094fb1b7c2c452a6a), dated 2024-11-13. | The archive's [explicit notice](https://raw.githubusercontent.com/MicrosoftDocs/microsoft-style-guide/c6945c32294e845a84b192a094fb1b7c2c452a6a/ThirdPartyNotices) grants [CC BY 4.0](https://raw.githubusercontent.com/MicrosoftDocs/microsoft-style-guide/c6945c32294e845a84b192a094fb1b7c2c452a6a/LICENSE) for documentation and separate [MIT terms](https://raw.githubusercontent.com/MicrosoftDocs/microsoft-style-guide/c6945c32294e845a84b192a094fb1b7c2c452a6a/LICENSE-CODE) for code. Create small original instructions with authoritative links. If archive text is adapted, retain attribution, source and license links, and change indications. Do not apply the code license to guide text or claim Microsoft endorsement. |
-| Proposed `humanize` capability; selected upstream skill is `humanizer` | **Source choice: Accepted**, 2026-11-05. Siqi Chen's `blader/humanizer` 3.1.0, commit [`0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0`](https://github.com/blader/humanizer/commit/0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0); the pinned [skill metadata](https://raw.githubusercontent.com/blader/humanizer/0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0/SKILL.md) identifies that name and version. | Its [MIT declaration](https://raw.githubusercontent.com/blader/humanizer/0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0/LICENSE) is verified, but its guidance references Wikipedia's “Signs of AI writing.” Rights and compliance for Wikipedia-derived text remain unresolved; neither an MIT-only bundle nor full redistribution is cleared. Source acceptance does not approve installation, execution, skill adaptation, or bundling. |
+| Proposed `humanize` capability; selected upstream skill is `humanizer` | **Source choice: Accepted**, 2026-11-05. Siqi Chen's `blader/humanizer` 3.1.0, commit [`0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0`](https://github.com/blader/humanizer/commit/0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0); the pinned [skill metadata](https://raw.githubusercontent.com/blader/humanizer/0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0/SKILL.md) identifies that name and version. | Its [MIT declaration](https://raw.githubusercontent.com/blader/humanizer/0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0/LICENSE) covers original contributions, not all underlying content rights. A conditional MIT-original plus CC BY-SA 4.0 route is established for covered Wikipedia material, as detailed below. The retained-passage/source-history/notice schedule, including quoted examples, remains open; neither an MIT-only bundle nor full redistribution is cleared. Source acceptance does not approve installation, execution, skill adaptation, or bundling. |
 
 The remaining copyright boundaries are packaging blockers, not technical
 approval requests:
@@ -1387,11 +1387,43 @@ approval requests:
   distinguish explicit document licenses from general site restrictions.
   Verify separate terms before copying current text; do not copy the whole
   live guide under an assumed MIT grant.
-- **Wikipedia-derived Humanizer text:** Identify any reused or adapted passages,
-  their exact source revisions, and applicable terms. [Wikimedia terms, section 7](https://foundation.wikimedia.org/wiki/Policy:Terms_of_Use)
-  require attribution and applicable share-alike terms for reused or adapted
-  text. Preserve source/history links and required license and change notices.
-  The skill author's MIT declaration does not replace those obligations.
+- **Wikipedia-derived Humanizer text:** Comparison of the selected
+  [skill file](https://raw.githubusercontent.com/blader/humanizer/0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0/SKILL.md)
+  found 15–29 matching consecutive words at lines 213, 217, 239, 248, 257,
+  and 270; the selected [README](https://raw.githubusercontent.com/blader/humanizer/0ef9fe5bc3572734fd3ae6c448fe00a30cd5dcf0/README.md)
+  had a 17-word match at line 105. The comparison normalized case,
+  punctuation, and markup. These are concrete overlaps, not passage-level
+  copyright clearance. The comparison snapshot,
+  [Wikipedia revision 1376889964](https://en.wikipedia.org/w/index.php?title=Wikipedia:Signs_of_AI_writing&oldid=1376889964),
+  dated 2026-09-26, displays CC BY-SA 4.0 with possible additional terms.
+  Revisions [1382312561](https://en.wikipedia.org/w/index.php?title=Wikipedia:Signs_of_AI_writing&oldid=1382312561)
+  and [1383697236](https://en.wikipedia.org/w/index.php?title=Wikipedia:Signs_of_AI_writing&oldid=1383697236)
+  display the same license. These observed snapshots do not prove which
+  revision upstream originally used. The selected skill and README credit
+  Wikipedia but contain no CC BY-SA/GFDL notice or immutable Wikipedia pin.
+
+  [CC BY-SA 4.0, sections 2–3](https://creativecommons.org/licenses/by-sa/4.0/legalcode.en)
+  establishes a conditional redistribution and adaptation route for material
+  covered by that license. Retain the MIT copyright and permission notice
+  for original Humanizer contributions. Identify covered Wikipedia material
+  separately; preserve contributor attribution, source/history links,
+  applicable existing notices, and license links. Indicate adaptations and
+  retain previous change indications. Apply CC BY-SA 4.0 or an allowed
+  compatible license to covered adaptations without conflicting downstream
+  restrictions. This is not blanket MIT or full-bundle clearance.
+
+  [Wikimedia terms, section 7](https://foundation.wikimedia.org/wiki/Policy:Terms_of_Use)
+  permit article/history links as attribution, including the guide's
+  [history](https://en.wikipedia.org/w/index.php?title=Wikipedia:Signs_of_AI_writing&action=history).
+  An immutable pin helps provenance; it is not an automatic legal condition.
+  GFDL is not a universal fallback because imported material can be CC-only.
+  The exact remaining gap is a retained-passage/source-history/notice
+  schedule, including quoted examples and any applicable additional terms.
+  Lead owns that schedule; coordinator review must precede any later rights
+  update. Before packaging, obtain the author's approval for the bounded
+  distribution plan, not a new source choice. That approval is not yet
+  recorded. F1 runtime readiness is a separate delivery blocker, not
+  copyright evidence.
 
 Lead owns the canonical source/license contract in this record.
 Integrations owns eventual runtime implementation after F1 and resolution of
