@@ -1275,6 +1275,17 @@ export async function runElectronSmoke(
   assert.equal(referenceProject.references.length, 2);
   assert.deepEqual(findEdition(referenceProject, firstAddedEditionName).story, storyBeforeReferenceChanges);
 
+  const expectedReferenceCount = 2;
+  const referenceIdsBeforeUnsafeSvg = await evaluate<string[]>(window, `
+    const list = document.querySelector(".reference-list");
+    return [...(list?.querySelectorAll(".reference-row") ?? [])]
+      .map((row) => row.getAttribute("data-reference-id") ?? "");
+  `);
+  assert.equal(referenceIdsBeforeUnsafeSvg.length, expectedReferenceCount,
+    `The fixture must start with exactly ${expectedReferenceCount} references.`);
+  assert.ok(referenceIdsBeforeUnsafeSvg.every((id) => id.length > 0),
+    `Every reference row must have an ID: ${JSON.stringify(referenceIdsBeforeUnsafeSvg)}`);
+
   const externalSvgRequests: string[] = [];
   const externalSvgFilter = { urls: ["https://example.test/*"] };
   window.webContents.session.webRequest.onBeforeRequest(externalSvgFilter, (details, callback) => {
@@ -1289,10 +1300,59 @@ export async function runElectronSmoke(
     "unsafe SVG intake failure"
   );
   await delay(100);
-  assert.equal(await evaluate(window, `
-    return document.querySelectorAll(".reference-row").length === 2 &&
-      !document.querySelector(".reference-list")?.innerHTML.includes("<svg");
-  `), true);
+  const rejectedSvgState = await evaluate<{
+    referenceListFound: boolean;
+    referenceCount: number;
+    referenceIds: string[];
+    fixtureExternalMarkerPresent: boolean;
+    forbiddenElements: string[];
+    unexpectedSvgDecorations: Array<{ className: string | null; ariaHidden: string | null }>;
+    detachedRawSvgRejected: boolean;
+  }>(window, `const list = document.querySelector(".reference-list");
+  const rows = [...(list?.querySelectorAll(".reference-row") ?? [])];
+  const isFuiIconDecoration = (svg) => svg.matches('svg.fui-Icon[aria-hidden="true"]');
+  const unexpectedSvgs = (root) =>
+    [...root.querySelectorAll("svg")].filter((svg) => !isFuiIconDecoration(svg));
+  const detachedClone = list?.cloneNode(true);
+  const detachedSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const detachedPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  detachedPath.setAttribute("d", "M0 0L1 1");
+  detachedSvg.append(detachedPath);
+  detachedClone?.append(detachedSvg);
+  const unexpectedSvgDecorations = list ? unexpectedSvgs(list) : [];
+  return {
+    referenceListFound: Boolean(list),
+    referenceCount: rows.length,
+    referenceIds: rows.map((row) => row.getAttribute("data-reference-id") ?? ""),
+    fixtureExternalMarkerPresent: list?.innerHTML.includes("example.test/asset.png") ?? false,
+    forbiddenElements: list
+      ? [...list.querySelectorAll("image, foreignObject, script")]
+          .map((element) => element.tagName.toLowerCase())
+      : [],
+    unexpectedSvgDecorations: unexpectedSvgDecorations
+      .map((svg) => ({
+        className: svg.getAttribute("class"),
+        ariaHidden: svg.getAttribute("aria-hidden")
+      })),
+    detachedRawSvgRejected: Boolean(detachedClone && unexpectedSvgs(detachedClone).includes(detachedSvg))
+  };
+  `);
+  assert.equal(rejectedSvgState.referenceListFound, true,
+    "The rejected SVG check must inspect the References list.");
+  assert.equal(rejectedSvgState.referenceCount, expectedReferenceCount,
+    `Rejected SVG intake changed the reference count: ${rejectedSvgState.referenceCount}.`);
+  assert.deepEqual(rejectedSvgState.referenceIds, referenceIdsBeforeUnsafeSvg,
+    `Rejected SVG intake changed ordered reference IDs: ${JSON.stringify(rejectedSvgState.referenceIds)}.`);
+  assert.ok(rejectedSvgState.referenceIds.every((id) => id.length > 0),
+    `Every retained reference row must have an ID: ${JSON.stringify(rejectedSvgState.referenceIds)}`);
+  assert.equal(rejectedSvgState.fixtureExternalMarkerPresent, false,
+    "Rejected SVG intake must not leave the fixture asset marker in the References list.");
+  assert.deepEqual(rejectedSvgState.forbiddenElements, [],
+    `Rejected SVG intake left forbidden elements: ${JSON.stringify(rejectedSvgState.forbiddenElements)}.`);
+  assert.deepEqual(rejectedSvgState.unexpectedSvgDecorations, [],
+    `Only Fluent icon decorations may remain in the References list: ${JSON.stringify(rejectedSvgState.unexpectedSvgDecorations)}.`);
+  assert.equal(rejectedSvgState.detachedRawSvgRejected, true,
+    "The Fluent-icon predicate must reject a detached raw SVG with a path.");
   assert.deepEqual(externalSvgRequests, []);
   window.webContents.session.webRequest.onBeforeRequest(externalSvgFilter, null);
   assert.ok(!(await readProject(projectFile)).references.some((reference) =>
