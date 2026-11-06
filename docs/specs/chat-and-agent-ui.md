@@ -990,38 +990,165 @@ or a new agent type.
 
 #### Canvas and owning-session integration (Proposed)
 
-- **CHAT-50:** A runtime session can create, open, update, and close instances
-  of app-registered canvas types. A type declares whether it supports multiple
-  instances. Runtime creation does not let the model register a new type.
-  User canvas actions return typed, validated structured events or results to
-  that session.
-  Keep type, provider, panel instance, session owner, and project/edition/
-  document IDs separate. Preserve unsaved work when the session updates state
-  or the user edits it; reject stale conflicts rather than overwrite either
-  side. Restored history does not run actions or replay approvals. Register
-  trusted types and declared actions only; never execute raw model code.
-  This proposal does not add preview/render engines or a multi-agent runtime.
+- **CHAT-50:** Use a real SDK owner for registered native canvases, with
+  app-owned rendering and validated operations. The F1 design gate has a
+  **bounded GO for the technical approach in ADR 0008**. The capability
+  remains Proposed and its acceptance checks remain Planned. This does not
+  accept M1/M1b, enable skills or marketplace, or add a runtime, review panel,
+  preview engine, resource metadata preview, or WebView2 reference browser.
 
-  The installed `@github/copilot-sdk` 1.0.28 exposes
-  `session.rpc.canvas.list`, `listOpen`, `open`, `close`, and `action.invoke`.
-  `createCanvas` declares the provider type, schema, actions, `open`, and
-  `onClose`. The app owns native rendering. Agent actions do not automatically
-  become UI buttons. Local edits update app state without an LLM turn; only an
-  explicit message path such as `session.send` starts a turn. Canvas lifecycle
-  supports unavailable/reconnecting, reopening the same instance, durable
-  recorded/removed state, and resume through `openCanvases`. `action.invoke`
-  returns raw JSON, so validate its value without assuming a `{result}`
-  wrapper. Do not rely on `CanvasOpenedData.reopen`,
-  `OpenCanvasInstance.availability`, or a `rehydrate` reason; those fields
-  are absent from the installed public types. The private Copilot host
-  renderer, iframe behavior, and reconnect behavior remain unknown.
+  **Verified baseline and SDK boundary.** The installed package and lock pin
+  `@github/copilot-sdk` 1.0.28; its package metadata names CLI 1.0.105.
+  The current `CopilotService.generateChat` creates a fresh isolated session,
+  calls structured `sendAndWait`, then disconnects and removes its owned
+  directories. Its options disable canvas tools and register no canvases.
+  Existing A2UI buttons authorize local editor navigation; they are not SDK
+  canvas callbacks. `CanvasContext` in `src/shared/chat.ts` has no owner or
+  provider binding. App stream start/completion events are not SDK activity.
+  None of these paths implements F1.
 
-  Evidence is in the installed declarations:
-  `node_modules\@github\copilot-sdk\dist\generated\rpc.d.ts` lines
-  9058–9297 and 35421–35462,
-  `dist\session.d.ts` lines 97–99,
-  `dist\generated\session-events.d.ts` lines 13974–14345, and
-  `dist\types.d.ts` lines 2832–2837. The public
+  The installed RPC member is singular `session.rpc.canvas`, not
+  `session.rpc.canvases`. It supplies `list`, `listOpen`, `open`, `close`,
+  and `action.invoke`. Register declarations and handlers with
+  `canvases: [createCanvas(...)]`, a stable app `canvasProvider`, and
+  `requestCanvasRenderer: true`. `createCanvas` declares type metadata,
+  input schemas, action handlers, `open`, and `onClose`; it does not supply
+  Demo Creator's renderer or enforce the app's input/authority rules.
+  Reverse callbacks route by session, canvas type, and action name. Their
+  parameters do not identify the caller or tool call and carry no
+  `AbortSignal`. Do not infer user authority or agent identity from a callback.
+  Validate the raw JSON returned by `action.invoke`, not a `{result}` wrapper.
+
+  **One model turn per owner.** Each explicit, valid chat Send creates one
+  fresh isolated SDK session and binds it to that immutable request. Register
+  `onEvent` in the creation options before `session.create` so early events
+  are not lost. Make exactly one explicit structured send to that owner.
+  Native canvas tool exchanges may occur within that turn; they do not
+  authorize another Send or additional undisclosed project context.
+  Preserve CHAT-40/54's exact disclosed input and M1's separate
+  description-only path. Keep skills and other unrelated capabilities off
+  for F1.
+
+  After a successful response, retain the connected owner for local canvas
+  RPC actions and recovery only. Never call `send` or `sendAndWait` again on
+  that owner, including after resume. After the candidate is resolved and
+  another Send passes preflight, retire the previous owner before creating
+  its replacement or dispatching the new request. A failed preflight does
+  not retire the owner.
+  Retire on Stop, timeout, request failure, project switch, or close. Mark
+  the owner invalid and advance an app-owned epoch before attempting abort,
+  disconnect, or cleanup; cleanup failure cannot restore its authority.
+
+  Mounted panels belong to the app, not to the connection. Preserve their
+  instance IDs, unsaved buffers, selection, and scroll when retiring an owner.
+  Mark their SDK binding unavailable until main explicitly rebinds eligible
+  instances to the new owner with a new epoch. Do not transfer a pending
+  action, candidate, approval, transcript, or old request input. Only panels
+  within the new request's authorized project/edition scope can be rebound;
+  other panels remain local. Rebinding itself sends no model message.
+  On final retirement, disconnect and clean up owned isolation directories;
+  retain them only while needed by a live or deliberately recoverable owner.
+
+  `resumeSession` retains conversation history. `MessageOptions` has no
+  history-free send switch. `enableSessionStore: false` disables the
+  cross-session store, not a session's history. `history.clearContext` is
+  restricted to an active tool handler and is not a per-Send reset.
+  Therefore, do not use any of these as permission for a second turn.
+  A permanent conversational owner across Sends would require a separate
+  product decision and revised disclosure; F1 does not require that choice.
+
+  **Narrow app-owned binding.** Main owns one binding per attached instance:
+
+  | Value | Meaning and owner |
+  | --- | --- |
+  | `sessionId`, `requestId` | SDK owner and its single app request; neither substitutes for the other. |
+  | `extensionId`, `canvasId`, `instanceId` | Stable provider, registered type, and mounted panel; domain IDs are not SDK IDs. |
+  | `projectId`, `editionId`, selected item IDs | App-resolved target scope. A batch has explicit edition targets; each editor instance still belongs to one edition. |
+  | Saved source version, local draft revision | Separate guards for committed source and unsaved author work. |
+  | Owner epoch and lifecycle state | App-controlled validity for callbacks and asynchronous work; not invented SDK fields. |
+
+  A type declares its multiple-instance policy in the app. Open/focus of an
+  existing instance must not duplicate or remount it. Register only delivered
+  native types and actions: begin with the existing edition editor's
+  open/focus/select path and Activity navigation backed by real events.
+  These operation names describe the proposed app contract, not new SDK
+  methods. Do not expose Apply, Discard, Undo, arbitrary editing, or a wider
+  catalog through SDK callbacks. Their existing trusted, version-checked
+  paths remain unchanged.
+
+  **Actions and validation.** Trusted renderer IPC and SDK callbacks enter
+  the same typed operations in main. Main assigns provenance from the entry
+  path, never from model input. A callback has SDK provenance with caller
+  identity Unknown unless independent evidence establishes it. It cannot
+  claim a local user gesture or consume an approval. A user canvas gesture
+  uses the current owner's `action.invoke` for the declared round trip,
+  never `send` or `sendAndWait`; ordinary local edits still work offline.
+
+  Before dispatch and after every asynchronous boundary, validate the
+  registered type/action input schema, provider, instance, current owner and
+  epoch, request/domain scope, saved source version, and local draft revision.
+  Reject unknown fields, malformed inputs, foreign/deleted targets, stale
+  owners, and conflicting edits before a visible change or returned success.
+  Schema declarations alone are not validation. Bind handler closures to
+  their registration epoch, capture that epoch before starting work, and
+  reject late results after cancellation or rebinding.
+  Return a bounded, schema-validated raw JSON acknowledgement or safe failure.
+  During the model turn, return no unsent canvas state, project content,
+  Activity details, or diagnostics as a tool result. Selection must not
+  overwrite dirty fields or silently refresh a stale comparison.
+
+  **Reconnect without replay.** Resume only a completed single-turn owner
+  whose app binding is still eligible. Retire an interrupted or uncertain
+  request instead; a new request requires another explicit Send.
+  Re-register the same declarations and stable provider on resume, set
+  `continuePendingWork: false`, and reconcile validated app instance context
+  with `openCanvases` and the live `listOpen` snapshot. Recheck domain,
+  version, draft, and epoch before attaching a panel. Resume is canvas-only:
+  no request, action, mutation, permission approval, or Send is replayed.
+  Deny any resumed permission or external tool request; do not reauthorize it.
+  Keep old activity read-only and old controls inactive. Do not persist
+  transient URLs. If reconciliation fails, preserve the local editor and
+  show unavailable/incomplete state; recovery must not generate a turn.
+  No `CanvasOpenedData.reopen`, `OpenCanvasInstance.availability`, or
+  `rehydrate` reason is available in the installed public types.
+
+  **First slice and validation prerequisites.** First wire real `onEvent`
+  facts for existing Sends, implement the one-turn owner lifecycle, and prove
+  one editor open/select action round trip against that owner. Activity
+  navigation uses the same validated native host, not a new agent panel.
+  Before enabling model-visible canvas tools, a native-runtime fixture must
+  prove the exact canvas-only tool allowlist and denial of every unrelated
+  tool. `excludedTools` overrides `availableTools`; the current blanket
+  exclusions cannot remain unchanged for this path. Before enabling cold
+  resume, verify same-instance recovery, handler registration, and no replay
+  against the native runtime. These are implementation prerequisites, not
+  requests for repeated author approval.
+
+  The retained
+  [Integrations evidence](../../test/artifacts/f1-sdk-contract-20261106T005946581Z-integrations-fea2935a/evidence.json)
+  records a fresh in-memory installed-SDK transport rerun with exit code 0.
+  Its folder contains `probe.mjs`, `stdout.log`, `stderr.log`, and
+  `SHA256SUMS.txt`, with 20 source-file identities in `evidence.json`.
+  Malformed input reached a handler, disconnect removed handlers, action
+  results were raw JSON, and the synthetic transport recorded zero
+  `session.send`/`session.sendAndWait` requests. Its same-instance
+  unavailable/opened/closed events are injected fixtures, not live Activity.
+  No native runtime, CLI, model, or network ran. The probe does not verify
+  native tool filtering, cold resume, durable restoration, or actual
+  rendering. This document review made no live SDK session or model call.
+
+  Local source evidence: `src/main/copilot.ts` options and request lifecycle;
+  `src/main/chat-service.ts` stream facts and A2UI authorization;
+  `src/renderer/index.ts` local `activateA2UIAction`; and
+  `src/shared/chat.ts` `CanvasContext`. Installed declarations under
+  `node_modules\@github\copilot-sdk\dist`: `canvas.d.ts` lines 28–137;
+  `types.d.ts` lines 2173–2220, 2245–2265, 2734–2755, 2807–2837,
+  and 3128–3200; `client.d.ts` lines 229–253;
+  `generated\rpc.d.ts` lines 623, 9058–9297, 35421–35462, and
+  37235–37241; and `generated\session-events.d.ts` lines 6153–6178
+  for chronological `parentId`. Callback routing is in `client.js` lines 2733–2738,
+  `generated\rpc.js` lines 4786–4800, and `session.js` lines 1337–1384.
+  The public
   [`canvas.ts`](https://github.com/github/copilot-sdk/blob/c072001600018fe166910cfcb6eb42e769b9209d/nodejs/src/canvas.ts#L19-L138)
   and
   [`session-events.ts`](https://github.com/github/copilot-sdk/blob/c072001600018fe166910cfcb6eb42e769b9209d/nodejs/src/generated/session-events.ts#L17414-L17471)
@@ -1237,6 +1364,8 @@ validated actions.
   and Undo. A user canvas action returns a validated typed event or result to
   its owning session. Validate the raw JSON returned by
   `session.rpc.canvas.action.invoke`; do not assume a `{result}` wrapper.
+  CHAT-50's first slice exposes navigation only; the wider edit-action
+  examples do not grant SDK callbacks Apply, Discard, or Undo authority.
 - **CHAT-20:** Canvas actions that would cause a mutating action, such as
   publish, require an ApprovalCard, exactly as in chat.
 - **CHAT-21:** The middle workspace is a tab host, not a permanent editor
@@ -1267,6 +1396,9 @@ new orchestration runtime.
   subagent detail rows start collapsed. The collapsed summary still shows
   actual status, errors, or a need for user input. Do not invent progress,
   agents, tools, or events.
+  Register SDK `onEvent` before creating the owner, not after Send. Bind
+  early events to main's pending owner/request and publish them only after
+  the owner is confirmed. An unresolved binding cannot name another run.
 - **CHAT-25:** Activity is a canvas tab in the middle workspace. It lists
   actual runs and events. It may show an expandable parent/child hierarchy
   only when the runtime supplies stable IDs and relationships. Show task
@@ -1276,6 +1408,25 @@ new orchestration runtime.
   indicator that opens the same Activity run. Keep an Activity entry
   reachable when Chat is collapsed. Reuse the same run identity and status
   across all three panels.
+  Use the following provenance boundary for that shared view:
+
+  | Fact source | Allowed Activity facts |
+  | --- | --- |
+  | SDK `onEvent` | Event `id`, `type`, SDK timestamp, bound `sessionId`, and optional runtime-supplied `agentId`, message ID, or tool-call correlation. Retain only the safe fields needed for status/navigation. |
+  | App request/candidate/save path | Preparation, dispatch attempt, cancellation requested, response validation, candidate available, awaiting review, save/undo outcome, and local observation time. Label these as app facts, not SDK events. |
+
+  Keep `requestId` distinct from `sessionId`; attach the main-owned project,
+  edition scope, and owner epoch to both sources. A dispatch attempt is not
+  proof of model execution. An app stream `complete` is not proof of an SDK
+  session completion event. Deduplicate SDK facts by bound session/event ID;
+  reject retired-epoch delivery. Preserve terminal request facts without
+  attributing a late event to a replacement owner.
+
+  SDK event `parentId` links the chronologically preceding event; it is not
+  an agent-parent relationship. Show an agent tree only with explicit
+  runtime agent/parent evidence. Missing identity, relationships, timestamps,
+  or completion facts remain Unknown/incomplete. Never infer them from prose,
+  a tool label, event order, or an app-generated stream sequence.
 - **CHAT-26:** Distinguish **Generating**, **Response received**, **Awaiting
   review**, and **Saved**. Missing events mean **Unknown**, not failure.
   Restored activity is read-only: do not auto-resume, replay, approve, or
@@ -1285,6 +1436,16 @@ new orchestration runtime.
   linked activity views, not its approval-gate semantics. The first
   implementation must track real existing requests; it must not build a
   multi-agent engine.
+  **Generating** needs runtime evidence; **Response received** identifies
+  receipt, while **Awaiting review** and **Saved** are app facts from the
+  validated candidate and successful project commit. A retained canvas
+  owner is not a still-running model. If the event feed disconnects, show
+  unavailable/incomplete with the last known fact, not fabricated success,
+  failure, or continued progress. Do not expose raw reasoning, tool
+  arguments/results, prompts, reference content, paths, or sensitive
+  diagnostics in Activity. Use content-free safe errors. Root-message
+  streaming filters still apply to Chat; a separate allowlisted event
+  projection supplies Activity.
 
 ### Safety and privacy
 
@@ -1315,15 +1476,19 @@ Extend those boundaries for chat rather than changing the M1 generation input.
 - **Request adapter.** Keep SDK 1.0.28 and stored-user sign-in. M1
   **Generate draft** and the accepted M1b chat baseline retain their current
   tool-free, isolated session rules and no context discovery. The Proposed
-  canvas-capable chat path may enable only the SDK canvas RPC methods for
-  registered types. Define first-party skill activation as an app-owned,
+  canvas-capable chat path follows CHAT-50's one-turn owner and validated
+  native canvas RPC boundary. Its native canvas-only tool filter requires
+  separate validation; the baseline's blanket exclusions cannot enable it.
+  Define first-party skill activation as an app-owned,
   task-relevant policy; do not assume an SDK skill-loading API. Neither path
   enables general tools, MCP, discovery, or an extension loader. Extend the
   main-owned wrapper only for supported effort, `abort()`, and the declared
-  canvas methods and streaming. Interactive chat uses one SDK model call. Set
+  canvas methods and streaming. Interactive chat uses one explicit SDK send;
+  F1 canvas tool exchanges remain within that turn. Set
   the SDK's `streaming` option and consume only root
   `assistant.message_delta` events that match the active `messageId`. Ignore
-  tool, subagent, and reasoning events.
+  tool, subagent, and reasoning events in the Markdown stream. Activity
+  receives only the separate safe `onEvent` projection in CHAT-24–26.
 - **Response envelope (Proposed).** Interactive single-edition requests use
   the strict response
   `{ "message": string, "story": Story, "a2uiMessages": string[] }`.
@@ -1554,8 +1719,14 @@ authorized implementation/validation task; none occurs during this design.
 | Navigation respects project and edition ownership (CHAT-53). | Open project details and References, then switch edition-owned Editor/Changes tabs and restore old metadata. Confirm no peer project/reference/edition-navigation canvas tabs, no transferred canvas identity, and preserved edits/selection/scroll. | Planned |
 | Chat mentions preserve explicit targets and bounded context (CHAT-54). | Fake SDK plus Electron: use the accessible picker and keyboard; insert and remove edition and Reference mentions at the caret; verify literal and pasted `@` text stays plain until selection. Test duplicate names, rename, delete, stale IDs, and project changes. Confirm edition mentions resolve by ID as update targets; selected References are context only, show exact included content in optional Request details, and never broaden to linked or unselected content. Unsupported or unavailable Reference content blocks Send instead of being omitted. Selection never sends or applies. | Planned |
 | Chat updates explicit targets across inactive editions safely (CHAT-54). | Fake SDK plus Electron: target A and B while C is active. Assert the exact `{message, editions}` request and strict `{editions}` result; reject missing, duplicate, extra, or invalid results as a whole, including an extra top-level `message`. Also target only A with one selected Reference; assert the one-item request and result, unchanged non-targets, one guarded Apply, and one guarded Undo. Verify that one target with no References keeps the exact legacy `{message, story}` request shape. Review each target in its edition-owned canvas. Test ambiguity, dirty work, stale source, failed save/Undo, duplicate Apply, tab switches, restart, and unchanged C. Assert no implicit send, partial save, or replay. | Planned |
-| Dynamic canvases use the verified SDK session contract (CHAT-15–21, 33, 36, 38–39, 50). | With a fake SDK, test list/listOpen/open/close/action.invoke, type/provider/instance/session identity, same-instance focus, new instances for the same document, invalid input and cross-session rejection. Test agent/user round trips, unsaved-conflict protection, reconnect, resume through `openCanvases`, and no turn from local edits. Assert `action.invoke` raw JSON validation, app-owned rendering, and no replayed action or approval. | Planned |
-| Agent activity uses real identities and events across all three panels (CHAT-24–26). | Use fixture events with and without parent IDs, elapsed time, results, errors, and input requests. Verify one run identity across Chat, Activity, and Projects; details start collapsed; missing events show Unknown; history is read-only and does not resume or replay. Assert no invented progress, agents, costs, tokens, or controls. | Planned |
+| Each explicit Send has a fresh one-turn owner and stable app panels (CHAT-50). | Fake SDK: complete two deliberate Sends with the candidate resolved between them. Assert different session/request IDs, exactly one structured send per owner, old-owner retirement before replacement, explicit eligible-panel rebinding, stable instance/buffer/selection/scroll, and no transcript or canvas-state input. Reject old-owner callbacks and out-of-scope panel bindings. Failed preflight leaves the current owner intact. M1 Generate draft stays isolated. | Planned |
+| Native canvas registration and one editor action use the real installed surface (CHAT-15–21, 33, 50). | Installed-SDK transport fixture: exercise declarations, list/listOpen/open/close/action.invoke, same-instance focus, permitted multiple instances, and one editor open/select round trip. Assert separate provider/type/instance/owner/request/domain identities, raw JSON results without a `{result}` wrapper, and zero `send`/`sendAndWait` calls for user actions or local edits after the response. A synthetic transport result alone is not native-runtime acceptance. | Planned |
+| Canvas callbacks cannot claim authority or overwrite stale work (CHAT-50). | Pass malformed/oversized inputs, unknown fields/actions, forged user/approval claims, foreign provider/session/project/edition/item IDs, deleted targets, stale saved versions, and changed local draft revisions. Recheck after deferred asynchronous work. Assert no navigation/write/success for rejected input, no Apply/Discard/Undo through SDK callbacks, no unsent content in model-visible results, and no changed dirty buffers. | Planned |
+| Cancellation and rebinding reject late canvas work (CHAT-50). | Hold creation, open, action, and result validation across Stop, timeout, failure, project switch, close, and owner replacement. Include failed abort/disconnect/cleanup. Release callbacks from the old registration epoch; assert no late candidate, state change, success, rebind, or resend. Local panels remain usable without an owner. | Planned |
+| Canvas-only native tool filtering is proven before enablement (CHAT-50). | Native-runtime fixture: with renderer opt-in and registered types, record the exact permitted canvas tools and prove unrelated built-in/custom/MCP tools are unavailable. Exercise allowlist/exclusion precedence and negative permission cases without a real project or undisclosed context. Do not retain blanket exclusions that also disable the required tools. | Planned; first validation prerequisite, not proven by declarations or the synthetic transport probe |
+| Reconnect and cold resume cannot replay work (CHAT-33, 50). | Native-runtime fixture before cold-resume enablement: re-register declarations/provider for a completed owner, resume with `continuePendingWork: false`, reconcile `openCanvases` and live instances, and preserve local buffers. Test missing/deleted/stale targets, failed recovery, interrupted/uncertain requests, tool/permission work, duplicate delivery, and retired epochs. Assert denial of resumed permissions/external tools, no second Send, replayed request/action/mutation/approval, persisted transient URL, or duplicate panel. | Planned; cold resume is unverified |
+| Activity distinguishes SDK facts from app facts (CHAT-24–26, 50). | Fixture `onEvent` during session creation, before create resolves, plus root/tool/subagent events, app preparation/candidate/save outcomes, and transport loss. Verify early binding, deduplication, separate source/timestamps, correct owner/request/epoch and edition scope, one shared run across panels, and collapsed details with visible error/input state. App stream start/complete must never become invented SDK events. | Planned |
+| Incomplete Activity remains truthful and safe (CHAT-24–26). | Omit identity, relationships, time, or terminal events; supply chronological `parentId` chains without agent-parent evidence. Assert Unknown/incomplete and no fabricated tree, completion, progress, counts, costs, or controls. Retain the last known fact on disconnect; a retained owner must not look like active generation. Reject late-owner attribution and hide reasoning, tool payloads, sensitive diagnostics, and project content. Restored activity is read-only with no replay. | Planned |
 | Four first-party skills are available by default and apply only when relevant (CHAT-51). | With test sessions, verify that only the four named first-party skills are default-enabled, with owning-session scope, task-relevant activation, visible source/version/license and activation outcome, and failure reporting. Use output fixtures with facts, warnings, safety qualifiers, identifiers, code, paths, and numbers. Assert humanization cannot change them or conflict with applicable writing guidance. Verify provenance and licenses before packaging; do not claim ASD-STE certification. | Planned |
 | The skills marketplace requires informed, explicit user action (CHAT-52). | Test browse/search/details, source/publisher/version/license/capability disclosure, install approval, enable/disable, update, removal, and failure reporting with an isolated fixture catalog. Assert installation alone does not execute or enable content, grant permissions, or change instructions; untrusted skill text cannot authorize tools. Do not contact a marketplace or download content in this test. | Planned |
 
@@ -1651,16 +1822,18 @@ Resolve these items before enabling their features:
    result format, provenance/terms, packaging, and enforceable resource limits.
    No installed usable engine is established. This blocks voice readiness,
    not typing or the rest of the chat revision; see ADR 0012.
-2. **Canvas session host — implementation owner/Lead:** Define the app-owned
-   adapter and error handling for the installed SDK 1.0.28 canvas RPC surface.
-   Verify reconnect and same-instance recovery against the public installed
-   types. Private Copilot renderer, iframe, and reconnect behavior remain
-   unknown; do not claim unsupported `reopen`, availability, or rehydrate
-   fields.
-   Also resolve how a longer-lived canvas-owning session can preserve the
-   exact per-request disclosure from CHAT-40 without adding earlier turns or
-   canvas state to the request implicitly. Do not assume that `session.send`
-   omits session history.
+2. **F1 canvas session host — Integrations:** The ownership design gate is
+   resolved by CHAT-50 and
+   [ADR 0008's bounded technical decision](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#dynamic-canvas-and-session-integration--proposed):
+   one fresh single-turn owner per explicit Send, retained for canvas-only
+   actions and never sent another model turn. No author choice is needed
+   within that disclosed boundary. Implement real `onEvent`, the owner
+   lifecycle, and one editor round trip first. Exact native canvas-only tool
+   filtering and cold-resume/no-replay recovery remain validation
+   prerequisites; declarations and the synthetic transport probe do not
+   establish either. Private host/iframe behavior remains unknown. A shared
+   conversational session across Sends is outside F1 and would need a new
+   disclosure decision, not an assumed history-free SDK option.
 3. **A2UI conformance — implementation owner:** Verify the vendored A2UI 1.0
    Release Candidate schemas, catalog, fixture revision, and recorded digests
    against CHAT-7. Resolve any mismatch before enabling the adapter. Do not
