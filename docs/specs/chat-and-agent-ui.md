@@ -1569,11 +1569,27 @@ validated actions.
   | Storyboard | Cues by chapter and persona, with the total-time meter | `open(cueId)`, `select(cueId)` |
   | Choreography timeline | Actions over the narration waveform and words, with warnings | `open(cueId)`, `select(actionId)`, `seek(t)`, `runGate()` |
   | Live preview | The edition in narrated, stage, or record mode | `setMode(mode)`, `seek(t)` |
-  | Capture browser | Live view, takeover, and approvals | `open(url)`, `takeOver()` |
+  | Capture browser | Live view with **Take over** and explicit **Give control back**; show only the acknowledged owner | M1d fixture proposal: `open(fixtureId)`, `takeOver(browserId, expectedControlEpoch)`, `giveControlBack(browserId, expectedControlEpoch)`. Real-URL open and mutation approvals remain later proposals. |
   | Surface studio | A surface beside its reference, with diff | `open(surfaceId)`, `compare(reference)` |
   | Film player | A film with chapters and captions | `open(filmId)`, `seek(t)` |
   | Publish | Versions, deploy progress, and rollback | `open(edition)` |
   | Document | The speaker script or the brief | `open(documentId)` |
+
+  The Capture browser row follows the shared
+  [CAP-9/CAP-10 handoff contract](./live-capture-browser.md#m1d-control-handoff-contract--proposed)
+  and the Proposed
+  [ADR 0014 fixture entrypoint](../architecture/decisions/0014-authenticated-reference-capture.md#renderer-fixture-and-control-handoff-amendment--proposed).
+  These are typed local browser operations, not additions to the enabled SDK
+  canvas RPC catalog. The current M1d host has no agent browser driver.
+  Without one, show manual-only use with no enabled handoff controls; a
+  synthetic driver must be labelled **Fixture driver**. Keep transition
+  buttons disabled until main acknowledges the result. Takeover pauses agent
+  actions before manual input; explicit return reevaluates the current visible
+  page for the same valid task and never replays old actions. Neither button
+  approves mutation or Send. Hide and release native focus before an Electron
+  overlay; await the separate main acknowledgement. Overlay dismissal does not
+  return control. The isolated fixture does not register a normal app canvas,
+  persist browser tabs, or connect to a model.
 
 - **CHAT-16:** Each registered canvas type declares its provider, input
   schema, actions, open behavior, and close behavior. Discover and manage

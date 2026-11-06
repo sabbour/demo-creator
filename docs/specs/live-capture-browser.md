@@ -4,10 +4,15 @@
 
 This specification is for contributors who build the live capture browser:
 the part of Demo Creator that opens real product pages, collects references
-and evidence, and returns them to the pipeline and the pack builder. Nothing in
-this document is implemented. The choice of an app-owned browser profile is
+and evidence, and returns them to the pipeline and the pack builder. The full
+flow below is not implemented. The choice of an app-owned browser profile is
 recorded in
 [ADR 0005](../architecture/decisions/0005-app-owned-capture-browser-profile.md).
+M1d shares only the CAP-9/CAP-10 control-handoff behavior below. Its accepted
+native fixture host and Proposed renderer activation follow
+[ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md),
+not the M2 triggers, Edge/Playwright driver, persistent sign-in, or cross-origin
+extraction proposed here.
 
 ## Problem and goals
 
@@ -82,12 +87,70 @@ Requirement IDs use the prefix `CAP`.
 ### Author takeover
 
 - **CAP-9:** The capture panel shows a live view of the browser with a
-  **Take over** control. When the author takes over, automation pauses, and
-  the author completes MFA, consent, or difficult navigation. Automation
-  resumes only when the author hands control back.
+  **Take over** control while a bound browser driver owns an active task.
+  The author can request takeover at any time. Main must acknowledge that
+  further agent browser actions are stopped before manual input is allowed.
+  **Give control back** is the only return action. It lets the agent resume
+  the same valid task from the page the author leaves visible, not from a
+  saved action queue. The author confirmed this product behavior on
+  2026-11-05; the detailed contract below remains Proposed.
 - **CAP-10:** The capture agent offers takeover when sign-in or consent
   appears, when a decision is low confidence, or when the agent reaches its
-  step limit.
+  step limit. An offer does not transfer control or return it automatically.
+  Sign-in, MFA, consent, and difficult navigation remain author actions.
+
+#### M1d control-handoff contract — Proposed
+
+This contract defines ownership of browser actions, not keyboard focus or
+visibility. Main owns the state and action gate. The trusted renderer requests
+transitions and displays only main-acknowledged results. A driver executes
+only actions admitted by main; native input is enabled only in `manual`.
+Focus changes, Tab, canvas selection, overlay dismissal, and elapsed time
+never give control back.
+
+| Main-owned state | Allowed behavior and transition |
+| --- | --- |
+| `agent` | A bound, executable driver owns the existing task. Manual native input is blocked. **Take over** enters `taking-over`. |
+| `taking-over` | Main immediately closes agent dispatch, advances the control epoch, and invalidates queued actions and old observations. It waits for the driver to acknowledge that in-flight actions can no longer affect the browser. Only then may main enable manual native input, acknowledge `manual`, and let the renderer focus the page. |
+| `manual` | The author controls the visible page. No agent browser action is admitted. **Give control back** enters `returning` only while the same task, session, and owner binding remain valid. |
+| `returning` | Main advances the control epoch, blocks manual input, and awaits its native acknowledgement. It obtains a fresh observation of the current visible page, checks the binding again, and asks the same driver to reevaluate the remaining task. Only a successful reevaluation permits `agent` with that fresh observation and epoch; no pre-takeover action or observation is replayed. |
+| `stopped` | No browser action or manual input is admitted. Cancel, task end, owner/session change, failure, or an uncertain handoff closes the host. A deliberate new open/task is required; the old task cannot be resumed. |
+
+Main checks the browser's trusted window, canonical project-file identity,
+project version, request ID, lifecycle generation, and, for a driver, its
+main-held task/session binding. Each driver action carries the current control
+epoch and navigation generation. Check these values before dispatch and after
+asynchronous work. A late completion cannot publish evidence, schedule another
+step, or restore control. Stopping dispatch alone is not a safe takeover
+acknowledgement: an already dispatched action must be stopped or finish before
+manual input is enabled. Do not claim to undo an action that already happened.
+
+Keep both buttons disabled during a transition. A stale, duplicate, or
+wrong-owner request is rejected without changing the current owner. If
+quiescence, native input gating, or current-page reevaluation fails or exceeds
+10 seconds, keep dispatch blocked and enter `stopped`; do not silently resume.
+A cancel, close, project/version/request change, or owning-session replacement
+invalidates pending transitions and observations. It cannot be followed by a
+late success acknowledgement.
+
+No agent browser driver exists in the current M1d host. A ready host without
+one may acknowledge manual-only use and show **Manual browser — no agent
+task**, with no enabled handoff buttons. It must not show **Agent in control**.
+A main-owned synthetic driver may prove the state machine with a bounded local
+viewport-capture task. Label that owner **Fixture driver**, not an agent.
+Manual scrolling followed by a new viewport capture can prove current-view
+reevaluation; it does not prove navigation planning, sign-in handling, or an
+autonomous browser runtime. Those remain real-driver dependencies, not a
+reason to build a new browsing framework.
+
+Takeover and return grant no permission for real-site connection, mutation,
+cloud requests, model calls, or page-content Send. M1d retains ADR 0014's
+synthetic-document-only navigation, denied egress, SSO off, 8 MiB local PNG
+limit, `unreviewed`/`maySend: false`, no SDK connection, and owned-profile
+cleanup rules. The isolated renderer entrypoint, typed handoff, and separate
+hide/release acknowledgement are Proposed in
+[ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md#renderer-fixture-and-control-handoff-amendment--proposed).
+They do not enable the normal app or widen M2.
 
 ### Captures
 
@@ -165,6 +228,8 @@ Requirement IDs use the prefix `CAP`.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| M1d takeover admits manual input only after safe acknowledgement (CAP-9/CAP-10). | With the labelled synthetic driver, hold an in-flight local capture and queue another. Request takeover. Assert no new dispatch, no manual input before quiescence, and no late result, follow-up, or old-epoch action after acknowledgement. Inject timeout, cancellation, and native input-gate failure. | Planned |
+| M1d return uses the current visible page and the same valid task (CAP-9). | Manually scroll a synthetic page, then choose **Give control back**. Verify input is fenced before a fresh viewport capture and local reevaluation; reject the old observation/queue. Cover project/version/request/session changes, task completion, duplicate transitions, no-driver mode, and no automatic return on focus or overlay changes. | Planned |
 | After one sign-in with MFA, a new app session opens the Azure portal without signing in again until the session expires. | Manual check with a test account. | Planned |
 | The controller reads DOM and computed styles inside a cross-origin, out-of-process portal iframe. | Integration test against a recorded portal page with an out-of-process iframe. | Planned |
 | A headed capture never produces a blank or stale screenshot because the window was in the background. | Test that moves another window over the capture window during capture. | Planned |

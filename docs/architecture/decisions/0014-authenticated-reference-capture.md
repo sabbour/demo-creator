@@ -2,7 +2,9 @@
 
 **Status:** Accepted on 2026-11-05 for the Windows native host boundary and
 fixture-only first implementation slice below. The full authenticated-reference
-flow remains Proposed. Product implementation and acceptance are not established.
+flow remains Proposed. Full product implementation and acceptance are not established.
+The renderer fixture and control-handoff amendment below is **Proposed**. The
+author confirmed manual takeover and explicit return, not that architecture.
 
 ## Context
 
@@ -167,8 +169,12 @@ outside the normal app startup and canvas registry until the sequential
 renderer hookup and native acceptance below. This is the first browser
 component, not completion of `PIPE-RESOURCE-15`.
 
-The following version-1 contract is chosen for implementation. These names
-describe new interfaces, not existing callable APIs:
+The following version-1 contract was chosen for the first implementation.
+The shared API, main controller/IPC, and unexposed preload factory now exist in
+`src\shared\reference-browser.ts`, `src\main\reference-browser.ts`,
+`src\main\reference-browser-ipc.ts`, and `src\preload\reference-browser.ts`.
+Main startup does not register the component, and normal preload does not
+expose it. This source baseline does not establish full product acceptance.
 
 | Boundary | Producer, consumer, and allowed data |
 | --- | --- |
@@ -211,17 +217,18 @@ automatic private-site navigation.
 
 ### Implementation ownership and acceptance
 
-**Next assignment: Integrations owns the host component and fixture proof.**
-Port the minimum native lifecycle/capture behavior into the files below.
-Do not import the private spike harness or change its artifacts. A missing
-native build input is a concrete build gate, not permission to install one.
+**Existing host ownership remains with Integrations.** The next assignments
+below depend on review of the Proposed amendment, not only on acceptance of
+the native host. Do not import the private spike harness or change its
+artifacts. A missing native build input is a concrete build gate, not
+permission to install one.
 
 | Owner | File reservation for the next assignment |
 | --- | --- |
-| Integrations, now | New `native\webview2-host\src\addon.cc` and `native\webview2-host\binding.gyp`; new `src\main\reference-browser.ts`, `src\main\reference-browser-ipc.ts`, `src\shared\reference-browser.ts`, and `src\preload\reference-browser.ts`. Keep the preload module an unexposed typed factory until hookup. |
-| Integrations, now | New `test\reference-browser.test.ts`, `test\reference-browser-ipc.test.ts`, `test\fixtures\reference-browser\`, and `test\native\reference-browser-harness.cjs`. Use existing test tooling and a separate fixture entry point, not `src\main\electron-smoke.ts` or C3 tests. |
-| Experience, sequential follow-up | After the host contract handoff, wire the slot, focus, and local capture display through the existing Fluent UI 2 canvas host in `src\renderer\index.ts` and `src\renderer\styles.css`; extend `src\preload\index.ts` and `src\shared\ipc.ts` once, using the typed factory. Experience retains the current metadata-preview work and its unit fixtures without concurrent renderer edits by Integrations. |
-| Integrations, sequential follow-up | After coordinating entry-point ownership, register lifecycle/IPC in `src\main\index.ts`. The first assignment does not edit this file, package manifests/locks, build scripts, CI, existing resource-preview routes, or renderer files. Native build/package changes need a separately assigned owner and the gates below. |
+| Integrations, existing component | `native\webview2-host\src\addon.cc`, `native\webview2-host\binding.gyp`, `src\main\reference-browser.ts`, `src\main\reference-browser-ipc.ts`, `src\shared\reference-browser.ts`, and `src\preload\reference-browser.ts`; existing controller/IPC tests and `test\native\reference-browser-harness.cjs`. The normal preload factory stays unexposed. |
+| Integrations, next after amendment review | Add the bounded control/input gate, typed hide/release path, and labelled synthetic driver to the existing component/tests. Own new `test\native\reference-browser-renderer-harness.cjs` and `test\fixtures\reference-browser\preload.ts`; prove the bridge and failure cases before handing it to Experience. |
+| Experience, sequential follow-up | Own new `src\renderer\reference-browser.ts` and `test\fixtures\reference-browser\renderer.html`/`renderer.ts`. Mount the real native slot, Fluent toolbar, and local capture display through the isolated entrypoint below. Coordinate harmless static scrolling content in the existing synthetic page with Integrations. Reuse existing Fluent UI 2 components/styles; do not clone the app shell or register a browser in the normal canvas catalog. |
+| Deferred normal-app hookup | No assignment here changes `src\main\index.ts`, `src\preload\index.ts`, `src\shared\ipc.ts`, `src\shared\chat.ts`, or `src\renderer\index.ts`. Normal activation needs a separate reviewed assignment and the native/privacy gates below. Package manifests/locks, root build scripts, CI, C3 tests, and existing resource-preview routes remain outside this handoff. |
 
 The minimum proof is the dedicated Electron window hosting a synthetic page
 as a native child and returning its local viewport PNG, with denied egress,
@@ -241,6 +248,122 @@ tools. The native harness proves the embedded component; it does not prove
 the app's renderer hookup. Experience's sequential hookup and real native
 keyboard/layering/DPI checks are required before enabling a browser canvas in
 normal app use. No new visual system or UI concept is selected by this ADR.
+
+### Renderer fixture and control-handoff amendment — Proposed
+
+**Confirmed behavior, Proposed mechanism.** The author requires **Take over**
+to pause agent browser actions and allow manual control, followed by explicit
+**Give control back** from the page left open. The canonical states, actors,
+ordering, and failure rules are
+[CAP-9/CAP-10](../../specs/live-capture-browser.md#m1d-control-handoff-contract--proposed).
+This amendment proposes only the smallest fixture route to prove that contract.
+It does not amend the accepted native-host decision or ADR 0005.
+
+**Source-verified gap.** The current shared API has fixture `open`, `layout`,
+`focus`, `captureLocal`, `cancel`, `close`, `state`, and `onTabOut`. It has no
+agent driver, task/session control state, input gate, or handoff operations.
+The main controller's `hideForOverlay(window, browserId)` returns true only
+when both native hide and focus release succeed, but IPC/preload omit it.
+Current `layout` can show the child again; hide alone is not an overlay latch.
+The app's declared canvas types are only `project`, `references`, and
+`edition`. Do not label the existing fixture host as agent-controlled.
+
+**Options and proposed choice.** Enabling normal main/preload startup now would
+expose an unaccepted native path to ordinary projects. A renderer mock would
+not prove native acknowledgement or control. A feature-flag system, dynamic
+registry, generic bridge, or CDP driver adds authority this step does not need.
+Instead, use one separately launched renderer fixture harness, the existing
+main controller/IPC and typed preload factory, and one reusable renderer
+component. No normal startup switch or user setting is added.
+
+The harness owns exactly one trusted sandboxed Electron window. It bundles
+only its dedicated preload and renderer entrypoints with the installed
+esbuild tooling into a unique project-local `test\artifacts\` run directory;
+it does not run the root build or overwrite `dist`. Load only the bundled
+trusted renderer HTML with a restrictive CSP. Keep the synthetic WebView2
+document separate, without preload or app API. The fixture preload exposes
+only the typed browser API, not `DesktopApi`, chat, SDK, arbitrary IPC, or
+filesystem access. Main registers handlers for that exact window/main frame
+using `trusted-app-window.ts` and rejects renderer navigation away from the
+fixture entrypoint. Close unregisters handlers/listeners and invalidates all
+pending operations. Normal app/package entrypoints never load this harness.
+
+The harness supplies the synthetic project/version/request and synthetic
+task/session through main test dependencies. It reads no author project or
+session. The synthetic driver runs only a bounded local viewport-capture task
+and fresh-image reevaluation; it cannot navigate, inject input/script, connect
+an SDK, or call a model. Native manual scrolling of static fixture content
+provides a changed viewport without relaxing navigation or script policy.
+Keep the existing host-only harness independent. This renderer fixture is
+not a second app shell or a new autonomous browser framework.
+
+#### Proposed typed extension and authority
+
+The following describes a **version-2 proposal**, not callable APIs today.
+Keep the existing narrow API; do not add a generic dispatch operation.
+
+| Producer → consumer | Allowed data, binding, and result |
+| --- | --- |
+| Main → fixture preload/renderer | Preserve `open`'s ready/unavailable result. `ready.state` and `state` carry `protocolVersion: 2` with the existing browser/owner/navigation fields, plus `controlState`, monotonic `controlEpoch`, `driverKind` (`none`, `synthetic-fixture`, or later `runtime`), `taskBound`, `overlayHidden`, and monotonic `overlayEpoch`. A typed `onStateChanged` subscription carries the same snapshot. Live snapshots have `kind: "ready"`; a terminal snapshot has `kind: "stopped"`, `visible: false`, and reason `cancelled`, `context-changed`, `task-ended`, or `operation-failed`. No task/session credentials, URLs, profile paths, native handles, or page data are in state. |
+| Trusted renderer → main | `takeOver(browserId, expectedControlEpoch)` and `giveControlBack(browserId, expectedControlEpoch)` request CAP-9 transitions. Return the resulting version-2 snapshot only after its safe acknowledgement. Epochs detect stale requests; they grant no authority. The renderer cannot choose a task, session, driver, control state, or approval. |
+| Main → driver/native host | Main binds any driver to the browser's trusted window, canonical project-file identity, project version, request ID, owner generation, and main-held task/session identity and generation. Driver dispatch also checks control epoch and navigation generation. Main alone calls proposed `setManualInput(enabled: boolean): boolean`; true acknowledges that the native keyboard/pointer input gate is applied, including rejection of input queued before disabling. Renderer masking or loss of focus is not an input gate. No general script, CDP, or input-injection bridge is permitted. |
+| Trusted renderer → main → native host | `hideForOverlay(browserId, expectedOverlayEpoch)` latches the child hidden, advances `overlayEpoch`, then uses the existing main hide/release method. A successful typed acknowledgement includes the new epoch and confirms both hide and focus release. Until then, do not show the Electron overlay. Layout cannot clear the latch. |
+| Trusted renderer → main | `releaseOverlay(browserId, expectedOverlayEpoch)` clears only the matching acknowledged latch and advances `overlayEpoch`; it does not focus/show the child or return ownership. A subsequent fresh `layout` must include the current `overlayEpoch` as well as its monotonic layout sequence before main can show the slot. Reject old-epoch layouts and late releases. Use one aggregate overlay latch per window, not a dialog registry. |
+
+Version 2 is fixture-only. A missing or mismatched protocol version leaves
+controls unavailable; do not silently use a version-1 client for handoff.
+Validate exact argument shapes and the trusted sender before dispatch. Check
+the current binding on entry and after asynchronous work. The renderer ignores
+snapshots from a different browser/owner generation or an older epoch, and
+unsubscribes on disposal. A stale/duplicate request returns a rejection without
+changing current ownership. State refresh is not permission to retry a handoff
+automatically.
+Driver stop/drain and current-viewport reevaluation are main-internal fixture
+dependencies, not new renderer RPCs. Reevaluation may return `ready` or
+`no-longer-valid`; only `ready` permits dispatch. Do not copy raw driver errors
+into state.
+
+Manual native input starts blocked until main can acknowledge `manual`; it
+stays blocked in `agent` and both transition states. Starting the synthetic
+task is a deliberate harness action, never a renderer claim that an agent is
+running. During takeover main invalidates all queued/late work and waits for
+in-flight effects to stop before enabling manual input. During return main
+disables manual input before observing the current visible viewport. A hidden
+or collapsed slot or active overlay blocks return until a fresh visible layout
+is acknowledged. Layout, focus, and hide/release never change control ownership.
+`focus` succeeds only for a visible, unlatched slot in acknowledged `manual`.
+No browser action is dispatched while the overlay latch is held.
+
+Handoff and overlay operations have a 10-second deadline. An uncertain native
+input, hide/release, driver-stop, or reevaluation result closes the action gate,
+invalidates the transition, and tears down the host; never acknowledge success
+or draw over an uncertain native child. Cancel, context/session change, and
+native failure invalidate every pending result. Retain the accepted five-second
+owned-process exit wait and cleanup-pending behavior; uncertain profiles are
+not deleted. Wrong-owner/malformed/stale requests do not tear down another
+valid owner's browser.
+
+#### Amendment proof and remaining dependency
+
+| Criterion | Required evidence | State |
+| --- | --- | --- |
+| Isolated renderer activation | Launch only the dedicated fixture entrypoint; prove normal startup/catalog/preload stay unchanged, only the registered synthetic document opens, no author project/session is read, and SDK/model/network counters stay zero. Verify missing/mismatched version and unavailable native host leave usable error/close controls. | Planned |
+| Honest control and safe handoff | Exercise both buttons against the labelled synthetic driver, no-driver manual mode, in-flight capture, queued/late action, duplicate/stale epoch, manual scrolling, and fresh current-viewport reevaluation. Verify manual input stays blocked before takeover acknowledgement and during return. Cover all CAP-9 failure/context/session cases. | Planned |
+| Overlay and native input | Prove acknowledged hide plus focus release before an Electron overlay; reject delayed layouts/releases from an old overlay epoch. Show the child only after explicit release and fresh layout. Verify Tab/Shift+Tab, toolbar focus, hidden/collapsed slots, resize, 150% and mixed-monitor DPI without an ownership change or automatic return. | Planned |
+| Cancellation and privacy | Cancel each pending transition; force stop/input/hide/reevaluation failure and timeout. Verify no late success/action, one terminal outcome, safe teardown/cleanup-pending, 8 MiB local-only unreviewed capture, `maySend: false`, no egress/SSO/SDK/model calls, and no authenticated-read or Send enablement. | Planned |
+
+A synthetic capture driver proves arbitration, acknowledgement, stale-work
+rejection, and local current-view reevaluation only. Production agent handoff
+is not feasible with the current source: it has no actual agent browser driver.
+A later real runtime must supply a valid existing task/session, a stop barrier
+for in-flight effects, and current-page reevaluation under these same checks
+before the UI can claim agent control. This amendment does not commission that
+runtime or approve live sites or model calls.
+
+The proposed mechanism still needs parent design review; no further product
+question blocks this bounded fixture contract. Implementation, fixture proof,
+native/author acceptance, normal-app activation, and release are separate.
+No full M1d, C7, or C8 completion follows from this amendment.
 
 ### Gates outside this decision
 
@@ -268,6 +391,7 @@ normal app use. No new visual system or UI concept is selected by this ADR.
 
 No user-only decision blocks this slice. Wider reference capture, provider
 APIs, M2 capture, and other milestones are not approved by this decision.
+The Proposed renderer/handoff amendment is not part of the accepted host slice.
 `PIPE-RESOURCE-15` remains Proposed for the full flow. Its older start-work
 gate is resolved only for this slice by this ADR; the coordinator must
 synchronize that wording and the roadmap without changing acceptance states.
@@ -401,4 +525,5 @@ future M2 capture but does not replace ADR 0005.
 - [ADR 0011: Supply bounded resource representations with purpose-specific send rules](./0011-bounded-resource-context-and-enrichment.md)
 - [Resources specification](../../specs/demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed)
 - [Canvas ownership and host boundaries](../../specs/chat-and-agent-ui.md#canvases)
+- [Shared CAP-9/CAP-10 control handoff](../../specs/live-capture-browser.md#m1d-control-handoff-contract--proposed)
 - [Architecture overview](../overview.md#9-architecture-decisions)
