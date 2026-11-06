@@ -1,6 +1,8 @@
 # Specification: Capture live product references with an app-owned browser
 
-**Status:** Proposed.
+**Status:** Proposed for the full capture flow. The bounded M1d local fixture
+control-handoff contract is **Accepted on 2026-11-05**. Acceptance does not
+establish implementation or product acceptance.
 
 This specification is for contributors who build the live capture browser:
 the part of Demo Creator that opens real product pages, collects references
@@ -9,7 +11,7 @@ flow below is not implemented. The choice of an app-owned browser profile is
 recorded in
 [ADR 0005](../architecture/decisions/0005-app-owned-capture-browser-profile.md).
 M1d shares only the CAP-9/CAP-10 control-handoff behavior below. Its accepted
-native fixture host and Proposed renderer activation follow
+native fixture host and accepted local renderer fixture activation follow
 [ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md),
 not the M2 triggers, Edge/Playwright driver, persistent sign-in, or cross-origin
 extraction proposed here.
@@ -93,13 +95,14 @@ Requirement IDs use the prefix `CAP`.
   **Give control back** is the only return action. It lets the agent resume
   the same valid task from the page the author leaves visible, not from a
   saved action queue. The author confirmed this product behavior on
-  2026-11-05; the detailed contract below remains Proposed.
+  2026-11-05; the detailed local fixture contract below was accepted on the
+  same date. Full M1d and M2 remain Proposed.
 - **CAP-10:** The capture agent offers takeover when sign-in or consent
   appears, when a decision is low confidence, or when the agent reaches its
   step limit. An offer does not transfer control or return it automatically.
   Sign-in, MFA, consent, and difficult navigation remain author actions.
 
-#### M1d control-handoff contract — Proposed
+#### M1d control-handoff contract — Accepted
 
 This contract defines ownership of browser actions, not keyboard focus or
 visibility. Main owns the state and action gate. The trusted renderer requests
@@ -136,8 +139,16 @@ late success acknowledgement.
 No agent browser driver exists in the current M1d host. A ready host without
 one may acknowledge manual-only use and show **Manual browser — no agent
 task**, with no enabled handoff buttons. It must not show **Agent in control**.
-A main-owned synthetic driver may prove the state machine with a bounded local
-viewport-capture task. Label that owner **Fixture driver**, not an agent.
+A main-owned local fixture driver may prove the state machine with a bounded
+viewport-observation task. The author approved `playwright-core` and debugging
+only in the local fixture on 2026-11-05. The
+[Playwright contract delta](../architecture/decisions/0014-authenticated-reference-capture.md#playwright-local-fixture-driver-delta--accepted)
+is **Accepted on 2026-11-05** after parent review. Acceptance does not establish
+implementation or verification. Label an actually connected, verified adapter
+**Playwright fixture driver**, not an agent.
+Its initial task observes synthetic viewports only; it has no permission to
+click, scroll, navigate, mutate, or inject input/scripts. Manual author
+scrolling remains allowed after acknowledged takeover.
 Manual scrolling followed by a new viewport capture can prove current-view
 reevaluation; it does not prove navigation planning, sign-in handling, or an
 autonomous browser runtime. Those remain real-driver dependencies, not a
@@ -147,10 +158,17 @@ Takeover and return grant no permission for real-site connection, mutation,
 cloud requests, model calls, or page-content Send. M1d retains ADR 0014's
 synthetic-document-only navigation, denied egress, SSO off, 8 MiB local PNG
 limit, `unreviewed`/`maySend: false`, no SDK connection, and owned-profile
-cleanup rules. The isolated renderer entrypoint, typed handoff, and separate
-hide/release acknowledgement are Proposed in
-[ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md#renderer-fixture-and-control-handoff-amendment--proposed).
+cleanup rules. The local fixture's isolated renderer entrypoint, typed handoff,
+and separate hide/release acknowledgement are Accepted on 2026-11-05 in
+[ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md#renderer-fixture-and-control-handoff-amendment--accepted).
 They do not enable the normal app or widen M2.
+The Playwright delta permits only the harness/main loopback debugger connection,
+not renderer CDP or normal-app debugging. Account for that local traffic
+separately from zero external egress. Loopback debugging is not authenticated
+or private from other local processes. Stop/drain before takeover and a fresh
+current-view observation on return remain required; disconnecting is not a
+stop barrier. Disabled-page-script compatibility still needs proof without
+policy relaxation. All related acceptance criteria remain Planned.
 
 ### Captures
 

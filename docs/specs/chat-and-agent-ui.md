@@ -1569,20 +1569,21 @@ validated actions.
   | Storyboard | Cues by chapter and persona, with the total-time meter | `open(cueId)`, `select(cueId)` |
   | Choreography timeline | Actions over the narration waveform and words, with warnings | `open(cueId)`, `select(actionId)`, `seek(t)`, `runGate()` |
   | Live preview | The edition in narrated, stage, or record mode | `setMode(mode)`, `seek(t)` |
-  | Capture browser | Live view with **Take over** and explicit **Give control back**; show only the acknowledged owner | M1d fixture proposal: `open(fixtureId)`, `takeOver(browserId, expectedControlEpoch)`, `giveControlBack(browserId, expectedControlEpoch)`. Real-URL open and mutation approvals remain later proposals. |
+  | Capture browser | Live view with **Take over** and explicit **Give control back**; show only the acknowledged owner | M1d local fixture contract, Accepted on 2026-11-05: `open(fixtureId)`, `takeOver(browserId, expectedControlEpoch)`, `giveControlBack(browserId, expectedControlEpoch)`. Real-URL open and mutation approvals remain later proposals. |
   | Surface studio | A surface beside its reference, with diff | `open(surfaceId)`, `compare(reference)` |
   | Film player | A film with chapters and captions | `open(filmId)`, `seek(t)` |
   | Publish | Versions, deploy progress, and rollback | `open(edition)` |
   | Document | The speaker script or the brief | `open(documentId)` |
 
   The Capture browser row follows the shared
-  [CAP-9/CAP-10 handoff contract](./live-capture-browser.md#m1d-control-handoff-contract--proposed)
-  and the Proposed
-  [ADR 0014 fixture entrypoint](../architecture/decisions/0014-authenticated-reference-capture.md#renderer-fixture-and-control-handoff-amendment--proposed).
+  [CAP-9/CAP-10 handoff contract](./live-capture-browser.md#m1d-control-handoff-contract--accepted)
+  and the accepted local
+  [ADR 0014 fixture entrypoint](../architecture/decisions/0014-authenticated-reference-capture.md#renderer-fixture-and-control-handoff-amendment--accepted).
   These are typed local browser operations, not additions to the enabled SDK
   canvas RPC catalog. The current M1d host has no agent browser driver.
   Without one, show manual-only use with no enabled handoff controls; a
-  synthetic driver must be labelled **Fixture driver**. Keep transition
+  connected, verified Playwright local fixture driver must be labelled
+  **Playwright fixture driver**. Keep transition
   buttons disabled until main acknowledges the result. Takeover pauses agent
   actions before manual input; explicit return reevaluates the current visible
   page for the same valid task and never replays old actions. Neither button
@@ -1590,6 +1591,16 @@ validated actions.
   overlay; await the separate main acknowledgement. Overlay dismissal does not
   return control. The isolated fixture does not register a normal app canvas,
   persist browser tabs, or connect to a model.
+  The author approved `playwright-core` and isolated fixture debugging on
+  2026-11-05; its
+  [bounded contract delta](../architecture/decisions/0014-authenticated-reference-capture.md#playwright-local-fixture-driver-delta--accepted)
+  is **Accepted on 2026-11-05** after parent review. Acceptance does not
+  establish implementation or verification. Initial driver
+  work observes synthetic viewports only, with no automated input, navigation,
+  or script injection. The debugger endpoint stays in harness/main, never in
+  the canvas API. Loopback is not authentication; permitted local debug traffic
+  is separate from zero external egress. Native policy and the accepted
+  handoff gates remain unchanged, and proof remains Planned.
 
 - **CHAT-16:** Each registered canvas type declares its provider, input
   schema, actions, open behavior, and close behavior. Discover and manage

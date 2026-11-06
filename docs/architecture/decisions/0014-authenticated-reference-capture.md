@@ -3,8 +3,14 @@
 **Status:** Accepted on 2026-11-05 for the Windows native host boundary and
 fixture-only first implementation slice below. The full authenticated-reference
 flow remains Proposed. Full product implementation and acceptance are not established.
-The renderer fixture and control-handoff amendment below is **Proposed**. The
-author confirmed manual takeover and explicit return, not that architecture.
+The bounded local renderer fixture and control-handoff amendment below is also
+**Accepted on 2026-11-05**, after parent review and explicit author approval
+to build and verify the local handoff first. This does not commission a
+production driver or change the full flow's Proposed status.
+The author also approved `playwright-core` and fixture-only debugging on
+2026-11-05. The bounded Playwright contract delta below is **Accepted on
+2026-11-05** after parent review; the existing accepted handoff is unchanged.
+This acceptance does not establish implementation.
 
 ## Context
 
@@ -217,28 +223,31 @@ automatic private-site navigation.
 
 ### Implementation ownership and acceptance
 
-**Existing host ownership remains with Integrations.** The next assignments
-below depend on review of the Proposed amendment, not only on acceptance of
-the native host. Do not import the private spike harness or change its
-artifacts. A missing native build input is a concrete build gate, not
+**Existing host ownership remains with Integrations.** The local fixture
+amendment below is Accepted on 2026-11-05. The additional Playwright contract
+delta is also Accepted on 2026-11-05; its parent review prerequisite is
+satisfied. Do not import the private spike harness or change its artifacts.
+A missing native build input is
+a concrete build gate, not
 permission to install one.
 
 | Owner | File reservation for the next assignment |
 | --- | --- |
 | Integrations, existing component | `native\webview2-host\src\addon.cc`, `native\webview2-host\binding.gyp`, `src\main\reference-browser.ts`, `src\main\reference-browser-ipc.ts`, `src\shared\reference-browser.ts`, and `src\preload\reference-browser.ts`; existing controller/IPC tests and `test\native\reference-browser-harness.cjs`. The normal preload factory stays unexposed. |
-| Integrations, next after amendment review | Add the bounded control/input gate, typed hide/release path, and labelled synthetic driver to the existing component/tests. Own new `test\native\reference-browser-renderer-harness.cjs` and `test\fixtures\reference-browser\preload.ts`; prove the bridge and failure cases before handing it to Experience. |
+| Integrations, under the accepted Playwright contract | Retain the bounded control/input gate and typed hide/release work. Own `test\native\reference-browser-renderer-harness.cjs`, new `test\native\reference-browser-playwright-driver.cjs`, and `test\fixtures\reference-browser\preload.ts`. Add only the reviewed fixture-native debugging option and observation adapter below; prove the bridge, actual Playwright connection, and failure cases before handing it to Experience. Preserve partial work; a stub does not establish Playwright acceptance. |
+| Integrations, approved dependency reservation | Own the `package.json`/`package-lock.json` change for one exact pinned `playwright-core` devDependency, chosen later from the trusted registry. No version is selected here. Do not add `playwright`, `@playwright/test`, a browser download, or unrelated dependency/build changes. |
 | Experience, sequential follow-up | Own new `src\renderer\reference-browser.ts` and `test\fixtures\reference-browser\renderer.html`/`renderer.ts`. Mount the real native slot, Fluent toolbar, and local capture display through the isolated entrypoint below. Coordinate harmless static scrolling content in the existing synthetic page with Integrations. Reuse existing Fluent UI 2 components/styles; do not clone the app shell or register a browser in the normal canvas catalog. |
-| Deferred normal-app hookup | No assignment here changes `src\main\index.ts`, `src\preload\index.ts`, `src\shared\ipc.ts`, `src\shared\chat.ts`, or `src\renderer\index.ts`. Normal activation needs a separate reviewed assignment and the native/privacy gates below. Package manifests/locks, root build scripts, CI, C3 tests, and existing resource-preview routes remain outside this handoff. |
+| Deferred normal-app hookup | No assignment here changes `src\main\index.ts`, `src\preload\index.ts`, `src\shared\ipc.ts`, `src\shared\chat.ts`, or `src\renderer\index.ts`. Normal activation needs a separate reviewed assignment and the native/privacy gates below. Except for the single approved dependency reservation above, package manifests/locks, root build scripts, CI, C3 tests, and existing resource-preview routes remain outside this handoff. |
 
 The minimum proof is the dedicated Electron window hosting a synthetic page
 as a native child and returning its local viewport PNG, with denied egress,
-safe lifecycle, and zero content dispatch. The harness is not a second browser
+safe lifecycle, and zero SDK/model content dispatch. The harness is not a second browser
 framework or a new dynamic SDK bridge.
 
 | Acceptance case | Required evidence | State |
 | --- | --- | --- |
 | Embedded page and viewport capture | Load the registered synthetic page in the native child; match PNG dimensions to the physical slot, verify hash/time, and reject a capture over 8 MiB. No page content reaches a model, network log, or project file. | Planned |
-| Trust and navigation | Reject untrusted sender/subframe, unknown fixture/browser ID, wrong project/path/version, URL/HTML/script/CDP/path inputs, stale layout, and remote navigation/subresource/popup/download/permission attempts. Assert no external handler or network request runs. | Planned |
+| Trust and navigation | Reject untrusted sender/subframe, unknown fixture/browser ID, wrong project/path/version, URL/HTML/script/CDP/path inputs, stale layout, and remote navigation/subresource/popup/download/permission attempts. Assert no external handler or page-triggered network request runs. | Planned |
 | Native layout and keyboard | Verify resize and 150% scaling; move across monitors with different DPI; use real Tab and Shift+Tab in both directions. Verify toolbar click releases native focus, hidden tabs/collapse hide the native child, and acknowledged hide prevents overlays/dialogs from being covered. The spike does not close these cases. | Planned |
 | Cancellation and recovery | Hold initialization/capture, then cancel, switch project, close twice, time out, or force a native failure. Verify one terminal result, no late capture, safe partial-init teardown, bounded process exit, and owned-profile cleanup or an explicit cleanup-pending result. Reload must be deliberate. | Planned |
 | Honest unavailable and Send states | Missing/unsupported runtime or add-on leaves the app usable without a browser, installer, or automatic fallback launch. The authenticated-read route stays unsupported; local capture remains unreviewed and cannot authorize Send. Spy transports observe zero browser-triggered SDK/model calls. | Planned |
@@ -249,17 +258,17 @@ the app's renderer hookup. Experience's sequential hookup and real native
 keyboard/layering/DPI checks are required before enabling a browser canvas in
 normal app use. No new visual system or UI concept is selected by this ADR.
 
-### Renderer fixture and control-handoff amendment — Proposed
+### Renderer fixture and control-handoff amendment — Accepted
 
-**Confirmed behavior, Proposed mechanism.** The author requires **Take over**
+**Local fixture mechanism Accepted on 2026-11-05.** The author requires **Take over**
 to pause agent browser actions and allow manual control, followed by explicit
 **Give control back** from the page left open. The canonical states, actors,
 ordering, and failure rules are
-[CAP-9/CAP-10](../../specs/live-capture-browser.md#m1d-control-handoff-contract--proposed).
-This amendment proposes only the smallest fixture route to prove that contract.
+[CAP-9/CAP-10](../../specs/live-capture-browser.md#m1d-control-handoff-contract--accepted).
+This amendment accepts only the smallest local fixture route to prove that contract.
 It does not amend the accepted native-host decision or ADR 0005.
 
-**Source-verified gap.** The current shared API has fixture `open`, `layout`,
+**Source-verified baseline for the initial amendment.** The shared API has fixture `open`, `layout`,
 `focus`, `captureLocal`, `cancel`, `close`, `state`, and `onTabOut`. It has no
 agent driver, task/session control state, input gate, or handoff operations.
 The main controller's `hideForOverlay(window, browserId)` returns true only
@@ -268,10 +277,12 @@ Current `layout` can show the child again; hide alone is not an overlay latch.
 The app's declared canvas types are only `project`, `references`, and
 `edition`. Do not label the existing fixture host as agent-controlled.
 
-**Options and proposed choice.** Enabling normal main/preload startup now would
+**Options and accepted choice.** Enabling normal main/preload startup now would
 expose an unaccepted native path to ordinary projects. A renderer mock would
 not prove native acknowledgement or control. A feature-flag system, dynamic
-registry, generic bridge, or CDP driver adds authority this step does not need.
+registry, or generic bridge adds authority this step does not need. The initial
+choice excluded a CDP driver; the later user-approved Playwright selection has
+only the bounded exception specified in the Accepted delta below.
 Instead, use one separately launched renderer fixture harness, the existing
 main controller/IPC and typed preload factory, and one reusable renderer
 component. No normal startup switch or user setting is added.
@@ -290,23 +301,24 @@ pending operations. Normal app/package entrypoints never load this harness.
 
 The harness supplies the synthetic project/version/request and synthetic
 task/session through main test dependencies. It reads no author project or
-session. The synthetic driver runs only a bounded local viewport-capture task
+session. The fixture driver runs only a bounded local viewport-capture task
 and fresh-image reevaluation; it cannot navigate, inject input/script, connect
 an SDK, or call a model. Native manual scrolling of static fixture content
 provides a changed viewport without relaxing navigation or script policy.
 Keep the existing host-only harness independent. This renderer fixture is
 not a second app shell or a new autonomous browser framework.
 
-#### Proposed typed extension and authority
+#### Accepted fixture typed extension and authority
 
-The following describes a **version-2 proposal**, not callable APIs today.
+The following describes the **accepted version-2 local fixture contract**,
+not evidence that its APIs are implemented.
 Keep the existing narrow API; do not add a generic dispatch operation.
 
 | Producer → consumer | Allowed data, binding, and result |
 | --- | --- |
 | Main → fixture preload/renderer | Preserve `open`'s ready/unavailable result. `ready.state` and `state` carry `protocolVersion: 2` with the existing browser/owner/navigation fields, plus `controlState`, monotonic `controlEpoch`, `driverKind` (`none`, `synthetic-fixture`, or later `runtime`), `taskBound`, `overlayHidden`, and monotonic `overlayEpoch`. A typed `onStateChanged` subscription carries the same snapshot. Live snapshots have `kind: "ready"`; a terminal snapshot has `kind: "stopped"`, `visible: false`, and reason `cancelled`, `context-changed`, `task-ended`, or `operation-failed`. No task/session credentials, URLs, profile paths, native handles, or page data are in state. |
 | Trusted renderer → main | `takeOver(browserId, expectedControlEpoch)` and `giveControlBack(browserId, expectedControlEpoch)` request CAP-9 transitions. Return the resulting version-2 snapshot only after its safe acknowledgement. Epochs detect stale requests; they grant no authority. The renderer cannot choose a task, session, driver, control state, or approval. |
-| Main → driver/native host | Main binds any driver to the browser's trusted window, canonical project-file identity, project version, request ID, owner generation, and main-held task/session identity and generation. Driver dispatch also checks control epoch and navigation generation. Main alone calls proposed `setManualInput(enabled: boolean): boolean`; true acknowledges that the native keyboard/pointer input gate is applied, including rejection of input queued before disabling. Renderer masking or loss of focus is not an input gate. No general script, CDP, or input-injection bridge is permitted. |
+| Main → driver/native host | Main binds any driver to the browser's trusted window, canonical project-file identity, project version, request ID, owner generation, and main-held task/session identity and generation. Driver dispatch also checks control epoch and navigation generation. Main alone is authorized to call `setManualInput(enabled: boolean): boolean`; true acknowledges that the native keyboard/pointer input gate is applied, including rejection of input queued before disabling. Renderer masking or loss of focus is not an input gate. No general script, CDP, or input-injection bridge is permitted. |
 | Trusted renderer → main → native host | `hideForOverlay(browserId, expectedOverlayEpoch)` latches the child hidden, advances `overlayEpoch`, then uses the existing main hide/release method. A successful typed acknowledgement includes the new epoch and confirms both hide and focus release. Until then, do not show the Electron overlay. Layout cannot clear the latch. |
 | Trusted renderer → main | `releaseOverlay(browserId, expectedOverlayEpoch)` clears only the matching acknowledged latch and advances `overlayEpoch`; it does not focus/show the child or return ownership. A subsequent fresh `layout` must include the current `overlayEpoch` as well as its monotonic layout sequence before main can show the slot. Reject old-epoch layouts and late releases. Use one aggregate overlay latch per window, not a dialog registry. |
 
@@ -347,7 +359,7 @@ valid owner's browser.
 
 | Criterion | Required evidence | State |
 | --- | --- | --- |
-| Isolated renderer activation | Launch only the dedicated fixture entrypoint; prove normal startup/catalog/preload stay unchanged, only the registered synthetic document opens, no author project/session is read, and SDK/model/network counters stay zero. Verify missing/mismatched version and unavailable native host leave usable error/close controls. | Planned |
+| Isolated renderer activation | Launch only the dedicated fixture entrypoint; prove normal startup/catalog/preload stay unchanged, only the registered synthetic document opens, no author project/session is read, and SDK/model/external-network counters stay zero. The Accepted Playwright delta separately accounts for allowed loopback debugging traffic; do not report all network traffic as zero. Verify missing/mismatched version and unavailable native host leave usable error/close controls. | Planned |
 | Honest control and safe handoff | Exercise both buttons against the labelled synthetic driver, no-driver manual mode, in-flight capture, queued/late action, duplicate/stale epoch, manual scrolling, and fresh current-viewport reevaluation. Verify manual input stays blocked before takeover acknowledgement and during return. Cover all CAP-9 failure/context/session cases. | Planned |
 | Overlay and native input | Prove acknowledged hide plus focus release before an Electron overlay; reject delayed layouts/releases from an old overlay epoch. Show the child only after explicit release and fresh layout. Verify Tab/Shift+Tab, toolbar focus, hidden/collapsed slots, resize, 150% and mixed-monitor DPI without an ownership change or automatic return. | Planned |
 | Cancellation and privacy | Cancel each pending transition; force stop/input/hide/reevaluation failure and timeout. Verify no late success/action, one terminal outcome, safe teardown/cleanup-pending, 8 MiB local-only unreviewed capture, `maySend: false`, no egress/SSO/SDK/model calls, and no authenticated-read or Send enablement. | Planned |
@@ -360,10 +372,89 @@ for in-flight effects, and current-page reevaluation under these same checks
 before the UI can claim agent control. This amendment does not commission that
 runtime or approve live sites or model calls.
 
-The proposed mechanism still needs parent design review; no further product
-question blocks this bounded fixture contract. Implementation, fixture proof,
+Parent direct review passed. On 2026-11-05, the author selected **Build and
+verify the local handoff first (Recommended)**. This accepts only the bounded
+local fixture mechanism and control contract. Implementation, fixture proof,
 native/author acceptance, normal-app activation, and release are separate.
 No full M1d, C7, or C8 completion follows from this amendment.
+
+### Playwright local fixture driver delta — Accepted
+
+**Contract Accepted on 2026-11-05 after parent review and explicit author
+approval.** The author selected
+**Approve playwright-core and fixture-only debugging (Recommended)**.
+This delta replaces the fixture driver implementation choice, not the accepted
+handoff states, native host, normal-app boundary, or full capture proposal.
+
+Microsoft's [WebView2 Playwright guide](https://learn.microsoft.com/en-us/microsoft-edge/webview2/how-to/playwright)
+links to [Playwright's WebView2 documentation](https://playwright.dev/docs/webview2).
+The documented route uses a per-environment `--remote-debugging-port`, an
+isolated user-data folder, and `chromium.connectOverCDP`. Playwright Electron
+automation does not control this native WebView2 child. At the dependency
+check for this delta, neither manifest nor lock declared Playwright, and
+workspace resolution failed for `playwright`, `playwright-core`, and
+`@playwright/test`. The approved pinned devDependency is still to be selected;
+this delta claims no implementation evidence and approves no managed-browser
+download.
+
+This is a narrow exception to the original no-CDP fixture policy, **only for
+the dedicated harness/main observation driver**. It is not a generic native
+CDP/script method, arbitrary browser-argument option, renderer capability,
+or permission for a production driver. Ordinary host creation requests no
+debugging, and normal app entrypoints never import or activate the adapter.
+
+| Producer → consumer | Bounded data, authority, and failure contract |
+| --- | --- |
+| Harness main → native environment creation | Supply only a typed `fixtureDebugging: { port: number }` creation option, with an integer from 1 through 65535 allocated for this owned run; reject unknown keys. Ordinary creation omits this option. Native code constructs the fixed `--remote-debugging-port` argument for that environment before creation. Never accept this option, generic arguments, endpoint URLs, scripts, profile paths, or targets through renderer IPC. Do not set environment-wide debugging options. Preserve the fresh owned profile, SSO off, and existing native policies. |
+| Owned native environment → harness main → Playwright | Native supplies only its owned browser-process ID and host target ID as main-only identity metadata, not a generic CDP query API. Before `chromium.connectOverCDP`, verify the unique loopback listener belongs to that process and fresh profile. Validate discovery and WebSocket addresses remain on that owned loopback endpoint; reject redirects or foreign listeners. Before observing, select only the expected existing context and native-attested synthetic-document target, bound to the browser/window/project/version/request/session generations. URL or port equality alone is not ownership proof. Unexpected context/target, collision, lost binding, or unprovable ownership blocks driver use and tears down only the owned host. Never reuse, reconfigure, or terminate another process. |
+| Main-owned Playwright adapter → existing control gate | Run a finite, serialized task that observes only the current synthetic-page viewport. Permit connection/lifecycle bookkeeping needed for that observation, not new pages/contexts, navigation, clicks, scrolling, keyboard input, DOM extraction, authored evaluation, init scripts, or script injection. Manual author scrolling is allowed only after acknowledged takeover. Retain the existing local capture envelope, 8 MiB PNG limit, dimensions/hash/time and generation checks, `unreviewed`, and `maySend: false`; no new renderer payload or Send path is added. |
+| Harness main → renderer | Keep `driverKind: synthetic-fixture` for this local synthetic task; it is not `runtime`. Show **Playwright fixture driver** only after the actual connection and target binding succeed. Keep endpoints, ports, profile paths, protocol clients, and raw CDP commands/results out of state, preload, and renderer APIs. If Playwright cannot attach safely, report unavailable/manual-only use; do not silently substitute a stub and claim driver proof. |
+
+The debugger has broad browser authority. Loopback is **not authentication**
+and does not make the endpoint private from other local processes. A main-only
+observation adapter restricts this app's use, not the authority of the debugger.
+The renderer's version-2 API and handoff actions do not change.
+Use only a fresh synthetic profile with no author project, private page, sign-in,
+or credentials. Do not read/export cookies or storage, enable tracing/HAR/video,
+or log endpoint addresses, page pixels, or protocol payloads. Keep native
+navigation, subresource, popup, download, permission, and external-protocol
+guards as defense in depth; CDP is not made read-only by those guards.
+
+During fixture execution, record permitted loopback debugging traffic
+separately. External egress, DNS/live-site requests, SDK/model calls, cloud
+traffic, and browser downloads remain zero. The exception does not let the
+WebView2 page fetch loopback resources. Observe and prove the current
+disabled-page-script policy without silently enabling scripts, injecting
+helpers, or weakening CSP/native guards.
+If Playwright connection or observation requires that relaxation, stop and
+report a compatibility blocker.
+
+The accepted control epochs, input fencing, 10-second deadlines, and return
+from the current visible page remain mandatory. Takeover first closes dispatch and
+invalidates queued work, then drains issued Playwright operations and prevents
+their callbacks from scheduling more work. Only then acknowledge manual input.
+Ignoring a late result or disconnecting is not a stop barrier. During manual
+control, admit no driver observation or action; passive closure/failure events
+may invalidate the session. Return fences native input, rechecks the same
+owned task/context/target, and takes a fresh viewport observation before local
+reevaluation; never reuse an old image, action, or observation queue.
+
+The endpoint lasts no longer than its owned fixture environment. Cancel,
+terminal failure, window close, or context/session change invalidates pending
+work and closes the connection and owned host. Verify the owned listener and
+process exit before profile cleanup. Preserve the five-second exit deadline
+and cleanup-pending result when exit or ownership is uncertain. Do not delete
+a live/unknown profile or acknowledge successful handoff after uncertainty.
+
+| Delta proof | Required evidence | State |
+| --- | --- | --- |
+| Actual connection and isolation | Verify an actual `playwright-core` connection to the owned native WebView2 target, exact pinned dependency, no browser download, no normal-app activation, no renderer CDP access, and rejection of foreign listener/context/target or stale binding. | Planned |
+| Observation compatibility and handoff | With page scripts still disabled and native policy unchanged, observe a viewport, hold an issued operation during takeover, prove drain/no later command after acknowledgement, manually scroll, then return using a fresh observation. Cover epochs, timeout, cancellation, input fencing, disconnect, process failure, and no stub substitution. | Planned |
+| Authority, traffic, and lifetime | Verify the adapter admits no injected input/script/navigation or mutation; PNG limits and Send blocks remain. Separately record allowed loopback traffic and zero external egress/SDK/model calls. Verify owned endpoint/process teardown, safe cleanup-pending, and no protocol/profile/content leakage. | Planned |
+
+These are local fixture checks, not real-site automation, author acceptance,
+normal-app enablement, full M1d/M2 completion, or release evidence. No
+production agent runtime is commissioned.
 
 ### Gates outside this decision
 
@@ -391,7 +482,8 @@ No full M1d, C7, or C8 completion follows from this amendment.
 
 No user-only decision blocks this slice. Wider reference capture, provider
 APIs, M2 capture, and other milestones are not approved by this decision.
-The Proposed renderer/handoff amendment is not part of the accepted host slice.
+The accepted local renderer/handoff amendment is separate from the original
+accepted host slice.
 `PIPE-RESOURCE-15` remains Proposed for the full flow. Its older start-work
 gate is resolved only for this slice by this ADR; the coordinator must
 synchronize that wording and the roadmap without changing acceptance states.
@@ -525,5 +617,5 @@ future M2 capture but does not replace ADR 0005.
 - [ADR 0011: Supply bounded resource representations with purpose-specific send rules](./0011-bounded-resource-context-and-enrichment.md)
 - [Resources specification](../../specs/demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed)
 - [Canvas ownership and host boundaries](../../specs/chat-and-agent-ui.md#canvases)
-- [Shared CAP-9/CAP-10 control handoff](../../specs/live-capture-browser.md#m1d-control-handoff-contract--proposed)
+- [Shared CAP-9/CAP-10 control handoff](../../specs/live-capture-browser.md#m1d-control-handoff-contract--accepted)
 - [Architecture overview](../overview.md#9-architecture-decisions)

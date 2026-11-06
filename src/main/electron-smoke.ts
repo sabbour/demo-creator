@@ -1125,7 +1125,7 @@ export async function runElectronSmoke(
     projectRowHeight: number;
     editionRowHeight: number;
     editionName: string | null;
-    editionTitle: string | null;
+    editionAccessibleLabel: string | null;
     addButtonRightEdges: number[];
   }>(window, `return {
     folderIcon: Boolean(document.querySelector("#project-nav-group .project-folder-icon svg")),
@@ -1145,7 +1145,7 @@ export async function runElectronSmoke(
     projectRowHeight: document.querySelector("#project-nav-group .project-nav-heading").getBoundingClientRect().height,
     editionRowHeight: document.querySelector("#project-children .project-edition-list .nav-item").getBoundingClientRect().height,
     editionName: document.querySelector("#project-children .project-edition-list .nav-label")?.textContent ?? null,
-    editionTitle: document.querySelector("#project-children .project-edition-list .fluent-button-host")?.title ?? null,
+    editionAccessibleLabel: document.querySelector("#project-children .project-edition-list .fluent-button-host button")?.getAttribute("aria-label") ?? null,
     addButtonRightEdges: ["#new-project-button", "#add-edition-nav", "#add-reference-nav"]
       .map((selector) => document.querySelector(selector).getBoundingClientRect().right)
   };`);
@@ -1174,8 +1174,8 @@ export async function runElectronSmoke(
     "Fitting edition names must not fade.");
   assert.equal(projectNavigation.projectRowHeight, projectNavigation.editionRowHeight,
     "Project and edition rows must have the same height.");
-  assert.equal(projectNavigation.editionTitle, projectNavigation.editionName,
-    "Edition names must remain available as tooltips.");
+  assert.equal(projectNavigation.editionAccessibleLabel, projectNavigation.editionName,
+    "Edition names must have an accessible label.");
   assert.ok(Math.max(...projectNavigation.addButtonRightEdges) -
     Math.min(...projectNavigation.addButtonRightEdges) <= 1,
   `Project, edition, and reference add buttons must align: ${JSON.stringify(projectNavigation.addButtonRightEdges)}`);
@@ -3580,6 +3580,11 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
       `Layout nodes: ${JSON.stringify(longProjectName.layoutNodes)}. ` +
       `Overflowing descendants: ${JSON.stringify(longProjectName.overflowingDescendants)}`);
   }
+  await verifyFluentTooltip(
+    window,
+    "#nav-edition-c2-visual-edition",
+    "Launch edition with a long name that fades"
+  );
   await captureSmokeScreenshot(window, "c2-project-hierarchy-long-name-1280.png");
 
   await waitFor(
