@@ -940,53 +940,120 @@ proposal, not M1/M1b closeout work. It does not expand CHAT-54: edition chat
 remains bound to one open project, and its mentions cannot select another
 project.
 
-- Show only work and status from verified project-owned sessions and runtime
-  events. Keep project, edition, work item, and agent identities bound by
-  stable IDs; do not infer identity or status from display names, recent
-  projects, chat text, or canvas focus.
-- Show a follow-up action for a verified blocked or unfinished work item,
-  bound to that item's project and owning agent. Let the author choose whether
-  to send the follow-up; do not send it automatically.
-- Define an active project as one with an explicit active app context or a
-  verified nonterminal work item. A recent-project entry alone is not active.
-  If the app cannot establish the complete active-project set, show that the
-  view is incomplete instead of claiming full coverage.
-- Let the author direct a new request or follow-up to an existing agent only
-  when its declared capability and project scope match. Bind every dispatch
-  to the selected project and, when applicable, edition. If no eligible agent
-  is known or available, report that state and do not dispatch. Keep
-  clarification and explicit Send requirements; follow-up is user-initiated,
-  not scheduled or sent automatically.
+**Current baseline and technical gate.** The current app has one open-project
+context with a canonical local path, project/edition IDs, and saved version
+(`src/main/project-store.ts:33–56, 310–336`). Recent-project entries contain
+only name and path (`src/shared/ipc.ts:41–48`). Chat metadata and streams are
+app facts, not a verified work/agent inventory (`src/shared/chat.ts:23–64`;
+`src/shared/chat-stream.ts:3–24`). The isolated adapter exposes generation,
+limited message deltas, abort, and disconnect; it registers no custom agents
+or canvases (`src/main/copilot.ts:99–115, 193–242, 264–277`).
+
+Installed SDK 1.0.28 declares session `agent.list`, server `agents.discover`,
+and session `tasks.list`. `AgentInfo.id` is a stable selection identifier;
+event `agentId` identifies a subagent invocation, not that declaration.
+These declarations do not establish Demo Creator ownership, capability,
+readiness, or complete active-project coverage. Session agent listing does
+not check transient invocation requirements such as model availability.
+Source evidence is in `node_modules\@github\copilot-sdk\dist\generated`:
+`rpc.d.ts:7640–7722, 33518–33529, 34889–34908, 35895–35916, 35944–35950`
+and `session-events.d.ts:6153–6178`.
+
+**Proposed metadata projection.** Main produces a bounded metadata projection
+for the Chief Director view and dispatch preflight. The fields below are
+proposed app-owned bindings, not existing SDK APIs. Keep canonical paths in
+main and exclude prompts, files, references, story content, and transcripts
+from the projection. A displayed label is not identity or authority.
+
+| Producer → consumer | Required metadata and boundary |
+| --- | --- |
+| Project context and verified work source → active-project view | Project ID bound to canonical local identity; explicit active-context evidence or a verified nonterminal work item. The active set is their union. Report complete coverage only when both inventories are authoritative; otherwise report incomplete with the missing-source reason. A recent entry alone is never active. |
+| Project-owned work source → work status and follow-up | Stable project-scoped work-item ID, applicable edition IDs, verified logical owner's selection ID and declaration identity, work-item revision, and lifecycle evidence. Keep app request ID, SDK session ID, and invocation `agentId` separate. An invocation alone does not identify an eligible logical owner. |
+| Existing-agent declaration and delivered adapter → dispatch eligibility | Stable selection ID bound to its source and declaration version or digest, declared supported operation and project/edition scope, and separately verified current readiness for a fresh single-turn request. Catalog presence, display name, model choice, tool list, and skill list alone prove neither capability nor readiness. |
+| Verified source observations → freshness and status | Source identity, source epoch/revision, app observation time, explicit freshness policy/expiry, and available last-update information. These are app bindings, not invented SDK fields. Missing policy or expired evidence means Unknown; Offline requires explicit connection evidence, not silence. |
+| Trusted author Send → request preflight | Explicit new-request or follow-up intent; selected project/editions; work-item and logical-owner binding for follow-up; immutable disclosed input and fresh request ID; source, work-item, declaration, saved-source and local-draft revisions, and current owner epoch. |
+
+Main must verify the producer's identity, scope, revisions, and freshness
+before exposing a current status or dispatching a request. Use only safe
+runtime facts and separately labelled app facts under
+[CHAT-24–26](#agent-and-session-visibility). SDK event `parentId` is
+chronological, not an agent relationship. An idle task is not proof of blocked
+work, and a terminal task is not proof that the project is complete.
+
+**Dispatch and recovery.**
+
+- Offer a follow-up only for a verified blocked or unfinished item bound to
+  its project and logical owning agent. The author chooses whether to send
+  it. A follow-up is a new disclosed request, not another turn on the old
+  session or a use of `tasks.sendMessage` to bypass the no-history boundary.
+- Route only when the declared operation, project/edition scope, and verified
+  readiness match. Unknown ownership, unavailable or stale sources,
+  unsupported operations, and ambiguous targets block dispatch. Ask the
+  author to resolve ambiguity; never silently choose another agent or project.
+  With no verified eligible agent, show Unknown or no eligible agent known,
+  not a claim that no agents exist.
+- Bind the prepared request to the projection and disclosure revisions.
+  Recheck identity, ownership, scope, freshness, saved source, local drafts,
+  declaration, content, and epoch before dispatch and after asynchronous
+  preparation. A changed binding invalidates preparation and requires
+  refreshed disclosure and another explicit Send; do not silently retarget.
+- Each valid Send creates a fresh single-turn owner with no history.
+  Preserve the canonical retirement, epoch invalidation, eligible-panel
+  rebinding, and canvas-only recovery rules in
+  [CHAT-50](#canvas-and-owning-session-integration-proposed). Local canvas
+  actions are not a second model turn. Rebinding transfers no request,
+  action, candidate, approval, or transcript.
+- Deduplicate events by bound session/event ID. Reject retired epochs and
+  conflicting or out-of-order source revisions before updating current
+  status. A late event cannot become activity for a replacement owner.
+  Preserve historical facts without treating them as current.
+- Preserve local panels and unsaved buffers when a source or recovery fails.
+  Interrupted or uncertain requests require a new explicit Send. Recovery
+  cannot replay a request, action, mutation, approval, or model turn.
 - Keep other projects' prompts, files, references, editions, and session
-  history out of a routed request. The cross-project overview does not grant
-  access to another project's content. Preserve existing Apply, capture,
-  publish, and other approval boundaries; routing does not grant permissions
-  or approve an action.
-- Report only status supported by verified runtime events. Show missing,
-  stale, or offline sources as Unknown or Offline with available last-update
-  information. Do not invent progress, completion, agent identities, or
-  activity when the source is unavailable.
+  history, and overview metadata out of a routed request. The overview grants
+  no access to another project's content. Keep CHAT-54's single-project
+  edition-chat scope and exact disclosed input, plus existing Apply, capture,
+  publish, and other approval boundaries. Routing grants no permissions.
 
 **Acceptance (Planned; next authoring milestone):**
 
-- With two active projects and distinct eligible agents, route a new request
-  and a follow-up to the selected project's owning agent. Verify project,
-  edition, work-item, and agent IDs at dispatch. Assert that no prompt,
-  reference, file, edition, or session history from the other project enters
-  either request.
-- Remove or stale one project's event feed, mark another source offline, and
-  make the active-project inventory incomplete. Verify Unknown, Offline, and
-  incomplete states with available last-update information. Assert that the
-  view does not claim complete coverage or fabricate progress. Verify that an
-  unknown agent or scope blocks dispatch.
-- Verify that the follow-up requires an explicit author action and that
-  existing Send, Apply, capture, and publish boundaries remain in force.
+- With two active projects, duplicate display names, and distinct eligible
+  agents, route a new request and a follow-up correctly. Verify project,
+  edition, work-item, logical selection, declaration, request, and session
+  identities at dispatch. Assert that no other project's prompt, reference,
+  file, edition, session history, or overview metadata enters either request.
+- Include recent-only entries, closed contexts with nonterminal work, and
+  terminal work. Remove or expire a feed, omit freshness policy, supply
+  explicit offline evidence, and make either inventory incomplete. Verify
+  active membership, Unknown/Offline/incomplete states, and available
+  last-update information without fabricated coverage, progress, or failure.
+  Verify that silence alone is not Offline and idle alone is not blocked.
+- Omit or mismatch ownership, capability/provenance, declaration revision,
+  adapter readiness, or project/edition scope. Use an invocation-only owner
+  and ambiguous names. Assert zero dispatch and no inferred eligibility from
+  catalog entries, display names, models, tools, or skills.
+- Change project identity/version, local drafts, targets, work-item ownership
+  or revision, declaration, disclosed content, freshness, or epoch during
+  asynchronous preparation. Require refreshed disclosure and Send, with no
+  silent retargeting. Deliver duplicate, late, and reordered events; assert
+  no status resurrection, replacement-owner attribution, or agent graph
+  inferred from chronological `parentId`.
+- Verify explicit author action for each new request and follow-up, no
+  automatic follow-up, and unchanged Send, Apply, capture, and publish
+  boundaries. Complete two deliberate Sends under CHAT-50 with distinct
+  single-turn owners and no history; local canvas actions make no second
+  turn. Verify retire/rebind isolation and failed recovery without replay or
+  loss of local work. Cold resume still requires CHAT-50's native fixture.
 
-The active-project source, agent capability/availability contract, status
-vocabulary and freshness rules, and dispatch/recovery boundary are open
-decisions for this milestone. Resolve them before implementation. This
-proposal does not add an autonomous scheduler, delivery dates, permissions,
-or a new agent type.
+The remaining F4 technical gate is a delivered, verified project-owned
+inventory and dispatch producer for this projection. The current app has no
+such producer; runtime dispatch remains blocked. No new product choice is
+needed for this bounded design. F1's native filtering and cold-resume checks
+remain separate technical prerequisites under CHAT-50. F4 remains Proposed
+and all acceptance checks remain Planned; this contract does not approve
+implementation, M1/M1b closeout, or M2. It adds no agent registry framework,
+autonomous scheduler, delivery dates, permissions, or new agent type.
 
 #### Canvas and owning-session integration (Proposed)
 

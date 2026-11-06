@@ -233,7 +233,7 @@ not approve the wider chat revision or the other Proposed designs in this ADR.
 Use the [authoritative completion plan](../../specs/milestone-roadmap.md#m1m1b-completion-plan)
 for C2/C3 dependencies and acceptance. Its F1–F4 track keeps dynamic
 session-owned canvases, real agent activity, bundled default-enabled skills,
-marketplace, and the Chief Director across active projects as
+marketplace, and the [Chief Director across active projects](../../specs/chat-and-agent-ui.md#chief-director-across-active-projects-proposed-next-authoring-milestone) as
 specification-only follow-on proposals. Their earlier
 M1b placement is retained, not silently moved into M2. No current
 tool-free/disconnected adapter is represented as an owning-session bridge.
