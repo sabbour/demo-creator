@@ -1230,14 +1230,33 @@ export async function runElectronSmoke(
   await clickButton(window, "Add action");
   await waitFor(window, 'document.querySelectorAll(\'textarea[id^="action-summary-"]\').length === 2', "second action");
   await setInput(window, 'textarea[id^="action-summary-"]', 1, "Second planned action.");
-  await clickButton(window, "Add cue");
+  await waitFor(window, `(() => {
+    const button = [...document.querySelectorAll("button")]
+      .filter((item) => item.textContent?.trim() === "Add cue")
+      .at(-1);
+    return button && !button.disabled && !button.closest("[inert]");
+  })()`, "last enabled Add cue button");
+  await evaluate(window, `
+    const button = [...document.querySelectorAll("button")]
+      .filter((item) => item.textContent?.trim() === "Add cue")
+      .at(-1);
+    if (!button) throw new Error("The last Add cue button is missing.");
+    button.click();
+    return true;
+  `);
   await waitFor(window, 'document.querySelectorAll(\'textarea[placeholder="What should the audience hear?"]\').length === 2', "second cue");
   await setInput(window, 'textarea[placeholder="What should the audience hear?"]', 1, "Second cue narration.");
   await save(window);
 
-  const storyBeforeReferenceChanges = structuredClone(
-    findEdition(await readProject(projectFile), firstAddedEditionName).story
+  const savedFirstEditionStory = findEdition(
+    await readProject(projectFile), firstAddedEditionName
+  ).story;
+  assert.deepEqual(
+    savedFirstEditionStory.cues.map((cue) => cue.narration),
+    ["First cue narration.", "Second cue narration."],
+    "The saved cue narrations must remain in insertion order."
   );
+  const storyBeforeReferenceChanges = structuredClone(savedFirstEditionStory);
   await clickReferences(window);
   await clickButton(window, "Edit");
   await waitFor(window, 'document.querySelector("[role=dialog].form-dialog")?.getAttribute("aria-modal") === "true"',
