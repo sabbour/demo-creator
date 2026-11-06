@@ -114,8 +114,17 @@ describe playback, Pack Builder, live capture, or publishing.
    YAML change saves.
 
 6. Select **Preview** to view saved local media. The app converts SVG to an
-   inert PNG for preview. Select **Open link** to open a saved link in your
-   browser. The app does not read authenticated page content.
+   inert PNG for preview. For a saved link, select **Preview metadata** to
+   inspect its saved details. The preview shows a verified local thumbnail
+   when available and reports when none was saved or the thumbnail is
+   unavailable. If sign-in is needed, it shows **Needs sign-in to read**. The
+   app does not read authenticated page content. If you edit the URL, the
+   preview does not show the old metadata or thumbnail for the new URL. It
+   labels the saved metadata as belonging to a different link. The preview uses
+   only saved details and a local thumbnail; it does not open or fetch the link,
+   read page content, send a chat request,
+   or run enrichment. Select **Open link** separately to open the saved link in
+   your browser.
 
 ## Plan an edition
 

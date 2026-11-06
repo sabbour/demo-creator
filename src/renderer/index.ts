@@ -357,7 +357,7 @@ root.innerHTML = `
   </dialog>
   <dialog id="preview-dialog" class="dialog preview-dialog" aria-labelledby="preview-title">
     <div class="dialog-heading">
-      <h2 id="preview-title">Saved media</h2>
+      <h2 id="preview-title">Resource preview</h2>
     </div>
     <div id="preview-content" class="preview-content"></div>
     <p id="preview-error" class="error-text" role="alert"></p>
@@ -427,6 +427,7 @@ const migrationCompleteDescription = mustGet<HTMLElement>("#project-migration-co
 const migrationCompleteCancel = mustGet<HTMLButtonElement>("#stay-on-source-project");
 const migrationCompleteOpen = mustGet<HTMLButtonElement>("#open-migrated-project");
 const previewDialog = mustGet<FluentDialogElement>("#preview-dialog");
+const previewTitle = mustGet<HTMLElement>("#preview-title");
 const previewContent = mustGet<HTMLElement>("#preview-content");
 const previewError = mustGet<HTMLElement>("#preview-error");
 const canvasTabs = mustGet<HTMLElement>("#canvas-tabs");
@@ -504,6 +505,7 @@ let projectTransitioning = false;
 let resourceBusy = false;
 let resourceEnriching = false;
 let resourceTargetState: "idle" | "unsupported" | "error" = "idle";
+let previewDialogGeneration = 0;
 let resourcePolicy: ProjectSettingsState | null = null;
 let resourcePolicyPath = "";
 let resourceNotice = "";
@@ -1139,6 +1141,9 @@ function applySnapshot(
   preserveCandidate = false,
   projectFilePath?: string
 ): void {
+  const previewSourceChanged = snapshot.version !== version ||
+    Boolean(projectFilePath && projectFilePath !== activeProjectFilePath);
+  if (previewSourceChanged && previewDialog.open) closePreviewDialog();
   const projectChanged = project?.id !== snapshot.project.id;
   resourceBatch = null;
   resourceDetails = null;
@@ -4857,17 +4862,23 @@ function referenceRow(reference: DemoReference): HTMLElement {
   const heading = document.createElement("div");
   heading.className = "reference-title-row";
   heading.append(textElement("h2", title));
-  const kind = reference.preview?.kind ?? reference.kind;
+  const isLinkReference = reference.kind === "webPage" || reference.kind === "figma";
+  const linkMetadataCurrent = !isLinkReference || reference.preview?.sourceUrl === reference.uri;
+  const kind = linkMetadataCurrent ? reference.preview?.kind ?? reference.kind : reference.kind;
   const kindLabel = kind.startsWith("github-") ? "GitHub"
     : ({ youtube: "YouTube", vimeo: "Vimeo", loom: "Loom", figma: "Figma",
       "microsoft-stream": "Microsoft Stream", screenshot: "Image", image: "Image",
       walkthroughVideo: "Video", video: "Video", document: "Document", webPage: "Link",
       page: "Link", documentation: "Documentation", pdf: "PDF", office: "Office" } as Record<string, string>)[kind] ?? "Link";
   heading.append(fluentBadge(kindLabel));
-  if (reference.preview?.status === "sign-in-needed") heading.append(fluentBadge("Needs sign-in to read", "warning"));
+  if (linkMetadataCurrent && reference.preview?.status === "sign-in-needed") {
+    heading.append(fluentBadge("Needs sign-in to read", "warning"));
+  }
   if (reference.annotations) heading.append(fluentBadge("Marked up"));
   details.append(heading);
-  if (reference.preview?.siteName) details.append(textElement("p", reference.preview.siteName, "reference-site"));
+  if (linkMetadataCurrent && reference.preview?.siteName) {
+    details.append(textElement("p", reference.preview.siteName, "reference-site"));
+  }
   const uri = textElement("p", reference.uri, "reference-uri");
   uri.title = reference.uri;
   uri.querySelector<HTMLElement>(".fui-Text")?.setAttribute("title", reference.uri);
@@ -4885,9 +4896,17 @@ function referenceRow(reference: DemoReference): HTMLElement {
   ));
   const saved = savedProject?.references.find((item) => item.id === reference.id);
   const unchanged = saved?.uri === reference.uri && saved.kind === reference.kind;
+  const savedMetadataUnchanged = Boolean(saved && unchanged &&
+    resourcePreviewIdentity(saved) === resourcePreviewIdentity(reference));
   const actions = document.createElement("div");
   actions.className = "reference-actions";
   if (reference.kind === "webPage" || reference.kind === "figma") {
+    const metadataPreviewButton = button("Preview metadata", () => showResourceMetadataPreview(reference), {
+      disabled: !savedMetadataUnchanged,
+      ariaLabel: "Preview metadata"
+    });
+    metadataPreviewButton.title = "Preview saved metadata and thumbnail without opening the link.";
+    actions.append(metadataPreviewButton);
     actions.append(button("Open link", () => window.demoCreator.openReference(reference.id), {
       disabled: !unchanged
     }));
@@ -4929,16 +4948,20 @@ function referenceRow(reference: DemoReference): HTMLElement {
   preview.className = "reference-thumbnail";
   preview.append(fluentIcon(reference.kind === "walkthroughVideo" ? "video" : reference.kind === "screenshot" ? "image" : "link"));
   preview.setAttribute("aria-label", `${kindLabel} preview`);
-  if (unchanged) {
-    const identity = `${activeProjectFilePath}:${reference.id}:${reference.uri}:${reference.sha256 ?? ""}:${reference.preview?.thumbnail?.sha256 ?? ""}:${reference.annotations?.revisionId ?? ""}`;
-    let request = referencePreviews.get(identity);
+  if (unchanged && linkMetadataCurrent) {
+    const projectPath = activeProjectFilePath;
+    const expectedVersion = version;
+    const identity = resourcePreviewIdentity(reference);
+    const cacheKey = JSON.stringify([projectPath, expectedVersion, identity]);
+    let request = referencePreviews.get(cacheKey);
     if (!request) {
-      request = window.demoCreator.getResourcePreview(reference.id, version);
-      referencePreviews.set(identity, request);
-      void request.catch(() => referencePreviews.delete(identity));
+      request = window.demoCreator.getResourcePreview(reference.id, expectedVersion);
+      referencePreviews.set(cacheKey, request);
+      void request.catch(() => referencePreviews.delete(cacheKey));
     }
     void request.then(result => {
-      if (!preview.isConnected || result.referenceId !== reference.id || !result.dataUrl) return;
+      if (!preview.isConnected || !isCurrentResourcePreview(reference.id, projectPath, expectedVersion, identity) ||
+          result.referenceId !== reference.id || result.projectVersion !== expectedVersion || !result.dataUrl) return;
       const image = document.createElement("img");
       image.alt = `${title} preview`;
       image.src = result.dataUrl;
@@ -4948,6 +4971,145 @@ function referenceRow(reference: DemoReference): HTMLElement {
   }
   row.append(preview, details, actions);
   return row;
+}
+
+function resourcePreviewIdentity(reference: DemoReference): string {
+  return JSON.stringify([
+    reference.id, reference.kind, reference.uri, reference.title ?? null, reference.notes ?? null,
+    reference.sha256 ?? null, reference.byteLength ?? null, reference.preview ?? null, reference.annotations ?? null
+  ]);
+}
+
+function isCurrentResourcePreview(
+  referenceId: string,
+  projectPath: string | null,
+  expectedVersion: string,
+  identity: string
+): boolean {
+  const current = project?.references.find(reference => reference.id === referenceId);
+  return activeProjectFilePath === projectPath && version === expectedVersion &&
+    Boolean(current && resourcePreviewIdentity(current) === identity);
+}
+
+function showResourceMetadataPreview(reference: DemoReference): void {
+  const generation = ++previewDialogGeneration;
+  const projectPath = activeProjectFilePath;
+  const expectedVersion = version;
+  const identity = resourcePreviewIdentity(reference);
+  const metadata = reference.preview;
+  const isLinkReference = reference.kind === "webPage" || reference.kind === "figma";
+  const metadataMatchesLink = isLinkReference && metadata?.sourceUrl === reference.uri;
+  const currentThumbnail = metadataMatchesLink ? metadata?.thumbnail : undefined;
+  const title = reference.title?.trim() || reference.uri;
+  previewTitle.textContent = `${title} — preview`;
+  previewContent.classList.add("resource-preview-content");
+  previewContent.replaceChildren();
+  previewContent.setAttribute("aria-busy", String(Boolean(currentThumbnail)));
+  previewError.textContent = "";
+
+  const panel = document.createElement("section");
+  panel.className = "resource-preview-panel";
+  const stateText = metadata && isLinkReference && !metadataMatchesLink
+    ? "Saved metadata belongs to a different link. No thumbnail is shown for this link."
+    : metadata?.status === "ready" ? "Public metadata was fetched without sign-in."
+    : metadata?.status === "metadata-only" ? "Metadata only. Page content was not fetched."
+    : metadata?.status === "sign-in-needed"
+      ? "Needs sign-in to read. Authenticated page reading is not available in this preview."
+    : metadata?.status === "failed" ? "Metadata could not be fetched."
+    : metadata?.status === "not-fetched" ? "The link was saved, but metadata was not fetched."
+    : "No link metadata is saved for this reference.";
+  const state = textElement("p", stateText, "resource-preview-state");
+  state.setAttribute("role", "status");
+  state.setAttribute("aria-live", "polite");
+  panel.append(state, textElement("p",
+    "This preview shows saved details only. It does not open the link or read its page.",
+    "resource-preview-boundary"));
+
+  const fields = document.createElement("dl");
+  fields.className = "resource-preview-fields";
+  const addField = (label: string, value: string | undefined): void => {
+    if (!value) return;
+    const term = document.createElement("dt");
+    term.textContent = label;
+    const description = document.createElement("dd");
+    description.textContent = value;
+    fields.append(term, description);
+  };
+  addField("Type", metadataMatchesLink ? metadata?.kind : reference.kind);
+  addField("Saved title", reference.title?.trim() || "No title saved");
+  if (metadataMatchesLink && metadata?.title && metadata.title !== reference.title) {
+    addField("Fetched title", metadata.title);
+  }
+  if (metadataMatchesLink) addField("Site", metadata?.siteName);
+  addField("Link", reference.uri);
+  if (metadata && !metadataMatchesLink) addField("Saved metadata source", metadata.sourceUrl);
+  if (metadataMatchesLink && metadata?.resolvedUrl && metadata.resolvedUrl !== metadata.sourceUrl) {
+    addField("Resolved link", metadata.resolvedUrl);
+  }
+  panel.append(fields);
+  if (metadataMatchesLink && metadata?.notice) panel.append(textElement("p", metadata.notice, "resource-preview-notice"));
+
+  const thumbnailStatus = textElement("p",
+    currentThumbnail ? "Loading saved thumbnail…"
+      : metadata?.thumbnail ? "Saved thumbnail belongs to a different link; no thumbnail is shown."
+      : "No thumbnail was saved.",
+    "resource-preview-thumbnail-status");
+  thumbnailStatus.setAttribute("role", "status");
+  thumbnailStatus.setAttribute("aria-live", "polite");
+  panel.append(thumbnailStatus);
+  previewContent.append(panel);
+  if (!previewDialog.open) previewDialog.showModal();
+  if (!currentThumbnail || !metadata) {
+    previewContent.setAttribute("aria-busy", "false");
+    return;
+  }
+
+  void window.demoCreator.getResourcePreview(reference.id, expectedVersion).then(result => {
+    if (generation !== previewDialogGeneration) return;
+    if (!isCurrentResourcePreview(reference.id, projectPath, expectedVersion, identity)) {
+      thumbnailStatus.textContent = "This preview is no longer current. Close it and open the saved reference again.";
+      previewContent.setAttribute("aria-busy", "false");
+      return;
+    }
+    if (result.referenceId !== reference.id || result.projectVersion !== expectedVersion ||
+        result.mode !== "link-thumbnail" || !result.dataUrl ||
+        result.link?.sourceUrl !== metadata.sourceUrl ||
+        result.link?.thumbnail?.uri !== currentThumbnail.uri ||
+        result.link?.thumbnail?.sha256 !== currentThumbnail.sha256) {
+      previewError.textContent = result.notice || "The saved thumbnail is not available for this reference version.";
+      thumbnailStatus.textContent = "Saved thumbnail unavailable.";
+      previewContent.setAttribute("aria-busy", "false");
+      return;
+    }
+    const image = document.createElement("img");
+    image.className = "resource-preview-thumbnail";
+    image.alt = `${title} saved thumbnail`;
+    image.src = result.dataUrl;
+    image.addEventListener("error", () => {
+      if (generation !== previewDialogGeneration) return;
+      image.remove();
+      thumbnailStatus.textContent = "Saved thumbnail unavailable.";
+      previewError.textContent = "The saved thumbnail could not be displayed.";
+      previewContent.setAttribute("aria-busy", "false");
+    });
+    panel.append(image);
+    thumbnailStatus.textContent = "Saved thumbnail";
+    previewContent.setAttribute("aria-busy", "false");
+  }).catch(error => {
+    if (generation !== previewDialogGeneration) return;
+    if (!isCurrentResourcePreview(reference.id, projectPath, expectedVersion, identity)) {
+      thumbnailStatus.textContent = "This preview is no longer current. Close it and open the saved reference again.";
+    } else {
+      thumbnailStatus.textContent = "Saved thumbnail unavailable.";
+      previewError.textContent = error instanceof Error ? error.message : String(error);
+    }
+    previewContent.setAttribute("aria-busy", "false");
+  });
+}
+
+function closePreviewDialog(): void {
+  previewDialogGeneration++;
+  if (previewDialog.open) previewDialog.close();
 }
 
 async function showImageMarkup(reference: DemoReference): Promise<void> {
@@ -5042,7 +5204,7 @@ function editReference(referenceId: string): void {
     form.append(labelFor("URL", uri));
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      run(() => {
+      run(async () => {
         const nextUri = uri.value.trim();
         const titleValue = title.value.trim();
         const notesValue = notes.value.trim();
@@ -5069,6 +5231,8 @@ function editReference(referenceId: string): void {
         changed();
         dialog.close();
         dialog.remove();
+        render();
+        await flushProjectEdits();
         render();
       });
     });
@@ -5246,13 +5410,23 @@ document.addEventListener("drop", (event) => {
 });
 
 async function showPreview(reference: DemoReference): Promise<void> {
+  const generation = ++previewDialogGeneration;
+  const projectPath = activeProjectFilePath;
+  const expectedVersion = version;
+  const identity = resourcePreviewIdentity(reference);
+  const title = reference.title?.trim() || "Saved media";
+  previewTitle.textContent = `${title} — preview`;
+  previewContent.classList.remove("resource-preview-content");
+  previewContent.removeAttribute("aria-busy");
   previewContent.replaceChildren();
   previewError.textContent = "";
   try {
     const preview = await window.demoCreator.previewReference(reference.id);
+    if (generation !== previewDialogGeneration ||
+        !isCurrentResourcePreview(reference.id, projectPath, expectedVersion, identity)) return;
     if (preview.mimeType.startsWith("image/")) {
       const image = document.createElement("img");
-      image.alt = reference.title ?? "Reference image";
+      image.alt = title;
       image.src = preview.dataUrl;
       previewContent.append(image);
     } else if (preview.mimeType === "video/mp4" || preview.mimeType === "video/webm") {
@@ -5264,10 +5438,12 @@ async function showPreview(reference: DemoReference): Promise<void> {
     } else {
       throw new Error("This media type cannot be previewed.");
     }
-    previewDialog.showModal();
+    if (!previewDialog.open) previewDialog.showModal();
   } catch (error) {
+    if (generation !== previewDialogGeneration ||
+        !isCurrentResourcePreview(reference.id, projectPath, expectedVersion, identity)) return;
     previewError.textContent = error instanceof Error ? error.message : String(error);
-    previewDialog.showModal();
+    if (!previewDialog.open) previewDialog.showModal();
   }
 }
 
@@ -6011,7 +6187,7 @@ root.addEventListener("click", (event) => {
 
 mustGet<HTMLButtonElement>("#open-project-button").addEventListener("click", () => run(openProject));
 mustGet<HTMLButtonElement>("#reload-project-button").addEventListener("click", () => run(reloadProject));
-mustGet<HTMLButtonElement>("#retry-project-save").addEventListener("click", () => run(() => saveProject()));
+mustGet<HTMLButtonElement>("#retry-project-save").addEventListener("click", () => run(async () => { await saveProject(); render(); }));
 checkCopilotButton.addEventListener("click", () => run(checkCopilot));
 mustGet<HTMLButtonElement>("#chat-connection-status").addEventListener("click", () => {
   openSettings();
@@ -6285,7 +6461,8 @@ retryChatStateButton.addEventListener("click", () => run(async () => {
     setNotice("Chat and canvas state saved.");
   }
 }));
-mustGet<HTMLButtonElement>("#close-preview").addEventListener("click", () => previewDialog.close());
+previewDialog.addEventListener("cancel", () => { previewDialogGeneration++; });
+mustGet<HTMLButtonElement>("#close-preview").addEventListener("click", closePreviewDialog);
 mustGet<HTMLButtonElement>("#window-minimize").addEventListener("click", () =>
   run(() => window.demoCreator.minimizeWindow()));
 mustGet<HTMLButtonElement>("#window-maximize").addEventListener("click", () =>

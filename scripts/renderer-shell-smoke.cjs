@@ -225,6 +225,10 @@ async function verify() {
   let reviewed = false;
   let markupStageFailure = false;
   let currentSourceHash = "a".repeat(64);
+  let metadataPreviewDelay = false;
+  let metadataPreviewFailure = false;
+  let metadataPreviewWrongIdentity = false;
+  let metadataPreviewWrongVersion = false;
   const imageId = "11111111-1111-4111-8111-111111111111";
   const binding = {
     schemaVersion: 1, revisionId: "22222222-2222-4222-8222-222222222222",
@@ -237,7 +241,9 @@ async function verify() {
     { id: "video-ref", kind: "walkthroughVideo", uri: "references/33333333-3333-4333-8333-333333333333.mp4", title: "Walkthrough video" },
     { id: "youtube-ref", kind: "webPage", uri: "https://www.youtube.com/watch?v=fixture", title: "Authoring walkthrough",
       preview: { schemaVersion: 1, sourceUrl: "https://www.youtube.com/watch?v=fixture", kind: "youtube", status: "ready",
-        treatment: "metadata-and-thumbnail", title: "Authoring walkthrough", siteName: "YouTube" } },
+        treatment: "metadata-and-thumbnail", title: "Authoring walkthrough", siteName: "YouTube",
+        thumbnail: { uri: "references/44444444-4444-4444-8444-444444444444.png", mimeType: "image/png",
+          sha256: "f".repeat(64), byteLength: 1024 } } },
     { id: "figma-ref", kind: "figma", uri: "https://www.figma.com/design/fixture", title: "Authoring workspace",
       preview: { schemaVersion: 1, sourceUrl: "https://www.figma.com/design/fixture", kind: "figma", status: "sign-in-needed",
         treatment: "sign-in-later", siteName: "Figma" } }
@@ -251,12 +257,20 @@ async function verify() {
       failures: [], notice: "Fixture metadata only. No network request was made." };
   });
   handle("resource:enrich", () => ({ details: null, fields: [], notice: "Automatic enrichment is off. No model request was made." }));
-  handle("resource:preview", (id, expectedVersion) => {
+  handle("resource:preview", async (id, expectedVersion) => {
     assert.equal(expectedVersion, autosaveVersion);
     const reference = storedProject.references.find(item => item.id === id);
     const preview = { referenceId: id, projectVersion: expectedVersion };
     if (id === imageId) return { ...preview, mode: "image", dataUrl: reference?.annotations ? stagedImage : sourceImage, sourceSha256: "a".repeat(64) };
-    if (id === "youtube-ref") return { ...preview, mode: "link-thumbnail", dataUrl: sourceImage, link: reference.preview };
+    if (id === "youtube-ref") {
+      if (metadataPreviewDelay) await new Promise(resolve => setTimeout(resolve, 300));
+      if (metadataPreviewFailure) return { ...preview, mode: "icon", link: reference.preview, notice: "The retained preview image changed." };
+      if (metadataPreviewWrongIdentity) return { ...preview, referenceId: "other-reference", mode: "link-thumbnail",
+        dataUrl: sourceImage, link: reference.preview };
+      if (metadataPreviewWrongVersion) return { ...preview, projectVersion: "stale-version", mode: "link-thumbnail",
+        dataUrl: sourceImage, link: reference.preview };
+      return { ...preview, mode: "link-thumbnail", dataUrl: sourceImage, link: reference.preview };
+    }
     return { ...preview, mode: "icon", notice: id === "video-ref" ? "No local poster is available." : undefined };
   });
   handle("resource:annotations-get", (id, expectedVersion) => {
@@ -705,6 +719,99 @@ async function verify() {
       assert.match(await evaluate('return document.querySelector(".reference-list").textContent;'), /YouTube/);
       assert.match(await evaluate('return document.querySelector(".reference-list").textContent;'), /Figma/);
       assert.equal(await evaluate('return document.querySelectorAll(".resource-link-notice.fui-Text").length;'), 1);
+      const sideEffectCounts = Object.fromEntries(["external:open-url", "resource:enrich", "chat:send-message"]
+        .map(channel => [channel, calls.filter(call => call === channel).length]));
+      metadataPreviewWrongIdentity = true;
+      await clickText("Preview metadata");
+      await wait('document.querySelector("#preview-dialog").open && document.querySelector("#preview-error").textContent.includes("reference version")');
+      assert.equal(await evaluate('return Boolean(document.querySelector(".resource-preview-thumbnail"));'), false);
+      metadataPreviewWrongIdentity = false;
+      await clickText("Close");
+      metadataPreviewWrongVersion = true;
+      await clickText("Preview metadata");
+      await wait('document.querySelector("#preview-dialog").open && document.querySelector("#preview-error").textContent.includes("reference version")');
+      assert.equal(await evaluate('return Boolean(document.querySelector(".resource-preview-thumbnail"));'), false);
+      assert.equal(storedProject.references.some(item => item.id === "youtube-ref"), true);
+      metadataPreviewWrongVersion = false;
+      metadataPreviewFailure = true;
+      await clickText("Close");
+      await clickText("Preview metadata");
+      await wait('document.querySelector("#preview-dialog").open && document.querySelector("#preview-error").textContent.includes("retained preview image changed")');
+      assert.equal(await evaluate('return Boolean(document.querySelector(".resource-preview-thumbnail"));'), false);
+      metadataPreviewFailure = false;
+      await clickText("Close");
+      await clickText("Preview metadata");
+      await wait('document.querySelector(".resource-preview-thumbnail") && document.querySelector(".resource-preview-thumbnail").src === document.querySelector(".reference-row[data-reference-id=\\"youtube-ref\\"] .reference-thumbnail img").src');
+      assert.match(await evaluate('return document.querySelector(".resource-preview-state").textContent;'), /fetched without sign-in/);
+      assert.match(await evaluate('return document.querySelector(".resource-preview-fields").textContent;'), /YouTube|Authoring walkthrough/);
+      assert.match(await evaluate('return document.querySelector(".resource-preview-boundary").textContent;'), /does not open the link or read its page/);
+      assert.equal(await evaluate('return document.querySelector("#preview-content").getAttribute("aria-busy");'), "false");
+      await capture("reference-saved-metadata-preview");
+      await click("#close-preview");
+      await evaluate(`const row = document.querySelector('.reference-row[data-reference-id="figma-ref"]');
+        [...row.querySelectorAll("button")].find(button => button.textContent.trim() === "Preview metadata").click();`);
+      await wait('document.querySelector("#preview-dialog").open && document.querySelector(".resource-preview-state").textContent.includes("Needs sign-in to read")');
+      assert.match(await evaluate('return document.querySelector(".resource-preview-state").textContent;'), /Authenticated page reading is not available/);
+      assert.match(await evaluate('return document.querySelector(".resource-preview-thumbnail-status").textContent;'), /No thumbnail was saved/);
+      assert.equal(await evaluate('return Boolean(document.querySelector(".resource-preview-thumbnail"));'), false);
+      await click("#close-preview");
+      await evaluate(`const row = document.querySelector('.reference-row[data-reference-id="figma-ref"]');
+        [...row.querySelectorAll("button")].find(button => button.textContent.trim() === "Edit").click();`);
+      await wait('document.querySelector(".form-dialog form input[type=url]")');
+      await evaluate(`const field = document.querySelector(".form-dialog form input[type=url]");
+        field.value = "https://www.figma.com/design/updated"; field.dispatchEvent(new Event("input", { bubbles: true }));`);
+      await clickText("Save reference details");
+      await wait('document.querySelector(".reference-row[data-reference-id=\\"figma-ref\\"] .reference-uri").textContent.includes("updated")');
+      await wait('Array.from(document.querySelector(".reference-row[data-reference-id=\\"figma-ref\\"]").querySelectorAll("button")).some(button => button.textContent.trim() === "Preview metadata" && !button.disabled)');
+      for (let attempt = 0; attempt < 30 && storedProject.references.find(item => item.id === "figma-ref")?.uri !== "https://www.figma.com/design/updated"; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      const updatedFigma = storedProject.references.find(item => item.id === "figma-ref");
+      assert.equal(updatedFigma?.uri, "https://www.figma.com/design/updated");
+      assert.equal(updatedFigma?.preview?.sourceUrl, "https://www.figma.com/design/fixture");
+      assert.notEqual(updatedFigma?.preview?.sourceUrl, updatedFigma?.uri);
+      assert.equal(await evaluate('return document.querySelector(".reference-row[data-reference-id=\\"figma-ref\\"]").textContent.includes("Needs sign-in to read");'), false);
+      const previewCallsBeforeEditedLink = calls.filter(channel => channel === "resource:preview").length;
+      await evaluate(`const row = document.querySelector('.reference-row[data-reference-id="figma-ref"]');
+        [...row.querySelectorAll("button")].find(button => button.textContent.trim() === "Preview metadata").click();`);
+      await wait('document.querySelector("#preview-dialog").open && document.querySelector(".resource-preview-state").textContent.includes("different link")');
+      assert.equal(calls.filter(channel => channel === "resource:preview").length, previewCallsBeforeEditedLink,
+        "An edited-link mismatch must not request a thumbnail");
+      assert.equal(await evaluate('return Boolean(document.querySelector(".resource-preview-thumbnail"));'), false);
+      assert.match(await evaluate('return document.querySelector(".resource-preview-fields").textContent;'), /updated.*fixture/s);
+      await click("#close-preview");
+      await evaluate(`const row = document.querySelector('.reference-row[data-reference-id="figma-ref"]');
+        [...row.querySelectorAll("button")].find(button => button.textContent.trim() === "Edit").click();`);
+      await wait('document.querySelector(".form-dialog form input[type=url]")');
+      await evaluate(`const title = Array.from(document.querySelectorAll(".form-dialog form input")).find(input => input.type === "text");
+        title.value = "Unsaved Figma title"; title.dispatchEvent(new Event("input", { bubbles: true }));`);
+      autosaveFailure = true;
+      await clickText("Save reference details");
+      await wait('document.querySelector("#save-state").textContent.includes("Couldn")');
+      assert.equal(await evaluate('return Array.from(document.querySelector(".reference-row[data-reference-id=\\"figma-ref\\"]").querySelectorAll("button")).find(button => button.textContent.trim() === "Preview metadata").disabled;'), true);
+      assert.equal(await evaluate('return document.querySelector("#preview-dialog").open;'), false);
+      assert.equal(storedProject.references.find(item => item.id === "figma-ref")?.title, "Authoring workspace");
+      autosaveFailure = false;
+      await click("#retry-project-save");
+      await wait('document.querySelector("#save-state").textContent.startsWith("Saved")');
+      await wait('Array.from(document.querySelector(".reference-row[data-reference-id=\\"figma-ref\\"]").querySelectorAll("button")).some(button => button.textContent.trim() === "Preview metadata" && !button.disabled)');
+      assert.equal(storedProject.references.find(item => item.id === "figma-ref")?.title, "Unsaved Figma title");
+      metadataPreviewDelay = true;
+      await clickText("Preview metadata");
+      await wait('document.querySelector("#preview-dialog").open && document.querySelector(".resource-preview-thumbnail-status").textContent.includes("Loading saved thumbnail")');
+      await click("#close-preview");
+      await evaluate(`const row = document.querySelector('.reference-row[data-reference-id="youtube-ref"]');
+        [...row.querySelectorAll("button")].find(button => button.textContent.trim() === "Remove").click();`);
+      await wait('!document.querySelector(\'.reference-row[data-reference-id="youtube-ref"]\')');
+      for (let attempt = 0; attempt < 30 && storedProject.references.some(item => item.id === "youtube-ref"); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      await new Promise(resolve => setTimeout(resolve, 350));
+      assert.equal(storedProject.references.some(item => item.id === "youtube-ref"), false);
+      assert.equal(await evaluate('return document.querySelector("#preview-dialog").open;'), false);
+      for (const [channel, count] of Object.entries(sideEffectCounts)) {
+        assert.equal(calls.filter(call => call === channel).length, count, `Metadata preview must not call ${channel}`);
+      }
       await capture("references-image-video-youtube-figma");
       await evaluate('const field = document.querySelector("#chat-message"); field.value = "Use the reviewed image"; field.dispatchEvent(new Event("input", { bubbles: true }));');
       await wait('!document.querySelector("#chat-send").disabled');
@@ -1086,8 +1193,12 @@ async function verify() {
     console.log(`PASS renderer shell checks. Screenshots: ${run}`);
     app.exit(0);
   } catch (error) {
-    await capture("failure");
     console.error(error);
+    try {
+      await capture("failure");
+    } catch (captureError) {
+      console.error("Failure screenshot capture failed:", captureError);
+    }
     if (scenario === "references") {
       console.error("Markup calls:", calls.filter(channel => channel.includes("annotations")));
       console.error("Visible Cancel controls:", await evaluate(`return [...document.querySelectorAll("button")]
@@ -1102,4 +1213,5 @@ async function verify() {
 (process.versions.electron ? verify() : launch()).catch((error) => {
   console.error(error);
   process.exitCode = 1;
+  if (process.versions.electron) require("electron").app.exit(1);
 });
