@@ -92,7 +92,9 @@ test("create writes one project file and refuses to overwrite it", async () => {
     const store = new ProjectStore();
     const created = await store.create(projectDirectory, sampleProject());
     assert.equal(created.snapshot.project.name, "Sample project");
+    assert.equal(created.snapshot.layoutVersion, 1);
     assert.deepEqual(parseProjectYaml(await readFile(path.join(projectDirectory, "demo.yaml"), "utf8")), sampleProject());
+    assert.equal((await new ProjectStore().open(path.join(projectDirectory, "demo.yaml"))).layoutVersion, 1);
     await assert.rejects(() => store.create(projectDirectory, sampleProject()), /EEXIST|already exists/i);
   } finally {
     await testDirectory.cleanup();

@@ -13,6 +13,7 @@ import {
   FluentProvider,
   Input,
   Label,
+  Listbox,
   Option,
   Text,
   Textarea,
@@ -111,6 +112,8 @@ let activeTheme = colorScheme.matches
   : webLightTheme;
 const mountedRoots = new Set<MountedRoot>();
 const themeProviders = new Set<HTMLElement>();
+type DocumentMenuAction = { label: string; disabled?: boolean; onClick(): void };
+const documentMenuUpdates = new WeakMap<HTMLElement, (actions: DocumentMenuAction[]) => void>();
 const buttonUpdates = new WeakMap<HTMLButtonElement, {
   setTooltip(value: string): void;
   setIcon(name?: FluentIconName): void;
@@ -354,9 +357,10 @@ export function fluentNode(element: ReactElement): HTMLElement {
 
 export function fluentDocumentMenu(
   label: string,
-  actions: Array<{ label: string; disabled?: boolean; onClick(): void }>
+  actions: DocumentMenuAction[]
 ): HTMLElement {
-  return fluentNode(React.createElement(Menu, { children: [
+  let currentActions = actions;
+  const { host, mounted } = createFluentNode(() => React.createElement(Menu, { children: [
     React.createElement(MenuTrigger, { key: "trigger", disableButtonEnhancement: true },
       React.createElement(Button, {
         appearance: "transparent", size: "small", className: "document-menu-trigger",
@@ -364,10 +368,23 @@ export function fluentDocumentMenu(
       })),
     React.createElement(MenuPopover, { key: "menu" },
       React.createElement(MenuList, { "aria-label": label },
-        ...actions.map(action => React.createElement(MenuItem, {
+        ...currentActions.map(action => React.createElement(MenuItem, {
           key: action.label, disabled: action.disabled ?? false, onClick: action.onClick
         }, action.label))))
   ] }));
+  documentMenuUpdates.set(host, (nextActions) => {
+    currentActions = nextActions;
+    mounted.render();
+  });
+  return host;
+}
+
+export function updateFluentDocumentMenu(host: HTMLElement, actions: DocumentMenuAction[]): void {
+  const update = documentMenuUpdates.get(host);
+  if (!update) {
+    throw new Error("Fluent UI did not create a document menu.");
+  }
+  update(actions);
 }
 
 export function fluentChatError(text: string, requestId: string, retry: () => void, disabled: boolean): HTMLElement {
@@ -799,6 +816,18 @@ export interface FluentDropdownOption {
   disabled?: boolean;
 }
 
+export interface FluentMentionOption {
+  value: string;
+  label: string;
+  kind: "edition" | "reference";
+  detail: string;
+}
+
+export interface FluentMentionListElement extends HTMLDivElement {
+  disabled: boolean;
+  setOptions(options: FluentMentionOption[], activeValue?: string): void;
+}
+
 export interface FluentDropdownElement extends HTMLDivElement {
   value: string;
   disabled: boolean;
@@ -887,6 +916,69 @@ function FluentDropdownView({
   );
 }
 
+interface FluentMentionListController {
+  host: FluentMentionListElement;
+  options: FluentMentionOption[];
+  activeValue: string;
+  disabled: boolean;
+  onSelect(value: string): void;
+  render(): void;
+}
+
+function FluentMentionListView({
+  controller
+}: {
+  controller: FluentMentionListController;
+}): ReactElement {
+  const options = controller.options.map((option) => {
+    const Icon = option.kind === "edition" ? DocumentRegular : LinkRegular;
+    const type = option.kind === "edition" ? "Edition" : "Reference";
+    return React.createElement(
+      Option,
+      {
+        key: option.value,
+        value: option.value,
+        text: `${option.label} ${type} ${option.detail}`,
+        disabled: controller.disabled
+      },
+      React.createElement(
+        "span",
+        { className: "chat-mention-option" },
+        React.createElement(
+          "span",
+          { className: "chat-mention-option-icon", "aria-hidden": true },
+          React.createElement(Icon)
+        ),
+        React.createElement(
+          "span",
+          { className: "chat-mention-option-copy" },
+          React.createElement("span", { className: "chat-mention-option-name" }, option.label),
+          React.createElement(
+            "span",
+            { className: "chat-mention-option-type" },
+            `${type}${option.detail ? ` · ${option.detail}` : ""}`
+          )
+        )
+      )
+    );
+  });
+  return React.createElement(
+    Listbox,
+    {
+      id: "chat-mention-listbox",
+      "aria-label": "Available editions and References",
+      className: "chat-mention-listbox",
+      selectedOptions: controller.activeValue ? [controller.activeValue] : [],
+      onOptionSelect: (_event, data) => {
+        if (!controller.disabled && typeof data.optionValue === "string") {
+          controller.onSelect(data.optionValue);
+        }
+      }
+    },
+    ...options
+  );
+}
+
 export function createFluentDropdown(
   options: FluentDropdownOption[],
   selectedValue: string,
@@ -949,6 +1041,47 @@ export function createFluentDropdown(
     }
   });
   host.setAttribute("aria-label", ariaLabel);
+  return host;
+}
+
+export function createFluentMentionList(
+  options: FluentMentionOption[],
+  activeValue: string,
+  onSelect: (value: string) => void
+): FluentMentionListElement {
+  let mounted: MountedRoot;
+  const host = createFluentHost("fluent-mention-list-host") as FluentMentionListElement;
+  const controller: FluentMentionListController = {
+    host,
+    options,
+    activeValue,
+    disabled: false,
+    onSelect,
+    render: () => mounted.render()
+  };
+  mounted = mountFluentRoot(host, () =>
+    React.createElement(FluentMentionListView, { controller })
+  );
+  Object.defineProperties(host, {
+    disabled: {
+      configurable: true,
+      get: () => controller.disabled,
+      set: (value: boolean) => {
+        controller.disabled = value;
+        controller.render();
+      }
+    },
+    setOptions: {
+      configurable: true,
+      value: (next: FluentMentionOption[], active?: string) => {
+        controller.options = next;
+        controller.activeValue = next.some((option) => option.value === active)
+          ? active ?? ""
+          : next[0]?.value ?? "";
+        controller.render();
+      }
+    }
+  });
   return host;
 }
 

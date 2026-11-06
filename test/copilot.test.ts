@@ -18,10 +18,16 @@ import {
   chatStoryInstructions,
   draftInstructions,
   descriptionChatInstructions,
+  welcomeProjectSetupInstructions,
   generatedChatBatchResponseSchema,
   runtimeEnvironment,
 } from "../src/main/copilot.js";
 import { ChatService } from "../src/main/chat-service.js";
+import {
+  editionEditorCanvasId,
+  sdkCanvasProvider,
+  type CanvasSessionTransport
+} from "../src/main/sdk-canvas-adapter.js";
 import { ProjectStore } from "../src/main/project-store.js";
 import {
   generatedChatResponseSchema,
@@ -30,6 +36,7 @@ import {
 import { makeTestDirectory, sampleProject } from "./helpers.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import { copilotErrorMessage, copilotRequestFailedMessage, unsupportedModelMessage } from "../src/shared/copilot-errors.js";
+import { welcomeProjectSetupResponseSchema } from "../src/shared/welcome-chat.js";
 
 const generatedStory = {
   cues: [{
@@ -73,18 +80,53 @@ function modelInfo(
   };
 }
 
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => { resolve = settle; });
+  return { promise, resolve };
+}
+
+function activeAccount(selectionId: string, login = "alice") {
+  return {
+    kind: "activeAccount",
+    account: {
+      kind: "github",
+      active: true,
+      selectionId,
+      host: "https://github.com",
+      login
+    }
+  };
+}
+
 class FakeClient implements DraftClient {
-  auth: GetAuthStatusResponse = { isAuthenticated: true, authType: "user" };
+  auth: GetAuthStatusResponse = {
+    isAuthenticated: true,
+    authType: "user",
+    host: "https://github.com",
+    login: "alice"
+  };
+  authResponses: GetAuthStatusResponse[] = [];
+  authGate: Promise<void> | undefined;
   listedModels = 0;
+  modelsGate: Promise<void> | undefined;
   models: ModelInfo[] = [modelInfo("model-live", "Live model")];
   authError: Error | undefined;
   startError: Error | undefined;
+  startCalls = 0;
+  startGate: Promise<void> | undefined;
+  startStarted: (() => void) | undefined;
   stopError: Error | undefined;
+  stopErrorSequence: Error[] = [];
   stopErrors: Error[] = [];
   stopCalls = 0;
+  stopGate: Promise<void> | undefined;
+  stopStarted: (() => void) | undefined;
   generationError: Error | undefined;
   disconnectError: Error | undefined;
   createdSessions = 0;
+  disconnectCount = 0;
+  disconnectGate: Promise<void> | undefined;
   sessionConfig: SessionConfig | undefined;
   sessionConfigs: SessionConfig[] = [];
   prompt: string | undefined;
@@ -92,8 +134,35 @@ class FakeClient implements DraftClient {
   chatResponse: unknown = undefined;
   workEntries: string[] | undefined;
   disconnected = false;
+  sendCount = 0;
+  canvasRpcCalls: string[] = [];
+  canvasDiscoveryExtensionId: string | undefined;
+  canvasListGate: Promise<void> | undefined;
+  canvasListStarted: (() => void) | undefined;
+  abortCount = 0;
+  abortAction: (() => Promise<void>) | undefined;
+  activeAccount: unknown;
+  activeAccounts: unknown[] = [];
+  activeAccountCalls = 0;
+  quotaResponse: unknown;
+  quotaCalls: string[] = [];
+  quotaGate: Promise<void> | undefined;
+  quotaStarted: (() => void) | undefined;
+  quotaRequest: ((selectionId: string) => Promise<unknown>) | undefined;
+  async getQuota(selectionId: string): Promise<unknown> {
+    this.quotaCalls.push(selectionId);
+    this.quotaStarted?.();
+    if (this.quotaRequest) return this.quotaRequest(selectionId);
+    await this.quotaGate;
+    return this.quotaResponse;
+  }
+  sendGate: Promise<void> | undefined;
+  sendStarted: (() => void) | undefined;
 
   async start(): Promise<void> {
+    this.startCalls += 1;
+    this.startStarted?.();
+    await this.startGate;
     if (this.startError) {
       throw this.startError;
     }
@@ -101,21 +170,26 @@ class FakeClient implements DraftClient {
 
   async stop(): Promise<Error[]> {
     this.stopCalls += 1;
-    if (this.stopError) {
-      throw this.stopError;
+    this.stopStarted?.();
+    await this.stopGate;
+    const stopError = this.stopErrorSequence.shift() ?? this.stopError;
+    if (stopError) {
+      throw stopError;
     }
     return this.stopErrors;
   }
 
   async getAuthStatus(): Promise<GetAuthStatusResponse> {
+    await this.authGate;
     if (this.authError) {
       throw this.authError;
     }
-    return this.auth;
+    return this.authResponses.shift() ?? this.auth;
   }
 
   async listModels(): Promise<ModelInfo[]> {
     this.listedModels += 1;
+    await this.modelsGate;
     return this.models;
   }
 
@@ -124,22 +198,108 @@ class FakeClient implements DraftClient {
     this.sessionConfig = config;
     this.sessionConfigs.push(config);
     this.workEntries = await readdir(config.workingDirectory ?? "");
+    const canvas = config.canvases?.[0];
+    const extensionId = config.canvasProvider?.id ?? "";
+    const sessionId = `fake-session-${this.createdSessions}`;
+    const openCanvases: Awaited<ReturnType<CanvasSessionTransport["rpc"]["canvas"]["listOpen"]>>["openCanvases"] = [];
+    const canvasTransport: CanvasSessionTransport = {
+      sessionId,
+      rpc: {
+        canvas: {
+          list: async () => {
+            this.canvasRpcCalls.push("list");
+            this.canvasListStarted?.();
+            await this.canvasListGate;
+            return {
+              canvases: canvas ? [{
+                ...canvas.declaration,
+                extensionId: this.canvasDiscoveryExtensionId ?? extensionId,
+                canvasId: canvas.declaration.id
+              }] : []
+            };
+          },
+          listOpen: async () => {
+            this.canvasRpcCalls.push("listOpen");
+            return { openCanvases: structuredClone(openCanvases) };
+          },
+          open: async (request) => {
+            this.canvasRpcCalls.push("open");
+            if (!canvas) throw new Error("No canvas was registered.");
+            const providerId = request.extensionId ?? extensionId;
+            const result = await canvas.open({
+              sessionId,
+              extensionId: providerId,
+              canvasId: request.canvasId,
+              instanceId: request.instanceId,
+              ...(request.input === undefined ? {} : { input: request.input })
+            });
+            const instance = {
+              instanceId: request.instanceId,
+              extensionId: providerId,
+              canvasId: request.canvasId,
+              ...(result.title ? { title: result.title } : {}),
+              ...(result.status ? { status: result.status } : {}),
+              ...(request.input === undefined ? {} : { input: request.input })
+            };
+            const index = openCanvases.findIndex((item) => item.instanceId === request.instanceId);
+            if (index >= 0) openCanvases[index] = instance;
+            else openCanvases.push(instance);
+            return instance;
+          },
+          close: async ({ instanceId }) => {
+            this.canvasRpcCalls.push("close");
+            const index = openCanvases.findIndex((item) => item.instanceId === instanceId);
+            if (index < 0 || !canvas) throw new Error("Canvas is not open.");
+            const [instance] = openCanvases.splice(index, 1);
+            await canvas.onClose?.({
+              sessionId,
+              extensionId: instance!.extensionId,
+              canvasId: instance!.canvasId,
+              instanceId
+            });
+          },
+          action: {
+            invoke: async () => {
+              this.canvasRpcCalls.push("action.invoke");
+              return { status: "selected" };
+            }
+          }
+        }
+      }
+    };
     return {
+      canvasSession: canvasTransport,
+      getActiveAccount: async () => {
+        this.activeAccountCalls += 1;
+        return this.activeAccounts.shift() ?? this.activeAccount;
+      },
       sendAndWait: async (prompt, schema) => {
+        this.sendCount += 1;
         this.prompt = prompt;
         this.schema = schema;
+        this.sendStarted?.();
+        await this.sendGate;
         if (this.generationError) {
           throw this.generationError;
         }
         if (schema === generatedChatResponseSchema) {
           return { message: "Review the proposed changes.", ...(this.chatResponse as object ?? { story: generatedStory, a2uiMessages: [] }) };
         }
+        if (schema === welcomeProjectSetupResponseSchema) {
+          return this.chatResponse ?? { message: "Tell me more about the project.", project: null };
+        }
         if (schema === generatedChatBatchResponseSchema) {
-          return this.chatResponse ?? { editions: [] };
+          return this.chatResponse ?? { message: "No changes.", editions: [] };
         }
         return generatedStory;
       },
+      abort: async () => {
+        this.abortCount += 1;
+        await this.abortAction?.();
+      },
       disconnect: async () => {
+        this.disconnectCount += 1;
+        await this.disconnectGate;
         this.disconnected = true;
         if (this.disconnectError) {
           throw this.disconnectError;
@@ -337,6 +497,7 @@ test("session settings isolate generation to one description and a fixed schema"
           }]
         });
         fake.chatResponse = {
+          message: "I updated both editions.",
           editions: [
             { editionId: "edition-b", story: generatedStory },
             { editionId: "edition-a", story: generatedStory }
@@ -345,6 +506,7 @@ test("session settings isolate generation to one description and a fixed schema"
         try {
           assert.equal((await service.check()).ready, true);
           const response = await service.generateChatBatch(prompt, "model-live");
+          assert.equal(response.message, "I updated both editions.");
           assert.deepEqual(response.editions.map(({ editionId }) => editionId), ["edition-a", "edition-b"]);
           assert.deepEqual(response.editions.map(({ story: resultStory }) => resultStory), [story, story]);
           assert.equal(fake.prompt, prompt);
@@ -378,16 +540,20 @@ test("session settings isolate generation to one description and a fixed schema"
           }]
         });
         fake.chatResponse = {
+          message: "I updated the selected edition.",
           editions: [{ editionId: "edition-a", story: generatedStory }]
         };
         try {
           assert.equal((await service.check()).ready, true);
           const response = await service.generateChatBatch(prompt, "model-live");
-          assert.deepEqual(response, { editions: [{ editionId: "edition-a", story }] });
+          assert.deepEqual(response, {
+            message: "I updated the selected edition.",
+            editions: [{ editionId: "edition-a", story }]
+          });
           assert.equal(fake.prompt, prompt);
           assert.equal(fake.schema, generatedChatBatchResponseSchema);
 
-          fake.chatResponse = { editions: [] };
+          fake.chatResponse = { message: "No changes.", editions: [] };
           await assert.rejects(
             () => service.generateChatBatch(prompt, "model-live"),
             /exactly one result for every target edition|Too small/
@@ -420,17 +586,26 @@ test("session settings isolate generation to one description and a fixed schema"
           ]
         });
         const resultCases: unknown[] = [
-          { editions: [{ editionId: "edition-a", story: generatedStory }] },
-          { editions: [
+          { message: "Incomplete.", editions: [{ editionId: "edition-a", story: generatedStory }] },
+          { message: "Duplicate.", editions: [
             { editionId: "edition-a", story: generatedStory },
             { editionId: "edition-a", story: generatedStory }
           ] },
-          { editions: [
+          { message: "Extra edition.", editions: [
             { editionId: "edition-a", story: generatedStory },
             { editionId: "edition-b", story: generatedStory },
             { editionId: "edition-c", story: generatedStory }
           ] },
           {
+            message: "Complete.",
+            editions: [
+              { editionId: "edition-a", story: generatedStory },
+              { editionId: "edition-b", story: generatedStory }
+            ],
+            extra: true
+          },
+          {
+            message: "Complete.",
             editions: [
               { editionId: "edition-a", story: generatedStory },
               { editionId: "edition-b", story: generatedStory }
@@ -441,8 +616,14 @@ test("session settings isolate generation to one description and a fixed schema"
             editions: [
               { editionId: "edition-a", story: generatedStory },
               { editionId: "edition-b", story: generatedStory }
-            ],
-            message: "An unauthorized model summary."
+            ]
+          },
+          {
+            message: "x".repeat(16_001),
+            editions: [
+              { editionId: "edition-a", story: generatedStory },
+              { editionId: "edition-b", story: generatedStory }
+            ]
           }
         ];
         try {
@@ -493,6 +674,58 @@ test("session settings isolate generation to one description and a fixed schema"
   } finally {
     await service.stop();
     await testDirectory.cleanup();
+  }
+});
+
+test("Welcome setup sends only the message in a tool-free session and accepts one strict response", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  fake.chatResponse = {
+    message: "I have enough detail to set up the project.",
+    project: { name: "Feature demo", description: "Show the feature." }
+  };
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    await service.check();
+    const message = "Create a demo for the feature.";
+    const result = await service.generateWelcomeProject(message, "model-live");
+
+    assert.deepEqual(JSON.parse(fake.prompt!), { message });
+    assert.equal(fake.schema, welcomeProjectSetupResponseSchema);
+    assert.deepEqual(result.project, {
+      name: "Feature demo",
+      description: "Show the feature."
+    });
+    assert.equal(result.message, "I have enough detail to set up the project.");
+    assert.equal(fake.sessionConfig?.model, "model-live");
+    assert.equal(fake.sessionConfig?.systemMessage?.content, welcomeProjectSetupInstructions);
+    assert.deepEqual(fake.sessionConfig?.availableTools, []);
+    assert.deepEqual(fake.sessionConfig?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
+    assert.deepEqual(fake.sessionConfig?.tools, []);
+    assert.deepEqual(fake.sessionConfig?.mcpServers, {});
+    assert.equal(fake.sessionConfig?.requestCanvasRenderer, false);
+    assert.equal(fake.sessionConfig?.enableSkills, false);
+    assert.equal(fake.sessionConfig?.enableSessionStore, false);
+    assert.equal(fake.sessionConfig?.enableConfigDiscovery, false);
+    assert.equal(fake.sessionConfig?.skipCustomInstructions, true);
+    assert.equal(fake.sessionConfig?.canvases, undefined);
+    assert.equal("attachments" in (fake.sessionConfig ?? {}), false);
+    assert.equal(fake.sendCount, 1);
+    assert.equal(fake.disconnectCount, 1);
+
+    fake.chatResponse = {
+      message: "Unexpected field.",
+      project: null,
+      extra: "not allowed"
+    };
+    await assert.rejects(
+      service.generateWelcomeProject("Clarify the project.", "model-live"),
+      /Unrecognized key/
+    );
+    assert.equal(fake.sendCount, 2, "A malformed response must not trigger an automatic retry.");
+  } finally {
+    await service.stop();
+    await directory.cleanup();
   }
 });
 
@@ -569,6 +802,271 @@ test("fake SDK chat Send decodes strict JSON-string A2UI and preserves exact mes
     assert.equal(malformed.candidate.a2uiUnavailable, true);
     assert.equal(malformed.candidate.a2uiSurface, undefined);
     assert.deepEqual(malformed.candidate.story, story);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("single-edition Send keeps the native SDK canvas for editor actions without another model send", async () => {
+  const directory = await makeTestDirectory();
+  const projectDirectory = path.join(directory.path, "project");
+  await mkdir(projectDirectory);
+  const store = new ProjectStore();
+  const project = sampleProject();
+  const created = await store.create(projectDirectory, project);
+  const fake = new FakeClient();
+  const service = new CopilotService(directory.path, () => fake);
+  service.setSdkCanvasListeners({ navigation: async () => {} });
+  const chat = new ChatService(store, service);
+  try {
+    await service.check();
+    const first = await chat.sendMessage("Review this edition.", "edition-1", "model-live");
+
+    assert.equal(fake.createdSessions, 1);
+    assert.equal(fake.sendCount, 1);
+    assert.equal(fake.sessionConfig?.requestCanvasRenderer, false);
+    assert.equal(fake.sessionConfig?.canvases?.length, 1);
+    assert.equal(fake.sessionConfig?.canvasProvider?.id, sdkCanvasProvider.id);
+    assert.equal(fake.disconnected, false);
+
+    const opened = await service.openEditionCanvas(
+      first.candidate.requestId,
+      first.candidate.projectVersion,
+      "canvas-instance-1"
+    );
+    assert.notEqual(opened.instanceId, "canvas-instance-1");
+    assert.deepEqual(await service.selectEditionCanvasItem(
+      "canvas-instance-1",
+      first.candidate.projectVersion,
+      first.candidate.editionId,
+      "cue-1",
+      "action-1"
+    ), { status: "selected" });
+    await service.closeEditionCanvas("canvas-instance-1");
+
+    assert.equal(fake.sendCount, 1);
+    assert.deepEqual(store.getSavedProject(), project);
+    assert.deepEqual(fake.canvasRpcCalls, [
+      "list", "open", "listOpen", "action.invoke", "listOpen", "close"
+    ]);
+
+    chat.discardCandidate(first.candidate.candidateId);
+    const second = await chat.sendMessage("Review it again.", "edition-1", "model-live");
+    assert.equal(fake.createdSessions, 2);
+    assert.equal(fake.disconnectCount, 1);
+    assert.notEqual(fake.sessionConfigs[0]?.workingDirectory, fake.sessionConfigs[1]?.workingDirectory);
+    assert.equal(fake.sendCount, 2);
+    assert.deepEqual(store.getSavedProject(), project);
+    chat.discardCandidate(second.candidate.candidateId);
+    await service.stop();
+    assert.equal(fake.disconnectCount, 2);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("request deadline covers retirement of the previous SDK canvas owner", async () => {
+  const directory = await makeTestDirectory();
+  const projectDirectory = path.join(directory.path, "project");
+  await mkdir(projectDirectory);
+  const store = new ProjectStore();
+  const project = sampleProject();
+  await store.create(projectDirectory, project);
+  const fake = new FakeClient();
+  let releaseDisconnect!: () => void;
+  fake.disconnectGate = new Promise<void>((resolve) => {
+    releaseDisconnect = resolve;
+  });
+  const service = new CopilotService(directory.path, () => fake, undefined, undefined, 50);
+  const chat = new ChatService(store, service);
+  try {
+    await service.check();
+    const first = await chat.sendMessage("Review this edition.", "edition-1", "model-live");
+    const previousCanvas = fake.sessionConfigs[0]?.canvases?.[0];
+    const previousWorkingDirectory = fake.sessionConfigs[0]?.workingDirectory;
+    assert.ok(previousCanvas);
+    assert.ok(previousWorkingDirectory);
+    const previousSessionRoot = path.dirname(previousWorkingDirectory);
+    chat.discardCandidate(first.candidate.candidateId);
+
+    await assert.rejects(
+      () => chat.sendMessage("Review it again.", "edition-1", "model-live"),
+      /Copilot took too long to respond/
+    );
+    assert.equal(fake.createdSessions, 1);
+    assert.equal(fake.sendCount, 1);
+    assert.equal(fake.disconnectCount, 1);
+    assert.equal(fake.disconnected, false);
+    assert.equal(chat.isBusy, false);
+    await access(previousSessionRoot);
+    assert.deepEqual(store.getSavedProject(), project);
+
+    releaseDisconnect();
+    await service.retireCanvasOwner();
+    assert.equal(fake.disconnected, true);
+    await assert.rejects(() => access(previousSessionRoot), /ENOENT/);
+    await assert.rejects(async () => previousCanvas.open({
+      sessionId: "fake-session-1",
+      extensionId: sdkCanvasProvider.id,
+      canvasId: editionEditorCanvasId,
+      instanceId: "late-owner-callback"
+    }), /no longer active/);
+  } finally {
+    releaseDisconnect();
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("failed SDK canvas discovery retires the owner before any model request", async () => {
+  const directory = await makeTestDirectory();
+  const projectDirectory = path.join(directory.path, "project");
+  await mkdir(projectDirectory);
+  const store = new ProjectStore();
+  const project = sampleProject();
+  await store.create(projectDirectory, project);
+  const fake = new FakeClient();
+  fake.canvasDiscoveryExtensionId = "unexpected-provider";
+  const service = new CopilotService(directory.path, () => fake);
+  const chat = new ChatService(store, service);
+  try {
+    await service.check();
+    await assert.rejects(() => chat.sendMessage("Review this edition.", "edition-1", "model-live"),
+      /did not return the registered edition editor/);
+    assert.equal(fake.sendCount, 0);
+    assert.equal(fake.disconnectCount, 1);
+    assert.deepEqual(store.getSavedProject(), project);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Stop releases a Send blocked on SDK canvas discovery and rejects late callbacks", async () => {
+  const directory = await makeTestDirectory();
+  const projectDirectory = path.join(directory.path, "project");
+  await mkdir(projectDirectory);
+  const store = new ProjectStore();
+  const project = sampleProject();
+  await store.create(projectDirectory, project);
+  const fake = new FakeClient();
+  let markListStarted!: () => void;
+  const listStarted = new Promise<void>((resolve) => {
+    markListStarted = resolve;
+  });
+  fake.canvasListStarted = markListStarted;
+  fake.canvasListGate = new Promise<void>(() => {});
+  const service = new CopilotService(directory.path, () => fake);
+  const chat = new ChatService(store, service);
+  try {
+    await service.check();
+    const sending = chat.sendMessage("Review this edition.", "edition-1", "model-live");
+    await listStarted;
+    const canvas = fake.sessionConfig?.canvases?.[0];
+    assert.ok(canvas);
+    let abortCallbackWasStale = false;
+    let markAbortActionFinished!: () => void;
+    const abortActionFinished = new Promise<void>((resolve) => {
+      markAbortActionFinished = resolve;
+    });
+    fake.abortAction = async () => {
+      try {
+        await canvas.open({
+          sessionId: "fake-session-1",
+          extensionId: sdkCanvasProvider.id,
+          canvasId: editionEditorCanvasId,
+          instanceId: "callback-during-stop"
+        });
+      } catch (error) {
+        abortCallbackWasStale = error instanceof Error && /no longer active/.test(error.message);
+      } finally {
+        markAbortActionFinished();
+      }
+    };
+
+    await chat.cancelCurrentRequest();
+    await assert.rejects(sending, /stopped/);
+    await abortActionFinished;
+    assert.equal(abortCallbackWasStale, true);
+    await assert.rejects(async () => {
+      await canvas.open({
+        sessionId: "fake-session-1",
+        extensionId: sdkCanvasProvider.id,
+        canvasId: editionEditorCanvasId,
+        instanceId: "late-instance"
+      });
+    }, /no longer active/);
+    assert.equal(chat.isBusy, false);
+    assert.equal(fake.abortCount, 1);
+    assert.equal(fake.disconnectCount, 1);
+    assert.equal(fake.sendCount, 0);
+    assert.deepEqual(store.getSavedProject(), project);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("timeout releases a Send blocked on SDK canvas discovery and rejects late callbacks", async () => {
+  const directory = await makeTestDirectory();
+  const projectDirectory = path.join(directory.path, "project");
+  await mkdir(projectDirectory);
+  const store = new ProjectStore();
+  const project = sampleProject();
+  await store.create(projectDirectory, project);
+  const fake = new FakeClient();
+  let markListStarted!: () => void;
+  const listStarted = new Promise<void>((resolve) => {
+    markListStarted = resolve;
+  });
+  fake.canvasListStarted = markListStarted;
+  fake.canvasListGate = new Promise<void>(() => {});
+  const service = new CopilotService(directory.path, () => fake, undefined, undefined, 100);
+  const chat = new ChatService(store, service);
+  try {
+    await service.check();
+    const sending = chat.sendMessage("Review this edition.", "edition-1", "model-live");
+    await listStarted;
+    const canvas = fake.sessionConfig?.canvases?.[0];
+    assert.ok(canvas);
+    let abortCallbackWasStale = false;
+    let markAbortActionFinished!: () => void;
+    const abortActionFinished = new Promise<void>((resolve) => {
+      markAbortActionFinished = resolve;
+    });
+    fake.abortAction = async () => {
+      try {
+        await canvas.open({
+          sessionId: "fake-session-1",
+          extensionId: sdkCanvasProvider.id,
+          canvasId: editionEditorCanvasId,
+          instanceId: "callback-during-timeout"
+        });
+      } catch (error) {
+        abortCallbackWasStale = error instanceof Error && /no longer active/.test(error.message);
+      } finally {
+        markAbortActionFinished();
+      }
+    };
+
+    await assert.rejects(sending, /Copilot took too long to respond/);
+    await abortActionFinished;
+    assert.equal(abortCallbackWasStale, true);
+    await assert.rejects(async () => {
+      await canvas.open({
+        sessionId: "fake-session-1",
+        extensionId: sdkCanvasProvider.id,
+        canvasId: editionEditorCanvasId,
+        instanceId: "late-instance"
+      });
+    }, /no longer active/);
+    assert.equal(chat.isBusy, false);
+    assert.equal(fake.abortCount, 1);
+    assert.equal(fake.disconnectCount, 1);
+    assert.equal(fake.sendCount, 0);
+    assert.deepEqual(store.getSavedProject(), project);
   } finally {
     await service.stop();
     await directory.cleanup();
@@ -664,6 +1162,7 @@ test("model discovery excludes Auto/router entries and blocks them before SDK re
       vendorGroup: "Other",
       supportsReasoningEffort: false,
       supportedReasoningEfforts: [],
+      vision: { support: "unsupported", limitsMalformed: false },
       maxContextWindowTokens: 10000
     }]);
 
@@ -687,6 +1186,483 @@ test("model discovery excludes Auto/router entries and blocks them before SDK re
   }
 });
 
+test("readiness checks coalesce and publish only the final stored account identity", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const started = deferred();
+  const startGate = deferred();
+  fake.startGate = startGate.promise;
+  fake.startStarted = started.resolve;
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    const first = service.check();
+    await started.promise;
+    assert.strictEqual(service.check(), first);
+    startGate.resolve();
+    const status = await first;
+    assert.equal(status.state, "ready");
+    assert.deepEqual(status.account, { host: "https://github.com", login: "alice" });
+    assert.equal(fake.startCalls, 1);
+    assert.equal(fake.listedModels, 1);
+    assert.equal((await service.check()).ready, true);
+    assert.equal(fake.startCalls, 1);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("readiness does not invent an optional account identity", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  fake.auth = { isAuthenticated: true, authType: "user" };
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    const status = await service.check();
+    assert.equal(status.state, "ready");
+    assert.equal(status.account, undefined);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("readiness Retry retires a no-model client before it loads a fresh catalog", async () => {
+  const directory = await makeTestDirectory();
+  const first = new FakeClient();
+  const second = new FakeClient();
+  first.models = [modelInfo("auto", "Auto")];
+  let factoryCalls = 0;
+  const service = new CopilotService(directory.path, () => [first, second][factoryCalls++]!);
+  try {
+    assert.equal((await service.check()).state, "no-models");
+    const status = await service.retryCheck();
+    assert.equal(status.state, "ready");
+    assert.equal(first.stopCalls, 1);
+    assert.equal(second.startCalls, 1);
+    assert.equal(second.listedModels, 1);
+    assert.equal(factoryCalls, 2);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("readiness timeout ignores a late model catalog", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const modelsGate = deferred();
+  fake.modelsGate = modelsGate.promise;
+  const service = new CopilotService(directory.path, () => fake, undefined, undefined, 10);
+  try {
+    const status = await service.check();
+    assert.equal(status.state, "timeout");
+    modelsGate.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal((await service.check()).state, "timeout");
+    assert.equal(fake.listedModels, 1);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("a stalled runtime retirement blocks replacement startup after the deadline", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  fake.models = [modelInfo("auto", "Auto")];
+  const stopStarted = deferred();
+  const stopGate = deferred();
+  let factoryCalls = 0;
+  const service = new CopilotService(directory.path, () => {
+    factoryCalls += 1;
+    return fake;
+  }, undefined, undefined, 10);
+  try {
+    assert.equal((await service.check()).state, "no-models");
+    fake.models = [modelInfo("model-live", "Live model")];
+    fake.stopGate = stopGate.promise;
+    fake.stopStarted = stopStarted.resolve;
+    const retry = service.retryCheck();
+    await stopStarted.promise;
+    assert.equal((await retry).state, "runtime-unavailable");
+    stopGate.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(factoryCalls, 1);
+    assert.equal((await service.check()).state, "runtime-unavailable");
+  } finally {
+    stopGate.resolve();
+    await service.stop().catch(() => {});
+    await directory.cleanup();
+  }
+});
+
+test("readiness retry repeats cleanup after a runtime retirement failure", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    assert.equal((await service.check()).ready, true);
+    fake.stopErrorSequence.push(new Error("Temporary stop failure."));
+
+    await assert.rejects(() => service.stop(), /cleanup failed/i);
+    assert.equal(fake.stopCalls, 1);
+    assert.equal(fake.startCalls, 1);
+
+    const recovered = await service.retryCheck();
+    assert.equal(recovered.ready, true);
+    assert.equal(fake.stopCalls, 2);
+    assert.equal(fake.startCalls, 2);
+  } finally {
+    await service.stop().catch(() => {});
+    await directory.cleanup();
+  }
+});
+
+test("readiness rejects an account change between auth and the final identity check", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  fake.authResponses = [
+    { isAuthenticated: true, authType: "user", host: "https://github.com", login: "alice" },
+    { isAuthenticated: true, authType: "user", host: "https://github.com", login: "bob" }
+  ];
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    const status = await service.check();
+    assert.equal(status.state, "failed");
+    assert.equal(status.ready, false);
+    assert.match(status.message, /account changed/i);
+    assert.equal(fake.listedModels, 1);
+    assert.equal(fake.stopCalls, 1);
+  } finally {
+    await service.stop().catch(() => {});
+    await directory.cleanup();
+  }
+});
+
+test("usage refresh does not create an owner or a session", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    const snapshot = await service.getUsage(true);
+    assert.equal(snapshot.state, "unavailable");
+    assert.match(snapshot.message, /no active Chat account/i);
+    await assert.rejects(() => service.getUsage("yes" as unknown as boolean), /must be true or false/i);
+    assert.equal(fake.createdSessions, 0);
+    assert.equal(fake.quotaCalls.length, 0);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("usage is pinned to the active account and normalizes request buckets", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const sendStarted = deferred();
+  const sendGate = deferred();
+  const quotaStarted = deferred();
+  const quotaGate = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = sendGate.promise;
+  fake.quotaStarted = quotaStarted.resolve;
+  fake.quotaGate = quotaGate.promise;
+  fake.activeAccount = activeAccount("selection-A");
+  fake.quotaResponse = {
+    quotaSnapshots: {
+      chat: {
+        isUnlimitedEntitlement: false,
+        entitlementRequests: 100,
+        usedRequests: 25.5,
+        remainingPercentage: 74.5,
+        overage: 2.25
+      },
+      premium_requests: {
+        entitlementRequests: -1,
+        usedRequests: 12,
+        remainingPercentage: 80,
+        overage: -1
+      },
+      invalid: {
+        entitlementRequests: "100",
+        usedRequests: Number.NaN,
+        remainingPercentage: 120,
+        overage: Number.POSITIVE_INFINITY
+      }
+    }
+  };
+  const service = new CopilotService(directory.path, () => fake);
+  let sending: Promise<unknown> | undefined;
+  try {
+    await service.check();
+    sending = service.generateDescriptionChat("Description.", "model-live");
+    await sendStarted.promise;
+    await quotaStarted.promise;
+    const usage = service.getUsage(true);
+    quotaGate.resolve();
+    const snapshot = await usage;
+    assert.equal(snapshot.state, "available");
+    assert.equal(snapshot.source, "account-quota");
+    assert.equal(snapshot.generation > 0, true);
+    assert.equal(snapshot.accountEpoch > 0, true);
+    assert.deepEqual(fake.quotaCalls, ["selection-A"]);
+    assert.deepEqual(snapshot.ring, { name: "Chat", usedPercentage: 25.5 });
+    assert.equal(snapshot.buckets[0]?.usedRequests, 25.5);
+    assert.equal(snapshot.buckets[0]?.overage, 2.25);
+    assert.equal(snapshot.buckets[1]?.unlimited, true);
+    assert.equal(snapshot.buckets[1]?.entitlementRequests, null);
+    assert.equal(snapshot.buckets[2]?.usedRequests, null);
+    assert.equal(snapshot.buckets[2]?.remainingPercentage, null);
+    assert.equal(snapshot.buckets[2]?.overage, null);
+    assert.equal((await service.getUsage(false)).state, "available");
+    assert.equal(fake.activeAccountCalls, 2);
+    sendGate.resolve();
+    await sending;
+    assert.equal((await service.getUsage(false)).state, "stale");
+    assert.deepEqual(fake.quotaCalls, ["selection-A"]);
+  } finally {
+    quotaGate.resolve();
+    sendGate.resolve();
+    await sending?.catch(() => {});
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("usage refresh rejects an account change and never reuses a different selector", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const sendStarted = deferred();
+  const sendGate = deferred();
+  const quotaStarted = deferred();
+  const quotaGate = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = sendGate.promise;
+  fake.quotaStarted = quotaStarted.resolve;
+  fake.quotaGate = quotaGate.promise;
+  fake.activeAccounts = [activeAccount("selection-A"), activeAccount("selection-B", "bob")];
+  fake.quotaResponse = { quotaSnapshots: { chat: { entitlementRequests: 20, remainingPercentage: 50 } } };
+  const service = new CopilotService(directory.path, () => fake);
+  let sending: Promise<unknown> | undefined;
+  try {
+    await service.check();
+    sending = service.generateDescriptionChat("Description.", "model-live");
+    await sendStarted.promise;
+    await quotaStarted.promise;
+    const usage = service.getUsage(true);
+    quotaGate.resolve();
+    const snapshot = await usage;
+    assert.equal(snapshot.state, "unavailable");
+    assert.match(snapshot.message, /account changed/i);
+    assert.deepEqual(fake.quotaCalls, ["selection-A"]);
+    assert.equal(fake.activeAccountCalls, 2);
+  } finally {
+    quotaGate.resolve();
+    sendGate.resolve();
+    await sending?.catch(() => {});
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("usage deadline ignores a late quota response", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const sendStarted = deferred();
+  const sendGate = deferred();
+  const quotaStarted = deferred();
+  const quotaGate = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = sendGate.promise;
+  fake.activeAccount = activeAccount("selection-A");
+  fake.quotaResponse = { quotaSnapshots: { chat: { entitlementRequests: 20, remainingPercentage: 50 } } };
+  fake.quotaStarted = quotaStarted.resolve;
+  fake.quotaGate = quotaGate.promise;
+  const service = new CopilotService(directory.path, () => fake, undefined, undefined, 100);
+  let sending: Promise<unknown> | undefined;
+  try {
+    await service.check();
+    sending = service.generateDescriptionChat("Description.", "model-live");
+    await sendStarted.promise;
+    const usage = service.getUsage(true);
+    await quotaStarted.promise;
+    assert.equal((await usage).state, "unavailable");
+    quotaGate.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal((await service.getUsage(false)).state, "unavailable");
+  } finally {
+    quotaGate.resolve();
+    sendGate.resolve();
+    await sending?.catch(() => {});
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("a late quota rejection cannot replace a newer available snapshot", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const quotaStarted = deferred();
+  let rejectFirstQuota!: (error: Error) => void;
+  const firstQuota = new Promise<unknown>((_resolve, reject) => {
+    rejectFirstQuota = reject;
+  });
+  let quotaRequestCount = 0;
+  fake.quotaStarted = quotaStarted.resolve;
+  fake.quotaRequest = async () => {
+    quotaRequestCount += 1;
+    if (quotaRequestCount === 1) return firstQuota;
+    return {
+      quotaSnapshots: {
+        chat: {
+          isUnlimitedEntitlement: false,
+          entitlementRequests: 20,
+          remainingPercentage: 70
+        }
+      }
+    };
+  };
+  const session: DraftSession = {
+    getActiveAccount: async () => activeAccount("selection-A"),
+    sendAndWait: async () => undefined,
+    disconnect: async () => {}
+  };
+  const service = new CopilotService(directory.path, () => fake, undefined, undefined, 80);
+  const internals = service as unknown as {
+    client: DraftClient | undefined;
+    quotaOwner: {
+      client: DraftClient;
+      session: DraftSession;
+      clientGeneration: number;
+      ownerGeneration: number;
+    } | undefined;
+  };
+  internals.client = fake;
+  internals.quotaOwner = {
+    client: fake,
+    session,
+    clientGeneration: 0,
+    ownerGeneration: 0
+  };
+  try {
+    const timedOut = service.getUsage(true);
+    await quotaStarted.promise;
+    assert.equal((await timedOut).state, "unavailable");
+
+    const newer = await service.getUsage(true);
+    assert.equal(newer.state, "available", JSON.stringify(newer));
+    assert.equal(newer.source, "account-quota");
+    assert.deepEqual(newer.ring, { name: "Chat", usedPercentage: 30 });
+    assert.deepEqual(fake.quotaCalls, ["selection-A", "selection-A"]);
+
+    rejectFirstQuota(new Error("Late quota failure."));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const current = await service.getUsage(false);
+    assert.equal(current.state, "available");
+    assert.equal(current.generation, newer.generation);
+    assert.equal(current.accountEpoch, newer.accountEpoch);
+    assert.equal(fake.createdSessions, 0);
+    assert.equal(fake.startCalls, 0);
+  } finally {
+    rejectFirstQuota(new Error("Cleanup late quota failure."));
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("quota refresh requires complete stored identity before account RPCs", async () => {
+  const identities: GetAuthStatusResponse[] = [
+    { isAuthenticated: true, authType: "user", host: "https://github.com" },
+    { isAuthenticated: true, authType: "user", login: "alice" },
+    { isAuthenticated: true, authType: "user", host: "not a URL", login: "alice" }
+  ];
+  for (const identity of identities) {
+    const directory = await makeTestDirectory();
+    const fake = new FakeClient();
+    const sendStarted = deferred();
+    const sendGate = deferred();
+    fake.sendStarted = sendStarted.resolve;
+    fake.sendGate = sendGate.promise;
+    fake.activeAccount = activeAccount("selection-A");
+    fake.quotaResponse = {
+      quotaSnapshots: {
+        chat: {
+          isUnlimitedEntitlement: false,
+          entitlementRequests: 20,
+          remainingPercentage: 50
+        }
+      }
+    };
+    const service = new CopilotService(directory.path, () => fake);
+    let sending: Promise<unknown> | undefined;
+    try {
+      assert.equal((await service.check()).ready, true);
+      sending = service.generateDescriptionChat("Description.", "model-live");
+      await sendStarted.promise;
+      const previousUsage = await service.getUsage(true);
+      assert.equal(previousUsage.state, "available");
+      const activeAccountCalls = fake.activeAccountCalls;
+      const quotaCalls = fake.quotaCalls.length;
+      fake.auth = identity;
+      const usage = await service.getUsage(true);
+      assert.equal(usage.state, "unavailable");
+      assert.match(usage.message, /complete account identity/i);
+      assert.equal(fake.activeAccountCalls, activeAccountCalls);
+      assert.equal(fake.quotaCalls.length, quotaCalls);
+    } finally {
+      sendGate.resolve();
+      await sending?.catch(() => {});
+      await service.stop();
+      await directory.cleanup();
+    }
+  }
+});
+
+test("quota ring requires an explicit finite entitlement flag", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const sendStarted = deferred();
+  const sendGate = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = sendGate.promise;
+  fake.activeAccount = activeAccount("selection-A");
+  fake.quotaResponse = {
+    quotaSnapshots: {
+      chat: { entitlementRequests: 20, remainingPercentage: 55 }
+    }
+  };
+  const service = new CopilotService(directory.path, () => fake);
+  let sending: Promise<unknown> | undefined;
+  try {
+    await service.check();
+    sending = service.generateDescriptionChat("Description.", "model-live");
+    await sendStarted.promise;
+    const missingFlag = await service.getUsage(true);
+    assert.equal(missingFlag.state, "available");
+    assert.equal(missingFlag.buckets[0]?.unlimited, null);
+    assert.equal(missingFlag.ring, undefined);
+
+    fake.quotaResponse = {
+      quotaSnapshots: {
+        chat: {
+          isUnlimitedEntitlement: "false",
+          entitlementRequests: 20,
+          remainingPercentage: 55
+        }
+      }
+    };
+    const malformedFlag = await service.getUsage(true);
+    assert.equal(malformedFlag.buckets[0]?.unlimited, null);
+    assert.equal(malformedFlag.ring, undefined);
+  } finally {
+    sendGate.resolve();
+    await sending?.catch(() => {});
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
 test("Auto-only inventory has no default, and SDK model failures expose only a plain message", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
@@ -698,7 +1674,7 @@ test("Auto-only inventory has no default, and SDK model failures expose only a p
     assert.deepEqual(empty.models, []);
     assert.match(empty.message, /Auto is not supported/);
     fake.models = [modelInfo("model-live", "Live model")];
-    await service.check();
+    await service.retryCheck();
     fake.generationError = new Error("Execution failed: 400 The requested model is not supported. Request ID: private-id");
     await assert.rejects(() => service.generate("Description.", "model-live"), {
       message: unsupportedModelMessage
@@ -793,13 +1769,14 @@ test("startup and runtime cleanup failures retain details in logs only", async (
   try {
     const status = await service.check();
     assert.equal(status.ready, false);
-    assert.ok(status.message.includes(copilotRequestFailedMessage));
+    assert.equal(status.state, "runtime-unavailable");
+    assert.match(status.message, /runtime is not available/i);
     assert.equal(status.message.includes(startFailure.message), false);
     const error = logged.mock.calls[0]!.arguments[1] as AggregateError;
     assert.equal(error.errors[0], startFailure);
-    assert.deepEqual((error.errors[1] as AggregateError).errors, [stopFailure, removeFailure]);
+    assert.deepEqual((error.errors[1] as AggregateError).errors, [stopFailure]);
     assert.equal(fake.stopCalls, 1);
-    assert.equal(removeAttempts, 1);
+    assert.equal(removeAttempts, 0);
   } finally {
     await service.stop();
     await testDirectory.cleanup();
@@ -818,19 +1795,19 @@ test("authentication-check and runtime-cleanup details stay in logs", async (con
   try {
     const status = await service.check();
     assert.equal(status.ready, false);
-    assert.ok(status.message.includes(copilotRequestFailedMessage));
-    assert.match(status.message, /runtime cleanup also failed/i);
+    assert.equal(status.state, "runtime-unavailable");
+    assert.match(status.message, /safely clean up its runtime/i);
     assert.equal(logged.mock.calls[0]!.arguments[1], authFailure);
     assert.deepEqual((logged.mock.calls[1]!.arguments[1] as AggregateError).errors, [stopFailure]);
     assert.equal(fake.stopCalls, 1);
-    assert.deepEqual(await readdir(path.join(testDirectory.path, "copilot-m1")), []);
+    assert.equal((await readdir(path.join(testDirectory.path, "copilot-m1"))).length, 1);
   } finally {
-    await service.stop();
+    await service.stop().catch(() => {});
     await testDirectory.cleanup();
   }
 });
 
-test("stop reports returned SDK errors after attempting runtime-folder removal", async () => {
+test("stop retains runtime folders when the SDK reports shutdown errors", async () => {
   const testDirectory = await makeTestDirectory();
   const fake = new FakeClient();
   const stopError = new Error("Smoke returned stop error.");
@@ -844,9 +1821,9 @@ test("stop reports returned SDK errors after attempting runtime-folder removal",
       error.message.includes(stopError.message)
     );
     assert.equal(fake.stopCalls, 1);
-    assert.deepEqual(await readdir(path.join(testDirectory.path, "copilot-m1")), []);
+    assert.equal((await readdir(path.join(testDirectory.path, "copilot-m1"))).length, 1);
   } finally {
-    await service.stop();
+    await service.stop().catch(() => {});
     await testDirectory.cleanup();
   }
 });
@@ -861,13 +1838,14 @@ test("only stored-user authentication is accepted; gh-cli auth does not list mod
   try {
     const status = await service.check();
     assert.equal(status.ready, false);
-    assert.match(status.message, /stored user account/i);
-    assert.match(status.message, /runtime cleanup also failed/i);
+    assert.equal(status.state, "unsupported-auth");
+    assert.match(status.message, /stored Copilot sign-in/i);
+    assert.match(status.message, /runtime cleanup failed/i);
     assert.equal(fake.stopCalls, 1);
     assert.equal(fake.listedModels, 0);
     await assert.rejects(() => service.generate("Description.", "model-live"), /check Copilot/i);
   } finally {
-    await service.stop();
+    await service.stop().catch(() => {});
     await testDirectory.cleanup();
   }
 });

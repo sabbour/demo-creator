@@ -89,7 +89,7 @@ export interface ProjectLifecycleApi {
   prepareProjectMigration(projectFilePath: string): Promise<PrepareProjectMigrationResult>;
   confirmProjectMigration(confirmationId: string): Promise<ProjectMigrationResult>;
   switchToMigratedProject(confirmationId: string): Promise<{
-    snapshot: { project: DemoProject; version: string };
+    snapshot: { project: DemoProject; version: string; layoutVersion?: 1 | 2 };
     projectFilePath: string;
     warnings: string[];
   }>;
@@ -104,4 +104,8 @@ export interface LayoutMigrationPlan {
 
 export type LayoutMigrationResult =
   | { kind: "cancelled" }
-  | { kind: "migrated"; snapshot: { project: DemoProject; version: string }; warnings: string[] };
+  | {
+      kind: "migrated";
+      snapshot: { project: DemoProject; version: string; layoutVersion?: 1 | 2 };
+      warnings: string[];
+    };

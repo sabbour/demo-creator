@@ -35,6 +35,7 @@ function fakeCopilot(responder?: ChatResponder): {
   let respondBatch: ChatBatchResponder = async (prompt) => {
     const payload = JSON.parse(prompt) as { editions: Array<{ editionId: string; story: Story }> };
     return {
+      message: "Suggested story updates.",
       editions: payload.editions.map(({ editionId, story }) => {
         const revised = structuredClone(story);
         revised.cues[0]!.narration = `Revised ${editionId}.`;
@@ -56,7 +57,8 @@ function fakeCopilot(responder?: ChatResponder): {
     generateChatBatch: async (prompt: string) => {
       prompts.push(prompt);
       return await respondBatch(prompt);
-    }
+    },
+    retireCanvasOwner: async () => {}
   } as unknown as CopilotService;
   return {
     copilot,
@@ -570,7 +572,7 @@ test("selected Reference context does not change batch targets or edition links"
 
     const candidate = await chat.sendPreparedBatchRequest(preview.consentId);
     assert.deepEqual(candidate.editions.map(({ editionId }) => editionId), ["edition-1", "edition-2"]);
-    assert.equal(candidate.message, "Prepared changes for 2 editions.");
+    assert.equal(candidate.message, "Suggested story updates.");
     const applied = await chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId);
     assert.deepEqual(applied.snapshot.project.references, before.references);
     assert.deepEqual(
@@ -626,7 +628,7 @@ test("one target with a selected Reference uses one atomic batch Apply and Undo"
     };
     const candidate = await chat.sendPreparedBatchRequest(preview.consentId);
     assert.deepEqual(candidate.editions.map(({ editionId }) => editionId), ["edition-1"]);
-    assert.equal(candidate.message, "Prepared changes for 1 edition.");
+    assert.equal(candidate.message, "Suggested story updates.");
     assert.deepEqual(await readFile(setup.projectFile), originalYaml,
       "A one-target Reference response must not change the saved project before Apply.");
 
@@ -850,21 +852,22 @@ test("batch results reject malformed, partial, duplicate, and extra editions as 
     const revised = structuredClone(story);
     revised.cues[0]!.narration = "A revised story.";
     const cases: unknown[] = [
-      { editions: [{ editionId: "edition-1", story: revised }] },
-      { editions: [
+      { message: "Incomplete.", editions: [{ editionId: "edition-1", story: revised }] },
+      { message: "Duplicate.", editions: [
         { editionId: "edition-1", story: revised },
         { editionId: "edition-1", story: revised }
       ] },
-      { editions: [
+      { message: "Extra edition.", editions: [
         { editionId: "edition-1", story: revised },
         { editionId: "edition-2", story: revised },
         { editionId: "edition-3", story: revised }
       ] },
-      { editions: [
+      { message: "Invalid Story.", editions: [
         { editionId: "edition-1", story: revised },
         { editionId: "edition-2", story: {} }
       ] },
       {
+        message: "Valid stories.",
         editions: [
           { editionId: "edition-1", story: revised },
           { editionId: "edition-2", story: revised }
@@ -872,8 +875,22 @@ test("batch results reject malformed, partial, duplicate, and extra editions as 
         extra: true
       },
       {
+        message: "Valid stories.",
         editions: [
           { editionId: "edition-1", story: revised, extra: true },
+          { editionId: "edition-2", story: revised }
+        ]
+      },
+      {
+        editions: [
+          { editionId: "edition-1", story: revised },
+          { editionId: "edition-2", story: revised }
+        ]
+      },
+      {
+        message: "x".repeat(16_001),
+        editions: [
+          { editionId: "edition-1", story: revised },
           { editionId: "edition-2", story: revised }
         ]
       }
@@ -1196,6 +1213,62 @@ test("chat metadata restores stable canvas selection and marks pending requests 
     );
     assert.equal(restored.state.messages[0]?.outcome, "interrupted");
     assert.match(restored.notice, /interrupted/i);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("chat metadata restores an assistant reply at the response limit", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    addSecondEdition(project);
+    const saved = await setup.store.save(project, setup.version);
+    const response = "x".repeat(16_000);
+    const copilot = fakeCopilot();
+    copilot.setBatchResponder(async (prompt) => {
+      const payload = JSON.parse(prompt) as { editions: Array<{ editionId: string; story: Story }> };
+      return {
+        message: response,
+        editions: payload.editions.map(({ editionId, story }) => {
+          const revised = structuredClone(story);
+          revised.cues[0]!.narration += " Updated.";
+          return { editionId, story: revised };
+        })
+      };
+    });
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const candidate = await chat.sendBatchMessage(
+      "Update both stories.", ["edition-1", "edition-2"], "model-1", saved.version
+    );
+    assert.equal(candidate.candidate.message, response);
+
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const metadata = new ChatMetadataStore(userData);
+    const state = metadataState(context.project.id, context.version);
+    state.messages[0]!.outcome = "sent";
+    state.messages[0]!.text = "Update both stories.";
+    state.messages.push({
+      id: "assistant-response",
+      role: "assistant",
+      text: candidate.candidate.message,
+      createdAt: new Date().toISOString(),
+      outcome: "candidate"
+    });
+
+    await metadata.save(context, state);
+    const restored = await new ChatMetadataStore(userData).load(context);
+    assert.equal(restored.state.messages[1]?.text, response);
+    assert.equal(restored.state.messages[1]?.outcome, "candidate");
+
+    const oversizedUserMessage = structuredClone(state);
+    oversizedUserMessage.messages[0]!.text = "x".repeat(12_001);
+    assert.throws(() => metadata.save(context, oversizedUserMessage), /12,000 characters/);
+    const oversizedAssistantReply = structuredClone(state);
+    oversizedAssistantReply.messages[1]!.text = "x".repeat(16_001);
+    assert.throws(() => metadata.save(context, oversizedAssistantReply), /16000/);
   } finally {
     await setup.testDirectory.cleanup();
   }

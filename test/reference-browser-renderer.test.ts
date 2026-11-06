@@ -7,6 +7,13 @@ import type {
   ReferenceBrowserState
 } from "../src/shared/reference-browser.js";
 
+const { readFileSync } = require("node:fs") as typeof import("node:fs");
+const { runInNewContext } = require("node:vm") as typeof import("node:vm");
+const rendererHarnessSource = readFileSync(
+  require.resolve("./native/reference-browser-renderer-harness.cjs"),
+  "utf8"
+).replace(/\r\n/g, "\n");
+
 Object.defineProperty(globalThis, "matchMedia", {
   configurable: true,
   value: () => ({
@@ -63,6 +70,59 @@ function stoppedState(): ReferenceBrowserState {
 
 function mockApi(overrides: Partial<ReferenceBrowserApi>): ReferenceBrowserApi {
   return overrides as ReferenceBrowserApi;
+}
+
+function extractHarnessFunction(name: string, nextName: string): string {
+  const start = rendererHarnessSource.indexOf(`  async function ${name}(`);
+  const end = rendererHarnessSource.indexOf(`\n\n  async function ${nextName}`, start);
+  assert.ok(start >= 0 && end > start);
+  return rendererHarnessSource.slice(start, end).trim();
+}
+
+function createHarnessWaiter(
+  deadlineMs: number,
+  setTimer: (callback: () => void, delay: number) => ReturnType<typeof setTimeout> = setTimeout,
+  clearTimer: (timer: ReturnType<typeof setTimeout>) => void = clearTimeout
+): (check: () => unknown, failureMessage: string) => Promise<unknown> {
+  const declaration = extractHarnessFunction("waitForSelfTest", "readOpenFailureStatus");
+  return new Function(
+    "selfTestStepDeadlineMs",
+    "setTimeout",
+    "clearTimeout",
+    "closing",
+    "selfTest",
+    `${declaration}; return waitForSelfTest;`
+  )(
+    deadlineMs,
+    setTimer,
+    clearTimer,
+    false,
+    { closeHarnessControlRequested: false }
+  ) as (check: () => unknown, failureMessage: string) => Promise<unknown>;
+}
+
+function createHarnessStatusReader(
+  window: unknown,
+  deadlineMs: number
+): () => Promise<Record<string, unknown>> {
+  const waitDeclaration = extractHarnessFunction("waitForSelfTest", "readOpenFailureStatus");
+  const statusDeclaration = extractHarnessFunction("readOpenFailureStatus", "activateRendererControl");
+  return new Function(
+    "selfTestStepDeadlineMs",
+    "setTimeout",
+    "clearTimeout",
+    "closing",
+    "selfTest",
+    "window",
+    `${waitDeclaration}; ${statusDeclaration}; return readOpenFailureStatus;`
+  )(
+    deadlineMs,
+    setTimeout,
+    clearTimeout,
+    false,
+    { closeHarnessControlRequested: false },
+    window
+  ) as () => Promise<Record<string, unknown>>;
 }
 
 function pngHeader(width: number, height: number): Uint8Array {
@@ -307,4 +367,220 @@ test("capture object URLs are released when the image is replaced or cleared", (
   renderer.revokeCaptureObjectUrl("blob:old-capture", (url) => revoked.push(url));
   renderer.revokeCaptureObjectUrl(null, (url) => revoked.push(url));
   assert.deepEqual(revoked, ["blob:old-capture"]);
+});
+
+test("renderer harness times out a stalled self-test predicate and clears its timer", async () => {
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  let clearedTimers = 0;
+  const trackedSetTimeout = (callback: () => void, delay: number) => {
+    let timer: ReturnType<typeof setTimeout>;
+    timer = setTimeout(() => {
+      timers.delete(timer);
+      callback();
+    }, delay);
+    timers.add(timer);
+    return timer;
+  };
+  const trackedClearTimeout = (timer: ReturnType<typeof setTimeout>) => {
+    clearedTimers++;
+    timers.delete(timer);
+    clearTimeout(timer);
+  };
+  const waitForSelfTest = createHarnessWaiter(20, trackedSetTimeout, trackedClearTimeout);
+  const startedAt = Date.now();
+  await assert.rejects(
+    waitForSelfTest(() => new Promise<never>(() => undefined), "stalled predicate"),
+    /stalled predicate/
+  );
+  assert.ok(Date.now() - startedAt < 500);
+  assert.equal(clearedTimers, 1);
+  assert.equal(timers.size, 0);
+});
+
+test("renderer control sends Space only for a visible, enabled, focused button", async () => {
+  let activeElement: unknown;
+  let buttonPresent = true;
+  let visibilityState = "hidden";
+  const rendererStatus = { textContent: "Fixture bridge status" };
+  class FixtureButton {
+    disabled = false;
+    focus() {
+      activeElement = this;
+    }
+  }
+  const button = new FixtureButton();
+  const document = {
+    get visibilityState() {
+      return visibilityState;
+    },
+    get activeElement() {
+      return activeElement;
+    },
+    getElementById(id: string) {
+      if (id === "browser-control-status") return rendererStatus;
+      return buttonPresent && id === "open-browser" ? button : null;
+    }
+  };
+  const inputEvents: unknown[] = [];
+  const fakeWindow = {
+    isDestroyed: () => false,
+    focus() {},
+    webContents: {
+      focus() {},
+      executeJavaScript(expression: string) {
+        const result = runInNewContext(expression, {
+          document,
+          HTMLButtonElement: FixtureButton
+        });
+        return Promise.resolve(JSON.parse(JSON.stringify(result)));
+      },
+      sendInputEvent(event: unknown) {
+        inputEvents.push(event);
+      }
+    }
+  };
+  const selfTest = { closeHarnessControlRequested: false, controlsActivated: [] as string[] };
+  const declaration = extractHarnessFunction("activateRendererControl", "waitForState");
+  const activateRendererControl = new Function(
+    "window",
+    "selfTest",
+    "waitForSelfTest",
+    `${declaration}; return activateRendererControl;`
+  )(fakeWindow, selfTest, createHarnessWaiter(30)) as (buttonId: string) => Promise<void>;
+  let focusDiagnostic: unknown;
+
+  assert.equal(button.disabled, false);
+  await assert.rejects(
+    activateRendererControl("open-browser"),
+    (error: unknown) => {
+      focusDiagnostic = (error as { selfTestDiagnostic?: unknown }).selfTestDiagnostic;
+      return error instanceof Error && /not ready for keyboard activation/.test(error.message);
+    }
+  );
+  const hiddenDiagnostic = focusDiagnostic as {
+    lastCheckStatus: string;
+    lastCompletedCheck: Record<string, unknown> | null;
+  };
+  assert.ok(["false", "hung"].includes(hiddenDiagnostic.lastCheckStatus));
+  assert.deepEqual(hiddenDiagnostic.lastCompletedCheck, {
+    ready: false,
+    reason: "visibilitystate",
+    visibilityState: "hidden",
+    rendererStatus: "Fixture bridge status"
+  });
+  assert.deepEqual(inputEvents, []);
+  assert.deepEqual(selfTest.controlsActivated, []);
+
+  buttonPresent = false;
+  await assert.rejects(
+    activateRendererControl("open-browser"),
+    (error: unknown) => {
+      focusDiagnostic = (error as { selfTestDiagnostic?: unknown }).selfTestDiagnostic;
+      return error instanceof Error && /not ready for keyboard activation/.test(error.message);
+    }
+  );
+  const missingDiagnostic = focusDiagnostic as {
+    lastCheckStatus: string;
+    lastCompletedCheck: Record<string, unknown> | null;
+  };
+  assert.ok(["false", "hung"].includes(missingDiagnostic.lastCheckStatus));
+  assert.deepEqual(missingDiagnostic.lastCompletedCheck, {
+    ready: false,
+    reason: "missing",
+    rendererStatus: "Fixture bridge status"
+  });
+  assert.deepEqual(inputEvents, []);
+  assert.deepEqual(selfTest.controlsActivated, []);
+
+  buttonPresent = true;
+  visibilityState = "visible";
+  await activateRendererControl("open-browser");
+  assert.equal(activeElement, button);
+  assert.deepEqual(inputEvents, [
+    { type: "keyDown", keyCode: "Space" },
+    { type: "keyUp", keyCode: "Space" }
+  ]);
+  assert.deepEqual(selfTest.controlsActivated, ["open-browser"]);
+});
+
+test("renderer status diagnostic reads local state and bounds a stalled read", async () => {
+  const operationStatus = { textContent: "Opening browser", hidden: false };
+  const controlStatus = { textContent: "Fixture controls ready" };
+  const openButton = { disabled: false };
+  const appRoot = { getAttribute: (name: string) => name === "aria-busy" ? "true" : null };
+  const document = {
+    documentElement: { getAttribute: () => null },
+    getElementById(id: string) {
+      return ({
+        app: appRoot,
+        "browser-operation-status": operationStatus,
+        "browser-control-status": controlStatus,
+        "open-browser": openButton
+      } as Record<string, unknown>)[id] ?? null;
+    }
+  };
+  const reader = createHarnessStatusReader({
+    isDestroyed: () => false,
+    webContents: {
+      executeJavaScript(expression: string) {
+        const result = runInNewContext(expression, { document });
+        return Promise.resolve(JSON.parse(JSON.stringify(result)));
+      }
+    }
+  }, 30);
+
+  assert.deepEqual(await reader(), {
+    status: "available",
+    operationStatusText: "Opening browser",
+    operationStatusHidden: false,
+    controlStatusText: "Fixture controls ready",
+    rootAriaBusy: "true",
+    openButtonDisabled: false
+  });
+
+  let readCount = 0;
+  const stalledReader = createHarnessStatusReader({
+    isDestroyed: () => false,
+    webContents: {
+      executeJavaScript() {
+        readCount++;
+        return new Promise<never>(() => undefined);
+      }
+    }
+  }, 20);
+  const startedAt = Date.now();
+  const stalledResult = await stalledReader();
+  assert.ok(Date.now() - startedAt < 500);
+  assert.equal(readCount, 1);
+  assert.deepEqual(stalledResult, {
+    status: "unavailable",
+    error: "The renderer status diagnostic did not complete.",
+    waitDiagnostic: {
+      lastCheckStatus: "hung",
+      lastCompletedCheck: null
+    }
+  });
+});
+
+test("renderer harness sends an early window close request to cleanup", () => {
+  const start = rendererHarnessSource.indexOf('    window.on("close", (event) => {');
+  const bodyStart = rendererHarnessSource.indexOf("{", start) + 1;
+  const end = rendererHarnessSource.indexOf("\n    });", bodyStart);
+  assert.ok(start >= 0 && bodyStart > start && end > bodyStart);
+  const body = rendererHarnessSource.slice(bodyStart, end);
+  let finishCalls = 0;
+  let closePrevented = false;
+  const selfTest = { closeHarnessControlRequested: false, windowCloseStarted: false };
+  const createHandler = new Function(
+    "selfTest",
+    "finish",
+    `let closing = false; let phase = "renderer-ready"; return (event) => {${body}\n};`
+  );
+  const handler = createHandler(selfTest, () => { finishCalls++; }) as (
+    event: { preventDefault(): void }
+  ) => void;
+  handler({ preventDefault: () => { closePrevented = true; } });
+  assert.equal(closePrevented, true);
+  assert.equal(selfTest.windowCloseStarted, true);
+  assert.equal(finishCalls, 1);
 });

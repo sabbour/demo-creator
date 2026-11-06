@@ -38,11 +38,20 @@ async function fixture() {
   });
   let sessionOptions: SessionConfig | undefined;
   const client: DraftClient = {
-    start: async () => {}, stop: async () => [], getAuthStatus: async () => ({ isAuthenticated: true, authType: "user" }),
+    start: async () => {}, stop: async () => [], getAuthStatus: async () => ({
+      isAuthenticated: true, authType: "user", host: "https://github.com", login: "resource-test"
+    }),
     listModels: async () => [visionModel],
     createSession: async (config) => {
       sessionOptions = config;
       return {
+        getActiveAccount: async () => ({
+          kind: "activeAccount",
+          account: {
+            kind: "github", active: true, selectionId: "resource-selection",
+            host: "https://github.com", login: "resource-test"
+          }
+        }),
         sendAndWait: async (prompt) => { calls.push({ prompt, blobs: [] }); return respond(prompt); },
         sendWithAttachments: async (prompt, _schema, blobs) => {
           calls.push({ prompt, blobs: structuredClone(blobs) }); return respond(prompt);
@@ -276,7 +285,8 @@ test("text content selection reaches chat while DOCX on unverified models cannot
       undefined, [{ referenceId: batch.references[0]!.id, representation: { type: "resource" } }]);
     assert.deepEqual(JSON.parse(preview.prompt).references[0].representation, { type: "text", content: "Exact selected text" });
     f.client.listModels = async () => [{ ...visionModel, id: "unverified-model" }];
-    await f.copilot.check();
+    await f.copilot.stop();
+    assert.equal((await f.copilot.retryCheck()).ready, true);
     await assert.rejects(chat.prepareBatchRequest("Use Word content", [project.editions[0]!.id], "unverified-model", saved.version,
       undefined, [{ referenceId: batch.references[1]!.id, representation: { type: "resource" } }]), /DOCX content-aware Send is blocked/);
     assert.equal(f.calls.length, 0);
@@ -300,7 +310,7 @@ test("native DOCX chat sends exact opaque blobs only on the verified available m
     const document = batch.references[0]!;
     f.respond(async (prompt) => {
       const request = JSON.parse(prompt) as { editions: Array<{ editionId: string; story: { cues: Array<Record<string, unknown>> } }> };
-      return { editions: request.editions.map((item) => ({
+      return { message: "I used the selected DOCX.", editions: request.editions.map((item) => ({
         editionId: item.editionId,
         story: { cues: item.story.cues.map((cue) => ({ ...cue, narration: "Synthetic document answer",
           componentRef: cue.componentRef ?? null,
@@ -414,7 +424,7 @@ test("image chat uses exact blobs, exposes their digest, and refuses changed byt
     const saved = await f.store.save(project, f.snapshot.version);
     f.respond(async (prompt) => {
       const request = JSON.parse(prompt) as { editions: Array<{ editionId: string; story: { cues: Array<Record<string, unknown>> } }> };
-      return { editions: request.editions.map((item) => ({
+      return { message: "I used the selected image.", editions: request.editions.map((item) => ({
         editionId: item.editionId,
         story: { cues: item.story.cues.map((cue) => ({ ...cue, narration: "Changed from exact image content.",
           componentRef: cue.componentRef ?? null,
@@ -458,7 +468,7 @@ test("annotated chat blocks unreviewed content, sends only reviewed PNG bytes, a
     saved = await f.store.save(project, saved.version);
     f.respond(async (prompt) => {
       const request = JSON.parse(prompt) as { editions: Array<{ editionId: string; story: { cues: Array<Record<string, unknown>> } }> };
-      return { editions: request.editions.map((item) => ({
+      return { message: "I used the reviewed image.", editions: request.editions.map((item) => ({
         editionId: item.editionId, story: { cues: item.story.cues.map((cue) => ({ ...cue, narration: "Changed from the reviewed image.",
           componentRef: cue.componentRef ?? null,
           actions: (cue.actions as Array<Record<string, unknown>>).map((action) => ({ ...action, target: action.target ?? null })) })) }
@@ -486,23 +496,32 @@ test("annotated chat blocks unreviewed content, sends only reviewed PNG bytes, a
   } finally { await f.copilot.stop(); await f.directory.cleanup(); }
 });
 
-test("image limits, unverified models, and missing byte transport block without sending or switching", async () => {
+test("reported image limits and missing byte transport block without sending or switching", async () => {
   const f = await fixture();
   try {
     const blob: ResourceBlob = { type: "blob", data: png.toString("base64"), mimeType: "image/png" };
-    assert.throws(() => f.copilot.assertImageAttachments(visionModel.id, [blob, blob, blob]), /no verified compatible image limits/);
-    assert.throws(() => f.copilot.assertImageAttachments(visionModel.id, [{ ...blob, mimeType: "video/mp4" }]), /no verified compatible/);
+    assert.throws(() => f.copilot.assertImageAttachments(visionModel.id, [blob, blob, blob]), /maximum of 2 images/);
+    assert.throws(() => f.copilot.assertImageAttachments(visionModel.id, [{ ...blob, mimeType: "video/mp4" }]),
+      /does not report support for this image format/);
     assert.equal(f.copilot.getModelChoice(visionModel.id)?.vision?.maxPromptImageSize, 10000,
       "Keep the SDK-reported size value without inventing a byte unit or local size budget.");
-    f.client.createSession = async () => ({ sendAndWait: async () => { throw new Error("Must not send without attachments"); }, disconnect: async () => {} });
+    f.client.createSession = async () => ({
+      getActiveAccount: async () => ({
+        kind: "activeAccount",
+        account: {
+          kind: "github", active: true, selectionId: "resource-selection",
+          host: "https://github.com", login: "resource-test"
+        }
+      }),
+      sendAndWait: async () => { throw new Error("Must not send without attachments"); },
+      disconnect: async () => {}
+    });
     const batch = await f.service.acquire(f.snapshot.version, [{ type: "image", bytes: png }]);
     const missing = await f.service.enrich(batch.batchId, visionModel.id, f.snapshot.version);
     assert.deepEqual(missing.fields, []);
     assert.match(missing.notice, /no verified attachment route/);
     assert.equal(f.calls.length, 0);
-    f.client.listModels = async () => [{ ...visionModel, id: "unverified-model" }];
-    await f.copilot.check();
-    assert.throws(() => f.copilot.assertImageAttachments("unverified-model", [blob]), /no verified compatible/);
+    assert.throws(() => f.copilot.assertImageAttachments("unverified-model", [blob]), /currently available model/);
     assert.equal(f.calls.length, 0);
   } finally { await f.copilot.stop(); await f.directory.cleanup(); }
 });

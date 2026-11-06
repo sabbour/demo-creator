@@ -122,6 +122,21 @@ interface RecentProjectsStorePort {
   remove(projectFilePath: string): Promise<RecentProjectsResult>;
 }
 
+export interface ProjectCreationAttempt {
+  creationId: string;
+  recoveryDirectory?: string;
+}
+
+export class ProjectCreationOutcomeError extends Error {
+  constructor(
+    readonly recoveryDirectory: string,
+    cause: unknown
+  ) {
+    super("Project creation needs recovery. Its files were preserved. Retry this attempt to check its selected folder.", { cause });
+    this.name = "ProjectCreationOutcomeError";
+  }
+}
+
 export class ProjectLifecycleStore {
   private readonly registryPath: string;
   private readonly trashItem: ((directoryPath: string) => Promise<void>) | undefined;
@@ -157,7 +172,11 @@ export class ProjectLifecycleStore {
     this.renameOwnershipFile = options.renameOwnershipFile ?? rename;
   }
 
-  async createDedicated(parentDirectory: string, value: unknown): Promise<{
+  async createDedicated(
+    parentDirectory: string,
+    value: unknown,
+    attempt?: ProjectCreationAttempt
+  ): Promise<{
     snapshot: ProjectSnapshot;
     projectFilePath: string;
     warnings: string[];
@@ -165,12 +184,47 @@ export class ProjectLifecycleStore {
   }> {
     const project = validateProject(value);
     const parent = await inspectPathComponents(parentDirectory, "directory");
-    const directoryPath = path.join(parent.path, `${folderName(project.name)}-${randomUUID()}`);
+    const creationId = attempt?.creationId ?? randomUUID();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(creationId)) {
+      throw new Error("The project creation attempt is invalid.");
+    }
+    const directoryPath = path.join(parent.path, `${folderName(project.name)}-${creationId}`);
+    if (attempt?.recoveryDirectory &&
+        !samePath(path.resolve(attempt.recoveryDirectory), path.resolve(directoryPath))) {
+      throw new Error("The recovery folder does not match this project creation attempt.");
+    }
     this.assertSafeTarget(directoryPath);
     await assertPathIdentities(parent.components);
-    await mkdir(directoryPath, { recursive: false });
 
-    const created = await this.projectStore.create(directoryPath, project, 2);
+    if (attempt?.recoveryDirectory) {
+      try {
+        const info = await lstat(directoryPath);
+        if (info.isSymbolicLink() || !info.isDirectory()) {
+          throw new Error("The project recovery folder is not a regular folder.");
+        }
+      } catch (error) {
+        if (errorCode(error) !== "ENOENT") throw error;
+        await mkdir(directoryPath, { recursive: false });
+      }
+    } else {
+      await mkdir(directoryPath, { recursive: false });
+    }
+
+    let created: { snapshot: ProjectSnapshot; warnings: string[] };
+    try {
+      created = await this.projectStore.create(directoryPath, project, 2);
+    } catch (error) {
+      if (!attempt) throw error;
+      try {
+        const layout = await readProjectLayout(directoryPath);
+        if (!sameCreatedProject(layout.project, project)) {
+          throw new Error("The project in the recovery folder does not match this attempt.");
+        }
+        created = { snapshot: await this.projectStore.open(path.join(directoryPath, "demo.yaml")), warnings: [] };
+      } catch {
+        throw new ProjectCreationOutcomeError(directoryPath, error);
+      }
+    }
     const projectFilePath = path.join(await realpath(directoryPath), "demo.yaml");
     const warnings = [...created.warnings];
     let ownershipRegistered = false;
@@ -1114,6 +1168,23 @@ function folderName(name: string): string {
     .replace(/[. ]+$/g, "")
     .slice(0, 80);
   return safe || "Project";
+}
+
+function sameCreatedProject(actual: DemoProject, requested: DemoProject): boolean {
+  const { editions: requestedEditions, ...requestedMetadata } = requested;
+  const { editions: actualEditions, ...actualMetadata } = actual;
+  const { defaultEditionId: actualDefaultId, ...actualBase } = actualMetadata;
+  const { defaultEditionId: requestedDefaultId, ...requestedBase } = requestedMetadata;
+  if (JSON.stringify(actualBase) !== JSON.stringify(requestedBase) ||
+      (requestedDefaultId !== undefined && actualDefaultId !== requestedDefaultId)) return false;
+  if (requestedEditions.length) return JSON.stringify(actualEditions) === JSON.stringify(requestedEditions);
+  if (actualEditions.length !== 1) return false;
+  const edition = actualEditions[0]!;
+  return edition.name === "Default" &&
+    edition.reviewState === "draft" &&
+    edition.referenceIds.length === 0 &&
+    edition.story.cues.length === 0 &&
+    actualDefaultId === edition.id;
 }
 
 function normalizePath(filePath: string): string {

@@ -260,6 +260,39 @@ cache, review, cancellation, and model payload. These changes remain
 **Proposed**. The prior unfetched-URL rule is replaced only if this amendment
 is approved; no implementation or acceptance claim follows from this ADR.
 
+### Proposed Copilot-reported image capability amendment
+
+On 2026-11-06, the author selected: "Use only Copilot-reported limits; let
+Copilot reject larger requests". The implementation amendment is
+**Proposed** and its acceptance is **Planned**. It does not change the accepted
+video decision or the separate native DOCX contract.
+
+Replace the image model-ID allowlist with the explicitly selected, currently
+available model's account-bound SDK metadata. Require
+`ModelInfo.capabilities.supports.vision === true`. False or unknown vision
+support blocks image Send. Missing optional image limits mean **Not
+reported**, not unsupported; malformed vision or image-limit metadata fails
+closed. Apply validated reported constraints without app-specific outbound
+image-count or byte ceilings. A prior comprehension check for one model does
+not establish another model's eligibility or limits.
+
+SDK 1.0.28 `dist\types.d.ts` gives `max_prompt_image_size` no unit. Retain the
+valid raw value as evidence, not an invented byte ceiling. Only pinned SDK
+source can establish an enforceable unit and scope; direct provider API
+limits do not establish Copilot transport limits.
+
+Keep existing trust, local validation, reviewed bytes, MIME, provenance,
+consent, and IPC and memory-safety checks. Recheck eligibility and bound bytes
+before dispatch. Copilot enforces unreported request limits; a rejection
+preserves author work without an automatic model switch or retry.
+
+The image row and amendment in
+[PIPE-RESOURCE-10](../../specs/demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed)
+own the exact metadata validation, unknown-unit presentation, failure
+behavior, and Planned offline acceptance cases. `PIPE-RESOURCE-6` preserves
+local validation without artificial model ceilings. This amendment records no
+successful Sonnet image request or new permission for live verification.
+
 ## Consequences
 
 - Paste/drop/picker inputs can share one library and file-validation boundary.

@@ -409,6 +409,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0012](./decisions/0012-local-composer-dictation.md) | Transcribe composer dictation through a main-owned local process | Proposed; no installed engine/model or speech acceptance evidence |
 | [ADR 0013](./decisions/0013-project-version-history-and-github-publishing.md) | Give each project explicit local Git history | Proposed; local checkpoints and GitHub publishing remain unimplemented and require separate approval |
 | [ADR 0014](./decisions/0014-authenticated-reference-capture.md) | Capture authenticated references through a WebView2 host in Electron | Accepted 2026-11-05 for the Windows native host boundary and fixture-only first implementation slice, using the documented SSO API for later connections; full authenticated capture remains Proposed; native acceptance, real-site/Send, and package/release gates remain open; Edge app mode remains a fallback proposal |
+| [ADR 0015](./decisions/0015-windows-video-tool-path-boundary.md) | Validate local video-tool paths and the fixed WinGet alias with an independent Windows-only Node-API helper | Proposed; native implementation, package checks and acceptance remain Planned |
 
 ## 10. Quality Requirements
 

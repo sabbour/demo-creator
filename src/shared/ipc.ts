@@ -1,4 +1,4 @@
-import type { DemoProject, DemoReference, Story } from "./model.js";
+import type { ActionKind, DemoProject, DemoReference, Story } from "./model.js";
 import type { DraftComparison } from "./drafts.js";
 import type {
   ChatApplyResult,
@@ -14,10 +14,22 @@ import type {
 import type { ProjectLifecycleApi } from "./project-ipc.js";
 import type { ProjectAutosaveApi } from "./autosave.js";
 import type { ResourceBatch, ResourceEnrichment, ResourceTransfer } from "./resources.js";
-import type { VideoToolsStatus } from "./video-tools.js";
+import type { AutomaticVideoToolsChoice, VideoToolsDiscovery, VideoToolsStatus } from "./video-tools.js";
 import type { ChatStreamEvent } from "./chat-stream.js";
+import type {
+  SdkCanvasNavigationHandler,
+  SdkCanvasStatus,
+  SdkSessionEventFact
+} from "./sdk-canvas.js";
 import type { AuthenticatedReferenceReadResult, ImageAnnotationBinding, ResourcePreview } from "./reference-preview.js";
 import type { ImageAnnotationMark, ImageAnnotationSnapshot, StagedImageAnnotations } from "./image-annotations.js";
+import type { VoiceDictationApi, VoiceSetupStatus } from "./voice.js";
+import type {
+  WelcomeChatLoad,
+  WelcomeChatRequestStarted,
+  WelcomeChatSendResult,
+  WelcomeChatState
+} from "./welcome-chat.js";
 
 export const chatBatchIpcChannels = {
   send: "chat:batch-send-message",
@@ -27,9 +39,29 @@ export const chatBatchIpcChannels = {
   undo: "chat:batch-undo"
 } as const;
 
+export const reviewScriptClipboardChannel = "review-script:copy" as const;
+
+export interface ReviewScriptPayload {
+  projectName: string;
+  editionName: string;
+  cues: Array<{
+    narration: string;
+    actions: Array<{
+      kind: ActionKind;
+      summary: string;
+      target?: string;
+    }>;
+  }>;
+}
+
+export interface ReviewScriptClipboardResult {
+  kind: "formatted" | "plain";
+}
+
 export interface ProjectSnapshot {
   project: DemoProject;
   version: string;
+  layoutVersion?: 1 | 2;
 }
 
 export interface OpenProjectResponse {
@@ -53,6 +85,12 @@ export interface SaveResponse {
   warnings: string[];
 }
 
+export interface CreateProjectResult {
+  snapshot: ProjectSnapshot;
+  projectFilePath: string;
+  warnings: string[];
+}
+
 export interface ModelChoice {
   id: string;
   name: string;
@@ -61,20 +99,72 @@ export interface ModelChoice {
   supportedReasoningEfforts: string[];
   defaultReasoningEffort?: string;
   maxContextWindowTokens?: number;
-  vision?: { mediaTypes: string[]; maxImages: number; maxPromptImageSize: number };
+  vision?: {
+    support: "supported" | "unsupported" | "unknown" | "malformed";
+    mediaTypes?: string[];
+    maxImages?: number;
+    maxPromptImageSize?: number;
+    limitsMalformed: boolean;
+  };
 }
 
+export interface CopilotAccountIdentity {
+  host?: string;
+  login?: string;
+}
+
+export type CopilotCheckState =
+  | "unchecked"
+  | "checking"
+  | "ready"
+  | "signed-out"
+  | "unsupported-auth"
+  | "no-models"
+  | "runtime-unavailable"
+  | "failed"
+  | "timeout";
+
 export interface CopilotStatus {
+  state: CopilotCheckState;
   ready: boolean;
   message: string;
   models: ModelChoice[];
+  account?: CopilotAccountIdentity;
+}
+
+export interface CopilotQuotaBucket {
+  name: string;
+  unlimited: boolean | null;
+  entitlementRequests: number | null;
+  usedRequests: number | null;
+  remainingPercentage: number | null;
+  overage: number | null;
+  usageAllowedWithExhaustedQuota: boolean | null;
+  overageAllowedWithExhaustedQuota: boolean | null;
+  resetDate?: string;
+}
+
+export type CopilotUsageSource = "account-quota" | "cache" | "none";
+
+export interface CopilotUsageSnapshot {
+  state: "unknown" | "checking" | "available" | "stale" | "unavailable";
+  message: string;
+  buckets: CopilotQuotaBucket[];
+  generation: number;
+  accountEpoch: number;
+  source: CopilotUsageSource;
+  account?: CopilotAccountIdentity;
+  checkedAt?: string;
+  ring?: { name: string; usedPercentage: number };
 }
 
 export interface WindowState {
   maximized: boolean;
 }
 
-export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi {
+export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, VoiceDictationApi {
+  getLocalVoiceSetupStatus(): Promise<VoiceSetupStatus>;
+  copyReviewScript(payload: ReviewScriptPayload): Promise<ReviewScriptClipboardResult>;
   getResourcePreview(referenceId: string, expectedVersion: string): Promise<ResourcePreview>;
   refreshResourceLink(referenceId: string, expectedVersion: string, allowHttp?: boolean): Promise<DemoReference>;
   readAuthenticatedReference(referenceId: string): Promise<AuthenticatedReferenceReadResult>;
@@ -83,20 +173,47 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi {
   reviewImageAnnotations(referenceId: string, expectedVersion: string, revisionId: string, renderedSha256: string): Promise<ImageAnnotationBinding>;
   openExternalLink(url: string): Promise<void>;
   onChatStream(listener: (event: ChatStreamEvent) => void): () => void;
+  openChatEditionCanvas(requestId: string, projectVersion: string, instanceId: string): Promise<void>;
+  closeChatEditionCanvas(instanceId: string): Promise<void>;
+  selectChatEditionCanvasItem(
+    instanceId: string,
+    projectVersion: string,
+    editionId: string,
+    cueId: string,
+    actionId?: string
+  ): Promise<unknown>;
+  onSdkCanvasNavigation(listener: SdkCanvasNavigationHandler): () => void;
+  onSdkCanvasStatus(listener: (status: SdkCanvasStatus) => void): () => void;
+  onSdkSessionEvent(listener: (fact: SdkSessionEventFact) => void): () => void;
   getVideoToolsStatus(): Promise<VideoToolsStatus>;
-  detectVideoTools(): Promise<string[]>;
+  detectVideoTools(): Promise<VideoToolsDiscovery>;
   selectVideoTools(executable: string): Promise<VideoToolsStatus>;
+  recheckVideoTools(): Promise<VideoToolsStatus>;
+  useAutomaticVideoTools(choice: AutomaticVideoToolsChoice): Promise<VideoToolsStatus>;
   browseVideoTools(): Promise<string | null>;
   openVideoToolsDownloadGuide(): Promise<VideoToolsStatus>;
   acquireResources(expectedVersion: string, transfer?: ResourceTransfer, source?: "files" | "paste"): Promise<ResourceBatch>;
   droppedFilePaths(files: File[]): string[];
   enrichResources(batchId: string, modelId: string, expectedVersion: string, retry?: boolean): Promise<ResourceEnrichment>;
   cancelResourceEnrichment(): Promise<void>;
-  createProject(project: DemoProject): Promise<{
-    snapshot: ProjectSnapshot;
-    projectFilePath: string;
-    warnings: string[];
-  } | null>;
+  createProject(project: DemoProject): Promise<CreateProjectResult | null>;
+  loadWelcomeChat(): Promise<WelcomeChatLoad>;
+  saveWelcomeChat(contextId: string, state: WelcomeChatState): Promise<WelcomeChatState>;
+  sendWelcomeChat(
+    contextId: string,
+    message: string,
+    modelId: string,
+    reasoningEffort?: string
+  ): Promise<WelcomeChatSendResult>;
+  onWelcomeChatRequestStarted(listener: (request: WelcomeChatRequestStarted) => void): () => void;
+  cancelWelcomeChat(contextId: string, requestId: string): Promise<void>;
+  discardWelcomeProposal(contextId: string, creationIntentId: string): Promise<void>;
+  createWelcomeProject(
+    contextId: string,
+    creationIntentId: string,
+    name: string,
+    description: string
+  ): Promise<CreateProjectResult | null>;
   openProject(): Promise<OpenProjectResponse | null>;
   openRecentProject(projectFilePath: string): Promise<OpenProjectResponse>;
   getRecentProjects(): Promise<RecentProjectsResult>;
@@ -115,6 +232,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi {
   previewReference(referenceId: string): Promise<{ mimeType: string; dataUrl: string }>;
   openReference(referenceId: string): Promise<void>;
   checkCopilot(): Promise<CopilotStatus>;
+  retryCopilotCheck(): Promise<CopilotStatus>;
+  getCopilotUsage(refresh: boolean): Promise<CopilotUsageSnapshot>;
   generateDraft(modelId: string): Promise<Story>;
   generateDescriptionDraft(editionId: string, modelId: string, expectedVersion: string): Promise<ChatSendResult>;
   loadChatState(): Promise<{ state: ChatUiState; notice: string }>;

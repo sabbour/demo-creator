@@ -1,6 +1,6 @@
 import path from "node:path";
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent, MessageBoxOptions } from "electron";
-import type { OpenProjectResponse } from "../shared/ipc.js";
+import type { OpenProjectResponse, ProjectSnapshot } from "../shared/ipc.js";
 import {
   projectIpcChannels,
   type ProjectMigrationResult
@@ -33,6 +33,66 @@ export interface ProjectLifecycleIpcOptions {
   flushPendingProject?: () => Promise<unknown>;
 }
 
+export interface ProjectCreationAttempt {
+  creationId: string;
+  recoveryDirectory?: string;
+  isCurrent(): boolean;
+}
+
+export async function createProjectWithLifecycle(
+  options: ProjectLifecycleIpcOptions,
+  event: IpcMainInvokeEvent,
+  value: unknown,
+  attempt?: ProjectCreationAttempt
+): Promise<{
+  snapshot: ProjectSnapshot;
+  projectFilePath: string;
+  warnings: string[];
+} | null> {
+  const window = options.requireTrustedWindow(event);
+  assertProjectIdle(options, "Wait for the current operation to finish.");
+  if (attempt && !attempt.isCurrent()) {
+    throw new Error("The Welcome project request is no longer current.");
+  }
+  const parentDirectory = attempt?.recoveryDirectory
+    ? path.dirname(attempt.recoveryDirectory)
+    : await options.pickProjectParent(window);
+  if (!parentDirectory) return null;
+  if (attempt && !attempt.isCurrent()) {
+    throw new Error("The Welcome project request is no longer current.");
+  }
+  assertProjectIdle(options, "Wait for the current operation to finish.");
+  await options.flushPendingProject?.();
+  if (attempt && !attempt.isCurrent()) {
+    throw new Error("The Welcome project request is no longer current.");
+  }
+  const created = await options.projectStore.withProjectWriteLock(
+    () => options.withCurrentProjectSettingsLock(async () => {
+      assertProjectIdle(options, "Wait for the current operation to finish.");
+      if (attempt && !attempt.isCurrent()) {
+        throw new Error("The Welcome project request is no longer current.");
+      }
+      return options.lifecycle.createDedicated(parentDirectory, value, attempt ? {
+        creationId: attempt.creationId,
+        ...(attempt.recoveryDirectory ? { recoveryDirectory: attempt.recoveryDirectory } : {})
+      } : undefined);
+    })
+  );
+  options.clearProjectTransient();
+  const catalog = await options.recentProjects.remember(
+    created.snapshot.project.name,
+    created.projectFilePath
+  );
+  return {
+    snapshot: created.snapshot,
+    projectFilePath: created.projectFilePath,
+    warnings: [
+      ...created.warnings,
+      ...(catalog.error ? ["The project was created, but the recent projects list was not saved."] : [])
+    ]
+  };
+}
+
 export function registerProjectLifecycleIpcHandlers(options: ProjectLifecycleIpcOptions): void {
   const deleteConfirmations = new Map<string, Confirmation<{
     confirmationId: string;
@@ -51,35 +111,8 @@ export function registerProjectLifecycleIpcHandlers(options: ProjectLifecycleIpc
   }>>();
   const migratedProjects = new Map<string, { projectFilePath: string; expiresAt: number }>();
 
-  options.ipcMain.handle(projectIpcChannels.projectCreate, async (event, value: unknown) => {
-    const window = options.requireTrustedWindow(event);
-    assertProjectIdle(options, "Wait for the current operation to finish.");
-    const parentDirectory = await options.pickProjectParent(window);
-    if (!parentDirectory) {
-      return null;
-    }
-    assertProjectIdle(options, "Wait for the current operation to finish.");
-    await options.flushPendingProject?.();
-    const created = await options.projectStore.withProjectWriteLock(
-      () => options.withCurrentProjectSettingsLock(async () => {
-        assertProjectIdle(options, "Wait for the current operation to finish.");
-        return options.lifecycle.createDedicated(parentDirectory, value);
-      })
-    );
-    options.clearProjectTransient();
-    const catalog = await options.recentProjects.remember(
-      created.snapshot.project.name,
-      created.projectFilePath
-    );
-    return {
-      snapshot: created.snapshot,
-      projectFilePath: created.projectFilePath,
-      warnings: [
-        ...created.warnings,
-        ...(catalog.error ? ["The project was created, but the recent projects list was not saved."] : [])
-      ]
-    };
-  });
+  options.ipcMain.handle(projectIpcChannels.projectCreate, (event, value: unknown) =>
+    createProjectWithLifecycle(options, event, value));
 
   options.ipcMain.handle(projectIpcChannels.projectSettingsLoad, async (event, value: unknown) => {
     options.requireTrustedWindow(event);

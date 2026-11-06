@@ -25,152 +25,111 @@ constexpr size_t kMaxFixtureBytes = 256 * 1024;
 constexpr size_t kMaxCaptureBytes = 8 * 1024 * 1024;
 const wchar_t kHostClass[] = L"DemoCreatorReferenceBrowserHost";
 
-struct InputGateRegistration {
-  HWND hostWindow;
-  bool manualInputEnabled;
-};
-
-HHOOK g_inputGateHook = nullptr;
-DWORD g_inputGateThread = 0;
-std::vector<InputGateRegistration> g_inputGates;
-
 std::string ToUtf8(LPCWSTR value);
 
-bool IsKeyboardOrPointerInput(UINT message) {
-  if ((message >= WM_KEYFIRST && message <= WM_KEYLAST) ||
-      (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) ||
-      (message >= WM_NCMOUSEMOVE && message <= WM_NCMBUTTONDBLCLK) ||
-      (message >= WM_POINTERUPDATE && message <= WM_POINTERLEAVE) ||
-      (message >= WM_NCPOINTERUPDATE && message <= WM_NCPOINTERUP)) {
-    return true;
+struct InputWindowThread {
+  HWND window;
+  DWORD threadId;
+};
+
+struct InputWindowList {
+  std::vector<InputWindowThread> windows;
+  bool valid = true;
+};
+
+BOOL CALLBACK CollectInputWindow(HWND window, LPARAM parameter) {
+  auto* list = reinterpret_cast<InputWindowList*>(parameter);
+  const DWORD threadId = GetWindowThreadProcessId(window, nullptr);
+  if (!IsWindow(window) || threadId == 0) {
+    list->valid = false;
+    return FALSE;
   }
-  switch (message) {
-    case WM_INPUT:
-    case WM_INPUT_DEVICE_CHANGE:
-    case WM_TOUCH:
-    case WM_GESTURE:
-    case WM_GESTURENOTIFY:
-    case WM_APPCOMMAND:
-    case WM_CONTEXTMENU:
-    case WM_DROPFILES:
-    case WM_IME_STARTCOMPOSITION:
-    case WM_IME_ENDCOMPOSITION:
-    case WM_IME_COMPOSITION:
-    case WM_IME_SETCONTEXT:
-    case WM_IME_NOTIFY:
-    case WM_IME_CONTROL:
-    case WM_IME_COMPOSITIONFULL:
-    case WM_IME_SELECT:
-    case WM_IME_CHAR:
-    case WM_IME_REQUEST:
-    case WM_IME_KEYDOWN:
-    case WM_IME_KEYUP:
-      return true;
-    default:
-      return false;
-  }
+  list->windows.push_back({window, threadId});
+  return TRUE;
 }
 
-LRESULT CALLBACK InputGateHook(int code, WPARAM wParam, LPARAM lParam) {
-  if (code == HC_ACTION && lParam != 0) {
-    auto* message = reinterpret_cast<MSG*>(lParam);
-    if (IsKeyboardOrPointerInput(message->message)) {
-      for (const auto& gate : g_inputGates) {
-        if (!gate.manualInputEnabled &&
-            (message->hwnd == gate.hostWindow || IsChild(gate.hostWindow, message->hwnd))) {
-          message->hwnd = nullptr;
-          message->message = WM_NULL;
-          message->wParam = 0;
-          message->lParam = 0;
-          message->time = 0;
-          message->pt = POINT{};
-          break;
-        }
-      }
+bool EnumerateInputWindows(HWND hostWindow, DWORD hostThreadId,
+                           std::vector<InputWindowThread>* windows) {
+  if (!hostWindow || !IsWindow(hostWindow) || hostThreadId == 0) return false;
+  windows->clear();
+  InputWindowList list;
+  list.windows.push_back({hostWindow, hostThreadId});
+  EnumChildWindows(hostWindow, CollectInputWindow,
+                   reinterpret_cast<LPARAM>(&list));
+  if (!list.valid) return false;
+  std::sort(list.windows.begin(), list.windows.end(),
+      [](const InputWindowThread& left, const InputWindowThread& right) {
+        return reinterpret_cast<UINT_PTR>(left.window) <
+            reinterpret_cast<UINT_PTR>(right.window);
+      });
+  for (const auto& entry : list.windows) {
+    if (!windows->empty() && windows->back().window == entry.window) {
+      if (windows->back().threadId != entry.threadId) return false;
+      continue;
+    }
+    windows->push_back(entry);
+  }
+  return true;
+}
+
+bool SameInputWindows(const std::vector<InputWindowThread>& left,
+                      const std::vector<InputWindowThread>& right) {
+  if (left.size() != right.size()) return false;
+  for (size_t index = 0; index < left.size(); ++index) {
+    if (left[index].window != right[index].window ||
+        left[index].threadId != right[index].threadId) {
+      return false;
     }
   }
-  return CallNextHookEx(g_inputGateHook, code, wParam, lParam);
+  return true;
 }
 
-bool VerifyQueuedInputGate(HWND hostWindow) {
-  if (!hostWindow ||
-      !PostMessageW(hostWindow, WM_KEYDOWN, VK_SPACE, 0)) {
+bool IsWithinWindow(HWND ancestor, HWND window) {
+  return window && (window == ancestor || IsChild(ancestor, window));
+}
+
+bool ReadStableGuiInputState(DWORD threadId, HWND* focus, HWND* capture) {
+  GUITHREADINFO first{};
+  first.cbSize = sizeof(first);
+  GUITHREADINFO second{};
+  second.cbSize = sizeof(second);
+  if (!GetGUIThreadInfo(threadId, &first) ||
+      !GetGUIThreadInfo(threadId, &second) ||
+      first.hwndFocus != second.hwndFocus ||
+      first.hwndCapture != second.hwndCapture) {
     return false;
   }
-  MSG message{};
-  return PeekMessageW(&message, hostWindow, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE) &&
-      message.hwnd == nullptr &&
-      message.message == WM_NULL &&
-      message.wParam == 0 &&
-      message.lParam == 0 &&
-      message.time == 0 &&
-      message.pt.x == 0 &&
-      message.pt.y == 0;
-}
-
-bool RegisterInputGate(HWND hostWindow, DWORD threadId) {
-  if (!hostWindow || threadId == 0 || threadId != GetCurrentThreadId()) return false;
-  if (g_inputGateHook && g_inputGateThread != threadId) return false;
-  if (!g_inputGateHook) {
-    g_inputGateHook = SetWindowsHookExW(WH_GETMESSAGE, InputGateHook, nullptr, threadId);
-    if (!g_inputGateHook) return false;
-    g_inputGateThread = threadId;
-  }
-  g_inputGates.push_back({hostWindow, false});
+  *focus = second.hwndFocus;
+  *capture = second.hwndCapture;
   return true;
 }
 
-bool SetInputGateState(HWND hostWindow, bool manualInputEnabled) {
-  const auto found = std::find_if(g_inputGates.begin(), g_inputGates.end(),
-      [hostWindow](const InputGateRegistration& gate) {
-        return gate.hostWindow == hostWindow;
-      });
-  if (found == g_inputGates.end()) return false;
-  found->manualInputEnabled = manualInputEnabled;
-  return true;
-}
+bool VerifyInputFocusAndCaptureOutsideHost(HWND hostWindow, DWORD hostThreadId) {
+  std::vector<InputWindowThread> windows;
+  std::vector<InputWindowThread> currentWindows;
+  if (!EnumerateInputWindows(hostWindow, hostThreadId, &windows)) return false;
 
-void RemoveInputGate(HWND hostWindow) {
-  g_inputGates.erase(
-      std::remove_if(g_inputGates.begin(), g_inputGates.end(),
-          [hostWindow](const InputGateRegistration& gate) {
-            return gate.hostWindow == hostWindow;
-          }),
-      g_inputGates.end());
-  if (g_inputGates.empty() && g_inputGateHook) {
-    UnhookWindowsHookEx(g_inputGateHook);
-    g_inputGateHook = nullptr;
-    g_inputGateThread = 0;
-  }
-}
-
-bool InputGateTreeUsesCurrentThread(
-    HWND hostWindow,
-    DWORD browserProcessId,
-    std::optional<bool>* firstForeignChildMatchesBrowserProcess) {
-  struct TreeCheck {
-    DWORD currentThread;
-    DWORD currentProcess;
-    DWORD browserProcess;
-    std::optional<bool>* firstForeignChildMatchesBrowserProcess;
-    bool valid = true;
-  } check{GetCurrentThreadId(), GetCurrentProcessId(), browserProcessId,
-          firstForeignChildMatchesBrowserProcess};
-  EnumChildWindows(hostWindow, [](HWND child, LPARAM parameter) -> BOOL {
-    auto* check = reinterpret_cast<TreeCheck*>(parameter);
-    DWORD processId = 0;
-    if (GetWindowThreadProcessId(child, &processId) != check->currentThread ||
-        processId != check->currentProcess) {
-      if (check->firstForeignChildMatchesBrowserProcess) {
-        *check->firstForeignChildMatchesBrowserProcess =
-            check->browserProcess != 0 && processId == check->browserProcess;
+  for (size_t index = 0; index < windows.size(); ++index) {
+    const auto& window = windows[index];
+    bool firstForThread = true;
+    for (size_t previous = 0; previous < index; ++previous) {
+      if (windows[previous].threadId == window.threadId) {
+        firstForThread = false;
+        break;
       }
-      check->valid = false;
-      return FALSE;
     }
-    return TRUE;
-  }, reinterpret_cast<LPARAM>(&check));
-  return check.valid && check.currentThread == g_inputGateThread;
+    if (!firstForThread) continue;
+    HWND focus = nullptr;
+    HWND capture = nullptr;
+    if (!ReadStableGuiInputState(window.threadId, &focus, &capture) ||
+        (focus && (!IsWindow(focus) || IsWithinWindow(hostWindow, focus))) ||
+        (capture && (!IsWindow(capture) || IsWithinWindow(hostWindow, capture)))) {
+      return false;
+    }
+  }
+
+  return EnumerateInputWindows(hostWindow, hostThreadId, &currentWindows) &&
+      SameInputWindows(windows, currentWindows);
 }
 
 std::optional<std::string> ReadJsonStringField(
@@ -569,8 +528,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   void EmitDiagnostic(const char* phase, const char* step, std::optional<HRESULT> result,
                       const std::string& uriScheme = "", const std::string& mimePrefix = "",
                       int webErrorStatus = -1, int httpStatus = -1,
-                      const CaptureViewportMetrics* viewport = nullptr,
-                      std::optional<bool> foreignChildMatchesBrowserProcess = std::nullopt) {
+                      const CaptureViewportMetrics* viewport = nullptr) {
     if (!diagnostic_) return;
     Napi::Env env = diagnostic_.Env();
     InJs(env, [&] {
@@ -588,10 +546,6 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
           ? Napi::Value(env.Null()) : Napi::Value(Napi::Number::New(env, webErrorStatus)));
       event.Set("httpStatus", httpStatus < 0
           ? Napi::Value(env.Null()) : Napi::Value(Napi::Number::New(env, httpStatus)));
-      if (foreignChildMatchesBrowserProcess) {
-        event.Set("foreignChildMatchesBrowserProcess",
-            Napi::Boolean::New(env, *foreignChildMatchesBrowserProcess));
-      }
       if (viewport) {
         event.Set("expectedWidth", Napi::Number::New(env, viewport->expectedWidth));
         event.Set("expectedHeight", Napi::Number::New(env, viewport->expectedHeight));
@@ -697,34 +651,13 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
                          error ? HRESULT_FROM_WIN32(error) : E_FAIL);
     }
     inputGateThreadId_ = GetCurrentThreadId();
-    inputGateReady_ = RegisterInputGate(hostWindow_, inputGateThreadId_);
-    inputGateRegistered_ = inputGateReady_;
-    if (!inputGateReady_) {
-      DestroyWindow(hostWindow_);
-      hostWindow_ = nullptr;
-      MaybeUninitializeCom();
-      return ThrowNative(env, "init", "install-input-gate",
-                         LastErrorHresult());
-    }
     EnableWindow(hostWindow_, FALSE);
     if (IsWindowEnabled(hostWindow_)) {
-      RemoveInputGate(hostWindow_);
-      inputGateRegistered_ = false;
-      inputGateReady_ = false;
       DestroyWindow(hostWindow_);
       hostWindow_ = nullptr;
       MaybeUninitializeCom();
       return ThrowNative(env, "init", "disable-initial-input",
                          E_FAIL);
-    }
-    if (!VerifyQueuedInputGate(hostWindow_)) {
-      RemoveInputGate(hostWindow_);
-      inputGateRegistered_ = false;
-      inputGateReady_ = false;
-      DestroyWindow(hostWindow_);
-      hostWindow_ = nullptr;
-      MaybeUninitializeCom();
-      return ThrowNative(env, "init", "verify-input-gate", E_FAIL);
     }
 
     initPending_ = std::make_shared<Pending>(env);
@@ -781,7 +714,16 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
                             return S_OK;
                           }
                           controller_ = controller;
+                          HWND controllerParentWindow = nullptr;
                           HRESULT setupResult = FailAt(
+                              "get-controller-parent-window",
+                              controller_->get_ParentWindow(&controllerParentWindow));
+                          if (SUCCEEDED(setupResult) &&
+                              !IsOwnedControllerHost(controllerParentWindow)) {
+                            setupResult = FailAt("attest-controller-parent", E_ACCESSDENIED);
+                          }
+                          if (SUCCEEDED(setupResult)) inputGateReady_ = true;
+                          if (SUCCEEDED(setupResult)) setupResult = FailAt(
                               "get-webview", controller_->get_CoreWebView2(&webView_));
                           if (SUCCEEDED(setupResult) && webView_) {
                             webView_->get_BrowserProcessId(&browserProcessId_);
@@ -1177,59 +1119,59 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
         info.Env(), SetNativeManualInput(info[0].As<Napi::Boolean>().Value()));
   }
 
-  bool SetNativeManualInput(bool enabled) {
-    if (enabled && (!loaded_ || closed_ || processFailed_)) {
-      EmitDiagnostic("input-gate", "unavailable-state", std::nullopt);
+  bool IsOwnedControllerHost(HWND controllerParentWindow) const {
+    if (!parent_ || !hostWindow_ || !IsWindow(parent_) || !IsWindow(hostWindow_) ||
+        controllerParentWindow != hostWindow_ || inputGateThreadId_ == 0 ||
+        GetParent(hostWindow_) != parent_ || !IsChild(parent_, hostWindow_)) {
       return false;
     }
+    DWORD parentProcessId = 0;
+    DWORD hostProcessId = 0;
+    return GetWindowThreadProcessId(parent_, &parentProcessId) == inputGateThreadId_ &&
+        GetWindowThreadProcessId(hostWindow_, &hostProcessId) == inputGateThreadId_ &&
+        parentProcessId == GetCurrentProcessId() &&
+        hostProcessId == parentProcessId;
+  }
 
-    const char* failureStep = nullptr;
-    std::optional<bool> foreignChildMatchesBrowserProcess;
-    if (!inputGateRegistered_ || !inputGateReady_) {
-      failureStep = "missing-hook";
-    } else if (!hostWindow_ || !IsWindow(hostWindow_)) {
-      failureStep = "invalid-host";
-    } else if (GetCurrentThreadId() != inputGateThreadId_ ||
-               !InputGateTreeUsesCurrentThread(
-                   hostWindow_, browserProcessId_, &foreignChildMatchesBrowserProcess)) {
-      failureStep = "foreign-tree";
-    }
-    if (failureStep) {
+  bool IsControllerParentOwned() {
+    if (!controller_) return false;
+    HWND controllerParentWindow = nullptr;
+    return SUCCEEDED(controller_->get_ParentWindow(&controllerParentWindow)) &&
+        IsOwnedControllerHost(controllerParentWindow);
+  }
+
+  bool SetNativeManualInput(bool enabled) {
+    const auto fail = [this](const char* step) {
       inputGateReady_ = false;
       manualInputEnabled_ = false;
-      SetInputGateState(hostWindow_, false);
       if (hostWindow_ && IsWindow(hostWindow_)) EnableWindow(hostWindow_, FALSE);
-      EmitDiagnostic("input-gate", failureStep, std::nullopt, "", "", -1, -1,
-                     nullptr, foreignChildMatchesBrowserProcess);
+      EmitDiagnostic("input-gate", step, std::nullopt);
       return false;
-    }
+    };
+    if (!hostWindow_ || !IsWindow(hostWindow_)) return fail("invalid-host");
+
     if (!enabled) {
-      if (!SetInputGateState(hostWindow_, false)) {
-        EmitDiagnostic("input-gate", "missing-hook", std::nullopt);
-        return false;
-      }
       manualInputEnabled_ = false;
       EnableWindow(hostWindow_, FALSE);
-      const bool disabled = !IsWindowEnabled(hostWindow_);
-      if (!disabled) EmitDiagnostic("input-gate", "invalid-host", std::nullopt);
-      return disabled;
+      if (IsWindowEnabled(hostWindow_)) return fail("input-state");
+      if (GetCurrentThreadId() != inputGateThreadId_) return fail("host-thread");
+      if (!inputGateReady_) return fail("unready-gate");
+      if (!IsControllerParentOwned()) return fail("controller-parent");
+      if (!VerifyInputFocusAndCaptureOutsideHost(hostWindow_, inputGateThreadId_)) {
+        return fail("focus-capture");
+      }
+      return true;
     }
+
+    if (!loaded_ || closed_ || processFailed_) return fail("unavailable-state");
+    if (GetCurrentThreadId() != inputGateThreadId_) return fail("host-thread");
+    if (!inputGateReady_) return fail("unready-gate");
+    if (!IsControllerParentOwned()) return fail("controller-parent");
     if (!parent_ || !IsWindowEnabled(parent_)) {
-      EmitDiagnostic("input-gate", "invalid-host", std::nullopt);
-      return false;
-    }
-    if (!SetInputGateState(hostWindow_, true)) {
-      EmitDiagnostic("input-gate", "missing-hook", std::nullopt);
-      return false;
+      return fail("invalid-host");
     }
     EnableWindow(hostWindow_, TRUE);
-    if (!IsWindowEnabled(hostWindow_)) {
-      SetInputGateState(hostWindow_, false);
-      manualInputEnabled_ = false;
-      EnableWindow(hostWindow_, FALSE);
-      EmitDiagnostic("input-gate", "invalid-host", std::nullopt);
-      return false;
-    }
+    if (!IsWindowEnabled(hostWindow_)) return fail("input-state");
     manualInputEnabled_ = true;
     return true;
   }
@@ -1562,8 +1504,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     if (closeAttempted_) return nativeCloseSucceeded_;
     bool succeeded = true;
     closed_ = true;
-    if (inputGateRegistered_ && hostWindow_ && IsWindow(hostWindow_)) {
-      if (!SetInputGateState(hostWindow_, false)) succeeded = false;
+    if (hostWindow_ && IsWindow(hostWindow_)) {
       manualInputEnabled_ = false;
       EnableWindow(hostWindow_, FALSE);
       if (IsWindowEnabled(hostWindow_)) succeeded = false;
@@ -1606,8 +1547,6 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     blockedResponse_.Reset();
     if (hostWindow_) {
       if (DestroyWindow(hostWindow_)) {
-        if (inputGateRegistered_) RemoveInputGate(hostWindow_);
-        inputGateRegistered_ = false;
         inputGateReady_ = false;
         hostWindow_ = nullptr;
       } else {
@@ -1718,7 +1657,6 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   bool processFailed_ = false;
   bool fixtureDebuggingEnabled_ = false;
   bool inputGateReady_ = false;
-  bool inputGateRegistered_ = false;
   bool manualInputEnabled_ = false;
   bool initialNavigationSeen_ = false;
   bool hasNavigationToken_ = false;

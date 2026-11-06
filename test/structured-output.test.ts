@@ -34,8 +34,17 @@ test("every SDK response schema has typed nodes and closed objects with all prop
   const properties = emitted.properties as Record<string, JsonSchema>;
   assert.deepEqual(Object.keys(properties).sort(), ["a2uiMessages", "message", "story"]);
   const batchProperties = generatedChatBatchResponseSchema.toJSONSchema().properties as Record<string, JsonSchema>;
-  assert.deepEqual(Object.keys(batchProperties), ["editions"]);
-  assert.equal(generatedChatBatchResponseSchema.safeParse({ editions: [], message: "extra" }).success, false);
+  assert.deepEqual(Object.keys(batchProperties).sort(), ["editions", "message"]);
+  const validBatch = { message: "A **Markdown** reply.", editions: [{ editionId: "edition-1", story: {
+    cues: [{ id: "cue", narration: "A plan.", actions: [], componentRef: null }]
+  } }] };
+  assert.equal(generatedChatBatchResponseSchema.safeParse(validBatch).success, true);
+  assert.equal(generatedChatBatchResponseSchema.safeParse({ ...validBatch, extra: true }).success, false);
+  assert.equal(generatedChatBatchResponseSchema.safeParse({ editions: validBatch.editions }).success, false);
+  assert.equal(generatedChatBatchResponseSchema.safeParse({
+    ...validBatch, message: "x".repeat(16_001)
+  }).success, false);
+  assert.equal(generatedChatBatchResponseSchema.safeParse({ message: "A reply.", editions: [] }).success, false);
   assert.equal((properties.a2uiMessages!.items as JsonSchema).type, "string");
   properties.a2uiMessages!.items = {};
   assert.throws(() => assertStrictSchema(emitted), /response.a2uiMessages.items must have type or anyOf/);

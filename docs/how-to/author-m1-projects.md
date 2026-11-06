@@ -13,7 +13,7 @@ describe playback, Pack Builder, live capture, or publishing.
 - The app supports a minimum window width of 640 CSS pixels, or the available
   display width if it is smaller. At 720 CSS pixels or less, Chat moves below
   the active editor. At wider widths, Chat sits beside it.
-- For a source run, install Node.js `^20.19` or `>=22.12`.
+- For a source run, install Node.js `>=24`.
 - To generate a draft or send a chat request, sign in with the stored Copilot
   user account. The app does not accept a token or use `gh` sign-in as a
   fallback.
@@ -110,8 +110,13 @@ describe playback, Pack Builder, live capture, or publishing.
 
 5. Select **Edit** to change a reference title, notes, or link. To remove a
    reference, first unlink it from every edition. Then select **Remove**.
-   Removal saves automatically. The app removes copied media only after the
-   YAML change saves.
+   Removal saves the reference record change automatically; it does not
+   guarantee immediate deletion of the copied file. The app keeps files
+   needed by other references or available editor Undo/Redo. A failed save
+   preserves previously saved media. Reopening clears editor Undo/Redo, but
+   a removed reference's file can remain after reopen and later saves.
+   Eventual automatic cleanup is not defined. See the
+   [retention and cleanup limits](../specs/demo-authoring-pipeline.md#failure-and-recovery).
 
 6. Select **Preview** to view saved local media. The app converts SVG to an
    inert PNG for preview. For a saved link, select **Preview metadata** to

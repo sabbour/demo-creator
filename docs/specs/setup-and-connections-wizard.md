@@ -6,7 +6,9 @@ This specification is for contributors who build Demo Creator's setup and
 connections wizard. The wizard makes sure the app can reach GitHub and GitHub
 Copilot, Microsoft 365, Azure, and Microsoft Foundry, with the least privilege
 each feature needs, before any feature depends on them. Nothing in this
-document is implemented. The identity approach is recorded in
+document establishes a completed wizard. Existing local video-tool settings
+are described separately below; the automatic prerequisite flow remains
+Proposed. The identity approach is recorded in
 [ADR 0007](../architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md).
 
 ## Problem and goals
@@ -46,6 +48,7 @@ Goals:
 - The wizard doesn't grant roles or change permissions. When a permission is
   missing, it names the role or scope that's needed and who can grant it.
 - The wizard doesn't delete Azure or Foundry resources.
+- FFmpeg setup does not install, update, download or bundle executable tools.
 
 ## Intended behavior and requirements
 
@@ -191,6 +194,265 @@ Requirement IDs use the prefix `SET`.
   resumes the upload after the author signs in again, as described in
   [Render and delivery](./render-and-delivery.md#delivery-to-onedrive-or-sharepoint).
 
+### Local FFmpeg prerequisite (Proposed)
+
+The author requested automatic detection, Checking/Ready feedback, manual
+Browse/Save, **Use automatic detection**, and **Check again** after a separate
+installation without restarting or typing a path. Mizan's screenshots are UX
+input, not inspected source or a code-reuse commitment.
+
+Current Demo Creator already has a bounded local-tool service:
+`src\main\video-tools-store.ts` owns `detect`, `select`, `status` and
+`requireReady`. It detects process PATH and Gyan WinGet package candidates,
+verifies an explicitly selected FFmpeg/adjacent FFprobe pair, and persists
+versions/hashes. `src\renderer\video-tools-settings.ts` provides Browse,
+Verify and save, Detect existing, Check again and Use detected. Detection
+lists paths without running them. However, both reopening Settings and
+Check again call `status()`, which runs version checks on the saved pair.
+Current verification checks and runs each member in sequence; it does not
+precheck both members before the first process. Its environment-derived
+Local AppData root, `lstat` and `realpath` checks do not establish the Windows
+boundary below or support for the WinGet Links alias. The source tests in
+`test\video-tools.test.ts` cover explicit selection, no implicit discovery
+execution, replacement protection and failure races, not the proposed
+pair-wide or native boundary. No new test pass is claimed here.
+
+- **SET-31 — Explicit automatic mode:** Extend this service, not a second
+  setup framework. **Use automatic detection** is an explicit choice that
+  permits bounded discovery and version verification of installed local
+  tools without Browse or a typed path. Show Checking while work is pending,
+  then Ready, Not found, Incomplete discovery, a candidate choice, or a
+  specific failed check. Opening Settings is not this choice.
+
+  Proposed local `video-tools.json` schema version 2 adds an explicit `mode`
+  (`manual` or `automatic`) and `discoveredPath` to the existing
+  `configuredPath` and `files` fields. A pin consists of the canonical actual
+  `configuredPath` to FFmpeg, its regular adjacent FFprobe, and both files'
+  saved names, versions, byte lengths and SHA-256 hashes. `discoveredPath`
+  records the discovery entry, including an alias when used; it is never
+  execution authority. In manual mode it equals `configuredPath`.
+
+  - Read valid schema version 1 as manual mode with its existing path and
+    exact pair identities unchanged. Do not rewrite it on load, search or
+    recheck. Write version 2 only on an explicit successful save or mode
+    change; do not reapprove changed bytes during migration.
+  - No settings, or **Clear selection**, means unconfigured, not automatic.
+    Invalid or unsupported settings fail closed without discovery execution,
+    migration or silent reset. Version 2 requires a valid explicit mode.
+    Recover invalid settings with explicit Clear or manual Save; automatic
+    actions and recheck must not treat invalid settings as absent.
+  - With no prior selection, **Use automatic detection** saves automatic
+    mode and the verified pin together on success. If discovery finds no
+    pair, is incomplete or needs a choice, save automatic mode without a pin
+    (`configuredPath` and `discoveredPath` null, `files` empty). This records
+    the explicit consent, not Ready. Report a settings-write failure instead
+    if that consent cannot be saved. **Check again** can later verify the
+    first pair. Manual mode requires a complete pin; reject any partial pin
+    in either mode. When automatic consent already exists, a search that
+    does not produce a pin leaves settings unchanged.
+  - With a prior selection, preserve its expected identities during a mode
+    change. A manual pin is eligible for automatic mode only if a complete
+    current discovery includes that same safe pair. Other candidates do not
+    replace it. Reuse an existing automatic pin first, without a new choice.
+    If that pin fails or a manual pin is ineligible, perform structural
+    discovery and return replacement choices without running another pair.
+    A different pair or changed bytes requires explicit candidate approval
+    or manual Save before version execution. Commit the mode and pin
+    together only after verification and persistence succeed. A failed
+    switch retains the previous persisted mode and pin; the UI names the
+    failed attempt, not a successful switch.
+  - Reopening Settings reads status only. **Check again** with an automatic
+    pin validates only that pair. A missing, changed or retargeted pin blocks
+    use. **Use automatic detection** refreshes candidate choices after a pin
+    fails, but does not approve replacement bytes or a different pair. Show
+    **Replace selection and verify** for an explicit candidate approval when
+    a pin exists. Manual Save is the other replacement path.
+  - After app restart, a saved pin starts as Needs check, not Ready.
+    Only a successful explicit verification in the current process enables
+    use. An automatic selection without a pin remains not set up until an
+    explicit automatic action or **Check again** succeeds.
+
+  This is the Proposed additive extension to PIPE-RESOURCE-12's accepted
+  detect-then-Use-detected/verify behavior. It does not change the execution
+  authority of the existing standalone **Detect existing** action.
+- **SET-32 — Bounded Windows discovery:** Search bounded PATH candidates and
+  the following fixed per-user WinGet locations. Let `L` be the current
+  user's absolute local-drive Local AppData Known Folder path, obtained with
+  `SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, NULL, ...)`.
+  This query creates no directory. Validate the returned path before any
+  enumeration. The `%LOCALAPPDATA%` notation below means this Known Folder;
+  neither `process.env.LOCALAPPDATA`, renderer input, `app.getPath("appData")`
+  nor `path.resolve` supplies that authority. The concrete native contract
+  is defined under [Windows path helper](#windows-path-helper-proposed) and
+  [ADR 0015](../architecture/decisions/0015-windows-video-tool-path-boundary.md).
+
+  - The only link exception is
+    `L\Microsoft\WinGet\Links\ffmpeg.exe`, compared case-insensitively, so
+    `ffmpeg.EXE` is included. Accept only a single file symbolic link with
+    the Windows symbolic-link reparse tag. Read its target without executing
+    it; resolve an ordinary absolute drive path or a relative target against
+    the Links directory once. Do not follow a second link. Apply this rule
+    even when PATH supplies that entry; do not retry a rejected alias or
+    regular shim there as an ordinary PATH candidate.
+  - The normalized target must be exactly
+    `L\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\<build>\bin\ffmpeg.exe`.
+    `<build>` is one immediate directory whose entire name matches
+    `^ffmpeg-[A-Za-z0-9._-]+$`. Require the regular file
+    `ffprobe.exe` in that same `bin` directory. Direct discovery may inspect
+    only these same immediate package build directories, not recurse.
+    This package/source directory name is an allowlist, not proof of
+    installation by WinGet or of publisher authenticity.
+  - Validate every directory component from the drive root through `L`,
+    Links and the target's parents. None may be a reparse point or a
+    redirected directory. Require the canonical full target paths to equal
+    the expected normalized paths, with component-aware, case-insensitive
+    Windows comparisons; a string-prefix containment test is insufficient.
+    Both target files must be regular, non-reparse files. The recognized
+    alias itself is the sole reparse exception. Reject escapes, UNC,
+    device/extended namespace paths, junctions, execution-alias tags, shim
+    executables, unknown tags, link chains and missing targets. If these
+    checks cannot establish the boundary, do not accept or execute the
+    candidate. Distinguish an unsafe candidate from an incomplete check.
+    Recheck the alias binding and both target identities before and after
+    pair verification; save and execute only the actual pair paths.
+  - Machine-scope WinGet links, custom package roots, other package/source
+    identities and other layouts are unsupported by this exception. Offer
+    Browse to a regular local pair that passes normal manual validation.
+    Do not expand the allowlist based on an unverified machine layout.
+
+  Preserve ordinary-link and redirected-folder rejection for PATH and manual
+  paths; a manual alias entry does not opt into this exception. Reuse a
+  current verified automatic pin first. With no pin, deduplicate structurally
+  valid pairs by their canonical paths before any version execution. An alias
+  and direct entry for the same pair count once; prefer the alias as
+  `discoveredPath` when both exist, so its binding remains checked. Verify
+  only one pair from a complete, unambiguous search. Several pairs or
+  incomplete discovery require a choice without typing a path. That choice
+  must explicitly approve replacement when a pin exists. Standalone
+  **Detect existing**/**Use detected** remains manual and accepts only regular
+  entries, not the automatic-only alias exception.
+
+  Reserve the 200 candidate-directory slots before reading PATH: one for
+  Links, 100 for package builds and 99 for PATH. Unused slots are not borrowed.
+  Inspect Links first, package builds second and PATH last. Thus 200 PATH
+  entries cannot hide either fixed WinGet source.
+
+  - Enumerate at most 101 immediate package entry names, excluding `.` and
+    `..`: 100 plus an overflow sentinel. If there are at most 100, sort with
+    case-insensitive ordinal comparison and a case-sensitive ordinal
+    tie-break, then inspect matching build directories. If there are more,
+    mark that source incomplete and
+    discard its unsorted partial enumeration. Still inspect the fixed alias
+    and PATH. Never recurse or materialize an unbounded `readdir` result.
+  - Read at most 32,767 UTF-16 code units of inherited PATH. If PATH exceeds
+    this limit, mark its source incomplete and skip it, not the fixed roots.
+    Otherwise, use inherited entry order, strip one pair of outer quotes,
+    require ordinary absolute local-drive paths, and deduplicate
+    case-insensitively. Inspect the first 99 distinct valid directories.
+    Additional valid directories mark PATH capacity incomplete. Exclude
+    unsupported paths and unsafe entries with recorded reasons.
+  - Deduplicate results in that source order. Return at most 10 displayed
+    candidates. More candidates mark display capacity incomplete and cannot
+    justify automatic selection. A main-issued candidate ID binds each
+    displayed pair to its paths, structural identities and search generation;
+    a fresh choice revalidates it before verification.
+  - Return `complete`, candidates and bounded source/operation issue codes,
+    not just a path array. Missing optional installation components or files
+    mean absent only on file/path-not-found under already validated parents.
+    A missing/invalid Known Folder, access denial, sharing violation,
+    unsupported metadata API, other I/O error or capacity limit means
+    **Incomplete discovery**, even with zero candidates. Known unsafe
+    candidates are rejected, not reported as usable. Only a complete empty
+    result means **Not found**. Never select the sole visible result from an
+    incomplete search; explicit selection or Browse remains available.
+
+  Never scan disks, registry, personal browser profiles or network locations.
+  Display discovered and actual paths when different, selected mode and version.
+- **SET-33 — Check again without restart:** **Check again** is a distinct,
+  trusted main-process action, not the passive status call. In automatic
+  mode without a pin, rerun discovery and verify only a complete,
+  unambiguous result. Query the Known Folder, reread the fixed alias and
+  enumerate current package entries on every search, even if absent at
+  startup. The inherited PATH is additional input, not a prerequisite.
+  This finds a supported separate installation in the same app process;
+  no restart, registry/PATH refresh, shell lookup or typed path is needed.
+  With either a manual or automatic pin, recheck only that saved pair and
+  its alias binding, if present. To discover a replacement, use the explicit
+  automatic action and candidate approval from SET-31. In unconfigured state,
+  recheck asks for automatic or manual selection without searching or
+  running anything.
+
+  Serialize discovery, verification, mode changes, Clear and pre-use
+  validation in the store. Reject a second active request as busy rather
+  than queue it against stale state. Passive status can read Checking during
+  work. Bind candidate IDs and results to the current selection generation;
+  invalidate them on a new search, selection change, Clear or shutdown.
+  If a search also saves initial automatic consent, publish its candidate
+  IDs only under the resulting post-save generation.
+  Gate tool use while Checking and reject stale results. Checking represents
+  actual work, not simulated installation or download progress.
+- **SET-34 — Manual override and verification:** Keep Browse and a labelled
+  path field with explicit **Save** (the existing **Verify and save** action).
+  Save switches to manual mode only after successful verification/persistence;
+  editing the field or cancelling Browse changes no active tool. A failed
+  Save retains the previous persisted mode and pin, keeps the attempted path
+  as a draft, and marks the failed attempt separately. **Check again** then
+  checks the retained saved pair, not that draft. A successful recheck clears
+  the failure and restores Ready without changing the saved pin or mode.
+  Alternatively, correct the draft and Save, or explicitly approve a new
+  automatic candidate. When neither a pin nor automatic consent is saved,
+  recheck cannot recover a manual failure; choose and Save a pair or opt into
+  automatic mode. If the retained state was automatic without a pin,
+  recheck repeats that authorized discovery, never the manual draft.
+  Never silently fall back to automatic discovery.
+
+  Both modes use the same ordered pair-verification contract:
+
+  1. Acquire the native pair guard described below. Before **any** version
+     process, validate both actual file paths/types, alias binding if used,
+     sizes (greater than zero and at most 256 MiB each) and SHA-256 hashes.
+     For recheck or a switch retaining a pin, compare **both** members
+     against the saved identities. A missing or changed FFprobe must prevent
+     FFmpeg from running too. Only explicit manual Save or approved candidate
+     replacement can establish a new preflight snapshot instead of requiring
+     the previous pin's hashes.
+  2. Run only the actual FFmpeg path with `["-version"]`, `shell: false`,
+     a 30-second deadline and 16 KiB stdout limit. Keep the existing bounded
+     diagnostic handling. Before starting FFprobe, recheck **both** members
+     and the alias against the preflight snapshot; abort if either changed.
+     Run only the actual FFprobe path with the same version limits.
+  3. Require the expected version prefix for each tool, a version line of at
+     most 1,024 characters, and the same build token. After both processes
+     finish, recheck **both** paths, types, file IDs, lengths, hashes and the
+     alias binding against the preflight snapshot. Per-file immediate
+     postchecks alone are insufficient: FFprobe changing FFmpeg must fail.
+  4. Only after the complete pair passes, atomically persist a new selection
+     or mode change and expose Ready. Recheck never rewrites an unchanged
+     pin or schema 1 settings. Release every native handle in `finally`,
+     including on version failure, timeout, cancellation or failed save.
+
+  Listing candidates grants no version-execution authority. Changed bytes
+  require explicit replacement verification, not a new trust decision on
+  **Check again**. A SHA-256 hash is not publisher-signature verification.
+- **SET-35 — Honest readiness:** Ready records the resolved FFmpeg/FFprobe
+  paths, versions and hashes. Passive status reports only the cached result;
+  it does not discover, hash tools, follow aliases, or run version processes.
+  Before local extraction/render, revalidate both pinned paths/types/hashes
+  without discovery, version probes or permission to replace the pin.
+  Missing FFprobe, wrong/mismatched version, unsafe path, changed bytes,
+  retargeted alias, incomplete/ambiguous initial discovery, timeout or failed
+  save cannot yield Ready for that attempt. Report an actionable reason,
+  retain the last persisted selection, and offer **Check again**, explicit
+  candidate selection or manual verification without starting a render.
+  A failed attempt blocks tool use until the retained selection is
+  successfully rechecked or an explicit new selection succeeds.
+  This enables only the local-tool
+  prerequisite. Required render-profile codecs and
+  [output conformance](./render-and-delivery.md#render-profiles-proposed)
+  are checked separately; it grants no model/Speech/cloud permission and
+  no automatic installation/download. Installation guidance can tell the
+  author to install separately, then choose Check again.
+
 ## Contracts and boundaries
 
 - **Identities.** Every connection uses the author's delegated identity. The
@@ -206,6 +468,105 @@ Requirement IDs use the prefix `SET`.
 - **Ownership.** The connection service owns sign-in, token refresh, status,
   and the workspace settings file. It doesn't own the resources it creates
   after creation; the author's Azure subscription does.
+- **Local tools.** The existing main-owned video-tool service owns discovery,
+  mode/selection and exact executable identities outside project source.
+  Setup and render reuse it. Renderer text/paths are not execution authority.
+  A future settings change must preserve current manual selections and
+  fail closed for unsupported stored formats.
+
+### Windows path helper (Proposed)
+
+Use the dedicated Windows-only Node-API boundary proposed in
+[ADR 0015](../architecture/decisions/0015-windows-video-tool-path-boundary.md).
+The following are proposed files and APIs, not existing callable helpers.
+
+| Owner | Contract |
+| --- | --- |
+| `native\video-tools-paths\src\addon.cc` and `binding.gyp` | One small add-on using Windows SDK and raw Node-API headers. Export `localAppDataPath()`, bounded `listWinGetBuilds()` and `openPair(request)`. The request is either `{ kind: "regular", ffmpegPath }` or `{ kind: "winget-alias" }`. The alias variant resolves only the fixed alias from the current user's Known Folder; no root or alias path is accepted from a caller. Manual selection always uses the regular variant, which rejects all reparse entries. No browser host, shell, registry, install or process-launch API. |
+| Native pair guard | `openPair` returns actual paths, per-member volume/file IDs, types and lengths, plus `hashPair()` and `close()`. `hashPair()` streams SHA-256 with Windows CNG (`BCrypt`) from held handles, not reopened paths. Run blocking enumeration/hash work off the Electron main thread. All handles are process-local, non-inheritable and absent from IPC. |
+| `src\main\video-tools-paths.ts` (new) | Load only `dist\native\video-tools-paths.node`, resolved relative to the bundled main module, on Windows; wrap it with types and a test dependency. No renderer or environment override for module/root location. Module-load, Windows API and unsupported-platform failures are explicit failures, not permission to fall back to `lstat` or follow arbitrary links. |
+| `src\main\video-tools-store.ts` (existing) | Own SET-31–SET-35 policy, candidate IDs, serialization, generation, pair checks and schema 2 persistence. Inject the helper only in tests. No `src\main\video-tools.ts` file is assumed. |
+| `scripts\build.mjs` and `package.json` (existing) | Build the helper for the supported Electron Windows architecture, stage it at `dist\native\video-tools-paths.node`, and add that exact file to `build.asarUnpack`. Current packaging does not do this. Native load/package fixtures are required; do not borrow the WebView2 spike's build artifacts or enable its browser. Decoder executables remain external. |
+
+The native implementation must establish these checks, not just return a
+resolved string:
+
+1. Use `SHGetKnownFolderPath` as specified in SET-32 and free its result with
+   `CoTaskMemFree`. Accept only ordinary absolute drive paths on a local
+   fixed/removable drive (`GetDriveTypeW`); reject mapped/network drives,
+   device namespaces, alternate data streams, reserved DOS device names,
+   trailing dots/spaces and malformed components before opening them.
+   Apply the same path rules to manual/PATH pairs.
+   If helper calls return different Known Folder roots within one search,
+   report incomplete discovery rather than combine roots.
+2. Walk components from the drive root with `CreateFileW`,
+   `FILE_FLAG_OPEN_REPARSE_POINT` and `FILE_FLAG_BACKUP_SEMANTICS` for
+   directories. Query `GetFileInformationByHandleEx` with
+   `FileAttributeTagInfo`, `FileStandardInfo` and `FileIdInfo`. Require a
+   directory at each parent and regular, non-directory disk files
+   (`GetFileType == FILE_TYPE_DISK`) at the two members. Reject
+   `FILE_ATTRIBUTE_REPARSE_POINT` on every component except the exact alias.
+   Hold ancestor handles while opening descendants: no-follow on the leaf
+   alone does not prevent traversal through a redirected parent.
+3. Keep those ancestor, alias and file handles open for the guard's lifetime
+   without `FILE_SHARE_WRITE` or `FILE_SHARE_DELETE`; allow shared reads.
+   Request attribute access for ancestors and read access for the files.
+   A sharing conflict fails closed. Check final handle paths with
+   `GetFinalPathNameByHandleW` (`FILE_NAME_NORMALIZED | VOLUME_NAME_DOS`).
+   Strip only that API's local DOS namespace prefix, then require component
+   equality with the expected path. Do not broadly strip namespaces from
+   user input. Requery identities during the pair checks in SET-34.
+4. Open the allowed alias itself without following it. Require a non-directory
+   reparse entry with tag `IO_REPARSE_TAG_SYMLINK`; read its bounded buffer
+   with `DeviceIoControl(FSCTL_GET_REPARSE_POINT)`. Validate lengths, offsets
+   and relative-target flag. Use the substitute name, not the display name.
+   A relative substitute resolves once against Links. For an absolute
+   substitute, translate only the documented local `\??\C:\...` encoding
+   to an ordinary drive path; reject all other namespaces. Enforce the
+   exact package/source/build layout before opening the target. No target
+   ancestor or pair member may be another reparse point. Requery the held
+   alias's file ID and target buffer before and after verification.
+5. Enumerate package names only while its validated ancestor/directory
+   handles are held, using the limit in SET-32. Separate end-of-enumeration
+   from an error. Query/open failures return a bounded operation/error code;
+   never convert an unknown tag or unavailable Windows primitive to safe.
+
+These are identity and no-redirection checks, not publisher authentication
+or an OS sandbox for arbitrary executable code. Known Windows API references
+are linked in ADR 0015; no live Windows installation was inspected to write
+this proposal.
+
+### Video-tool actions and ownership (Proposed)
+
+Extend `src\shared\video-tools.ts`, `src\shared\ipc.ts` and
+`src\preload\index.ts` together. `src\main\video-tools-ipc.ts` must apply its
+existing trusted-window/main-frame check to every old and new action.
+The channel names below are proposed additions where marked.
+
+| Renderer API / IPC channel | Main behavior and execution authority |
+| --- | --- |
+| `getVideoToolsStatus()` / existing `video-tools:status` | Read the bounded settings file at initialization, then cached status/attempt state only. Loading a valid pin yields Needs check; refresh, polling and reopening Settings do not run discovery, hash or version probes, migrate settings, or clear a failed-attempt latch. |
+| `detectVideoTools()` / existing `video-tools:detect` | Explicit bounded structural discovery only; return the structured result from SET-32 instead of `string[]`. No versions, selection, mode change or saved-byte approval. The manual list excludes aliases. |
+| `selectVideoTools(path)` / existing `video-tools:select` | Explicit manual Save and full pair verification, or Clear on the existing empty-string request. Keep the existing 4,096-character IPC path bound. Browse only edits the draft. |
+| `recheckVideoTools()` / new `video-tools:recheck` | No path/mode payload. Recheck the retained pin, or search and verify in already selected automatic-without-pin mode. Unconfigured/invalid state does not confer automatic consent. Clear the attempt failure only on success. |
+| `useAutomaticVideoTools({ candidateId?, generation?, replace? })` / new `video-tools:automatic` | With an empty object, perform the explicit automatic action in SET-31. A candidate request must include both a main-issued ID and current generation from an automatic search; `replace: true` is required with a prior pin and maps only to **Replace selection and verify**. Reject `replace` without a candidate or without a prior pin. Revalidate the candidate's structural snapshot before the pair preflight. Unknown/stale IDs, extra fields or malformed combinations fail without execution. A renderer path or boolean alone cannot authorize an automatic candidate. |
+
+`src\renderer\video-tools-settings.ts` owns the path draft, action labels,
+live status/focus and separate display of the retained selection and failed
+attempt. Its `refresh()` must use only passive status and must not show
+Checking merely because the panel opens. The Check again button must use the
+new recheck API, not `getVideoToolsStatus()`. Shared status adds selected mode,
+discovered/actual paths, selection generation, attempt outcome and Checking/
+Needs check states; discovery carries explicit completeness/issues.
+
+`requireReady()` is a main-only pre-use gate, not a passive status alias.
+It requires a current-process successful verification and no busy/failure
+latch, then checks both saved identities without searching or version probes.
+It cannot clear a failed Save or select another pair.
+Preserve `inspectVideoTools` checks in `src\main\video-context.ts` and their
+callers in `src\main\resource-preview.ts` and local extraction. Apply the
+same native path/type and whole-pair preflight there before decoder execution,
+using the store's saved manifest, not PATH lookup.
 
 ## Failure and recovery
 
@@ -219,6 +580,16 @@ Requirement IDs use the prefix `SET`.
   the voice and the regions where it's available, and keeps TTS disabled.
 - If the quota is too low for a model deployment, the wizard names the quota
   and doesn't deploy.
+- A failed local-tool Save or automatic switch preserves the prior persisted
+  mode and pin but blocks decoder use. Show the attempted path separately.
+  **Check again** rechecks that retained selection; it never retries an
+  unsaved manual draft. Correcting and saving the draft or explicitly
+  approving an automatic replacement are the other recovery paths
+  (`SET-31`, `SET-34`). Passive status cannot clear this failure.
+- Incomplete discovery names the failed source/check or capacity limit.
+  The author can retry **Check again** for unpinned automatic mode, explicitly
+  choose a displayed candidate, or Browse and Save. Not found is reserved
+  for a complete search. No recovery action installs or downloads a tool.
 
 ## Acceptance and validation
 
@@ -234,6 +605,15 @@ Requirement IDs use the prefix `SET`.
 | A cast voice unavailable in the Speech region is named and TTS stays disabled. | Test with an HD voice and a region that lacks it. | Planned |
 | An expired Microsoft 365 sign-in during delivery leads to local delivery and a cloud copy marked not verified. | Test that expires the token mid-upload. | Planned |
 | Connections are re-validated at start and before synthesis, render, and publish. | Test that revokes a sign-in between operations. | Planned |
+| Automatic mode discovers and verifies one unambiguous pair without a typed path; unconfigured and manual state do not silently become automatic (`SET-31`, `SET-32`). | Extend `test\video-tools.test.ts` with schema 1 manual read/recheck without rewriting, schema 2 round trips, empty automatic opt-in, absent/cleared/invalid/unsupported settings, failed mode-switch persistence and explicit replacement approval, including manual-to-automatic switches with changed bytes. Deduplicate alias/direct paths; multiple pairs or truncated discovery require a choice before any runner call. No binary installation or network request. | Planned |
+| Check again finds a supported installation added after app startup without restart or path entry (`SET-33`). | Keep one unpinned automatic service instance alive after not found; create the fixture Local AppData root, alias and allowed package build without changing inherited PATH. Check again reaches Ready using the fresh fixture roots. Also add a direct package pair without an alias. An existing automatic pin never changes; manual/unconfigured checks never search-and-execute another pair. | Planned |
+| Only the exact per-user WinGet alias resolves to a regular adjacent pair in the allowed Gyan package layout (`SET-32`). | Fixture absolute and relative single-link targets, `ffmpeg.EXE` case, exact package/source/build boundaries and same-build verification. Reject sibling-prefix escapes, forged root input, redirected ancestors, other roots/sources, UNC/device paths, junctions, unknown reparse tags, shims, chains, retargets, missing FFprobe and mismatched builds. Assert no unsafe candidate runs; alias paths are never executed. No access to actual user installation folders. | Planned |
+| Both members pass preflight before any version process, and both pass the final check after complete pair verification (`SET-34`). | In `test\video-tools.test.ts`, use fake native snapshots/runners. Missing, unsafe or changed FFprobe before preflight means zero runner calls, just like changed FFmpeg. Make the first runner change the other member and assert FFprobe never starts. Make the FFprobe runner change FFmpeg and assert no save/Ready after both runners return. Assert the native guard closes on each failure and only actual paths run. Native sharing fixtures separately prove that write/delete attempts fail while handles are held. | Planned |
+| Changed binaries, alias retargets, timeout, failed save and stale results cannot show Ready or start extraction/render (`SET-31`–`SET-35`). | Retarget an alias, race mode/path changes, inject atomic-save and time-limit failures, and assert unchanged persisted mode/identity, blocked tool use and no silent fallback. Test failed manual Save from a valid manual pin, an automatic pin and unpinned automatic consent. Assert recheck uses the retained state, not the draft, clears failure only on success and never rewrites schema 1. Use fake runners/helpers in `test\video-tools.test.ts`; preserve render-side identity checks in `src\main\video-context.ts`. | Planned |
+| Fixed WinGet roots cannot be hidden by PATH or a partial I/O result (`SET-32`). | Fixture 200 distinct PATH entries plus the fixed alias/package pair; assert those fixed sources are visited first, PATH stops at 99, the result is incomplete and no candidate runs without a choice. Cover 100/101 package names, shuffled enumeration order, 10/11 results, overlong PATH, denied/missing directories and enumeration/metadata failures. Only true optional absence with complete sources produces Not found. No actual installation-folder access. | Planned |
+| The native helper establishes the Known Folder and no-follow Windows boundary without browser or environment fallback. | Planned native fixture harness under `test\native` uses repository-owned synthetic paths and a test-only Windows API seam. Assert the Known Folder ID/flags/current-user call, environment/renderer root rejection, every ancestor's reparse attribute/tag, one-link buffer parsing, local final-path equality, held-handle sharing, pair IDs/hashes and error propagation. Separately test missing `.node` module, fixed loader location and staged/unpacked package contents without launching a decoder or WebView2. Fakes alone do not prove live Win32 behavior. | Planned |
+| Passive status never discovers or probes; explicit recheck and automatic actions require the trusted IPC sender (`SET-33`, `SET-35`). | In store/IPC tests, spy on discovery, hash and runner calls during startup status, repeated polling and Settings reopen, for no settings, schema 1/2 pins, unpinned automatic and failed Save. Expect zero tool calls and no settings rewrite. Recheck/automatic actions execute only their documented branch. Reject untrusted frames, bad payloads, stale/unknown candidate IDs and replacement booleans alone before any native/tool call. Pre-use validation cannot clear the failure latch. | Planned |
+| Checking/Ready/error, manual Browse/Save and automatic controls show actual work and remain keyboard accessible (`SET-31`–`SET-35`). | Extend `test\video-tools-settings-ui.test.ts` for no tools, first automatic success, failed switch, explicit candidate/replacement choice, failed Save, cancelled Browse and recheck recovery. Check live status/focus, mode and discovered/resolved path display, trusted IPC actions, and no render or install/download side effect. | Planned |
 
 ## Rollout and compatibility
 
@@ -241,6 +621,14 @@ The wizard is part of the first version, and every other feature depends on
 its connection service. Workspace settings files start at schema version 1.
 A later version that needs a new permission asks for it through the wizard;
 it never acquires it silently.
+
+The FFmpeg flow extends current settings separately from the broader wizard.
+It preserves external-tool licensing, hashes and fail-closed checks.
+`SET-31`–`SET-35` and
+[ADR 0015](../architecture/decisions/0015-windows-video-tool-path-boundary.md)
+define the bounded implementation candidate. Schema 1 reads remain manual
+and byte-preserving; explicit successful Save or mode change writes schema 2.
+This document records no implementation, test pass or runtime enablement.
 
 ## Open questions and decisions
 
@@ -257,8 +645,21 @@ it never acquires it silently.
 6. Can an existing Azure AI Speech connection use fast speech-to-text in the
    selected region with the app's approved identity, and what per-request
    pricing and data-handling disclosure must the video analysis show?
+7. The FFmpeg design delta is defined, not deferred: `SET-31`–`SET-35`,
+   the Windows helper contract and
+   [ADR 0015](../architecture/decisions/0015-windows-video-tool-path-boundary.md)
+   choose the Known Folder/no-follow native boundary, exact one-link WinGet
+   layout, reserved discovery capacity, pair-wide pre/post checks and
+   passive-status/explicit-action split. Schema 1 remains manual with its
+   exact pin; schema 2 records explicit mode. There is no remaining
+   FFmpeg product-choice question in this bounded proposal. Implementation,
+   native/package fixtures and acceptance remain Planned, not proved by
+   this source-backed design revision. Other machine layouts are unsupported,
+   not a reason to expand discovery or install tools.
 
 Related decisions:
 [ADR 0002](../architecture/decisions/0002-llm-generation-with-decision-model-control.md),
 [ADR 0005](../architecture/decisions/0005-app-owned-capture-browser-profile.md),
-and [ADR 0007](../architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md).
+[ADR 0007](../architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md),
+[ADR 0011](../architecture/decisions/0011-bounded-resource-context-and-enrichment.md),
+and [ADR 0015](../architecture/decisions/0015-windows-video-tool-path-boundary.md).

@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import {
   chatBatchIpcChannels,
+  reviewScriptClipboardChannel,
   type DesktopApi,
   type WindowState
 } from "../shared/ipc.js";
@@ -10,6 +11,17 @@ import { videoToolsChannels } from "../shared/video-tools.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
 import { chatStreamChannel, type ChatStreamEvent } from "../shared/chat-stream.js";
 import { resourcePreviewChannels } from "../shared/reference-preview.js";
+import { voiceIpcChannels } from "../shared/voice.js";
+import { welcomeChatChannels } from "../shared/welcome-chat.js";
+import {
+  sdkCanvasNavigationAckChannel,
+  sdkCanvasNavigationChannel,
+  sdkCanvasStatusChannel,
+  sdkSessionEventChannel,
+  type SdkCanvasNavigation,
+  type SdkCanvasStatus,
+  type SdkSessionEventFact
+} from "../shared/sdk-canvas.js";
 
 async function invokeCopilot(channel: string, ...args: unknown[]) {
   try {
@@ -20,6 +32,12 @@ async function invokeCopilot(channel: string, ...args: unknown[]) {
 }
 
 const api: DesktopApi = {
+  getLocalVoiceSetupStatus: () => ipcRenderer.invoke(voiceIpcChannels.setupStatus),
+  startDictation: (request) => ipcRenderer.invoke(voiceIpcChannels.start, request),
+  appendDictationAudio: (request) => ipcRenderer.invoke(voiceIpcChannels.appendAudio, request),
+  finishDictationInput: (request) => ipcRenderer.invoke(voiceIpcChannels.finishInput, request),
+  cancelDictation: (request) => ipcRenderer.invoke(voiceIpcChannels.cancel, request),
+  copyReviewScript: (payload) => ipcRenderer.invoke(reviewScriptClipboardChannel, payload),
   getResourcePreview: (referenceId, expectedVersion) => ipcRenderer.invoke(resourcePreviewChannels.preview, referenceId, expectedVersion),
   refreshResourceLink: (referenceId, expectedVersion, allowHttp) => ipcRenderer.invoke(resourcePreviewChannels.refreshLink, referenceId, expectedVersion, allowHttp),
   readAuthenticatedReference: (referenceId) => ipcRenderer.invoke(resourcePreviewChannels.authenticatedRead, referenceId),
@@ -44,9 +62,39 @@ const api: DesktopApi = {
     ipcRenderer.on(chatStreamChannel, handler);
     return () => ipcRenderer.removeListener(chatStreamChannel, handler);
   },
+  openChatEditionCanvas: (requestId, projectVersion, instanceId) =>
+    invokeCopilot("chat:sdk-canvas-open", requestId, projectVersion, instanceId),
+  closeChatEditionCanvas: (instanceId) => invokeCopilot("chat:sdk-canvas-close", instanceId),
+  selectChatEditionCanvasItem: (instanceId, projectVersion, editionId, cueId, actionId) =>
+    invokeCopilot("chat:sdk-canvas-select", instanceId, projectVersion, editionId, cueId, actionId),
+  onSdkCanvasNavigation: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, navigation: SdkCanvasNavigation) => {
+      let applied = false;
+      try {
+        applied = listener(navigation);
+      } catch {
+        applied = false;
+      }
+      void ipcRenderer.invoke(sdkCanvasNavigationAckChannel, navigation.navigationId, applied).catch(() => {});
+    };
+    ipcRenderer.on(sdkCanvasNavigationChannel, handler);
+    return () => ipcRenderer.removeListener(sdkCanvasNavigationChannel, handler);
+  },
+  onSdkCanvasStatus: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, status: SdkCanvasStatus) => listener(status);
+    ipcRenderer.on(sdkCanvasStatusChannel, handler);
+    return () => ipcRenderer.removeListener(sdkCanvasStatusChannel, handler);
+  },
+  onSdkSessionEvent: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, fact: SdkSessionEventFact) => listener(fact);
+    ipcRenderer.on(sdkSessionEventChannel, handler);
+    return () => ipcRenderer.removeListener(sdkSessionEventChannel, handler);
+  },
   getVideoToolsStatus: () => ipcRenderer.invoke(videoToolsChannels.status),
   detectVideoTools: () => ipcRenderer.invoke(videoToolsChannels.detect),
   selectVideoTools: (executable) => ipcRenderer.invoke(videoToolsChannels.select, executable),
+  recheckVideoTools: () => ipcRenderer.invoke(videoToolsChannels.recheck),
+  useAutomaticVideoTools: (choice) => ipcRenderer.invoke(videoToolsChannels.automatic, choice),
   browseVideoTools: () => ipcRenderer.invoke(videoToolsChannels.browse),
   openVideoToolsDownloadGuide: () => ipcRenderer.invoke(videoToolsChannels.guide),
   prepareLayoutMigration: (expectedVersion) =>
@@ -76,6 +124,25 @@ const api: DesktopApi = {
   switchToMigratedProject: (confirmationId) =>
     ipcRenderer.invoke(projectIpcChannels.projectMigrationSwitch, confirmationId),
   createProject: (project) => ipcRenderer.invoke(projectIpcChannels.projectCreate, project),
+  loadWelcomeChat: () => ipcRenderer.invoke(welcomeChatChannels.load),
+  saveWelcomeChat: (contextId, state) =>
+    ipcRenderer.invoke(welcomeChatChannels.save, contextId, state),
+  sendWelcomeChat: (contextId, message, modelId, reasoningEffort) =>
+    invokeCopilot(welcomeChatChannels.send, contextId, message, modelId, reasoningEffort),
+  onWelcomeChatRequestStarted: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, request: {
+      contextId: string;
+      requestId: string;
+    }) => listener(request);
+    ipcRenderer.on(welcomeChatChannels.requestStarted, handler);
+    return () => ipcRenderer.removeListener(welcomeChatChannels.requestStarted, handler);
+  },
+  cancelWelcomeChat: (contextId, requestId) =>
+    ipcRenderer.invoke(welcomeChatChannels.cancel, contextId, requestId),
+  discardWelcomeProposal: (contextId, creationIntentId) =>
+    ipcRenderer.invoke(welcomeChatChannels.discardProposal, contextId, creationIntentId),
+  createWelcomeProject: (contextId, creationIntentId, name, description) =>
+    ipcRenderer.invoke(welcomeChatChannels.createProject, contextId, creationIntentId, name, description),
   openProject: () => ipcRenderer.invoke("project:open"),
   openRecentProject: (projectFilePath) =>
     ipcRenderer.invoke("project:open-recent", projectFilePath),
@@ -91,6 +158,8 @@ const api: DesktopApi = {
   previewReference: (referenceId) => ipcRenderer.invoke("reference:preview", referenceId),
   openReference: (referenceId) => ipcRenderer.invoke("reference:open", referenceId),
   checkCopilot: () => invokeCopilot("copilot:check"),
+  retryCopilotCheck: () => invokeCopilot("copilot:check-retry"),
+  getCopilotUsage: (refresh) => invokeCopilot("copilot:usage", refresh),
   generateDraft: (modelId) => invokeCopilot("copilot:generate", modelId),
   generateDescriptionDraft: (editionId, modelId, expectedVersion) =>
     invokeCopilot("copilot:generate-description-draft", editionId, modelId, expectedVersion),

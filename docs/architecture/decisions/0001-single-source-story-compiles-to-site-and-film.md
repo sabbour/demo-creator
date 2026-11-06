@@ -6,10 +6,14 @@
 
 Demo Creator must produce three outputs for each edition: a hosted interactive
 site with narrated, stage, and record modes; a narrated film; and presenter
-assets. In the hand-built Caldova example, the site, the film, and the speaker
-notes were maintained separately. A narration change had to be repeated in
-each, and the outputs drifted apart: an action could fire at one time on the
-site and at another in the film.
+assets. Hand-built production requires repeated generation, capture, review,
+and delivery steps. The currently inspected Caldova source already uses
+shared story/player code and capture scripts, but that machinery is not an
+app-owned saved workflow. Its source owner reports manual edition changes and
+cross-mode order/state gaps. The
+[verified reuse map](../../specs/demo-authoring-pipeline.md#verified-reuse-map-and-remaining-manual-work)
+records source identity and adaptation points; it is not Demo Creator
+implementation evidence.
 
 Decision drivers:
 
@@ -17,6 +21,8 @@ Decision drivers:
 - The site and the film must show the same motion and timing.
 - Outputs must be reproducible from the source and traceable by hash.
 - Authors must be able to review every output before it's delivered.
+- Accepted inputs must run again without repeated author prompts, while new
+  model generation remains a separate reviewed activity.
 
 ## Options considered
 
@@ -42,6 +48,21 @@ Choose option 3. Each edition has one source. The pipeline compiles it to the
 site, the film, and presenter assets, and every output records the source
 hash. The film is rendered from the same player runtime that the site uses.
 
+A saved declarative production recipe describes selected References/Packs,
+edition/story/fixtures, runtime/render profiles and typed local stages. An
+immutable lock pins accepted input bytes, exact versions, hashes and approval
+bindings. Stages persist outputs and diagnostics, invalidate downstream
+results when inputs change, and resume only from current verified artifacts.
+Reuse the verified story/interaction/checkpoint, audio validation and capture/
+assembly routines where their contracts fit; do not introduce another agent
+or orchestration framework.
+
+Fresh model drafts or new external-service results are not byte-reproducible.
+They require the applicable consent and author review before entering a new
+lock. Determinism applies to downstream processing of the same accepted
+inputs within the declared runtime/encoder environment. A saved approval is
+not permission for a new model/Speech/capture/publish/upload effect.
+
 The data model and pipeline are in the
 [demo authoring pipeline specification](../../specs/demo-authoring-pipeline.md).
 The player modes are in
@@ -60,8 +81,17 @@ render and delivery steps are in
   [ADR 0006](./0006-frame-driven-zoom-and-virtual-cursor.md) records how.
 - Authors can't hand-edit a film after rendering. A fix must go through the
   source.
+- Stateful controls use the same transition path in play, record and stage.
+  Check actual checkpoint/order continuity, not just equal planned arrays.
+- Pack/reference/runtime/profile changes invalidate affected cached outputs
+  and gate results. Reuse/resume preserves the last valid artifacts rather
+  than silently mixing versions.
+- Preview feedback is pinned to a source/build/clock or actual video PTS.
+  Annotation does not edit a site; an explicit Chat Send and guarded source
+  review precede regeneration.
 
 ## Related decisions
 
 - [ADR 0003: Treat deterministic gates as authoritative](./0003-deterministic-gates-are-authoritative.md)
+- [ADR 0004: Build product packs from live product captures](./0004-packs-built-from-live-product-captures.md)
 - [ADR 0006: Drive zoom and cursor motion from frames on a virtual clock](./0006-frame-driven-zoom-and-virtual-cursor.md)

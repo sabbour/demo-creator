@@ -87,7 +87,8 @@ failure:
   assembles the film with FFmpeg. The draft is for review only. Its review
   metadata records every gate result, including failures.
 - **DEL-7:** A final render captures one frame per virtual-clock step at
-  2560 × 1440 and 50 fps, then encodes with FFmpeg. Every blocking gate in
+  the selected supported final profile, then encodes with FFmpeg. The
+  existing default remains 2560 × 1440 at 50 fps. Every blocking gate in
   [Quality gates](./quality-gates.md) must pass before the render and on the
   encoded output.
 - **DEL-8:** Film names use this pattern:
@@ -105,6 +106,93 @@ failure:
     gate results, open decisions, and citations.
 - **DEL-12:** Each film has a contact sheet built from key frames decoded from
   the encoded film, not from the source frames.
+
+### Render profiles (Proposed)
+
+Draft rehearsal and a specification-verified final are separate outputs.
+The author selects a saved profile before rendering; changing its values
+creates a new revision and invalidates profile-sensitive results.
+
+- **DEL-22 — Explicit profiles:** A versioned profile records output purpose
+  (`draft` or `final`), pixel width/height, aspect ratio, rational frame rate,
+  constant-frame-rate (CFR) requirement, logical CSS viewport, UI scale, DPR,
+  runtime/clock step, codec/pixel format and encoder settings, audio/caption
+  policy, and applicable quality limits. Record the resolved profile/hash in
+  the production lock and review metadata. Reject conflicting dimensions/
+  aspect, unsupported rates/clock steps, unavailable assets/encoders, and
+  undeclared Pack layout support. Never silently substitute a profile.
+
+  | Profile | Resolution and aspect | Rate and clock | Role |
+  | --- | --- | --- | --- |
+  | Existing final default | 2560 × 1440, 16:9 | 50 fps CFR, 20 ms virtual steps | Retain DEL-7 and PIPE-DM-6 defaults. |
+  | Requested 4K example | 3840 × 2160, 16:9 | 50 fps CFR, 20 ms virtual steps | Explicit selectable final-profile proposal; not an approved global default or implemented app capability. |
+  | Draft/rehearsal | Explicit lower-cost resolution/rate/layout chosen in its profile | Real-time capture or declared draft frame sequence | Review only; record requested and observed cadence/timing, including failures. |
+
+- **DEL-23 — Native fidelity:** Render at the profile's native dimensions
+  from the shared compiled runtime and exact Pack/fixture/assets, not by
+  resizing an older recording. Validate typography, icons, layout, clipping,
+  zoom and cursor at that logical viewport and UI scale. UI scale, CSS
+  viewport, DPR and encoded resolution are separate recorded values; a
+  resolution label alone cannot prove UI fidelity. The existing app default
+  remains 2048 × 1152 CSS pixels at 125% for 2560 × 1440 output.
+- **DEL-24 — Frame and audio timing:** For a final profile at rate F, render
+  N = ceiling(T × F) frames for preflight duration T, at timestamps i/F for
+  integer i from 0 through N−1. The video duration is N/F, with less than one
+  frame of explicit end padding when T is not frame-aligned. At 50 fps, one
+  frame is 20 ms; a 30.000 s sample has exactly 1500 frames. Capture waits for
+  each frame's runtime/layout/animation state before encoding. Final output
+  must be CFR, with monotonic presentation timestamps and no missing,
+  reordered or duplicated capture index. A static scene may legitimately
+  produce identical images. Record cue/action/frame and audio mapping;
+  preserve original WAV/word boundaries, align muxed audio/captions/chapters,
+  and inspect decoded output timing rather than trusting requested fps.
+- **DEL-25 — Draft versus final:** A draft may explicitly trade cost or time
+  for resolution/cadence, but retains traceability and every gate result.
+  Draft status never bypasses safe input, integrity or ownership checks.
+  It cannot be labelled final, specification-verified or publish-ready
+  because FFmpeg emits the requested size/rate. A final requires current
+  passing preflight, native-frame fidelity and encoded-output checks under
+  [GATE-P-8](./quality-gates.md#pipeline-gates), plus every other blocking
+  gate. Failed or missing measures block final output. Keep failed output
+  diagnostic-only; do not replace a delivered film.
+- **DEL-26 — Draft feedback mapping:** The author selected both interactive
+  demos and video drafts for the first Preview. A rendered draft exposes its
+  artifact hash, profile, source lock, review-only state and timing manifest to
+  [Demo Preview feedback](./demo-authoring-pipeline.md#demo-preview-canvas-and-feedback-proposed).
+  Bind a selected video image to its actual decoded presentation timestamp
+  (PTS) and image hash, not an assumed `time × requested fps` frame. Use
+  cue/action mappings only when the manifest establishes them; otherwise
+  report the cue/action as Unknown. Requested 50 fps does not imply observed
+  50 fps or accurate action timing. Pausing/annotating a draft makes no
+  source change or Send.
+
+#### Source rendering evidence and limits
+
+The verified
+[source checkout](./demo-authoring-pipeline.md#verified-reuse-map-and-remaining-manual-work)
+has two capture paths. `scripts\capture-demo.mjs:21–44` requests 50 fps,
+accepts `--capture-size 1920x1080|2560x1440`, but limits 1920x1080 to a
+125% diagnostic preflight; it is not a supported full-film profile.
+`--best-effort` is real-time native-tab capture only, not a deterministic
+sequence. `--frame-sample`, `--frame-cue`, `--frame-seconds`,
+`--frame-sequence-full`, `--resume` and `--recapture-from` are script
+entrypoints (`:221–226,513–635,1193–1225`), not Demo Creator operations.
+The full sequence and assembler require 2560 × 1440 at 50 fps
+(`capture-demo.mjs:513–516`, `assemble-demo.mjs:21–80`). The secondary older
+source assembled 1440p60 instead; neither value becomes a new app default.
+
+The source owner reports a separate bounded 4K example using a 1536 × 864
+CSS viewport at DPR 2.5, described there as UI scale 125%, with 1500 frames
+for 30.000 s. That reported example omitted audio, cursor, captions and chrome;
+it does not establish narrated-film synchronization. Its local modifications
+and private video were not inspected or run here. The currently verified
+script rejects 3840x2160; its committed
+profile contract does not establish supported 4K output. The source's
+viewport/scale convention also differs from PIPE-DM-6's default. Resolve
+that layout choice explicitly for the new profile instead of equating UI
+scale with DPR. The source owner reports real-time samples with low observed
+cadence and seconds of action drift; those are review-only observations, not
+final acceptance evidence.
 
 ### Delivery to OneDrive or SharePoint
 
@@ -151,9 +239,24 @@ failure:
   uploads, hash reads, and sharing links, with the Microsoft 365 connection
   from the setup wizard.
 - **FFmpeg.** The app runs a local FFmpeg binary. The FFmpeg version is
-  recorded in the review metadata.
+  recorded in the review metadata. Reuse the existing main-owned verified
+  FFmpeg/FFprobe provider and the Proposed
+  [automatic discovery/recheck/manual-override flow](./setup-and-connections-wizard.md#local-ffmpeg-prerequisite-proposed).
+  Missing, checking, failed or changed tools block draft/final jobs with a
+  Settings recovery link, not an automatic download/install or implicit PATH
+  execution. Revalidate exact executable hashes before work. Tool Ready
+  does not prove a profile's encoder support; validate that capability
+  separately and record both versions/hashes with results. Keep full local
+  installation paths in local settings, not the hosted demo.
 - **Ownership.** The render worker owns films and sidecars. The publisher owns
   deployments and the version history. Neither changes project source.
+- **Profile and run contract.** The render worker consumes the validated
+  [production recipe/lock](./demo-authoring-pipeline.md#repeatable-demo-production-proposed)
+  and uses the
+  [capture-only runtime contract](./playback-and-stage-mode.md#published-demo-control-contract-proposed).
+  Review metadata records profile/source/Pack/reference hashes, clock/frame
+  traces, audio and encoder versions, observed measurements and gate inputs.
+  A renderer result never approves a publish or upload.
 
 ## Failure and recovery
 
@@ -178,7 +281,7 @@ failure:
 | The app never deploys to a preview environment. | Unit test of the deploy command arguments. | Planned |
 | Live verification checks every route, every asset and audio hash, a full narrated playback, and stage checks. | Integration test against a test resource. | Planned |
 | Film names match the pattern and sort in render order. | Unit test of name generation. | Planned |
-| A final film has 50 fps, 2560 × 1440 frames, one chapter per cue, and a duration at or under the cap. | FFmpeg probe test on a sample render. | Planned |
+| A default-profile final film has 50 fps, 2560 × 1440 frames, one chapter per cue, and a duration at or under the cap. | FFmpeg probe test on a sample render. | Planned |
 | `.en.vtt`, `.chapters.txt`, and `.review-metadata.json` exist for every film. | Unit test of render outputs. | Planned |
 | Contact sheet frames are decoded from the encoded film. | Test that compares contact sheet frames with decoded frames. | Planned |
 | Uploading to a name that exists fails and leaves the existing file unchanged. | Integration test against a test library. | Planned |
@@ -186,6 +289,12 @@ failure:
 | A denied sharing link shows manual-sharing guidance and keeps the files. | Test with a stubbed `logicalPermissionAccessDenied` response. | Planned |
 | An expired sign-in during delivery completes local delivery and marks the cloud copy as not verified. | Test that expires the token mid-upload. | Planned |
 | A draft records every gate failure in its review metadata. | Draft render of an edition with a seeded gate failure. | Planned |
+| The existing 1440p50 default and selected 4K 16:9 50 fps example remain distinct, with no silent profile fallback. | Profile validation and output probe fixtures; verify exact dimensions/aspect/rate and rejected unsupported size/clock. | Planned |
+| A native 3840 × 2160, 50 fps, 30.000 s test output has exactly 1500 CFR frames, validated viewport/DPR/UI scale and current Pack fidelity. | Render from the shared runtime at native size, inspect capture trace and decoded pixels/PTS, and seed an upscale-only capture to prove rejection. Metadata-only probing is insufficient. | Planned |
+| Non-frame-aligned runtime gets only the declared end padding, and muxed audio/captions/chapters stay within one output frame of the timeline. | Sample fractional runtime, compare encoded video frames/PTS, decoded audio onset/end and caption/chapter boundaries. | Planned |
+| Poor observed cadence/drift or a missing output measure cannot be relabelled final. | Seed a review-only native recording, encode it as 50 fps CFR, and assert final rejection despite nominal output rate. | Planned |
+| Video feedback uses actual PTS and a verified timing mapping or Unknown cue/action. | Select a frame in a variable-cadence draft with action drift; inspect pinned image/PTS and reject a guessed nominal-fps mapping. | Planned |
+| Draft/final rendering uses only a current verified FFmpeg/FFprobe pair and selected profile capabilities. | Seed missing, checking, changed and incompatible providers; assert no job starts, a truthful setup recovery action, and no install/download or implicit PATH execution. Recheck a valid installed fixture in the same process, then inspect output tool hashes. | Planned |
 
 ## Rollout and compatibility
 
@@ -193,6 +302,13 @@ The first version supports Azure Static Web Apps and OneDrive or SharePoint
 through Microsoft Graph. Each published version records its Git commit and
 manifest. Recovery rebuilds and redeploys from a known-good Git commit; no
 backup is required.
+
+M2's first Demo Preview requires a minimal draft producer and review manifest
+as well as the interactive compiled artifact and registered SDK adapter.
+Both modes support pause, annotation, explicit Chat Send, guarded proposed
+changes and regenerated preview. M4 completes the final profiles, measured
+encoded-output acceptance and remaining film/presenter deliverables. No draft
+is relabelled final to satisfy the earlier Preview milestone.
 
 ## Open questions and decisions
 
@@ -204,6 +320,18 @@ backup is required.
 5. Is a final render frame-identical across machines, or only on the same
    machine and build?
 6. Which format does the speaker script use: Markdown, Word, or both?
+7. Lead/author: approve the requested 4K example profile's logical viewport,
+   UI scale and encoding settings. Preserve the 1440p50 default. The source
+   reports H.264 High/yuv420p/CRF 16/faststart for its bounded example; these
+   are not chosen app defaults or verified app output.
+8. Lead/Quality: choose decoded audio synchronization/fidelity measurements
+   and profile-specific thresholds before final-profile acceptance. Do not
+   weaken existing timing/gate limits.
+9. Author scope choice recorded: the first
+   [Demo Preview canvas](./demo-authoring-pipeline.md#demo-preview-canvas-and-feedback-proposed)
+   includes both interactive demos and rendered video drafts. The minimal
+   draft-artifact/manifest dependency precedes its M2 acceptance; M4 keeps
+   final rendering. Implementation and acceptance remain Planned.
 
 Related decisions:
 [ADR 0001](../architecture/decisions/0001-single-source-story-compiles-to-site-and-film.md),

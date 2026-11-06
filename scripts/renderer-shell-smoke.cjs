@@ -547,7 +547,7 @@ async function verify() {
       await clickText("Add cue");
       await wait('document.activeElement.id.startsWith("cue-narration-")');
       window.webContents.insertText("Introduce the product.");
-      await clickText("Add action");
+      await click(".action-insertion-line .document-insert");
       await wait('document.activeElement.id.startsWith("action-summary-")');
       window.webContents.insertText("Open the authoring workspace.");
       await capture("first-cue-keyboard-focus");
@@ -690,13 +690,22 @@ async function verify() {
       await evaluate('document.activeElement?.blur();');
       window.webContents.sendInputEvent({ type: "mouseMove", x: 1275, y: 5 });
       await capture("document-read-state");
-      assert.equal(await evaluate('return getComputedStyle(document.querySelector(".cue-heading .document-menu-trigger")).opacity;'), "0");
+      assert.equal(await evaluate('return getComputedStyle(document.querySelector(".cue-action-button")).opacity;'), "0");
+      assert.equal(await evaluate('return [...document.querySelectorAll(".action-row-control")].filter(button => getComputedStyle(button).opacity === "1").length;'), 0);
+      assert.equal(await evaluate('return [...document.querySelectorAll(".action-insertion-line .document-insert")].filter(button => getComputedStyle(button).opacity === "1").length;'), 0);
       const cueBounds = await evaluate('const r=document.querySelector(".cue-card").getBoundingClientRect();return {x:Math.round(r.x+30),y:Math.round(r.y+15)};');
       window.webContents.sendInputEvent({ type: "mouseMove", ...cueBounds });
       await new Promise(resolve => setTimeout(resolve, 80));
-      assert.equal(await evaluate('return getComputedStyle(document.querySelector(".cue-heading .document-menu-trigger")).opacity;'), "1");
+      assert.equal(await evaluate('return getComputedStyle(document.querySelector(".cue-action-button")).opacity;'), "1");
+      assert.equal(await evaluate('return [...document.querySelectorAll(".action-row-control")].filter(button => getComputedStyle(button).opacity === "1").length;'), 0);
+      assert.equal(await evaluate('return [...document.querySelectorAll(".action-insertion-line .document-insert")].filter(button => getComputedStyle(button).opacity === "1").length;'), 0);
       await capture("document-cue-hover");
       await click('textarea[id^="action-summary-"]');
+      assert.equal(await evaluate('return [...document.querySelectorAll(".action-row")].filter(row => [...row.querySelectorAll(".action-row-control")].some(button => getComputedStyle(button).opacity === "1")).length;'), 1);
+      const focusedActionControls = await evaluate('return [...document.querySelectorAll(".action-row")].map(row => [...row.querySelectorAll(".action-row-control")].filter(button => getComputedStyle(button).opacity === "1").length);');
+      assert.deepEqual(focusedActionControls.filter(count => count > 0), [5]);
+      assert.equal(await evaluate('return [...document.querySelectorAll(".action-insertion-line .document-insert")].filter(button => getComputedStyle(button).opacity === "1").length;'), 0);
+      assert.equal(await evaluate('return document.querySelectorAll(".action-insertion-line").length === document.querySelectorAll(".cue-card").length;'), true);
       await capture("document-action-keyboard-focus");
       await clickText("Undo changes");
       await wait('document.querySelectorAll(".cue-card").length === 0');
@@ -1006,7 +1015,14 @@ async function verify() {
     await click("#canvas-tab-editor");
     await click("#chat-context-button");
     await click("#chat-mention-action");
-    await wait('!document.querySelector("#chat-mention-picker").hidden');
+    await wait(`
+      !document.querySelector("#chat-mention-picker").hidden &&
+      document.querySelector('#chat-mention-picker [role="listbox"]')
+    `);
+    assert.equal(await evaluate(`
+      return Boolean(document.querySelector("#chat-mention-picker [role='listbox']")) &&
+        !document.querySelector("#chat-mention-picker [role='combobox']");
+    `), true, "Mentions must use a direct list, not a dropdown.");
     assert.equal(calls.some((channel) => channel.includes("send-message")), false);
     await escape();
     await evaluate(`

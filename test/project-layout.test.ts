@@ -190,6 +190,8 @@ test("physical projects reopen in manifest order and retain stable edition folde
   try {
     const store = new ProjectStore();
     const initial = await store.create(f.projectDirectory, sampleProject(), 2);
+    assert.equal(initial.snapshot.layoutVersion, 2);
+    assert.equal((await store.open(f.file)).layoutVersion, 2);
     const manifest = parse(await readFile(f.file, "utf8"));
     assert.equal(manifest.schemaVersion, 2);
     assert.equal(manifest.editions, undefined);
@@ -206,6 +208,7 @@ test("physical projects reopen in manifest order and retain stable edition folde
     const reopened = await new ProjectStore().open(f.file);
     assert.deepEqual(reopened.project, project);
     assert.equal(reopened.version, saved.version);
+    assert.equal(reopened.layoutVersion, 2);
     assert.equal(parse(await readFile(editionFile, "utf8")).name, "Renamed");
     assert.notEqual(parse(await readFile(f.file, "utf8")).revision, manifest.revision);
     project.editions = project.editions.slice(0, 1);
@@ -253,8 +256,15 @@ test("legacy save never migrates; explicit preparation and cancellation preserve
     const next = await store.prepareLayoutMigration(saved.version);
     const migrated = await store.confirmLayoutMigration(next.confirmationId, true);
     assert.equal(migrated.kind, "migrated");
+    if (migrated.kind === "migrated") assert.equal(migrated.snapshot.layoutVersion, 2);
     assert.equal(parse(await readFile(f.file, "utf8")).schemaVersion, 2);
-    assert.equal((await new ProjectStore().open(f.file)).project.editions[0]!.id, "edition-1");
+    const reopened = await new ProjectStore().open(f.file);
+    assert.equal(reopened.project.editions[0]!.id, "edition-1");
+    assert.equal(reopened.layoutVersion, 2);
+    await assert.rejects(
+      () => store.prepareLayoutMigration(reopened.version),
+      /already uses physical edition folders/
+    );
   } finally { await f.cleanup(); }
 });
 

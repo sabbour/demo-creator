@@ -5,7 +5,7 @@
   "description": "Windows desktop authoring workspace for Demo Creator M1 and M1b",
   "main": "dist/main/index.js",
   "engines": {
-    "node": "^20.19.0 || >=22.12.0"
+    "node": ">=24"
   },
   "scripts": {
     "build": "node scripts\\build.mjs",
@@ -33,6 +33,7 @@
     "electron": "42.11.18",
     "electron-builder": "26.18.0",
     "esbuild": "0.28.2",
+    "node-gyp": "12.4.0",
     "playwright-core": "1.64.1",
     "tsx": "4.23.15",
     "typescript": "5.9.3"
@@ -50,7 +51,8 @@
     "asarUnpack": [
       "node_modules/@github/copilot-sdk/**/*",
       "node_modules/@github/copilot-sdk-win32-x64/**/*",
-      "node_modules/@resvg/resvg-js/**/*"
+      "node_modules/@resvg/resvg-js/**/*",
+      "dist/native/video-tools-paths.node"
     ],
     "win": {
       "target": "dir"

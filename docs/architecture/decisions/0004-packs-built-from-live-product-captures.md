@@ -2,6 +2,12 @@
 
 **Status:** Proposed.
 
+The author confirmed the standalone LLM-powered creator and existing-browser
+reuse direction on `2026-11-06T13:47:03.227-08:00`. The detailed contract below
+remains Proposed. This record does not approve private Azure browsing, native
+execution, or all downstream production contracts; implementation and runtime
+acceptance remain Planned.
+
 ## Context
 
 Every Demo Creator surface must be a faithful, full-screen recreation of a real
@@ -15,6 +21,8 @@ Decision drivers:
 - Interactive, fixture-driven surfaces, not static pictures.
 - Reuse across demos and editions.
 - A way to detect when the real product changes.
+- Purposeful, versioned References and explicit permission to adapt existing
+  source/assets without copying a source demo's facts into reusable defaults.
 
 ## Options considered
 
@@ -35,7 +43,9 @@ Decision drivers:
    generate components from the captures using only pack primitives, and grade
    the result with deterministic fidelity tests. A drift watch re-captures pages
    on a schedule. This needs a capture browser, a builder, and test
-   infrastructure, and a person still reviews each component.
+   infrastructure, and a person still reviews each component. Selected
+   permitted existing surface code/assets can seed a candidate, but do not
+   replace current product evidence or acceptance.
 
 ## Decision
 
@@ -43,9 +53,57 @@ Choose option 4. Each product pack contains shell components and primitives,
 harvested design tokens, real harvested icons, a fixture schema with stable
 targets, reference captures at 100% and 125%, fidelity tests, and a license
 file. A component enters a pack only after it passes fidelity tests and the
-author accepts it. Details are in the
+author accepts its exact hash. Components also declare typed controls,
+state/fixture schemas, transition preconditions/results, and runtime/render
+compatibility so a saved edition can drive them without injected selectors.
+Details are in the
 [product packs specification](../../specs/product-packs.md), and captures come
 from the [live capture browser](../../specs/live-capture-browser.md).
+
+Pack Creator (called Pack Builder in the roadmap) is a standalone workflow
+under that specification. It explicitly selects suitable Pack-owned
+References or permitted source, records hashes/provenance/rights and
+reviewed model supply, maps surfaces/actions, generates a candidate, validates
+isolated states and fidelity, and presents author review. Unknown or unsupported
+reference representations are not evidence of content understanding.
+Accepted versions enter the shared local library through the
+[Pack format and compatibility contract](../../specs/product-pack-format.md).
+An edition selects an exact accepted version; updates create another reviewed
+version rather than mutating existing published demos.
+
+Use the existing Copilot orchestration with a Pack-specific, schema-constrained
+request and bounded main-owned tools. The model adapts its plan to the author's
+selected product, surfaces, tasks, and reviewed evidence; Azure portal is the
+first author-run test, not a canned generator. Main validates structured output,
+binds actual evidence receipts, and derives package hashes. A model response
+cannot grant Send, browser, or library acceptance permission.
+
+The minimum proposed v1 bundle in
+[PACKFMT-11/12](../../specs/product-pack-format.md#structured-creation-and-minimum-v1-bundle-proposed)
+uses editable declarative components, typed fixtures/local controls, tokens,
+layouts, and packaged original assets through a fixed app-owned renderer.
+This narrows "generate components" to reusable interactive data, without
+running model-generated JavaScript or installing its dependencies. The cost
+is a bounded primitive/control catalog: unsupported surfaces need a deliberate
+catalog extension, not a static or unsafe fallback. This is a refinement of
+option 4, not a separate plugin or generated-code execution architecture.
+Keep drafts outside immutable accepted library versions and retain source,
+provenance, validation findings, and hash-bound review.
+
+Live capture retains ADR 0005's app-owned profile and explicit approval.
+Manual personal-browser profile copies in the reference work are not a product
+capture default. Pack Creator uses the browser controller/host under
+development, with its acknowledged takeover/return and current task/owner
+checks, not another browser or a fixture presented as live capture. A bounded
+extension is needed for standalone workspace ownership and permitted real-page
+navigation, cross-origin observation, and capture. ADR 0014's synthetic,
+screenshot-only fixture does not authorize that extension or prove native
+Return, persistent sign-in, or Azure evidence extraction. Missing browser
+readiness or live-site approval blocks actual execution and affected evidence,
+not unrelated schema/workspace/orchestration implementation.
+Pack-owned evidence remains separate from project References;
+the [production reference workflow](../../specs/demo-authoring-pipeline.md#references-in-demo-production-proposed)
+owns purposeful selection, traceability, refresh and invalidation.
 
 ## Consequences
 
@@ -57,6 +115,16 @@ from the [live capture browser](../../specs/live-capture-browser.md).
   on access to the live products.
 - Generated components can still be wrong in ways tests don't measure, so
   author review stays necessary.
+- A source revision or product change makes dependent fidelity evidence
+  stale; acceptance is hash-bound and must be refreshed for a new version.
+- Scenario narration, names, metrics and outcomes stay edition-owned. Pack
+  test fixtures are labelled test data, not inferred product facts.
+- Pipeline owns Pack creation; Experience contributes the standalone workspace.
+  Integrations contributes only the concrete existing-browser boundary gap.
+  The shared Pack/schema/local-control/Send/library contract comes first.
+  Later Demo locks, recipes, published runtime, and dual-mode Demo Preview are
+  not prerequisites for unrelated standalone Pack code. Their approvals remain
+  separate, and offline checks do not prove native/model/private Azure use.
 - Recreating Microsoft product UI is limited to internal and field demos, and
   third-party UI follows its owners' terms. Each pack states its terms in a
   license file.
@@ -65,3 +133,4 @@ from the [live capture browser](../../specs/live-capture-browser.md).
 
 - [ADR 0003: Treat deterministic gates as authoritative](./0003-deterministic-gates-are-authoritative.md)
 - [ADR 0005: Capture live references with an app-owned browser profile](./0005-app-owned-capture-browser-profile.md)
+- [ADR 0014: Authenticated reference capture](./0014-authenticated-reference-capture.md)

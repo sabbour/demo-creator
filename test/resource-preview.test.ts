@@ -10,7 +10,7 @@ import { registerResourcePreviewIpc } from "../src/main/resource-preview-ipc.js"
 import { resourcePreviewChannels } from "../src/shared/reference-preview.js";
 import { VideoToolsStore } from "../src/main/video-tools-store.js";
 import type { VideoRunner } from "../src/main/video-context.js";
-import { makeTestDirectory, sampleProject } from "./helpers.js";
+import { makeTestDirectory, makeVideoToolPathHelper, sampleProject } from "./helpers.js";
 
 const png = Buffer.from(new Resvg('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24"><rect width="32" height="24" fill="blue"/></svg>').render().asPng());
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -62,7 +62,8 @@ test("different video references preview concurrently and a same-version project
     await mkdir(tools);
     for (const name of ["ffmpeg.exe", "ffprobe.exe"]) await writeFile(path.join(tools, name), name);
     const settings = new VideoToolsStore(path.join(directory.path, "profile"),
-      async (executable) => Buffer.from(`${path.basename(executable, ".exe")} version fixture`));
+      async (executable) => Buffer.from(`${path.basename(executable, ".exe")} version fixture`),
+      makeVideoToolPathHelper({ localAppDataPath: path.join(directory.path, "Local AppData") }));
     assert.equal((await settings.select(path.join(tools, "ffmpeg.exe"))).state, "ready");
 
     let release!: () => void;
@@ -136,7 +137,8 @@ test("video poster uses only verified configured tools, fixed bounded commands, 
     const tools = path.join(directory.path, "Selected Tools"); await mkdir(tools);
     for (const name of ["ffmpeg.exe", "ffprobe.exe"]) await writeFile(path.join(tools, name), name);
     const settings = new VideoToolsStore(path.join(directory.path, "profile"),
-      async (executable) => Buffer.from(`${path.basename(executable, ".exe")} version fixture`));
+      async (executable) => Buffer.from(`${path.basename(executable, ".exe")} version fixture`),
+      makeVideoToolPathHelper({ localAppDataPath: path.join(directory.path, "Local AppData") }));
     assert.equal((await settings.select(path.join(tools, "ffmpeg.exe"))).state, "ready");
     const calls: string[][] = [];
     let mutate = false;

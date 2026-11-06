@@ -90,12 +90,27 @@ media file may remain, but no saved reference may point to a missing file.
 
 When editing a reference's media, create the new media first, then persist the
 validated YAML change before deleting the old media. For reference removal,
-persist the validated YAML removal before deleting any local media. Delete a
-media file only if no remaining project reference uses it; preserve shared
-media that is still referenced. If the YAML save fails, keep the old media.
+persist the validated YAML metadata removal before deleting any local media.
+Metadata removal does not promise immediate physical deletion. Delete only
+unpinned app-owned media after validated persistence; preserve shared media
+needed by current project data or available editor Undo/Redo.
+If the YAML save fails, keep the old media.
 If media deletion fails, report the failure and leave the unreferenced file
 in place. A deletion failure must never leave a live reference pointing to
 missing media.
+
+The current editor retains files used by saved Undo/Redo history. The
+Proposed Resources contract also protects files used by another staged
+reference and defines exact ownership and byte checks for staged-file
+retirement; see `PIPE-RESOURCE-14` in the
+[pipeline specification](../../specs/demo-authoring-pipeline.md#failure-and-recovery).
+These interactions do not expand this ADR's accepted M1 YAML scope or approve
+the wider Resources proposal. Open/reload resets editor history and close
+clears it, but a retained file can remain after reopen and a later save.
+Eventual collection after history ends is unresolved. The author has not
+chosen conservative retention as the product policy or a separate bounded
+collection contract. Neither permanent retention nor new cleanup behavior
+is approved by this clarification.
 
 This storage choice does not require Git, a database, remote storage,
 multi-author editing, or a particular application framework. ADR 0010 records

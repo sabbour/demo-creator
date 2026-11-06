@@ -5,7 +5,9 @@
 This specification is for contributors who build or maintain product packs.
 A product pack is a versioned library of product screens, design tokens,
 icons, fixtures, references, and fidelity tests that Demo Creator uses to
-recreate a real product. Nothing in this document is implemented. The choice
+recreate a real product. It also owns the Pack Creator workflow, called
+Pack Builder in the existing roadmap. These names describe one capability,
+not two tools. Pack implementation and acceptance remain Planned. The choice
 to build packs from live product captures is recorded in
 [ADR 0004](../architecture/decisions/0004-packs-built-from-live-product-captures.md).
 
@@ -50,6 +52,8 @@ Requirement IDs use the prefix `PACK`.
 | Fidelity tests | Computed-style assertions, image diffs, and icon byte-identity tests. |
 | License file | The terms that apply to the pack's content. |
 | Manifest | Pack name, semantic version, product build captured, and the list of surfaces. |
+| Control and state contracts | Typed control operations, payloads, preconditions, state transitions, and visible results for each supported component. |
+| Layout and themes | Supported viewport, UI scale, theme, and runtime/render compatibility, with required fonts and asset hashes. |
 
 ### Design tokens
 
@@ -120,6 +124,148 @@ Requirement IDs use the prefix `PACK`.
   deterministic test result wins. See
   [ADR 0003](../architecture/decisions/0003-deterministic-gates-are-authoritative.md).
 
+### Pack Creator workflow (Proposed)
+
+The existing PACK-15 builder owns this workflow. A separate Pack Creator
+specification is not needed. The distinct serialized artifact contract is in
+[Product Pack format](./product-pack-format.md).
+
+The author confirmed the implementation direction on
+`2026-11-06T13:47:03.227-08:00`: build a standalone, adaptive, LLM-powered Pack
+Creator that uses the app-owned browser already under development and returns
+a reusable, versioned Pack in a strict schema. The first author-run test asks
+that creator to build an Azure portal Pack. This records the requested scope,
+not approval of every M2 contract, private Azure access, or capture execution.
+This specification and ADR 0004 remain Proposed; implementation and runtime
+acceptance remain Planned.
+
+- **PACK-25 — Standalone workspace:** The author can create or open a Pack
+  Creator workspace without an open demo project. Prompt-led creation starts
+  with a saved product/surface brief and explicitly selected Pack-owned
+  references. The author can also select permitted files from existing demo
+  source as adaptation evidence. The app records file hashes and source
+  revision; it neither runs that source nor treats its dependencies, fixtures,
+  credentials, or personal browser profile as Pack defaults.
+- **PACK-26 — Reference suitability:** Before generation, show what each
+  selected reference can establish: screenshot appearance, captured DOM and
+  styles, original icons, documented behavior, or reviewed video observations.
+  A screenshot alone does not establish hidden states, token values, or action
+  semantics. Use the supported representations, exact-byte disclosures,
+  redaction, and purpose-specific consent in
+  [the reference workflow](./demo-authoring-pipeline.md#references-in-demo-production-proposed).
+  Missing evidence for a required state or fidelity test blocks acceptance
+  and names the capture or author input needed. Native Figma, general DOCX
+  comprehension, and unrestricted video interpretation are not assumed.
+- **PACK-27 — Component and action mapping:** Generate a reviewable candidate
+  that maps each requested surface to reusable shell/primitives, tokens,
+  themes, layouts, assets, required fixture fields, stable controls/targets,
+  and declared state transitions. Show the reference evidence for each
+  mapping. A control declares its operation, typed payload, precondition,
+  next state, and visible result. Unsupported actions are reported, not
+  replaced with a static hotspot or a live product call. Keep demo-specific
+  names, prices, narration, identities, and outcomes in edition fixtures.
+- **PACK-28 — Isolated preview and acceptance:** Let the author preview each
+  component, select supported themes/scales, supply validation fixtures, and
+  try its declared controls through the same
+  [runtime control contract](./playback-and-stage-mode.md#published-demo-control-contract-proposed)
+  used by a demo. Preview changes only local simulation state. Run schema,
+  contract, asset, licensing, and PACK-12 through PACK-14 fidelity checks.
+  Show side-by-side captures, differences, test failures, and DEC-7 findings.
+  Author acceptance is bound to the candidate's content hash and current
+  passing tests. A later change invalidates that acceptance.
+- **PACK-29 — Version and library:** After validation and author acceptance,
+  freeze an immutable exact version in the shared local Pack library. Keep
+  drafts, rejected candidates, accepted versions, and drift reports distinct.
+  An edition uses only a selected accepted version; opening a workspace or
+  finishing generation does not install, upgrade, or publish a Pack.
+- **PACK-30 — Use in a demo:** The author selects an accepted Pack version,
+  maps cues to compatible components, and supplies required edition fixture
+  values. Resolve exact IDs, version, content hash, and runtime compatibility
+  before compiling. A Pack added as a project resource remains a Pack
+  dependency, not a new `Reference.kind` or copied project reference. Its
+  content enters a model request only through explicit selection and the
+  disclosed reference-send policy.
+- **PACK-31 — Cross-output compatibility:** The accepted Pack declares the
+  runtime API and render profiles it supports. Test the same fixture/control
+  sequence in Pack preview, demo preview, published runtime, and frame
+  capture. Required controls, state, fonts, icons, and layout must agree.
+  A new profile requires its own layout/fidelity check; encoding or upscaling
+  an older capture does not prove compatibility.
+
+#### Adaptive creation and existing browser
+
+- **PACK-32 — Real LLM orchestration:** Use the existing `CopilotService` and
+  its selected-model, stored-user authentication, schema-constrained response,
+  cancellation, and session-cleanup boundaries. Add a Pack-specific request
+  path; do not widen M1 story/chat sessions, which currently expose no tools.
+  The LLM reads the saved brief and permitted, selected evidence, then returns
+  a typed plan for the requested product, surfaces, states, and fixture fields.
+  It can revise that plan after a tool result or author input. Different
+  requests must produce different evidence-grounded plans and components.
+  Azure portal is the first test target, not a fixed template. A canned
+  wizard, canned JSON, screenshot hotspot, or free-text reply is not a Pack.
+- **PACK-33 — Bounded real tools:** The Pack session exposes only main-owned
+  tools to inspect selected reviewed evidence/source, request browser
+  observation/navigation/capture, propose component changes, and validate a
+  candidate. Each tool has a strict input/output schema, current owner/task
+  binding, and a declared effect. Browser actions address candidates from a
+  fresh observation, not model-supplied JavaScript, selectors, CDP endpoints,
+  or shell commands. Main enforces an explicit finite action count, elapsed
+  time, and bounded artifact bytes/count before dispatch. The workspace shows
+  the plan, actual steps, findings, remaining limits, and Cancel. Reaching a
+  limit pauses for author input; it does not reset the limit automatically.
+  The model cannot install dependencies, discover tools, scan unrelated files,
+  execute selected source, or call a product service.
+- **PACK-34 — Reuse the existing browser:** Browse and capture through the
+  app-owned browser controller, host, trusted IPC, and control-handoff boundary
+  already under development. Do not start another browser, copy a personal
+  profile, substitute a screenshot fixture, or claim that a supplied URL has
+  been captured. The required extension binds a standalone Pack workspace,
+  rather than inventing a Demo project, and provides permitted real-page
+  navigation and CAP-6/CAP-11 evidence extraction through that same boundary.
+  A current screenshot-only synthetic driver is not a live browsing agent and
+  cannot establish portal DOM, styles, original icons, or cross-origin states.
+  Missing native readiness, a real-page driver, frame access, or approved
+  profile/navigation support returns a named unavailable result. Existing
+  evidence can still support candidate work; required missing capture evidence
+  blocks completion or acceptance of the affected component.
+- **PACK-35 — Control, consent, and trust:** Use CAP-9/CAP-10 **Take over** and
+  **Give control back** in the Pack workspace. Main stops/drains agent actions
+  and acknowledges manual input before takeover. Return checks the same
+  current task/session, obtains a fresh current-page observation, and replans
+  from that page; it never replays the old action queue. Failure or uncertain
+  native gating leaves dispatch stopped. Bind asynchronous operations to the
+  trusted window, canonical workspace identity/revision, request and session
+  IDs, lifecycle generation, browser/navigation generation, and control epoch.
+  Recheck before dispatch and after asynchronous work. A stale result cannot
+  send evidence, edit a candidate, resume a browser, or install a Pack.
+  Main applies CAP-15 through CAP-20: domain allowlist, read-only default,
+  classification, per-action mutation approval, redaction, credential
+  exclusion, and audit records. A sandbox or model judgment does not bypass
+  these checks. Sign-in, MFA, and consent remain author actions. Browser
+  delegation, evidence review, model Send, local editing, and library
+  acceptance are separate permissions; none implies another. CAP-16's capture
+  panel approval governs browser mutation; a future CHAT-6 ApprovalCard must
+  bind to that same operation, not create a second or weaker authorization.
+- **PACK-36 — Reviewed structured output:** Disclose the exact prompt,
+  instructions, response schema, selected model/account, and selected evidence
+  representations/bytes before each outbound request. New tool observations,
+  changed bytes, or a new source need fresh review and purpose-specific Send
+  consent; a tool must not return unreviewed page content to the model. It may
+  return a content-free pending-review result instead. Treat page/source
+  instructions as untrusted evidence, never permission. The SDK returns strict
+  structured candidate content under the schema in PACKFMT-11/12. Main binds
+  source receipts, copies approved original assets, derives file hashes, and
+  validates the complete `manifest.yaml` package against the canonical Pack
+  schema before reporting a saved Pack candidate. The model cannot invent
+  capture provenance, rights, tests, acceptance, hashes, or completed actions.
+  Keep editable component source, tokens/themes/layouts, originals and
+  transformed icons, fixture/state schemas, labelled test fixtures, controls,
+  reference receipts, and validation evidence in the package. Author edits
+  create a new candidate revision and invalidate affected validation and
+  acceptance. Preserve candidates with findings, but never label malformed,
+  incomplete, or unreviewed output an accepted reusable library version.
+
 ### Drift watch
 
 - **PACK-17:** A scheduled drift watch re-captures each surface's reference
@@ -161,15 +307,78 @@ Requirement IDs use the prefix `PACK`.
 
 ## Contracts and boundaries
 
-- **Pack format.** A pack is a versioned package with a manifest. The package
-  format is an open question.
+- **Pack format.** The proposed local package, manifest, compatibility, and
+  later ZIP/Git exchange contract is in
+  [Product Pack format](./product-pack-format.md). Approval is required before
+  implementation depends on that schema. For standalone creation, settle the
+  Pack v1 manifest/bundle, fixture/state/control subset, workspace/Send/browser
+  ownership, and candidate/library records first. The later Demo lock,
+  production recipe, published runtime, and dual-mode Demo Preview contracts
+  do not block coding unrelated standalone creation. Pack preview uses the
+  declared local control subset; it does not claim published-runtime
+  compatibility. No approval of all five M2.1 contracts is recorded here.
 - **Pack lock.** Each edition pins pack versions. A new pack version doesn't
   change an edition until the author updates the pin.
-- **Stable targets.** The `data-demo-target` values and fixture schema are the
-  pack's public contract with choreography. Breaking either needs a major
-  version.
-- **Ownership.** Packs own surfaces, tokens, icons, and fidelity tests.
-  Editions own fixture values.
+- **Stable targets.** Stable component/control IDs, `data-demo-target` values,
+  typed operations, fixture/state schemas, and transition semantics form the
+  Pack's public contract. Breaking any of these needs a major version.
+- **Ownership.** Packs own surfaces, tokens, icons, control definitions,
+  layouts/themes, Pack-owned references, and fidelity tests. Pack Creator
+  owns candidate generation and review. Editions own fixture values, story,
+  narration, choreography, and exact version pins.
+
+### Bounded implementation handoff (Proposed)
+
+Source baseline for this slice:
+
+| Existing source | Reuse and missing boundary |
+| --- | --- |
+| `src/main/copilot.ts:250–273, 362–390, 1294–1474` | Real SDK session creation and schema-constrained `sendAndWait`, selected-model/auth checks, timeout/cancel, and cleanup exist. Current sessions explicitly disable all tools; no Pack request/output schema exists. Add a separate Pack capability instead of turning generic tools on. |
+| `src/shared/model.ts:18–22`; `src/shared/validation.ts:10–14, 260–299` | The Demo retains only `{packId, packVersion, componentId}`. Safe plain-YAML parsing exists, but there is no Pack manifest/bundle/library validator or resolver. Reuse parsing constraints, not the Demo schema. |
+| `src/shared/reference-browser.ts:18–130`; `src/main/reference-browser.ts:22–26, 153–178, 274–291` | The existing browser has local PNG receipts, typed handoff/epochs, a synthetic observation driver, and project-bound ownership. It lacks standalone Pack ownership and real-page navigation/DOM/style/icon/frame extraction. This is the concrete Integrations dependency. |
+| `src/main/resource-service.ts:18–89`; `src/main/retained-resource-files.ts:6–48` | Selected resource representations, byte hashes, and bounded retained-file reads exist. They are project-rooted; URL/Figma inputs provide only URL/public metadata and video is local-only for story use. Reuse safe representation/read helpers under a Pack-owned root; do not treat links as captured evidence or widen existing media Send. |
+| `src/main/project-transaction.ts:31–68, 70–114, 136–156`; `src/renderer/fluent.ts:1–32` | Disk locking, staged verification/recovery, and the Fluent UI/React foundation exist. The transaction schema is Demo-specific, not a Pack store. Add a small Pack-specific verified write path and local primitive preview; no Pack library or component renderer currently exists. |
+
+Pipeline is the single accountable owner of standalone Pack creation. Settle
+the shared typed boundary first, then implement backend and workspace UI in
+parallel. The following paths and type names are proposed implementation
+scopes, not existing APIs.
+
+| Owner | Deliverable and disjoint file scope |
+| --- | --- |
+| Pipeline | Define `PackManifestV1`, `PackCandidateOutputV1`, `PackWorkspaceSnapshotV1`, typed commands/events, evidence receipts and error results in new `src/shared/packs.ts`, `src/shared/pack-validation.ts`, and `src/shared/pack-creator.ts`. Implement orchestration/tools in new `src/main/pack-creator-service.ts` and `src/main/pack-creator-tools.ts`; workspace/library persistence in new `src/main/pack-store.ts`; trusted handlers in new `src/main/pack-creator-ipc.ts`. Own the minimal wiring in `src/main/copilot.ts`, `src/main/index.ts`, `src/preload/index.ts`, and `src/shared/ipc.ts`, plus backend/schema tests. Preserve existing M1 no-tool policies. |
+| Experience | Consume the frozen shared boundary. Build the standalone brief, selected evidence and Send review, plan/activity, component/fixture editor, isolated local preview, browser handoff controls, diagnostics, and library selection in new `src/renderer/pack-creator.ts`, `src/renderer/pack-preview.ts`, and `src/renderer/pack-creator.css`. Own the bounded entry wiring in `src/renderer/index.ts` and `src/renderer/index.html`, plus Pack UI tests. Do not own SDK calls, storage, capture execution, or acceptance decisions. |
+| Integrations, only for the concrete browser gap | Extend `src/shared/reference-browser.ts`, `src/main/reference-browser.ts`, `src/main/reference-browser-ipc.ts`, `src/preload/reference-browser.ts`, and `src/renderer/reference-browser.ts`, with browser-only tests and the existing host/driver adapter only where needed. Supply standalone owner binding and permitted real-page navigation/observation/capture receipts to Pipeline. Do not build another Pack generator or browser. Live-site/native changes need their own bounded browser approval; offline boundary implementation need not wait for private Azure execution. |
+
+`PackWorkspaceSnapshotV1` carries workspace ID/revision, request/session
+identity, selected evidence receipts, typed plan/progress, candidate revision
+and content hash, validation findings, and main-acknowledged browser state.
+The saved brief retains the author's request, selected product/surfaces/tasks,
+source IDs, and requested profiles; the LLM may propose missing detail for
+review, not silently expand the source or browser scope. A receipt identifies
+its representation, byte count/hash, source/capture revision, review/rights
+state, and permitted supply purpose. Typed errors distinguish unavailable
+browser/driver, required evidence, unsupported action, denied permission,
+stale identity, model/schema failure, reached limits, and persistence failure.
+Commands carry the expected revision and relevant request/hash/epoch. Main
+owns paths, credentials, consent tokens, tool dispatch, and library writes;
+the renderer receives opaque handles and only the data needed for review.
+Pack source/assets never become project `Reference.kind` values or hidden
+model context. Do not require F1 SDK canvases to deliver this local workspace.
+
+Minimum sequence:
+
+1. Freeze the proposed v1 shared schemas, bounded tools, error/owner/Send
+   boundary, and file split. Keep later production contracts out of this slice.
+2. Pipeline implements the real SDK request and candidate/library path while
+   Experience implements the workspace against that same boundary.
+   Integrations contributes only the identified existing-browser gap.
+3. Join the real paths: selected brief/evidence → bounded plan/tools →
+   structured components → canonical package validation → saved editable
+   candidate → isolated review → separately authorized immutable library entry.
+4. Verify deterministic offline contracts first. Run native/model/private
+   Azure checks only under separate authorization. The first user test asks
+   the same creator to build the author-selected Azure portal surfaces.
 
 ## Failure and recovery
 
@@ -180,6 +389,26 @@ Requirement IDs use the prefix `PACK`.
   result and the diffs for review and doesn't add it to the pack.
 - If drift watch can't reach a page, it records the failure and keeps the
   existing references.
+- A stale candidate, missing required evidence, unsupported control, or
+  incompatible runtime/profile cannot enter the accepted library. Preserve
+  the candidate and findings; the author can supply evidence or revise it.
+- A missing or changed exact Pack version blocks demo compilation. Do not
+  download another version, replace a pin, or change an edition silently.
+- If the model returns invalid schema data, retain a diagnostic and the last
+  valid candidate. A bounded repair request must disclose its inputs and need
+  fresh Send consent. Do not replace the response with canned JSON.
+- On capture denial, missing evidence, unsupported state/action, an unavailable
+  browser/driver, expired sign-in, a model failure, or a reached limit, report
+  the affected surface and next permitted action. Pause or stop the affected
+  task without widening navigation, permissions, or model selection. Resume
+  only from current evidence and the same valid binding, or start a deliberate
+  new request. A declined mutation is not retried.
+- A failed redaction discards the affected capture rather than saving or
+  sending partial sensitive evidence. A frame failure cannot become complete
+  evidence. An interrupted/stale run leaves no accepted library record; retain
+  verified candidate files/findings for local reopening, not live consent or
+  a replayable browser queue. Save failure preserves the prior version and
+  names whether candidate persistence or library installation failed.
 
 ## Acceptance and validation
 
@@ -195,18 +424,39 @@ Requirement IDs use the prefix `PACK`.
 | A changed icon on a live page produces a drift report and doesn't change the pack. | Drift watch test with a modified reference page. | Planned |
 | A CLI structure check never runs against a subscription outside the sandbox allowlist. | Unit test with a non-allowlisted subscription. | Planned |
 | Each pack contains a license file. | Pack contract test. | Planned |
+| Pack Creator works with no demo open and produces a complete candidate from a saved brief and suitable selected references. | Fixture workflow through generation, mapping, isolated preview, validation, and hash-bound author acceptance; inspect the emitted Pack artifact. | Planned |
+| A control's payload, precondition, next state, and visible result agree in Pack preview and a compiled demo. | Drive the same typed control sequence in both; compare state snapshots and fidelity captures. Reject an unknown control and invalid payload without mutation. | Planned |
+| Changing a reference or candidate invalidates its acceptance; failed fidelity cannot be cleared by an author/model grade. | Mutate a selected capture and a component after review; inspect stale results and blocked library acceptance. | Planned |
+| Two editions reuse one accepted Pack version with different fixture values and no cross-edition mutation. | Compile both from exact pins, compare component/asset hashes, and inspect each edition's displayed values. | Planned |
+| An accepted version declares and satisfies runtime/profile compatibility; source-specific facts are not generic defaults. | Contract/fidelity tests for declared profiles plus a fixture inventory check for required edition-owned values. | Planned |
+| Pack Creator uses real schema-constrained Copilot orchestration and adapts to different briefs (PACK-32/33/36). | Offline injected SDK/tool tests verify selected-model configuration, the strict response schema, real tool bindings, differing plans for differing inputs, bounded repair, no canned fallback, and rejection of unsupported effects. Persist, reopen, edit, and revalidate the emitted candidate; inspect original asset and provenance hashes. Offline SDK responses do not prove live model quality. | Planned |
+| Pack Creator reuses the existing browser without a Demo project and preserves trust/identity fences (PACK-34/35). | Offline controller/tool/IPC tests cover standalone ownership, missing driver/frame, out-of-allowlist action, takeover/return, stale revision/epoch, cancellation, late results, and newly captured bytes that need review before Send. Verify unchanged accepted library bytes after every failure. Fakes do not prove native handoff or Azure access. | Planned |
+| The author can ask the real creator to build a selected Azure portal Pack. | Separately authorized native browser and real-model run, with author sign-in and selected private-site permissions. Inspect actual frame/DOM/style/icon/capture receipts, editable component/control behavior, strict saved package, validation findings, and local reopening without a Demo. Only current passing fidelity/rights checks plus hash-bound author acceptance can install the version. | Planned; no Azure capture or Pack produced by this specification update |
 
 ## Rollout and compatibility
 
 The team builds the Azure portal pack first, because the most demos need it,
 then the remaining starter packs. Pack versions follow semantic versioning.
+The first implementation is the standalone creator, not a prebuilt Azure pack.
+The first user test selects a bounded portal surface set from the saved brief;
+it does not require all PACK-19 starter surfaces or the downstream film/site
+pipeline. Saving a schema-valid candidate proves structured local output, not
+native capture, fidelity, rights clearance, or author acceptance. Drafts remain
+reopenable outside the accepted library.
 
 ## Open questions and decisions
 
 1. What differing-pixel threshold applies to image diffs, and does it differ by
    surface type?
 2. Which Microsoft Foundry screens does the first Foundry pack include?
-3. Which package format do packs use, and where are they published?
+3. Approve or revise the local manifest/directory contract in
+   [Product Pack format](./product-pack-format.md), including the proposed
+   data-only v1 component bundle and local control subset in PACKFMT-11/12.
+   This is the bounded shared-contract choice before dependent implementation,
+   not a request to approve all downstream production contracts. Pipeline and
+   Experience can use the resulting common types without a published Demo
+   runtime. Remote registry hosting is not required for M2; ZIP/Git exchange
+   belongs to Pack Exchange.
 4. How often does drift watch run for each pack?
 5. Which sandbox subscription runs CLI structure checks, and who owns it?
 6. Do the Microsoft product UI terms allow a hosted demo site that people

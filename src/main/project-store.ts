@@ -24,6 +24,7 @@ import { commitProjectTransaction, recoverProjectTransaction, stageProjectTransa
 export interface ProjectSnapshot {
   project: DemoProject;
   version: string;
+  layoutVersion?: 1 | 2;
 }
 
 export interface SaveResult {
@@ -112,7 +113,7 @@ export class ProjectStore {
         const warnings = await commitProjectTransaction(canonicalDirectory, transactionId,
           () => validateLayoutFiles(canonicalDirectory), this.renameFile);
         const layout = await readProjectLayout(canonicalDirectory);
-        const snapshot = { project: layout.project, version: layout.version };
+        const snapshot = { project: layout.project, version: layout.version, layoutVersion: layout.layoutVersion };
         this.current = { filePath, directory: canonicalDirectory, snapshot };
         this.publishChange("opened");
         return { snapshot: structuredClone(snapshot), warnings };
@@ -139,7 +140,7 @@ export class ProjectStore {
     }
 
     const version = hash(contents);
-    const snapshot = { project: structuredClone(project), version };
+    const snapshot = { project: structuredClone(project), version, layoutVersion: 1 as const };
     this.current = { filePath, directory: canonicalDirectory, snapshot };
     this.publishChange("opened");
     return { snapshot: structuredClone(snapshot), warnings };
@@ -159,7 +160,7 @@ export class ProjectStore {
       }
       const layout = await readProjectLayout(directory);
       await validateProjectFiles(layout.project, directory);
-      const snapshot = { project: layout.project, version: layout.version };
+      const snapshot = { project: layout.project, version: layout.version, layoutVersion: layout.layoutVersion };
       this.current = { filePath: canonicalFile, directory, snapshot };
       this.publishChange("opened");
       return structuredClone(snapshot);
@@ -382,7 +383,7 @@ export class ProjectStore {
         const warnings = await commitProjectTransaction(current.directory, migration.transactionId,
           () => validateLayoutFiles(current.directory), this.renameFile);
         const layout = await readProjectLayout(current.directory);
-        current.snapshot = { project: layout.project, version: layout.version };
+        current.snapshot = { project: layout.project, version: layout.version, layoutVersion: layout.layoutVersion };
         this.publishChange("saved");
         return { kind: "migrated", snapshot: structuredClone(current.snapshot), warnings };
       });
@@ -408,7 +409,11 @@ export class ProjectStore {
         const warnings = await commitProjectTransaction(current.directory, transactionId,
           () => validateLayoutFiles(current.directory), this.renameFile);
         const installed = await readProjectLayout(current.directory);
-        current.snapshot = { project: installed.project, version: installed.version };
+        current.snapshot = {
+          project: installed.project,
+          version: installed.version,
+          layoutVersion: installed.layoutVersion
+        };
         warnings.push(...await removeUnusedMedia(current.directory, source.project, project, this.unlinkFile, this.retainedProjects?.()));
         return { version: installed.version, warnings };
       }
@@ -426,7 +431,7 @@ export class ProjectStore {
         saved = true;
 
         const version = hash(contents);
-        current.snapshot = { project: structuredClone(project), version };
+        current.snapshot = { project: structuredClone(project), version, layoutVersion: 1 };
         return {
           version,
           warnings: await removeUnusedMedia(current.directory, oldProject, project, this.unlinkFile, this.retainedProjects?.())

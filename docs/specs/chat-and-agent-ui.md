@@ -1,9 +1,10 @@
 # Specification: Steer demos through chat with A2UI cards and canvases
 
-**Status:** Proposed for the user-directed revision in CHAT-40 through CHAT-54:
+**Status:** Proposed for the user-directed revision in CHAT-40 through CHAT-55:
 one-step sending, editor-local diffs, A2UI protocol support, a three-panel
 workspace, dynamic canvas/session integration, bundled skills, a skills
-marketplace, local voice dictation, and the app-wide Fluent UI 2 migration.
+marketplace, local voice dictation, the app-wide Fluent UI 2 migration, and
+project creation from Welcome Chat.
 The author requested these behaviors; they are not implemented by this
 document. The previously approved bounded M1b foundation
 is implemented in the current worktree. Its acceptance evidence remains
@@ -11,6 +12,15 @@ historical evidence for that version, not for this revision. The wider
 future-canvas, session-routing, agent-visibility, skill, and marketplace
 designs remain Proposed. The Chief Director across active projects is a
 separate Proposed next-authoring-milestone item, not M1/M1b closeout work.
+
+**Status of CHAT-56:** Proposed. Copilot account quota visibility is an
+account-only addition; secondary session statistics are not delivered by this
+proposal. Its acceptance criteria remain Planned.
+
+**Status of the CHAT-36/44 readiness amendment:** Proposed. Automatic Settings
+checking and the connection card below extend the existing startup check.
+Their acceptance criteria remain Planned; this amendment does not change
+CHAT-56's account-quota contract.
 
 This specification is for contributors who build Demo Creator's chat
 interface: the conversation with the Demo Creator agent, the agent-generated
@@ -49,6 +59,9 @@ Goals:
 4. The agent and the author can work in the same persistent editors.
 5. Actual agent and subagent work is visible in Chat and elsewhere. The
    interface reports only events and identities that the runtime supplies.
+6. Authors can inspect the verified Copilot account's reported quota beside
+   Chat controls. Account quota stays distinct from request tokens, session
+   AI credits, and context occupancy.
 
 ## Non-goals
 
@@ -63,6 +76,9 @@ Goals:
   resource/navigation presentation to Fluent UI 2, not their product scope.
 - The proposed skill marketplace is for skills only. It is not a general
   plugin or agent-app marketplace and does not add permissions to a skill.
+- The account-quota indicator does not estimate allowances from tokens,
+  invent credit budgets or reset dates, combine unrelated quota buckets,
+  start accounting-only SDK sessions, switch accounts, or compact context.
 
 ## Intended behavior and requirements
 
@@ -83,6 +99,10 @@ save, isolation, and persistence rules remain unchanged. The baseline takes
 precedence over the broader requirements below where their scope differs.
 M1b chat requests changes to one selected edition's story; it is not a
 general-purpose agent or question-answering service.
+
+CHAT-55 proposes a bounded exception for project creation when no project is
+active. It does not change the accepted edition-editing baseline or enable
+general-purpose chat.
 
 The initial cards offer suggestions and choices, display pending approval
 requests, and deep-link to a named editor and selection. Cards are transient
@@ -170,6 +190,10 @@ Apply, clean-save requirements, exact payload binding, or SDK isolation.
   before preparing another. Use the existing workspace-busy protection during
   a send or save; reject duplicate sends and context changes while busy.
 
+  The Proposed CHAT-55 Welcome flow is a separate, message-only exception to
+  this edition/saved-project prerequisite. It does not change M1
+  **Generate draft** or the accepted baseline above.
+
 - **CHAT-36:** Use the same official `@github/copilot-sdk`, stored-user sign-in,
   live model list, and selected model as
   [ADR 0010](../architecture/decisions/0010-m1-electron-and-copilot-sdk.md).
@@ -181,9 +205,14 @@ Apply, clean-save requirements, exact payload binding, or SDK isolation.
   green checkmark badge only when readiness is confirmed, and a yellow
   warning-triangle badge when there is an issue. Place the badge with a slight
   overlap at the logo's lower-right edge. The keyboard-accessible icon opens
-  Settings, which provides
-  detailed diagnostics and **Check Copilot** for retry or refresh. This check
-  sends no project content and does not start generation or a chat request.
+  Settings for connection details. **Proposed readiness amendment:** replace
+  the persistent **Check Copilot** row with the automatic connection card in
+  the [readiness contract](#copilot-readiness-and-connection-card-contract--proposed).
+  Startup starts one check; entering Copilot Settings ensures or joins that
+  check and reuses a settled result. Reopening or rendering Settings does not
+  repeatedly check or retry. Offer explicit **Retry** after a settled issue.
+  This check sends no project content and does not start generation or a chat
+  request.
   Keep the per-send consent rules in CHAT-35 unchanged.
   Never offer the `Auto` model. No alternate provider, explicit token,
   environment-token or `gh` auth fallback, or hard-coded replacement model is
@@ -359,7 +388,7 @@ they explicitly replace.
 
 - **CHAT-40:** In Interactive mode, selecting **Send** or pressing Enter sends
   the current message once. There is no separate **Review message** or
-  **Send this message and story** approval. The composer always identifies
+  **Send this message and story** approval. For an edition request, the composer identifies
   the selected edition, live selected model, mode, and included context:
   **Message + saved story**, with a count of explicitly selected resources
   when the resource capability exists. An expandable **Request details**
@@ -367,8 +396,12 @@ they explicitly replace.
   schema, model/settings, and any prepared attachments. Opening that view is
   optional and never grants permission to apply changes.
 
-  Retain the exact `{message, story}` variable input when no resources are
-  selected. Keep M1 **Generate draft** description-only and follow the
+  CHAT-55 defines the separate Welcome setup request, its **Message only**
+  disclosure, and its no-edition prerequisite. Its project-details review and
+  folder choice authorize local creation, not another model request.
+
+  For edition requests, retain the exact `{message, story}` variable input
+  when no resources are selected. Keep M1 **Generate draft** description-only and follow the
   visible-chat disclosure and immediate-send behavior in CHAT-35. Selected
   resources follow `PIPE-RESOURCE-9` through `15` in the
   [resource proposal](./demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed);
@@ -396,7 +429,9 @@ they explicitly replace.
   alone. The author must choose the reference, review its capture, and confirm
   the follow-up Send.
 
-  Interactive chat uses one SDK model call with bounded response streaming.
+  Interactive edition chat uses one SDK model call with bounded response streaming.
+  This applies to single-edition requests and every CHAT-54 batch, including
+  one target with selected References or resources.
   The stream may display only the Markdown `message` field after a bounded
   parser identifies it in the root assistant response. Do not display raw
   JSON, partial Story data, or partial A2UI data. The final response remains
@@ -407,7 +442,8 @@ they explicitly replace.
   A2UI validation.
 
   Consume only SDK `assistant.message_delta` events whose `messageId` matches
-  the active root response. Ignore tool, subagent, and reasoning events.
+  the active root response. Ignore tool, subagent, and reasoning events in
+  the Markdown stream.
   Bind each app-owned event to `requestId`, `projectId`, `projectVersion`,
   `editionIds`, and a per-request `sequence` that starts at 1. Event types are
   `start`, `delta`, `complete`, `error`, and `cancelled`. The renderer
@@ -416,16 +452,36 @@ they explicitly replace.
   A request has a 120-second deadline. Suppress late events after completion,
   cancellation, failure, or a stale project change.
 
+  From dispatch until completion, error, or Stop, show a visible pending-response
+  indicator, including before the first text delta. On error or Stop, end the
+  indicator and label any remaining partial response incomplete, not completed.
+  Clear transient stream state before another request so earlier partial text
+  cannot appear as its response.
+
+  Keep sent user messages and completed assistant responses visible in the local
+  transcript and restore them under CHAT-33/39. Retain the final validated
+  `message`, not a fixed batch summary. Transcript history is UI state, never
+  model request context.
+
+  Show safe observable activity only for the current explicit Send. Distinguish
+  app preparation, dispatch, validation, review, and save facts from SDK events;
+  a dispatch attempt is not proof of model execution. Apply CHAT-25–26's
+  provenance and redaction rules to actual request-bound public SDK events.
+  If no safe SDK event is available, show only app facts. Show no tool activity
+  when tools are not configured. Do not expose hidden reasoning or invent
+  progress. This bounded Chat feedback does not enable the wider Activity
+  canvas, session retention, tools, or an agent runtime.
+
   M1 **Generate draft** uses the same bounded Markdown stream and response
   envelope, but remains description-only. The model receives only the
-  project description, fixed draft instructions, and Story schema in one
+  project description, fixed draft instructions, and response schema in one
   call; it receives no selected resources, prior chat, or other project
   context. The candidate remains unavailable until its complete Story passes
   validation. A Markdown link opens only after an explicit click through the
   trusted external-link action, and only for an HTTP(S) URL with no embedded
   credentials.
 
-  A Send gesture authorizes only one request. For requests without URL
+  A Send gesture authorizes only one request. For edition requests without URL
   references, main prepares an immutable snapshot and
   dispatches it within the same operation, after checking the
   model/settings, canonical project path/ID, edition, clean saved revision,
@@ -442,8 +498,9 @@ they explicitly replace.
   While IME composition is active, Enter commits text and never sends.
   Ignore composing events, the legacy composition key code 229, and key
   repeats. Enter in a popup selects its focused option instead. Empty or
-  whitespace-only text, missing edition/model, unsupported selected context,
-  recording/transcription, or an active request blocks Send with a specific
+  whitespace-only text, a missing model (or a missing edition for an edition
+  request), unsupported selected context, recording/transcription, or an
+  active request blocks Send with a specific
   reason. Preserve the draft on preflight/send failure. Allow one outstanding
   request or candidate, as before; review or discard the candidate before
   sending another request.
@@ -454,6 +511,86 @@ they explicitly replace.
   and clean up even if cancellation fails. Data already sent cannot be
   recalled. No automatic resend, retry, or model substitution is allowed.
   A retry is a new deliberate Send with current disclosed context.
+
+#### Create a project from Welcome Chat — Proposed
+
+The current renderer requires a project and target edition before Send, and
+its send handler returns without project/chat state. Chat metadata is
+app-local but project-owned; it has no Welcome conversation record. See
+`renderChatPanel`, `sendChatRequest`, `loadChatState`, and `persistChatState`
+in the [renderer](../../src/renderer/index.ts), the
+[ChatUiState contract](../../src/shared/chat.ts), and the
+[metadata store](../../src/main/chat-metadata-store.ts). Enabling Send alone
+cannot route project creation through these edition-only contracts.
+
+- **CHAT-55:** When no project is active, Chat accepts a description of a new
+  project. This state applies whether the saved-project list is empty or
+  populated. Keep the existing Welcome screen, Projects list, and manual
+  create/open actions. Displaying saved projects must not open or inspect
+  their project files.
+
+  Show **Create a project in Chat** with the guidance **Describe the demo you
+  want to create. Review the project details, then choose a folder.** Use
+  **Describe your new project…** as the composer placeholder and **Message
+  only** as its context disclosure.
+
+  Keep the live model and supported settings controls. Require Interactive
+  mode, an available selected model, nonblank text, and an idle workspace
+  before Send. Do not require an edition. Keep edition mentions, Reference
+  selection, and description-only story generation unavailable in this state.
+
+  Typing, loading history, choosing a model, and displaying saved projects
+  start no model request. A deliberate Send starts exactly one isolated
+  project-setup request. Preserve the existing Enter, newline, IME,
+  duplicate-gesture, Stop, timeout, and no-automatic-retry rules. Show pending
+  feedback until completion, failure, or Stop. This bounded setup response
+  need not stream; display its assistant text only after full response
+  validation.
+
+  A valid creation response produces a transient app-owned **Review project**
+  control in Chat. That control opens the existing **Create a project** dialog
+  with the proposed name and description. These values are suggestions, not
+  committed project source. Missing values remain empty required fields. The
+  author can correct either value. Resolve or discard the current setup
+  proposal before another Send.
+
+  Both a project name and a project description remain required. Do not
+  invent either silently. The author must complete the existing fields before
+  choosing a folder. A location written in chat is not filesystem
+  authorization: require the existing native folder picker in every case.
+
+  **Review project**, dialog edits, **Choose folder**, and the picker result
+  make no additional model request. Reuse the existing trusted creation path,
+  validation, dedicated child directory, storage layout, Default edition,
+  ownership checks, and recent-project handling. Do not introduce a second
+  project format, creation service, or automation API. The author selects a
+  parent folder; the app creates a fresh child and never adopts existing
+  project contents. The existing controls and main-process flow are in the
+  [renderer](../../src/renderer/index.ts),
+  [creation IPC handler](../../src/main/project-lifecycle-ipc.ts), and
+  [project lifecycle store](../../src/main/project-lifecycle-store.ts).
+
+  Cancel or Escape from the dialog, or cancellation of the folder picker,
+  creates no project. Keep the submitted message and current dialog values
+  available for another local review without another model request. A failed
+  preflight or creation attempt also preserves this draft.
+
+  After verified creation, activate the returned project snapshot and use its
+  normal project/edition Chat ownership. Load its ordinary chat metadata and
+  select its normal edition target. Report successful creation separately
+  from metadata or ownership warnings. Do not generate a Story, resend the
+  original message, resume the setup model session, or start a second request
+  automatically.
+
+  Keep unrelated saved projects unchanged. If a project becomes active while
+  setup work is pending, invalidate the Welcome request/proposal before its
+  result can open controls or create a project. Require another deliberate
+  action in the new context; never retarget the pending request.
+
+  This is a bounded exception to the edition-only prerequisite in CHAT-35 and
+  CHAT-40. It is not the Chief Director capability, cross-project chat,
+  general question answering, or a shell. It adds no model filesystem writes
+  or general filesystem tools.
 
 #### Proposed edits in the editor
 
@@ -539,11 +676,15 @@ they explicitly replace.
   and status available to assistive technology; do not invent agent identity.
   Do not place separate large selects between the text entry and Send.
 
-  Render assistant prose without a visible agent-name header or card by
-  default. Show user messages in pale, right-aligned bubbles. Show compact,
-  muted activity summaries only when real events support them; keep details
-  collapsed by default and do not invent counts or progress. Preserve generous
-  transcript spacing and the source screenshot's quiet visual hierarchy.
+  Render normal assistant transcript prose flat, without a visible agent-name
+  header or card by default. Do not add a per-message Copilot mark as transcript
+  message adornment; keep the chat's Copilot mark only in the chat status.
+  This placement rule does not restrict icons in validated A2UI content or
+  other Copilot-specific app surfaces. Show user messages in pale, right-aligned
+  bubbles. Show compact, muted activity summaries only when real events support
+  them; keep details collapsed by default and do not invent counts or progress.
+  Preserve generous transcript spacing and the source screenshot's quiet visual
+  hierarchy.
   The Copilot status badge slightly overlaps the lower-right edge of the
   product logo: green only for confirmed readiness, yellow for an issue.
 
@@ -566,11 +707,19 @@ they explicitly replace.
   stop or finish it first. Do not copy Copilot app-only Fusion behavior.
 
 - **CHAT-44:** The model/settings popup has a search field and the current
-  policy-enabled models returned by the live SDK model list. Search locally
+  policy-enabled models returned by the SDK model list. Search locally
   by real name/ID; show selected, checking, empty, unavailable, and retry
   states. Never insert a fake model, fallback model, or invented capability.
   Expose the selected model, reasoning effort, and context-window capability
   together. Do not require opening global Settings for every send.
+
+  Under the Proposed readiness amendment, show **Checking Copilot…** while
+  the check runs; otherwise explain unavailable models and direct the author
+  to the connection details and explicit Retry. Do not instruct authors to
+  start the normal check manually. Preserve the selected model and reasoning
+  effort across a successful check when the returned inventory still supports
+  both. Clear an unsupported effort. Starting a check must not itself choose
+  a different model; keep existing model-selection and Send validation.
 
   The installed SDK's `ModelInfo` declares
   `capabilities.supports.reasoningEffort`, `supportedReasoningEfforts`,
@@ -586,9 +735,11 @@ they explicitly replace.
   says **Not reported**; never infer context size from a model name or present
   the prompt limit as the total window. The inspected session contract does
   not establish a general large-window switch. Do not invent that control,
-  token-usage meters, or capacity the request cannot use. Changing model
-  clears an incompatible effort choice. Revalidate at Send; readiness refresh
-  sends no project content and makes no generation request.
+  token usage, or capacity the request cannot use. The Proposed account-quota
+  indicator follows CHAT-56; it does not deliver session statistics or infer
+  context occupancy from the model's limit. Changing model clears an
+  incompatible effort choice. Revalidate at Send; readiness refresh sends no
+  project content and makes no generation request.
 
   Textarea growth stops at one third of the available panel height, then
   scrolls internally. At narrow widths, wrap secondary controls or put them
@@ -598,6 +749,75 @@ they explicitly replace.
   contrast and hit targets, and keyboard-operable popups with arrow-key
   navigation, Escape close, and focus return. Announce sending, errors, and
   completion politely without reading every streamed token.
+
+#### Copilot account quota indicator — Proposed
+
+- **CHAT-56:** Add a labelled **Copilot usage** control beside Chat controls.
+  Keep the existing Copilot readiness indicator and its Settings action
+  separate. The first slice displays account quota only, through the
+  [account-quota contract](#copilot-account-quota-contract--proposed).
+  A successful model/readiness check is not evidence that quota is available.
+
+  Show the returned quota buckets separately in an accessible Fluent popover,
+  with each bucket's name, request units, reported consumption, entitlement,
+  remaining percentage, optional reset date, overage, and continued-usage
+  policy. Preserve fractional reported counts. Do not label request
+  quantities as AI credits or currency, or label one bucket as the whole
+  plan. When exactly one finite quota bucket is eligible for a percentage,
+  the compact ring can show that named bucket's used percentage as
+  `100 - remainingPercentage`. Require a finite positive entitlement,
+  `isUnlimitedEntitlement: false`, and a finite reported remaining percentage
+  from 0 through 100. With multiple eligible buckets, show a nonnumeric usage
+  icon and the separate rows; never average or sum percentages. Show
+  **Unlimited** without a percentage for an unlimited entitlement.
+  Missing, invalid, or unsupported values say **Not reported**, not zero.
+  Do not silently clamp invalid percentages or invent a remaining count.
+
+  Display checking, available, stale, and unavailable states with text, not
+  color alone. Explain signed-out, unsupported-method, missing-account-binding,
+  empty-response, invalid-data, failed-refresh, and timeout states. A reported
+  exhausted entitlement and a policy permitting additional usage are distinct
+  facts. The indicator does not independently block Send, disable editing, or
+  change model readiness.
+
+  Keep snapshots in memory only. A cache-only read makes no SDK or external
+  request. Request a refresh after the existing startup check, once after a
+  dispatched model request ends, on explicit **Refresh**, or when opening the
+  popover after its last check is more than 60 seconds old. Each trigger must
+  first satisfy the safe account-binding prerequisite; without an existing
+  eligible SDK owner, show unavailable instead of creating or retaining a
+  session for accounting. Coalesce concurrent refreshes. Do not poll, retry
+  automatically after failure, or send project content for a quota read.
+  Label the receipt time **Last checked**; it is not the service's charge
+  timestamp or proof that the latest charge has settled.
+
+  Bound the complete identity/read/recheck sequence with the existing
+  120-second request-deadline policy, using its injected deadline in fixtures
+  and no new user setting. On timeout, invalidate the refresh generation,
+  leave checking, and release the coalesced-refresh slot without waiting for
+  the unresolved RPC. Ignore any later completion or rejection from that
+  generation. A later explicit refresh can start a new generation. This does
+  not claim that timeout cancels the underlying SDK RPC and must not abort
+  generation or reset a working client.
+
+  On refresh failure or expiry, remove the current percentage ring. Retain
+  old values only as a clearly labelled last check for the same verified
+  account. Clear them on a known account change or sign-out. Owner retirement,
+  client reset, or a superseding refresh invalidates pending work and removes
+  current-account presentation until binding is verified again. Reopening
+  Chat can show an eligible cached last check; reopening the app starts
+  unknown and never restores a supposedly live quota from project or chat
+  metadata. Out-of-app account changes are detected at the next identity
+  check, not continuously.
+
+  Session AI credits, call tokens, and context occupancy remain outside this
+  first slice. Do not fill the supplied reference's secondary rows with
+  estimates or account balances; omit them or show **Not reported**. A later
+  delivery needs an allowlisted typed path with request ID, SDK session ID,
+  owner generation, units, and accounting availability. Session consumption
+  must not become account allowance, and a partial or unavailable credit
+  subtotal must not become a complete total or a zero-cost claim. No
+  compaction control is included.
 
 #### Local voice dictation
 
@@ -618,18 +838,34 @@ they explicitly replace.
   a hidden background recorder is not allowed.
 
   Transcribe locally by default. Insert the transcript as editable text at
-  the captured composer caret/selection; never submit it, create a candidate,
-  save a story, or execute a spoken instruction automatically. If the draft
-  or selection changed while transcribing, do not overwrite text. Offer an
-  explicit **Insert transcript** into the current draft or **Discard**.
-  An edition/project change instead cancels and discards the job/result;
-  never carry it into another target. Preserve existing typed text on
-  failure; empty/silent audio returns **No speech detected**. A transcript
-  that exceeds the composer's remaining 12,000-character limit stays in a
-  bounded local review field for shortening or discard; do not truncate
-  silently. Limit transcript text to 16,000 characters and engine text output
-  to 64 KiB; reject excess output with an explicit error. Send stays disabled
-  during recording/transcription.
+  the captured composer caret/selection as plain text; never submit it,
+  create a candidate, save a story, resolve spoken mentions into selected
+  References, or execute a spoken instruction automatically. At the microphone
+  gesture, capture the target, draft revision, selection revision/range, and
+  insertion point before toolbar focus moves. Any intervening edit or logical
+  selection change invalidates automatic insertion, even if the old text or
+  caret later returns. Do not insert during IME composition.
+
+  If the draft or selection changed, offer **Insert transcript** into the
+  current draft or **Discard**; neither action replaces unrelated typed text.
+  Explicit Insert uses the current validated selection, rechecks the target
+  and length, applies once, updates existing mention ranges through the normal
+  composer edit path, and returns focus to the composer. For either insertion
+  path, calculate length after replacing the selected range. An edition or
+  project target change cancels and discards the job/result, including a
+  pending review; never carry it into another target.
+
+  Preserve typed text on failure; empty/silent input or empty successful
+  output returns **No speech detected**. A transcript that exceeds the
+  composer's remaining 12,000-character limit stays in a bounded local review
+  field for shortening or discard; do not truncate silently. Limit transcript
+  text to 16,000 characters and combined raw engine stdout/stderr to 64 KiB;
+  reject excess output with an explicit error. Character limits use JavaScript
+  UTF-16 code units, as the composer does. Send stays disabled during
+  permission/capture/transcription and cancellation cleanup, including its
+  keyboard and programmatic submit paths. A later deliberate Send includes
+  only the current composer text, never an uninserted review transcript; it
+  discards any pending review before following ordinary chat outbound rules.
 
   Use the main-owned local subprocess adapter proposed in
   [ADR 0012](../architecture/decisions/0012-local-composer-dictation.md).
@@ -645,27 +881,209 @@ they explicitly replace.
   silently on mic activation. An absent, incompatible, corrupt, or
   over-budget engine/model shows **Set up local voice input** or a specific
   error; typing remains available. The initial candidate engine is a pinned
-  Windows CPU build of `whisper.cpp` with a compatible Whisper model.
-  Build/model selection, redistribution terms, and packaged execution are
-  unverified; they must be validated before enabling the adapter.
+  Windows x64 CPU `whisper.cpp` b5454 prerelease at the v1.9.5 source commit,
+  with multilingual `ggml-base.bin`. ADR 0012 is the canonical record of the
+  exact source/archive/model revisions, digests, sizes, and public links.
+  Approved download-only static inspection matched the local archive/model
+  byte counts and SHA-256 digests and inspected the archive inventory; it did
+  not verify execution or a stable Windows package. ADR 0012 records the
+  proposed five-file subset, not a production-approved runtime.
+  Windows runtime compatibility, dynamic backend/CPU choice, complete
+  dependency pins/notices, signatures, supervisor/resource proof, packaged
+  offline execution, and authorized device checks remain readiness gates.
+  `production_eligible=false` and `runtime_verified=false`; source-only work
+  cannot set Ready. Device
+  permission/readiness is checked only through an explicit microphone gesture
+  after the non-device prerequisites pass; a missing gate never triggers a
+  hidden permission request or capture.
+
+  **Local voice input in Settings and on first use — user-directed.** Add a
+  **Local voice input** section to existing Settings, not the setup wizard.
+  Show the setup state and one shared setup/download flow. On the first
+  attempted microphone use without setup, open or focus this section and
+  offer **Set up local voice input**; do not leave setup unreachable behind a
+  disabled microphone. The microphone action must have a truthful setup label
+  while unavailable for recording. Neither entry point downloads, installs,
+  starts a helper/engine, or requests microphone permission merely by opening
+  the offer. Keep the draft and typing available throughout setup.
+
+  Before enabling **Download**, show the main-owned disclosure for the exact
+  candidate: official source links, v1.9.5 source/b5454 prerelease identity,
+  archive and model revisions/digests, multilingual `ggml-base.bin`, licenses
+  and required notices, download bytes for each file and the total, required
+  disk space, and the resolved app-owned staging/setup destination. The
+  locally matched download sizes are 8,928,640 runtime-archive bytes and
+  147,951,465 model bytes, totaling 156,880,105 bytes. The inspected archive
+  contains 41 AMD64 PE files totaling 23,147,520 uncompressed bytes; the
+  proposed five-file subset totals 3,472,384 bytes. These counts do not
+  establish required staging/setup disk space or runtime compatibility.
+  Disclose automatic language detection without
+  translation and the approved two-inference-thread/2 GiB committed-memory
+  budget, including supporting threads and the absence of a RAM working-set
+  cap. Do not infer complete dependency closure, disk requirements, or notices
+  from the static inventory; the archive contains no license/notice files.
+  Until a complete verified provisioning manifest and those disclosures are
+  available, show the blocking reason and keep Download unavailable. The
+  matched downloads and static archive checks do not prove that this product
+  gate has passed; Download and readiness remain gated.
+
+  Main owns the pinned manifest, source/redirect allowlist, expected sizes and
+  digests, executable/DLL allowlist, and destination. Proposed typed setup IPC
+  exposes status/progress, explicit download, and cancellation for that
+  manifest only; it is not an arbitrary downloader or file picker. Main
+  requires fresh consent bound to the displayed manifest and destination
+  before a download, and rejects stale consent or renderer-supplied URLs,
+  paths, versions, or command lines. Merely rendering Settings or activating
+  the microphone never issues a download request. Fetch only the pinned
+  artifacts, bound received bytes and disk use, verify digests and safe
+  archive contents, and reject unexpected files/backends. No installer,
+  downloaded script, helper, or engine runs as part of Download.
+  Runtime/model staging has its own manifest-specific disk bound; it does not
+  relax the 8 MiB audio job-file ceiling or 512 MiB model cap.
+
+  Both entry points observe one main-owned provisioning job, not duplicate
+  downloads. Keep download, verification, cancelled, error, and files-present
+  states distinct from voice readiness. Report actual bytes received against
+  the pinned totals and the current verification stage; do not invent percent
+  completion, speed, or time remaining. **Cancel** aborts the transfer and
+  removes unverified partial staging without deleting valid existing setup.
+  Window close/hide or renderer loss also cancels an unfinished download;
+  cancelling the setup offer itself never records. If cleanup fails, report
+  the error and block another download or recording until resolved.
+  A network, space, digest, archive, or permission error offers explicit
+  **Retry** after cleanup, with a fresh disclosure/consent check; never retry,
+  resume after restart, change sources, or install silently. Typing remains
+  available on every branch.
+
+  After successful download/verification, show **Files downloaded — voice
+  input not ready** while any package, engine, supervisor, or device gate is
+  unmet. Download is not installation/execution or microphone approval.
+  Once all non-device prerequisites pass, a fresh explicit microphone gesture
+  may request device permission/checks under the recording contract above.
+  Never queue recording from the original setup attempt or mark Ready solely
+  because files exist. The Settings/first-use behavior is conditional on
+  verified prerequisites; all acceptance remains Planned.
+
+  **Proposed typed job boundary.** Extend the existing shared types,
+  `DemoCreatorApi`, trusted main IPC handlers, and preload bridge; do not use
+  the Copilot invocation wrapper or add audio to `ChatUiState`. Proposed
+  identifiers below are not existing callable APIs. Each message has schema
+  field `schemaVersion: 1`; reject unknown fields and invalid types in main.
+  Reuse existing project/edition ID validation. Main assigns a UUID `jobId`;
+  generations, revisions, sequence numbers, and counts are non-negative safe
+  integers. Generations never wrap or get reused during the window lifetime;
+  revisions increase within a composer, and sequences start at zero per job.
+
+  | Operation | Input and main-owned result |
+  | --- | --- |
+  | `startDictation` | `{projectId, editionIds, draftRevision, selectionRevision}` for the current project and exact selected edition IDs. Main validates the target and trusted sender, returns `{jobId, generation}`, and binds them to the window/navigation and project generation. No draft text or selection contents leave the renderer. Refuse a concurrent job or failed prerequisite. |
+  | `appendDictationAudio` | `jobId`, `generation`, zero-based `sequence`, and an `ArrayBuffer` of little-endian PCM16. Accept only the next sequence; acknowledge `{nextSequence, acceptedPcmBytes}` after validation and bounded retention. Empty, odd-byte, oversized, duplicate, skipped, wrong-owner, or stale chunks fail closed. |
+  | `finishDictationInput` | `jobId`, `generation`, final `chunkCount` and `totalPcmBytes`. Send as soon as Stop releases capture and freezes its buffers. Main starts the non-renewable 180-second Stop deadline on receipt. Already buffered chunks may finish arriving under the one-chunk acknowledgement rule, but none may exceed the declared final counts. Transcription starts only after all declared bytes/chunks match. The promise returns one terminal result after process exit and stream closure. |
+  | `cancelDictation` | `jobId` and `generation`. Invalidate first; stop capture and cancel pending writes/inference. Acknowledge only after confirmed process-tree exit and cleanup, or return a cleanup error and keep new jobs blocked. Cancellation is idempotent for the same owner; it never affects a replacement job. |
+
+  Results echo `jobId` and `generation` and use a strict discriminated union:
+  `{kind: "transcript", text}`, `{kind: "no-speech"}`,
+  `{kind: "cancelled"}`, or `{kind: "error", code}`. Error codes distinguish
+  `not-ready`, `busy`, `stale-job`, `invalid-audio`, `audio-limit`,
+  `backpressure`, `engine-failed`, `invalid-output`, `output-limit`, `timeout`,
+  `resource-limit`, and `cleanup-failed`. Pre-job refusals return typed errors
+  without inventing a job ID. Raw engine text, stderr, paths, and exception
+  details never become error messages. Permission denial and device loss are
+  renderer capture errors; they cancel the matching main job. Invalid data
+  for the active job cancels that job; foreign/stale requests are inert
+  refusals and must not cancel a newer or differently owned job.
 
   Proposed initial ceilings are one dictation job, 120 seconds of audio,
   mono 16 kHz signed 16-bit PCM, 64 KiB maximum IPC chunks with one unacknowledged
   chunk, 4 MiB total PCM/WAV data, and 16 MiB of app-owned audio buffers.
   Reject excess data in main, not only in the recorder. Stop capture at the
   duration cap and show why. Bound each engine run to 180 seconds after Stop,
-  two CPU threads, 2 GiB process memory, and a model file no larger than
-  512 MiB. These are proposed limits, not measured performance or a promise
+  two inference threads, 2 GiB committed virtual memory, and a model file no
+  larger than 512 MiB. These limits are not measured performance or a promise
   that every model fits; reject a model/runtime that cannot obey them.
 
-  Keep audio in memory until a file-only engine requires one job-scoped WAV
-  under app-owned user data, outside projects, chat metadata, SDK directories,
-  and shared OS temporary folders. Bound total job files to 8 MiB. Delete
-  audio and transcript scratch output after insertion, cancellation, failure,
-  or timeout. Remove abandoned job files before enabling capture on restart;
-  if cleanup fails, report it and block a new job until resolved. Never log
-  audio, transcript content, or dictated secrets. No recording or live job
-  resumes after reopen.
+  Capture converts finite samples to mono 16 kHz PCM16 before IPC; do not send
+  browser WebM/Opus or raw floating-point samples to this adapter. Bound
+  resampling, transfer copies, pending chunks, and WAV assembly within the
+  16 MiB aggregate app-owned audio-buffer ceiling. Keep only one chunk awaiting
+  acknowledgement; never build an unbounded IPC or recorder queue. If bounded
+  capture buffers cannot wait for an acknowledgement, stop and report
+  `backpressure`, not dropped samples or silent truncation. At Stop, release
+  all tracks and capture processors, freeze final counts, request finish, and
+  drain only that bounded captured tail. The deadline includes this drain and
+  process startup; it does not restart at spawn.
+
+  **Proposed fixed process/audio contract.** Main adds a 44-byte RIFF/WAVE
+  header for PCM format `1`, one channel, 16,000 samples/second, 32,000
+  bytes/second, two-byte block alignment, and 16 bits/sample. Main rejects more
+  than 1,920,000 samples (3,840,000 PCM bytes), even below the 4 MiB ceiling.
+  At 120 seconds, WAV plus PCM is 3,840,044 bytes. Empty or all-zero PCM needs
+  no engine run. Do not infer reliable silence handling from CLI exit alone;
+  silent/noisy fixtures remain engine/device acceptance checks. Use the
+  manifest-owned absolute executable path, no shell, and exactly this argument
+  vector:
+
+  ```text
+  whisper-cli.exe --model <main-owned-pinned-model> --file - --threads 2 --processors 1 --no-gpu --language auto --duration 120000 --no-timestamps --no-prints
+  ```
+
+  The executable name above is not a PATH lookup; the model placeholder is
+  resolved only by main. On 2026-11-06, the author approved automatic language
+  detection with transcription in the detected language, without translation
+  or automatic Send. Do not pass `--translate`, `--detect-language`,
+  `--output-file`, or an extra VAD model. `--detect-language` exits without
+  transcription; on Windows,
+  `--output-file -` opens `CON` rather than stdout. `--duration 120000` limits
+  audio processing, not the wall-clock run. `--no-prints` does not suppress
+  all stderr.
+
+  Pipe the WAV to binary stdin; honor write backpressure and close stdin at
+  its exact byte count. Drain stdout and stderr concurrently. Stdout is
+  unframed UTF-8 plain text, not JSON or a sequence of IPC messages. Decode
+  incrementally with fatal UTF-8 checks, including an incomplete final
+  sequence; reject NUL and controls other than tab/CR/LF. Normalize line
+  endings to LF and trim outer whitespace, but do not heuristically remove
+  transcript words. Count the 16,000-code-unit cap before trimming. Apply the
+  64 KiB combined byte cap before decoding; count and discard raw stderr
+  without logging or displaying it. On overflow, discard partial text and
+  terminate the job. No streaming text reaches the composer. Accept a result
+  only after stdin completion, stdout/stderr closure, exit code zero, no
+  supervisor violation, and an unchanged active job generation. Broken pipes,
+  abnormal exit, timeout, invalid UTF-8, and output overflow return typed
+  errors, never a partial transcript.
+
+  Main uses the manifest, controlled working directory/environment, and
+  pre-inference Windows Job Object supervisor specified in ADR 0012. On
+  2026-11-06, the author approved two inference threads and a 2 GiB committed
+  virtual memory cap. Supporting threads are permitted; this is not a limit
+  of two total OS threads or a RAM working-set cap. The flags request the
+  inference-thread count, and the supervisor must enforce the memory cap.
+  An unsupported supervisor or unenforced limit keeps readiness false;
+  policy approval is not runtime proof. Never bypass containment to test the
+  real engine. On deadline or cancellation, invalidate the generation before
+  kill, stop
+  accepting audio/results, and await process-tree exit plus pipe closure.
+  Bound termination confirmation to five seconds; if exit cannot be confirmed,
+  return `cleanup-failed` and keep further jobs blocked. Do not release the
+  active slot merely because `kill` was requested.
+
+  This candidate writes no audio or transcript job files. Retain the 8 MiB
+  total job-file ceiling and abandoned-file cleanup gate; a future file-only
+  adapter would need an explicit contract amendment, not an automatic
+  fallback. Any cleanup is main-owned under app-owned user data, outside
+  projects, chat metadata, SDK directories, and shared OS temporary folders.
+  Remove abandoned job files before enabling capture on restart; if cleanup
+  fails, report it and block a new job until resolved.
+
+  Release audio buffers after delivery or any terminal failure/cancellation.
+  Keep at most one bounded review transcript, only in renderer memory until
+  Insert/Discard; starting another job requires resolving that review first.
+  After insertion/discard, release transcript references in both processes.
+  Do not persist the draft snapshot, review text, audio, or live job in chat
+  metadata, logs, telemetry, crash attachments, or project/SDK files. Buffer
+  release is not a claim of secure memory erasure. Inserted text is ordinary
+  composer text and leaves the app only through a later deliberate Send.
+  No recording or live job resumes after reopen.
 
   Cancel, project switch, window close/hide, or renderer loss stops tracks,
   terminates the owned engine job, removes scratch files, and invalidates late
@@ -673,6 +1091,21 @@ they explicitly replace.
   low-memory condition, or cleanup error never starts cloud transcription.
   Once inserted, transcript text follows ordinary composer sending rules;
   local transcription does not imply that a later Send is local.
+
+  **Next source-only scope — Integrations Luna:** Implement this boundary,
+  bounded adapter, renderer lifecycle, and shared Settings/first-use setup
+  offer with synthetic PCM, controlled process streams, device fixtures,
+  and download-state fixtures. Verify acknowledgements/backpressure,
+  malformed chunks, byte/character limits, split and invalid UTF-8, stderr
+  overflow, startup/write/exit failures, Stop timeout, cancellation awaiting
+  exit, duplicate/late jobs, draft/selection/target changes, Insert/Discard,
+  and zero SDK/send/persistence calls. Check both setup entry points, complete
+  disclosure, no download before explicit consent, real progress/error state
+  mapping, Cancel/Retry/cleanup, preserved typing, and no engine/microphone
+  activation after download. Fixtures are test evidence only, not a
+  production engine or device. Keep readiness false until the complete pinned
+  package, supervisor, packaged offline fixture, and separately authorized
+  device checks pass. All CHAT-45 acceptance checks remain Planned.
 
 #### Fluent UI 2 throughout the app
 
@@ -755,6 +1188,14 @@ they explicitly replace.
   data the current model supplies; report any wider project diff gap instead
   of showing invented changes.
 
+  **Review changes** in Chat opens the affected edition’s Changes view.
+  **Open in editor** selects that edition’s Editor view and corresponding saved
+  item, or its surviving parent when the item is absent. These actions preserve
+  the candidate, unsaved work, and saved source. Keep the invoking Chat review
+  control as the external opener so closing the edition can return focus to it.
+  This Changes-view flow does not satisfy CHAT-41’s Planned inline field/order
+  diffs or Next/Previous navigation.
+
 #### Cross-edition chat and canvas scope (Proposed)
 
 The cross-edition feature remains Proposed. Its bounded D1 technical
@@ -781,12 +1222,14 @@ implementation checks remain Planned.
   The author can type `@` to open a searchable picker for editions and project
   References. Offer a Reference for context only when its bounded content
   representation is implemented; do not imply that a stored Reference can
-  be read by the model. Show the picker as a rounded, scrollable floating
-  list. Each row shows an icon, readable name, and muted type or parent label.
+  be read by the model. Show the picker directly as a small, rounded, scrollable
+  floating suggestion list, not as a dropdown or select control. Each row shows
+  an icon, readable name, and muted type or parent label.
   Highlight the active row with a pale gray surface in light theme and a blue
   left selection bar. Support Up/Down, Enter, and Escape with accessible
-  Fluent UI 2 combobox/listbox semantics. Selecting an item inserts a
-  readable, removable mention at the caret and does not send the message.
+  Fluent UI 2 combobox/listbox semantics. Selecting an item adds its visible,
+  removable mention tag to the composer and inserts its readable label at the
+  caret. Selection does not send the message.
   Preserve the mention's typed stable ID, not its display text. A pasted or
   typed literal `@` string is plain text unless the author selects an item.
 
@@ -799,6 +1242,48 @@ implementation checks remain Planned.
   content sent for each Reference; do not add a required preview-confirm step.
   Selecting a mention does not send, apply, grant permissions, or expand
   context.
+
+  **Selected image References — Proposed.** The current renderer shows
+  removable text-only mention tags. Selecting a retained image Reference
+  through `@` or **Add to Chat** must also show its actual local image in a
+  compact tile above the textarea, not only an icon, tooltip, or hover preview.
+  Show one tile per selected Reference ID, with a readable, disambiguated
+  name and an accessible image name. Fit the image without cropping; wrap
+  tiles without obscuring typing or Send. Keep other mention types as honest
+  name/type labels; do not generate document or video previews for this change.
+
+  A thumbnail identifies the retained image, not permission to send it.
+  Preserve the selected representation: a mention that selects saved notes
+  shows **Saved notes only**; displaying its image does not switch the request
+  to image content. **Add to Chat** explicitly selects image content. Keep
+  Reference context distinct from edition update targets. Importing an image
+  into the library alone does not select it for Chat.
+
+  Make the thumbnail a named button that opens the shared expanded viewer
+  under [PIPE-RESOURCE-6 and PIPE-RESOURCE-14](./demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed).
+  Keep its remove control separate, not nested inside the thumbnail button.
+  **Remove from Chat** clears that Reference's content selection and matching
+  mention tokens while preserving unrelated draft text, other selections,
+  edition targets, library records, retained bytes, and edition links.
+  Return focus to the composer after removal. Keep stable IDs rather than
+  resolving identity from a label or thumbnail URL.
+
+  Local preview, expansion, and editing do not depend on Copilot readiness
+  or selected-model image support. An incompatible model may still block
+  Send through the existing capability checks; it must not prevent a valid
+  local preview. Selection, removal, expansion, and local markup Save never
+  dispatch a model request, upload, or automatic retry. Keep existing intake
+  enrichment policy separate; do not invoke enrichment to obtain a preview.
+  Preserve main-owned request snapshots, content validation, and explicit Send.
+
+  Keep the default composer concise: show the selected model in its existing
+  control, target editions with their included saved-story scope, selected
+  Reference tiles, and each selected representation. Do not repeat this
+  information in a long context paragraph. Keep full Request details optional
+  and errors visible. Show a loading state, then the image or **Preview
+  unavailable**, without removing the label or remove control. A failed
+  thumbnail does not authorize silently omitting selected context. Apply the
+  shared preview identity, transport, and stale-result rules in PIPE-RESOURCE-6.
 
   Resolve each mention against the validated open project at send time. Show
   enough parent/type context to distinguish duplicate names. A rename keeps
@@ -876,10 +1361,12 @@ implementation checks remain Planned.
   description-only; a single-edition request without resources remains exactly
   `{message, story}`.
 
-  Require this exact result shape with one strict generated Story per target:
+  Require this exact result shape with a bounded Markdown `message` and one
+  strict generated Story per target:
 
   ```json
   {
+    "message": "the assistant's reply",
     "editions": [
       { "editionId": "stable-edition-id", "story": {} }
     ]
@@ -888,6 +1375,9 @@ implementation checks remain Planned.
 
   Each `story` in the result stands for one complete generated Story that
   passes the strict existing Story schema; `{}` is not a valid result Story.
+  `message` has a 16,000-character limit and uses CHAT-40's bounded streaming,
+  local transcript history, and terminal cleanup. Do not replace it with a
+  fixed app summary.
 
   Validate the whole result before creating a candidate. The returned edition
   IDs must match the requested IDs exactly, once each; reject unknown,
@@ -1714,6 +2204,10 @@ new orchestration runtime.
 - **CHAT-27:** The chat client never runs code that an agent supplies.
 - **CHAT-28:** Every mutating action needs an approved ApprovalCard before it
   runs (CHAT-6).
+  The Proposed CHAT-55 project-creation flow is a narrow exception: it uses
+  the existing trusted project-details dialog and native folder picker
+  confirmation, not a model-generated ApprovalCard. A response or card alone
+  cannot authorize creation.
 - **CHAT-29:** The app writes an audit log entry for every chat-initiated
   action: the message, the triage decision record, the change set or job, and
   any approval or rejection, with time and actor.
@@ -1756,13 +2250,16 @@ Extend those boundaries for chat rather than changing the M1 generation input.
   `{ "message": string, "story": Story, "a2uiMessages": string[] }`.
   `message` is Markdown with a 16,000-character limit. Each `a2uiMessages`
   item is a JSON-encoded A2UI message string. Decode and validate each item
-  with the strict A2UI schema before use. Multi-edition requests use the
+  with the strict A2UI schema before use. CHAT-54 batch requests, including one
+  target with selected References or resources, use the
   strict response `{ "message": string, "editions": [...] }`; each edition ID
   must match one requested target exactly once, and each Story must pass the
   existing Story schema. The Markdown `message` also has a 16,000-character
-  limit. Reject unrequested fields. The variable no-resource prompt stays
-  exactly `{message, story}`. M1 **Generate draft** keeps its Story-only
-  response schema and does not stream model prose.
+  limit. Reject unrequested fields. The single-edition, no-resource prompt
+  stays exactly `{message, story}`. M1 **Generate draft** keeps its
+  description-only input and uses CHAT-40's response envelope and bounded
+  Markdown stream. The separate legacy Story-only generation API remains
+  unchanged.
 
   Use a bounded incremental root-message JSON parser to display only the
   Markdown `message` field. Never display raw JSON, partial Story data, or
@@ -1789,6 +2286,316 @@ Extend those boundaries for chat rather than changing the M1 generation input.
   protocol validation, and action authorization. The Fluent renderer owns
   only presentation and user gestures. The canvas host owns instances and
   selection; `ProjectStore` remains the only source write boundary.
+
+### Copilot readiness and connection card contract — Proposed
+
+This amendment changes Settings presentation and the existing check lifecycle,
+not the account-quota API. In the current source, `src/renderer/index.ts`
+already calls `checkCopilot()` at startup. Its Settings row always renders
+**Check Copilot**, and `openSettings()` and `selectCopilotSettings()` do not
+ensure a check. `CopilotService.check()` in `src/main/copilot.ts` uses the
+injected `DraftClient` to start the runtime, check authentication, and list
+models. It currently returns only `ready`, `message`, and `models`.
+
+#### Account evidence and presentation
+
+The installed public SDK 1.0.28 declares `GetAuthStatusResponse` in
+`dist/types.d.ts`, with optional `host` and `login` alongside
+`isAuthenticated` and `authType`. `CopilotClient.getAuthStatus()` in
+`dist/client.js` calls `auth.getStatus`; it does not need a Chat session.
+Use only these reported optional identity fields for this connection card.
+The existing stored-user gate remains
+`isAuthenticated === true && authType === "user"`. Other authentication
+sources must not produce an accepted account or a ready connection.
+
+Use the existing Copilot product mark, Fluent components, and theme tokens in
+one plain, rounded connection card. Keep its title **GitHub Copilot**; a model
+vendor is not the account provider. During actual checking, show a labelled
+Fluent spinner and **Checking Copilot…**, with a stable polite status region
+and local `aria-busy`. Respect reduced motion. Show **Ready** and a green
+check only after both stored-user authentication and selectable models are
+confirmed. If both identity fields are reported, show
+**Provided by the GitHub account @\<login> on \<host>.** Substitute only
+validated reported values, rendered as text. Normalize the host for display
+without exposing embedded credentials or inventing `github.com`. If either
+field is absent or invalid, show only the known detail or
+**Stored Copilot sign-in is ready.** Missing optional identity does not by
+itself make valid model readiness fail.
+
+Keep signed-out, unavailable, and failed states distinct, with a specific
+plain-language reason and explicit Retry. Authentication alone, including
+an account name, is not model readiness. Do not show a success mark when no
+selectable models are available. Keep Retry keyboard-accessible and disabled
+while its check is pending; completion must not move focus. Do not retain a
+manual-first Check button or repeat setup instructions beside a ready card.
+
+Do not add display names, avatars, plan names, AI-credit balances, percentages,
+or reset dates to this card. Those values are not fields of this readiness
+response. This does not claim that the SDK has no other plan or usage types.
+The reference screenshots supply visual direction, not account evidence or
+permission to enumerate, create, switch, or sign in accounts.
+
+#### One owned check and snapshot
+
+Keep one current in-flight check and one memory-only readiness snapshot in
+the existing `CopilotService`; use its injected SDK boundary. Startup starts
+the check. Entering Copilot Settings ensures an unstarted or invalidated check,
+joins an in-flight check, or displays the settled snapshot. Reopening,
+searching, selecting, or rendering the pane does not retry a settled failure.
+Explicit Retry starts a new attempt after an issue. Use no polling, freshness
+timer, new user configuration, account runtime, or general lifecycle framework.
+Do not persist readiness, identity, or model inventory.
+
+The owned check must:
+
+1. Capture its check/client generation and verify stored-user authentication
+   before listing models. Normalize only reported selectable models and
+   capabilities, preserving the existing policy, no-Auto, selected-model, and
+   supported-effort rules.
+2. Before publishing a combined account/readiness result, recheck stored-user
+   authentication after model discovery and compare the reported identity,
+   or use an equivalently proven existing identity generation. Reject a
+   changed, lost, or inconsistent known identity; never attach one account's
+   identity to another account's model result. If no identity was reported,
+   a valid stored-user recheck can still produce Ready without account details.
+   On a known account change, invalidate the old client-scoped model inventory
+   rather than relabelling it for the new account.
+3. Bound the whole attempt with the existing injected 120-second deadline,
+   starting before any awaited retirement of a prior owned client/runtime or
+   client startup. Include that retirement, startup, authentication, model
+   discovery, final identity verification, and any cleanup awaited before settling.
+   On timeout, leave Checking, invalidate that attempt, and release the
+   coalesced slot without waiting for an unresolved SDK or cleanup promise.
+   Consume late rejections without letting them change the current snapshot.
+4. Fence publication and cleanup by the captured client and owned runtime.
+   Reset, sign-out, or supersession clears current-safe account presentation.
+   A late success, failure, cleanup, or completion handler cannot overwrite a
+   replacement snapshot, stop a replacement client, or remove its runtime.
+   If safe cleanup cannot finish by the deadline, retain the affected owned
+   resources and report incomplete cleanup; do not leave Checking active.
+
+The SDK caches the first successful `listModels()` result until disconnect.
+A repeated call is not a promise of a fresh model-catalog network read.
+After a no-selectable-model outcome (empty inventory or no entry surviving
+the existing selection rules), explicit Retry must retire the captured prior
+owned client and runtime before constructing a fresh owned client for model
+discovery. Apply the idle protection below. Do not reuse the prior client's
+cached catalog, even if the reported account is unchanged. If the prior owned
+resources cannot retire safely, settle as unavailable with a specific
+cleanup-failure reason; do not construct a replacement or claim that a
+fresh-client check has started. This rule does not force catalog refresh for
+ready clients or on Settings reopening.
+
+Out-of-app account changes are observed at a later identity check, not
+continuously. Host/login verification is readiness evidence, not CHAT-56's
+selected-account binding or proof that no unobserved account switch occurred.
+
+Checking is not workspace-busy state and must not block local editing,
+saving, or navigation. While a model request is active, reuse the settled
+snapshot or defer one needed check until the existing idle transition; do
+not reset its client or abort its model request. Do not present deferred work
+as an active SDK check. During an actual readiness check, prevent new model
+dispatch through the existing readiness gate. Preserve the active request's
+Stop control, typed input, candidates, and request lifecycle.
+
+#### Existing transport and quota separation
+
+Extend the existing `CopilotStatus` and argument-free `checkCopilot()` IPC
+only with allowlisted outcome/reason fields and optional display host/login.
+Main owns validation, snapshot lifetime, coalescing, deadline, and late-result
+rejection. Use the existing trusted app-window guard before returning account
+identity. Preload forwards the narrow result; the renderer presents it.
+Do not expose raw authentication objects, credentials, or account selectors.
+Checking creates no session, resumes no owner, sends no turn or project data,
+and does not enumerate accounts, switch accounts, or add an auth fallback.
+
+Reuse shared main-owned identity normalization and invalidation with the
+planned [account-quota contract](#copilot-account-quota-contract--proposed).
+Do not introduce a second account transport, selector store, quota cache, or
+usage refresh loop. Any future usage presentation consumes that contract's
+snapshot and availability rules. This readiness amendment neither changes
+its API, reader, selector, cache, units, nor eligible-owner prerequisite.
+Unknown quota must not downgrade an otherwise ready connection, and a
+successful readiness check does not establish available quota.
+
+### Copilot account-quota contract — Proposed
+
+CHAT-56 is a narrow read-only exception to the request-adapter wrapper's
+method limit above. It grants no additional model, tool, or session-lifecycle
+capability.
+
+The installed public SDK 1.0.28 exposes the experimental
+`client.rpc.account.getQuota({ selectionId })` surface. Its
+`AccountGetQuotaResult.quotaSnapshots` maps quota keys to
+`AccountQuotaSnapshot` values. Those values declare request units through
+`entitlementRequests` and `usedRequests`, plus `remainingPercentage`, `overage`,
+`isUnlimitedEntitlement`, `usageAllowedWithExhaustedQuota`,
+`overageAllowedWithExhaustedQuota`, and optional ISO 8601 `resetDate`.
+The unlimited entitlement sentinel is `-1`, not a negative finite budget.
+The response contains no account identity, service observation timestamp,
+plan name, or account AI-credit allowance. These are source declarations,
+not evidence of a live account response.
+
+#### Credential-free account binding
+
+The credential-free active-account reader is
+`session.rpc.accounts.get({ query: { kind: "activeAccount" } })`, not a
+server-scoped `client.rpc.accounts` method. The shipped
+`dist/generated/rpc.js` maps it to `session.accounts.get` with a session ID.
+In `dist/generated/rpc.d.ts`, `AuthReadQuery` declares `activeAccount`,
+`AuthReadValue` returns optional `account: AccountStatus` and
+`authInfo: AuthIdentity`, and `AccountStatus` includes `host`, `login`,
+`active`, and `selectionId`. `AuthIdentity` is explicitly credential-free.
+No accounting-only session, new turn, cold resume, or session retention is
+authorized to obtain this reading.
+
+Main must use the following order when a genuine eligible Chat SDK owner
+already exists:
+
+1. Capture the client, owner, account, and refresh generations. Verify the
+   existing stored-user authentication gate and read the credential-free
+   active account through that owner. Require a recognized active-account
+   result, a nonempty `selectionId`, and a matching stored-user host/login
+   and safe authentication identity. Missing or inconsistent binding means
+   unknown; do not proceed with quota acquisition.
+2. Keep the resolved selector in main and call
+   `client.rpc.account.getQuota({ selectionId: mainResolvedId })`. Never omit
+   the selector or fall back to the default current account. The quota
+   response has no identity with which to repair a misbound read.
+3. Before publishing, re-read the credential-free active account and verify
+   the same selector, identity, stored-user gate, client, owner, and
+   generations. Reject a changed, missing, retired, or superseded binding.
+   Pinning acquisition to the selector prevents an A-to-B-to-A account
+   change during the read from substituting B's quota for A's quota; matching
+   before/after login strings alone does not establish that.
+
+The entire sequence shares CHAT-56's deadline. A missing owner, unsupported
+safe reader, rejected selector, or inability to enforce selected-account
+acquisition produces unavailable/unknown, not a guessed account reading.
+Do not call the legacy `account.getAllUsers` or `account.getCurrentAuth`
+surfaces: their response contracts can carry credentials. Do not acquire,
+read, forward, or log credentials, enumerate accounts, switch accounts, or
+introduce an environment-token, explicit-token, or `gh` fallback.
+
+#### Main/preload/renderer boundary and ownership
+
+The proposed app-owned `CopilotUsageSnapshot` carries a refresh generation,
+an opaque account epoch, credential-free host/login, a source discriminator,
+the last-check time, availability and reason, and validated quota rows.
+Retain absent or invalid measurements as unknown. Do not expose the SDK
+`selectionId`, raw authentication objects, raw SDK events, prompts, reference
+content, or sensitive diagnostics to the renderer or persistence.
+
+The proposed `DesktopApi.getCopilotUsage(refresh: boolean)` accepts only a
+validated boolean through trusted app-window IPC. The renderer cannot supply
+an account selector or token. `false` reads main's memory only; `true`
+requests the bounded refresh. Keep the first slice on the existing injected
+SDK client boundary; a missing capability must not construct an alternate
+client or start a session. Main owns normalization, identity checks, cache
+lifetime, the deadline, and late-result rejection. The renderer owns the
+Fluent control and popover, including labelled states, keyboard activation,
+Escape close, focus return, and readable values without relying on color.
+
+Integrations is the accountable implementation owner. Experience owns the
+renderer contribution, and Quality owns the offline fixtures. Extend
+`src/main/copilot.ts`, shared IPC, preload, and renderer wiring only in a
+coordinated implementation slot after the active SDK-adapter edits finish.
+Use focused usage normalization/cache code and injected SDK/clock fixtures;
+do not add a custom remote quota endpoint, dependency, project-schema change,
+or accounting runtime.
+
+#### Secondary statistics are not delivered
+
+The SDK declares `session.rpc.usage.getMetrics()` for session consumption,
+`assistant.usage` for per-call usage, and `session.usage_info` for current
+context tokens and token limit. They are not account quota.
+`session.rpc.quota.get()` reads a session-held account projection without a
+network request; its `providerQuotas` can distinguish units, authoritative
+budgets, advisory balances, and admission states.
+`session.rpc.quota.refresh()` can refresh the provider model catalog and
+retain old quota on failure. Neither projection nor a quota event guarantees
+a settled post-charge balance. Do not silently replace CHAT-56's selected
+account read with any of these paths.
+
+The current app's shared stream/event contracts do not establish the typed
+usage payload needed for secondary statistics. Incidental raw event data is
+not a supported renderer contract. No AI-credit budget, token-to-credit
+conversion estimate, context percentage from model capability alone, quota
+warning drain, or compaction action is authorized by this first slice.
+
+### Welcome setup contract — Proposed
+
+Main owns a request ID and a no-active-project workspace epoch for CHAT-55.
+Validate both before dispatch, after asynchronous preparation, and before
+accepting results or creation gestures. Do not use a fake project ID,
+edition ID, or saved-source version.
+
+The exact variable model input is `{ "message": authorMessage }`, with fixed
+setup instructions and a strict response schema. Preserve the existing
+1-to-12,000-character message limit and reject whitespace-only input.
+Request details expose the actual input, instructions, schema, model, and
+supported settings. Do not add recent-project metadata, another project's
+content, transcript history, files, references, canvas state, or app-added
+filesystem paths. Literal paths already typed by the author remain message
+text only; never resolve them.
+
+The proposed strict response is:
+
+```json
+{
+  "message": "Assistant explanation",
+  "project": {
+    "name": null,
+    "description": null
+  }
+}
+```
+
+`message` is required and bounded to 16,000 characters. `project` is either
+`null` or the displayed object. A non-null name is nonblank and at most
+120 characters. A non-null description is nonblank and at most 12,000
+characters. Reject unknown fields. `project: null` offers clarification or
+directs the author to the existing manual Open action; it grants no operation.
+
+Model output supplies no project IDs, paths, file bodies, shell commands,
+approvals, Story, or A2UI actions. Main and the existing creation flow assign
+domain identity and filesystem effects after trusted author actions.
+**Review project** is a trusted app-owned control using the existing native
+card pattern; it requires no A2UI catalog change. Do not make it an SDK canvas
+callback or let model output claim a user gesture.
+
+Use the existing isolated, tool-free SDK configuration. Keep canvas
+registration, skills, discovery, MCP, filesystem tools, shell tools, ambient
+context, and session-history input off. Dispose of the setup session after
+its one response or failure. A later edition Send creates its own normal
+request owner. This path does not depend on native canvas bootstrap or cold
+resume. Extend the existing structured-response helper in
+[CopilotService](../../src/main/copilot.ts), not the edition Story schema or
+its exact request/result envelopes.
+
+Store Welcome messages and the composer draft in one separately validated
+app-local metadata record, outside project source and SDK directories. Reuse
+the existing serialized, validated replacement mechanism. Do not loosen the
+project-owned `ChatUiState` contract. Restore pending outcomes as interrupted
+and controls as inactive; do not restore a live proposal or approval.
+Welcome history stays Welcome-owned and is not copied into an unrelated
+project or sent as context. Extend the existing trusted main/preload/shared
+IPC boundary only for bounded Welcome send/load/save operations; do not add
+a generic model action dispatcher.
+
+Bind each creation attempt to a main-held, single-use operation identity.
+Duplicate gestures or delivery must join the running attempt or return its
+known result, not choose another fresh directory. Resolve an uncertain outcome
+against that attempt's known target before offering another creation attempt.
+This identity grants no model authority or replay permission.
+
+The existing
+[project creation and folder-ownership rules](./demo-authoring-pipeline.md#project-navigation-and-settings-extension-proposed),
+Default edition, and
+[ADR 0009 storage/recovery contract](../architecture/decisions/0009-m1-project-file-layout.md)
+remain canonical. CHAT-55 changes no project schema and needs no new ADR.
+The [Welcome recovery rules](#welcome-project-creation-recovery--proposed)
+below apply before and after the creation commit.
 
 ### Canvas/session bridge — Proposed
 
@@ -1937,6 +2744,67 @@ CHAT-13 function list.
 - If an approval expires or its details change, the action doesn't run, and
   the agent shows a new ApprovalCard.
 
+For the Proposed CHAT-36/44 readiness amendment, a failed or timed-out check
+ends Checking and shows an explicit Retry without dispatching a model request.
+Distinguish no stored sign-in, an unsupported sign-in source, no available
+models, an unavailable runtime, and a failed check. Missing optional host/login
+is not a sign-in failure. Known sign-out, client reset, or supersession removes
+current-safe identity until a new check verifies it. Preserve local authoring
+and any active request's Stop/lifecycle; incomplete cleanup cannot keep the
+spinner active or affect replacement resources. Reopening Settings does not
+automatically retry. Explicit Retry after no selectable models requires the
+fresh-client catalog path above; unsafe prior-client/runtime retirement ends
+with a specific unavailable cleanup-failure reason, not a replacement check.
+Keep diagnostic details out of user-facing messages.
+
+For CHAT-56, a quota failure leaves existing model readiness, typed input,
+editing, and candidates unchanged. Show **Account quota unavailable** with
+the specific reason and explicit retry. The bounded refresh leaves checking
+even when an SDK RPC never settles. Ignore late results after timeout,
+identity change, owner retirement, client reset, or refresh supersession.
+Do not silently recover through a credential-bearing or unselected-account
+read. Any retained last-check values remain stale and account-labelled.
+
+### Welcome project creation recovery — Proposed
+
+- Preserve the Welcome composer draft and local project-form values on
+  cancellation, validation failure, model failure, Stop, or a failed creation
+  prerequisite. Never clear newer text merely because an earlier request
+  completed.
+- Save the pending local message before dispatch. If metadata saving fails,
+  retain the draft, show Retry, and send nothing. A retry of metadata saving
+  makes no model request. Apply CHAT-39's pending-metadata close guard to the
+  separate Welcome record; do not close by silently discarding an unsaved
+  draft or pending metadata.
+- Before a verified project commit, recover a failed creation through the
+  existing transaction rules. Remove only verified attempt-owned artifacts;
+  never recursively delete unknown contents or the selected parent.
+- If cleanup or commit outcome is uncertain, report **Project creation needs
+  recovery**, preserve the draft and recovery files, and block duplicate
+  creation from that attempt. Do not claim that nothing was written. Resolve
+  the known target before retrying.
+- After a verified commit, metadata, catalog, or ownership failures are
+  warnings about their specific subsystem. Keep the created project active
+  and usable where its existing safeguards permit. An ownership setup
+  failure still disables Delete. Retry only the failed metadata operation,
+  not project creation.
+- Welcome metadata restores no request, folder choice, creation authority,
+  or automatic retry after restart. An interrupted creation requires outcome
+  reconciliation, not replay.
+
+**Source gap, not an implemented guarantee.** The current `createDedicated`
+in the [project lifecycle store](../../src/main/project-lifecycle-store.ts)
+creates its child directory before awaiting `ProjectStore.create`, with no
+catch/recovery around that call. A failed physical-layout commit can leave
+recoverable files. Existing
+[transaction recovery](../../src/main/project-transaction.ts) deliberately
+preserves unknown or changed bytes. The requirements above therefore need
+creation-attempt deduplication and outcome recovery through the existing
+storage boundary. They do not establish that every failure currently leaves
+no directory or partial files. This is an implementation gate; no code,
+native SDK bootstrap, or filesystem-failure execution is verified by this
+specification.
+
 ## Acceptance and validation
 
 ### Proposed revision — all checks Planned
@@ -1948,10 +2816,36 @@ authorized implementation/validation task; none occurs during this design.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| Copilot checks automatically without a manual-first row (CHAT-36/44 readiness amendment). | With a deferred fake SDK, exercise startup and Copilot Settings entry together. Assert one owned check, a visible labelled Fluent spinner and polite status while pending, no manual-first Check button, and Ready only after authentication, model validation, and identity recheck. Reopen, search, select, and render Settings repeatedly; assert no extra settled checks or automatic failure retry. Explicit Retry starts one new attempt. | Planned |
+| The connection card uses only reported account evidence (CHAT-36/44 readiness amendment). | Supply host/login together, independently absent, empty, malformed, and containing markup or credential-bearing URLs. Assert safe text, no invented host or account, and valid readiness despite missing optional identity. Reject signed-out and non-user auth before model listing. Assert distinct no-model, runtime-unavailable, failure, and timeout states; no success badge for authentication alone and no avatar, display name, plan, credits, percentage, or reset fields. | Planned |
+| Readiness remains bound to its observed authentication and client (CHAT-36/44 readiness amendment). | Change stored-user authentication or reported host/login between auth and model completion, lose an optional known identity, reset the client, sign out, and supersede the attempt. Assert a final stored-user/identity recheck or equivalent proven generation, rejection of mismatched results, removal of current-safe old identity, and no relabelling of the old client's model cache. Resolve or reject old work afterward; it cannot change the replacement snapshot. | Planned |
+| Explicit Retry recovers after no selectable models (CHAT-36/44 readiness amendment). | Use a fake SDK that caches its first successful model list per client. Return an empty inventory and, separately, an all-disabled inventory. Keep the same account, then make a selectable model available. Reopen Settings; assert no automatic check. Invoke explicit Retry; assert prior owned-client/runtime retirement completes before fresh-client construction, no reuse of the old catalog, one coalesced attempt, and Ready after new-client authentication, model discovery, and identity recheck. | Planned |
+| A stalled readiness attempt or cleanup cannot leave Checking active (CHAT-36/44 readiness amendment). | Inject the existing deadline and independently stall prior-client/runtime retirement, startup, initial auth, models, final auth, and failure cleanup. Assert the complete attempt ends by that deadline, concurrent callers coalesce, the slot is released, and explicit Retry can run. Fail or stall retirement after no selectable models; assert a specific unavailable cleanup-failure reason and no replacement-client construction or startup. Finish old startup/stop/removal promises afterward; assert no replacement-client stop, replacement-runtime removal, newer-state overwrite, unhandled rejection, or model-request abort. | Planned |
+| Readiness preserves model choices and request independence (CHAT-36/44 readiness amendment). | Refresh with a still-supported selected model/effort, removed model, unsupported effort, disabled models, Auto, and empty inventory. Assert existing selection validation, preserved compatible choices, unsupported-effort reset, and no substitute caused merely by checking. Hold a model request while entering Settings and invoking explicit Retry; assert at most one deferred check, usable Stop, and no client reset or retirement before the idle transition. Verify local editing/saving/navigation, typed input, and candidates remain usable; checking alone cannot dispatch another request. | Planned |
+| Readiness adds no account or model side effects (CHAT-36/44 readiness amendment). | Inject SDK, IPC, and clock fixtures; fail on real-client construction. Assert the existing argument-free check channel, trusted-window rejection, allowlisted host/login/outcome only, no raw auth or selector exposure, no persistence, and zero session creation/resume, sends, project-content transfer, account enumeration/switching, credential reads, fallback auth, quota calls, or duplicate usage transport/cache. Repeated SDK-cached model lists must not be labelled fresh network reads. | Planned |
+| Connection states remain accessible and separate from quota (CHAT-36/44 readiness amendment). | Renderer fixtures at 640/720/800/1280 CSS pixels and 200% zoom: verify labelled spinner/status, reduced motion, non-color state text, visible focus, keyboard Retry, Escape and focus return, no focus jump on completion, and no overflow. Missing quota leaves model readiness and Stop unchanged. App reopen starts a new check rather than restoring account/readiness metadata. | Planned |
+| Account quota uses reported request units and separate buckets (CHAT-56). | Inject finite, fractional, zero, unlimited, overage, and multiple-bucket responses. Verify named rows, valid `100 - remainingPercentage` used rings only for one eligible bucket, preserved additional-usage policy, and optional ISO reset handling. No bucket is presented as the whole plan or as AI credits. | Planned |
+| Missing or invalid quota cannot become invented usage (CHAT-56). | Supply empty snapshots, absent reset dates, invalid numbers/percentages, unknown keys, and unsupported methods. Assert Not reported or a specific unavailable state, no zero substitution, no silent clamping, and no token/context/credit fallback. Secondary session statistics remain omitted or Not reported. | Planned |
+| Quota acquisition stays bound to the selected stored-user account (CHAT-56). | Deferred fake SDK: resolve credential-free active account A, assert `account.getQuota` receives A's main-held `selectionId`, switch to B during acquisition and back to A before recheck, and verify only selected-A data can publish. Also leave B active, remove/change the selector or safe identity, retire the owner, reset the client, and supersede the refresh; assert rejection. Fail if a selector is omitted or supplied by the renderer, or a legacy credential-bearing/account-switch surface is called. | Planned |
+| A never-settling quota RPC cannot leave checking stuck (CHAT-56). | Use the injected existing request deadline with a never-resolving identity or quota RPC at each step. Advance the clock; assert checking ends, the coalesced slot is released, no automatic retry occurs, and a later explicit refresh can run. Resolve or reject the old RPC after timeout; it cannot change the new snapshot, readiness, or request lifecycle. | Planned |
+| Quota cache, refresh, and reopening remain honest (CHAT-56). | Inject the clock and account/owner generations. Verify cache-only reads make no SDK call, stale popover opening refreshes once after more than 60 seconds, concurrent triggers coalesce, failed/expired readings lose the current ring, and same-account old data is labelled Last checked. Sign-out/account change clears old values; app reopen starts unknown. No project/chat metadata contains quota or selectors. | Planned |
+| Account-quota fixtures have no implicit external effects (CHAT-56). | Inject SDK, IPC, and clock fixtures and fail on real-client construction. With no existing eligible owner, assert unavailable and zero session creation/resume/retention, model calls, account enumeration/switching, credential reads, external requests, or source writes. Exercise startup/end-of-request/explicit refresh triggers through the fake boundary only. | Planned |
+| The quota control preserves readiness and accessible Chat controls (CHAT-56). | Renderer fixtures: checking, ready quota, unlimited, stale, missing binding, failure, and timeout. Verify labelled Fluent control/popover, keyboard activation, Escape, focus return, readable non-color status, narrow layout, unchanged readiness/Settings, and usable Send/Stop and editing when quota is unavailable. | Planned |
+| Welcome Chat works without an active project, regardless of saved-project count (CHAT-55). | Renderer fixtures with zero and two saved entries. Assert a usable composer, correct disclosure, no edition requirement, and no project-file reads. Keep manual creation usable without Copilot readiness. | Planned |
+| Only deliberate Send dispatches one setup request (CHAT-55). | Fake SDK: exercise typing, startup, settings, button/Enter, repeat, IME, Stop, and timeout. Assert the exact `{message}` input, selected model/settings, one call, and no tools, history, or other-project data. Reject malformed, oversized, and unknown-field responses before any setup control appears. | Planned |
+| Project setup reuses the existing controls and storage (CHAT-55). | Renderer and IPC fixtures: validate the response, activate Review project, edit name/description, choose a parent, and inspect the saved layout, Default edition, ownership, active snapshot, and catalog entry. Assert no second model call and no adoption of existing contents. | Planned |
+| Missing details and cancellation preserve the draft (CHAT-55). | Test null name/description, empty fields, dialog Cancel/Escape, and picker cancellation. Assert required fields, zero project writes, retained composer/form text, and local reopening without another model call. | Planned |
+| Late or foreign work cannot create a project (CHAT-55). | Change active context during model preparation, response, dialog, and picker waits. Deliver old results and repeated gestures. Assert no stale controls, retargeting, second directory, or active-project overwrite. | Planned |
+| Creation failures do not become duplicate or falsely successful projects (CHAT-55). | Inject staging/commit failures and uncertain effects. Inspect actual files, transaction state, active context, operation identity, and catalog. Verify safe recovery, a retained draft, preserved unknown bytes, and blocked replay. | Planned |
+| Post-commit warnings cannot replay creation (CHAT-55). | Fail catalog, ownership, and chat-metadata writes independently after source commit. Assert one valid project, the correct active snapshot, accurate warnings, Delete disabled on ownership failure, and metadata-only retry. | Planned |
+| Normal edition Chat resumes without bootstrap leakage (CHAT-55). | After creation, explicitly send an edition request. Assert its existing exact payload, fresh request/session ownership, unchanged Apply/Undo guards, and no Welcome history or automatic Story generation. | Planned |
+| Welcome persistence restores text, not authority (CHAT-55). | Save/reload Welcome metadata, corrupt it, and interrupt a request. Assert bounded inert history, retained draft where saved, inactive controls, no SDK bootstrap, no project adoption, and no automatic resend. Fail metadata saving before Send and during close; assert zero dispatch, retained text, and the pending-metadata close guard. | Planned |
 | Send is one deliberate action with exact, disclosed context (CHAT-40). | Fake SDK: Enter and Send each dispatch once with exact no-resource `{message, story}`, displayed instructions/schema/model/effort, and no ambient data. Opening Request details never gates Send. For selected resources, compare prompt and attachment bytes/digests with the disclosed snapshot. URL references must finish local capture and redaction review before a separate **Send with reviewed page**. M1 Generate draft stays description-only. | Planned |
 | M1 Generate draft posts its disclosure and runs without a confirmation dialog (CHAT-35). | In Electron with a fake SDK, click **Generate draft** and verify one visible chat message with a separate `project description only` disclosure line, one request, and no modal. Check the request includes only `project.description`; confirm the candidate remains separate until explicit **Apply** or **Discard**. | Planned |
-| Description-only draft streams only its bounded Markdown field (CHAT-35, 40). | With a deferred fake SDK response, click **Generate draft**. Confirm that the request remains description-only and that only matching root `message` deltas appear as Markdown. Invalid or canceled results show no candidate; no Story or A2UI data appears in the stream. | Planned |
-| Interactive streaming shows only bounded Markdown and never previews unvalidated output (CHAT-40). | Feed valid, split, malformed, oversized, truncated, and reordered root-message deltas plus tool, subagent, and reasoning events. Confirm only the matching root `message` field appears as Markdown; no raw JSON, Story, or A2UI data appears. Confirm no candidate becomes active before the final response schema and Story validation pass. Validate A2UI messages separately: suppress invalid surfaces without rejecting a valid Story. Verify the 16,000-character message limit and exact single-edition and batch response shapes. | Planned |
+| Description-only draft streams only its bounded Markdown field (CHAT-35, 40). | With a deferred fake SDK response, click **Generate draft**. Confirm that the request remains description-only and that only matching root `message` deltas appear as Markdown. Invalid or canceled results show no candidate; no Story or A2UI data appears in the stream. Verify that the separate legacy Story-only generation API remains unchanged. | Planned |
+| Interactive streaming shows only bounded Markdown and never previews unvalidated output (CHAT-40). | Exercise single-edition, multi-edition, and one-target Reference/resource requests with deferred final responses; assert incremental `message` deltas appear before final completion. Feed valid, split, malformed, oversized, truncated, and reordered root-message deltas plus tool, subagent, and reasoning events. Confirm only the matching root `message` field appears as Markdown; no raw JSON, Story, or A2UI data appears. Confirm no candidate becomes active before the final response schema and Story validation pass. Validate A2UI messages separately: suppress invalid surfaces without rejecting a valid Story. Verify the 16,000-character message limit and exact single-edition and batch response shapes. | Planned |
+| Current requests show pending feedback and retain completed replies (CHAT-33, 39–40, 54). | With a deferred fake SDK in Electron, send each supported request shape. Before any delta, assert a visible pending indicator. Complete, error, and Stop; assert the indicator ends, any remaining partial text is labelled incomplete, late events are ignored, and the next request has no earlier partial text. Complete a batch, reopen, and verify the sent user message and full validated assistant Markdown remain visible, including a response at the message length limit, not only a fixed summary. Assert restored transcript never enters a model request. | Planned |
+| Current-request activity reports only observed safe facts (CHAT-40). | Supply app facts and public SDK events bound to one explicit Send; verify distinct provenance and request scope. With no safe SDK events, show only known app facts. With tools unconfigured, show no tool activity. Do not invent model progress. Verify that hidden reasoning, raw tool arguments/results, prompts, reference content, paths, and sensitive diagnostics do not appear. Confirm no Activity canvas, retained session, tool framework, or agent runtime is enabled. | Planned |
 | URL references are read before Send and need author review (CHAT-40, PIPE-RESOURCE-15). | Use a fake WebView2 reader and fake model. Confirm the first Send shows **Reading Azure portal page…** or a public-page status, emits no model call, and can be canceled. Verify local redaction, exact capture review, explicit **Send with reviewed page**, timestamped cache reuse, stale refresh, and no automatic capture when the model suggests another reference. | Planned |
 | Stream events remain bound to one request and stop safely (CHAT-40). | Test event sequence starting at 1, project/version/edition binding, unsubscribe, Stop, the 120-second deadline, stale project changes, duplicate terminal events, and late deltas after every terminal state. Confirm no late candidate, surface, or source write. | Planned |
 | Markdown links require a safe explicit action (CHAT-40). | Render Markdown with HTTP(S), credential-bearing, non-HTTP(S), malformed, and plain-text URLs. Confirm only an explicit click on a valid HTTP(S) URL without credentials invokes the trusted external-link action. | Planned |
@@ -1965,7 +2859,7 @@ authorized implementation/validation task; none occurs during this design.
 | Invalid A2UI cannot render executable content or act (CHAT-42). | Test wrong version/catalog/request/revision/sequence, unknown fields/types/actions, raw markup, dynamic paths, cycles, missing/duplicate/shared/unreachable nodes, invalid lifecycle, hostile action context, and limits at/over each ceiling. Verify inert notice and content-free diagnostics; a valid Story still opens in the editor. | Planned |
 | UI actions cannot cross request or approval boundaries (CHAT-42). | Forge/replay action IPC requests, change source or Button bindings, delete the surface, Stop, Apply, Discard, switch project, and reopen. Assert no dispatch, send, mic access, external effect, or implicit Apply/Undo. Valid navigation actions affect only the bound existing canvas. | Planned |
 | Modes and model/settings use only delivered capabilities (CHAT-43–44). | Fake live lists with effort support/value variations, absent limits, disabled models, empty/error/refresh states, and an `Auto` entry. Check local search, real IDs/names, `Auto` is never offered, accurate context-window units, no fake large-window switch, effort passed to SDK, and incompatible effort reset. Plan cannot produce a candidate; Autopilot is disabled. | Planned |
-| Chat matches the supplied reference without showing the agent name (CHAT-36, 43). | Compare the transcript and composer with the supplied reference. Verify flat assistant prose with no visible agent-name header or chip, pale right-aligned user bubbles, generous spacing, compact collapsed summaries backed by real events, context chips above the broad rounded composer, and its compact plus/mode/model/mic/dark Send toolbar. Check the slightly overlapping green/yellow logo badge. Verify accessible role/status names remain present, and no fabricated identity, activity, count, or progress appears. | Planned |
+| Chat matches the supplied reference without showing the agent name (CHAT-36, 43). | Compare the transcript and composer with the supplied reference. Verify flat assistant prose with no visible agent-name header, chip, or per-message Copilot mark; verify the chat's Copilot mark appears only in the chat status. This placement rule does not restrict icons in validated A2UI content or other Copilot-specific app surfaces. Verify pale right-aligned user bubbles, generous spacing, compact collapsed summaries backed by real events, context chips above the broad rounded composer, and its compact plus/mode/model/mic/dark Send toolbar. Check the slightly overlapping green/yellow logo badge. Verify accessible role/status names remain present, and no fabricated identity, activity, count, or progress appears. | Planned |
 | Composer and editor review are accessible and responsive (CHAT-32, 41, 43–44). | Keyboard and screen-reader checks at 640/720/800/1280 CSS pixels and 200% zoom, in light/dark/high-contrast/forced-colors. Verify toolbar order, text growth, visible Send/Stop/mic state, focus, no page overflow, and understandable diff labels without color. | Planned |
 | Fluent UI 2 covers the complete app (CHAT-46). | Inventory all existing screens and control states, including editors, resources, navigation, Settings, dialogs, badges/icons, and A2UI output. Check mounted official Fluent components, provider/tokens, and Fluent System Icons against the inventory. Fail completion for custom lookalikes, emoji, or unstyled app `<select>` controls; exclude only documented system UI. | Planned |
 | Settings and related menus work by pointer and keyboard (CHAT-46). | In Electron, activate Settings and each related menu through pointer and keyboard. Assert the intended handler runs once; check accessible names, icons, hit targets, arrow-key navigation, Escape, focus return, popup stacking/clipping, and no overlap with adjacent controls. Verify real mounted Fluent components, not class names or static markup. | Planned |
@@ -1977,10 +2871,12 @@ authorized implementation/validation task; none occurs during this design.
 | A packaged local engine works within the proposed limits (CHAT-45). | After explicit setup approval, verify pinned runtime/model provenance, terms, Windows package execution, offline transcription from a synthetic audio fixture, cancellation, measured peak resources, and scratch cleanup. Real microphone UX is a separate explicitly authorized device check. SDK/type fixtures alone do not prove this. | Planned |
 | All three panels collapse, reopen, and resize without losing work (CHAT-47). | In Electron, collapse and reopen Projects, canvas workspace, and Chat. Resize each splitter by pointer and keyboard; check bounds, accessible values, minimum sizes, focus, recoverability, and no overflow at 640/720/800/1280 CSS pixels and 200% zoom. Confirm editor and composer state remains intact. | Planned |
 | The tabbed canvas host preserves editor state and exposes only delivered types (CHAT-48). | Switch between Editor and Changes while unsaved edits and selections exist. Confirm Activity is marked Proposed until implemented; Preview and Renders do not appear as inactive controls. | Planned |
-| Changes shows real Demo Creator diffs and safe actions (CHAT-49). | Use a real candidate with added, changed, removed, and moved story items. Verify filtering, hierarchy, counts, before/proposed and before/saved labels, changed-item navigation, and guarded Apply/Discard/Undo. For the proposed project-history extension, verify named local checkpoints, committed-versus-working-tree state, compare, and restore through the guarded project-store path; confirm no arbitrary file staging or history rewrite appears. | Planned |
+| Changes shows real Demo Creator diffs and safe actions (CHAT-49). | Use a real candidate with added, changed, removed, and moved story items. Verify filtering, hierarchy, counts, before/proposed and before/saved labels, changed-item navigation, and guarded Apply/Discard/Undo. Follow **Review changes** in Chat to the affected edition's Changes view, then **Open in editor** to its Editor view. Verify saved-item or surviving-parent selection, preserved candidate/unsaved work/source, and focus return to the live Chat review control after closing the edition. Do not count this navigation check as evidence for CHAT-41's Planned inline diffs or Next/Previous navigation. For the proposed project-history extension, verify named local checkpoints, committed-versus-working-tree state, compare, and restore through the guarded project-store path; confirm no arbitrary file staging or history rewrite appears. | Planned |
 | Navigation respects project and edition ownership (CHAT-53). | Open project details and References, then switch edition-owned Editor/Changes tabs and restore old metadata. Confirm no peer project/reference/edition-navigation canvas tabs, no transferred canvas identity, and preserved edits/selection/scroll. | Planned |
-| Chat mentions preserve explicit targets and bounded context (CHAT-54). | Fake SDK plus Electron: use the accessible picker and keyboard; insert and remove edition and Reference mentions at the caret; verify literal and pasted `@` text stays plain until selection. Test duplicate names, rename, delete, stale IDs, and project changes. Confirm edition mentions resolve by ID as update targets; selected References are context only, show exact included content in optional Request details, and never broaden to linked or unselected content. Unsupported or unavailable Reference content blocks Send instead of being omitted. Selection never sends or applies. | Planned |
-| Chat updates explicit targets across inactive editions safely (CHAT-54). | Fake SDK plus Electron: target A and B while C is active. Assert the exact `{message, editions}` request and strict `{editions}` result; reject missing, duplicate, extra, or invalid results as a whole, including an extra top-level `message`. Also target only A with one selected Reference; assert the one-item request and result, unchanged non-targets, one guarded Apply, and one guarded Undo. Verify that one target with no References keeps the exact legacy `{message, story}` request shape. Review each target in its edition-owned canvas. Test ambiguity, dirty work, stale source, failed save/Undo, duplicate Apply, tab switches, restart, and unchanged C. Assert no implicit send, partial save, or replay. | Planned |
+| Chat mentions preserve explicit targets and bounded context (CHAT-54). | Fake SDK plus Electron: Type `@` and confirm that the small scrollable suggestion list appears directly, without a dropdown or select control. Use enough items to verify scrolling. Select an item by pointer and keyboard; confirm that its removable mention tag appears, its readable label is inserted at the caret, and focus returns to the composer. Use the accessible picker and keyboard; insert and remove edition and Reference mentions at the caret; verify literal and pasted `@` text stays plain until selection. Test duplicate names, rename, delete, stale IDs, and project changes. Confirm edition mentions resolve by ID as update targets; selected References are context only, show exact included content in optional Request details, and never broaden to linked or unselected content. Unsupported or unavailable Reference content blocks Send instead of being omitted. Selection never sends or applies. | Planned |
+| Selected image References show real thumbnails before Send (CHAT-54). | Offline renderer and recording-model fixtures: retain a synthetic clipboard PNG, select it through a mention and Add to Chat, and assert that the rendered image source matches the trusted preview result. Verify one tile per ID, readable duplicate-name context, uncropped fitting, wrapping, concise scope, loading/error states, and no document/video preview generation. With Copilot unavailable or an incompatible-image model selected, assert that the local image still appears, existing Send capability checks remain unchanged, and selection/preview causes zero model requests. | Planned |
+| Image tiles preserve selection, representation, and shared-viewer behavior (CHAT-54). | Offline behavioral fixtures: distinguish saved-notes mentions from explicit image-content selection; select the same Reference through both paths and duplicate mentions, then remove its tile. Assert cleared matching selections/tokens, preserved unrelated text, other targets, library bytes and links, and composer focus. Open both library and composer thumbnails by pointer and keyboard into the shared viewer. Delay preview responses across removal, rename, version/identity change, rerender, and a same-version project-path switch; assert no stale image or wrong-owner result. Reuse the expanded-viewer checks under PIPE-RESOURCE-6/14. | Planned |
+| Chat updates explicit targets across inactive editions safely (CHAT-54). | Fake SDK plus Electron: target A and B while C is active. Assert the exact `{message, editions}` request and strict `{message, editions}` result; reject missing, duplicate, extra, or invalid results as a whole, a missing or oversized `message`, and unknown top-level fields. Also target only A with one selected Reference; assert the one-item request and result, unchanged non-targets, one guarded Apply, and one guarded Undo. Verify that one target with no References keeps the exact legacy `{message, story}` request shape. Review each target in its edition-owned canvas. Test ambiguity, dirty work, stale source, failed save/Undo, duplicate Apply, tab switches, restart, and unchanged C. Assert no implicit send, partial save, or replay. | Planned |
 | Each explicit Send has a fresh one-turn owner and stable app panels (CHAT-50). | Fake SDK: complete two deliberate Sends with the candidate resolved between them. Assert different session/request IDs, exactly one structured send per owner, old-owner retirement before replacement, explicit eligible-panel rebinding, stable instance/buffer/selection/scroll, and no transcript or canvas-state input. Reject old-owner callbacks and out-of-scope panel bindings. Failed preflight leaves the current owner intact. M1 Generate draft stays isolated. | Planned |
 | Native canvas registration and one editor action use the real installed surface (CHAT-15–21, 33, 50). | Installed-SDK transport fixture: exercise declarations, list/listOpen/open/close/action.invoke, same-instance focus, permitted multiple instances, and one editor open/select round trip. Assert separate provider/type/instance/owner/request/domain identities, raw JSON results without a `{result}` wrapper, and zero `send`/`sendAndWait` calls for user actions or local edits after the response. A synthetic transport result alone is not native-runtime acceptance. | Planned |
 | Canvas callbacks cannot claim authority or overwrite stale work (CHAT-50). | Pass malformed/oversized inputs, unknown fields/actions, forged user/approval claims, foreign provider/session/project/edition/item IDs, deleted targets, stale saved versions, and changed local draft revisions. Recheck after deferred asynchronous work. Assert no navigation/write/success for rejected input, no Apply/Discard/Undo through SDK callbacks, no unsent content in model-visible results, and no changed dirty buffers. | Planned |
@@ -2046,6 +2942,41 @@ initial helper failure and the completed verification results.
 | Text in a captured page that asks the agent to publish doesn't produce an approval or action. | Test with a seeded instruction in a capture. | Planned |
 
 ## Rollout and compatibility
+
+**Copilot account quota — Proposed.** CHAT-56 adds an account-only indicator
+and transient app IPC/state; it changes no project schema, request payload,
+session-retention policy, model approval, or account-switch behavior. The
+credential-free reader is session-scoped, so without an existing eligible
+owner the honest first-slice state is unavailable. Do not create a session to
+make the meter appear ready. Ship no secondary session statistics until their
+separate typed data path and owner-lifetime checks exist. Integrations owns
+the coordinated implementation handoff after the canonical document review;
+Experience and Quality supply the UI and fixture work. All acceptance remains
+Planned. The installed experimental API declarations do not establish this
+account's live quota, selector compatibility, billing mode, reset availability,
+aggregation delay, native runtime behavior, implementation, or release.
+Any live validation needs a separate authorized task. This bounded extension
+uses the existing main/preload/renderer ownership and needs no new ADR.
+
+**Welcome project creation — Proposed.** CHAT-55 changes Welcome Chat routing
+and app-local UI metadata only. It does not change the project schema,
+physical-layout decision, existing-project opening behavior, model-selection
+persistence, or edition request/result contracts. Keep manual creation
+available without Copilot readiness. Require the targeted offline checks
+before enablement; native, packaged, and live-model checks remain separate
+evidence. The accepted existing
+[source/metadata boundary in ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md)
+and the storage/recovery rules linked above remain in force. This revision
+does not claim implementation, native SDK bootstrap verification, milestone
+completion, or release.
+
+**Retained-image interaction revision — Proposed.** Implement CHAT-54's image
+tiles with PIPE-RESOURCE-6/14's shared viewer and annotation controls. Reuse
+the existing preview IPC and annotation engine; no new schema, Canvas API,
+registry, dependency, or media-persistence system is required. This revision
+does not change model capability limits or attachment transmission. Its
+acceptance criteria remain Planned; earlier renderer evidence does not
+establish this interaction's implementation or acceptance.
 
 The original M1b foundation sits between M1 and M2 as defined in the
 [roadmap](./milestone-roadmap.md#rollout-and-compatibility). The bounded host,

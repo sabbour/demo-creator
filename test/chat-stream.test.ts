@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import type { ModelInfo, SessionConfig } from "@github/copilot-sdk";
 import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
+import type { CanvasSessionTransport } from "../src/main/sdk-canvas-adapter.js";
 import { ChatService } from "../src/main/chat-service.js";
 import { ProjectStore } from "../src/main/project-store.js";
 import { StructuredMessageStream } from "../src/main/structured-message-stream.js";
@@ -12,6 +13,32 @@ import { copilotRequestFailedMessage } from "../src/shared/copilot-errors.js";
 import { makeTestDirectory, sampleProject } from "./helpers.js";
 
 const generatedStory = { cues: [{ id: "new-cue", narration: "A new plan.", actions: [], componentRef: null }] };
+
+function nativeCanvasTransport(config: SessionConfig, sessionId: string): CanvasSessionTransport | undefined {
+  const canvases = config.canvases ?? [];
+  if (canvases.length === 0) return undefined;
+  const extensionId = config.canvasProvider?.id ?? "";
+  return {
+    sessionId,
+    rpc: {
+      canvas: {
+        list: async () => ({
+          canvases: canvases.map((canvas) => ({
+            ...canvas.declaration,
+            extensionId,
+            canvasId: canvas.declaration.id
+          }))
+        }),
+        listOpen: async () => ({ openCanvases: [] }),
+        open: async () => { throw new Error("Canvas open is not part of this streaming fixture."); },
+        close: async () => { throw new Error("Canvas close is not part of this streaming fixture."); },
+        action: {
+          invoke: async () => { throw new Error("Canvas actions are not part of this streaming fixture."); }
+        }
+      }
+    }
+  };
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -48,7 +75,9 @@ class StreamingClient implements DraftClient {
     this.config = config;
     this.creationStarted.resolve();
     if (this.holdCreation) await this.releaseCreation.promise;
+    const canvasSession = nativeCanvasTransport(config, "streaming-session");
     return {
+      ...(canvasSession ? { canvasSession } : {}),
       onMessageDelta: (listener) => {
         this.listener = this.lateListener = listener;
         return () => { this.listener = undefined; this.unsubscribed += 1; };
@@ -122,6 +151,8 @@ test("one fake-SDK call streams ordered Markdown only and publishes a candidate 
     context.client.lateListener?.('{"message":"late"}');
     assert.equal(context.events.length, 4);
     assert.equal(context.client.unsubscribed, 1);
+    assert.equal(context.client.disconnected, 0);
+    await context.copilot.retireCanvasOwner();
     assert.equal(context.client.disconnected, 1);
   } finally { await context.copilot.stop(); await context.directory.cleanup(); }
 });
@@ -182,22 +213,42 @@ test("stream timeout aborts, unsubscribes and returns a plain terminal error", a
   } finally { await context.copilot.stop(); await context.directory.cleanup(); }
 });
 
-test("batch chat accepts editions-only results and streams an app-owned summary", async () => {
+test("batch chat streams the model reply before publishing a validated whole-batch candidate", async () => {
   const context = await setup();
   try {
     const project = context.store.getSavedProject();
     project.editions.push({ ...structuredClone(project.editions[0]!), id: "edition-2", name: "Second" });
+    project.editions.push({ ...structuredClone(project.editions[0]!), id: "edition-3", name: "Untargeted" });
     const saved = await context.store.save(project, context.saved.snapshot.version);
-    const sending = context.chat.sendBatchMessage("Simplify both.", ["edition-1", "edition-2"], "gpt-6.1-sol", saved.version);
+    const before = context.store.getSavedProject();
+    const message = "**Both editions are ready.**";
+    const editions = [
+      { editionId: "edition-1", story: generatedStory },
+      { editionId: "edition-2", story: generatedStory }
+    ];
+    const sending = context.chat.sendBatchMessage(
+      "Simplify editions one and two.", ["edition-1", "edition-2"], "gpt-6.1-sol", saved.version
+    );
     await context.client.started.promise;
-    assert.notEqual(context.client.config?.streaming, true);
-    assert.equal(context.client.listener, undefined);
-    context.client.result.resolve({ editions: [
-      { editionId: "edition-1", story: generatedStory }, { editionId: "edition-2", story: generatedStory }
-    ] });
+    const response = JSON.stringify({ message, editions });
+    const firstSplit = response.indexOf("Both") + "Both".length;
+    const messageEnd = response.indexOf('"editions"');
+    context.client.listener?.(response.slice(0, firstSplit));
+    context.client.listener?.(response.slice(firstSplit, messageEnd));
+    const pendingEvents = [...context.events];
+    assert.deepEqual(context.store.getSavedProject(), before,
+      "Streaming a preview must not change any saved edition.");
+    context.client.result.resolve({ message, editions });
     const result = await sending;
-    assert.equal(result.candidate.message, "Prepared changes for 2 editions.");
-    assert.deepEqual(context.events.map((event) => event.type), ["start", "complete"]);
+    assert.equal(context.client.config?.streaming, true);
+    assert.deepEqual(pendingEvents.map((event) => event.type), ["start", "delta", "delta"]);
+    assert.equal(pendingEvents[1]?.type === "delta" && pendingEvents[1].delta, "**Both");
+    assert.equal(pendingEvents[2]?.type === "delta" && pendingEvents[2].delta, " editions are ready.**");
+    assert.equal(result.candidate.message, message);
+    assert.deepEqual(result.candidate.editions.map(({ editionId }) => editionId), ["edition-1", "edition-2"]);
+    assert.deepEqual(context.store.getSavedProject(), before,
+      "A candidate must not apply any target or non-target edition.");
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "delta", "complete"]);
     const completion = context.events.at(-1);
     assert.equal(completion?.type, "complete");
     if (completion?.type === "complete") {
@@ -205,7 +256,126 @@ test("batch chat accepts editions-only results and streams an app-owned summary"
     }
     assert.ok(context.events.every((event) => event.editionIds.join() === "edition-1,edition-2"));
     assert.equal(context.client.prompts.length, 1);
-    assert.deepEqual(Object.keys(JSON.parse(context.client.prompts[0]!)).sort(), ["editions", "message"]);
+    assert.deepEqual(JSON.parse(context.client.prompts[0]!), {
+      message: "Simplify editions one and two.",
+      editions: before.editions.slice(0, 2).map(({ id, story }) => ({ editionId: id, story }))
+    });
+  } finally { await context.copilot.stop(); await context.directory.cleanup(); }
+});
+
+test("one-target Reference batch uses the same model-message stream", async () => {
+  const context = await setup();
+  try {
+    const project = context.store.getSavedProject();
+    project.references.push({
+      id: "reference-1",
+      kind: "webPage",
+      uri: "https://example.test/guide",
+      notes: "Selected reference notes."
+    });
+    const saved = await context.store.save(project, context.saved.snapshot.version);
+    const message = "I used the selected Reference.";
+    const references = [{
+      referenceId: "reference-1",
+      representation: { type: "text", content: "Selected reference notes." }
+    }];
+    const editions = [{ editionId: "edition-1", story: generatedStory }];
+    const sending = context.chat.sendBatchMessage(
+      "Use the selected Reference.", ["edition-1"], "gpt-6.1-sol", saved.version, undefined, references
+    );
+    await context.client.started.promise;
+    context.client.listener?.('{"message":"I used the selected Reference."');
+    const pendingEvents = [...context.events];
+    context.client.result.resolve({ message, editions });
+    const result = await sending;
+    assert.equal(context.client.config?.streaming, true);
+    assert.equal(result.candidate.message, message);
+    assert.deepEqual(JSON.parse(context.client.prompts[0]!), {
+      message: "Use the selected Reference.",
+      editions: [{ editionId: "edition-1", story: project.editions[0]!.story }],
+      references
+    });
+    assert.deepEqual(pendingEvents.map((event) => event.type), ["start", "delta"]);
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "complete"]);
+    const completion = context.events.at(-1);
+    assert.equal(completion?.type, "complete");
+    if (completion?.type === "complete") assert.equal(completion.message, message);
+  } finally { await context.copilot.stop(); await context.directory.cleanup(); }
+});
+
+test("batch chat accepts a no-change reply without changing the saved project", async () => {
+  const context = await setup();
+  try {
+    const project = context.store.getSavedProject();
+    project.editions[0]!.story = { cues: [{ id: "new-cue", narration: "A new plan.", actions: [] }] };
+    project.editions.push({ ...structuredClone(project.editions[0]!), id: "edition-2", name: "Second" });
+    project.editions.push({ ...structuredClone(project.editions[0]!), id: "edition-3", name: "Untargeted" });
+    project.references.push({
+      id: "reference-1",
+      kind: "webPage",
+      uri: "https://example.test/guide",
+      notes: "Selected reference notes."
+    });
+    const saved = await context.store.save(project, context.saved.snapshot.version);
+    const before = context.store.getSavedProject();
+    const projectFile = context.store.getOpenProjectContext().filePath;
+    const beforeBytes = await readFile(projectFile);
+    const targetIds = ["edition-1", "edition-2"];
+    const references = [{
+      referenceId: "reference-1",
+      representation: { type: "text", content: "Selected reference notes." }
+    }];
+    const message = "The selected guide confirms both stories are ready.";
+    const editions = before.editions.slice(0, 2).map(({ id }) => ({ editionId: id, story: generatedStory }));
+    const sending = context.chat.sendBatchMessage(
+      "Check both stories against the selected guide.",
+      targetIds,
+      "gpt-6.1-sol",
+      saved.version,
+      undefined,
+      references
+    );
+    await context.client.started.promise;
+    context.client.listener?.(JSON.stringify({ message, editions }));
+    context.client.result.resolve({ message, editions });
+
+    const result = await sending;
+    assert.equal(context.client.config?.streaming, true);
+    assert.equal(result.candidate.message, message);
+    assert.equal(result.candidate.requestId, result.details.requestId);
+    assert.deepEqual(result.candidate.editions.map(({ editionId }) => editionId), targetIds);
+    assert.deepEqual(result.candidate.editions.map(({ story }) => story),
+      before.editions.slice(0, 2).map(({ story }) => story));
+    assert.deepEqual(result.candidate.editions.map(({ diff }) => diff), [[], []]);
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "delta", "complete"]);
+    assert.ok(context.events.every((event) => event.requestId === result.candidate.requestId &&
+      event.projectVersion === saved.version && event.editionIds.join() === targetIds.join()));
+    assert.deepEqual(context.store.getSavedProject(), before);
+    assert.deepEqual(await readFile(projectFile), beforeBytes);
+    assert.equal(context.client.prompts.length, 1);
+    assert.deepEqual(JSON.parse(context.client.prompts[0]!), {
+      message: "Check both stories against the selected guide.",
+      editions: before.editions.slice(0, 2).map(({ id, story }) => ({ editionId: id, story })),
+      references
+    });
+
+    await assert.rejects(
+      () => context.chat.sendBatchMessage(
+        "Send another request.", targetIds, "gpt-6.1-sol", saved.version, undefined, references
+      ),
+      /Discard the current change proposal/
+    );
+    assert.equal(context.client.prompts.length, 1);
+    await assert.rejects(
+      () => context.chat.applyBatchCandidate(
+        result.candidate.candidateId,
+        result.candidate.applyApprovalId
+      ),
+      /batch proposal makes no story changes/
+    );
+    assert.deepEqual(context.store.getSavedProject(), before);
+    assert.deepEqual(await readFile(projectFile), beforeBytes);
+    assert.equal(context.client.prompts.length, 1);
   } finally { await context.copilot.stop(); await context.directory.cleanup(); }
 });
 

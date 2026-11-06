@@ -5,7 +5,8 @@
 This specification is for contributors who build the Demo Creator player: the
 web runtime that the hosted site, the preview, and the film capture all use.
 It defines the three playback modes and the motion rules that apply to all of
-them. Nothing in this document is implemented. The frame-driven motion model
+them. Demo Creator implementation and acceptance remain Planned; the separate
+source prototype below provides reuse evidence only. The frame-driven motion model
 is recorded in
 [ADR 0006](../architecture/decisions/0006-frame-driven-zoom-and-virtual-cursor.md).
 
@@ -123,6 +124,125 @@ Stage mode opens with the `?mode=stage` query parameter.
   options before the cursor clicks one. See
   [Demo authoring pipeline](./demo-authoring-pipeline.md#data-model).
 
+### Published-demo control contract (Proposed)
+
+This is the control surface of the compiled demo site and shared player,
+including the
+[Demo Preview canvas](./demo-authoring-pipeline.md#demo-preview-canvas-and-feedback-proposed).
+It is not the Copilot authoring-session SDK canvas adapter in CHAT-50/F1.
+The canvas adapter owns panel registration, owner bindings and transport.
+The runtime owns only local demo playback and simulation state.
+
+#### Verified source API and limits
+
+The source and exact snapshot identity are in the
+[pipeline reuse map](./demo-authoring-pipeline.md#verified-reuse-map-and-remaining-manual-work).
+At `caldova-v2-custom-training` HEAD
+`b60c37485dff8592cdcfc8aa10f44edbba9efedf`,
+`src\playback\DemoPlayer.tsx:19–31,393–418` declares and installs:
+
+| Existing method | Source semantics |
+| --- | --- |
+| `window.__DEMO_API__.state()` | Returns current typed `DemoState`; this source returns a live state object, not a guaranteed immutable public snapshot. |
+| `status()` | Returns `ready`, `playing`, `finished`, `error`, and `manifest`. Silent readiness can be true without narration; require the narration mode and a current manifest for narrated capture. |
+| `enableNarration()` | Enables narration; callers must wait for validated audio readiness before starting. |
+| `start()`, `pause()` | Start/resume or stop playback. Pause aborts a running interaction and stops audio. Completed interactions are tracked so committed clicks are not replayed on resume. |
+| `jump(beat)` | Restores the first checkpoint for that beat within the selected area; an out-of-area beat is an error. It is not arbitrary-time seek. |
+| `log()`, `interactions()` | Inspect cue capture entries and fired interaction records, including kind, target, anchor/audio offsets and drift. Interaction records are copied; cue logs are not guaranteed immutable. |
+| `advanceCaptureFrame(20)` | Exists only for `record` + `capture` + `frameClock=1`. Requires exactly 20 ms and playing state; returns capture audio time. The capture script also steps the browser clock and animation times before taking a frame. |
+
+The source recognizes `?record`, `?capture=all` or beat capture, and
+`?captions=0|1` (`DemoPlayer.tsx:129–142,179–180`), beat/route/view checkpoint
+links (`src\demo\store.tsx:40–55`), and `?mode=stage`
+(`src\playback\stage.ts:3–4`). These source parameters are not proof that
+Demo Creator already exports them. The typed interaction union in
+`src\demo\types.ts:157–164` supports click/hover/scroll/type/select/focus/zoom,
+window `switch`, and range `drag`. Stable `data-demo-target` mappings and
+`window:<destination>` actions appear in `src\demo\interactions.ts:12–17`;
+the source is not limited to a DOM-selector-only control scheme.
+
+#### Generalized runtime surface
+
+The proposed `DemoRuntime` contract retains the verified method names where
+their semantics fit. The additions below are proposed typed runtime
+operations, not existing SDK methods, endpoints, or an installed npm package.
+
+- **PLAY-27 — Versioned controls:** Compile typed control definitions from
+  the exact accepted Pack and edition actions. Expose their IDs, supported
+  operations/payload schemas, preconditions, state transitions and visible
+  results. The author edits these definitions in Pack Creator and the action
+  plan, not by injecting selectors or script into a published page.
+  A typed `dispatchControl` operation drives only a declared simulation
+  control; reject unknown IDs, invalid payloads and unsatisfied preconditions
+  without mutation. DOM targets are an internal rendering mapping, not the
+  public payload.
+- **PLAY-28 — Readiness and inspection:** Retain `state`, `status`, `log`,
+  `interactions`, `enableNarration`, `start`, `pause`, and beat `jump`, with
+  documented modes/capabilities and immutable bounded result snapshots.
+  `status` additionally identifies the edition/build/lock, runtime API
+  version, selected profile/mode, current cue/action, clock and readiness
+  reason. Distinguish component/assets ready, silent rehearsal ready, and
+  narration ready. Missing fonts/assets, stale narration, unresolved targets
+  or an incompatible Pack block the required capability, not all authoring.
+- **PLAY-29 — Checkpoint driving:** Add typed `reset`, checkpoint `seek`
+  by cue/action ID, `replay`, and stage `step` by direction. Pause and cancel
+  owned motion before restoring. Reconstruct prior accepted transitions and
+  replay only those needed to reach the requested settled checkpoint; never
+  pre-apply that checkpoint's future creation or submit actions. Advance a
+  generation/epoch so delayed work from the previous state cannot mutate
+  the restored state. Reject unknown/out-of-edition checkpoints. Seeking
+  arbitrary audio time is not part of this first checkpoint contract.
+- **PLAY-30 — One transition path:** Manual component controls, choreography,
+  typed programmatic control calls and stage steps use the same validated
+  transition functions. Serialize mutating runtime operations; no interleaved
+  pause/seek/control call can duplicate a committed action. Starting while
+  already playing is a no-op; reset/replay clears the relevant run trace.
+  Readiness failures and invalid operations return a typed failure and leave
+  the last settled state. Stage errors still obey PLAY-6.
+- **PLAY-31 — Deterministic capture:** Keep `advanceCaptureFrame` capture-only.
+  For a 50 fps profile it accepts 20 ms steps; ordinary published/narrated
+  mode has no externally stepped clock. The capture worker advances every
+  required clock/animation in one frame transaction, waits for layout/assets
+  and the rendered state to settle, then records the frame and action/state
+  trace. A profile with an unsupported clock step is rejected. Stepping audio
+  alone or encoding repeated real-time frames is not deterministic capture.
+- **PLAY-32 — Pause for feedback:** A local preview pause stops audio and
+  owned motion, records whether an action committed, and acknowledges a
+  coherent frozen state/image with build, profile, cue/action and actual
+  clock/frame identity. It must not label a request-time screenshot as a
+  settled checkpoint while motion is still running. Resume retains committed
+  state without repeating actions. Picking or annotating the pinned image
+  does not click the component, dispatch a control, Send chat, or edit source.
+  The feedback artifact and send/review flow belong to
+  [Demo Preview](./demo-authoring-pipeline.md#demo-preview-canvas-and-feedback-proposed).
+- **PLAY-33 — Runtime safety:** The public runtime controls only the packaged
+  local simulation. It cannot edit project source, accept a Pack, call a
+  model/Speech service, drive a real product, read arbitrary DOM/files,
+  publish/upload, or consume author approvals. Export declarations and a
+  small typed driving example with the published build; do not require a
+  remote SDK registry or an authoring SDK session to play a site.
+- **PLAY-34 — Presenter help contract:** Runtime capability inspection and
+  presenter assets declare the supported stage commands, key bindings and
+  help availability for that exact build. Test the declaration against the
+  actual handlers. Help in authoring Preview or presenter documentation
+  must not dispatch controls or Send. An on-screen H-help mode, its dismissal
+  behavior and the source's C/X/P changes require the separate presenter-key
+  decision below; this requirement does not override PLAY-4, PLAY-17 or
+  PLAY-18.
+
+#### Presenter-key compatibility
+
+Committed source `StageMode.tsx:235–260` uses Right/Left, Z, C-to-clear, and
+Esc with no effect, consistent with this specification. The inspected working
+source has uncommitted C-to-toggle-cursor, X-to-clear, P-to-pause/take over,
+and H-help changes (`StageMode.tsx:60–70,290–339`), with any key consuming and
+closing help. Those experiments are not a delivered stable contract.
+
+Retain PLAY-17 and PLAY-18. The Lead and author must separately decide whether
+to adopt that key/help proposal, including the tension between no stage
+chrome, help overlays and real-input shielding while paused. Do not silently
+rename C or let a preview-annotation shortcut change presenter controls.
+
 ## Contracts and boundaries
 
 - **Mode selection.** The `mode` query parameter selects stage mode. Narrated
@@ -137,6 +257,12 @@ Stage mode opens with the `?mode=stage` query parameter.
 - **Ownership.** The player owns cursor state, zoom state, stage steps, and
   annotations. It reads surfaces from packs and the timeline from the
   pipeline.
+- **Pack/runtime compatibility.** The published build pins the runtime API,
+  accepted Pack hashes and typed state/control schemas under
+  [Product Pack format](./product-pack-format.md). A canvas instance ID or SDK
+  session/owner epoch is not a runtime edition, action or capture-clock ID.
+  App canvas gestures use CHAT-50's validated transport before entering these
+  local runtime operations; no second canvas RPC protocol is introduced.
 
 ## Failure and recovery
 
@@ -169,6 +295,13 @@ Stage mode opens with the `?mode=stage` query parameter.
 | An Alt+Tab glide takes 0.55 × the standard glide duration for the same distance. | Timeline unit test. | Planned |
 | An off-screen target is scrolled into view with an eased scroll before the glide starts. | Frame trace test. | Planned |
 | A runtime error in stage mode never shows an overlay. | Test that throws from a surface during stage playback. | Planned |
+| A typed control call validates ID/payload/preconditions and changes only simulation state. | Drive a fixture through the exported contract; reject invalid/unknown controls and assert no source/network mutation. | Planned |
+| Pause/resume, reset/replay, beat jump and checkpoint seek never duplicate committed actions or pre-create future state. | Race pause with a committed click, inject a stale callback after reset, and compare checkpoint state/actual action logs across modes. | Planned |
+| Published runtime inspection returns immutable snapshots and truthful mode-specific readiness. | Mutate returned state/log values; assert unchanged runtime. Test silent-ready with missing audio and narrated-not-ready with a stale manifest. | Planned |
+| A 50 fps frame transaction steps clocks/animations and emits one settled native frame each 20 ms; ordinary playback exposes no capture stepping. | Frame-clock fixture compares audio, animation, cursor, action and screenshot state; reject 19 ms, 21 ms and non-capture calls. | Planned |
+| A preview pause returns one coherent frozen image/context, and annotation/resume neither sends feedback nor edits source. | Pause during glide/type/committed click, inspect snapshot timing/state, annotate and resume; assert no Send, repeat action or source write. | Planned |
+| The same actual transition sequence reaches the same logical state in narrated, record and stage modes. | Integrated mode comparison with deliberate skipped/reordered action and pre-creation-state mutations; each must fail. | Planned |
+| Exported presenter keys/help capabilities match the approved actual handlers without leaking authoring controls into stage mode. | Compare the built declaration/script with real key events. Assert current C-clear/Esc-none and no stage overlay unless a separately approved key/help amendment replaces that contract. | Planned |
 
 ## Rollout and compatibility
 
@@ -183,6 +316,12 @@ when the author publishes again.
 3. Should stage mode support a presentation clicker that sends Page Down and
    Page Up instead of arrow keys?
 4. Should narrated mode on the hosted site start with captions on or off?
+5. Lead: approve the typed runtime/control and checkpoint API before M2/M3.
+   Keep source methods distinct from proposed `dispatchControl`, `reset`,
+   `seek`, `replay` and `step` additions.
+6. Author/Lead: should the committed C-to-clear/Esc contract change to the
+   source's working C/X/P/H help proposal? Resolve before changing presenter
+   bindings; no such change is approved here.
 
 Related decisions:
 [ADR 0001](../architecture/decisions/0001-single-source-story-compiles-to-site-and-film.md)

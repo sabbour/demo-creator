@@ -11,9 +11,12 @@ The author also approved `playwright-core` and fixture-only debugging on
 2026-11-05. The bounded Playwright contract delta below is **Accepted on
 2026-11-05** after parent review; the existing accepted handoff is unchanged.
 This acceptance does not establish implementation.
-The native input-gate correction below is **Proposed on 2026-11-06** and
-**blocked for implementation**: no supported queued-input fence is established.
-It does not approve a predicate bypass, runtime retry, or weaker handoff guarantee.
+The native input-gate correction below is **Accepted on 2026-11-06** for the
+screenshot-only local fixture only, after explicit author approval. It
+replaces the queued-input rejection clause for that fixture with a physical
+input gate and a fresh local capture. It is not implemented or verified, and it
+does not approve input actions, a production driver, live sites, or
+normal-app activation.
 
 ## Context
 
@@ -321,7 +324,7 @@ Keep the existing narrow API; do not add a generic dispatch operation.
 | --- | --- |
 | Main → fixture preload/renderer | Preserve `open`'s ready/unavailable result. `ready.state` and `state` carry `protocolVersion: 2` with the existing browser/owner/navigation fields, plus `controlState`, monotonic `controlEpoch`, `driverKind` (`none`, `synthetic-fixture`, or later `runtime`), `taskBound`, `overlayHidden`, and monotonic `overlayEpoch`. A typed `onStateChanged` subscription carries the same snapshot. Live snapshots have `kind: "ready"`; a terminal snapshot has `kind: "stopped"`, `visible: false`, and reason `cancelled`, `context-changed`, `task-ended`, or `operation-failed`. No task/session credentials, URLs, profile paths, native handles, or page data are in state. |
 | Trusted renderer → main | `takeOver(browserId, expectedControlEpoch)` and `giveControlBack(browserId, expectedControlEpoch)` request CAP-9 transitions. Return the resulting version-2 snapshot only after its safe acknowledgement. Epochs detect stale requests; they grant no authority. The renderer cannot choose a task, session, driver, control state, or approval. |
-| Main → driver/native host | Main binds any driver to the browser's trusted window, canonical project-file identity, project version, request ID, owner generation, and main-held task/session identity and generation. Driver dispatch also checks control epoch and navigation generation. Main alone is authorized to call `setManualInput(enabled: boolean): boolean`; true acknowledges that the native keyboard/pointer input gate is applied, including rejection of input queued before disabling. Renderer masking or loss of focus is not an input gate. No general script, CDP, or input-injection bridge is permitted. |
+| Main → driver/native host | Main binds any driver to the browser's trusted window, canonical project-file identity, project version, request ID, owner generation, and main-held task/session identity and generation. Driver dispatch also checks control epoch and navigation generation. Main alone is authorized to call `setManualInput(enabled: boolean): boolean`; true acknowledges that the native keyboard/pointer input gate is applied. For the screenshot-only fixture, the [2026-11-06 amendment](#native-input-gate-correction--accepted) replaces the original clause "including rejection of input queued before disabling": input that is already queued or dispatched can still act, and no purge is claimed. Renderer masking or loss of focus is not an input gate. No general script, CDP, or input-injection bridge is permitted. |
 | Trusted renderer → main → native host | `hideForOverlay(browserId, expectedOverlayEpoch)` latches the child hidden, advances `overlayEpoch`, then uses the existing main hide/release method. A successful typed acknowledgement includes the new epoch and confirms both hide and focus release. Until then, do not show the Electron overlay. Layout cannot clear the latch. |
 | Trusted renderer → main | `releaseOverlay(browserId, expectedOverlayEpoch)` clears only the matching acknowledged latch and advances `overlayEpoch`; it does not focus/show the child or return ownership. A subsequent fresh `layout` must include the current `overlayEpoch` as well as its monotonic layout sequence before main can show the slot. Reject old-epoch layouts and late releases. Use one aggregate overlay latch per window, not a dialog registry. |
 
@@ -432,13 +435,13 @@ helpers, or weakening CSP/native guards.
 If Playwright connection or observation requires that relaxation, stop and
 report a compatibility blocker.
 
-The accepted control epochs, input fencing, 10-second deadlines, and return
+The accepted control epochs, native input gate, 10-second deadlines, and return
 from the current visible page remain mandatory. Takeover first closes dispatch and
 invalidates queued work, then drains issued Playwright operations and prevents
 their callbacks from scheduling more work. Only then acknowledge manual input.
 Ignoring a late result or disconnecting is not a stop barrier. During manual
 control, admit no driver observation or action; passive closure/failure events
-may invalidate the session. Return fences native input, rechecks the same
+may invalidate the session. Return closes the native input gate, rechecks the same
 owned task/context/target, and takes a fresh viewport observation before local
 reevaluation; never reuse an old image, action, or observation queue.
 
@@ -452,22 +455,34 @@ a live/unknown profile or acknowledge successful handoff after uncertainty.
 | Delta proof | Required evidence | State |
 | --- | --- | --- |
 | Actual connection and isolation | Verify an actual `playwright-core` connection to the owned native WebView2 target, exact pinned dependency, no browser download, no normal-app activation, no renderer CDP access, and rejection of foreign listener/context/target or stale binding. | Planned |
-| Observation compatibility and handoff | With page scripts still disabled and native policy unchanged, observe a viewport, hold an issued operation during takeover, prove drain/no later command after acknowledgement, manually scroll, then return using a fresh observation. Cover epochs, timeout, cancellation, input fencing, disconnect, process failure, and no stub substitution. | Planned |
+| Observation compatibility and handoff | With page scripts still disabled and native policy unchanged, observe a viewport, hold an issued operation during takeover, prove drain/no later command after acknowledgement, manually scroll, then return using a fresh observation. Cover epochs, timeout, cancellation, native input gating, disconnect, process failure, and no stub substitution. | Planned |
 | Authority, traffic, and lifetime | Verify the adapter admits no injected input/script/navigation or mutation; PNG limits and Send blocks remain. Separately record allowed loopback traffic and zero external egress/SDK/model calls. Verify owned endpoint/process teardown, safe cleanup-pending, and no protocol/profile/content leakage. | Planned |
 
 These are local fixture checks, not real-site automation, author acceptance,
 normal-app enablement, full M1d/M2 completion, or release evidence. No
 production agent runtime is commissioned.
 
-### Native input-gate correction — Proposed
+### Native input-gate correction — Accepted
 
-**Implementation readiness: Blocked.** No supported fence for already queued
-or dispatched browser input is established from the official sources checked
-below. This does not establish that such a fence is impossible. The disabled
-app-owned ancestor remains a physical-input gate candidate, not a complete
-correction that satisfies the accepted acknowledgement. Keep the accepted
-handoff, including queued-input rejection, unchanged. No implementation or
-runtime retry is authorized.
+**Accepted on 2026-11-06 for the screenshot-only local fixture only.** The
+author selected **Approve the simpler screenshot-only handoff
+(Recommended)**. Acceptance does not establish implementation or verification.
+
+The official sources checked below do not establish a supported fence for
+browser input that is already queued or dispatched. This does not establish
+that such a fence is impossible. For this fixture, the author accepts the
+residual risk instead of a fence: input that the browser received before the
+gate closed can still act for a short time. The worst result is a local
+capture that is slightly out of date. That capture stays `unreviewed` with
+`maySend: false`, and the screenshot-only driver takes no action from it.
+This amendment replaces only the queued-input rejection clause. All other
+accepted handoff states, epochs, deadlines, and boundaries are unchanged.
+
+Static inspection of the installed GitHub Copilot app (version 1.1.35) found
+that its agent browser actions run as JavaScript in the page, and that its
+screenshots are captured natively. The inspection did not recover its native
+input calls. It does not establish whether that app gates user input. Demo
+Creator does not copy that design.
 
 The current add-on's `InputGateTreeUsesCurrentThread` requires every descendant
 to share the app thread/process. `WH_GETMESSAGE` is installed on that one
@@ -504,7 +519,7 @@ restriction; it is not PNG, handoff, or independent cleanup evidence.
   focus. It is not selected here and is not documented as a pending-input
   purge. The present failure does not establish that composition is necessary.
 
-#### Proposed correction boundary
+#### Accepted correction boundary
 
 1. Keep the existing app-owned parent/thread and generation checks. Create the
    dedicated child host disabled before creating its WebView2 controller.
@@ -515,45 +530,63 @@ restriction; it is not PNG, handoff, or independent cleanup evidence.
 2. Main alone toggles the owned host with `EnableWindow` and reads its state
    back. The function's return value reports the previous state, not success.
    Keep the host disabled outside acknowledged `manual`; keep the Electron
-   toolbar usable. A local queue hook may cover app-owned queues only, never
-   claim coverage of foreign descendants. Replacing the readiness proof is not
-   permission to change `foreign-tree` into a successful PID-match check.
-3. Before acknowledging a closed input gate, verify focus and mouse capture are
-   outside the gated subtree. [GetGUIThreadInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo)
+   toolbar usable. Do not use the same-thread descendant check
+   (`InputGateTreeUsesCurrentThread`), the app-thread `WH_GETMESSAGE` hook, or
+   the posted-message self-test (`VerifyQueuedInputGate`) as gate readiness.
+   They cannot cover the browser's queues, and the descendant check rejects
+   every real WebView2 tree. Removing them is not permission to change
+   `foreign-tree` into a successful PID-match check.
+3. Explicit **Give control back** authorizes main to call `releaseFocus()` on
+   the same captured, owned host instance before `setManualInput(false)`.
+   The author does not have to move physical focus away first. After successful
+   release, close the manual input gate. Before acknowledging that closed gate,
+   verify focus and mouse capture are outside the gated subtree.
+   [GetGUIThreadInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo)
    can inspect another GUI thread; unknown or unstable state must fail closed.
    [ReleaseCapture](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-releasecapture)
    affects the calling thread, not every WebView2 child. Do not infer that it
    cancelled foreign capture. Retain the separate acknowledged native hide
    and focus release before an Electron overlay; disabling alone does not hide.
-4. The accepted queued-input rejection remains a **blocking proof condition**.
-   The cited APIs do not establish it for already queued/dispatched browser
-   input. Until a supported fence and adversarial native evidence establish
-   the complete acknowledgement, keep return/agent readiness unavailable and
-   use existing stopped/close behavior. Do not weaken the requirement or use
-   a new screenshot as a substitute for the fence.
+4. `setManualInput(false)` succeeds only after steps 1 to 3 pass. It does not
+   claim to purge input that is already queued or dispatched. On return, verify
+   the closed manual gate, owned-host readback, ancestry, and outside-subtree
+   focus/capture after the authorized release, before a fresh local capture of
+   the current viewport. Reevaluate the same valid task with that capture;
+   only `ready` permits agent dispatch. Never reuse an earlier capture.
+   A false result or exception from `releaseFocus()`, a failed or uncertain
+   readback, ancestry, focus, or capture check, or persistent focus or mouse
+   capture in a foreign child of the gated subtree enters `stopped` with the
+   existing close behavior. Retain the 10-second deadline and all owner, epoch,
+   binding, overlay, and cancellation checks, including their existing
+   request-rejection, transition-invalidation, and cleanup rules. Stale work
+   must not acknowledge success or resume dispatch.
+
+This release-before-gate ordering clarifies the accepted routine return
+operation. It does not establish implementation or native verification.
 
 No renderer API, control state, protocol version, Playwright permission, page
 guard, disabled-script policy, capture limit, or cleanup deadline changes.
 The driver remains screenshot-only; only the author may supply manual input
-after takeover. Existing ownership reservations do not authorize Integrations
-to implement a complete fix while the fence prerequisite is unresolved.
-Experience's consumer contract is unchanged.
-This document authorizes neither source edits nor a runtime run.
+after takeover. Experience's consumer contract is unchanged.
+A driver that can click, type, scroll, or navigate is outside this amendment.
+It needs a separate review, including how it validates its target at the time
+of each action. This amendment does not select that design.
+Source implementation waits for parent review of this amendment and a
+separate Integrations assignment. A native proof run needs separate
+authorization.
 
 | Correction proof | Required evidence | State |
 | --- | --- | --- |
 | Physical denial with positive controls | On the actual cross-process WebView2 child, use a real keyboard and mouse with a static scrollable synthetic page and harmless local input control. Show that manual input changes the intended page only after takeover; the same clicks, wheel, typing, Tab/Shift+Tab, and focus attempts do not affect it in agent/transition states. Include held keys, drag/capture, child creation/recreation, and supported pointer/IME routes. Posted messages, DOM events, Playwright input, and native booleans alone are not physical-input proof. | Planned |
-| Queue fence and explicit return | Establish the supported fence first, then race queued/held physical input with return, cancellation, and context change on the actual browser child. Verify no pre-fence input can act after acknowledgement, no late driver dispatch follows takeover, and return fences input before a fresh current-viewport observation and reevaluation of the same task. If the fence cannot be established, record blocked rather than pass. | Planned |
+| Gate checks and fresh capture on return | On the actual browser child, race held physical input with return, cancellation, and context change. Verify that the owned-host readback, `ParentWindow` ancestry, and focus/capture checks pass before acknowledgement; that no driver dispatch follows takeover; and that return closes the gate before it takes a fresh current-viewport capture and reevaluates the same task. Record any pre-gate input that acts after acknowledgement as the accepted residual limit, not as a purge failure or pass. | Planned |
 | Overlay, focus, and visible capture | Verify hide plus focus/capture release before overlays, stale-layout/release rejection, explicit restore, and no ownership change on overlay dismissal. Verify real Tab in both directions, toolbar access, resize and mixed DPI, and a nonblank correctly bounded local PNG while gated. Keep all existing screenshot-only, 8 MiB, unreviewed/Send-block, and traffic checks. | Planned |
 | Failure and independent cleanup | Force gate/ancestry/focus/capture uncertainty, timeout, cancel, and native failure. Verify one stopped result, no late acknowledgement, owned process exit and debugger-listener closure where enabled, and separately observed owned-profile removal or cleanup-pending. A `closed` result alone is not process/profile proof; never delete a live or unknown profile. | Planned |
 
-The next prerequisite is a documented fence that rejects pre-gate queued input
-and prevents already dispatched browser input from acting after acknowledgement.
-Lead must bring its ordering guarantees to parent review before a complete-fix
-implementation assignment. Native proof then requires separate authorization
-after the source freeze. If no such fence is established, keep the correction
-blocked and refer the unmet accepted requirement for separate contract review.
-No premature host choice, weaker guarantee, or permission expansion is approved.
+A queued-input fence is no longer a prerequisite for this screenshot-only
+fixture. It remains unestablished, and no document may claim it. No host
+replacement, such as composition hosting, and no input action, production
+driver, live or private site, normal-app activation, Playwright removal, or
+permission expansion is approved.
 
 ### Gates outside this decision
 

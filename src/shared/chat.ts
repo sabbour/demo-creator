@@ -229,14 +229,14 @@ export function validateChatBatchPrompt(value: unknown): ChatBatchPromptPayload 
 export function validateChatBatchResult(
   value: unknown,
   requestedEditionIds: string[]
-): { editions: Array<{ editionId: string; story: Story }> } {
+): { message: string; editions: Array<{ editionId: string; story: Story }> } {
   return normalizeChatBatchResult(value, requestedEditionIds, validateStory);
 }
 
 export function normalizeGeneratedChatBatchResult(
   value: unknown,
   requestedEditionIds: string[]
-): { editions: Array<{ editionId: string; story: Story }> } {
+): { message: string; editions: Array<{ editionId: string; story: Story }> } {
   return normalizeChatBatchResult(value, requestedEditionIds, normalizeGeneratedStory);
 }
 
@@ -244,8 +244,9 @@ function normalizeChatBatchResult(
   value: unknown,
   requestedEditionIds: string[],
   normalizeStory: (story: unknown) => Story
-): { editions: Array<{ editionId: string; story: Story }> } {
+): { message: string; editions: Array<{ editionId: string; story: Story }> } {
   const result = z.object({
+    message: z.string().max(16_000),
     editions: z.array(z.object({
       editionId: nonBlank,
       story: z.unknown()
@@ -277,6 +278,7 @@ function normalizeChatBatchResult(
     throw new Error("The generated batch is missing a target edition.");
   }
   return {
+    message: result.message,
     editions: requestedEditionIds.map((editionId) => ({
       editionId,
       story: generated.get(editionId)!
@@ -287,11 +289,19 @@ function normalizeChatBatchResult(
 const chatHistoryEntrySchema = z.object({
   id: nonBlank,
   role: z.enum(chatRoles),
-  text: z.string().max(12000),
+  text: z.string().max(16_000),
   createdAt: z.string().datetime(),
   outcome: z.enum(chatOutcomes),
   cardKind: z.enum(chatCardKinds).optional()
-}).strict();
+}).strict().superRefine((entry, context) => {
+  if (entry.role === "user" && entry.text.length > 12_000) {
+    context.addIssue({
+      code: "custom",
+      path: ["text"],
+      message: "User chat messages cannot exceed 12,000 characters."
+    });
+  }
+});
 
 const canvasContextSchema = z.object({
   instanceId: nonBlank,

@@ -3,7 +3,9 @@ import { spawn } from "node:child_process";
 import { access, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { app, BrowserWindow, nativeTheme } from "electron";
+import type { AutosaveState } from "../shared/autosave.js";
 import type { DemoProject, Edition, Story } from "../shared/model.js";
+import { buildStoryDiff } from "../shared/chat.js";
 import {
   chatBatchInstructions,
   chatStoryInstructions,
@@ -13,7 +15,12 @@ import {
   type DraftSession
 } from "./copilot.js";
 import type { CopilotClientOptions, GetAuthStatusResponse, ModelInfo, SessionConfig } from "@github/copilot-sdk";
-import { generatedChatResponseSchema, validateStory } from "../shared/validation.js";
+import { copilotRequestFailedMessage } from "../shared/copilot-errors.js";
+import {
+  generatedChatResponseSchema,
+  normalizeGeneratedChatResponse,
+  validateStory
+} from "../shared/validation.js";
 import { readProjectLayout } from "./project-layout.js";
 import { ProjectStore } from "./project-store.js";
 import { copilotIconPaths } from "../renderer/icons.js";
@@ -34,11 +41,22 @@ const smokeDescriptionStory: Story = {
 };
 const smokeDescriptionResponse = {
   message: "Review the proposed changes.",
-  story: smokeDescriptionStory,
+  story: {
+    ...smokeDescriptionStory,
+    cues: smokeDescriptionStory.cues.map((cue) => ({
+      ...cue,
+      componentRef: cue.componentRef ?? null,
+      actions: cue.actions.map((action) => ({
+        ...action,
+        target: action.target ?? null
+      }))
+    }))
+  },
   a2uiMessages: []
 };
 let smokeAuthChecks = 0;
 let smokeChatRequestBarrier: { started: () => void; wait: Promise<void> } | null = null;
+let smokeChatStreamListener: ((delta: string) => void) | undefined;
 const smokeArtifactsDirectory = process.env.DEMO_CREATOR_SMOKE_ARTIFACTS
   ? path.resolve(process.env.DEMO_CREATOR_SMOKE_ARTIFACTS)
   : path.join(process.cwd(), "test", "artifacts");
@@ -47,6 +65,7 @@ function holdNextSmokeChatRequest(): {
   started: Promise<void>;
   release: () => void;
   fail: (error: Error) => void;
+  emitDelta: (delta: string) => void;
 } {
   let markStarted!: () => void;
   let release!: () => void;
@@ -59,7 +78,17 @@ function holdNextSmokeChatRequest(): {
     fail = reject;
   });
   smokeChatRequestBarrier = { started: markStarted, wait };
-  return { started, release, fail };
+  return {
+    started,
+    release,
+    fail,
+    emitDelta: (delta) => {
+      if (!smokeChatStreamListener) {
+        throw new Error("The held smoke request has no active stream listener.");
+      }
+      smokeChatStreamListener(delta);
+    }
+  };
 }
 
 export function createElectronSmokeDraftClientFactory(): DraftClientFactory {
@@ -143,6 +172,15 @@ class ElectronSmokeDraftClient implements DraftClient {
     assert.equal(config.requestCanvasRenderer, false);
     assert.deepEqual(await readdir(config.workingDirectory ?? ""), []);
     return {
+      onMessageDelta: (listener) => {
+        assert.equal(config.streaming, true);
+        smokeChatStreamListener = listener;
+        return () => {
+          if (smokeChatStreamListener === listener) {
+            smokeChatStreamListener = undefined;
+          }
+        };
+      },
       sendAndWait: async (prompt, schema) => {
         if (config.systemMessage?.content === descriptionChatInstructions) {
           assert.equal(schema, generatedChatResponseSchema);
@@ -192,6 +230,7 @@ class ElectronSmokeDraftClient implements DraftClient {
             assert.equal(payload.references.length, 1);
           }
           return {
+            message: "Review the proposed batch changes.",
             editions: payload.editions.map(({ editionId, story: sourceStory }) => {
               const story = validateStory(sourceStory);
               const firstCue = story.cues[0];
@@ -1424,11 +1463,56 @@ export async function runElectronSmoke(
     "First planned action."
   ]);
 
-  await clickButton(window, "Mark reviewed");
+  await clickDocumentMenuAction(window, "Edition actions", "Mark reviewed");
   await waitFor(
     window,
     'document.querySelector("#review-state-badge")?.textContent === "Reviewed"',
     "review state save"
+  );
+  await save(window);
+  assert.equal(
+    findEdition(await readProject(projectFile), firstAddedEditionName).reviewState,
+    "reviewed",
+    "The saved edition review state must be reviewed."
+  );
+  await waitFor(
+    window,
+    'document.querySelector(".review-note")?.textContent === "This edition is marked as reviewed."',
+    "review note after marking reviewed"
+  );
+  await clickSelector(window, 'button[aria-label="Edition actions"]');
+  await waitFor(window, `(() => {
+    const trigger = document.querySelector('button[aria-label="Edition actions"]');
+    const menu = [...document.querySelectorAll('[role="menu"]')]
+      .find((item) => item.getAttribute("aria-label") === "Edition actions");
+    const action = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])]
+      .find((item) => item.textContent?.trim() === "Reviewed");
+    return trigger?.getAttribute("aria-expanded") === "true" && Boolean(action);
+  })()`, "Reviewed edition action menu item");
+  const reviewedMenuItemState = await evaluate<{
+    ariaDisabled: string | null;
+    disabled: boolean;
+  }>(window, `return (() => {
+    const menu = [...document.querySelectorAll('[role="menu"]')]
+      .find((item) => item.getAttribute("aria-label") === "Edition actions");
+    const action = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])]
+      .find((item) => item.textContent?.trim() === "Reviewed");
+    if (!action) throw new Error("The Reviewed edition menu item is missing.");
+    return {
+      ariaDisabled: action.getAttribute("aria-disabled"),
+      disabled: action instanceof HTMLButtonElement && action.disabled
+    };
+  })()`);
+  assert.deepEqual(
+    reviewedMenuItemState,
+    { ariaDisabled: "true", disabled: false },
+    "The Reviewed edition menu item must expose its disabled state."
+  );
+  await clickSelector(window, 'button[aria-label="Edition actions"]');
+  await waitFor(
+    window,
+    `document.querySelector('button[aria-label="Edition actions"]')?.getAttribute("aria-expanded") !== "true"`,
+    "Edition actions menu close"
   );
   await clickFirstReference(window, false);
   await waitFor(
@@ -1436,16 +1520,27 @@ export async function runElectronSmoke(
     'document.querySelector("#review-state-badge")?.textContent === "Draft"',
     "review reset after reference unlink"
   );
+  await waitFor(
+    window,
+    '!document.querySelector(".review-note")',
+    "review note reset after reference unlink"
+  );
   await save(window);
   assert.equal(findEdition(await readProject(projectFile), firstAddedEditionName).reviewState, "draft");
   await clickFirstReference(window, true);
   await save(window);
   assert.equal(findEdition(await readProject(projectFile), firstAddedEditionName).reviewState, "draft");
-  await clickButton(window, "Mark reviewed");
+  await clickDocumentMenuAction(window, "Edition actions", "Mark reviewed");
   await waitFor(
     window,
     'document.querySelector("#review-state-badge")?.textContent === "Reviewed"',
     "review after reference relink"
+  );
+  await save(window);
+  await waitFor(
+    window,
+    'document.querySelector(".review-note")?.textContent === "This edition is marked as reviewed."',
+    "review note after reference relink"
   );
   await setInput(
     window,
@@ -1458,6 +1553,11 @@ export async function runElectronSmoke(
     'document.querySelector("#review-state-badge")?.textContent === "Draft"',
     "review reset after action edit"
   );
+  await waitFor(
+    window,
+    '!document.querySelector(".review-note")',
+    "review note reset after action edit"
+  );
   await save(window);
   savedProject = await readProject(projectFile);
   assert.equal(findEdition(savedProject, firstAddedEditionName).reviewState, "draft");
@@ -1465,12 +1565,13 @@ export async function runElectronSmoke(
     findEdition(savedProject, firstAddedEditionName).story.cues[0]?.actions[0]?.summary,
     "Edited first planned action."
   );
-  await clickButton(window, "Mark reviewed");
+  await clickDocumentMenuAction(window, "Edition actions", "Mark reviewed");
   await waitFor(
     window,
     'document.querySelector("#review-state-badge")?.textContent === "Reviewed"',
     "review after action edit"
   );
+  await save(window);
 
   savedProject = await readProject(projectFile);
   let firstEdition = findEdition(savedProject, firstAddedEditionName);
@@ -1519,14 +1620,9 @@ export async function runElectronSmoke(
     0,
     "Second edition narration."
   );
-  await clickSelector(window, ".component-ref-details summary");
-  await setInput(window, ".component-ref-details input", 0, "demo-pack");
-  await setInput(window, ".component-ref-details input", 1, "1.0");
-  await setInput(window, ".component-ref-details input", 2, "hero-card");
   assert.equal(await evaluate(window, `
-    const status = document.querySelector(".component-ref-status");
-    return status?.textContent === "Unverified" && !status.hidden;
-  `), true);
+    return document.querySelectorAll(".component-ref-details, .component-ref-status").length;
+  `), 0, "M1 must not render Pack component reference UI.");
   await save(window);
   savedProject = await readProject(projectFile);
   assert.equal(savedProject.editions.length, 3);
@@ -1537,34 +1633,16 @@ export async function runElectronSmoke(
   assert.equal(findEdition(savedProject, firstAddedEditionName).id, firstAddedEditionId);
   const secondEditionId = findEdition(savedProject, secondAddedEditionName).id;
   assert.equal(secondEditionId, secondAddedEditionId);
-  assert.deepEqual(findEdition(savedProject, secondAddedEditionName).story.cues[0]?.componentRef, {
-    packId: "demo-pack",
-    packVersion: "1.0",
-    componentId: "hero-card"
-  });
-  await setInput(window, ".component-ref-details input", 1, "");
-  assert.equal(await evaluate(window, `
-    return document.querySelector(".component-ref-status")?.hidden;
-  `), true);
-  await waitFor(
-    window,
-    'document.querySelector("#save-state")?.textContent?.startsWith("Couldn\\u0027t save")',
-    "incomplete component reference validation"
+  assert.deepEqual(
+    findEdition(savedProject, secondAddedEditionName).story.cues.map((cue) => cue.narration),
+    ["Second edition narration."]
   );
-  assert.deepEqual(await evaluate<string[]>(window, `
-    return [...document.querySelectorAll(".component-ref-details input")]
-      .map((input) => input.value);
-  `), ["demo-pack", "", "hero-card"]);
-  await clickSelector(window, ".component-ref-details summary");
-  await setInput(window, ".component-ref-details input", 0, "");
-  await setInput(window, ".component-ref-details input", 2, "");
-  assert.equal(await evaluate(window, `
-    return document.querySelector(".component-ref-status")?.hidden;
-  `), true);
-  await save(window);
-  savedProject = await readProject(projectFile);
-  assert.equal("componentRef" in findEdition(savedProject, secondAddedEditionName).story.cues[0]!, false);
-  console.log("[electron-smoke] preserved partial component IDs for validation and removed the tuple only when all fields were blank");
+  assert.equal(
+    "componentRef" in findEdition(savedProject, secondAddedEditionName).story.cues[0]!,
+    false,
+    "A fresh M1 cue must not create a Pack component reference."
+  );
+  console.log("[electron-smoke] confirmed M1 has no Pack component UI or cue references");
 
   const projectBeforeKeyboard = await readProject(projectFile);
   const keyboardEditionId = findEdition(projectBeforeKeyboard, firstAddedEditionName).id;
@@ -1582,25 +1660,49 @@ export async function runElectronSmoke(
   window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Space" });
   window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Space" });
   await waitFor(window, 'document.querySelector("#canvas-title")?.textContent === "Edition 2"', "offline keyboard canvas open");
-  const keyboardCueSelector = `select-cue-${keyboardCueId}`;
+  const keyboardCueActionsSelector = `article[data-cue-id="${keyboardCueId}"] button[aria-label="Cue 1 actions"]`;
   await waitFor(
     window,
-    `document.getElementById(${JSON.stringify(keyboardCueSelector)}) !== null`,
-    "edition cue selection control"
+    `document.querySelector(${JSON.stringify(keyboardCueActionsSelector)}) !== null`,
+    "edition cue actions trigger"
   );
   assert.equal(await evaluate(window, `
-    const cueButton = document.getElementById(${JSON.stringify(keyboardCueSelector)});
-    cueButton?.focus();
-    return document.activeElement === cueButton && cueButton?.disabled === false;
-  `), true, "The cue selection control must exist and receive keyboard focus.");
+    const cueActions = document.querySelector(${JSON.stringify(keyboardCueActionsSelector)});
+    cueActions?.focus();
+    return document.activeElement === cueActions && cueActions?.disabled === false;
+  `), true, "The Cue 1 actions trigger must receive keyboard focus.");
   window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Space" });
   window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Space" });
   await waitFor(window, `
-    document.getElementById(${JSON.stringify(`select-cue-${keyboardCueId}`)})?.getAttribute("aria-pressed") === "true"
-  `, "keyboard cue selection");
+    (() => {
+      const cueActions = document.querySelector(${JSON.stringify(keyboardCueActionsSelector)});
+      const menu = [...document.querySelectorAll('[role="menu"]')]
+        .find((candidate) => candidate.getAttribute("aria-label") === "Cue 1 actions");
+      return cueActions?.getAttribute("aria-expanded") === "true" &&
+        [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])]
+          .some((item) => item.textContent?.trim() === "Select cue 1");
+    })()
+  `, "cue selection menu opened by keyboard");
   assert.equal(await evaluate(window, `
-    return document.getElementById(${JSON.stringify(`select-cue-${keyboardCueId}`)})?.getAttribute("aria-pressed");
-  `), "true");
+    const menu = [...document.querySelectorAll('[role="menu"]')]
+      .find((candidate) => candidate.getAttribute("aria-label") === "Cue 1 actions");
+    const selectCue = [...(menu?.querySelectorAll('[role="menuitem"]') ?? [])]
+      .find((item) => item.textContent?.trim() === "Select cue 1");
+    selectCue?.focus();
+    return document.activeElement === selectCue && selectCue?.getAttribute("aria-disabled") !== "true";
+  `), true, "The Select cue 1 menu item must receive keyboard focus.");
+  window.webContents.sendInputEvent({ type: "keyDown", keyCode: "ENTER" });
+  window.webContents.sendInputEvent({ type: "keyUp", keyCode: "ENTER" });
+  await waitFor(window, `
+    (() => {
+      const selected = [...document.querySelectorAll("article.cue-card-selected[data-cue-id]")];
+      return selected.length === 1 && selected[0]?.getAttribute("data-cue-id") === ${JSON.stringify(keyboardCueId)};
+    })()
+  `, "keyboard cue selection");
+  assert.deepEqual(await evaluate<Array<string | null>>(window, `
+    return [...document.querySelectorAll("article.cue-card-selected[data-cue-id]")]
+      .map((card) => card.getAttribute("data-cue-id"));
+  `), [keyboardCueId], "Keyboard selection must select only the intended cue card.");
   assert.equal(await evaluate(window, `
     const textarea = document.querySelector("#content textarea[placeholder='What should the audience hear?']");
     textarea?.focus();
@@ -1681,13 +1783,7 @@ export async function runElectronSmoke(
     "First cue narration."
   );
   await save(window);
-  await clickButton(window, "Mark reviewed");
-  await waitFor(
-    window,
-    'document.querySelector("#review-state-badge")?.textContent === "Reviewed" && ' +
-      'document.querySelector("#save-state")?.textContent?.startsWith("Saved")',
-    "restore the original reviewed edition after keyboard smoke"
-  );
+  await markEditionReviewed(window);
   await clickEdition(window, secondAddedEditionName);
   await waitFor(
     window,
@@ -1724,8 +1820,9 @@ export async function runElectronSmoke(
   assert.equal(electronSmokeChatBatchPrompts.length, batchPromptCount,
     "Draft from description must not send a batch story request.");
   await waitFor(window, `
-    document.querySelectorAll("#chat-history .chat-message").length === ${chatMessageCount + 1} &&
-    document.querySelectorAll("#chat-history .chat-message-user").length === ${userMessageCount + 1}
+    document.querySelectorAll("#chat-history .chat-message:not(.chat-progress)").length === ${chatMessageCount + 1} &&
+    document.querySelectorAll("#chat-history .chat-message-user").length === ${userMessageCount + 1} &&
+    document.querySelectorAll('#chat-history .chat-progress[role="status"]').length === 1
   `, "description-only chat message");
   assert.deepEqual(await evaluate(window, `return (() => {
     const message = [...document.querySelectorAll("#chat-history .chat-message-user")].at(-1);
@@ -1747,7 +1844,8 @@ export async function runElectronSmoke(
       document.querySelector("#sidebar").inert &&
       document.querySelector("#content").inert &&
       document.querySelector(".workspace-body").inert &&
-      document.querySelector("#chat-panel").inert &&
+      document.querySelector("#chat-panel").closest("[inert]") !== null &&
+      document.querySelector("#chat-panel").getAttribute("aria-busy") === "true" &&
       document.querySelector(".workspace-body").getAttribute("aria-busy") === "true" &&
       !document.querySelector("#new-project-dialog").open;
   `), true);
@@ -1784,10 +1882,12 @@ export async function runElectronSmoke(
   `, "draft ready to review");
   await clickButton(window, "Review changes");
   await waitFor(window, `
-    const buttons = [...document.querySelectorAll("#changes-view .changes-actions button")];
-    document.querySelector("#changes-view .changes-summary")?.textContent?.startsWith("Proposed") &&
-      buttons.some((button) => button.textContent?.trim() === "Discard") &&
-      buttons.some((button) => button.textContent?.trim() === "Apply changes" && !button.disabled)
+    (() => {
+      const buttons = [...document.querySelectorAll("#changes-view .changes-actions button")];
+      return document.querySelector("#changes-view .changes-summary")?.textContent?.startsWith("Proposed") &&
+        buttons.some((button) => button.textContent?.trim() === "Discard") &&
+        buttons.some((button) => button.textContent?.trim() === "Apply changes" && !button.disabled);
+    })()
   `, "draft proposal review");
   assert.deepEqual(electronSmokeDescriptionPrompts.slice(descriptionPromptCount),
     ["Persist a reviewed demo plan."],
@@ -1795,7 +1895,7 @@ export async function runElectronSmoke(
   const beforeDiscard = await readProject(projectFile);
   await clickButton(window, "Discard");
   await waitFor(window, `
-    document.querySelector("#changes-view .changes-summary")?.textContent === "No proposed changes" &&
+    document.querySelector("#changes-view .empty-state h2")?.textContent === "No story changes to review" &&
     document.querySelectorAll("#changes-view .changes-actions button").length === 0
   `, "discarded draft proposal");
   assert.deepEqual(
@@ -1827,10 +1927,14 @@ export async function runElectronSmoke(
   assert.deepEqual(electronSmokeDescriptionPrompts.slice(failedPromptCount),
     ["Persist a reviewed demo plan."],
     "A failed draft attempt must not retry or send extra model requests.");
-  assert.equal(await evaluate(window, 'return document.querySelector("#notice")?.textContent.includes("Smoke generation failure.");'), true);
-  assert.equal(await evaluate(window, `return document.querySelector("#changes-view .changes-summary")?.textContent === "No proposed changes" &&
-    ![...document.querySelectorAll("#changes-view .changes-actions button")]
-      .some((button) => button.textContent?.trim() === "Apply changes") &&
+  assert.equal(await evaluate(window, `
+    const notice = document.querySelector("#notice");
+    return notice?.textContent === ${JSON.stringify(copilotRequestFailedMessage)} &&
+      notice?.classList.contains("notice-error") &&
+      !notice?.textContent?.includes(${JSON.stringify("Smoke generation failure.")});
+  `), true, "A failed draft must show only the generic provider error.");
+  assert.equal(await evaluate(window, `return document.querySelector("#changes-view .empty-state h2")?.textContent === "No story changes to review" &&
+    document.querySelectorAll("#changes-view .changes-actions button").length === 0 &&
     !document.querySelector(".workspace-body").inert &&
     !document.querySelector("#sidebar").inert &&
     !document.querySelector("#content").inert &&
@@ -1867,9 +1971,11 @@ export async function runElectronSmoke(
     "A stale-candidate draft must finish after one model request.");
   await clickButton(window, "Review changes");
   await waitFor(window, `
-    const buttons = [...document.querySelectorAll("#changes-view .changes-actions button")];
-    document.querySelector("#changes-view .changes-summary")?.textContent?.startsWith("Proposed") &&
-      buttons.some((button) => button.textContent?.trim() === "Apply changes" && !button.disabled)
+    (() => {
+      const buttons = [...document.querySelectorAll("#changes-view .changes-actions button")];
+      return document.querySelector("#changes-view .changes-summary")?.textContent?.startsWith("Proposed") &&
+        buttons.some((button) => button.textContent?.trim() === "Apply changes" && !button.disabled);
+    })()
   `, "stale draft proposal review");
   await clickSelector(window, "#canvas-tab-editor");
   await setInput(
@@ -1898,16 +2004,28 @@ export async function runElectronSmoke(
   `, "stale comparison refresh");
   assert.deepEqual(await readFile(projectFile), beforeFirstStaleApply,
     "The first stale Apply must refresh the comparison without writing the generated story.");
-  const refreshedDiff = await evaluate<Array<{ before: string; after: string }>>(window, `
+  const savedCueId = findEdition(savedBeforeStaleApply, secondAddedEditionName).story.cues[0]?.id;
+  const generatedCue = generatedStory.cues[0];
+  const generatedAction = generatedCue?.actions[0];
+  const refreshedDiff = await evaluate<Array<{ id: string; before: string; after: string }>>(window, `
     return [...document.querySelectorAll("#changes-view .chat-diff-entry")].map((entry) => ({
+      id: entry.dataset.changeId ?? "",
       before: entry.querySelector(".chat-diff-before .chat-diff-value-text")?.textContent?.trim() ?? "",
       after: entry.querySelector(".chat-diff-after .chat-diff-value-text")?.textContent?.trim() ?? ""
     }));
   `);
-  assert.ok(refreshedDiff.some(({ before }) => before === "Edited after comparison."),
-    "The refreshed comparison must show the saved manual edit as Before.");
-  assert.ok(refreshedDiff.some(({ after }) => after === generatedStory.cues[0]?.narration),
-    "The refreshed comparison must retain the same generated story as the proposal.");
+  assert.deepEqual(refreshedDiff, [
+    {
+      id: `cue:${savedCueId}:removed`,
+      before: "Narration: Edited after comparison.",
+      after: "Not present"
+    },
+    {
+      id: `cue:${generatedCue?.id}:added`,
+      before: "Not present",
+      after: `Narration: ${generatedCue?.narration}\nAction: Kind: ${generatedAction?.kind}\nSummary: ${generatedAction?.summary}\nTarget: None`
+    }
+  ], `The refreshed comparison must show the saved removal and generated addition: ${JSON.stringify(refreshedDiff)}`);
 
   const savedBeforeCandidateFailure = await readProject(projectFile);
   const failedCandidateSave = holdNextSave();
@@ -1948,19 +2066,13 @@ export async function runElectronSmoke(
     "draft Apply"
   );
   assert.equal(await evaluate(window, `
-    document.querySelector("#canvas-tab-editor")?.getAttribute("aria-selected") === "true" &&
+    return document.querySelector("#canvas-tab-editor")?.getAttribute("aria-selected") === "true" &&
       !document.querySelector("#changes-view") &&
       ![...document.querySelectorAll("#chat-history .chat-proposal-summary button")]
         .some((button) => button.textContent?.trim() === "Review changes")
   `), true);
   assert.equal(await evaluate(window, 'return document.querySelector("#review-state-badge")?.textContent;'), "Draft");
-  await clickButton(window, "Mark reviewed");
-  await waitFor(
-    window,
-    'document.querySelector("#review-state-badge")?.textContent === "Reviewed" && ' +
-      'document.querySelector("#save-state")?.textContent?.startsWith("Saved")',
-    "review action after draft saves"
-  );
+  await markEditionReviewed(window);
   savedProject = await readProject(projectFile);
   assert.equal(findEdition(savedProject, secondAddedEditionName).id, secondEditionId);
   assert.equal(findEdition(savedProject, secondAddedEditionName).reviewState, "reviewed");
@@ -2032,11 +2144,63 @@ export async function runElectronSmoke(
   await clickReferences(window);
   assert.equal(await removeReferenceIsDisabled(window), false);
   await access(copiedMediaPath);
-  await clickButton(window, "Remove");
-  await waitFor(window, 'document.querySelector("#save-state")?.textContent === "Saving…"', "reference removal");
+  const mediaReferenceBeforeRemoval = savedProject.references.find((reference) => reference.uri === referenceUri);
+  assert.ok(mediaReferenceBeforeRemoval);
+  const mediaBytesBeforeRemoval = await readFile(copiedMediaPath);
+  const referenceRemovalSave = holdNextSave();
+  await clickReferenceRemove(window);
+  await referenceRemovalSave.started;
+  assert.equal(await evaluate<boolean>(
+    window, 'return document.querySelector("#save-state")?.textContent === "Saving…";'
+  ), true, "Reference removal must remain pending at the held save boundary.");
+  const projectDuringRemovalSave = await readProject(projectFile);
+  assert.deepEqual(
+    projectDuringRemovalSave.references.find((reference) => reference.id === mediaReferenceBeforeRemoval.id),
+    mediaReferenceBeforeRemoval,
+    "The saved project must still name the imported media while removal is held."
+  );
   await access(copiedMediaPath);
+  assert.deepEqual(await readFile(copiedMediaPath), mediaBytesBeforeRemoval,
+    "The imported media bytes must remain intact while removal is held.");
+  referenceRemovalSave.release();
   await save(window);
-  await assert.rejects(() => access(copiedMediaPath), { code: "ENOENT" });
+  savedProject = await readProject(projectFile);
+  assert.equal(savedProject.references.some((reference) => reference.id === mediaReferenceBeforeRemoval.id), false,
+    "The saved removal must omit the imported media reference.");
+  assert.deepEqual(await readFile(copiedMediaPath), mediaBytesBeforeRemoval,
+    "The imported media bytes must remain while saved Undo history pins them.");
+
+  const undoAutosaveBefore = await evaluate<AutosaveState>(
+    window, "return window.demoCreator.getProjectAutosaveState();"
+  );
+  const undoVersionBefore = undoAutosaveBefore.version;
+  assert.ok(undoVersionBefore, "Editor Undo must start from a saved project version.");
+  await clickDocumentMenuAction(window, "Project actions", "Undo");
+  await waitForProjectAutosaveTransition(window, undoVersionBefore, true, "editor Undo");
+  await save(window);
+  savedProject = await readProject(projectFile);
+  assert.deepEqual(
+    savedProject.references.find((reference) => reference.id === mediaReferenceBeforeRemoval.id),
+    mediaReferenceBeforeRemoval,
+    "Editor Undo must restore the imported media reference."
+  );
+  assert.deepEqual(await readFile(copiedMediaPath), mediaBytesBeforeRemoval,
+    "Editor Undo must keep the exact imported media bytes.");
+
+  const redoAutosaveBefore = await evaluate<AutosaveState>(
+    window, "return window.demoCreator.getProjectAutosaveState();"
+  );
+  const redoVersionBefore = redoAutosaveBefore.version;
+  assert.ok(redoVersionBefore, "Editor Redo must start from a saved project version.");
+  await clickDocumentMenuAction(window, "Project actions", "Redo");
+  await waitForProjectAutosaveTransition(window, redoVersionBefore, false, "editor Redo");
+  await save(window);
+  savedProject = await readProject(projectFile);
+  assert.equal(savedProject.references.some((reference) => reference.id === mediaReferenceBeforeRemoval.id), false,
+    "Editor Redo must remove the imported media reference again.");
+  assert.deepEqual(await readFile(copiedMediaPath), mediaBytesBeforeRemoval,
+    "Editor Redo must keep the exact imported media bytes while history pins them.");
+
   await reopen(window);
   savedProject = await readProject(projectFile);
   assert.equal(savedProject.references.length, 1);
@@ -2044,16 +2208,26 @@ export async function runElectronSmoke(
   assert.ok(savedProject.editions.every((edition) => edition.referenceIds.length === 0));
   await clickReferences(window);
   assert.equal(await removeReferenceIsDisabled(window), false);
-  await clickButton(window, "Remove");
+  await clickReferenceRemove(window);
   await save(window);
   await reopen(window);
   savedProject = await readProject(projectFile);
   assert.equal(savedProject.references.length, 0);
   assert.ok(savedProject.editions.every((edition) => edition.referenceIds.length === 0));
-  console.log("[electron-smoke] enforced linked-reference deletion guard, removed media only after save, and removed the final link");
+  console.log("[electron-smoke] enforced linked-reference deletion guard, retained exact media bytes through editor Undo/Redo, and removed the final link");
 
-  await clickEdition(window, secondAddedEditionName);
+  await clickEdition(window, firstAddedEditionName);
   const savedBeforeLateGeneration = await readProject(projectFile);
+  const lateTargetEdition = findEdition(savedBeforeLateGeneration, firstAddedEditionName);
+  const normalizedLateStory = normalizeGeneratedChatResponse(smokeDescriptionResponse).story;
+  assert.deepEqual(normalizedLateStory, generatedStory,
+    "The late-result fixture must normalize to the generated story used by earlier checks.");
+  const lateTargetDiff = buildStoryDiff(lateTargetEdition.story, normalizedLateStory);
+  assert.ok(lateTargetDiff.length > 0,
+    "The late-result fixture must produce a meaningful proposal for the saved target edition.");
+  assert.equal(await evaluate<string>(window, `return document.querySelector("#sidebar .nav-item[aria-current='page']")?.id
+    .replace("nav-edition-", "") ?? null;`), lateTargetEdition.id,
+    "The late-result request must start with its saved target edition selected.");
   const latePromptCount = electronSmokeDescriptionPrompts.length;
   const lateDraft = holdNextSmokeChatRequest();
   await clickSelector(window, "#chat-context-button");
@@ -2072,7 +2246,8 @@ export async function runElectronSmoke(
   assert.deepEqual(await evaluate(window, `return {
     workspaceBusy: document.querySelector(".workspace-body")?.getAttribute("aria-busy"),
     canvasLocked: document.querySelector("#content")?.inert,
-    chatLocked: document.querySelector("#chat-panel")?.inert,
+    chatLocked: document.querySelector("#chat-panel")?.closest("[inert]") !== null &&
+      document.querySelector("#chat-panel")?.getAttribute("aria-busy") === "true",
     openDisabled: document.querySelector("#open-project-button")?.disabled,
     newProjectDisabled: document.querySelector("#new-project-button")?.disabled
   };`), {
@@ -2087,8 +2262,15 @@ export async function runElectronSmoke(
     return true;
   `);
   await clickProjectDetailsNavWhileBusy(window);
-  assert.equal(await evaluate(window, 'return document.querySelector("#canvas-title")?.textContent;'), "Edition 3",
-    "A blocked navigation attempt must not change the active canvas.");
+  await clickEdition(window, secondAddedEditionName);
+  assert.deepEqual(await evaluate(window, `return {
+    canvasTitle: document.querySelector("#canvas-title")?.textContent,
+    activeEditionId: document.querySelector("#sidebar .nav-item[aria-current='page']")?.id
+      .replace("nav-edition-", "") ?? null
+  };`), {
+    canvasTitle: lateTargetEdition.name,
+    activeEditionId: lateTargetEdition.id
+  }, "An edition switch attempt during generation must not change the late result's target.");
   lateDraft.release();
   await waitFor(
     window,
@@ -2097,26 +2279,35 @@ export async function runElectronSmoke(
         .some((button) => button.textContent?.trim() === "Review changes")`,
     "late-result draft comparison"
   );
-  assert.equal(await evaluate(window, `
-    return document.querySelector(".chat-proposal-summary") &&
-      [...document.querySelectorAll(".chat-proposal-summary button")]
-        .some((button) => button.textContent?.trim() === "Review changes") &&
-      document.querySelector("#project-label")?.textContent === "Electron Smoke Project";
-  `), true, "The late result must remain attached to its original project.");
+  assert.deepEqual(await evaluate(window, `return {
+    cardContext: document.querySelector(".chat-proposal-summary .chat-card-context")?.textContent?.trim(),
+    project: document.querySelector("#project-label")?.textContent
+  };`), {
+    cardContext: `${normalizedLateStory.cues.length} cues · ${lateTargetDiff.length} changes · ${lateTargetEdition.name}`,
+    project: "Electron Smoke Project"
+  }, "The late result must remain attached to its original project and target edition.");
   await clickButton(window, "Review changes");
   await waitFor(window, `
     document.querySelector("#changes-view .changes-summary")?.textContent?.startsWith("Proposed") &&
     [...document.querySelectorAll("#changes-view .changes-actions button")]
       .some((button) => button.textContent?.trim() === "Discard")
   `, "late-result proposal review");
+  assert.deepEqual(await evaluate(window, `return {
+    canvasTitle: document.querySelector("#canvas-title")?.textContent,
+    editionName: document.querySelector("#changes-view .changes-edition-name")?.textContent
+  };`), {
+    canvasTitle: lateTargetEdition.name,
+    editionName: lateTargetEdition.name
+  }, "Review changes must open the late result's bound edition.");
   await clickButton(window, "Discard");
-  await waitFor(window,
-    'document.querySelector("#changes-view .changes-summary")?.textContent === "No proposed changes"',
-    "late-result discard");
+  await waitFor(window, `
+    document.querySelector("#changes-view .empty-state h2")?.textContent === "No story changes to review" &&
+    document.querySelectorAll("#changes-view .changes-actions button").length === 0
+  `, "late-result discard");
   assert.deepEqual(await readProject(projectFile), savedBeforeLateGeneration);
   assert.deepEqual(electronSmokeDescriptionPrompts, Array(4).fill("Persist a reviewed demo plan."),
     "Each Generate Draft action must send exactly one saved project description.");
-  console.log("[electron-smoke] generation locks editor and project navigation; late results stay in the original project");
+  console.log("[electron-smoke] generation locks editor and project navigation; late proposals stay bound to their target edition until discard");
 
   await reopen(window);
   await waitFor(window, `
@@ -2267,6 +2458,8 @@ export async function runElectronSmoke(
   const firstStoryBeforeChat = firstEditionBeforeChat.story;
   const firstCueId = firstStoryBeforeChat.cues[0]?.id;
   assert.ok(firstCueId);
+  const firstActionId = firstStoryBeforeChat.cues[0]?.actions[0]?.id;
+  assert.ok(firstActionId);
   const otherStoryBeforeChat = findEdition(projectBeforeChat, secondAddedEditionName).story;
   const chatMessage = "Simplify the opening narration. <img src=x onerror=alert(1)>";
   const chatMessageWithBreak = `${chatMessage}\n`;
@@ -2358,8 +2551,16 @@ export async function runElectronSmoke(
   assert.equal(await evaluate(window, `return document.querySelector("#chat-message")?.value;`), lockedChatMessage,
     "A user must not edit the chat request while send is pending.");
   failedChatRequest.fail(new Error("Smoke chat send failure."));
-  await waitFor(window, 'document.querySelector("#notice")?.textContent.includes("Smoke chat send failure.")',
+  await waitFor(window, `document.querySelector("#notice")?.textContent === ${JSON.stringify(copilotRequestFailedMessage)} &&
+    document.querySelector("#notice")?.classList.contains("notice-error") &&
+    !document.querySelector("#notice")?.textContent?.includes(${JSON.stringify("Smoke chat send failure.")})`,
     "chat send failure");
+  assert.equal(await evaluate(window, `
+    const failedCard = [...document.querySelectorAll("#chat-history .chat-message-assistant")].at(-1);
+    const text = failedCard?.textContent ?? "";
+    return text.includes(${JSON.stringify(copilotRequestFailedMessage)}) &&
+      !text.includes(${JSON.stringify("Smoke chat send failure.")});
+  `), true, "The failed assistant card must hide provider details.");
   assert.equal(await evaluate(window, `return !document.querySelector(".workspace-body").inert &&
     !document.querySelector("#chat-panel").inert &&
     !document.querySelector("#sidebar").inert &&
@@ -2387,7 +2588,7 @@ export async function runElectronSmoke(
     return [...document.querySelectorAll("#chat-history .chat-message")]
       .at(-1)?.querySelector(".chat-message-outcome")?.textContent;
   `), "Interrupted; not applied", "Stopping a request must invalidate its late response.");
-  assert.equal(await evaluate(window, 'return document.querySelectorAll("#chat-live-card .chat-diff-entry").length;'), 0,
+  assert.equal(await evaluate(window, 'return document.querySelectorAll("#chat-history .chat-proposal-summary").length;'), 0,
     "A late response after Stop must not create a proposal.");
   const successfulChatRequest = holdNextSmokeChatRequest();
   await clickSelector(window, "#chat-send");
@@ -2399,8 +2600,44 @@ export async function runElectronSmoke(
     !document.querySelector("#chat-send").disabled &&
     document.querySelector("#chat-send").getAttribute("aria-label") === "Stop response";`), true,
   "A pending chat send must block editor and navigation controls.");
+  assert.deepEqual(await evaluate(window, `return {
+    busy: document.querySelector("#chat-panel")?.getAttribute("aria-busy"),
+    progress: document.querySelector("#chat-history .chat-progress[role='status']")?.textContent?.trim(),
+    partial: document.querySelector("#chat-history .chat-streaming")?.textContent?.trim() ?? null,
+    candidateCount: document.querySelectorAll("#chat-history .chat-proposal-summary").length
+  };`), {
+    busy: "true",
+    progress: "Waiting for a response…",
+    partial: null,
+    candidateCount: 0
+  }, "A held request must show pending state before any response delta.");
+  successfulChatRequest.emitDelta('{"message":"Review the ');
+  successfulChatRequest.emitDelta('proposed changes.","story":{}}');
+  await waitFor(window, `
+    document.querySelector("#chat-history .chat-streaming .chat-markdown")?.textContent?.trim() ===
+      "Review the proposed changes." &&
+    document.querySelector("#chat-history .chat-progress[role='status']")?.textContent?.trim() ===
+      "Receiving response…"
+  `, "incremental assistant response");
+  assert.equal(await evaluate<string>(window, `
+    return document.querySelector("#chat-history .chat-streaming .chat-markdown")?.textContent?.trim() ?? "";
+  `), "Review the proposed changes.", "The stream must expose only the top-level response message.");
   successfulChatRequest.release();
-  await waitFor(window, 'document.querySelector(".chat-diff-entry")', "chat change proposal");
+  await waitFor(window, `
+    (() => {
+      const assistant = [...document.querySelectorAll("#chat-history .chat-message-assistant")]
+        .filter((message) => !message.classList.contains("chat-progress") &&
+          !message.classList.contains("chat-streaming")).at(-1);
+      return assistant?.querySelector(".chat-markdown")?.textContent?.trim() ===
+          "Review the proposed changes." &&
+        document.querySelector("#chat-review-changes")?.textContent?.trim() === "Review changes" &&
+        document.querySelector("#notice")?.textContent ===
+          "Review the proposed changes in the edition's Changes view. Apply or Discard from Chat." &&
+        document.querySelector("#chat-panel")?.getAttribute("aria-busy") === "false";
+    })()
+  `, "completed chat response and review action");
+  assert.equal(smokeChatStreamListener, undefined,
+    "The completed response must unsubscribe from the fake SDK stream.");
   assert.equal(await evaluate(window, `return !document.querySelector(".workspace-body").inert &&
     !document.querySelector("#chat-panel").inert &&
     !document.querySelector("#sidebar").inert &&
@@ -2431,10 +2668,7 @@ export async function runElectronSmoke(
       ),
       assistant: {
         accessibleName: assistant?.getAttribute("aria-label"),
-        icon: mark?.getAttribute("data-icon"),
-        exactCopilotAsset: JSON.stringify(
-          [...(mark?.querySelectorAll("path") ?? [])].map((path) => path.getAttribute("d"))
-        ) === JSON.stringify(${JSON.stringify(copilotIconPaths)}),
+        hasMark: Boolean(mark),
         genericBot: Boolean(assistant?.querySelector('[data-icon="bot"], .fui-BotRegular, .fui-BotFilled')),
         backgroundIsTransparent: assistantStyle?.backgroundColor === "rgba(0, 0, 0, 0)",
         borderWidth: assistantStyle?.borderTopWidth
@@ -2459,16 +2693,15 @@ export async function runElectronSmoke(
     visibleAgentName: false,
     assistant: {
       accessibleName: "Assistant message",
-      icon: "copilot",
-      exactCopilotAsset: true,
+      hasMark: false,
       genericBot: false,
       backgroundIsTransparent: true,
       borderWidth: "0px"
     },
     user: {
       accessibleName: "Your message",
-      alignedRight: false,
-      backgroundIsVisible: false
+      alignedRight: true,
+      backgroundIsVisible: true
     },
     composer: {
       rounded: true,
@@ -2478,141 +2711,199 @@ export async function runElectronSmoke(
       microphoneName: "Whisper voice input is unavailable: no local engine is connected",
       microphoneIcon: true
     }
-  }, "Chat must use the local Copilot mark, flat unlabelled transcript, truthful unavailable microphone, and compact composer.");
+  }, "Chat must keep assistant messages unadorned, retain right-aligned user bubbles, show the truthful unavailable microphone, and keep the compact composer.");
   assert.equal(await evaluate(window, `
     return document.querySelectorAll("#chat-panel img, #chat-panel script").length;
   `), 0, "Agent text must render as text, not executable markup.");
   assert.deepEqual(electronSmokeChatPrompts, [expectedChatPrompt, expectedChatPrompt, expectedChatPrompt]);
   assert.deepEqual(await readProject(projectFile).then((saved) => findEdition(saved, firstAddedEditionName).story),
     firstStoryBeforeChat);
-  await waitFor(window, 'document.querySelector("#content .edition-chat-diff")', "editor-local story diff");
-  assert.deepEqual(await evaluate(window, `
-    const section = document.querySelector("#content .edition-chat-diff");
-    const narration = section.querySelector(".chat-diff-entry");
+  await waitFor(window, `
+    (() => {
+      const button = document.querySelector("#chat-review-changes");
+      const rect = button?.getBoundingClientRect();
+      return button?.textContent?.trim() === "Review changes" &&
+        !button.disabled && !button.closest("[inert]") &&
+        Boolean(rect && rect.width > 0 && rect.height > 0);
+    })()
+  `, "visible transcript Review changes action");
+  await clickSelectorByPointer(window, "#chat-review-changes");
+  await waitFor(window, `
+    document.querySelector("#canvas-title")?.textContent?.trim() === ${JSON.stringify(firstAddedEditionName)} &&
+    document.querySelector("#canvas-tab-changes")?.getAttribute("aria-selected") === "true" &&
+    document.querySelector("#content")?.firstElementChild?.id === "changes-view"
+  `, "transcript Review changes opens the target edition's Changes view");
+  const changesReview = await evaluate<{
+    editionName: string;
+    selectedTab: string;
+    selectedTabCount: string;
+    contentPage: string;
+    summary: string;
+    entries: Array<{
+      id: string;
+      label: string;
+      kind: string;
+      beforeLabel: string;
+      before: string;
+      proposedLabel: string;
+      proposed: string;
+    }>;
+  }>(window, `
     return {
-      position: section.querySelector(".edition-chat-diff-position")?.textContent?.trim(),
-      changeLabel: narration?.querySelector(".chat-diff-heading strong")?.textContent?.trim(),
-      kind: narration?.querySelector(".chat-diff-kind")?.textContent?.trim(),
-      before: narration?.querySelector(".chat-diff-before .chat-diff-value-text")?.textContent?.trim(),
-      proposed: narration?.querySelector(".chat-diff-after .chat-diff-value-text")?.textContent?.trim(),
-      previousDisabled: section.querySelector("#edition-chat-diff-previous")?.disabled,
-      nextDisabled: section.querySelector("#edition-chat-diff-next")?.disabled,
-      cueText: document.querySelector('#content textarea[placeholder="What should the audience hear?"]')?.value
+      editionName: document.querySelector("#changes-view .changes-edition-name")?.textContent?.trim() ?? "",
+      selectedTab: document.querySelector("#canvas-tab-changes .canvas-tab-label")?.textContent?.trim() ?? "",
+      selectedTabCount: document.querySelector("#canvas-tab-changes .changes-count")?.textContent?.trim() ?? "",
+      contentPage: document.querySelector("#content")?.firstElementChild?.id ?? "",
+      summary: document.querySelector("#changes-view .changes-summary")?.textContent?.trim() ?? "",
+      entries: [...document.querySelectorAll("#changes-view .chat-diff-entry")].map((entry) => ({
+        id: entry.dataset.changeId ?? "",
+        label: entry.querySelector(".chat-diff-heading strong")?.textContent?.trim() ?? "",
+        kind: entry.querySelector(".chat-diff-kind")?.textContent?.trim() ?? "",
+        beforeLabel: entry.querySelector(".chat-diff-before .chat-diff-value-label")?.textContent?.trim() ?? "",
+        before: entry.querySelector(".chat-diff-before .chat-diff-value-text")?.textContent?.trim() ?? "",
+        proposedLabel: entry.querySelector(".chat-diff-after .chat-diff-value-label")?.textContent?.trim() ?? "",
+        proposed: entry.querySelector(".chat-diff-after .chat-diff-value-text")?.textContent?.trim() ?? ""
+      }))
     };
-  `), {
-    position: "Change 1 of 2",
-    changeLabel: `Cue ${firstCueId} narration`,
-    kind: "Changed",
-    before: firstStoryBeforeChat.cues[0]?.narration,
-    proposed: `Smoke proposal: ${chatMessageWithBreak.trim()}`,
-    previousDisabled: false,
-    nextDisabled: false,
-    cueText: firstStoryBeforeChat.cues[0]?.narration
-  }, "The edition editor must show old and proposed values without changing the saved cue.");
-  await clickSelector(window, "#edition-chat-diff-next");
-  await waitFor(window, `
-    document.querySelector("#content .edition-chat-diff-position")?.textContent?.trim() === "Change 2 of 2"
-  `, "editor-local diff next change");
-  assert.equal(await evaluate<string>(window, `
-    return document.querySelector("#content .edition-chat-diff .chat-diff-heading strong")?.textContent?.trim();
-  `), `Action ${firstStoryBeforeChat.cues[0]?.actions[0]?.id} in cue ${firstCueId} summary`,
-  "Next must show the next proposed field change.");
-  assert.equal(await evaluate<string>(window, `
-    return document.querySelector('#content textarea[placeholder="What should the audience hear?"]')?.value;
-  `), firstStoryBeforeChat.cues[0]?.narration, "Navigating the diff must not edit the source story.");
-  await clickSelector(window, "#edition-chat-diff-previous");
-  await waitFor(window, `
-    document.querySelector("#content .edition-chat-diff-position")?.textContent?.trim() === "Change 1 of 2"
-  `, "editor-local diff previous change");
-  assert.deepEqual(await readProject(projectFile).then((saved) => findEdition(saved, firstAddedEditionName).story),
-    firstStoryBeforeChat, "The editor-local diff must not save or replace the source story.");
-  const diffLinkId = await evaluate<string>(window, `
-    const link = [...document.querySelectorAll("#chat-live-card button")]
-      .find((button) => button.getAttribute("aria-label")?.includes(${JSON.stringify(`Cue ${firstCueId} narration`)}));
-    if (!link) throw new Error("The candidate editor link is missing.");
-    link.click();
-    return link.id;
   `);
-  assert.ok(diffLinkId);
-  await waitFor(
-    window,
-    `document.getElementById(${JSON.stringify(`select-cue-${firstCueId}`)})?.getAttribute("aria-pressed") === "true"`,
-    "candidate editor selection"
-  );
-  await clickSelector(window, "#close-canvas");
-  await waitFor(
-    window,
-    `document.activeElement?.id === ${JSON.stringify(diffLinkId)} &&
-      document.querySelector("#canvas-title")?.textContent !== "Edition 2"`,
-    "candidate link focus return"
-  );
-  await evaluate(window, `document.getElementById(${JSON.stringify(diffLinkId)})?.click(); return true;`);
-  await waitFor(
-    window,
-    `document.getElementById(${JSON.stringify(`select-cue-${firstCueId}`)})?.getAttribute("aria-pressed") === "true"`,
-    "candidate editor reopen"
-  );
+  assert.deepEqual(changesReview, {
+    editionName: firstAddedEditionName,
+    selectedTab: "Changes",
+    selectedTabCount: "2",
+    contentPage: "changes-view",
+    summary: "Proposed · 2 changes · 2 changed",
+    entries: [
+      {
+        id: `cue:${firstCueId}:narration`,
+        label: `Cue ${firstCueId} narration`,
+        kind: "Changed",
+        beforeLabel: "Before",
+        before: firstStoryBeforeChat.cues[0]?.narration,
+        proposedLabel: "Proposed",
+        proposed: `Smoke proposal: ${chatMessageWithBreak.trim()}`
+      },
+      {
+        id: `action:${firstActionId}:summary`,
+        label: `Action ${firstActionId} in cue ${firstCueId} summary`,
+        kind: "Changed",
+        beforeLabel: "Before",
+        before: firstStoryBeforeChat.cues[0]?.actions[0]?.summary,
+        proposedLabel: "Proposed",
+        proposed: "Open the updated overview."
+      }
+    ]
+  }, "Review changes must show the exact saved and proposed fields for the bound edition.");
+  const openActionId = await evaluate<string>(window, `
+    const label = ${JSON.stringify(`Action ${firstActionId} in cue ${firstCueId} summary`)};
+    const entry = [...document.querySelectorAll("#changes-view .chat-diff-entry")]
+      .find((item) => item.querySelector(".chat-diff-heading strong")?.textContent?.trim() === label);
+    const button = entry?.querySelector('button[aria-label^="Open "]');
+    if (!button) throw new Error("The Changes entry has no Open in editor action.");
+    return button.id;
+  `);
+  await clickSelectorByPointer(window, `[id=${JSON.stringify(openActionId)}]`);
+  await waitFor(window, `
+    (() => {
+      const selected = [...document.querySelectorAll("article.cue-card-selected[data-cue-id]")];
+      const summary = document.getElementById(${JSON.stringify(`action-summary-${firstActionId}`)});
+      return document.querySelector("#canvas-tab-editor")?.getAttribute("aria-selected") === "true" &&
+        selected.length === 1 && selected[0]?.getAttribute("data-cue-id") === ${JSON.stringify(firstCueId)} &&
+        summary?.closest(".action-row")?.classList.contains("action-row-selected") === true &&
+        summary.value === ${JSON.stringify(firstStoryBeforeChat.cues[0]?.actions[0]?.summary)};
+    })()
+  `, "Changes Open in editor selects the saved action");
+  const editorSavedItem = await evaluate<{
+    selectedTab: string;
+    selectedCueIds: string[];
+    actionSelected: boolean;
+    narration: string;
+    actionSummary: string;
+  }>(window, `
+    const summary = document.getElementById(${JSON.stringify(`action-summary-${firstActionId}`)});
+    return {
+      selectedTab: document.querySelector("#canvas-tab-editor")?.getAttribute("aria-selected") ?? "",
+      selectedCueIds: [...document.querySelectorAll("article.cue-card-selected[data-cue-id]")]
+        .map((card) => card.getAttribute("data-cue-id") ?? ""),
+      actionSelected: summary?.closest(".action-row")?.classList.contains("action-row-selected") ?? false,
+      narration: document.getElementById(${JSON.stringify(`cue-narration-${firstCueId}`)})?.value ?? "",
+      actionSummary: summary?.value ?? ""
+    };
+  `);
+  assert.deepEqual(editorSavedItem, {
+    selectedTab: "true",
+    selectedCueIds: [firstCueId],
+    actionSelected: true,
+    narration: firstStoryBeforeChat.cues[0]?.narration,
+    actionSummary: firstStoryBeforeChat.cues[0]?.actions[0]?.summary
+  }, "Open in editor must select the saved action and keep its source story unchanged.");
+  assert.deepEqual(await readProject(projectFile).then((saved) => findEdition(saved, firstAddedEditionName).story),
+    firstStoryBeforeChat, "Reviewing and opening a saved item must not change project YAML.");
+  await clickSelectorByPointer(window, "#close-canvas");
+  await waitFor(window, 'document.activeElement?.id === "chat-review-changes"',
+    "edition close returns focus to the transcript review action");
+  await clickSelectorByPointer(window, "#chat-review-changes");
+  await waitFor(window, `
+    document.querySelector("#canvas-title")?.textContent?.trim() === ${JSON.stringify(firstAddedEditionName)} &&
+    document.querySelector("#canvas-tab-changes")?.getAttribute("aria-selected") === "true" &&
+    document.querySelectorAll("#changes-view .chat-diff-entry").length === 2
+  `, "the same transcript action reopens the Changes review");
   await captureResponsiveChatCanvases(window, firstAddedEditionName);
   const storyBeforeFailedApply = await readProject(projectFile);
-  const storyEditorBeforeFailedApply = await evaluate<string>(window, `
-    return document.querySelector("#content textarea[placeholder='What should the audience hear?']")?.value;
-  `);
   const failedChatApply = holdNextSave();
-  await clickButton(window, "Apply changes");
+  await clickChangesAction(window, "Apply changes");
   await failedChatApply.started;
-  assert.equal(await evaluate(window, `return !document.querySelector(".workspace-body").inert &&
+  assert.equal(await evaluate(window, `return document.querySelector("#canvas-tab-changes")?.getAttribute("aria-selected") === "true" &&
+    Boolean(document.querySelector("#changes-view")) &&
+    !document.querySelector(".workspace-body").inert &&
     document.querySelector("#chat-panel").inert &&
     document.querySelector("#sidebar").inert &&
     document.querySelector("#content").inert &&
     document.querySelector("#open-project-button").disabled;`), true,
   "A pending chat apply must lock the canvas, chat, and navigation.");
-  await evaluate(window, `document.querySelector("#content textarea").focus(); return true;`);
-  window.webContents.insertText("Blocked apply edit");
-  assert.equal(await evaluate(window, `
-    return document.querySelector("#content textarea[placeholder='What should the audience hear?']")?.value;
-  `), storyEditorBeforeFailedApply, "A pending apply must reject editor input.");
   failedChatApply.fail(new Error("Smoke chat apply failure."));
   await waitFor(window, 'document.querySelector("#notice")?.textContent.includes("Smoke chat apply failure.")',
     "chat apply failure");
-  assert.equal(await evaluate(window, `return !document.querySelector(".workspace-body").inert &&
+  assert.equal(await evaluate(window, `return document.querySelector("#canvas-tab-changes")?.getAttribute("aria-selected") === "true" &&
+    Boolean(document.querySelector("#changes-view")) &&
+    [...document.querySelectorAll("#changes-view .changes-actions button")]
+      .some((button) => button.textContent?.trim() === "Apply changes" && !button.disabled) &&
+    document.querySelectorAll("#changes-view .chat-diff-entry").length === 2 &&
+    document.querySelector("#changes-view .changes-summary")?.textContent?.startsWith("Proposed") &&
+    !document.querySelector(".workspace-body").inert &&
     !document.querySelector("#chat-panel").inert &&
     !document.querySelector("#sidebar").inert &&
     !document.querySelector("#content").inert &&
     !document.querySelector("#chat-message").disabled &&
-    !document.querySelector("#open-project-button").disabled &&
-    Boolean(document.querySelector("#chat-live-card .chat-diff-entry"));`), true,
-  "A failed apply must restore editing and navigation while keeping the proposal.");
-  assert.equal(await evaluate(window, `
-    return document.querySelector("#content textarea[placeholder='What should the audience hear?']")?.value;
-  `), storyEditorBeforeFailedApply, "A failed apply must preserve the editor value.");
+    !document.querySelector("#open-project-button").disabled;`), true,
+  "A failed apply must restore the Changes review and navigation while keeping the proposal.");
   assert.deepEqual(findEdition(await readProject(projectFile), firstAddedEditionName).story,
     findEdition(storyBeforeFailedApply, firstAddedEditionName).story, "A failed apply must not change saved YAML.");
   failNextMetadataSaveAfterSourceContains(`Smoke proposal: ${chatMessageWithBreak}`);
   const delayedChatApply = holdNextSave();
-  await clickButton(window, "Apply changes");
+  await clickChangesAction(window, "Apply changes");
   await delayedChatApply.started;
   assert.equal(await evaluate(window, `return !document.querySelector(".workspace-body").inert &&
     document.querySelector("#chat-panel").inert &&
     document.querySelector("#content").inert &&
     document.querySelector("#open-project-button").disabled;`), true,
   "The chat apply must remain locked until the main-process save completes.");
-  await evaluate(window, `document.querySelector("#content textarea").focus(); return true;`);
-  window.webContents.insertText("Blocked successful apply edit");
-  assert.equal(await evaluate(window, `
-    return document.querySelector("#content textarea[placeholder='What should the audience hear?']")?.value;
-  `), storyEditorBeforeFailedApply, "A pending successful apply must reject editor input.");
   delayedChatApply.release();
   await waitFor(
     window,
-    'document.querySelector("#chat-live-card button")?.textContent?.trim() === "Undo changes" && ' +
-      'document.querySelector("#notice")?.textContent === "Project saved; chat and canvas state not saved." && ' +
-      '!document.querySelector("#retry-chat-state")?.classList.contains("hidden")',
+    `document.querySelector("#canvas-tab-editor")?.getAttribute("aria-selected") === "true" &&
+      document.getElementById(${JSON.stringify(`cue-narration-${firstCueId}`)})?.value ===
+        ${JSON.stringify(`Smoke proposal: ${chatMessageWithBreak}`)} &&
+      [...document.querySelectorAll("#chat-live-card button")]
+        .some((button) => button.textContent?.trim() === "Undo changes" && !button.disabled) &&
+      document.querySelector("#notice")?.textContent === "Project saved; chat and canvas state not saved." &&
+      !document.querySelector("#retry-chat-state")?.classList.contains("hidden")`,
     "chat apply with metadata failure"
   );
   assert.equal(await evaluate(window, `return !document.querySelector(".workspace-body").inert &&
     !document.querySelector("#chat-panel").inert &&
     !document.querySelector("#content").inert &&
-    !document.querySelector("#open-project-button").disabled;`), true,
+    !document.querySelector("#open-project-button").disabled &&
+    document.querySelector("#canvas-tab-editor")?.getAttribute("aria-selected") === "true";`), true,
   "A completed apply must restore editor and navigation controls.");
   let projectAfterChat = await readProject(projectFile);
   assert.equal(findEdition(projectAfterChat, firstAddedEditionName).story.cues[0]?.narration,
@@ -2620,7 +2911,7 @@ export async function runElectronSmoke(
   assert.equal(findEdition(projectAfterChat, firstAddedEditionName).reviewState, "draft");
   assert.deepEqual(findEdition(projectAfterChat, secondAddedEditionName).story, otherStoryBeforeChat);
   assert.equal(await evaluate(window, `
-    return document.querySelector("#content textarea[placeholder='What should the audience hear?']")?.value;
+    return document.getElementById(${JSON.stringify(`cue-narration-${firstCueId}`)})?.value;
   `), `Smoke proposal: ${chatMessageWithBreak}`);
   const projectAfterMetadataFailure = structuredClone(projectAfterChat);
   await clickSelector(window, "#retry-chat-state");
@@ -2636,12 +2927,19 @@ export async function runElectronSmoke(
     return document.querySelectorAll("#content img, #content script, #chat-panel img, #chat-panel script").length;
   `), 0, "Agent text must remain inert in the editor and chat.");
   const storyBeforeUndo = await evaluate<string>(window, `
-    return document.querySelector("#content textarea[placeholder='What should the audience hear?']")?.value;
+    return document.getElementById(${JSON.stringify(`cue-narration-${firstCueId}`)})?.value;
   `);
+  assert.equal(storyBeforeUndo, `Smoke proposal: ${chatMessageWithBreak}`,
+    "Undo must start from the saved editor value.");
   const delayedUndo = holdNextSave();
+  assert.equal(await evaluate(window, `return document.querySelector("#canvas-tab-editor")?.getAttribute("aria-selected") === "true" &&
+    [...document.querySelectorAll("#chat-live-card button")]
+      .some((button) => button.textContent?.trim() === "Undo changes" && !button.disabled);`), true,
+  "Undo must use the visible Chat action while the Editor pane is active.");
   await clickButton(window, "Undo changes");
   await delayedUndo.started;
-  assert.equal(await evaluate(window, `return !document.querySelector(".workspace-body").inert &&
+  assert.equal(await evaluate(window, `return document.querySelector("#canvas-tab-editor")?.getAttribute("aria-selected") === "true" &&
+    !document.querySelector(".workspace-body").inert &&
     document.querySelector("#chat-panel").inert &&
     document.querySelector("#sidebar").inert &&
     document.querySelector("#content").inert &&
@@ -2650,13 +2948,17 @@ export async function runElectronSmoke(
   await evaluate(window, `document.querySelector("#content textarea").focus(); return true;`);
   window.webContents.insertText("Blocked undo edit");
   assert.equal(await evaluate(window, `
-    return document.querySelector("#content textarea[placeholder='What should the audience hear?']")?.value;
+    return document.getElementById(${JSON.stringify(`cue-narration-${firstCueId}`)})?.value;
   `), storyBeforeUndo, "A pending undo must reject editor input.");
   delayedUndo.release();
   await waitFor(
     window,
-    'document.querySelector("#chat-live-card").textContent.includes("Undo changes") === false && ' +
-      'document.querySelector("#chat-panel")?.getAttribute("aria-busy") === "false"',
+    `document.querySelector("#canvas-tab-editor")?.getAttribute("aria-selected") === "true" &&
+      document.getElementById(${JSON.stringify(`cue-narration-${firstCueId}`)})?.value ===
+        ${JSON.stringify(firstStoryBeforeChat.cues[0]?.narration)} &&
+      ![...document.querySelectorAll("#chat-live-card button")]
+        .some((button) => button.textContent?.trim() === "Undo changes") &&
+      document.querySelector("#chat-panel")?.getAttribute("aria-busy") === "false"`,
     "chat undo completion"
   );
   assert.equal(await evaluate(window, `return !document.querySelector(".workspace-body").inert &&
@@ -2672,26 +2974,36 @@ export async function runElectronSmoke(
   await clickReferences(window);
   await clickEdition(window, firstAddedEditionName);
   await reopen(window);
+  assert.equal(await evaluate<string>(window, `
+    return [...document.querySelectorAll("#chat-history .chat-message-assistant .chat-markdown")]
+      .map((message) => message.textContent?.trim())
+      .filter((message) => message === "Review the proposed changes.")
+      .length;
+  `), 1, "The completed streamed response must persist in chat history after project reopen.");
   await waitFor(
     window,
-    'document.querySelector("#canvas-title")?.textContent === "Edition 2" && ' +
-      'document.querySelector("#canvas-tab-editor") && ' +
-      'document.querySelector("#canvas-tab-changes") && ' +
-      'document.getElementById(' + JSON.stringify(`select-cue-${firstCueId}`) +
-      ')?.getAttribute("aria-pressed") === "true"',
+    `document.querySelector("#canvas-title")?.textContent === "Edition 2" &&
+      document.querySelector("#canvas-tab-editor") &&
+      document.querySelector("#canvas-tab-changes") &&
+      (() => {
+        const selected = [...document.querySelectorAll("article.cue-card-selected[data-cue-id]")];
+        return selected.length === 1 && selected[0]?.getAttribute("data-cue-id") === ${JSON.stringify(firstCueId)};
+      })()`,
     "chat and canvas context restore"
   );
   const savedCanvasState = await evaluate<{
     canvases: string[];
     canvasIds: string[];
-    selectedCue: string | null | undefined;
+    selectedCueIds: Array<string | null>;
     applyControls: boolean;
     historicalCards: string[];
   }>(window, `
     return {
-      canvases: [...document.querySelectorAll(".canvas-tab")].map((tab) => tab.textContent.trim()).sort(),
+      canvases: [...document.querySelectorAll(".canvas-tab")]
+        .map((tab) => tab.querySelector(".canvas-tab-label")?.textContent.trim() ?? "").sort(),
       canvasIds: [...document.querySelectorAll(".canvas-tab")].map((tab) => tab.id).sort(),
-      selectedCue: document.getElementById(${JSON.stringify(`select-cue-${firstCueId}`)})?.getAttribute("aria-pressed"),
+      selectedCueIds: [...document.querySelectorAll("article.cue-card-selected[data-cue-id]")]
+        .map((card) => card.getAttribute("data-cue-id")),
       applyControls: [...document.querySelectorAll("#chat-live-card button")]
         .some((button) => button.textContent.trim() === "Apply changes" ||
           button.textContent.trim() === "Undo changes"),
@@ -2702,12 +3014,12 @@ export async function runElectronSmoke(
   assert.deepEqual({
     canvases: savedCanvasState.canvases,
     canvasIds: savedCanvasState.canvasIds,
-    selectedCue: savedCanvasState.selectedCue,
+    selectedCueIds: savedCanvasState.selectedCueIds,
     applyControls: savedCanvasState.applyControls
   }, {
     canvases: ["Changes", "Editor"],
     canvasIds: ["canvas-tab-changes", "canvas-tab-editor"],
-    selectedCue: "true",
+    selectedCueIds: [firstCueId],
     applyControls: false
   });
   assert.ok(savedCanvasState.historicalCards.some((note) => note === "Historical candidate diff. Controls are inactive."));
@@ -2717,8 +3029,11 @@ export async function runElectronSmoke(
   await reopen(window);
   await waitFor(
     window,
-    'document.querySelector("#canvas-title")?.textContent === "Edition 2" && ' +
-      'document.getElementById(' + JSON.stringify(`select-cue-${firstCueId}`) + ')?.getAttribute("aria-pressed") === "true"',
+    `document.querySelector("#canvas-title")?.textContent === "Edition 2" &&
+      (() => {
+        const selected = [...document.querySelectorAll("article.cue-card-selected[data-cue-id]")];
+        return selected.length === 1 && selected[0]?.getAttribute("data-cue-id") === ${JSON.stringify(firstCueId)};
+      })()`,
     "reopened chat and canvas context"
   );
   assert.deepEqual(await evaluate(window, `
@@ -2795,7 +3110,7 @@ export async function runElectronSmoke(
   await insertMentionByKeyboard(window, c3ReferenceTitle, c3ReferenceTitle);
 
   await clickReferences(window);
-  await clickButton(window, "Remove");
+  await clickReferenceRemove(window);
   await save(window);
   assert.equal(await evaluate(window, `
     const token = document.querySelector("#chat-mention-tokens .chat-mention-unavailable");
@@ -3101,7 +3416,7 @@ export async function runElectronSmoke(
     c3SavedEditionBStory.cues[0]?.narration ?? "");
   await save(window);
   await clickReferences(window);
-  await clickButton(window, "Remove");
+  await clickReferenceRemove(window);
   await save(window);
   assert.deepEqual(await readProject(projectFile), c3InitialProject,
     "The C3 Electron fixture must restore the source project after the integration check.");
@@ -3487,7 +3802,7 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
 
   const canvasTabs = await evaluate<string[]>(window, `
     return [...document.querySelectorAll("#canvas-tabs [role='tab']")]
-      .map((tab) => tab.textContent.trim());
+      .map((tab) => tab.querySelector(".canvas-tab-label")?.textContent.trim() ?? "");
   `);
   assert.ok(canvasTabs.includes("Editor"), `The edition editor tab is missing: ${canvasTabs.join(", ")}`);
   assert.ok(canvasTabs.includes("Changes"), `The edition changes tab is missing: ${canvasTabs.join(", ")}`);
@@ -3799,7 +4114,8 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
 
   await clickSelector(window, "#canvas-tab-changes");
   await waitFor(window, `
-    document.querySelector("#canvas-tabs [role='tab'][aria-selected='true']")?.textContent.trim() === "Changes"
+    document.querySelector("#canvas-tabs [role='tab'][aria-selected='true'] .canvas-tab-label")
+      ?.textContent.trim() === "Changes"
   `, "the Changes canvas");
   await clickSelector(window, "#canvas-tab-editor");
   await waitFor(window, `
@@ -3871,7 +4187,8 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
   window.webContents.insertText("@");
   await waitFor(window, `
     !document.querySelector("#chat-mention-picker")?.hidden &&
-    document.querySelector("#chat-mention-picker [role='combobox']")
+    document.querySelector("#chat-mention-listbox[role='listbox']") &&
+    document.querySelector("#chat-message")?.getAttribute("aria-controls") === "chat-mention-listbox"
   `, "the floating edition mention picker");
   const mentionPicker = await evaluate<{
     label: string;
@@ -3885,10 +4202,13 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
     composerRight: number;
     bottom: number;
     composerTop: number;
+    listMaxHeight: number;
+    listOverflowY: string;
   }>(window, `
     const picker = document.querySelector("#chat-mention-picker");
     const rect = picker.getBoundingClientRect();
     const composer = document.querySelector("#chat-composer").getBoundingClientRect();
+    const list = document.querySelector("#chat-mention-listbox");
     const style = getComputedStyle(picker);
     return {
       label: picker.getAttribute("aria-label") ?? "",
@@ -3901,7 +4221,9 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
       composerLeft: composer.left,
       composerRight: composer.right,
       bottom: rect.bottom,
-      composerTop: composer.top
+      composerTop: composer.top,
+      listMaxHeight: parseFloat(getComputedStyle(list).maxHeight),
+      listOverflowY: getComputedStyle(list).overflowY
     };
   `);
   assert.equal(mentionPicker.label, "Insert an edition or Reference mention");
@@ -3914,19 +4236,59 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
   "The mention picker must stay inside the composer width.");
   assert.ok(mentionPicker.bottom <= mentionPicker.composerTop + 1,
     "The mention picker must open above the composer.");
+  assert.ok(mentionPicker.listMaxHeight > 0 && mentionPicker.listMaxHeight <= 216,
+    "The mention list must stay small.");
+  assert.equal(mentionPicker.listOverflowY, "auto",
+    "The mention list must scroll when it has more options than fit.");
+
+  const initialMentionOption = await evaluate<{
+    controls: string;
+    activeId: string;
+    label: string;
+    type: string;
+    selected: string;
+    optionRole: string;
+  }>(window, `
+    const input = document.querySelector("#chat-message");
+    const list = document.querySelector("#chat-mention-listbox");
+    const activeId = input.getAttribute("aria-activedescendant") ?? "";
+    const option = document.getElementById(activeId);
+    return {
+      controls: input.getAttribute("aria-controls") ?? "",
+      activeId,
+      label: option?.querySelector(".chat-mention-option-name")?.textContent?.trim() ?? "",
+      type: option?.querySelector(".chat-mention-option-type")?.textContent?.trim() ?? "",
+      selected: option?.getAttribute("aria-selected") ?? "",
+      optionRole: option?.getAttribute("role") ?? ""
+    };
+  `);
+  assert.ok(initialMentionOption.activeId, "The composer must identify the active list option.");
+  assert.deepEqual({
+    controls: initialMentionOption.controls,
+    label: initialMentionOption.label,
+    type: initialMentionOption.type,
+    selected: initialMentionOption.selected,
+    optionRole: initialMentionOption.optionRole
+  }, {
+    controls: "chat-mention-listbox",
+    label: "Default",
+    type: "Edition · saved story",
+    selected: "true",
+    optionRole: "option"
+  }, "The direct listbox must select its first option and label it by name.");
 
   window.webContents.sendInputEvent({ type: "keyDown", keyCode: "DOWN" });
   window.webContents.sendInputEvent({ type: "keyUp", keyCode: "DOWN" });
   await waitFor(window, `
     (() => {
-      const combo = document.querySelector("#chat-mention-picker [role='combobox']");
-      const activeId = combo?.getAttribute("aria-activedescendant");
+      const activeId = document.querySelector("#chat-message")?.getAttribute("aria-activedescendant");
       return Boolean(activeId && document.getElementById(activeId)?.getAttribute("role") === "option");
     })()
   `, "keyboard selection in the mention picker");
   const activeMentionOption = await evaluate<{
     expanded: string;
     label: string;
+    type: string;
     selected: string;
     optionRole: string;
     optionVisible: boolean;
@@ -3935,8 +4297,8 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
     optionBottom: number;
     viewportHeight: number;
   }>(window, `
-    const combo = document.querySelector("#chat-mention-picker [role='combobox']");
-    const option = document.getElementById(combo.getAttribute("aria-activedescendant"));
+    const input = document.querySelector("#chat-message");
+    const option = document.getElementById(input.getAttribute("aria-activedescendant"));
     const optionRect = option.getBoundingClientRect();
     const optionStyle = getComputedStyle(option);
     const optionHitTarget = document.elementFromPoint(
@@ -3944,8 +4306,9 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
       optionRect.top + optionRect.height / 2
     );
     return {
-      expanded: combo.getAttribute("aria-expanded") ?? "",
-      label: option.textContent.trim(),
+      expanded: input.getAttribute("aria-expanded") ?? "",
+      label: option.querySelector(".chat-mention-option-name")?.textContent?.trim() ?? "",
+      type: option.querySelector(".chat-mention-option-type")?.textContent?.trim() ?? "",
       selected: option.getAttribute("aria-selected") ?? "",
       optionRole: option.getAttribute("role") ?? "",
       optionVisible: option.getClientRects().length > 0 &&
@@ -3960,6 +4323,7 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
   assert.deepEqual({
     expanded: activeMentionOption.expanded,
     label: activeMentionOption.label,
+    type: activeMentionOption.type,
     selected: activeMentionOption.selected,
     optionRole: activeMentionOption.optionRole,
     optionVisible: activeMentionOption.optionVisible,
@@ -3967,7 +4331,8 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
   }, {
     expanded: "true",
     label: editionName,
-    selected: "false",
+    type: "Edition · saved story",
+    selected: "true",
     optionRole: "option",
     optionVisible: true,
     optionTopmost: true
@@ -4009,22 +4374,22 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
     listRole: "list",
     tokenRole: "listitem",
     tokenText: `@${editionName}`,
-    removeLabel: `Remove @${editionName} mention`
+    removeLabel: `Remove @${editionName} edition mention`
   });
   window.webContents.insertText("@");
-  await waitFor(window, '!document.querySelector("#chat-mention-picker")?.hidden',
-    "a second mention picker");
-  window.webContents.sendInputEvent({ type: "keyDown", keyCode: "DOWN" });
-  window.webContents.sendInputEvent({ type: "keyUp", keyCode: "DOWN" });
   await waitFor(window, `
-    (() => {
-      const combo = document.querySelector("#chat-mention-picker [role='combobox']");
-      const activeId = combo?.getAttribute("aria-activedescendant");
-      return Boolean(activeId && document.getElementById(activeId)?.getAttribute("role") === "option");
-    })()
-  `, "keyboard selection for a second mention");
-  window.webContents.sendInputEvent({ type: "keyDown", keyCode: "ENTER" });
-  window.webContents.sendInputEvent({ type: "keyUp", keyCode: "ENTER" });
+    !document.querySelector("#chat-mention-picker")?.hidden &&
+    document.querySelector("#chat-mention-listbox[role='listbox']")
+  `,
+    "a second mention picker");
+  const secondMentionOptionId = await evaluate<string>(window, `
+    const option = [...document.querySelectorAll("#chat-mention-listbox [role='option']")]
+      .find((item) => item.querySelector(".chat-mention-option-name")?.textContent?.trim() ===
+        ${JSON.stringify(editionName)});
+    if (!option) throw new Error("The second edition mention option is missing.");
+    return option.id;
+  `);
+  await clickSelectorByPointer(window, `[id=${JSON.stringify(secondMentionOptionId)}]`);
   const doubleMentionText = `Before @${editionName} @${editionName} after`;
   await waitFor(window, `
     document.querySelector("#chat-message")?.value === ${JSON.stringify(doubleMentionText)} &&
@@ -4104,11 +4469,13 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
 
   await clickSelector(window, "#canvas-tab-changes");
   await waitFor(window, `
-    document.querySelector("#canvas-tabs [role='tab'][aria-selected='true']")?.textContent.trim() === "Changes"
+    document.querySelector("#canvas-tabs [role='tab'][aria-selected='true'] .canvas-tab-label")
+      ?.textContent.trim() === "Changes"
   `, "the Changes canvas");
   const reviewMatrix = await evaluate<{
     summary: string;
     selectedTab: string;
+    selectedTabCount: string;
     contentPage: string;
     groups: Array<{ title: string; count: string }>;
     entries: Array<{
@@ -4125,7 +4492,9 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
     const groups = [...document.querySelectorAll("#changes-view .changes-group")];
     return {
       summary: document.querySelector("#changes-view .changes-summary")?.textContent.trim() ?? "",
-      selectedTab: document.querySelector("#canvas-tabs [role='tab'][aria-selected='true']")
+      selectedTab: document.querySelector("#canvas-tabs [role='tab'][aria-selected='true'] .canvas-tab-label")
+        ?.textContent.trim() ?? "",
+      selectedTabCount: document.querySelector("#canvas-tabs [role='tab'][aria-selected='true'] .changes-count")
         ?.textContent.trim() ?? "",
       contentPage: document.querySelector("#content")?.firstElementChild?.id ?? "",
       groups: groups.map((group) => ({
@@ -4146,6 +4515,7 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
     };
   `);
   assert.equal(reviewMatrix.selectedTab, "Changes");
+  assert.equal(reviewMatrix.selectedTabCount, "4");
   assert.equal(reviewMatrix.contentPage, "changes-view",
     `The Changes tab must render its review page: ${JSON.stringify(reviewMatrix)}`);
   assert.equal(reviewMatrix.summary,
@@ -4224,7 +4594,10 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
   await clickSelectorByPointer(window, "#show-canvas");
   await waitFor(window, `
     !document.querySelector("#canvas-host")?.hidden &&
-    document.querySelector("#canvas-tabs [role='tab'][aria-selected='true']")?.textContent.trim() === "Changes" &&
+    document.querySelector("#canvas-tabs [role='tab'][aria-selected='true'] .canvas-tab-label")
+      ?.textContent.trim() === "Changes" &&
+    document.querySelector("#canvas-tabs [role='tab'][aria-selected='true'] .changes-count")
+      ?.textContent.trim() === "4" &&
     document.querySelector("#changes-filter")?.value === "follow-up" &&
     document.querySelector("#changes-view .changes-visible-count")?.textContent === "Showing 1 of 4 changes."
   `, "Changes canvas state after reopen");
@@ -4676,7 +5049,7 @@ async function captureResponsiveChatCanvases(
           "#chat-connection-status",
           "#canvas-title",
           "#close-canvas",
-          "#content textarea",
+          "#changes-filter",
           "#chat-message",
           "#chat-edition",
           "#chat-model",
@@ -4698,11 +5071,11 @@ async function captureResponsiveChatCanvases(
         }).filter(({ left, right, top, bottom }) =>
           left < 0 || right > innerWidth || top < 0 || bottom > innerHeight
         );
-        const proposalAction = [...document.querySelectorAll("#chat-live-card button")]
+        const proposalAction = [...document.querySelectorAll("#changes-view .changes-actions button")]
           .find((button) => button.textContent?.trim() === "Apply changes");
-        const proposalCard = document.querySelector("#chat-live-card");
+        const reviewPage = document.querySelector("#changes-view");
         const proposalRect = proposalAction?.getBoundingClientRect();
-        const cardRect = proposalCard?.getBoundingClientRect();
+        const reviewRect = reviewPage?.getBoundingClientRect();
         const composerGeometry = [
           ".chat-form",
           ".chat-composer",
@@ -4748,7 +5121,7 @@ async function captureResponsiveChatCanvases(
             }))
             .slice(0, 10),
           canvasTitle: document.querySelector("#canvas-title")?.textContent?.trim(),
-          chatProposal: document.querySelectorAll("#chat-live-card .chat-diff-entry").length > 0,
+          chatProposal: document.querySelectorAll("#changes-view .chat-diff-entry").length > 0,
           chatGridColumns: getComputedStyle(document.querySelector(".chat-composer-toolbar")).gridTemplateColumns,
           chatToolbarItems: [...document.querySelector(".chat-composer-toolbar").children].map((element) => {
             const gridItem = element.querySelector(":scope > .fui-FluentProvider") ?? element;
@@ -4768,10 +5141,10 @@ async function captureResponsiveChatCanvases(
           chatRect: { left: chat.left, right: chat.right, top: chat.top, bottom: chat.bottom },
           composerGeometry,
           clippedControls,
-          proposalActionVisible: Boolean(proposalRect && cardRect &&
-            proposalRect.top >= cardRect.top && proposalRect.bottom <= cardRect.bottom),
-          proposalCardScrollable: proposalCard !== null &&
-            getComputedStyle(proposalCard).overflowY === "auto"
+          proposalActionVisible: Boolean(proposalRect && reviewRect &&
+            proposalRect.top >= reviewRect.top && proposalRect.bottom <= reviewRect.bottom),
+          proposalCardScrollable: Boolean(content && content.scrollHeight > content.clientHeight &&
+            ["auto", "scroll"].includes(getComputedStyle(content).overflowY))
         };
       `);
       assert.equal(layout.width, width, `Expected a ${width}px renderer viewport.`);
@@ -4799,8 +5172,8 @@ async function captureResponsiveChatCanvases(
         });
       }
       assert.equal(layout.canvasTitle, expectedCanvasTitle,
-        `The active editor changed at ${width}px.`);
-      assert.equal(layout.chatProposal, true, `The live chat proposal is missing at ${width}px.`);
+        `The active edition changed at ${width}px.`);
+      assert.equal(layout.chatProposal, true, `The edition Changes review is missing at ${width}px.`);
       assert.deepEqual(layout.clippedControls, [], `A primary control is clipped at ${width}px.`);
       assert.ok(layout.proposalActionVisible || layout.proposalCardScrollable,
         `The proposal action is clipped and cannot scroll at ${width}px.`);
@@ -5185,6 +5558,50 @@ async function waitFor(window: BrowserWindow, condition: string, label: string):
   throw new Error(`Timed out while waiting for ${label}. ${JSON.stringify(state)}`);
 }
 
+async function waitForProjectAutosaveTransition(
+  window: BrowserWindow,
+  previousVersion: string,
+  expectedCanRedo: boolean,
+  label: string
+): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  let lastState: AutosaveState | null = null;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const timeoutError = () => new Error(`Timed out while waiting for ${label} autosave transition. ${JSON.stringify({
+    previousVersion,
+    expected: { version: "different non-null value", status: "saved", pending: false, canRedo: expectedCanRedo },
+    lastState
+  })}`);
+  const timedOut = new Promise<never>((_, reject) => {
+    timeout = setTimeout(() => reject(timeoutError()), Math.max(0, deadline - Date.now()));
+  });
+  try {
+    while (Date.now() < deadline) {
+      lastState = await Promise.race([
+        evaluate<AutosaveState>(
+          window, "return window.demoCreator.getProjectAutosaveState();"
+        ),
+        timedOut
+      ]);
+      if (Date.now() >= deadline) break;
+      if (
+        lastState.version !== null &&
+        lastState.version.length > 0 &&
+        lastState.version !== previousVersion &&
+        lastState.status === "saved" &&
+        lastState.pending === false &&
+        lastState.canRedo === expectedCanRedo
+      ) {
+        return;
+      }
+      await delay(50);
+    }
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+  throw timeoutError();
+}
+
 async function verifyFluentTooltip(
   window: BrowserWindow,
   selector: string,
@@ -5225,6 +5642,23 @@ async function clickButton(window: BrowserWindow, label: string): Promise<void> 
       .click();
     return true;
   `);
+}
+
+async function clickChangesAction(window: BrowserWindow, label: string): Promise<void> {
+  const expectedLabel = JSON.stringify(label);
+  await waitFor(window, `(() => {
+    const button = [...document.querySelectorAll("#changes-view .changes-actions button")]
+     .find((item) => item.textContent?.trim() === ${expectedLabel});
+    return document.querySelector("#canvas-tab-changes")?.getAttribute("aria-selected") === "true" &&
+     button && !button.disabled && !button.closest("[inert]");
+  })()`, `enabled Changes action ${label}`);
+  await evaluate(window, `(() => {
+    const button = [...document.querySelectorAll("#changes-view .changes-actions button")]
+     .find((item) => item.textContent?.trim() === ${expectedLabel});
+    if (!button) throw new Error("The requested Changes action is missing.");
+    button.click();
+    return true;
+  })()`);
 }
 
 async function clickSelector(window: BrowserWindow, selector: string): Promise<void> {
@@ -5294,6 +5728,22 @@ async function clickDocumentMenuAction(
     action?.click();
     return true;
   `);
+}
+
+async function markEditionReviewed(window: BrowserWindow): Promise<void> {
+  await clickDocumentMenuAction(window, "Edition actions", "Mark reviewed");
+  await waitFor(window, `
+    document.querySelector("#notice")?.textContent === "Edition marked as reviewed and saved." &&
+    !document.querySelector("#notice")?.classList.contains("notice-error") &&
+    document.querySelector("#review-state-badge")?.textContent === "Reviewed" &&
+    document.querySelector("#save-state")?.textContent?.startsWith("Saved") &&
+    document.querySelector("#retry-chat-state")?.classList.contains("hidden")
+  `, "reviewed edition and chat state saved");
+  const state = await evaluate<{ status: string; pending: boolean }>(
+    window, "return window.demoCreator.getProjectAutosaveState();"
+  );
+  assert.equal(state.status, "saved");
+  assert.equal(state.pending, false);
 }
 
 async function clickProjectDetailsNavWhileBusy(window: BrowserWindow): Promise<void> {
@@ -5552,21 +6002,25 @@ async function insertMentionByKeyboard(
   window.webContents.insertText("@");
   await waitFor(window, `
     !document.querySelector("#chat-mention-picker")?.hidden &&
-    document.querySelector('#chat-mention-picker [role="combobox"]')
+    document.querySelector("#chat-mention-listbox[role='listbox']") &&
+    document.querySelector("#chat-message")?.getAttribute("aria-controls") === "chat-mention-listbox"
   `, "mention picker");
-  let selectedOption = "";
-  for (let attempt = 0; attempt < 20; attempt += 1) {
+  let selectedOption = await evaluate<string>(window, `
+    const input = document.querySelector("#chat-message");
+    const activeId = input?.getAttribute("aria-activedescendant");
+    return document.getElementById(activeId)?.querySelector(".chat-mention-option-name")
+      ?.textContent?.trim() ?? "";
+  `);
+  for (let attempt = 0; attempt < 20 && !selectedOption.includes(search); attempt += 1) {
     window.webContents.sendInputEvent({ type: "keyDown", keyCode: "DOWN" });
     window.webContents.sendInputEvent({ type: "keyUp", keyCode: "DOWN" });
     await delay(50);
     selectedOption = await evaluate<string>(window, `
-      const combo = document.querySelector('#chat-mention-picker [role="combobox"]');
-      const activeId = combo?.getAttribute("aria-activedescendant");
-      return document.getElementById(activeId)?.textContent?.trim() ?? "";
+      const input = document.querySelector("#chat-message");
+      const activeId = input?.getAttribute("aria-activedescendant");
+      return document.getElementById(activeId)?.querySelector(".chat-mention-option-name")
+        ?.textContent?.trim() ?? "";
     `);
-    if (selectedOption.includes(search)) {
-      break;
-    }
   }
   assert.ok(selectedOption.includes(search),
     `No keyboard mention option matched ${search}; active option was ${selectedOption}.`);
@@ -5618,6 +6072,23 @@ async function removeReferenceIsDisabled(window: BrowserWindow): Promise<boolean
       .find((item) => item.textContent?.trim() === "Remove");
     if (!button) throw new Error("The reference remove button is missing.");
     return button.disabled;
+  `);
+}
+
+async function clickReferenceRemove(window: BrowserWindow): Promise<void> {
+  await waitFor(window, `(() => {
+    const button = [...document.querySelectorAll(".reference-row button")]
+      .find((item) => item.textContent?.trim() === "Remove");
+    return button && !button.disabled && !button.closest("[inert]");
+  })()`, "enabled Reference remove button");
+  await evaluate(window, `
+    const button = [...document.querySelectorAll(".reference-row button")]
+      .find((item) => item.textContent?.trim() === "Remove");
+    if (!button || button.disabled || button.closest("[inert]")) {
+      throw new Error("The enabled Reference remove button is missing.");
+    }
+    button.click();
+    return true;
   `);
 }
 

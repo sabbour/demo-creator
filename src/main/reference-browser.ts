@@ -59,7 +59,6 @@ export interface ReferenceBrowserDiagnostic {
   phase: "open" | "init" | "load" | "capture" | "input-gate";
   step: string;
   hresult: string | null;
-  foreignChildMatchesBrowserProcess?: boolean;
   cancelledUriScheme?: string;
   mimePrefix?: string;
   webErrorStatus?: number;
@@ -915,6 +914,9 @@ export class ReferenceBrowserController {
     let observation: Uint8Array | undefined;
     try {
       const host = requireHost(session);
+      if (!host.releaseFocus()) {
+        throw new Error("The native browser focus could not be released.");
+      }
       if (!host.setManualInput(false) || host.state().manualInputEnabled) {
         throw new Error("The native browser input gate could not be closed.");
       }

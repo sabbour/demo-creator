@@ -1,7 +1,10 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import type { DemoProject } from "../src/shared/model.js";
+import type {
+  PairRequest, VideoToolFileSnapshot, VideoToolPairGuard, VideoToolsPathHelper
+} from "../src/main/video-tools-paths.js";
 
 const dataRoot = path.join(process.cwd(), "test", ".test-data");
 
@@ -12,6 +15,82 @@ export async function makeTestDirectory(): Promise<{ path: string; cleanup: () =
   return {
     path: directory,
     cleanup: () => rm(directory, { recursive: true, force: true })
+  };
+}
+
+export function makeVideoToolPathHelper(options: {
+  localAppDataPath: string;
+  packageBuilds?: string[];
+  packagesComplete?: boolean;
+  packageIssue?: string;
+  alias?: { path: string; target: string };
+  onOpen?: (request: PairRequest) => void;
+  onClose?: () => void;
+}): VideoToolsPathHelper {
+  return {
+    async localAppDataPath() { return options.localAppDataPath; },
+    async listWinGetBuilds() {
+      return { names: [...(options.packageBuilds ?? [])], complete: options.packagesComplete ?? true,
+        ...(options.packageIssue ? { issue: options.packageIssue } : {}) };
+    },
+    async openPair(request: PairRequest): Promise<VideoToolPairGuard> {
+      options.onOpen?.(request);
+      if (request.kind === "winget-alias" && !options.alias) {
+        throw Object.assign(new Error("No synthetic WinGet alias exists."), { code: "absent" });
+      }
+      const discoveredPath = request.kind === "winget-alias" ? options.alias!.path : request.ffmpegPath;
+      const ffmpegPath = request.kind === "winget-alias" ? options.alias!.target : request.ffmpegPath;
+      const paths = [ffmpegPath, path.join(path.dirname(ffmpegPath), "ffprobe.exe")] as const;
+      const snapshots: [VideoToolFileSnapshot, VideoToolFileSnapshot] = await Promise.all(paths.map(async (file, index) => {
+        try {
+          const info = await lstat(file);
+          if (!info.isFile() || info.isSymbolicLink() || !info.size) {
+            throw Object.assign(new Error("A synthetic decoder file is unsafe."), { code: "unsafe" });
+          }
+          return {
+            name: index === 0 ? "ffmpeg.exe" : "ffprobe.exe",
+            volumeId: String(info.dev), fileId: String(info.ino), byteLength: info.size
+          };
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            throw Object.assign(new Error("A synthetic decoder file is absent."), { code: "absent" });
+          }
+          throw error;
+        }
+      })) as [VideoToolFileSnapshot, VideoToolFileSnapshot];
+      let closed = false;
+      const checkPair = async () => {
+        if (closed) throw new Error("Synthetic guard is closed.");
+        const current = await Promise.all(paths.map((file) => lstat(file)));
+        current.forEach((info, index) => {
+          if (!info.isFile() || info.isSymbolicLink() || String(info.dev) !== snapshots[index]!.volumeId ||
+              String(info.ino) !== snapshots[index]!.fileId || info.size !== snapshots[index]!.byteLength) {
+            throw Object.assign(new Error("A synthetic decoder identity changed."), { code: "unsafe" });
+          }
+        });
+      };
+      return {
+        actualPaths: [...paths],
+        discoveredPath,
+        aliasPath: request.kind === "winget-alias" ? options.alias!.path : null,
+        files: snapshots,
+        checkPair,
+        async hashPair() {
+          await checkPair();
+          const result = await Promise.all(paths.map(async (file) => {
+            const bytes = await readFile(file);
+            return { sha256: createHash("sha256").update(bytes).digest("hex"), byteLength: bytes.length };
+          }));
+          await checkPair();
+          return result as [{ sha256: string; byteLength: number }, { sha256: string; byteLength: number }];
+        },
+        async close() {
+          if (closed) return;
+          closed = true;
+          options.onClose?.();
+        }
+      };
+    }
   };
 }
 

@@ -1,10 +1,24 @@
 import { resetReviewState } from "../shared/drafts.js";
 import { videoToolsSettings } from "./video-tools-settings.js";
+import { BrowserVoiceCaptureProvider } from "./voice-capture.js";
+import {
+  LocalVoiceController,
+  type VoiceComposerPort,
+  type VoiceComposerSnapshot
+} from "./voice-controller.js";
+import {
+  renderVoiceSetupLoadError,
+  renderVoiceSetupStatus,
+  type VoiceSettingsElements
+} from "./voice-settings.js";
 import { renderChatMarkdown } from "./chat-markdown.js";
 import { imageMarkupEditor } from "./image-markup.js";
+import { reviewAndPersistImageMarkup } from "./image-markup-workflow.js";
+import type { StagedImageAnnotations } from "../shared/image-annotations.js";
 import type { AutosaveState } from "../shared/autosave.js";
 import {
   createFluentDropdown,
+  createFluentMentionList,
   fluentBadge,
   fluentBadgeElement,
   fluentButton,
@@ -12,10 +26,11 @@ import {
   fluentCopilotIcon,
   fluentCopilotIconElement,
   fluentComposerSettings,
+  fluentChatProgress,
   fluentDialogFromElement,
   fluentDocumentMenu,
+  updateFluentDocumentMenu,
   fluentChatError,
-  fluentChatProgress,
   fluentField,
   fluentIcon,
   fluentIconContainerElement,
@@ -28,12 +43,14 @@ import {
   fluentSwitch,
   installFluentProvider,
   type FluentDropdownElement,
+  type FluentMentionListElement,
+  type FluentMentionOption,
   type FluentDialogElement,
   type FluentIconName
 } from "./fluent.js";
 import type { A2UIChatAction } from "../shared/a2ui.js";
 import type { ResourceBatch, ResourceRequestDetails, ResourceTransfer } from "../shared/resources.js";
-import type { ResourcePreview } from "../shared/reference-preview.js";
+import type { ImageAnnotationBinding, ResourcePreview } from "../shared/reference-preview.js";
 import { applyResourceMetadata, supportsNativeDocx } from "../shared/resources.js";
 import {
   defaultChatUiState,
@@ -72,8 +89,25 @@ import type {
   ProjectSnapshot,
   RecentProject,
   RecentProjectsResult,
-  ModelChoice
+  CopilotStatus,
+  CopilotUsageSnapshot,
+  CopilotQuotaBucket,
+  ModelChoice,
+  ReviewScriptPayload
 } from "../shared/ipc.js";
+import type {
+  SdkCanvasNavigation,
+  SdkCanvasStatus,
+  SdkSessionEventFact
+} from "../shared/sdk-canvas.js";
+import type { VoiceSetupStatus } from "../shared/voice.js";
+import {
+  defaultWelcomeChatState,
+  type WelcomeChatMessage,
+  type WelcomeChatRequestStarted,
+  type WelcomeChatRequestDetails,
+  type WelcomeChatState
+} from "../shared/welcome-chat.js";
 
 type View =
   | { kind: "project" }
@@ -203,13 +237,16 @@ root.innerHTML = `
                 <div id="chat-context-summary" class="chat-context-summary" role="group" aria-label="Message context"></div>
                 <p id="chat-scope-disclosure" class="chat-scope-disclosure" role="status" aria-live="polite" hidden></p>
                 <div id="chat-mention-tokens" class="chat-mention-tokens" role="list" aria-label="Selected mentions"></div>
+                <div id="chat-image-tiles" class="chat-image-tiles" role="list" aria-label="Selected image References"></div>
                 <label class="field" for="chat-message">
-                  <span class="visually-hidden">Describe the story change</span>
-                  <textarea id="chat-message" name="message" rows="2" maxlength="12000" placeholder="Describe the story change…" required></textarea>
+                  <span class="visually-hidden">Message</span>
+                  <textarea id="chat-message" name="message" rows="2" maxlength="12000" placeholder="Write a message…" required></textarea>
                 </label>
-                <div id="chat-mention-picker" class="chat-mention-picker" role="dialog" aria-label="Insert an edition or Reference mention" hidden>
-                  <p class="chat-mention-picker-title">Mention an edition or Reference</p>
+                <div id="chat-mention-picker" class="chat-mention-picker" role="group" aria-label="Insert an edition or Reference mention" hidden>
+                  <p class="chat-mention-picker-title">Choose an edition or Reference</p>
                   <div id="chat-mention-control"></div>
+                  <p id="chat-mention-empty" class="chat-mention-empty" hidden>No matching editions or References.</p>
+                  <p id="chat-mention-help" class="visually-hidden">Use the Up and Down arrow keys to move. Press Enter to add a mention or Escape to close.</p>
                 </div>
                 <div class="chat-composer-toolbar" role="group" aria-label="Message controls">
                   <div class="chat-context-picker">
@@ -232,6 +269,20 @@ root.innerHTML = `
                     </div>
                   </div>
                   <div id="chat-settings-controls"></div>
+                  <div class="copilot-usage-control">
+                    <button id="copilot-usage-button" class="button button-quiet" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="copilot-usage-popover">Copilot usage</button>
+                    <span id="copilot-usage-ring" class="copilot-usage-ring" role="img" aria-label="Copilot usage not checked" hidden></span>
+                    <section id="copilot-usage-popover" class="copilot-usage-popover" role="dialog" aria-labelledby="copilot-usage-title" hidden>
+                      <header class="copilot-usage-header">
+                        <h2 id="copilot-usage-title">Copilot usage</h2>
+                        <button id="copilot-usage-close" class="button button-quiet" type="button">Close</button>
+                      </header>
+                      <p id="copilot-usage-status" class="copilot-usage-status" role="status" aria-live="polite"></p>
+                      <p id="copilot-usage-last-checked" class="copilot-usage-last-checked" hidden></p>
+                      <div id="copilot-usage-buckets" class="copilot-usage-buckets"></div>
+                      <button id="copilot-usage-refresh" class="button button-quiet" type="button">Refresh</button>
+                    </section>
+                  </div>
                   <div class="chat-legacy-controls" hidden>
                   <label class="chat-toolbar-control chat-mode-control" for="chat-mode"><span class="visually-hidden">Mode</span><select id="chat-mode">
                     <option value="interactive">Interactive</option>
@@ -241,10 +292,22 @@ root.innerHTML = `
                   <label class="chat-toolbar-control chat-model-control" for="chat-model"><span class="visually-hidden">Copilot model</span><select id="chat-model"></select></label>
                   <label id="chat-effort-field" class="chat-toolbar-control chat-effort-control" for="chat-effort"><span class="visually-hidden">Reasoning effort</span><select id="chat-effort"></select></label>
                   </div>
-                  <button id="chat-microphone" class="button button-quiet icon-button" type="button" aria-label="Whisper voice input is unavailable: no local engine is connected" title="Whisper voice input is unavailable: no local engine is connected" disabled>Mic</button>
+                  <button id="chat-microphone" class="button button-quiet icon-button" type="button" aria-label="Set up local voice input" title="Set up local voice input">Mic</button>
+                  <button id="chat-voice-cancel" class="button button-quiet" type="button" hidden>Cancel voice input</button>
                   <button id="chat-send" class="button button-primary chat-send-button" type="submit" aria-label="Send message" title="Send message">Send</button>
                 </div>
               </div>
+              <p id="chat-voice-status" class="chat-state-status" role="status" aria-live="polite" hidden></p>
+              <section id="chat-voice-review" class="settings-results" aria-label="Dictation review" hidden>
+                <label class="field" for="chat-voice-transcript">
+                  <span>Review transcript. It has not been sent.</span>
+                  <textarea id="chat-voice-transcript" rows="4" maxlength="16000" readonly></textarea>
+                </label>
+                <div class="dialog-actions">
+                  <button id="chat-voice-insert" class="button button-primary" type="button">Insert transcript</button>
+                  <button id="chat-voice-discard" class="button button-quiet" type="button">Discard transcript</button>
+                </div>
+              </section>
               <p id="chat-state-status" class="chat-state-status" role="status" aria-live="polite"></p>
               <button id="retry-chat-state" class="text-button hidden" type="button">Retry saving chat and canvas state</button>
             </form>
@@ -269,7 +332,10 @@ root.innerHTML = `
           <span id="settings-category-icon" class="nav-icon" aria-hidden="true"></span>
           <span class="nav-label">Copilot</span>
         </div>
-        <div id="settings-category-video" class="settings-nav-item nav-item" role="button" tabindex="0"><span class="nav-label">Video tools</span></div>
+        <div id="settings-category-video" class="settings-nav-item nav-item" role="button" tabindex="0">
+          <span id="settings-category-video-icon" class="nav-icon" aria-hidden="true"></span>
+          <span class="nav-label">Video tools</span>
+        </div>
         <p id="settings-projects-heading" class="settings-nav-heading">Projects</p>
         <div id="settings-project-list" class="settings-project-list" role="list"></div>
       </nav>
@@ -279,15 +345,40 @@ root.innerHTML = `
         </header>
         <div class="settings-content">
           <section id="settings-copilot-results" class="settings-results" aria-label="Copilot settings">
-            <p class="settings-section-description">Check your stored Copilot sign-in and available models.</p>
-            <div class="settings-connection-row">
-            <div class="settings-connection-copy">
-              <h3 id="settings-copilot-title">GitHub Copilot</h3>
-              <p>Uses your stored user sign-in. This check does not send project data.</p>
-              <p id="copilot-status" class="settings-status" role="status" aria-live="polite">Not checked.</p>
+            <p class="settings-section-description">Uses your stored user sign-in and checks available models.</p>
+            <div class="settings-connection-row settings-copilot-card">
+              <div id="copilot-card-mark" class="settings-copilot-mark" aria-hidden="true"></div>
+              <div class="settings-connection-copy">
+                <h3 id="settings-copilot-title">GitHub Copilot</h3>
+                <p>This check does not send project data.</p>
+                <p id="copilot-status" class="settings-status" role="status" aria-live="polite" aria-busy="false">Copilot has not been checked.</p>
+                <p id="copilot-account" class="settings-account" hidden></p>
+              </div>
+              <button id="check-copilot-button" class="button button-quiet" type="button" hidden>Retry</button>
             </div>
-            <button id="check-copilot-button" class="button button-quiet" type="button">Check Copilot</button>
-            </div>
+            <section id="settings-local-voice" class="settings-results" aria-label="Local voice input">
+              <h3 id="settings-local-voice-title" tabindex="-1">Local voice input</h3>
+              <p id="settings-local-voice-status" class="settings-status" role="status" aria-live="polite">
+                Local voice input is not ready. Downloads and execution are disabled.
+              </p>
+              <p id="settings-local-voice-engine"></p>
+              <p id="settings-local-voice-model"></p>
+              <p id="settings-local-voice-policy"></p>
+              <p id="settings-local-voice-destination"></p>
+              <p id="settings-local-voice-disk"></p>
+              <p id="settings-local-voice-verification"></p>
+              <details>
+                <summary>License and dependency notes</summary>
+                <ul id="settings-local-voice-licenses"></ul>
+              </details>
+              <details>
+                <summary>Checks still needed</summary>
+                <ul id="settings-local-voice-gates"></ul>
+              </details>
+              <button id="settings-local-voice-download" class="button button-quiet" type="button" disabled>
+                Download unavailable
+              </button>
+            </section>
           </section>
           <section id="settings-project-results" class="settings-results" aria-label="Project settings" hidden>
             <p id="settings-project-path" class="settings-project-path"></p>
@@ -371,7 +462,8 @@ installFluentProvider(root);
 upgradeStaticControls(document.body);
 for (const [id, iconName, className] of [
   ["settings-search-icon", "search", "settings-search-icon"],
-  ["settings-category-icon", "settings", "nav-icon"]
+  ["settings-category-icon", "settings", "nav-icon"],
+  ["settings-category-video-icon", "video", "nav-icon"]
 ] as const) {
   const slot = mustGet<HTMLElement>(`#${id}`);
   const icon = fluentIcon(iconName, className);
@@ -403,12 +495,36 @@ const settingsProjectPath = mustGet<HTMLElement>("#settings-project-path");
 const settingsProjectControls = mustGet<HTMLElement>("#settings-project-controls");
 const settingsSearchNoResults = mustGet<HTMLElement>("#settings-search-no-results");
 const settingsVideoCategory = mustGet<HTMLElement>("#settings-category-video");
+const localVoiceSettingsTitle = mustGet<HTMLElement>("#settings-local-voice-title");
+const voiceSettingsElements: VoiceSettingsElements = {
+  status: mustGet<HTMLElement>("#settings-local-voice-status"),
+  engine: mustGet<HTMLElement>("#settings-local-voice-engine"),
+  model: mustGet<HTMLElement>("#settings-local-voice-model"),
+  verification: mustGet<HTMLElement>("#settings-local-voice-verification"),
+  policy: mustGet<HTMLElement>("#settings-local-voice-policy"),
+  destination: mustGet<HTMLElement>("#settings-local-voice-destination"),
+  disk: mustGet<HTMLElement>("#settings-local-voice-disk"),
+  licenseNotes: mustGet<HTMLElement>("#settings-local-voice-licenses"),
+  openGates: mustGet<HTMLElement>("#settings-local-voice-gates"),
+  downloadButton: mustGet<HTMLButtonElement>("#settings-local-voice-download")
+};
 const videoToolsPane = videoToolsSettings(window.demoCreator);
 settingsSearchNoResults.before(videoToolsPane.host);
 videoToolsPane.host.hidden = true;
 let videoSettingsSelected = false;
 const copilotStatus = mustGet<HTMLElement>("#copilot-status");
+const copilotAccount = mustGet<HTMLElement>("#copilot-account");
+const copilotCardMark = mustGet<HTMLElement>("#copilot-card-mark");
+const copilotReadyMark = fluentIcon("check", "settings-copilot-ready-mark");
+copilotCardMark.replaceChildren(
+  fluentCopilotIcon("settings-copilot-product-mark"),
+  copilotReadyMark
+);
 const checkCopilotButton = mustGet<HTMLButtonElement>("#check-copilot-button");
+const copilotCheckingSpinner = fluentChatProgress("Checking Copilot");
+copilotCheckingSpinner.classList.add("settings-checking");
+copilotCheckingSpinner.hidden = true;
+copilotStatus.after(copilotCheckingSpinner);
 const newProjectDialog = mustGet<FluentDialogElement>("#new-project-dialog");
 const newProjectForm = mustGet<HTMLFormElement>("#new-project-form");
 const projectDeleteDialog = mustGet<FluentDialogElement>("#project-delete-dialog");
@@ -438,6 +554,13 @@ const chatPreview = mustGet<HTMLElement>("#chat-preview");
 const chatStateStatus = mustGet<HTMLElement>("#chat-state-status");
 const retryChatStateButton = mustGet<HTMLButtonElement>("#retry-chat-state");
 const chatMessageInput = mustGet<HTMLTextAreaElement>("#chat-message");
+const chatMicrophone = mustGet<HTMLButtonElement>("#chat-microphone");
+const chatVoiceCancelButton = mustGet<HTMLButtonElement>("#chat-voice-cancel");
+const chatVoiceStatus = mustGet<HTMLElement>("#chat-voice-status");
+const chatVoiceReview = mustGet<HTMLElement>("#chat-voice-review");
+const chatVoiceTranscript = mustGet<HTMLTextAreaElement>("#chat-voice-transcript");
+const chatVoiceInsertButton = mustGet<HTMLButtonElement>("#chat-voice-insert");
+const chatVoiceDiscardButton = mustGet<HTMLButtonElement>("#chat-voice-discard");
 const chatEditionSelect = mustGetFluentDropdown("#chat-edition");
 const chatModelSelect = mustGetFluentDropdown("#chat-model");
 const chatModelCombobox = chatModelSelect.querySelector<HTMLElement>('[role="combobox"]');
@@ -449,19 +572,30 @@ const chatModeSelect = mustGetFluentDropdown("#chat-mode");
 const chatEffortSelect = mustGetFluentDropdown("#chat-effort");
 const chatModelCapabilityDescription = mustGet<HTMLElement>("#chat-model-capability-description");
 const chatComposer = mustGet<HTMLElement>("#chat-composer");
+const copilotUsageButton = mustGet<HTMLButtonElement>("#copilot-usage-button");
+const copilotUsageRing = mustGet<HTMLElement>("#copilot-usage-ring");
+const copilotUsagePopover = mustGet<HTMLElement>("#copilot-usage-popover");
+const copilotUsageStatus = mustGet<HTMLElement>("#copilot-usage-status");
+const copilotUsageLastChecked = mustGet<HTMLElement>("#copilot-usage-last-checked");
+const copilotUsageBuckets = mustGet<HTMLElement>("#copilot-usage-buckets");
+const copilotUsageRefreshButton = mustGet<HTMLButtonElement>("#copilot-usage-refresh");
+const copilotUsageCloseButton = mustGet<HTMLButtonElement>("#copilot-usage-close");
 const chatContextMenu = mustGet<HTMLElement>("#chat-context-menu");
 const chatContextButton = mustGet<HTMLButtonElement>("#chat-context-button");
 const chatMentionPicker = mustGet<HTMLElement>("#chat-mention-picker");
 const chatMentionTokensContainer = mustGet<HTMLElement>("#chat-mention-tokens");
+const chatImageTiles = mustGet<HTMLElement>("#chat-image-tiles");
+const chatMentionEmpty = mustGet<HTMLElement>("#chat-mention-empty");
 const chatScopeDisclosure = mustGet<HTMLElement>("#chat-scope-disclosure");
-const chatMentionSelect = createFluentDropdown(
+const chatMentionList = createFluentMentionList(
   [],
   "",
-  insertChatMention,
-  "Choose an edition or Reference to mention",
-  true
+  insertChatMention
 );
-mustGet<HTMLElement>("#chat-mention-control").append(chatMentionSelect);
+mustGet<HTMLElement>("#chat-mention-control").append(chatMentionList);
+chatMessageInput.setAttribute("aria-controls", "chat-mention-listbox");
+chatMessageInput.setAttribute("aria-expanded", "false");
+chatMessageInput.setAttribute("aria-describedby", "chat-mention-help");
 const chatContextSummary = mustGet<HTMLElement>("#chat-context-summary");
 const chatContextEdition = fluentBadge(
   "No edition selected",
@@ -478,23 +612,43 @@ mustGet<HTMLElement>("#chat-settings-controls").append(composerSettings.host);
 let project: DemoProject | null = null;
 let savedProject: DemoProject | null = null;
 let activeProjectFilePath: string | null = null;
+let activeProjectLayoutVersion: 1 | 2 | undefined;
 let savedFingerprint = "";
 let version = "";
 let view: View = { kind: "project" };
 const unavailableProjects = new Set<string>();
 let chatFailure: { messageId: string; requestId: string; retry(): Promise<void> } | null = null;
 let chatStream: { requestId: string; sequence: number; text: string; terminal: boolean; incomplete: boolean } | null = null;
+let visibleChatMentionOptions: FluentMentionOption[] = [];
+let activeChatMentionValue = "";
 let projectAutosaveState: AutosaveState = {
   status: "saved", savedAt: null, error: null, version: null,
   pending: false, canUndo: false, canRedo: false
 };
+let reviewCopyInFlight = false;
+let reviewCopyStatus: { projectId: string; editionId: string; message: string } | null = null;
+let projectHistoryMenu: HTMLElement | null = null;
 let autosaveQueue: Promise<void> = Promise.resolve();
 let autosaveQueued = 0;
 let lastQueuedFingerprint = "";
 let copilotReady = false;
-let copilotStatusMessage = "Not checked.";
+let copilotStatusMessage = "Copilot has not been checked.";
 let copilotStatusIsError = false;
 let checkingCopilot = false;
+let copilotAccountIdentity: CopilotStatus["account"] | undefined;
+let copilotUsage: CopilotUsageSnapshot = {
+  state: "unknown",
+  message: "Copilot usage has not been checked.",
+  buckets: [],
+  generation: 0,
+  accountEpoch: 0,
+  source: "none"
+};
+let copilotUsageGeneration = 0;
+let copilotUsageAccountEpoch = 0;
+let copilotUsageRequestGeneration = 0;
+let copilotUsageRefreshing = false;
+let copilotUsageRefreshError = "";
 let modelChoices: ModelChoice[] = [];
 let selectedModelId = "";
 let selectedReasoningEffort = "";
@@ -511,6 +665,7 @@ let resourcePolicyPath = "";
 let resourceNotice = "";
 let resourceIntakeDraft = "";
 let imageMarkupOpen = false;
+let imageMarkupViewerInstance = 0;
 const referencePreviews = new Map<string, Promise<ResourcePreview>>();
 let resourceBatch: ResourceBatch | null = null;
 let resourceDetails: ResourceRequestDetails | null = null;
@@ -518,6 +673,11 @@ const selectedResourceContent = new Set<string>();
 let activeSave: Promise<unknown> | null = null;
 let closeRequestActive = false;
 let chatState: ChatUiState | null = null;
+const sdkCanvasAvailability = new Map<string, {
+  status: "opening" | "available" | "unavailable";
+  ownerEpoch: number;
+}>();
+const sdkCanvasEpochs = new Map<string, number>();
 let chatRequestDetails: ChatRequestDetails | null = null;
 let chatBatchRequestDetails: ChatBatchRequestDetails | null = null;
 let chatCandidate: ChatCandidate | null = null;
@@ -540,6 +700,25 @@ let metadataSaveQueue: Promise<void> = Promise.resolve();
 let canvasReturnFocusId = "";
 const canvasOpeners = new Map<string, string>();
 let chatSelectedEditionId = "";
+let welcomeChatState: WelcomeChatState = defaultWelcomeChatState();
+let welcomeChatContextId = "";
+let welcomeChatLoading = true;
+let welcomeChatLoadPromise: Promise<void> = Promise.resolve();
+let welcomeRequestActive = false;
+let welcomeStopping = false;
+let welcomeRequestGeneration = 0;
+let activeWelcomeRequest: {
+  contextId: string;
+  generation: number;
+  messageId: string;
+  requestId?: string;
+  cancelSent?: boolean;
+} | null = null;
+let welcomeProposal: { creationIntentId: string; messageId: string; reviewing: boolean } | null = null;
+let welcomeRequestDetails: WelcomeChatRequestDetails | null = null;
+let welcomeMetadataNeedsRetry = false;
+let welcomeSaveQueue: Promise<void> = Promise.resolve();
+let welcomeSaveTimer: ReturnType<typeof setTimeout> | null = null;
 type EditionCanvasPane = "editor" | "changes";
 type ChatMention =
   | { kind: "edition"; editionId: string; label: string; start: number; end: number }
@@ -566,6 +745,7 @@ let settingsProjectState: ProjectSettingsState | null = null;
 let settingsProjectError = "";
 let settingsWorkBusy = false;
 let settingsSearchQuery = "";
+let voiceSetupStatusGeneration = 0;
 let pendingDeletePlan: ProjectDeletePlan | null = null;
 let pendingDeletePath: string | null = null;
 let pendingMigrationConfirmationId: string | null = null;
@@ -882,6 +1062,89 @@ function isDirty(): boolean {
   return project !== null && JSON.stringify(project) !== savedFingerprint;
 }
 
+function createReviewScriptPayload(project: DemoProject, edition: Edition): ReviewScriptPayload {
+  return {
+    projectName: project.name,
+    editionName: edition.name,
+    cues: edition.story.cues.map((cue) => ({
+      narration: cue.narration,
+      actions: cue.actions.map((action) => ({
+        kind: action.kind,
+        summary: action.summary,
+        ...(action.target !== undefined ? { target: action.target } : {})
+      }))
+    }))
+  };
+}
+
+function updateReviewCopyControls(): void {
+  const copyButton = content.querySelector<HTMLButtonElement>("#copy-review-button");
+  const status = content.querySelector<HTMLElement>("#copy-review-status");
+  const editionId = copyButton?.dataset.editionId;
+  const activeProject = project;
+  const edition = activeProject?.editions.find((item) => item.id === editionId);
+  if (!copyButton || !status || !activeProject || !edition) return;
+
+  const busy = isWorkspaceBusy();
+  copyButton.disabled = edition.story.cues.length === 0 || busy || reviewCopyInFlight;
+  const messages = [];
+  if (reviewCopyInFlight) {
+    messages.push("Copying script…");
+  } else if (reviewCopyStatus?.projectId === activeProject.id &&
+      reviewCopyStatus.editionId === edition.id) {
+    messages.push(reviewCopyStatus.message);
+  }
+  if (edition.story.cues.length === 0) messages.push("Add a cue to copy the script.");
+  if (busy) messages.push("Wait for the current operation to finish.");
+  status.textContent = messages.join(" ");
+  status.hidden = messages.length === 0;
+  status.classList.toggle(
+    "copy-review-status-error",
+    reviewCopyStatus?.projectId === activeProject.id &&
+      reviewCopyStatus.editionId === edition.id &&
+      reviewCopyStatus.message.startsWith("Could not copy")
+  );
+}
+
+async function copyActiveScriptForReview(edition: Edition): Promise<void> {
+  const activeProject = project;
+  if (!activeProject || reviewCopyInFlight || edition.story.cues.length === 0 || isWorkspaceBusy()) return;
+
+  const payload = createReviewScriptPayload(activeProject, edition);
+  const editsMayBeUnsaved = isDirty() ||
+    autosaveQueued > 0 ||
+    projectAutosaveState.pending ||
+    projectAutosaveState.status !== "saved";
+  const projectId = activeProject.id;
+  reviewCopyInFlight = true;
+  reviewCopyStatus = { projectId, editionId: edition.id, message: "Copying script…" };
+  updateReviewCopyControls();
+
+  try {
+    const result = await window.demoCreator.copyReviewScript(payload);
+    if (result.kind !== "formatted" && result.kind !== "plain") {
+      throw new Error("The clipboard response is invalid.");
+    }
+    const message = result.kind === "plain"
+      ? "Script copied as plain text for review."
+      : "Script copied for review.";
+    reviewCopyStatus = {
+      projectId,
+      editionId: edition.id,
+      message: editsMayBeUnsaved ? `${message} Includes edits that may not be saved.` : message
+    };
+  } catch {
+    reviewCopyStatus = {
+      projectId,
+      editionId: edition.id,
+      message: "Could not copy the script. Try again."
+    };
+  } finally {
+    reviewCopyInFlight = false;
+    updateReviewCopyControls();
+  }
+}
+
 function setNotice(text: string, isError = false): void {
   notice.textContent = text;
   notice.classList.toggle("notice-error", isError);
@@ -901,10 +1164,16 @@ function updateHeader(): void {
   saveState.setAttribute("aria-label", saveDetail);
   saveState.title = saveDetail;
   mustGet<HTMLButtonElement>("#retry-project-save").hidden = !project || projectAutosaveState.status !== "error";
-  mustGet<HTMLElement>("#project-history-menu").replaceChildren(fluentDocumentMenu("Project actions", [
+  const historyActions = [
     { label: "Undo", disabled: !projectAutosaveState.canUndo || isWorkspaceBusy(), onClick: () => run(() => changeProjectHistory("undo")) },
     { label: "Redo", disabled: !projectAutosaveState.canRedo || isWorkspaceBusy(), onClick: () => run(() => changeProjectHistory("redo")) }
-  ]));
+  ];
+  if (projectHistoryMenu) {
+    updateFluentDocumentMenu(projectHistoryMenu, historyActions);
+  } else {
+    projectHistoryMenu = fluentDocumentMenu("Project actions", historyActions);
+    mustGet<HTMLElement>("#project-history-menu").replaceChildren(projectHistoryMenu);
+  }
   const workspaceBusy = isWorkspaceBusy();
   reloadButton.classList.toggle("hidden", !projectConflict && projectAutosaveState.status !== "error");
   const newProjectButton = sidebar.querySelector<HTMLButtonElement>("#new-project-button");
@@ -913,25 +1182,27 @@ function updateHeader(): void {
   }
   updateFluentButton(mustGet<HTMLButtonElement>("#open-project-button"), { disabled: workspaceBusy });
   updateFluentButton(reloadButton, { disabled: workspaceBusy });
-  updateFluentButton(checkCopilotButton, { disabled: workspaceBusy || checkingCopilot });
+  updateFluentButton(checkCopilotButton, { disabled: checkingCopilot });
   for (const action of Array.from(document.querySelectorAll<HTMLButtonElement>("button.description-draft-action"))) {
     updateFluentButton(action, { disabled: Boolean(descriptionDraftDisabledReason()) });
   }
   for (const reason of Array.from(document.querySelectorAll<HTMLElement>(".fluent-react-root.description-draft-reason"))) {
     reason.textContent = descriptionDraftDisabledReason() || "Sends only the saved project description.";
   }
+  updateReviewCopyControls();
   lockWorkspace();
 }
 
 function isWorkspaceBusy(): boolean {
-  return saving || generating || chatBusy || resourceBusy || projectTransitioning || imageMarkupOpen;
+  return saving || generating || chatBusy || welcomeRequestActive || welcomeStopping ||
+    resourceBusy || projectTransitioning || imageMarkupOpen;
 }
 
 function lockWorkspace(): void {
   const locked = isWorkspaceBusy();
   sidebar.inert = locked;
   workspaceBody.inert = saving || generating || projectTransitioning;
-  chatPanel.inert = locked && !chatRequestActive;
+  chatPanel.inert = locked && !chatRequestActive && !welcomeRequestActive;
   content.inert = locked;
   workspaceBody.setAttribute("aria-busy", String(locked));
   chatPanel.setAttribute("aria-busy", String(locked));
@@ -1112,19 +1383,30 @@ function changed(edition?: Edition, resetReview = false): void {
   }
   queueProjectEdit();
   updateHeader();
-  updateReviewBadge();
+  updateReviewBadge(resetReview);
   renderChatPanel();
 }
 
-function updateReviewBadge(): void {
+function updateReviewBadge(updateMenu = false): void {
   if (view.kind !== "edition" || !project) {
     return;
   }
   const edition = findEdition(view.id);
   const badge = document.querySelector<HTMLElement>("#review-state-badge");
-  if (badge && edition) {
+  const storySection = document.querySelector<HTMLElement>(".edition-story-section");
+  if (badge) {
     badge.textContent = edition.reviewState === "reviewed" ? "Reviewed" : "Draft";
     badge.className = `state-badge ${edition.reviewState}`;
+  }
+  const reviewNote = storySection?.querySelector(".review-note");
+  if (edition.reviewState === "reviewed" && !reviewNote) {
+    storySection?.querySelector(".section-actions")?.before(editionReviewNote());
+  } else if (edition.reviewState !== "reviewed") {
+    reviewNote?.remove();
+  }
+  if (updateMenu) {
+    const menu = document.querySelector<HTMLElement>(".edition-heading .document-block-menu");
+    if (menu) updateFluentDocumentMenu(menu, editionMenuActions(edition));
   }
 }
 
@@ -1145,6 +1427,14 @@ function applySnapshot(
     Boolean(projectFilePath && projectFilePath !== activeProjectFilePath);
   if (previewSourceChanged && previewDialog.open) closePreviewDialog();
   const projectChanged = project?.id !== snapshot.project.id;
+  const projectPathChanged = projectFilePath !== undefined &&
+    (!activeProjectFilePath ||
+      projectPathIdentity(projectFilePath) !== projectPathIdentity(activeProjectFilePath));
+  if (snapshot.layoutVersion === 1 || snapshot.layoutVersion === 2) {
+    activeProjectLayoutVersion = snapshot.layoutVersion;
+  } else if (projectChanged || projectPathChanged || snapshot.layoutVersion !== undefined) {
+    activeProjectLayoutVersion = undefined;
+  }
   resourceBatch = null;
   resourceDetails = null;
   referencePreviews.clear();
@@ -1175,13 +1465,21 @@ function applySnapshot(
     chatBatchCandidate = null;
     chatBatchUndoId = null;
     chatMentions.splice(0);
-    composerValueBeforeInput = "";
+    composerDraftRevision += 1;
+    composerSelectionRevision += 1;
+    composerValueBeforeInput = chatMessageInput.value;
+    lastComposerSelection = {
+      start: chatMessageInput.selectionStart,
+      end: chatMessageInput.selectionEnd
+    };
   }
   const activeEditionId = view.kind === "edition" ? view.id : null;
   if (activeEditionId && !project.editions.some((edition) => edition.id === activeEditionId)) {
     view = { kind: "project" };
   }
   updateHeader();
+  renderCopilotConnectionCard();
+  renderCopilotUsage();
   render();
 }
 
@@ -1206,11 +1504,10 @@ function saveWhileLocked<T>(action: () => Promise<T>): Promise<T> {
   return operation;
 }
 
-function saveProject(nextProject = project): Promise<void> {
-  if (!nextProject) {
+function saveProject(): Promise<void> {
+  if (!project) {
     return Promise.resolve();
   }
-  if (nextProject !== project) project = structuredClone(nextProject);
   queueProjectEdit();
   return flushProjectEdits();
 }
@@ -1571,9 +1868,12 @@ function renderCanvasHost(): void {
     }
   }
   canvasTabs.hidden = !ownsActiveCanvas;
-  canvasTitle.textContent = !project ? "Welcome" : selectedEdition
+  const title = !project ? "Welcome" : selectedEdition
     ? getMentionDisplayLabel("edition", selectedEdition.id) ?? selectedEdition.name
     : active ? canvasLabel(active) : "No editor open";
+  canvasTitle.textContent = active && sdkCanvasAvailability.get(active.instanceId)?.status === "unavailable"
+    ? `${title} — SDK unavailable; local editor remains open`
+    : title;
   mustGet<HTMLButtonElement>("#close-canvas").hidden = active?.type !== "edition";
   mustGet<HTMLButtonElement>("#close-canvas").disabled = (chatState?.canvases.length ?? 0) === 0;
   mustGet<HTMLElement>("#canvas-host").setAttribute(
@@ -1631,7 +1931,8 @@ function openCanvas(
   returnFocusId = "",
   allowWhileBusy = false,
   persist = true,
-  rememberOpener = true
+  rememberOpener = true,
+  instanceIdOverride?: string
 ): void {
   if (!project || !chatState || (isWorkspaceBusy() && !allowWhileBusy)) {
     return;
@@ -1646,7 +1947,7 @@ function openCanvas(
   );
   if (!canvas) {
     canvas = {
-      instanceId: newId(),
+      instanceId: instanceIdOverride ?? newId(),
       type,
       projectId: project.id,
       ...(type === "edition" && editionId ? { editionId } : {})
@@ -1699,25 +2000,43 @@ function closeActiveCanvas(): void {
   if (!chatState?.activeCanvasInstanceId || isWorkspaceBusy()) {
     return;
   }
-  const closingId = chatState.activeCanvasInstanceId;
+  closeCanvasInstance(chatState.activeCanvasInstanceId);
+}
+
+function closeCanvasInstance(instanceId: string, fromSdk = false): void {
+  if (!chatState || isWorkspaceBusy()) {
+    return;
+  }
+  const closingId = instanceId;
   const openerId = canvasOpeners.get(closingId);
   canvasOpeners.delete(closingId);
   const index = chatState.canvases.findIndex((canvas) => canvas.instanceId === closingId);
+  if (index < 0) return;
+  const wasActive = chatState.activeCanvasInstanceId === closingId;
+  const sdkCanvasStatus = sdkCanvasAvailability.get(closingId)?.status;
+  if (!fromSdk && (sdkCanvasStatus === "available" || sdkCanvasStatus === "opening")) {
+    void window.demoCreator.closeChatEditionCanvas(closingId).catch(() =>
+      markSdkCanvasUnavailable(closingId)
+    );
+  }
+  sdkCanvasAvailability.delete(closingId);
   chatState.canvases = chatState.canvases.filter((canvas) => canvas.instanceId !== closingId);
-  const next = chatState.canvases[Math.max(0, index - 1)] ?? chatState.canvases[0];
-  chatState.activeCanvasInstanceId = next?.instanceId ?? null;
-  if (next?.type === "edition" && next.editionId) {
-    view = { kind: "edition", id: next.editionId };
-    chatState.selectedEditionId = next.editionId;
-    chatSelectedEditionId = next.editionId;
-  } else {
-    view = { kind: next?.type === "references" ? "references" : "project" };
+  const next = wasActive ? chatState.canvases[Math.max(0, index - 1)] ?? chatState.canvases[0] : undefined;
+  if (wasActive) {
+    chatState.activeCanvasInstanceId = next?.instanceId ?? null;
+    if (next?.type === "edition" && next.editionId) {
+      view = { kind: "edition", id: next.editionId };
+      chatState.selectedEditionId = next.editionId;
+      chatSelectedEditionId = next.editionId;
+    } else {
+      view = { kind: next?.type === "references" ? "references" : "project" };
+    }
   }
   render();
   void persistChatState();
-  if (openerId && document.getElementById(openerId)) {
+  if (wasActive && openerId && document.getElementById(openerId)) {
     document.getElementById(openerId)?.focus();
-  } else if (next) {
+  } else if (wasActive && next) {
     const nextTab = next.type === "edition"
       ? document.getElementById(`canvas-tab-${editionCanvasPanes.get(next.editionId ?? "") ?? "editor"}`)
       : null;
@@ -1735,6 +2054,9 @@ function selectCanvasItem(
   actionId?: string,
   returnFocusId?: string
 ): void {
+  const canvas = chatState?.canvases.find((item) =>
+    item.type === "edition" && item.editionId === editionId
+  );
   openCanvas(
     "edition",
     editionId,
@@ -1743,11 +2065,185 @@ function selectCanvasItem(
     returnFocusId ?? (actionId ? `select-action-${actionId}` : `select-cue-${cueId}`),
     false,
     true,
-    Boolean(returnFocusId)
+    Boolean(returnFocusId),
+    canvas?.instanceId
   );
+  if (canvas && sdkCanvasAvailability.get(canvas.instanceId)?.status === "available") {
+    void window.demoCreator.selectChatEditionCanvasItem(
+      canvas.instanceId,
+      version,
+      editionId,
+      cueId,
+      actionId
+    ).catch(() => markSdkCanvasUnavailable(canvas.instanceId));
+  }
+}
+
+function markSdkCanvasUnavailable(instanceId: string): void {
+  const ownerEpoch = sdkCanvasEpochs.get(instanceId) ?? 0;
+  sdkCanvasAvailability.set(instanceId, { status: "unavailable", ownerEpoch });
+  renderCanvasHost();
+}
+
+function receiveSdkCanvasStatus(status: SdkCanvasStatus): void {
+  const canvas = chatState?.canvases.find((item) => item.instanceId === status.instanceId);
+  if (!canvas || canvas.projectId !== project?.id) return;
+  const currentEpoch = sdkCanvasEpochs.get(status.instanceId) ?? 0;
+  if (status.ownerEpoch < currentEpoch) return;
+  sdkCanvasEpochs.set(status.instanceId, status.ownerEpoch);
+  if (status.status === "closed") {
+    if (isWorkspaceBusy()) {
+      markSdkCanvasUnavailable(status.instanceId);
+      return;
+    }
+    sdkCanvasAvailability.delete(status.instanceId);
+    closeCanvasInstance(status.instanceId, true);
+    return;
+  }
+  sdkCanvasAvailability.set(status.instanceId, {
+    status: status.status,
+    ownerEpoch: status.ownerEpoch
+  });
+  renderCanvasHost();
+}
+
+function receiveSdkCanvasNavigation(navigation: SdkCanvasNavigation): boolean {
+  const currentEpoch = sdkCanvasEpochs.get(navigation.instanceId) ?? 0;
+  if (navigation.ownerEpoch < currentEpoch) return false;
+  sdkCanvasEpochs.set(navigation.instanceId, navigation.ownerEpoch);
+  if (
+    !project ||
+    !chatState ||
+    project.id !== navigation.projectId ||
+    version !== navigation.projectVersion ||
+    !project.editions.some((item) => item.id === navigation.editionId)
+  ) {
+    markSdkCanvasUnavailable(navigation.instanceId);
+    setNotice("The SDK canvas is stale. The local editor remains open.", true);
+    return false;
+  }
+  if (isWorkspaceBusy()) {
+    markSdkCanvasUnavailable(navigation.instanceId);
+    setNotice("The SDK canvas is unavailable while the workspace is busy. The local editor remains open.", true);
+    return false;
+  }
+  if (navigation.type === "close") {
+    if (!chatState.canvases.some((item) => item.instanceId === navigation.instanceId)) return false;
+    closeCanvasInstance(navigation.instanceId, true);
+    return !chatState.canvases.some((item) => item.instanceId === navigation.instanceId);
+  }
+  const editorCanvas = chatState.canvases.find((item) =>
+    item.instanceId === navigation.instanceId &&
+    item.type === "edition" &&
+    item.editionId === navigation.editionId
+  );
+  if (!editorCanvas) {
+    return false;
+  }
+  const edition = project.editions.find((item) => item.id === navigation.editionId);
+  const cue = navigation.selectedCueId
+    ? edition?.story.cues.find((item) => item.id === navigation.selectedCueId)
+    : undefined;
+  if (navigation.selectedCueId && (!cue ||
+      (navigation.selectedActionId && !cue.actions.some((item) => item.id === navigation.selectedActionId)))) {
+    markSdkCanvasUnavailable(navigation.instanceId);
+    setNotice("The SDK canvas selection is stale. The local editor remains open.", true);
+    return false;
+  }
+  openCanvas(
+    "edition",
+    navigation.editionId,
+    navigation.selectedCueId,
+    navigation.selectedActionId,
+    "",
+    false,
+    true,
+    false,
+    navigation.instanceId
+  );
+  const selectedCanvas = chatState.canvases.find((item) => item.instanceId === navigation.instanceId);
+  return chatState.activeCanvasInstanceId === navigation.instanceId &&
+    view.kind === "edition" &&
+    view.id === navigation.editionId &&
+    (!navigation.selectedCueId || selectedCanvas?.selectedCueId === navigation.selectedCueId) &&
+    (!navigation.selectedActionId || selectedCanvas?.selectedActionId === navigation.selectedActionId);
+}
+
+function receiveSdkSessionEvent(fact: SdkSessionEventFact): void {
+  const currentRequestId = chatStream?.requestId || chatCandidate?.requestId;
+  if (fact.requestId !== currentRequestId) return;
+  chatPanel.dataset.sdkSessionEventId = fact.event.id;
+  chatPanel.dataset.sdkSessionEventType = fact.event.type;
+  chatPanel.dataset.sdkSessionEventTime = fact.event.timestamp;
+}
+
+function voiceControllerStatusText(): string {
+  const state = localVoiceController?.state;
+  if (!state || state.phase === "idle") {
+    return state?.notice ?? "";
+  }
+  if (state.notice) return state.notice;
+  if (state.phase === "requesting-permission") return "Waiting for microphone permission.";
+  if (state.phase === "recording") return "Recording. Select Stop when finished.";
+  if (state.phase === "transcribing") return "Transcribing locally.";
+  if (state.phase === "cancelling") return "Stopping voice input and confirming cleanup.";
+  if (state.phase === "cancelled") return "Voice input was cancelled.";
+  if (state.phase === "review") return "Review the transcript before you use it. It has not been sent.";
+  switch (state.error) {
+    case "permission-denied": return "Microphone permission was denied. Allow access in Windows settings, then try again.";
+    case "device-lost": return "The microphone is not available. Check the device, then try again.";
+    case "cleanup-failed": return "Voice cleanup was not confirmed. Voice input is blocked until cleanup succeeds.";
+    case "not-ready": return "Local voice input is not ready. Check its setup in Settings.";
+    case "invalid-audio": return "The audio was not valid. Try again.";
+    case "audio-limit": return "The recording reached its audio limit.";
+    case "backpressure": return "Audio could not be sent in time. Try again.";
+    case "invalid-output": return "The local engine returned invalid text.";
+    case "output-limit": return "The local engine returned too much text.";
+    case "timeout": return "Local transcription took too long.";
+    case "resource-limit": return "The local engine reached a resource limit.";
+    case "engine-failed": return "Local transcription failed. Try again.";
+    case "capture-error": return "Audio capture failed. Check the microphone, then try again.";
+    default: return "Local voice input failed. Try again.";
+  }
+}
+
+function renderVoiceControllerUi(): void {
+  const state = localVoiceController?.state ?? { phase: "idle" as const };
+  const recording = state.phase === "recording";
+  const microphoneUnavailable = chatRequestActive || chatBusy ||
+    state.phase === "requesting-permission" ||
+    state.phase === "transcribing" ||
+    state.phase === "cancelling" ||
+    state.phase === "review" ||
+    (state.phase === "error" && state.error === "cleanup-failed");
+  updateFluentButton(chatMicrophone, {
+    icon: recording ? "stop" : "microphone",
+    disabled: microphoneUnavailable,
+    ariaLabel: recording ? "Stop local dictation" : "Set up or start local voice input",
+    tooltip: recording ? "Stop and review dictation" : "Set up or start local voice input"
+  });
+  const cleanupFailed = state.phase === "error" && state.error === "cleanup-failed";
+  chatVoiceCancelButton.hidden = !localVoiceController?.sendBlocked && !cleanupFailed;
+  chatVoiceCancelButton.disabled = state.phase === "cancelling";
+  chatVoiceCancelButton.textContent = cleanupFailed ? "Retry cleanup" : "Cancel voice input";
+  chatVoiceStatus.textContent = voiceControllerStatusText();
+  chatVoiceStatus.hidden = chatVoiceStatus.textContent.length === 0;
+  chatVoiceReview.hidden = state.phase !== "review";
+  chatVoiceTranscript.value = state.phase === "review" ? state.transcript ?? "" : "";
+  chatVoiceInsertButton.disabled = state.phase !== "review";
+  chatVoiceDiscardButton.disabled = state.phase !== "review";
 }
 
 function renderChatPanel(): void {
+  const isWelcome = !project;
+  chatPanel.classList.toggle("chat-panel-welcome", isWelcome);
+  const messageLabel = chatMessageInput.closest("label")?.querySelector("span");
+  if (messageLabel) messageLabel.textContent = isWelcome
+    ? "Message to help set up a project"
+    : "Describe the story change";
+  chatMessageInput.placeholder = isWelcome
+    ? "Describe the project you want to create…"
+    : "Describe the story change…";
   refreshChatMentions();
   renderChatHistory();
   renderChatLiveCard();
@@ -1785,22 +2281,25 @@ function renderChatPanel(): void {
         disabled: true
       }];
   chatModelSelect.setOptions(modelOptions, selectedModelId);
-  chatModelSelect.disabled = !copilotReady || !modelChoices.length || chatBusy;
+  const welcomeBusy = welcomeRequestActive || welcomeStopping || welcomeChatLoading;
+  chatModelSelect.disabled = !copilotReady || !modelChoices.length || chatBusy || (isWelcome && welcomeBusy);
   const activeModel = modelChoices.find((choice) => choice.id === selectedModelId);
   const supportedEfforts = activeModel?.supportsReasoningEffort
     ? activeModel.supportedReasoningEfforts
     : [];
-  if (!supportedEfforts.includes(selectedReasoningEffort)) {
+  if (activeModel && !supportedEfforts.includes(selectedReasoningEffort)) {
     selectedReasoningEffort = "";
   }
   chatEffortSelect.setOptions([
     { value: "", label: "Default" },
     ...supportedEfforts.map((effort) => ({ value: effort, label: effort }))
   ], selectedReasoningEffort);
-  chatEffortSelect.disabled = !activeModel?.supportsReasoningEffort || chatBusy;
+  chatEffortSelect.disabled = !activeModel?.supportsReasoningEffort || chatBusy ||
+    (isWelcome && welcomeBusy) || checkingCopilot;
   composerSettings.update({
     models: modelChoices, modelId: selectedModelId, effort: selectedReasoningEffort,
-    disabled: chatBusy, onModel: selectComposerModel, onEffort: selectComposerEffort
+    disabled: chatBusy || (isWelcome && welcomeBusy) || checkingCopilot,
+    onModel: selectComposerModel, onEffort: selectComposerEffort
   });
   const effortField = mustGet<HTMLElement>("#chat-effort-field");
   effortField.hidden = !activeModel?.supportsReasoningEffort;
@@ -1811,8 +2310,45 @@ function renderChatPanel(): void {
     ...(activeModel?.supportsReasoningEffort
       ? [`Reasoning effort: ${selectedReasoningEffort || "Default"}.`]
       : []),
+    ...(isWelcome ? [] : imageCapabilityDescription(activeModel)),
     ...(!activeModel ? ["Check Copilot in Settings to see available models."] : [])
   ].filter(Boolean).join(" ");
+
+  if (isWelcome) {
+    chatEditionSelect.disabled = true;
+    chatContextSummary.hidden = true;
+    chatLiveCard.hidden = true;
+    chatPreview.hidden = !welcomeRequestDetails;
+    chatMessageInput.disabled = welcomeBusy || !welcomeChatContextId;
+    const canSend = Boolean(
+      !welcomeChatLoading &&
+      welcomeChatContextId &&
+      !welcomeMetadataNeedsRetry &&
+      !welcomeProposal &&
+      copilotReady &&
+      selectedModelId &&
+      welcomeChatState.draft.trim() &&
+      !welcomeRequestActive &&
+      !welcomeStopping
+    );
+    const sendButton = mustGet<HTMLButtonElement>("#chat-send");
+    updateFluentButton(sendButton, {
+      icon: welcomeRequestActive ? "stop" : "send",
+      disabled: welcomeRequestActive ? false : !canSend,
+      ariaLabel: welcomeRequestActive ? "Stop setup request" : "Send message",
+      tooltip: welcomeRequestActive ? "Stop setup request"
+        : !welcomeChatContextId || welcomeChatLoading ? "Loading Welcome Chat"
+        : welcomeMetadataNeedsRetry ? "Retry saving Welcome Chat before sending"
+        : welcomeProposal ? "Review or discard the project proposal first"
+        : !copilotReady || !selectedModelId ? "Check Copilot and choose an available model"
+        : !welcomeChatState.draft.trim() ? "Enter a message to send"
+        : welcomeStopping ? "Wait for the stopped request to finish"
+        : "Send message"
+    });
+    retryChatStateButton.textContent = "Retry saving Welcome Chat";
+    retryChatStateButton.classList.toggle("hidden", !welcomeMetadataNeedsRetry);
+    return;
+  }
 
   const selectedEdition = project?.editions.find((edition) =>
     edition.id === chatSelectedEditionId
@@ -1853,6 +2389,9 @@ function renderChatPanel(): void {
         : "No edition story is included.";
   renderChatScopeDisclosure(selection);
 
+  if (localVoiceController) {
+    void localVoiceController.onTargetChanged().finally(renderVoiceControllerUi);
+  }
   const canSend = Boolean(
     project &&
     selection.editionIds.length > 0 &&
@@ -1864,6 +2403,7 @@ function renderChatPanel(): void {
     selectedModelId &&
     chatMessageInput.value.trim() &&
     !chatBusy &&
+    !localVoiceController?.sendBlocked &&
     !imageMarkupOpen &&
     !projectConflict
   );
@@ -1881,18 +2421,20 @@ function renderChatPanel(): void {
   } else {
     retryChatStateButton.classList.add("hidden");
   }
-  chatPreview.hidden = !chatRequestDetails && !chatBatchRequestDetails;
-  chatMentionSelect.setOptions(
-    getMentionOptions(),
-    ""
-  );
-  chatMentionSelect.disabled = !project || chatBusy;
+  retryChatStateButton.textContent = "Retry saving chat and canvas state";
+  chatPreview.hidden = !chatRequestDetails && !chatBatchRequestDetails && !welcomeRequestDetails;
+  renderChatMentionPicker();
   renderMentionTokens();
+  renderSelectedImageTiles();
+  renderVoiceControllerUi();
 }
 
 function getSendDisabledReason(canSend: boolean): string {
   if (canSend) {
     return "Send message";
+  }
+  if (localVoiceController?.sendBlocked) {
+    return "Stop local voice input before sending";
   }
   if (!project) {
     return "Open a project to send a message";
@@ -1935,6 +2477,56 @@ function resizeChatComposer(): void {
 }
 
 let composerValueBeforeInput = "";
+let composerDraftRevision = 0;
+let composerSelectionRevision = 0;
+let chatImeComposing = false;
+let lastComposerSelection = {
+  start: chatMessageInput.selectionStart,
+  end: chatMessageInput.selectionEnd
+};
+let localVoiceController: LocalVoiceController | null = null;
+
+function markComposerDraftChange(previous: string, next: string): void {
+  if (previous !== next) composerDraftRevision += 1;
+}
+
+const voiceComposerPort: VoiceComposerPort = {
+  snapshot: (): VoiceComposerSnapshot => {
+    const selection = getChatSelection();
+    return {
+      projectId: project?.id ?? null,
+      editionIds: [...selection.editionIds],
+      text: chatMessageInput.value,
+      draftRevision: composerDraftRevision,
+      selectionRevision: composerSelectionRevision,
+      selectionStart: chatMessageInput.selectionStart,
+      selectionEnd: chatMessageInput.selectionEnd,
+      composing: chatImeComposing
+    };
+  },
+  insertPlainText: (text, start, end) => {
+    if (chatImeComposing || start < 0 || end < start || end > chatMessageInput.value.length ||
+        chatMessageInput.value.length - (end - start) + text.length > 12_000) {
+      return false;
+    }
+    chatMessageInput.setRangeText(text, start, end, "end");
+    chatMessageInput.dispatchEvent(new InputEvent("input", {
+      bubbles: true,
+      inputType: "insertText",
+      data: text
+    }));
+    return true;
+  },
+  focus: () => chatMessageInput.focus()
+};
+
+function recordComposerSelection(): void {
+  const start = chatMessageInput.selectionStart;
+  const end = chatMessageInput.selectionEnd;
+  if (start === lastComposerSelection.start && end === lastComposerSelection.end) return;
+  lastComposerSelection = { start, end };
+  composerSelectionRevision += 1;
+}
 
 function updateMentionRanges(previousValue: string, nextValue: string): void {
   let prefix = 0;
@@ -2019,13 +2611,15 @@ function getMentionDisplayLabel(kind: "edition" | "reference", id: string): stri
     : title;
 }
 
-function getMentionOptions(): Array<{ value: string; label: string }> {
+function getMentionOptions(): FluentMentionOption[] {
   if (!project) {
     return [];
   }
-  const editionOptions = project.editions.map((edition, index) => ({
+  const editionOptions = project.editions.map((edition) => ({
     value: `edition:${edition.id}`,
-    label: `${project!.name} · Edition ${index + 1} · ${getMentionDisplayLabel("edition", edition.id) ?? edition.name}`
+    label: getMentionDisplayLabel("edition", edition.id) ?? edition.name,
+    kind: "edition" as const,
+    detail: "saved story"
   }));
   const referenceOptions = project.references.flatMap((reference) => {
     if (!getReferenceRepresentation(reference)) {
@@ -2033,10 +2627,21 @@ function getMentionOptions(): Array<{ value: string; label: string }> {
     }
     return [{
       value: `reference:${reference.id}`,
-      label: `${project!.name} · Reference · ${reference.kind} · ${getMentionDisplayLabel("reference", reference.id) ?? reference.title ?? reference.uri} · context only`
+      label: getMentionDisplayLabel("reference", reference.id) ?? reference.title ?? reference.uri,
+      kind: "reference" as const,
+      detail: `${reference.kind} · context only`
     }];
   });
   return [...editionOptions, ...referenceOptions];
+}
+
+function filterChatMentionOptions(options: FluentMentionOption[], query: string): FluentMentionOption[] {
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  return normalizedQuery
+    ? options.filter((option) =>
+        `${option.label} ${option.kind} ${option.detail}`.toLocaleLowerCase().includes(normalizedQuery)
+      )
+    : options;
 }
 
 function getChatSelection(): {
@@ -2106,6 +2711,7 @@ function refreshChatMentions(): void {
     if (previous.slice(mention.start, mention.end) === `@${mention.label}`) {
       const nextToken = `@${label}`;
       const next = previous.slice(0, mention.start) + nextToken + previous.slice(mention.end);
+      markComposerDraftChange(previous, next);
       const delta = nextToken.length - (mention.end - mention.start);
       for (const other of chatMentions) {
         if (other !== mention && other.start >= mention.end) {
@@ -2162,15 +2768,121 @@ function openMentionPicker(start: number, end: number): void {
     return;
   }
   mentionInsertionRange = { start, end };
-  chatMentionSelect.setOptions(options, "");
-  chatMentionSelect.disabled = chatBusy;
+  activeChatMentionValue = options[0]?.value ?? "";
   chatMentionPicker.hidden = false;
-  chatMentionSelect.querySelector<HTMLElement>('[role="combobox"]')?.focus();
+  chatMessageInput.setAttribute("aria-autocomplete", "list");
+  chatMessageInput.setAttribute("aria-expanded", "true");
+  renderChatMentionPicker();
+}
+
+function renderChatMentionPicker(): void {
+  if (chatMentionPicker.hidden || !mentionInsertionRange) {
+    return;
+  }
+  const { start } = mentionInsertionRange;
+  const cursor = chatMessageInput.selectionStart;
+  const value = chatMessageInput.value;
+  const query = value.slice(start + 1, cursor);
+  if (value[start] !== "@" || cursor < start + 1 || chatMessageInput.selectionStart !== chatMessageInput.selectionEnd ||
+      /\s/.test(query)) {
+    closeMentionPicker(false);
+    return;
+  }
+  mentionInsertionRange.end = cursor;
+  visibleChatMentionOptions = filterChatMentionOptions(getMentionOptions(), query);
+  if (!visibleChatMentionOptions.some((option) => option.value === activeChatMentionValue)) {
+    activeChatMentionValue = visibleChatMentionOptions[0]?.value ?? "";
+  }
+  chatMentionList.disabled = !project || chatBusy;
+  chatMentionList.setOptions(visibleChatMentionOptions, activeChatMentionValue);
+  chatMentionEmpty.hidden = visibleChatMentionOptions.length > 0;
+  const activeOption = chatMentionList.querySelector<HTMLElement>('[role="option"][aria-selected="true"]');
+  if (activeOption?.id) {
+    chatMessageInput.setAttribute("aria-activedescendant", activeOption.id);
+  } else {
+    chatMessageInput.removeAttribute("aria-activedescendant");
+  }
+}
+
+function setActiveChatMention(value: string): void {
+  activeChatMentionValue = value;
+  chatMentionList.setOptions(visibleChatMentionOptions, activeChatMentionValue);
+  const activeOption = chatMentionList.querySelector<HTMLElement>('[role="option"][aria-selected="true"]');
+  if (activeOption?.id) {
+    chatMessageInput.setAttribute("aria-activedescendant", activeOption.id);
+    activeOption.scrollIntoView({ block: "nearest" });
+  } else {
+    chatMessageInput.removeAttribute("aria-activedescendant");
+  }
+}
+
+function moveChatMentionSelection(direction: -1 | 1): void {
+  if (!visibleChatMentionOptions.length) {
+    return;
+  }
+  const currentIndex = visibleChatMentionOptions.findIndex((option) =>
+    option.value === activeChatMentionValue
+  );
+  const nextIndex = currentIndex < 0
+    ? direction > 0 ? 0 : visibleChatMentionOptions.length - 1
+    : (currentIndex + direction + visibleChatMentionOptions.length) % visibleChatMentionOptions.length;
+  setActiveChatMention(visibleChatMentionOptions[nextIndex]!.value);
+}
+
+function handleChatMentionKeydown(event: KeyboardEvent): boolean {
+  if (chatMentionPicker.hidden) {
+    return false;
+  }
+  if (chatMentionList.disabled) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeMentionPicker(false);
+      return true;
+    }
+    if (event.key === "Tab") {
+      closeMentionPicker(false);
+      return false;
+    }
+    if (event.key === "ArrowDown" || event.key === "ArrowUp" || event.key === "Enter") {
+      event.preventDefault();
+      return true;
+    }
+    return false;
+  }
+  if (event.key === "Tab") {
+    closeMentionPicker(false);
+    return false;
+  }
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    moveChatMentionSelection(event.key === "ArrowDown" ? 1 : -1);
+    return true;
+  }
+  if (event.key === "Enter") {
+    event.preventDefault();
+    if (activeChatMentionValue) {
+      insertChatMention(activeChatMentionValue);
+    }
+    return true;
+  }
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeMentionPicker(false);
+    return true;
+  }
+  return false;
 }
 
 function closeMentionPicker(returnFocus: boolean): void {
   chatMentionPicker.hidden = true;
   mentionInsertionRange = null;
+  visibleChatMentionOptions = [];
+  activeChatMentionValue = "";
+  chatMentionEmpty.hidden = true;
+  chatMentionList.setOptions([], "");
+  chatMessageInput.removeAttribute("aria-autocomplete");
+  chatMessageInput.setAttribute("aria-expanded", "false");
+  chatMessageInput.removeAttribute("aria-activedescendant");
   if (returnFocus) {
     chatMessageInput.focus();
   }
@@ -2196,6 +2908,7 @@ function insertChatMention(value: string): void {
   const token = `@${label}`;
   const insertion = `${token} `;
   const next = previous.slice(0, range.start) + insertion + previous.slice(range.end);
+  markComposerDraftChange(previous, next);
   updateMentionRanges(previous, next);
   chatMessageInput.value = next;
   composerValueBeforeInput = next;
@@ -2206,6 +2919,7 @@ function insertChatMention(value: string): void {
   const cursor = range.start + insertion.length;
   chatMessageInput.focus();
   chatMessageInput.setSelectionRange(cursor, cursor);
+  recordComposerSelection();
   resizeChatComposer();
   renderChatPanel();
 }
@@ -2234,9 +2948,11 @@ function removeChatMention(mention: ChatMention): void {
     chatMentions.splice(mentionIndex, 1);
   }
   chatMessageInput.value = next;
+  markComposerDraftChange(previous, next);
   composerValueBeforeInput = next;
   chatMessageInput.focus();
   chatMessageInput.setSelectionRange(mention.start, mention.start);
+  recordComposerSelection();
   resizeChatComposer();
   renderChatPanel();
 }
@@ -2270,6 +2986,122 @@ function renderMentionTokens(): void {
     }));
     chatMentionTokensContainer.append(item);
   }
+}
+
+function renderSelectedImageTiles(): void {
+  chatImageTiles.replaceChildren();
+  if (!project) return;
+  const selectedIds = new Set([
+    ...chatMentions.flatMap(mention => mention.kind === "reference" ? [mention.referenceId] : []),
+    ...selectedResourceContent
+  ]);
+  for (const reference of project.references) {
+    if (reference.kind !== "screenshot" || !selectedIds.has(reference.id)) continue;
+    const tile = document.createElement("article");
+    tile.className = "chat-image-tile";
+    tile.setAttribute("role", "listitem");
+    tile.dataset.referenceId = reference.id;
+    tile.dataset.previewState = "loading";
+    const label = getMentionDisplayLabel("reference", reference.id) ?? reference.title ?? reference.uri;
+    const open = document.createElement("button");
+    open.type = "button";
+    open.className = "chat-image-open";
+    open.dataset.referenceId = reference.id;
+    open.dataset.imageViewerOrigin = "composer";
+    open.setAttribute("aria-label", `Open ${label} image`);
+    const image = document.createElement("img");
+    image.alt = label;
+    image.className = "chat-image-thumbnail";
+    open.append(fluentIcon("image"), image);
+    open.addEventListener("click", () => { void showImageMarkup(reference, open, "composer"); });
+    const details = document.createElement("div");
+    details.className = "chat-image-details";
+    details.append(textElement("span", label, "chat-image-title"));
+    const hasNotesOnlyMention = !selectedResourceContent.has(reference.id) &&
+      chatMentions.some(mention => mention.kind === "reference" && mention.referenceId === reference.id) &&
+      Boolean(reference.notes?.trim());
+    details.append(textElement("span", hasNotesOnlyMention ? "Saved notes only" : "Image content selected",
+      "chat-image-representation"));
+    const previewStatus = textElement("span", "Loading image preview…", "chat-image-preview-status");
+    previewStatus.setAttribute("role", "status");
+    previewStatus.setAttribute("aria-live", "polite");
+    details.append(previewStatus);
+    const remove = button("Remove from Chat", () => removeReferenceFromChat(reference.id), {
+      className: "button button-quiet chat-image-remove",
+      ariaLabel: `Remove ${label} from Chat`
+    });
+    tile.append(open, details, remove);
+    chatImageTiles.append(tile);
+
+    const projectPath = activeProjectFilePath;
+    const expectedVersion = version;
+    const identity = resourcePreviewIdentity(reference);
+    const cacheKey = JSON.stringify([projectPath, expectedVersion, identity]);
+    let request = referencePreviews.get(cacheKey);
+    if (!request) {
+      request = window.demoCreator.getResourcePreview(reference.id, expectedVersion);
+      referencePreviews.set(cacheKey, request);
+      void request.catch(() => referencePreviews.delete(cacheKey));
+    }
+    void request.then(result => {
+      const current = project?.references.find(item => item.id === reference.id);
+      const stillSelected = chatMentions.some(mention =>
+        mention.kind === "reference" && mention.referenceId === reference.id) ||
+        selectedResourceContent.has(reference.id);
+      if (!tile.isConnected || !stillSelected) return;
+      if (!isCurrentResourcePreview(reference.id, projectPath, expectedVersion, identity) ||
+          result.referenceId !== reference.id || result.projectVersion !== expectedVersion ||
+          result.mode !== "image" || !result.dataUrl ||
+          (current?.sha256 && result.sourceSha256 !== current.sha256)) {
+        tile.dataset.previewState = "unavailable";
+        previewStatus.textContent = "Image preview unavailable.";
+        return;
+      }
+      image.addEventListener("error", () => {
+        tile.dataset.previewState = "unavailable";
+        previewStatus.textContent = "Image preview unavailable.";
+      }, { once: true });
+      image.src = result.dataUrl;
+      tile.dataset.previewState = "ready";
+      previewStatus.textContent = "Image preview ready";
+    }).catch(() => {
+      if (tile.isConnected) {
+        tile.dataset.previewState = "unavailable";
+        previewStatus.textContent = "Image preview unavailable.";
+      }
+    });
+  }
+}
+
+function removeReferenceFromChat(referenceId: string): void {
+  selectedResourceContent.delete(referenceId);
+  const matching = chatMentions
+    .filter((mention): mention is Extract<ChatMention, { kind: "reference" }> =>
+      mention.kind === "reference" && mention.referenceId === referenceId)
+    .sort((left, right) => right.start - left.start);
+  const previous = chatMessageInput.value;
+  let value = previous;
+  for (const mention of matching) {
+    const removeEnd = mention.end + (value[mention.end] === " " ? 1 : 0);
+    if (value.slice(mention.start, mention.end) === `@${mention.label}`) {
+      value = value.slice(0, mention.start) + value.slice(removeEnd);
+      const removedLength = removeEnd - mention.start;
+      for (const other of chatMentions) {
+        if (other !== mention && other.start >= removeEnd) {
+          other.start -= removedLength;
+          other.end -= removedLength;
+        }
+      }
+    }
+    const index = chatMentions.indexOf(mention);
+    if (index >= 0) chatMentions.splice(index, 1);
+  }
+  markComposerDraftChange(previous, value);
+  chatMessageInput.value = value;
+  composerValueBeforeInput = value;
+  resizeChatComposer();
+  renderChatPanel();
+  chatMessageInput.focus();
 }
 
 function renderCopilotStatus(): void {
@@ -2320,6 +3152,98 @@ function renderCopilotStatus(): void {
   });
 }
 
+function renderCopilotConnectionCard(): void {
+  copilotStatus.textContent = copilotStatusMessage;
+  copilotStatus.classList.toggle("settings-status-error", copilotStatusIsError);
+  copilotStatus.setAttribute("aria-busy", String(checkingCopilot));
+  copilotCheckingSpinner.hidden = !checkingCopilot;
+  checkCopilotButton.hidden = !copilotStatusIsError || checkingCopilot;
+  copilotReadyMark.hidden = !copilotReady;
+  const identityDetails = [
+    copilotAccountIdentity?.login ? `@${copilotAccountIdentity.login}` : "",
+    copilotAccountIdentity?.host ? `on ${copilotAccountIdentity.host}` : ""
+  ].filter(Boolean);
+  copilotAccount.textContent = identityDetails.length
+    ? `Provided by the GitHub account ${identityDetails.join(" ")}.`
+    : copilotReady
+      ? "Stored Copilot sign-in is ready."
+      : "";
+  copilotAccount.hidden = !Boolean(copilotAccount.textContent);
+}
+
+function renderCopilotUsage(): void {
+  copilotUsageStatus.textContent = copilotUsageRefreshing
+    ? "Checking Copilot usage."
+    : copilotUsageRefreshError || copilotUsage.message;
+  copilotUsageRefreshButton.disabled = copilotUsageRefreshing;
+  copilotUsageRing.hidden = copilotUsageRefreshing || Boolean(copilotUsageRefreshError) ||
+    copilotUsage.state !== "available" ||
+    (!copilotUsage.ring && !copilotUsage.buckets.some((bucket) => bucket.unlimited));
+  copilotUsageRing.textContent = copilotUsage.ring
+    ? `${Math.round(copilotUsage.ring.usedPercentage)}%`
+    : copilotUsage.buckets.some((bucket) => bucket.unlimited)
+      ? "∞"
+      : "•";
+  copilotUsageRing.setAttribute(
+    "aria-label",
+    copilotUsage.ring
+      ? `${copilotUsage.ring.name}: ${copilotUsage.ring.usedPercentage}% used`
+      : copilotUsage.buckets.some((bucket) => bucket.unlimited)
+        ? "Copilot usage includes an unlimited quota bucket."
+        : "Copilot usage has multiple or unreported quota buckets."
+  );
+  copilotUsageRing.style.setProperty(
+    "--copilot-usage-used",
+    `${copilotUsage.ring?.usedPercentage ?? 0}%`
+  );
+  copilotUsageButton.setAttribute(
+    "aria-label",
+    `Copilot usage: ${copilotUsageRefreshing ? "checking" : copilotUsageRefreshError ? "unavailable" : copilotUsage.state}. Open usage details.`
+  );
+  copilotUsageLastChecked.textContent = copilotUsage.checkedAt
+    ? `Last checked ${new Date(copilotUsage.checkedAt).toLocaleString()}.`
+    : "";
+  copilotUsageLastChecked.hidden = !copilotUsage.checkedAt;
+  copilotUsageBuckets.replaceChildren(
+    ...(copilotUsageRefreshError ? [] : copilotUsage.buckets.map(renderCopilotQuotaBucket))
+  );
+}
+
+function renderCopilotQuotaBucket(bucket: CopilotQuotaBucket): HTMLElement {
+  const section = document.createElement("section");
+  section.className = "copilot-usage-bucket";
+  const title = document.createElement("h3");
+  title.textContent = bucket.name;
+  section.append(title);
+  const values: Array<[string, string]> = [
+    ["Entitlement", bucket.unlimited
+      ? "Unlimited"
+      : bucket.entitlementRequests === null
+        ? "Not reported"
+        : `${bucket.entitlementRequests} requests`],
+    ["Used", bucket.usedRequests === null ? "Not reported" : `${bucket.usedRequests} requests`],
+    ["Remaining", bucket.remainingPercentage === null
+      ? "Not reported"
+      : `${bucket.remainingPercentage}%`],
+    ["Additional requests", bucket.overage === null ? "Not reported" : `${bucket.overage} requests`],
+    ["Usage after quota", quotaPolicyLabel(bucket.usageAllowedWithExhaustedQuota)],
+    ["Additional usage after quota", quotaPolicyLabel(bucket.overageAllowedWithExhaustedQuota)],
+    ["Reset date", bucket.resetDate ? new Date(bucket.resetDate).toLocaleString() : "Not reported"]
+  ];
+  for (const [label, value] of values) {
+    const row = document.createElement("p");
+    const name = document.createElement("strong");
+    name.textContent = `${label}: `;
+    row.append(name, document.createTextNode(value));
+    section.append(row);
+  }
+  return section;
+}
+
+function quotaPolicyLabel(value: boolean | null): string {
+  return value === null ? "Not reported" : value ? "Allowed" : "Not allowed";
+}
+
 function positionChatContextMenu(): void {
   const anchor = chatContextButton.parentElement;
   if (!anchor) {
@@ -2337,6 +3261,10 @@ function renderChatHistory(): void {
   const previousScrollTop = chatHistory.scrollTop;
   const scrollToEnd = chatHistory.scrollHeight - chatHistory.scrollTop <= chatHistory.clientHeight + 20;
   chatHistory.replaceChildren();
+  if (!project) {
+    renderWelcomeChatHistory(previousScrollTop, scrollToEnd);
+    return;
+  }
   if (!chatState?.messages.length && !chatBusy && !generating) {
     const selection = getChatSelection();
     const target = selection.editionIds.length === 1
@@ -2371,10 +3299,12 @@ function renderChatHistory(): void {
       const editionId = chatCandidate.editionId;
       body.classList.add("chat-proposal-summary");
       body.prepend(textElement("p", `${chatCandidate.story.cues.length} cues · ${chatCandidate.diff.length} changes · ${project?.editions.find(edition => edition.id === editionId)?.name ?? "Edition"}`, "chat-card-context"));
-      body.append(button("Review changes", () => {
-        openCanvas("edition", editionId);
+      const reviewChanges = button("Review changes", () => {
+        openCanvas("edition", editionId, undefined, undefined, "chat-review-changes");
         selectEditionCanvasPane(editionId, "changes");
-      }));
+      });
+      reviewChanges.id = "chat-review-changes";
+      body.append(reviewChanges);
       if (chatCandidate.a2uiSurface) {
         try { body.append(renderA2UIChatSurface(chatCandidate.a2uiSurface)); }
         catch { body.append(textElement("p", "Interactive content is unavailable.", "chat-card-context")); }
@@ -2394,15 +3324,17 @@ function renderChatHistory(): void {
   }
   if (chatStream?.text) {
     const partial = document.createElement("article");
-    partial.className = `chat-message chat-message-assistant chat-streaming${chatStream.incomplete ? " chat-stream-incomplete" : ""}`;
+    partial.className = `chat-message chat-message-assistant chat-streaming${chatStream.incomplete ? " chat-stream-incomplete" : ""}${chatStream.terminal && !chatStream.incomplete ? " chat-stream-complete" : ""}`;
     partial.append(renderChatMarkdown(chatStream.text, url => run(() => window.demoCreator.openExternalLink(url))));
     if (chatStream.incomplete) partial.append(textElement("p", "Incomplete response.", "chat-card-context"));
     chatHistory.append(partial);
-  } else if (chatBusy || generating) {
+  }
+  const pendingLabel = chatPendingLabel();
+  if (pendingLabel || (generating && !chatStream?.terminal)) {
     const progress = document.createElement("article");
     progress.className = "chat-message chat-message-assistant chat-progress";
     progress.setAttribute("role", "status");
-    progress.append(fluentChatProgress(generating ? "Drafting the story…" : "Working…"));
+    progress.append(fluentChatProgress(pendingLabel ?? "Drafting the story…"));
     chatHistory.append(progress);
   }
   if (scrollToEnd) {
@@ -2410,22 +3342,170 @@ function renderChatHistory(): void {
   } else chatHistory.scrollTop = previousScrollTop;
 }
 
-function beginChatStream(editionIds: string[]): () => void {
+function renderWelcomeChatHistory(previousScrollTop: number, scrollToEnd: boolean): void {
+  if (!welcomeChatState.messages.length && !welcomeRequestActive && !welcomeStopping) {
+    const empty = emptyState(
+      "copilot",
+      "Set up a project with Chat",
+      "Copilot receives only your message. This setup request has no tools or project history."
+    );
+    empty.classList.add("chat-empty");
+    chatHistory.append(empty);
+  }
+  for (const entry of welcomeChatState.messages) {
+    const item = document.createElement("article");
+    item.className = `chat-message chat-message-${entry.role}`;
+    item.setAttribute("aria-label", entry.role === "user" ? "Your message" : "Assistant message");
+    item.title = formatChatTime(entry.createdAt);
+    const body = document.createElement("div");
+    body.className = "chat-message-body";
+    body.append(entry.role === "assistant"
+      ? renderChatMarkdown(entry.text, url => run(() => window.demoCreator.openExternalLink(url)))
+      : textElement("p", entry.text, "chat-message-text"));
+    if (["pending", "not-sent", "interrupted"].includes(entry.outcome)) {
+      body.append(textElement("span", entry.outcome === "interrupted"
+        ? "Interrupted; not sent again"
+        : entry.outcome === "not-sent" ? "Not sent" : "Sending", "chat-message-outcome"));
+    }
+    if (welcomeProposal?.messageId === entry.id) {
+      body.append(renderWelcomeProposalCard());
+    }
+    item.append(body);
+    chatHistory.append(item);
+  }
+  if (welcomeRequestActive || welcomeStopping) {
+    const progress = document.createElement("article");
+    progress.className = "chat-message chat-message-assistant chat-progress";
+    progress.setAttribute("role", "status");
+    progress.append(fluentChatProgress(welcomeStopping
+      ? "Stopping the setup request…"
+      : "Preparing the project details…"));
+    chatHistory.append(progress);
+  }
+  if (scrollToEnd) chatHistory.scrollTop = chatHistory.scrollHeight;
+  else chatHistory.scrollTop = previousScrollTop;
+}
+
+function renderWelcomeProposalCard(): HTMLElement {
+  const card = document.createElement("section");
+  card.className = "welcome-project-proposal";
+  card.setAttribute("aria-label", "Project proposal");
+  card.append(textElement(
+    "p",
+    "Review these details before you create the project. Choose a folder when asked. Nothing is created if you cancel.",
+    "chat-card-context"
+  ));
+  if (!welcomeProposal?.reviewing) {
+    card.append(button("Review project", () => {
+      if (welcomeProposal) welcomeProposal.reviewing = true;
+      renderChatHistory();
+    }, { className: "button button-primary" }));
+  } else {
+    const form = document.createElement("form");
+    form.className = "welcome-project-form form-stack";
+    const name = document.createElement("input");
+    name.type = "text";
+    name.name = "projectName";
+    name.maxLength = 120;
+    name.required = true;
+    name.value = welcomeChatState.projectName;
+    const nameField = document.createElement("label");
+    nameField.className = "field";
+    nameField.append(textElement("span", "Project name"), name);
+    const description = document.createElement("textarea");
+    description.name = "projectDescription";
+    description.rows = 5;
+    description.maxLength = 12_000;
+    description.required = true;
+    description.value = welcomeChatState.projectDescription;
+    const descriptionField = document.createElement("label");
+    descriptionField.className = "field";
+    descriptionField.append(textElement("span", "Project description"), description);
+    form.append(nameField, descriptionField);
+    const actions = document.createElement("div");
+    actions.className = "welcome-project-proposal-actions";
+    actions.append(button("Back", () => {
+      if (welcomeProposal) welcomeProposal.reviewing = false;
+      renderChatHistory();
+    }, { className: "button button-quiet" }));
+    actions.append(button("Discard proposal", () => run(discardWelcomeProposal), {
+      className: "button button-quiet"
+    }));
+    const create = button("Create project", () => {}, {
+      className: "button button-primary",
+      type: "submit"
+    });
+    const updateFormState = (): void => {
+      welcomeChatState.projectName = name.value;
+      welcomeChatState.projectDescription = description.value;
+      create.disabled = !name.value.trim() || !description.value.trim() || isWorkspaceBusy();
+      scheduleWelcomeChatSave();
+    };
+    name.addEventListener("input", updateFormState);
+    description.addEventListener("input", updateFormState);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      updateFormState();
+      run(createWelcomeProjectFromProposal);
+    });
+    updateFormState();
+    actions.append(create);
+    form.append(actions);
+    card.append(form);
+  }
+  if (!welcomeProposal?.reviewing) {
+    const discard = button("Discard proposal", () => run(discardWelcomeProposal), {
+      className: "button button-quiet"
+    });
+    const actions = document.createElement("div");
+    actions.className = "welcome-project-proposal-actions";
+    actions.append(discard);
+    card.append(actions);
+  }
+  return card;
+}
+
+function chatPendingLabel(): string | null {
+  if (!chatRequestActive || generating || chatStream?.terminal) {
+    return null;
+  }
+  if (chatStream?.text) {
+    return "Receiving response…";
+  }
+  return chatRequestDispatched ? "Waiting for a response…" : "Preparing the request…";
+}
+
+function markChatStreamIncomplete(): void {
+  if (!chatStream) {
+    return;
+  }
+  chatStream.terminal = true;
+  chatStream.incomplete = Boolean(chatStream.text);
+}
+
+function beginChatStream(
+  editionIds: string[],
+  generation = chatRequestGeneration
+): () => void {
   const projectId = project?.id;
   const projectVersion = version;
-  chatStream = { requestId: "", sequence: 0, text: "", terminal: false, incomplete: false };
+  const stream = { requestId: "", sequence: 0, text: "", terminal: false, incomplete: false };
+  chatStream = stream;
+  renderChatHistory();
   return window.demoCreator.onChatStream(event => {
-    if (!chatStream || chatStream.terminal || event.projectId !== projectId ||
+    if (chatStream !== stream || generation !== chatRequestGeneration || stream.terminal ||
+        event.projectId !== projectId ||
         project?.id !== projectId || event.projectVersion !== projectVersion ||
         event.editionIds.length !== editionIds.length || !event.editionIds.every(id => editionIds.includes(id)) ||
-        event.sequence <= chatStream.sequence) return;
-    if (event.type === "start" && !chatStream.requestId) chatStream.requestId = event.requestId;
-    if (event.requestId !== chatStream.requestId) return;
-    chatStream.sequence = event.sequence;
-    if (event.type === "delta") chatStream.text = (chatStream.text + event.delta).slice(0, 12000);
+        event.sequence <= stream.sequence) return;
+    if (event.type === "start" && !stream.requestId) stream.requestId = event.requestId;
+    if (event.requestId !== stream.requestId) return;
+    stream.sequence = event.sequence;
+    if (event.type === "delta") stream.text = (stream.text + event.delta).slice(0, 16000);
+    if (event.type === "complete") stream.text = event.message.slice(0, 16000);
     if (["complete", "error", "cancelled"].includes(event.type)) {
-      chatStream.terminal = true;
-      chatStream.incomplete = event.type !== "complete";
+      stream.terminal = true;
+      stream.incomplete = event.type !== "complete";
     }
     renderChatHistory();
   });
@@ -2689,7 +3769,27 @@ async function activateA2UIAction(
     ) {
       return;
     }
-    openCanvas("edition", authorization.editionId);
+    const canvas = chatState?.canvases.find((item) =>
+      item.type === "edition" && item.editionId === authorization.editionId
+    );
+    const instanceId = canvas?.instanceId ?? newId();
+    openCanvas("edition", authorization.editionId, undefined, undefined, "", false, true, true, instanceId);
+    if (action === "openCurrentEditor") {
+      sdkCanvasAvailability.set(instanceId, {
+        status: "opening",
+        ownerEpoch: sdkCanvasEpochs.get(instanceId) ?? 0
+      });
+      void window.demoCreator.openChatEditionCanvas(
+        surface.requestId,
+        surface.projectVersion,
+        instanceId
+      ).catch(() => {
+        if (chatState?.canvases.some((item) => item.instanceId === instanceId)) {
+          markSdkCanvasUnavailable(instanceId);
+          setNotice("The SDK canvas is unavailable. The local editor remains open.", true);
+        }
+      });
+    }
   } catch {
     setNotice("This interactive action is no longer available. Review the current proposal.", true);
   }
@@ -2754,11 +3854,19 @@ function renderDiffEntry(
     const openId = `chat-open-diff-${change.id}`;
     const open = button("Open in editor", () => {
       if (cueExists) {
-        selectCanvasItem(editionId, change.cueId, actionExists ? change.actionId : undefined, openId);
-      } else {
-        openCanvas("edition", editionId, undefined, undefined, openId);
-      }
-    }, { className: "text-button", ariaLabel: `Open ${change.label} in the edition editor` });
+          selectEditionCanvasPane(editionId, "editor");
+          selectCanvasItem(editionId, change.cueId, actionExists ? change.actionId : undefined);
+        } else {
+          openCanvas("edition", editionId);
+          const activeCanvasInstanceId = chatState?.activeCanvasInstanceId;
+          const canvas = chatState?.canvases.find((item) => item.instanceId === activeCanvasInstanceId);
+          if (canvas?.type === "edition" && canvas.editionId === editionId) {
+            delete canvas.selectedCueId;
+            delete canvas.selectedActionId;
+          }
+          selectEditionCanvasPane(editionId, "editor");
+        }
+      }, { className: "text-button", ariaLabel: `Open ${change.label} in the edition editor` });
     open.id = openId;
     article.append(open);
   }
@@ -2970,11 +4078,11 @@ function renderEditionChanges(edition: Edition): void {
   const actions = document.createElement("div");
   actions.className = "changes-actions";
   if (currentCandidate) {
-    actions.append(button("Discard", () => void discardChatCandidate(), {
+    actions.append(button("Discard", discardChatCandidate, {
       className: "button button-quiet",
       disabled: isWorkspaceBusy()
     }));
-    actions.append(button("Apply changes", () => void applyChatProposal(), {
+    actions.append(button("Apply changes", applyChatProposal, {
       className: "button button-primary",
       disabled: isWorkspaceBusy() || isDirty() || projectConflict
     }));
@@ -3024,11 +4132,29 @@ function chatOutcomeLabel(outcome: ChatHistoryEntry["outcome"]): string {
 }
 
 function renderChatPreview(): void {
+  if (welcomeRequestDetails) {
+    const prompt = mustGet<HTMLTextAreaElement>("#chat-prompt-preview");
+    const label = prompt.closest("label")?.querySelector("span");
+    const summary = mustGet<HTMLElement>("#chat-preview").querySelector("summary");
+    if (summary) summary.textContent = "Welcome request details";
+    mustGet<HTMLElement>("#chat-preview-context").textContent =
+      `Mode: Welcome setup · Message only · Tools: Off · Model: ${welcomeRequestDetails.modelId} · ` +
+      `Reasoning: ${welcomeRequestDetails.reasoningEffort ?? "Default"}`;
+    if (label) label.textContent = "Exact model input";
+    prompt.value = welcomeRequestDetails.prompt;
+    mustGet<HTMLElement>("#chat-instructions-preview").textContent = welcomeRequestDetails.instructions;
+    mustGet<HTMLElement>("#chat-schema-preview").textContent =
+      JSON.stringify(welcomeRequestDetails.responseSchema, null, 2);
+    document.querySelector("#chat-resource-details")?.remove();
+    return;
+  }
   if (!chatRequestDetails && !chatBatchRequestDetails) {
     return;
   }
   const prompt = mustGet<HTMLTextAreaElement>("#chat-prompt-preview");
   const label = prompt.closest("label")?.querySelector("span");
+  const summary = mustGet<HTMLElement>("#chat-preview").querySelector("summary");
+  if (summary) summary.textContent = "Request details";
   const preview = chatRequestDetails ?? chatBatchRequestDetails!;
   const isBatch = Boolean(chatBatchRequestDetails);
   mustGet<HTMLElement>("#chat-preview-context").textContent = isBatch
@@ -3096,7 +4222,7 @@ function appendChatMessage(
   chatState.messages.push({
     id,
     role,
-    text: text.slice(0, 12000),
+    text: text.slice(0, role === "user" ? 12000 : 16000),
     createdAt: new Date().toISOString(),
     outcome,
     ...(cardKind ? { cardKind } : {})
@@ -3245,12 +4371,278 @@ function restoreChatStateAfterReload(state: ChatUiState, projectVersion: string)
 function clearChatRequestDetails(): void {
   chatRequestDetails = null;
   chatBatchRequestDetails = null;
+  welcomeRequestDetails = null;
   mustGet<HTMLElement>("#chat-preview").hidden = true;
+}
+
+async function loadWelcomeChatState(): Promise<void> {
+  try {
+    const restored = await window.demoCreator.loadWelcomeChat();
+    welcomeChatContextId = restored.contextId;
+    welcomeChatState = restored.state;
+    welcomeProposal = null;
+    welcomeRequestDetails = null;
+    welcomeMetadataNeedsRetry = false;
+    chatMessageInput.value = restored.state.draft;
+    composerValueBeforeInput = restored.state.draft;
+    if (restored.notice) setNotice(restored.notice);
+  } finally {
+    welcomeChatLoading = false;
+    render();
+  }
+}
+
+function scheduleWelcomeChatSave(): void {
+  if (!welcomeChatContextId || project) return;
+  if (welcomeSaveTimer) clearTimeout(welcomeSaveTimer);
+  welcomeSaveTimer = setTimeout(() => {
+    welcomeSaveTimer = null;
+    void persistWelcomeChatState();
+  }, 250);
+}
+
+async function persistWelcomeChatState(): Promise<boolean> {
+  const contextId = welcomeChatContextId;
+  if (!contextId) return false;
+  const state = structuredClone(welcomeChatState);
+  const operation = welcomeSaveQueue.then(async () => {
+    const saved = await window.demoCreator.saveWelcomeChat(contextId, state);
+    if (welcomeChatContextId === contextId) {
+      if (JSON.stringify(welcomeChatState) === JSON.stringify(state)) {
+        welcomeChatState = saved;
+      }
+      welcomeMetadataNeedsRetry = false;
+      setChatStateMessage("");
+      retryChatStateButton.classList.add("hidden");
+    }
+    return true;
+  });
+  welcomeSaveQueue = operation.then(() => undefined, () => undefined);
+  return operation.catch((error: unknown) => {
+    if (welcomeChatContextId === contextId) {
+      welcomeMetadataNeedsRetry = true;
+      retryChatStateButton.classList.remove("hidden");
+      setChatStateMessage(error instanceof Error
+        ? `Welcome Chat not saved. Retry saving. ${error.message}`
+        : "Welcome Chat not saved. Retry saving.");
+      updateFluentButton(mustGet<HTMLButtonElement>("#chat-send"), { disabled: true });
+    }
+    return false;
+  });
+}
+
+async function flushWelcomeChatBeforeProjectSwitch(): Promise<void> {
+  if (project) return;
+  await welcomeChatLoadPromise.catch(() => undefined);
+  if (!welcomeChatContextId) return;
+  if (welcomeSaveTimer) {
+    clearTimeout(welcomeSaveTimer);
+    welcomeSaveTimer = null;
+  }
+  await welcomeSaveQueue;
+  if (!(await persistWelcomeChatState())) {
+    throw new Error("Welcome Chat is not saved. Retry saving it before you switch projects.");
+  }
+}
+
+function appendWelcomeMessage(
+  role: WelcomeChatMessage["role"],
+  text: string,
+  outcome: WelcomeChatMessage["outcome"]
+): string {
+  const id = newId();
+  welcomeChatState.messages.push({
+    id,
+    role,
+    text: text.slice(0, 16_000),
+    createdAt: new Date().toISOString(),
+    outcome
+  });
+  if (welcomeChatState.messages.length > 200) {
+    welcomeChatState.messages.splice(0, welcomeChatState.messages.length - 200);
+  }
+  return id;
+}
+
+function updateWelcomeMessageOutcome(id: string, outcome: WelcomeChatMessage["outcome"]): void {
+  const message = welcomeChatState.messages.find((entry) => entry.id === id);
+  if (message) message.outcome = outcome;
+}
+
+function cancelActiveWelcomeRequest(): void {
+  const active = activeWelcomeRequest;
+  if (!active?.requestId || active.cancelSent) return;
+  active.cancelSent = true;
+  void window.demoCreator.cancelWelcomeChat(active.contextId, active.requestId).catch((error: unknown) => {
+    setNotice(error instanceof Error ? error.message : String(error), true);
+  });
+}
+
+async function stopWelcomeChatRequest(): Promise<void> {
+  const active = activeWelcomeRequest;
+  if (!active || !welcomeRequestActive) return;
+  welcomeRequestGeneration += 1;
+  welcomeRequestActive = false;
+  welcomeStopping = true;
+  updateWelcomeMessageOutcome(active.messageId, "interrupted");
+  cancelActiveWelcomeRequest();
+  setNotice("Setup request stopped. Your message is saved as a draft.");
+  await persistWelcomeChatState();
+  render();
+}
+
+async function sendWelcomeChatMessage(): Promise<void> {
+  if (welcomeRequestActive) {
+    await stopWelcomeChatRequest();
+    return;
+  }
+  if (welcomeChatLoading || welcomeStopping || !welcomeChatContextId || welcomeMetadataNeedsRetry) {
+    return;
+  }
+  if (welcomeProposal) {
+    throw new Error("Review or discard the current project proposal before sending another message.");
+  }
+  const message = chatMessageInput.value;
+  if (!message.trim() || message.length > 12_000) {
+    throw new Error("Enter a message of 1 to 12,000 characters.");
+  }
+  if (!copilotReady || !selectedModelId) {
+    throw new Error("Check Copilot and choose an available model before you send.");
+  }
+
+  const contextId = welcomeChatContextId;
+  const generation = ++welcomeRequestGeneration;
+  const messageId = appendWelcomeMessage("user", message, "pending");
+  activeWelcomeRequest = { contextId, generation, messageId };
+  welcomeRequestActive = true;
+  welcomeRequestDetails = null;
+  setNotice("Sending your message to set up the project.");
+  renderChatPanel();
+  if (!(await persistWelcomeChatState())) {
+    updateWelcomeMessageOutcome(messageId, "not-sent");
+    welcomeRequestActive = false;
+    activeWelcomeRequest = null;
+    renderChatPanel();
+    throw new Error("The message was not sent because Welcome Chat could not be saved. Retry saving it first.");
+  }
+
+  try {
+    if (generation !== welcomeRequestGeneration) return;
+    const result = await window.demoCreator.sendWelcomeChat(
+      contextId,
+      message,
+      selectedModelId,
+      selectedReasoningEffort || undefined
+    );
+    if (generation !== welcomeRequestGeneration) return;
+
+    updateWelcomeMessageOutcome(messageId, "sent");
+    const responseMessageId = appendWelcomeMessage("assistant", result.response.message, "sent");
+    welcomeRequestDetails = result.details;
+    if (result.response.project && result.creationIntentId) {
+      welcomeChatState.projectName = result.response.project.name ?? "";
+      welcomeChatState.projectDescription = result.response.project.description ?? "";
+      welcomeProposal = {
+        creationIntentId: result.creationIntentId,
+        messageId: responseMessageId,
+        reviewing: false
+      };
+    }
+    if (welcomeChatState.draft === message) {
+      welcomeChatState.draft = "";
+      chatMessageInput.value = "";
+      composerValueBeforeInput = "";
+    }
+    await persistWelcomeChatState();
+    setNotice(welcomeProposal
+      ? "Review the project details before you create the project."
+      : "Add any missing details in another message, or create a project from Projects.");
+  } catch (error) {
+    if (generation === welcomeRequestGeneration) {
+      updateWelcomeMessageOutcome(messageId, "failed");
+      const errorText = error instanceof Error ? error.message : String(error);
+      appendWelcomeMessage("assistant", errorText, "failed");
+      setNotice(errorText, true);
+      await persistWelcomeChatState();
+    }
+  } finally {
+    if (activeWelcomeRequest?.generation === generation) {
+      activeWelcomeRequest = null;
+      welcomeRequestActive = false;
+      welcomeStopping = false;
+      render();
+    }
+  }
+}
+
+async function discardWelcomeProposal(): Promise<void> {
+  const proposal = welcomeProposal;
+  const contextId = welcomeChatContextId;
+  if (!proposal || !contextId || isWorkspaceBusy()) return;
+  await window.demoCreator.discardWelcomeProposal(contextId, proposal.creationIntentId);
+  if (welcomeProposal?.creationIntentId === proposal.creationIntentId) {
+    welcomeProposal = null;
+    await persistWelcomeChatState();
+    setNotice("Project proposal discarded. Your Welcome chat remains saved.");
+    renderChatPanel();
+  }
+}
+
+async function createWelcomeProjectFromProposal(): Promise<void> {
+  const proposal = welcomeProposal;
+  const contextId = welcomeChatContextId;
+  const name = welcomeChatState.projectName.trim();
+  const description = welcomeChatState.projectDescription.trim();
+  if (!proposal || !contextId) throw new Error("Review a current project proposal first.");
+  if (!name || !description) throw new Error("Enter a project name and description.");
+  if (isWorkspaceBusy()) return;
+  await flushWelcomeChatBeforeProjectSwitch();
+  await withProjectTransition(async () => {
+    const result = await window.demoCreator.createWelcomeProject(
+      contextId,
+      proposal.creationIntentId,
+      name,
+      description
+    );
+    if (!result) {
+      setNotice("Folder selection cancelled. Your project details are saved.");
+      return;
+    }
+    welcomeProposal = null;
+    chatState = null;
+    chatCandidate = null;
+    chatUndoId = null;
+    clearChatRequestDetails();
+    chatMessageInput.value = "";
+    composerValueBeforeInput = "";
+    applySnapshot(result.snapshot, false, result.projectFilePath);
+    view = { kind: "project" };
+    await refreshRecentProjects();
+    const recoveryNotice = await loadChatState();
+    const metadataSaved = await persistChatState(true);
+    const notices = [
+      !metadataSaved ? "Project saved; chat and canvas state not saved." : "",
+      ...result.warnings,
+      recoveryNotice,
+      metadataSaved && result.warnings.length === 0 && !recoveryNotice ? "Project created and saved." : ""
+    ].filter(Boolean);
+    setNotice(notices.join(" "), !metadataSaved || result.warnings.length > 0);
+  });
 }
 
 async function sendChatRequest(): Promise<void> {
   if (chatRequestActive) {
     await stopChatRequest();
+    return;
+  }
+  if (localVoiceController?.sendBlocked) {
+    setNotice("Stop local voice input before you send.", true);
+    renderChatPanel();
+    return;
+  }
+  if (localVoiceController && !localVoiceController.beforeSend()) {
+    setNotice("Stop local voice input before you send.", true);
+    renderChatPanel();
     return;
   }
   const message = chatMessageInput.value;
@@ -3281,6 +4673,7 @@ async function sendChatRequest(): Promise<void> {
   }
   const isBatch = editionIds.length > 1 || selection.referenceContexts.length > 0;
   const generation = ++chatRequestGeneration;
+  chatStream = null;
   let unsubscribeStream = (): void => {};
   chatFailure = null;
   chatRequestActive = true;
@@ -3313,7 +4706,7 @@ async function sendChatRequest(): Promise<void> {
       throw new Error("Plan mode is not available; select Interactive.");
     }
     chatRequestDispatched = true;
-    unsubscribeStream = beginChatStream(editionIds);
+    unsubscribeStream = beginChatStream(editionIds, generation);
     if (isBatch) {
       const result = await window.demoCreator.sendChatBatchRequest(
         message,
@@ -3362,22 +4755,35 @@ async function sendChatRequest(): Promise<void> {
       "candidate",
       "candidate-diff"
     );
+    markComposerDraftChange(chatMessageInput.value, "");
     chatMessageInput.value = "";
     composerValueBeforeInput = "";
     chatMentions.splice(0);
     chatRequestActive = false;
     renderChatPanel();
+    const hasStoryChanges = isBatch
+      ? Boolean(chatBatchCandidate?.editions.some((edition) => edition.diff.length))
+      : Boolean(chatCandidate?.diff.length);
     if (isBatch) {
       void persistChatState();
+    }
+    if (!hasStoryChanges) {
+      setNotice("No story changes. Discard the proposal to continue.");
+    } else if (isBatch) {
       setNotice("Review each target in its edition-owned Changes view. The current canvas stays open.");
     } else {
-      setNotice("Review the proposed changes in the edition editor.");
+      setNotice("Review the proposed changes in the edition's Changes view. Apply or Discard from Chat.");
     }
   } catch (error) {
     if (generation === chatRequestGeneration) {
+      markChatStreamIncomplete();
       updateChatOutcome(activeChatMessageId, chatRequestDispatched ? "failed" : "not-sent");
-      const id = appendChatMessage("assistant", error instanceof Error ? error.message : String(error), "failed");
-      if (id) chatFailure = { messageId: id, requestId: chatRequestDetails?.requestId ?? "", retry: async () => {
+      const errorText = error instanceof Error ? error.message : String(error);
+      setNotice(errorText, true);
+      const id = appendChatMessage("assistant", errorText, "failed");
+      const requestId = (chatStream as { requestId: string } | null)?.requestId ||
+        (isBatch ? chatBatchRequestDetails?.requestId : chatRequestDetails?.requestId) || "";
+      if (id) chatFailure = { messageId: id, requestId, retry: async () => {
         if (chatMessageInput.value !== message) { chatMessageInput.focus(); return; }
         await sendChatRequest();
       } };
@@ -3389,6 +4795,7 @@ async function sendChatRequest(): Promise<void> {
       chatRequestActive = false;
       activeChatMessageId = "";
       render();
+      if (chatRequestDispatched) void refreshCopilotUsage(true);
     }
   }
 }
@@ -3697,7 +5104,7 @@ function renderSettingsProjectList(): void {
 function applySettingsSearch(): void {
   const query = settingsSearchQuery;
   const copilotMatches = !query ||
-    "copilot github stored sign in available models".includes(query);
+    "copilot github stored sign in available models voice local dictation whisper offline microphone model download".includes(query);
   const entries = knownProjects();
   const projectsMatch = !query ||
     "projects automatically generate resource titles descriptions default edition delete recent".includes(query) ||
@@ -3802,7 +5209,7 @@ function renderSettingsProjectPane(): void {
     enrichment.append(row);
   }
   settingsProjectControls.append(enrichment);
-  if (isActiveProjectPath(settingsProjectFilePath)) {
+  if (isActiveProjectPath(settingsProjectFilePath) && activeProjectLayoutVersion === 1) {
     const layout = makeSection("Physical edition folders",
       "Explicitly migrate the saved project to a manifest and one story file per edition. Opening or saving an older project does not migrate it.");
     layout.classList.add("settings-action-row");
@@ -4080,6 +5487,7 @@ function clearDeletedProjectFromWorkspace(): void {
   project = null;
   savedProject = null;
   activeProjectFilePath = null;
+  activeProjectLayoutVersion = undefined;
   version = "";
   savedFingerprint = "";
   projectConflict = false;
@@ -4258,9 +5666,31 @@ function selectCopilotSettings(): void {
   renderSettingsProjectList();
   applySettingsSearch();
   updateSettingsCloseControl();
+  void refreshLocalVoiceSetupStatus();
 }
 
-function openSettings(projectFilePath: string | null = activeProjectFilePath): void {
+async function refreshLocalVoiceSetupStatus(): Promise<VoiceSetupStatus | null> {
+  const generation = ++voiceSetupStatusGeneration;
+  voiceSettingsElements.status.textContent = "Loading local voice setup details…";
+  voiceSettingsElements.downloadButton.disabled = true;
+  try {
+    const status = await window.demoCreator.getLocalVoiceSetupStatus();
+    if (generation === voiceSetupStatusGeneration) {
+      renderVoiceSetupStatus(status, voiceSettingsElements);
+    }
+    return status;
+  } catch {
+    if (generation === voiceSetupStatusGeneration) {
+      renderVoiceSetupLoadError(voiceSettingsElements);
+    }
+    return null;
+  }
+}
+
+function openSettings(
+  projectFilePath: string | null = activeProjectFilePath,
+  checkCopilotStatus = true
+): void {
   if (settingsWorkNeedsResolution()) {
     blockProjectTransitionForSettings();
     return;
@@ -4275,6 +5705,7 @@ function openSettings(projectFilePath: string | null = activeProjectFilePath): v
     void selectProjectSettings(projectFilePath);
   } else {
     selectCopilotSettings();
+    if (checkCopilotStatus) void run(checkCopilot);
   }
 }
 
@@ -4406,7 +5837,7 @@ function renderSidebar(): void {
     appearance: "transparent"
   });
   collapseProjects.id = "collapse-projects";
-  headingActions.append(addProject);
+  headingActions.append(addProject, collapseProjects);
   const projectList = document.createElement("div");
   projectList.className = "sidebar-project-list";
   const sectionToggle = button("Projects", () => {}, {
@@ -4424,7 +5855,6 @@ function renderSidebar(): void {
   if (!project) {
     if (!recentProjects.length && !recentProjectsLoading) projectList.append(textElement("p", "No projects yet.", "sidebar-empty"));
     renderSettingsFooter();
-    sidebar.querySelector(".sidebar-footer")?.prepend(collapseProjects);
     return;
   }
   const currentProject = project;
@@ -4527,7 +5957,7 @@ function renderSidebar(): void {
   bindTreeGroup(referenceToggle, referenceList, `${currentProject.id}:references`, currentProject.references.length <= 5);
   const referenceNav = navButton("References", { kind: "references" }, "references");
   explainTreeLabel(referenceNav, "References", "Files and links that give Copilot context. Copilot does not change the original files or links.");
-  referenceRow.append(referenceToggle, referenceNav, addReference);
+  referenceRow.append(referenceNav, referenceToggle, addReference);
   projectChildren.append(referenceRow);
   for (const reference of currentProject.references) {
     const item = button(reference.title || reference.uri, () => {
@@ -4586,7 +6016,6 @@ function renderSidebar(): void {
   const activeIndex = recentProjects.findIndex(entry => isActiveProjectPath(entry.projectFilePath));
   projectList.insertBefore(primary, activeIndex < 0 ? projectList.firstChild : projectList.children[activeIndex] ?? null);
   renderSettingsFooter();
-  sidebar.querySelector(".sidebar-footer")?.prepend(collapseProjects);
 }
 
 function renderContent(): void {
@@ -4900,6 +6329,7 @@ function referenceRow(reference: DemoReference): HTMLElement {
     resourcePreviewIdentity(saved) === resourcePreviewIdentity(reference));
   const actions = document.createElement("div");
   actions.className = "reference-actions";
+  const isImage = reference.kind === "screenshot";
   if (reference.kind === "webPage" || reference.kind === "figma") {
     const metadataPreviewButton = button("Preview metadata", () => showResourceMetadataPreview(reference), {
       disabled: !savedMetadataUnchanged,
@@ -4910,14 +6340,20 @@ function referenceRow(reference: DemoReference): HTMLElement {
     actions.append(button("Open link", () => window.demoCreator.openReference(reference.id), {
       disabled: !unchanged
     }));
-  } else if (reference.kind !== "document") {
+  } else if (reference.kind !== "document" && !isImage) {
     actions.append(button("Preview", () => showPreview(reference), {
       disabled: !unchanged
     }));
   }
-  if (reference.kind === "screenshot") {
-    actions.append(button("Mark up", () => showImageMarkup(reference), {
-      disabled: !unchanged || isWorkspaceBusy() || Boolean(projectConflict)
+  if (isImage) {
+    const selected = selectedResourceContent.has(reference.id);
+    actions.append(button(selected ? "Remove from Chat" : "Add to Chat", () => {
+      if (selectedResourceContent.has(reference.id)) selectedResourceContent.delete(reference.id);
+      else selectedResourceContent.add(reference.id);
+      renderChatPanel();
+    }, {
+      disabled: !selected && (!unchanged || projectConflict),
+      appearance: selected ? "secondary" : "primary"
     }));
   }
   if (reference.kind === "document" || reference.kind === "walkthroughVideo") {
@@ -4927,27 +6363,50 @@ function referenceRow(reference: DemoReference): HTMLElement {
       ? "Metadata only for enrichment. Explicit chat Send supplies original DOCX bytes to gpt-6.1-sol only."
       : "UTF-8 text content is available for an explicit chat Send.", "resource-availability"));
   }
-  const selection = fluentCheckbox("Include content in chat Send",
-    selectedResourceContent.has(reference.id), "resource-content-choice");
-  const checkbox = selection.querySelector<HTMLInputElement>("input")!;
-  checkbox.disabled = !unchanged || resourceBusy;
-  checkbox.addEventListener("change", () => {
-    if (checkbox.checked) selectedResourceContent.add(reference.id);
-    else selectedResourceContent.delete(reference.id);
-    renderChatPanel();
-  });
-  details.append(selection);
-  actions.append(button("Edit", () => editReference(reference.id)));
-  actions.append(button("Remove", () => removeReference(reference.id), {
-    disabled: linkedEditions.length > 0
-  }));
+  if (!isImage) {
+    const selection = fluentCheckbox("Include content in chat Send",
+      selectedResourceContent.has(reference.id), "resource-content-choice");
+    const checkbox = selection.querySelector<HTMLInputElement>("input")!;
+    checkbox.disabled = !unchanged || resourceBusy;
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) selectedResourceContent.add(reference.id);
+      else selectedResourceContent.delete(reference.id);
+      renderChatPanel();
+    });
+    details.append(selection);
+    actions.append(button("Edit", () => editReference(reference.id)));
+    actions.append(button("Remove", () => removeReference(reference.id), {
+      disabled: linkedEditions.length > 0
+    }));
+  } else {
+    actions.append(documentMenu(actions, "Reference actions", [
+      { label: "Edit reference details", onClick: () => editReference(reference.id) },
+      { label: "Remove reference", disabled: linkedEditions.length > 0,
+        onClick: () => removeReference(reference.id) }
+    ]));
+  }
   if (linkedEditions.length > 0) {
     actions.append(textElement("small", "Unlink it from each edition before removal.", "action-hint"));
   }
-  const preview = document.createElement("div");
-  preview.className = "reference-thumbnail";
-  preview.append(fluentIcon(reference.kind === "walkthroughVideo" ? "video" : reference.kind === "screenshot" ? "image" : "link"));
-  preview.setAttribute("aria-label", `${kindLabel} preview`);
+  const preview = isImage ? document.createElement("button") : document.createElement("div");
+  if (isImage) {
+    const imageName = getMentionDisplayLabel("reference", reference.id) ?? title;
+    (preview as HTMLButtonElement).type = "button";
+    preview.className = "reference-thumbnail reference-thumbnail-button";
+    preview.dataset.referenceId = reference.id;
+    preview.dataset.imageViewerOrigin = "library";
+    preview.setAttribute("aria-label", `Open ${imageName} image`);
+    preview.setAttribute("aria-busy", "true");
+    (preview as HTMLButtonElement).disabled = !unchanged || Boolean(projectConflict);
+    preview.addEventListener("click", () => {
+      void showImageMarkup(reference, preview as HTMLButtonElement, "library");
+    });
+  } else {
+    preview.className = "reference-thumbnail";
+    preview.append(fluentIcon(reference.kind === "walkthroughVideo" ? "video" : "link"));
+    preview.setAttribute("aria-label", `${kindLabel} preview`);
+  }
+  if (isImage) preview.append(fluentIcon("image"));
   if (unchanged && linkMetadataCurrent) {
     const projectPath = activeProjectFilePath;
     const expectedVersion = version;
@@ -4961,13 +6420,29 @@ function referenceRow(reference: DemoReference): HTMLElement {
     }
     void request.then(result => {
       if (!preview.isConnected || !isCurrentResourcePreview(reference.id, projectPath, expectedVersion, identity) ||
-          result.referenceId !== reference.id || result.projectVersion !== expectedVersion || !result.dataUrl) return;
+          result.referenceId !== reference.id || result.projectVersion !== expectedVersion ||
+          (isImage && (result.mode !== "image" || !result.dataUrl ||
+            (reference.sha256 && result.sourceSha256 !== reference.sha256)))) {
+        if (isImage && preview.isConnected) {
+          preview.setAttribute("aria-busy", "false");
+          preview.title = "Image preview unavailable. The original reference is unchanged.";
+        }
+        return;
+      }
+      if (!result.dataUrl) return;
       const image = document.createElement("img");
-      image.alt = `${title} preview`;
+      image.alt = isImage ? title : `${title} preview`;
       image.src = result.dataUrl;
-      image.addEventListener("error", () => { if (image.parentElement) image.remove(); });
+      image.addEventListener("error", () => {
+        if (image.parentElement) image.remove();
+        if (isImage) preview.title = "Image preview unavailable. The original reference is unchanged.";
+      }, { once: true });
       preview.append(image);
-    }).catch(() => { preview.title = "Preview unavailable. The original reference is unchanged."; });
+      if (isImage) preview.setAttribute("aria-busy", "false");
+    }).catch(() => {
+      preview.title = "Preview unavailable. The original reference is unchanged.";
+      if (isImage) preview.setAttribute("aria-busy", "false");
+    });
   }
   row.append(preview, details, actions);
   return row;
@@ -5112,71 +6587,176 @@ function closePreviewDialog(): void {
   if (previewDialog.open) previewDialog.close();
 }
 
-async function showImageMarkup(reference: DemoReference): Promise<void> {
-  if (isWorkspaceBusy() || projectConflict) return;
+async function showImageMarkup(
+  reference: DemoReference,
+  trigger: HTMLButtonElement,
+  origin: "library" | "composer"
+): Promise<void> {
+  if (isWorkspaceBusy() || projectConflict || imageMarkupOpen || reference.kind !== "screenshot") return;
   imageMarkupOpen = true;
+  const instance = ++imageMarkupViewerInstance;
   updateHeader();
   renderChatPanel();
   let shown = false;
+  let host: HTMLElement;
+  const restoreFocus = (): void => {
+    const replacement = origin === "composer"
+      ? Array.from(chatImageTiles.querySelectorAll<HTMLButtonElement>(".chat-image-open"))
+        .find(item => item.dataset.referenceId === reference.id)
+      : Array.from(document.querySelectorAll<HTMLButtonElement>(".reference-thumbnail-button"))
+        .find(item => item.dataset.referenceId === reference.id);
+    (trigger.isConnected ? trigger : replacement)?.focus();
+    if (!trigger.isConnected && !replacement) {
+      if (origin === "composer") chatMessageInput.focus();
+      else document.querySelector<HTMLButtonElement>(".reference-list button")?.focus();
+    }
+  };
   try {
     await flushProjectEdits();
     const filePath = activeProjectFilePath;
-    const source = { uri: reference.uri, sha256: reference.sha256, byteLength: reference.byteLength };
-    let expectedAnnotations = JSON.stringify(reference.annotations ?? null);
-    const snapshot = await window.demoCreator.getImageAnnotations(reference.id, version);
-    if (filePath !== activeProjectFilePath) return;
-    let hasMarks = snapshot.marks.length > 0;
-    const assertCurrent = (): DemoReference => {
-      const current = project?.references.find(item => item.id === reference.id);
-      if (filePath !== activeProjectFilePath || !current || current.uri !== source.uri ||
-          current.sha256 !== source.sha256 || current.byteLength !== source.byteLength ||
-          JSON.stringify(current.annotations ?? null) !== expectedAnnotations) {
-        throw new Error("The source image changed. Close this editor and open the current image.");
-      }
-      return current;
+    const sourceReference = project?.references.find(item => item.id === reference.id);
+    if (!filePath || !project || !sourceReference || sourceReference.kind !== "screenshot") {
+      throw new Error("This image is no longer available. Open the current reference again.");
+    }
+    const projectId = project.id;
+    const source = {
+      uri: sourceReference.uri,
+      sha256: sourceReference.sha256,
+      byteLength: sourceReference.byteLength
     };
-    const host = imageMarkupEditor({
+    const snapshot = await window.demoCreator.getImageAnnotations(reference.id, version);
+    if (snapshot.referenceId !== reference.id || snapshot.projectVersion !== version) {
+      throw new Error("The image preview is no longer current. Open the current reference again.");
+    }
+    let expectedVersion = version;
+    let expectedAnnotations = JSON.stringify(sourceReference.annotations ?? null);
+    let expectedAnnotationRevision = sourceReference.annotations?.revisionId ?? null;
+    let latestDraftRevision = 0;
+    const currentReference = (): DemoReference | undefined =>
+      project?.references.find(item => item.id === reference.id);
+    const matchesOwner = (revision: number, savedVersion?: string): boolean => {
+      const current = currentReference();
+      return imageMarkupOpen && imageMarkupViewerInstance === instance &&
+        activeProjectFilePath === filePath && project?.id === projectId &&
+        (version === expectedVersion || (savedVersion !== undefined && version === savedVersion)) &&
+        revision === latestDraftRevision && Boolean(current && current.kind === "screenshot" &&
+          current.uri === source.uri && current.sha256 === source.sha256 &&
+          current.byteLength === source.byteLength &&
+          (current.annotations?.revisionId ?? null) === expectedAnnotationRevision &&
+          JSON.stringify(current.annotations ?? null) === expectedAnnotations);
+    };
+    const assertCurrent = (revision: number): void => {
+      if (!matchesOwner(revision)) {
+        throw new Error("The image edit is no longer current. Reopen the image.");
+      }
+    };
+    const stagedRevisions = new WeakMap<StagedImageAnnotations, number>();
+    host = imageMarkupEditor({
       snapshot,
-      stage: async marks => {
-        await flushProjectEdits();
-        assertCurrent();
-        const staged = await window.demoCreator.stageImageAnnotations(reference.id, version, snapshot.sourceSha256, marks);
-        hasMarks = marks.length > 0;
+      title: sourceReference.title?.trim() || "Image",
+      draftChanged: revision => { latestDraftRevision = revision; },
+      stage: async (marks, revision) => {
+        assertCurrent(revision);
+        const staged = await window.demoCreator.stageImageAnnotations(
+          reference.id, expectedVersion, snapshot.sourceSha256, marks);
+        assertCurrent(revision);
+        if (staged.referenceId !== reference.id || staged.projectVersion !== expectedVersion ||
+            staged.binding.sourceSha256 !== snapshot.sourceSha256 ||
+            staged.binding.sourceProjectVersion !== expectedVersion) {
+          throw new Error("The rendered image is no longer current. Nothing was saved.");
+        }
+        stagedRevisions.set(staged, revision);
         return staged;
       },
-      save: async staged => {
-        await flushProjectEdits();
-        assertCurrent();
-        const binding = await window.demoCreator.reviewImageAnnotations(
-          reference.id, version, staged.binding.revisionId, staged.binding.renderedSha256);
-        if (hasMarks) assertCurrent().annotations = binding;
-        else delete assertCurrent().annotations;
-        expectedAnnotations = JSON.stringify(hasMarks ? binding : null);
-        changed();
-        await flushProjectEdits();
-        referencePreviews.clear();
-        render();
-        setNotice(hasMarks ? "Marked-up image saved. The original is unchanged." : "Original image selected. Markup is no longer used for Send.");
-        return binding;
+      save: async (staged, revision) => {
+        assertCurrent(revision);
+        const persist = async (binding: ImageAnnotationBinding | null): Promise<void> => {
+          assertCurrent(revision);
+          const currentProject = project;
+          if (!currentProject) throw new Error("The project is no longer open.");
+          const nextProject = structuredClone(currentProject);
+          const target = nextProject.references.find(item => item.id === reference.id);
+          if (!target || target.kind !== "screenshot") {
+            throw new Error("The image is no longer available. Reopen the current reference.");
+          }
+          if (binding) target.annotations = binding;
+          else delete target.annotations;
+          const result = await window.demoCreator.saveProject(nextProject, expectedVersion);
+          const current = currentReference();
+          if (!matchesOwner(revision, result.version) || !current ||
+              JSON.stringify(current.annotations ?? null) !== expectedAnnotations) {
+            throw new Error("The project changed while the image was saving. Reopen the image.");
+          }
+          project = nextProject;
+          savedProject = structuredClone(nextProject);
+          savedFingerprint = JSON.stringify(savedProject);
+          lastQueuedFingerprint = savedFingerprint;
+          expectedVersion = result.version;
+          expectedAnnotations = JSON.stringify(binding);
+          expectedAnnotationRevision = binding?.revisionId ?? null;
+          version = result.version;
+          projectConflict = false;
+          projectAutosaveState = {
+            ...projectAutosaveState, status: "saved", version: result.version,
+            savedAt: Date.now(), pending: false, error: null
+          };
+          if (chatUndoId) {
+            chatUndoId = null;
+            chatAppliedChange = null;
+            setChatStateMessage("Undo is no longer available because the project changed.");
+          }
+          if (chatBatchUndoId) {
+            chatBatchUndoId = null;
+            chatBatchAppliedChange = null;
+            setChatStateMessage("Batch Undo is no longer available because the project changed.");
+          }
+          referencePreviews.clear();
+          updateHeader();
+          setNotice("Saved locally. Not sent to Copilot.");
+        };
+        if (staged) {
+          if (stagedRevisions.get(staged) !== revision) {
+            throw new Error("The rendered image does not match the current edit.");
+          }
+          await reviewAndPersistImageMarkup(
+            staged,
+            revision,
+            candidate => matchesOwner(candidate),
+            async () => {
+              assertCurrent(revision);
+              const reviewed = await window.demoCreator.reviewImageAnnotations(
+                reference.id, expectedVersion, staged.binding.revisionId, staged.binding.renderedSha256);
+              assertCurrent(revision);
+              return reviewed;
+            },
+            persist
+          );
+        } else {
+          await persist(null);
+          assertCurrent(revision);
+        }
       },
       close: () => {
         imageMarkupOpen = false;
+        imageMarkupViewerInstance++;
         host.remove();
         render();
-        const row = Array.from(document.querySelectorAll<HTMLElement>(".reference-row"))
-          .find(item => item.dataset.referenceId === reference.id);
-        const trigger = Array.from(row?.querySelectorAll<HTMLButtonElement>("button") ?? [])
-          .find(item => item.textContent?.trim() === "Mark up");
-        trigger?.focus();
+        restoreFocus();
       }
     });
     document.body.append(host);
     shown = true;
+  } catch (error) {
+    if (imageMarkupViewerInstance === instance) {
+      setNotice(error instanceof Error ? error.message : String(error), true);
+    }
   } finally {
-    if (!shown) {
+    if (!shown && imageMarkupViewerInstance === instance) {
       imageMarkupOpen = false;
+      imageMarkupViewerInstance++;
       updateHeader();
       renderChatPanel();
+      restoreFocus();
     }
   }
 }
@@ -5381,6 +6961,11 @@ async function migrateStorageLayout(): Promise<void> {
       chatCandidate = null;
       chatBatchCandidate = null;
       applySnapshot(result.snapshot);
+      if (settingsDialog.open &&
+          settingsProjectFilePath &&
+          isActiveProjectPath(settingsProjectFilePath)) {
+        renderSettingsProjectPane();
+      }
       await loadChatState();
       setNotice(`Storage layout migrated. ${result.warnings.join(" ")}`);
     } else setNotice("Storage migration cancelled. Source files are unchanged.");
@@ -5497,13 +7082,28 @@ function renderEdition(edition: Edition): void {
   const badge = textElement("span", edition.reviewState === "reviewed" ? "Reviewed" : "Draft");
   badge.id = "review-state-badge";
   badge.className = `state-badge ${edition.reviewState}`;
-  const editionMenu = documentMenu(heading, "Edition actions", [
-    { label: edition.reviewState === "reviewed" ? "Reviewed" : "Mark reviewed",
-      disabled: edition.reviewState === "reviewed" || !edition.story.cues.length || projectConflict || saving,
-      onClick: () => run(() => markReviewed(edition)) },
-    { label: "Remove edition", onClick: () => run(() => removeEdition(edition.id)) }
-  ]);
-  heading.append(titleArea, badge, editionMenu);
+  const editionMenu = documentMenu(heading, "Edition actions", editionMenuActions(edition));
+  const headingActions = document.createElement("div");
+  headingActions.className = "edition-heading-actions";
+  const copyButton = fluentButton("Copy for review", {
+    className: "button button-quiet copy-review-button",
+    type: "button",
+    disabled: edition.story.cues.length === 0 || isWorkspaceBusy() || reviewCopyInFlight,
+    appearance: "secondary",
+    "aria-label": "Copy for review"
+  });
+  copyButton.id = "copy-review-button";
+  copyButton.dataset.editionId = edition.id;
+  copyButton.setAttribute("aria-describedby", "copy-review-status");
+  copyButton.addEventListener("click", () => { void copyActiveScriptForReview(edition); });
+  const copyStatus = document.createElement("span");
+  copyStatus.id = "copy-review-status";
+  copyStatus.className = "copy-review-status";
+  copyStatus.setAttribute("role", "status");
+  copyStatus.setAttribute("aria-live", "polite");
+  copyStatus.hidden = true;
+  headingActions.append(copyButton, badge, editionMenu, copyStatus);
+  heading.append(titleArea, headingActions);
   page.append(heading);
 
   const editionDescription = inputField(edition.description ?? "", (value) => {
@@ -5563,13 +7163,7 @@ function renderEdition(edition: Edition): void {
     "Story plan",
     "Cues and planned actions are authoring notes. They do not run the demo."
   );
-  const review = textElement(
-    "p",
-    edition.reviewState === "reviewed"
-      ? "This edition is marked as reviewed."
-      : "Review the story and planned actions before you mark this edition as reviewed.",
-    "review-note"
-  );
+  storySection.classList.add("edition-story-section");
   const cueList = document.createElement("div");
   cueList.className = "cue-list";
   if (edition.story.cues.length === 0) {
@@ -5584,12 +7178,26 @@ function renderEdition(edition: Edition): void {
   cueActions.className = "section-actions";
   cueActions.append(cueInsertion(edition, edition.story.cues.length));
   storySection.append(cueList);
-  if (edition.reviewState === "reviewed") storySection.append(review);
+  if (edition.reviewState === "reviewed") storySection.append(editionReviewNote());
   storySection.append(cueActions);
   page.append(storySection);
 
   page.append(referenceSection);
   content.append(page);
+  updateReviewCopyControls();
+}
+
+function editionReviewNote(): HTMLElement {
+  return textElement("p", "This edition is marked as reviewed.", "review-note");
+}
+
+function editionMenuActions(edition: Edition): Parameters<typeof fluentDocumentMenu>[1] {
+  return [
+    { label: edition.reviewState === "reviewed" ? "Reviewed" : "Mark reviewed",
+      disabled: edition.reviewState === "reviewed" || !edition.story.cues.length || projectConflict || saving,
+      onClick: () => run(() => markReviewed(edition)) },
+    { label: "Remove edition", onClick: () => run(() => removeEdition(edition.id)) }
+  ];
 }
 
 function documentMenu(
@@ -5629,14 +7237,19 @@ function cueInsertion(edition: Edition, index: number): HTMLElement {
 
 function actionInsertion(edition: Edition, cue: Cue, index: number): HTMLElement {
   const line = document.createElement("div");
-  line.className = "document-insertion-line";
-  line.append(button("Add action", () => {
+  line.className = "document-insertion-line action-insertion-line";
+  line.append(button("", () => {
     const action: PlannedAction = { id: newId(), kind: "click", summary: "" };
     cue.actions.splice(index, 0, action);
     changed(edition, true);
     render();
     document.getElementById(`action-summary-${action.id}`)?.focus();
-  }, { className: "document-insert", iconName: "add", appearance: "transparent" }));
+  }, {
+    className: "document-insert",
+    ariaLabel: "Add action",
+    iconName: "add",
+    appearance: "transparent"
+  }));
   return line;
 }
 
@@ -5652,13 +7265,42 @@ function renderCue(edition: Edition, cue: Cue, index: number): HTMLElement {
   card.dataset.cueId = cue.id;
   const top = document.createElement("div");
   top.className = "cue-heading";
-  top.append(textElement("h3", `${index + 1}. Cue ${index + 1}`, "cue-title"));
-  top.append(documentMenu(card, `Cue ${index + 1} actions`, [
-    { label: `Select cue ${index + 1}`, onClick: () => selectCanvasItem(edition.id, cue.id) },
-    { label: "Move up", disabled: index === 0, onClick: () => moveCue(edition, index, -1) },
-    { label: "Move down", disabled: index === edition.story.cues.length - 1, onClick: () => moveCue(edition, index, 1) },
-    { label: "Remove cue", onClick: () => removeCue(edition, cue.id) }
-  ]));
+  const title = textElement("h3", "", "cue-title");
+  const selectCue = button(`Cue ${index + 1}`, () => selectCanvasItem(edition.id, cue.id), {
+    className: "button cue-title-select",
+    ariaLabel: `Select cue ${index + 1}`,
+    appearance: "transparent"
+  });
+  selectCue.id = `select-cue-${cue.id}`;
+  title.append(selectCue);
+  top.append(title);
+  const cueActions = document.createElement("div");
+  cueActions.className = "cue-heading-actions";
+  const moveUp = button("", () => moveCue(edition, index, -1), {
+    className: "button icon-button cue-action-button",
+    disabled: index === 0,
+    ariaLabel: `Move cue ${index + 1} up`,
+    iconName: "chevron-up",
+    appearance: "transparent"
+  });
+  moveUp.id = `move-cue-up-${cue.id}`;
+  const moveDown = button("", () => moveCue(edition, index, 1), {
+    className: "button icon-button cue-action-button",
+    disabled: index === edition.story.cues.length - 1,
+    ariaLabel: `Move cue ${index + 1} down`,
+    iconName: "chevron-down",
+    appearance: "transparent"
+  });
+  moveDown.id = `move-cue-down-${cue.id}`;
+  const remove = button("", () => removeCue(edition, cue.id), {
+    className: "button icon-button cue-action-button",
+    ariaLabel: `Remove cue ${index + 1}`,
+    iconName: "delete",
+    appearance: "transparent"
+  });
+  remove.id = `remove-cue-${cue.id}`;
+  cueActions.append(moveUp, moveDown, remove);
+  top.append(cueActions);
   card.append(top);
 
   const narration = inputField(cue.narration, (value) => {
@@ -5669,7 +7311,6 @@ function renderCue(edition: Edition, cue: Cue, index: number): HTMLElement {
   card.append(labelFor("Narration", narration));
 
   cue.actions.forEach((action, actionIndex) => {
-    if (actionIndex) card.append(actionInsertion(edition, cue, actionIndex));
     card.append(renderAction(edition, cue, action, actionIndex));
   });
   card.append(actionInsertion(edition, cue, cue.actions.length));
@@ -5684,7 +7325,8 @@ function renderAction(
 ): HTMLElement {
   const row = document.createElement("div");
   row.className = "action-row";
-  row.classList.toggle("has-action-target", Boolean(action.target));
+  row.dataset.actionId = action.id;
+  row.dataset.cueId = cue.id;
   const kind = selectField(
     actionKinds.map((value) => ({ value, label: value.charAt(0).toUpperCase() + value.slice(1) })),
     action.kind,
@@ -5700,14 +7342,13 @@ function renderAction(
   summary.id = `action-summary-${action.id}`;
   const target = inputField(action.target ?? "", (value) => {
     const normalized = value.trim();
-    row.classList.toggle("has-action-target", Boolean(normalized));
     if (normalized) {
       action.target = normalized;
     } else {
       delete action.target;
     }
     changed(edition, true);
-  }, { placeholder: "Optional target" });
+  }, { multiline: true, rows: 1, placeholder: "Optional target" });
   const fields = document.createElement("div");
   fields.className = "action-fields";
   fields.append(labelFor("Action type", kind), labelFor("Target", target), labelFor("Action summary", summary));
@@ -5718,14 +7359,133 @@ function renderAction(
     activeCanvas.editionId === edition.id &&
     activeCanvas.selectedActionId === action.id;
   row.classList.toggle("action-row-selected", selected);
-  const controls = documentMenu(row, `Action ${index + 1} actions`, [
-    { label: `Select action ${index + 1}`, onClick: () => selectCanvasItem(edition.id, cue.id, action.id) },
-    { label: "Move up", disabled: index === 0, onClick: () => moveAction(edition, cue, index, -1) },
-    { label: "Move down", disabled: index === cue.actions.length - 1, onClick: () => moveAction(edition, cue, index, 1) },
-    { label: "Remove action", onClick: () => removeAction(edition, cue, action.id) }
-  ]);
+  const controls = document.createElement("div");
+  controls.className = "action-row-controls";
+  const dragHandle = button("", () => {}, {
+    className: "button icon-button action-row-control action-drag-handle",
+    ariaLabel: `Drag action ${index + 1}`,
+    iconName: "move",
+    appearance: "transparent"
+  });
+  dragHandle.id = `drag-action-${action.id}`;
+  const dragControl = dragHandle.querySelector<HTMLButtonElement>("button") ?? dragHandle;
+  dragControl.draggable = true;
+  dragControl.setAttribute("draggable", "true");
+  dragHandle.addEventListener("dragstart", event => {
+    if (!event.dataTransfer) return;
+    clearActionDrag();
+    activeActionDrag = {
+      actionId: action.id,
+      cueId: cue.id,
+      sourceRow: row,
+      dropTarget: null,
+      dropAfter: false
+    };
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData(actionDragDataType, action.id);
+    row.classList.add("action-row-dragging");
+  });
+  dragHandle.addEventListener("dragend", clearActionDrag);
+  dragHandle.addEventListener("keydown", event => {
+    if (event.key === "Escape") clearActionDrag();
+  });
+  row.addEventListener("dragover", event => {
+    const drag = activeActionDrag;
+    if (!drag || drag.cueId !== cue.id || !event.dataTransfer ||
+        !Array.from(event.dataTransfer.types).includes(actionDragDataType)) {
+      return;
+    }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    if (drag.dropTarget && drag.dropTarget !== row) {
+      drag.dropTarget.classList.remove("action-drop-before", "action-drop-after");
+    }
+    drag.dropTarget = row;
+    drag.dropAfter = event.clientY >= row.getBoundingClientRect().top + row.getBoundingClientRect().height / 2;
+    row.classList.toggle("action-drop-before", !drag.dropAfter);
+    row.classList.toggle("action-drop-after", drag.dropAfter);
+  });
+  row.addEventListener("dragleave", event => {
+    if (row.contains(event.relatedTarget as Node | null)) return;
+    row.classList.remove("action-drop-before", "action-drop-after");
+    if (activeActionDrag?.dropTarget === row) activeActionDrag.dropTarget = null;
+  });
+  row.addEventListener("drop", event => {
+    const drag = activeActionDrag;
+    if (!drag || drag.cueId !== cue.id || drag.dropTarget !== row ||
+        event.dataTransfer?.getData(actionDragDataType) !== drag.actionId) {
+      if (drag?.cueId === cue.id) clearActionDrag();
+      return;
+    }
+    event.preventDefault();
+    const fromIndex = cue.actions.findIndex(item => item.id === drag.actionId);
+    const insertionIndex = index + Number(drag.dropAfter);
+    const toIndex = insertionIndex > fromIndex ? insertionIndex - 1 : insertionIndex;
+    clearActionDrag();
+    moveActionToIndex(edition, cue, fromIndex, toIndex);
+  });
+  const moveUp = button("", () => moveAction(edition, cue, index, -1), {
+    className: "button icon-button action-row-control",
+    disabled: index === 0,
+    ariaLabel: `Move action ${index + 1} up`,
+    iconName: "chevron-up",
+    appearance: "transparent"
+  });
+  moveUp.id = `move-action-up-${action.id}`;
+  const moveDown = button("", () => moveAction(edition, cue, index, 1), {
+    className: "button icon-button action-row-control",
+    disabled: index === cue.actions.length - 1,
+    ariaLabel: `Move action ${index + 1} down`,
+    iconName: "chevron-down",
+    appearance: "transparent"
+  });
+  moveDown.id = `move-action-down-${action.id}`;
+  const selectAction = button("", () => selectCanvasItem(edition.id, cue.id, action.id), {
+    className: "button icon-button action-row-control",
+    ariaLabel: `Select action ${index + 1}`,
+    iconName: "document",
+    appearance: "transparent"
+  });
+  selectAction.id = `select-action-${action.id}`;
+  const remove = button("", () => removeAction(edition, cue, action.id), {
+    className: "button icon-button action-row-control",
+    ariaLabel: `Remove action ${index + 1}`,
+    iconName: "delete",
+    appearance: "transparent"
+  });
+  remove.id = `remove-action-${action.id}`;
+  controls.append(dragHandle, moveUp, moveDown, selectAction, remove);
   row.append(fields, controls);
   return row;
+}
+
+const actionDragDataType = "application/x-demo-creator-action";
+let activeActionDrag: {
+  actionId: string;
+  cueId: string;
+  sourceRow: HTMLElement;
+  dropTarget: HTMLElement | null;
+  dropAfter: boolean;
+} | null = null;
+
+function clearActionDrag(): void {
+  if (!activeActionDrag) return;
+  activeActionDrag.sourceRow.classList.remove("action-row-dragging");
+  activeActionDrag.dropTarget?.classList.remove("action-drop-before", "action-drop-after");
+  activeActionDrag = null;
+}
+
+function moveActionToIndex(edition: Edition, cue: Cue, fromIndex: number, toIndex: number): void {
+  if (fromIndex < 0 || fromIndex >= cue.actions.length ||
+      toIndex < 0 || toIndex >= cue.actions.length || fromIndex === toIndex) {
+    return;
+  }
+  const [action] = cue.actions.splice(fromIndex, 1);
+  if (!action) return;
+  cue.actions.splice(toIndex, 0, action);
+  changed(edition, true);
+  render();
+  document.getElementById(`action-summary-${action.id}`)?.focus();
 }
 
 function moveCue(edition: Edition, index: number, offset: number): void {
@@ -5743,14 +7503,7 @@ function moveCue(edition: Edition, index: number, offset: number): void {
 
 function moveAction(edition: Edition, cue: Cue, index: number, offset: number): void {
   const next = index + offset;
-  if (next < 0 || next >= cue.actions.length) {
-    return;
-  }
-  [cue.actions[index], cue.actions[next]] = [cue.actions[next]!, cue.actions[index]!];
-  const movedActionId = cue.actions[next]!.id;
-  changed(edition, true);
-  render();
-  document.getElementById(`action-summary-${movedActionId}`)?.focus();
+  moveActionToIndex(edition, cue, index, next);
 }
 
 function removeCue(edition: Edition, cueId: string): void {
@@ -5830,18 +7583,20 @@ function finishEditionRemoval(editionId: string, defaultEditionId?: string): voi
 }
 
 async function markReviewed(edition: Edition): Promise<void> {
-  validateReviewedPlan(edition);
   if (!project) {
     return;
   }
-  const next = structuredClone(project);
-  const nextEdition = next.editions.find((item) => item.id === edition.id);
-  if (!nextEdition) {
-    throw new Error("This edition is no longer in the project.");
+  const currentEdition = findEdition(edition.id);
+  validateReviewedPlan(currentEdition);
+  if (currentEdition.reviewState === "reviewed") {
+    return;
   }
-  nextEdition.reviewState = "reviewed";
-  await saveProject(next);
-  setNotice("Edition marked as reviewed and saved.");
+  currentEdition.reviewState = "reviewed";
+  updateReviewBadge(true);
+  await saveProject();
+  if (project?.editions.includes(currentEdition) && currentEdition.reviewState === "reviewed") {
+    setNotice("Edition marked as reviewed and saved.");
+  }
 }
 
 async function handleWindowCloseRequest(): Promise<void> {
@@ -5850,7 +7605,7 @@ async function handleWindowCloseRequest(): Promise<void> {
   }
   closeRequestActive = true;
   try {
-    if (chatBusy || generating || imageMarkupOpen) {
+    if (chatBusy || welcomeRequestActive || welcomeStopping || generating || imageMarkupOpen) {
       setNotice("Wait for the current operation to finish before closing the window.", true);
       await window.demoCreator.resolveWindowClose(false);
       return;
@@ -5868,6 +7623,20 @@ async function handleWindowCloseRequest(): Promise<void> {
     await metadataSaveQueue;
     if (isDirty()) queueProjectEdit();
     await autosaveQueue;
+    if (!project) {
+      await welcomeChatLoadPromise.catch(() => undefined);
+      if (welcomeChatContextId) {
+        if (welcomeSaveTimer) {
+          clearTimeout(welcomeSaveTimer);
+          welcomeSaveTimer = null;
+        }
+        await welcomeSaveQueue;
+        if (!(await persistWelcomeChatState())) {
+          await window.demoCreator.resolveWindowClose(false);
+          return;
+        }
+      }
+    }
     if (metadataNeedsRetry && !(await persistChatState())) {
       await window.demoCreator.resolveWindowClose(false);
       return;
@@ -5904,6 +7673,7 @@ async function generateDraft(): Promise<void> {
   }
   const modelId = selectedModelId;
   const generation = ++chatRequestGeneration;
+  chatStream = null;
   let unsubscribeStream = (): void => {};
   chatFailure = null;
   const messageId = appendChatMessage("user", `Draft the story for “${edition.name}” from the project description.\n\nSent: project description only`, "pending", undefined, false);
@@ -5917,7 +7687,7 @@ async function generateDraft(): Promise<void> {
   setNotice("Generating a draft from the project description…");
   try {
     if (!messageId || !(await persistChatState())) throw new Error("The draft request was not sent because chat could not be saved. Retry saving chat, then try again.");
-    unsubscribeStream = beginChatStream([edition.id]);
+    unsubscribeStream = beginChatStream([edition.id], generation);
     const result = await window.demoCreator.generateDescriptionDraft(edition.id, modelId, version);
     if (generation !== chatRequestGeneration) return;
     if (
@@ -5942,9 +7712,12 @@ async function generateDraft(): Promise<void> {
     setNotice("Draft ready. Compare it with the current plan before you accept it.");
   } catch (error) {
     if (generation !== chatRequestGeneration) return;
+    markChatStreamIncomplete();
     const message = chatState?.messages.find(item => item.id === messageId);
     if (message) message.outcome = "failed";
-    const errorMessageId = appendChatMessage("assistant", error instanceof Error ? error.message : String(error), "failed");
+    const errorText = error instanceof Error ? error.message : String(error);
+    setNotice(errorText, true);
+    const errorMessageId = appendChatMessage("assistant", errorText, "failed");
     if (errorMessageId) chatFailure = { messageId: errorMessageId, requestId: "", retry: () => requestDraft(edition.id) };
   } finally {
     unsubscribeStream();
@@ -5973,6 +7746,7 @@ async function createProject(event: SubmitEvent): Promise<void> {
     return;
   }
   await withProjectTransition(async () => {
+    await flushWelcomeChatBeforeProjectSwitch();
     await flushChatMetadataBeforeProjectSwitch();
     const name = mustGet<HTMLInputElement>("#new-project-name").value.trim();
     const description = mustGet<HTMLTextAreaElement>("#new-project-description").value.trim();
@@ -5990,11 +7764,14 @@ async function createProject(event: SubmitEvent): Promise<void> {
     if (!result) {
       return;
     }
+    welcomeProposal = null;
     newProjectDialog.close();
     chatState = null;
     chatCandidate = null;
     chatUndoId = null;
     clearChatRequestDetails();
+    chatMessageInput.value = "";
+    composerValueBeforeInput = "";
     applySnapshot(result.snapshot, false, result.projectFilePath);
     view = { kind: "project" };
     await refreshRecentProjects();
@@ -6028,15 +7805,19 @@ async function openProjectWith(
     return;
   }
   await withProjectTransition(async () => {
+    await flushWelcomeChatBeforeProjectSwitch();
     await flushChatMetadataBeforeProjectSwitch();
     const result = await open();
     if (!result) {
       return;
     }
+    welcomeProposal = null;
     chatState = null;
     chatCandidate = null;
     chatUndoId = null;
     clearChatRequestDetails();
+    chatMessageInput.value = "";
+    composerValueBeforeInput = "";
     applySnapshot(result.snapshot, false, result.projectFilePath);
     await refreshRecentProjects();
     const recoveryNotice = await loadChatState();
@@ -6131,42 +7912,129 @@ async function reloadProject(): Promise<void> {
 }
 
 async function checkCopilot(): Promise<void> {
-  if (isWorkspaceBusy()) {
-    return;
-  }
-  checkingCopilot = true;
-  copilotReady = false;
-  modelChoices = [];
-  selectedModelId = "";
-  copilotStatusMessage = "Checking Copilot…";
-  copilotStatusIsError = false;
-  copilotStatus.textContent = copilotStatusMessage;
-  copilotStatus.classList.remove("settings-status-error");
-  renderContent();
-  renderChatPanel();
-  updateHeader();
-  try {
-    const result = await window.demoCreator.checkCopilot();
-    copilotReady = result.ready;
-    modelChoices = result.models.filter(model => model.id.toLowerCase() !== "auto");
-    if (!modelChoices.some((choice) => choice.id === selectedModelId)) {
-      selectedModelId = modelChoices[0]?.id ?? "";
-    }
-    copilotStatusMessage = result.message;
-    copilotStatusIsError = !result.ready;
-  } catch (error) {
+  return updateCopilotStatus(false);
+}
+
+async function retryCopilotCheck(): Promise<void> {
+  return updateCopilotStatus(true);
+}
+
+async function updateCopilotStatus(explicitRetry: boolean): Promise<void> {
+  const previousModelId = selectedModelId;
+  const previousReasoningEffort = selectedReasoningEffort;
+  const requestActive = chatRequestActive || generating || resourceEnriching;
+  const showSpinner = !requestActive &&
+    (explicitRetry || checkingCopilot || copilotStatusMessage === "Copilot has not been checked.");
+  if (showSpinner) {
+    checkingCopilot = true;
     copilotReady = false;
-    modelChoices = [];
-    selectedModelId = "";
-    copilotStatusMessage = `Copilot check failed: ${error instanceof Error ? error.message : String(error)}`;
-    copilotStatusIsError = true;
-  } finally {
-    checkingCopilot = false;
-    copilotStatus.textContent = copilotStatusMessage;
-    copilotStatus.classList.toggle("settings-status-error", copilotStatusIsError);
+    copilotStatusMessage = "Checking stored Copilot sign-in and available models.";
+    copilotStatusIsError = false;
+    renderCopilotConnectionCard();
     renderContent();
     renderChatPanel();
     updateHeader();
+  }
+  try {
+    const result = explicitRetry
+      ? await window.demoCreator.retryCopilotCheck()
+      : await window.demoCreator.checkCopilot();
+    copilotReady = result.ready;
+    modelChoices = result.models.filter(model => model.id.toLowerCase() !== "auto");
+    copilotAccountIdentity = result.account;
+    if (result.ready) {
+      selectedModelId = previousModelId;
+      selectedReasoningEffort = previousReasoningEffort;
+      if (!modelChoices.some((choice) => choice.id === selectedModelId)) {
+        selectedModelId = modelChoices[0]?.id ?? "";
+        selectedReasoningEffort = "";
+      }
+    }
+    copilotStatusMessage = result.message;
+    copilotStatusIsError = !result.ready;
+  } catch {
+    copilotReady = false;
+    modelChoices = [];
+    copilotAccountIdentity = undefined;
+    copilotStatusMessage = "Copilot could not verify sign-in and model availability. Retry the check.";
+    copilotStatusIsError = true;
+  } finally {
+    if (showSpinner) checkingCopilot = false;
+    renderCopilotConnectionCard();
+    renderContent();
+    renderChatPanel();
+    updateHeader();
+  }
+  if (copilotUsage.state === "unknown") {
+    void refreshCopilotUsage(true);
+  }
+}
+
+async function refreshCopilotUsage(refresh: boolean): Promise<void> {
+  const requestGeneration = ++copilotUsageRequestGeneration;
+  copilotUsageRefreshing = refresh;
+  copilotUsageRefreshError = "";
+  if (refresh) renderCopilotUsage();
+  try {
+    const snapshot = await window.demoCreator.getCopilotUsage(refresh);
+    if (requestGeneration !== copilotUsageRequestGeneration) return;
+    if (!isCurrentCopilotUsageSnapshot(snapshot)) {
+      copilotUsageRefreshError = "A newer Copilot usage result is available. Refresh to view it.";
+    } else {
+      copilotUsage = snapshot;
+      copilotUsageGeneration = snapshot.generation;
+      copilotUsageAccountEpoch = snapshot.accountEpoch;
+    }
+  } catch {
+    if (requestGeneration === copilotUsageRequestGeneration) {
+      copilotUsageRefreshError = "Copilot usage could not be loaded. Try again.";
+    }
+  } finally {
+    if (requestGeneration === copilotUsageRequestGeneration) {
+      copilotUsageRefreshing = false;
+      renderCopilotUsage();
+    }
+  }
+}
+
+function isCurrentCopilotUsageSnapshot(snapshot: CopilotUsageSnapshot): boolean {
+  if (!snapshot || typeof snapshot !== "object" || !Array.isArray(snapshot.buckets) ||
+      !Number.isSafeInteger(snapshot.generation) || snapshot.generation < 0 ||
+      !Number.isSafeInteger(snapshot.accountEpoch) ||
+      snapshot.accountEpoch < 0 ||
+      !["unknown", "checking", "available", "stale", "unavailable"].includes(snapshot.state) ||
+      !["account-quota", "cache", "none"].includes(snapshot.source)) {
+    return false;
+  }
+  if (snapshot.accountEpoch < copilotUsageAccountEpoch) return false;
+  return snapshot.accountEpoch > copilotUsageAccountEpoch ||
+    snapshot.generation >= copilotUsageGeneration;
+}
+
+function openCopilotUsage(): void {
+  if (!copilotUsagePopover.hidden) {
+    closeCopilotUsage();
+    return;
+  }
+  copilotUsagePopover.hidden = false;
+  copilotUsageButton.setAttribute("aria-expanded", "true");
+  copilotUsageCloseButton.focus();
+  renderCopilotUsage();
+  if (copilotUsage.checkedAt && Date.now() - Date.parse(copilotUsage.checkedAt) > 60_000) {
+    void refreshCopilotUsage(true);
+  }
+}
+
+function closeCopilotUsage(): void {
+  copilotUsagePopover.hidden = true;
+  copilotUsageButton.setAttribute("aria-expanded", "false");
+  copilotUsageButton.focus();
+}
+
+function handleCopilotUsageKeydown(event: KeyboardEvent): void {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeCopilotUsage();
   }
 }
 
@@ -6188,11 +8056,20 @@ root.addEventListener("click", (event) => {
 mustGet<HTMLButtonElement>("#open-project-button").addEventListener("click", () => run(openProject));
 mustGet<HTMLButtonElement>("#reload-project-button").addEventListener("click", () => run(reloadProject));
 mustGet<HTMLButtonElement>("#retry-project-save").addEventListener("click", () => run(async () => { await saveProject(); render(); }));
-checkCopilotButton.addEventListener("click", () => run(checkCopilot));
+checkCopilotButton.addEventListener("click", () => run(retryCopilotCheck));
+copilotUsageButton.addEventListener("click", openCopilotUsage);
+copilotUsageCloseButton.addEventListener("click", closeCopilotUsage);
+copilotUsageRefreshButton.addEventListener("click", () => {
+  void refreshCopilotUsage(true);
+});
+copilotUsagePopover.addEventListener("keydown", handleCopilotUsageKeydown);
 mustGet<HTMLButtonElement>("#chat-connection-status").addEventListener("click", () => {
   openSettings();
 });
-settingsCategory.addEventListener("click", selectCopilotSettings);
+settingsCategory.addEventListener("click", () => {
+  selectCopilotSettings();
+  void run(checkCopilot);
+});
 const selectVideoSettings = () => {
   if (blockProjectTransitionForSettings()) return;
   selectCopilotSettings();
@@ -6211,6 +8088,7 @@ settingsCategory.addEventListener("keydown", (event) => {
   if (event.key === "Enter" || event.key === " ") {
     event.preventDefault();
     selectCopilotSettings();
+    void run(checkCopilot);
   }
 });
 settingsSearchInput.addEventListener("input", () => {
@@ -6273,14 +8151,22 @@ mustGet<HTMLButtonElement>("#generate-description-draft").addEventListener("clic
 const chatForm = mustGet<HTMLFormElement>("#chat-form");
 chatForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  run(sendChatRequest);
+  run(project ? sendChatRequest : sendWelcomeChatMessage);
 });
 chatMessageInput.addEventListener("input", (event) => {
   const previous = composerValueBeforeInput;
   const next = chatMessageInput.value;
   updateMentionRanges(previous, next);
+  markComposerDraftChange(previous, next);
   composerValueBeforeInput = next;
+  recordComposerSelection();
   resizeChatComposer();
+  if (!project) {
+    welcomeChatState.draft = next;
+    scheduleWelcomeChatSave();
+    renderChatPanel();
+    return;
+  }
   renderChatPanel();
   const inputEvent = event as InputEvent;
   const cursor = chatMessageInput.selectionStart;
@@ -6294,22 +8180,124 @@ chatMessageInput.addEventListener("input", (event) => {
     }
   }
 });
-let chatImeComposing = false;
+chatMessageInput.addEventListener("select", recordComposerSelection);
+document.addEventListener("selectionchange", () => {
+  if (document.activeElement === chatMessageInput) recordComposerSelection();
+});
 chatMessageInput.addEventListener("compositionstart", () => {
   chatImeComposing = true;
 });
 chatMessageInput.addEventListener("compositionend", () => {
   chatImeComposing = false;
 });
-chatMessageInput.addEventListener("keydown", (event) => {
+localVoiceController = new LocalVoiceController(
+  window.demoCreator,
+  new BrowserVoiceCaptureProvider(),
+  voiceComposerPort,
+  () => renderChatPanel()
+);
+let voiceSetupAttemptPending = false;
+let pendingVoiceGestureSnapshot: VoiceComposerSnapshot | null = null;
+const rememberVoiceGestureSnapshot = () => {
+  pendingVoiceGestureSnapshot = voiceComposerPort.snapshot();
+};
+chatMicrophone.addEventListener("pointerdown", rememberVoiceGestureSnapshot);
+chatMicrophone.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" || event.key === " ") rememberVoiceGestureSnapshot();
+});
+chatMicrophone.addEventListener("click", (event) => {
+  if (!event.isTrusted || !localVoiceController) return;
+  const gestureSnapshot = pendingVoiceGestureSnapshot;
+  pendingVoiceGestureSnapshot = null;
+  void run(async () => {
+    if (!localVoiceController) return;
+    if (localVoiceController.state.phase === "recording") {
+      const stopping = localVoiceController.stop();
+      renderChatPanel();
+      await stopping;
+      renderChatPanel();
+      return;
+    }
+    if (localVoiceController.state.phase === "review") {
+      setNotice("Insert or discard the current transcript before starting another recording.", true);
+      return;
+    }
+    if (voiceSetupAttemptPending) return;
+    if (chatRequestActive || chatBusy) {
+      setNotice("Wait for the current chat operation before starting dictation.", true);
+      return;
+    }
+
+    voiceSetupAttemptPending = true;
+    renderChatPanel();
+    try {
+      const status = await window.demoCreator.getLocalVoiceSetupStatus();
+      renderVoiceSetupStatus(status, voiceSettingsElements);
+      if (!status.ready || !status.executionEnabled) {
+        openSettings(null, false);
+        localVoiceSettingsTitle.focus();
+        return;
+      }
+      const snapshot = gestureSnapshot ?? voiceComposerPort.snapshot();
+      if (
+        snapshot.composing ||
+        !snapshot.projectId ||
+        snapshot.editionIds.length === 0
+      ) {
+        setNotice("Open a project and select a target edition before using voice input.", true);
+        return;
+      }
+      const starting = localVoiceController.start(snapshot);
+      renderChatPanel();
+      await starting;
+    } catch (error) {
+      renderVoiceSetupLoadError(voiceSettingsElements);
+      setNotice(error instanceof Error ? error.message : "Local voice setup could not be checked.", true);
+    } finally {
+      voiceSetupAttemptPending = false;
+      renderChatPanel();
+    }
+  });
+});
+chatVoiceCancelButton.addEventListener("click", () => {
+  if (!localVoiceController) return;
+  void run(async () => {
+    const cleanupRetry = localVoiceController?.state.error === "cleanup-failed";
+    const cancellation = cleanupRetry
+      ? localVoiceController.retryCleanup()
+      : localVoiceController.cancel();
+    renderChatPanel();
+    if (cleanupRetry) {
+      const cleaned = await cancellation;
+      if (!cleaned) setNotice("Voice cleanup is still not confirmed. Voice input remains blocked.", true);
+    } else {
+      await cancellation;
+    }
+    renderChatPanel();
+  });
+});
+chatVoiceInsertButton.addEventListener("click", () => {
+  if (!localVoiceController?.insertTranscript()) {
+    setNotice("Transcript not inserted. Check the current selection and composer length, then try again.", true);
+  }
+  renderChatPanel();
+});
+chatVoiceDiscardButton.addEventListener("click", () => {
+  localVoiceController?.discardReview();
+  renderChatPanel();
+});
+function handleChatMessageKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || chatImeComposing || event.keyCode === 229) {
+    return;
+  }
+  if (handleChatMentionKeydown(event)) {
+    return;
+  }
   if (event.key !== "Enter") {
     return;
   }
   if (event.repeat) {
     event.preventDefault();
-    return;
-  }
-  if (event.isComposing || chatImeComposing || event.keyCode === 229) {
     return;
   }
   if (event.ctrlKey) {
@@ -6324,8 +8312,9 @@ chatMessageInput.addEventListener("keydown", (event) => {
     return;
   }
   event.preventDefault();
-  run(sendChatRequest);
-});
+  run(project ? sendChatRequest : sendWelcomeChatMessage);
+}
+chatMessageInput.addEventListener("keydown", handleChatMessageKeydown);
 chatEditionSelect.addEventListener("change", () => {
   chatSelectedEditionId = chatEditionSelect.value;
   if (chatState) {
@@ -6441,6 +8430,15 @@ configurePanelSplitter(projectsSplitter, "projects");
 configurePanelSplitter(chatSplitter, "chat");
 window.addEventListener("resize", syncPanelLayout);
 window.demoCreator.onProjectAutosaveState(receiveAutosaveState);
+window.demoCreator.onSdkCanvasNavigation(receiveSdkCanvasNavigation);
+window.demoCreator.onSdkCanvasStatus(receiveSdkCanvasStatus);
+window.demoCreator.onSdkSessionEvent(receiveSdkSessionEvent);
+window.demoCreator.onWelcomeChatRequestStarted((request: WelcomeChatRequestStarted) => {
+  const active = activeWelcomeRequest;
+  if (!active || active.contextId !== request.contextId) return;
+  active.requestId = request.requestId;
+  if (welcomeStopping) cancelActiveWelcomeRequest();
+});
 window.addEventListener("blur", () => {
   if (project && isDirty() && !isWorkspaceBusy()) void flushProjectEdits().catch(() => updateHeader());
 });
@@ -6456,6 +8454,14 @@ document.addEventListener("keydown", event => {
   }
 });
 retryChatStateButton.addEventListener("click", () => run(async () => {
+  if (!project) {
+    if (await persistWelcomeChatState()) {
+      setChatStateMessage("Welcome Chat saved.");
+      setNotice("Welcome Chat saved.");
+      renderChatPanel();
+    }
+    return;
+  }
   if (await persistChatState()) {
     setChatStateMessage("Chat and canvas state saved.");
     setNotice("Chat and canvas state saved.");
@@ -6475,6 +8481,41 @@ void window.demoCreator.getWindowState()
   .then(({ maximized }) => updateWindowMaximized(maximized))
   .catch((error: unknown) => setNotice(error instanceof Error ? error.message : String(error), true));
 
+welcomeChatLoadPromise = loadWelcomeChatState();
+void welcomeChatLoadPromise.catch((error: unknown) => {
+  setNotice(error instanceof Error ? error.message : String(error), true);
+});
 render();
 void refreshRecentProjects();
 void run(checkCopilot);
+
+function imageCapabilityDescription(model?: ModelChoice): string[] {
+  if (!model) return [];
+  const vision = model.vision;
+  const support = vision?.support === "supported" ? "Supported"
+    : vision?.support === "unsupported" ? "Not supported"
+    : vision?.support === "malformed" ? "Invalid Copilot metadata"
+    : "Not reported";
+  if (!vision) {
+    return [
+      `Vision support: ${support}.`,
+      "Image media types: Not reported.",
+      "Image count limit: Not reported.",
+      "Image size limit: Not reported."
+    ];
+  }
+  return [
+    `Vision support: ${support}.`,
+    ...(vision.limitsMalformed
+      ? ["Image limits: Invalid Copilot metadata."]
+      : [
+          `Image media types: ${vision.mediaTypes === undefined
+            ? "Not reported"
+            : vision.mediaTypes.length ? vision.mediaTypes.join(", ") : "None (reported)"}.`,
+          `Image count limit: ${vision.maxImages === undefined ? "Not reported" : vision.maxImages}.`,
+          `Image size limit: ${vision.maxPromptImageSize === undefined
+            ? "Not reported"
+            : `${vision.maxPromptImageSize} (unit unknown)`}.`
+        ])
+  ];
+}

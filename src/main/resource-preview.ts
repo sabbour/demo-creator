@@ -4,7 +4,7 @@ import type { ProjectStore } from "./project-store.js";
 import type { VideoToolsStore } from "./video-tools-store.js";
 import { assertMediaFile, renderSafeSvg } from "./safe-media.js";
 import { readRetainedFile } from "./retained-resource-files.js";
-import { inspectVideoTools, parseVideoMetadata, runVideoProcess, videoLimits, type VideoRunner } from "./video-context.js";
+import { parseVideoMetadata, runVideoProcess, videoLimits, type VideoRunner } from "./video-context.js";
 import { readAnnotatedImage } from "./image-annotations.js";
 import { rasterDimensions } from "./raster-image.js";
 
@@ -60,25 +60,33 @@ export class ResourcePreviewService {
         const source = await readRetainedFile(context.filePath, reference.uri, videoLimits.sourceBytes);
         await assertMediaFile(source.filePath, "walkthroughVideo");
         const tools = await this.tools.requireReady();
-        await inspectVideoTools(tools.directory, false, check, tools.manifest);
-        const options = { timeoutMs: videoLimits.subprocessMs, maxBytes: 1024 * 1024, checkCancelled: check };
-        const metadata = await this.run(path.join(tools.directory, "ffprobe.exe"), [
-          "-v", "error", "-protocol_whitelist", "file,pipe", "-show_format", "-show_streams", "-of", "json", source.filePath
-        ], options);
-        parseVideoMetadata(metadata);
-        const bytes = await this.run(path.join(tools.directory, "ffmpeg.exe"), [
-          "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "1", "-filter_threads", "1",
-          "-max_alloc", "67108864", "-protocol_whitelist", "file,pipe", "-i", source.filePath,
-          "-map", "0:v:0", "-an", "-frames:v", "1", "-vf", "scale=640:360:force_original_aspect_ratio=decrease",
-          "-c:v", "png", "-f", "image2pipe", "pipe:1"
-        ], options);
-        if (!bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) throw new Error("The video poster is not a valid PNG.");
-        const current = await readRetainedFile(context.filePath, reference.uri, videoLimits.sourceBytes);
-        if (current.sha256 !== source.sha256) throw new Error("The video changed while its poster was created.");
-        result.mode = "video-poster"; result.mimeType = "image/png";
-        result.dataUrl = `data:image/png;base64,${bytes.toString("base64")}`;
-        result.sourceSha256 = source.sha256;
-        result.notice = "Local first-frame poster only. This is not a video analysis.";
+        try {
+          await tools.guard.check();
+          const options = { timeoutMs: videoLimits.subprocessMs, maxBytes: 1024 * 1024, checkCancelled: check };
+          const metadata = await this.run(path.join(tools.directory, "ffprobe.exe"), [
+            "-v", "error", "-protocol_whitelist", "file,pipe", "-show_format", "-show_streams", "-of", "json", source.filePath
+          ], options);
+          await tools.guard.check();
+          parseVideoMetadata(metadata);
+          const bytes = await this.run(path.join(tools.directory, "ffmpeg.exe"), [
+            "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "1", "-filter_threads", "1",
+            "-max_alloc", "67108864", "-protocol_whitelist", "file,pipe", "-i", source.filePath,
+            "-map", "0:v:0", "-an", "-frames:v", "1", "-vf", "scale=640:360:force_original_aspect_ratio=decrease",
+            "-c:v", "png", "-f", "image2pipe", "pipe:1"
+          ], options);
+          await tools.guard.check();
+          if (!bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
+            throw new Error("The video poster is not a valid PNG.");
+          }
+          const current = await readRetainedFile(context.filePath, reference.uri, videoLimits.sourceBytes);
+          if (current.sha256 !== source.sha256) throw new Error("The video changed while its poster was created.");
+          result.mode = "video-poster"; result.mimeType = "image/png";
+          result.dataUrl = `data:image/png;base64,${bytes.toString("base64")}`;
+          result.sourceSha256 = source.sha256;
+          result.notice = "Local first-frame poster only. This is not a video analysis.";
+        } finally {
+          await tools.guard.close();
+        }
       } else if (reference.preview?.thumbnail) {
         const thumbnail = reference.preview.thumbnail;
         const retained = await readRetainedFile(context.filePath, thumbnail.uri, 8 * 1024 * 1024);

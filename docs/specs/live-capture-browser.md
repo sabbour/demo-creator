@@ -116,7 +116,7 @@ never give control back.
 | `agent` | A bound, executable driver owns the existing task. Manual native input is blocked. **Take over** enters `taking-over`. |
 | `taking-over` | Main immediately closes agent dispatch, advances the control epoch, and invalidates queued actions and old observations. It waits for the driver to acknowledge that in-flight actions can no longer affect the browser. Only then may main enable manual native input, acknowledge `manual`, and let the renderer focus the page. |
 | `manual` | The author controls the visible page. No agent browser action is admitted. **Give control back** enters `returning` only while the same task, session, and owner binding remain valid. |
-| `returning` | Main advances the control epoch, blocks manual input, and awaits its native acknowledgement. It obtains a fresh observation of the current visible page, checks the binding again, and asks the same driver to reevaluate the remaining task. Only a successful reevaluation permits `agent` with that fresh observation and epoch; no pre-takeover action or observation is replayed. |
+| `returning` | Main advances the control epoch and keeps agent dispatch blocked. Explicit **Give control back** authorizes main to call `releaseFocus()` on the same captured, owned host before `setManualInput(false)`; the author need not move physical focus away first. Main then verifies the closed manual gate and focus/mouse capture outside the gated subtree before obtaining a fresh observation of the current visible page. It checks the binding again and asks the same driver to reevaluate the remaining task. Only `ready` permits `agent` dispatch with that fresh observation and epoch; no pre-takeover action or observation is replayed. |
 | `stopped` | No browser action or manual input is admitted. Cancel, task end, owner/session change, failure, or an uncertain handoff closes the host. A deliberate new open/task is required; the old task cannot be resumed. |
 
 Main checks the browser's trusted window, canonical project-file identity,
@@ -169,13 +169,22 @@ or private from other local processes. Stop/drain before takeover and a fresh
 current-view observation on return remain required; disconnecting is not a
 stop barrier. Disabled-page-script compatibility still needs proof without
 policy relaxation. All related acceptance criteria remain Planned.
-The [native input-gate correction](../architecture/decisions/0014-authenticated-reference-capture.md#native-input-gate-correction--proposed)
-is Proposed on 2026-11-06 and **blocked for implementation**: no supported
-queued-input fence is established from the checked sources. A disabled ancestor
-alone is not a complete fix. The accepted handoff guarantees remain unchanged;
-return/agent readiness remains blocked until the acknowledgement prerequisite
-is resolved and proved. No complete-fix handoff, predicate bypass, or retry is
-approved.
+The [native input-gate correction](../architecture/decisions/0014-authenticated-reference-capture.md#native-input-gate-correction--accepted)
+is **Accepted on 2026-11-06** for this screenshot-only fixture only, after
+explicit author approval. Main closes a physical input gate on the owned host
+window and checks it before acknowledgement. Return follows the authorized
+release-before-gate ordering above and the checks in ADR 0014. A false result
+or exception from `releaseFocus()`, uncertain checks, or persistent focus/mouse
+capture in a foreign child of the gated subtree follows the existing
+`stopped`/cleanup path without fresh observation or dispatch. Input that is
+already queued or dispatched can still act, and no purge is claimed; the
+residual result is a slightly out-of-date local `unreviewed` capture with
+`maySend: false`. Failed
+or uncertain gate checks enter `stopped`. The other handoff guarantees are
+unchanged. Input actions, a production driver, and live sites need separate
+review. Implementation and proof remain Planned. Offline fakes cannot prove
+native focus/capture behavior. Native proof remains unknown and needs separate
+authorization.
 
 ### Captures
 
@@ -254,7 +263,8 @@ approved.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | M1d takeover admits manual input only after safe acknowledgement (CAP-9/CAP-10). | With the labelled synthetic driver, hold an in-flight local capture and queue another. Request takeover. Assert no new dispatch, no manual input before quiescence, and no late result, follow-up, or old-epoch action after acknowledgement. Inject timeout, cancellation, and native input-gate failure. | Planned |
-| M1d return uses the current visible page and the same valid task (CAP-9). | Manually scroll a synthetic page, then choose **Give control back**. Verify input is fenced before a fresh viewport capture and local reevaluation; reject the old observation/queue. Cover project/version/request/session changes, task completion, duplicate transitions, no-driver mode, and no automatic return on focus or overlay changes. | Planned |
+| M1d return uses the current visible page and the same valid task (CAP-9). | Manually scroll a synthetic page, then choose **Give control back**. Verify host focus release precedes gate closure, with closed-gate and outside-subtree focus/capture checks before a fresh viewport capture and local reevaluation. Require `ready` before dispatch; reject the old observation/queue. Cover project/version/request/session changes, task completion, duplicate transitions, no-driver mode, and no automatic return on focus or overlay changes. | Planned |
+| M1d return ordering and failures remain closed (CAP-9, offline fixture). | With host/driver/task fakes, assert `releaseFocus()` → `setManualInput(false)` and closed-gate/outside-subtree checks → fresh current-viewport observation → reevaluation `ready` → resume. Inject false/throw release, uncertain focus/capture or persistent foreign-child focus/capture in the gated subtree, gate failure, timeout, and stale owner/epoch/binding/overlay changes. Assert no later observation or dispatch after failure and preserve existing rejection/invalidation/cleanup rules, including no late resume. These checks do not prove native input behavior. | Planned |
 | After one sign-in with MFA, a new app session opens the Azure portal without signing in again until the session expires. | Manual check with a test account. | Planned |
 | The controller reads DOM and computed styles inside a cross-origin, out-of-process portal iframe. | Integration test against a recorded portal page with an out-of-process iframe. | Planned |
 | A headed capture never produces a blank or stale screenshot because the window was in the background. | Test that moves another window over the capture window during capture. | Planned |

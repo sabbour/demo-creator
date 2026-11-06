@@ -12,12 +12,23 @@ import { registerResourcePreviewIpc } from "./resource-preview-ipc.js";
 import { configureAuthorVideoTools } from "./video-context.js";
 import { VideoToolsStore } from "./video-tools-store.js";
 import { registerVideoToolsIpc } from "./video-tools-ipc.js";
+import { LocalVoiceService } from "./voice-service.js";
+import { WhisperProcessAdapter } from "./voice-process-adapter.js";
+import { registerLocalVoiceIpc } from "./voice-ipc.js";
+import { getLocalVoiceSetupStatus } from "./voice-runtime-manifest.js";
+import { registerReviewScriptClipboardHandler } from "./review-script-clipboard.js";
 import { resourceTransferInputs, windowsCopiedFiles } from "./resource-transfer.js";
 import type { ResourceIntakeInput } from "./resource-intake.js";
 import { ChatMetadataStore } from "./chat-metadata-store.js";
 import { registerChatBatchIpcHandlers } from "./chat-ipc.js";
 import { ChatService } from "./chat-service.js";
 import { chatStreamChannel } from "../shared/chat-stream.js";
+import {
+  sdkCanvasNavigationAckChannel,
+  sdkCanvasStatusChannel,
+  sdkSessionEventChannel
+} from "../shared/sdk-canvas.js";
+import { SdkCanvasNavigationBroker } from "./sdk-canvas-navigation.js";
 import { registerExternalLinks } from "./external-links.js";
 import { acceptCandidate, type DraftComparison } from "../shared/drafts.js";
 import type { Story } from "../shared/model.js";
@@ -28,7 +39,13 @@ import { flushAutosaveBeforeClose, registerProjectAutosaveIpc } from "./project-
 import { autosaveIpcChannels } from "../shared/autosave.js";
 import { ProjectLifecycleStore } from "./project-lifecycle-store.js";
 import { ProjectSettingsStore } from "./project-settings-store.js";
-import { registerProjectLifecycleIpcHandlers } from "./project-lifecycle-ipc.js";
+import {
+  createProjectWithLifecycle,
+  registerProjectLifecycleIpcHandlers,
+  type ProjectLifecycleIpcOptions
+} from "./project-lifecycle-ipc.js";
+import { WelcomeChatStore } from "./welcome-chat-store.js";
+import { registerWelcomeChatIpcHandlers } from "./welcome-chat-ipc.js";
 import { projectIpcChannels } from "../shared/project-ipc.js";
 import { RecentProjectsStore } from "./recent-projects-store.js";
 import { isTrustedAppWindow } from "./trusted-app-window.js";
@@ -236,18 +253,102 @@ const chatMetadata = new ChatMetadataStore(app.getPath("userData"), async (sourc
   }
   await rename(source, destination);
 });
+const welcomeChatStore = new WelcomeChatStore(app.getPath("userData"));
 let mainWindow: BrowserWindow | null = null;
+const voiceOwnerIds = new WeakMap<BrowserWindow, string>();
+function voiceOwnerForWindow(window: BrowserWindow): string {
+  let owner = voiceOwnerIds.get(window);
+  if (!owner) {
+    owner = randomUUID();
+    voiceOwnerIds.set(window, owner);
+  }
+  return owner;
+}
+const localVoiceService = new LocalVoiceService({
+  adapter: new WhisperProcessAdapter(null, null),
+  isTargetCurrent: (owner, projectId, editionIds) => {
+    if (!mainWindow || mainWindow.isDestroyed() || voiceOwnerForWindow(mainWindow) !== owner) {
+      return false;
+    }
+    try {
+      const { project } = projectStore.getOpenProjectContext();
+      return project.id === projectId &&
+        editionIds.length > 0 &&
+        new Set(editionIds).size === editionIds.length &&
+        editionIds.every((editionId) =>
+          project.editions.filter((edition) => edition.id === editionId).length === 1);
+    } catch {
+      return false;
+    }
+  },
+  getTargetGeneration: (owner, projectId, editionIds) => {
+    if (!mainWindow || mainWindow.isDestroyed() || voiceOwnerForWindow(mainWindow) !== owner) {
+      return null;
+    }
+    try {
+      const context = projectStore.getOpenProjectContext();
+      if (context.project.id !== projectId || editionIds.some((editionId) =>
+        !context.project.editions.some((edition) => edition.id === editionId))) {
+        return null;
+      }
+      return `${context.project.id}:${context.version}`;
+    } catch {
+      return null;
+    }
+  }
+});
 let closing = false;
 let closeRequested = false;
 let allowCloseOnce = false;
 let quitRequested = false;
 let shutdownFlushing = false;
+const sdkCanvasNavigationBroker = new SdkCanvasNavigationBroker();
+
+copilot.setSdkCanvasListeners({
+  navigation: (navigation, signal) => {
+    const window = mainWindow;
+    if (!window || window.isDestroyed() || window.webContents.isDestroyed()) {
+      throw new Error("The Demo Creator window is not available for SDK canvas navigation.");
+    }
+    return sdkCanvasNavigationBroker.navigate(window.webContents, navigation, signal);
+  },
+  status: (status) => {
+    if (mainWindow && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(sdkCanvasStatusChannel, status);
+    }
+  },
+  event: (fact) => {
+    if (mainWindow && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(sdkSessionEventChannel, fact);
+    }
+  }
+});
+
+projectStore.onDidChange((change) => {
+  if (change.kind === "saved" || change.kind === "opened" || change.kind === "closed") {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      void localVoiceService.cancelOwner(voiceOwnerForWindow(mainWindow));
+    }
+    void copilot.retireCanvasOwner().catch((error: unknown) =>
+      console.error("SDK canvas owner cleanup after project change failed:", error)
+    );
+  }
+});
+
+registerLocalVoiceIpc({
+  ipcMain,
+  requireTrustedWindow: requireTrustedAppWindow,
+  ownerForWindow: voiceOwnerForWindow,
+  service: localVoiceService,
+  getSetupStatus: getLocalVoiceSetupStatus
+});
 
 registerProjectAutosaveIpc(ipcMain, autosave, requireTrustedAppWindow, (state) => {
   if (mainWindow && !mainWindow.webContents.isDestroyed()) {
     mainWindow.webContents.send(autosaveIpcChannels.changed, state);
   }
 });
+registerReviewScriptClipboardHandler(ipcMain, requireTrustedAppWindow, clipboard);
 
 async function beforeGuardedProjectWrite(): Promise<void> {
   await autosave.flush();
@@ -428,17 +529,34 @@ function createWindow(): void {
       webSecurity: true
     }
   });
+  if (mainWindow && mainWindow !== window) {
+    sdkCanvasNavigationBroker.cancelWindow(mainWindow.webContents);
+  }
   mainWindow = window;
+  const voiceOwner = voiceOwnerForWindow(window);
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-  window.webContents.on("will-navigate", (event) => event.preventDefault());
+  window.webContents.on("will-navigate", (event) => {
+    event.preventDefault();
+    void localVoiceService.cancelOwner(voiceOwner);
+  });
+  window.webContents.on("render-process-gone", () => {
+    void localVoiceService.cancelOwner(voiceOwner);
+  });
   window.once("ready-to-show", () => {
     window.show();
     publishWindowState(window);
+  });
+  window.on("hide", () => {
+    void localVoiceService.cancelOwner(voiceOwner);
+  });
+  window.on("minimize", () => {
+    void localVoiceService.cancelOwner(voiceOwner);
   });
   window.on("maximize", () => publishWindowState(window));
   window.on("unmaximize", () => publishWindowState(window));
   window.on("restore", () => publishWindowState(window));
   window.on("close", (event) => {
+    void localVoiceService.cancelOwner(voiceOwner);
     if (
       allowCloseOnce ||
       window.webContents.isDestroyed() ||
@@ -454,11 +572,22 @@ function createWindow(): void {
     }
   });
   window.on("closed", () => {
+    void localVoiceService.releaseOwner(voiceOwner).then((released) => {
+      if (!released) {
+        console.error("Local voice cleanup was not confirmed after the window closed.");
+      }
+    }).catch((error: unknown) =>
+      console.error("Local voice cleanup after window close failed:", error)
+    );
+    sdkCanvasNavigationBroker.cancelWindow(window.webContents);
     closeRequested = false;
     allowCloseOnce = false;
     chat.clearTransient();
     resources.clear();
     annotations.clear();
+    void copilot.retireCanvasOwner().catch((error: unknown) =>
+      console.error("SDK canvas owner cleanup after window close failed:", error)
+    );
     if (mainWindow === window) {
       mainWindow = null;
     }
@@ -629,6 +758,9 @@ ipcMain.handle("window:close-response", async (event, allowClose: unknown) => {
     return;
   }
   if (allowClose) {
+    if (!await localVoiceService.cancelOwner(voiceOwnerForWindow(window))) {
+      throw new Error("Local voice cleanup could not be confirmed. Keep the application open and try again.");
+    }
     if (!await flushForClose(window)) {
       closeRequested = false;
       quitRequested = false;
@@ -648,7 +780,7 @@ ipcMain.handle("window:close-response", async (event, allowClose: unknown) => {
   quitRequested = false;
 });
 
-registerProjectLifecycleIpcHandlers({
+const projectLifecycleIpcOptions: ProjectLifecycleIpcOptions = {
   ipcMain,
   projectStore,
   recentProjects,
@@ -682,6 +814,17 @@ registerProjectLifecycleIpcHandlers({
       smokeCreatedProjectFilePath = projectStore.getOpenProjectContext().filePath;
     }
   }
+};
+registerProjectLifecycleIpcHandlers(projectLifecycleIpcOptions);
+registerWelcomeChatIpcHandlers({
+  ipcMain,
+  store: welcomeChatStore,
+  copilot,
+  projectStore,
+  isProjectBusy: projectOperationBusy,
+  requireTrustedWindow: (event) => requireTrustedAppWindow(event),
+  createProject: (event, project, attempt) =>
+    createProjectWithLifecycle(projectLifecycleIpcOptions, event, project, attempt)
 });
 
 ipcMain.handle("project:open", async () => {
@@ -886,9 +1029,22 @@ ipcMain.handle("reference:open", async (_event, referenceId: unknown) => {
 
 registerExternalLinks(ipcMain, requireTrustedAppWindow, (url) => shell.openExternal(url));
 
-ipcMain.handle("copilot:check", async () => {
-  if (projectOperationBusy()) throw new Error("Wait for the current project operation to finish.");
+ipcMain.handle("copilot:check", async (event) => {
+  requireTrustedAppWindow(event);
   return copilot.check();
+});
+
+ipcMain.handle("copilot:check-retry", async (event) => {
+  requireTrustedAppWindow(event);
+  return copilot.retryCheck();
+});
+
+ipcMain.handle("copilot:usage", async (event, refresh: unknown) => {
+  requireTrustedAppWindow(event);
+  if (typeof refresh !== "boolean") {
+    throw new Error("The Copilot usage refresh option must be true or false.");
+  }
+  return copilot.getUsage(refresh);
 });
 
 ipcMain.handle("copilot:generate", async (_event, modelId: unknown) => {
@@ -949,6 +1105,51 @@ ipcMain.handle(
   async (event, requestId: unknown, projectVersion: unknown, action: unknown) => {
     requireTrustedAppWindow(event);
     return chat.authorizeA2UIAction(requestId, projectVersion, action);
+  }
+);
+
+ipcMain.handle(
+  "chat:sdk-canvas-open",
+  async (event, requestId: unknown, projectVersion: unknown, instanceId: unknown) => {
+    requireTrustedAppWindow(event);
+    const request = requiredString(requestId, "Chat request ID");
+    const version = requiredString(projectVersion, "Project version");
+    const instance = requiredString(instanceId, "Canvas instance ID");
+    const authorization = await chat.authorizeA2UIAction(request, version, "openCurrentEditor");
+    await copilot.openEditionCanvas(request, version, instance);
+    if (authorization.projectId !== projectStore.getOpenProjectContext().project.id) {
+      throw new Error("The project changed before the SDK canvas opened.");
+    }
+  }
+);
+
+ipcMain.handle(sdkCanvasNavigationAckChannel, (event, navigationId: unknown, applied: unknown) => {
+  const window = requireTrustedAppWindow(event);
+  const id = z.string().uuid().parse(navigationId);
+  const didApply = z.boolean().parse(applied);
+  return sdkCanvasNavigationBroker.acknowledge(window.webContents, id, didApply);
+});
+
+ipcMain.handle("chat:sdk-canvas-close", async (event, instanceId: unknown) => {
+  requireTrustedAppWindow(event);
+  await copilot.closeEditionCanvas(requiredString(instanceId, "Canvas instance ID"));
+});
+
+ipcMain.handle(
+  "chat:sdk-canvas-select",
+  async (event, instanceId: unknown, projectVersion: unknown, editionId: unknown, cueId: unknown, actionId: unknown) => {
+    requireTrustedAppWindow(event);
+    const instance = requiredString(instanceId, "Canvas instance ID");
+    const version = z.string().regex(/^[a-f0-9]{64}$/).parse(projectVersion);
+    const edition = requiredString(editionId, "Edition ID");
+    const cue = requiredString(cueId, "Cue ID");
+    const action = actionId === undefined ? undefined : requiredString(actionId, "Action ID");
+    const context = projectStore.getOpenProjectContext();
+    await projectStore.assertCurrentVersion(version);
+    if (context.version !== version || !context.project.editions.some((item) => item.id === edition)) {
+      throw new Error("The selected edition changed. Open the editor locally.");
+    }
+    return copilot.selectEditionCanvasItem(instance, version, edition, cue, action);
   }
 );
 

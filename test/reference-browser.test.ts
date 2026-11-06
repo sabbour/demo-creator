@@ -448,6 +448,26 @@ function fixtureDriverOptions(
   };
 }
 
+async function openManualFixture(windowId: number) {
+  const host = new FakeHost();
+  const driver = new FakeFixtureDriver();
+  const fixtureTask = makeFixtureTask();
+  const { controller } = makeController(
+    fixtureDriverOptions(host, driver, fixtureTask.task)
+  );
+  const { browserId, window } = await openBrowser(controller, createWindow(windowId));
+  const initial = await controller.state(window, browserId);
+  assert.equal(initial.kind, "ready");
+  if (initial.kind !== "ready") throw new Error("The fixture driver did not open.");
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 20, height: 10, sequence: 1, overlayEpoch: 0
+  });
+  const manual = await controller.takeOver(window, browserId, initial.controlEpoch);
+  assert.equal(manual.kind, "ready");
+  if (manual.kind !== "ready") throw new Error("Manual takeover did not complete.");
+  return { controller, host, driver, fixtureTask, browserId, window, manual };
+}
+
 async function createFixtureDebugEndpoint(targetId: string) {
   let debugPort = 0;
   const server = createServer((request, response) => {
@@ -652,6 +672,36 @@ test("fixture handoff drains old observations and returns only a fresh current v
     /stale or unavailable/
   );
   assert.equal(driver.calls.length, callCountAtManualAck);
+  const handoffEvents: string[] = [];
+  const releaseFocus = host.releaseFocus.bind(host);
+  host.releaseFocus = () => {
+    handoffEvents.push("releaseFocus");
+    return releaseFocus();
+  };
+  const setManualInput = host.setManualInput.bind(host);
+  host.setManualInput = (enabled) => {
+    if (!enabled) {
+      driver.calls.push("native-gate-closed");
+      handoffEvents.push("gate-closed");
+    }
+    return setManualInput(enabled);
+  };
+  const observeCurrentViewport = driver.observeCurrentViewport.bind(driver);
+  driver.observeCurrentViewport = () => {
+    handoffEvents.push("fresh-observe");
+    return observeCurrentViewport();
+  };
+  const reevaluateCurrentViewport =
+    fixtureTask.task.reevaluateCurrentViewport.bind(fixtureTask.task);
+  fixtureTask.task.reevaluateCurrentViewport = async (png) => {
+    handoffEvents.push("reevaluate-ready");
+    return reevaluateCurrentViewport(png);
+  };
+  const resume = driver.resume.bind(driver);
+  driver.resume = () => {
+    handoffEvents.push("resume");
+    resume();
+  };
   const returned = await controller.giveControlBack(window, browserId, manual.controlEpoch);
   assert.equal(returned.kind, "ready");
   if (returned.kind !== "ready") throw new Error("Control return did not complete.");
@@ -659,12 +709,112 @@ test("fixture handoff drains old observations and returns only a fresh current v
   assert.equal(returned.controlEpoch, manual.controlEpoch + 1);
   assert.equal(host.manualInputEnabled, false);
   assert.equal(driver.paused, false);
+  assert.deepEqual(handoffEvents, [
+    "releaseFocus", "gate-closed", "fresh-observe", "reevaluate-ready", "resume"
+  ]);
+  assert.ok(
+    driver.calls.indexOf("native-gate-closed") <
+      driver.calls.indexOf("observeCurrentViewport")
+  );
   assert.equal(driver.calls.at(-2), "observeCurrentViewport");
   assert.deepEqual(fixtureTask.reevaluated, [makePng(30, 15)]);
 
   assert.deepEqual(await controller.close(window, browserId), { kind: "closed" });
   assert.equal(driver.closed, true);
   assert.equal(removedProfiles.length, 1);
+});
+
+test("return stops when the native input gate does not acknowledge closure", async () => {
+  const host = new FakeHost();
+  const driver = new FakeFixtureDriver();
+  const fixtureTask = makeFixtureTask();
+  const { controller } = makeController(
+    fixtureDriverOptions(host, driver, fixtureTask.task)
+  );
+  const { browserId, window } = await openBrowser(controller, createWindow(701));
+  const initial = await controller.state(window, browserId);
+  assert.equal(initial.kind, "ready");
+  if (initial.kind !== "ready") throw new Error("The fixture driver did not open.");
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 20, height: 10, sequence: 1, overlayEpoch: 0
+  });
+  const manual = await controller.takeOver(window, browserId, initial.controlEpoch);
+  assert.equal(manual.kind, "ready");
+  if (manual.kind !== "ready") throw new Error("Manual takeover did not complete.");
+
+  const setManualInput = host.setManualInput.bind(host);
+  host.setManualInput = (enabled) => enabled ? setManualInput(true) : false;
+  const stopped = await controller.giveControlBack(window, browserId, manual.controlEpoch);
+
+  assert.equal(stopped.kind, "stopped");
+  if (stopped.kind === "stopped") assert.equal(stopped.reason, "operation-failed");
+  assert.equal(driver.calls.includes("observeCurrentViewport"), false);
+  assert.deepEqual(fixtureTask.reevaluated, []);
+  assert.equal(driver.paused, true);
+  assert.equal(host.closed, true);
+});
+
+for (const [label, release] of [
+  ["returns false", () => false],
+  ["throws", () => { throw new Error("Focus release failed."); }]
+] as const) {
+  test(`return stops when native focus release ${label}`, async () => {
+    const { controller, host, driver, fixtureTask, browserId, window, manual } =
+      await openManualFixture(label === "returns false" ? 702 : 703);
+    host.releaseFocus = release;
+
+    const stopped = await controller.giveControlBack(window, browserId, manual.controlEpoch);
+
+    assert.equal(stopped.kind, "stopped");
+    if (stopped.kind === "stopped") assert.equal(stopped.reason, "operation-failed");
+    assert.equal(driver.calls.includes("observeCurrentViewport"), false);
+    assert.deepEqual(fixtureTask.reevaluated, []);
+    assert.equal(driver.paused, true);
+    assert.equal(host.manualInputEnabled, false);
+    assert.equal(host.closed, true);
+  });
+}
+
+test("return stops when the native gate reports closure but remains enabled", async () => {
+  const { controller, host, driver, fixtureTask, browserId, window, manual } =
+    await openManualFixture(704);
+  const setManualInput = host.setManualInput.bind(host);
+  host.setManualInput = (enabled) => {
+    if (!enabled) return true;
+    return setManualInput(true);
+  };
+
+  const stopped = await controller.giveControlBack(window, browserId, manual.controlEpoch);
+
+  assert.equal(stopped.kind, "stopped");
+  if (stopped.kind === "stopped") assert.equal(stopped.reason, "operation-failed");
+  assert.equal(driver.calls.includes("observeCurrentViewport"), false);
+  assert.deepEqual(fixtureTask.reevaluated, []);
+  assert.equal(driver.paused, true);
+  assert.equal(host.manualInputEnabled, false);
+  assert.equal(host.closed, true);
+});
+
+test("return stops when foreign capture prevents native gate closure", async () => {
+  const { controller, host, driver, fixtureTask, browserId, window, manual } =
+    await openManualFixture(705);
+  let foreignCapture = true;
+  const setManualInput = host.setManualInput.bind(host);
+  host.setManualInput = (enabled) => {
+    if (!enabled && foreignCapture) return false;
+    return setManualInput(enabled);
+  };
+
+  const stopped = await controller.giveControlBack(window, browserId, manual.controlEpoch);
+
+  assert.equal(stopped.kind, "stopped");
+  if (stopped.kind === "stopped") assert.equal(stopped.reason, "operation-failed");
+  assert.equal(foreignCapture, true);
+  assert.equal(driver.calls.includes("observeCurrentViewport"), false);
+  assert.deepEqual(fixtureTask.reevaluated, []);
+  assert.equal(driver.paused, true);
+  assert.equal(host.manualInputEnabled, false);
+  assert.equal(host.closed, true);
 });
 
 test("fixture driver refuses stale task generations and never falls back to manual-only", async () => {
@@ -1536,9 +1686,8 @@ test("native diagnostics reach only the main-process observer", async () => {
   };
   const inputGateEvent: ReferenceBrowserDiagnostic = {
     phase: "input-gate",
-    step: "foreign-tree",
-    hresult: null,
-    foreignChildMatchesBrowserProcess: true
+    step: "focus-capture",
+    hresult: null
   };
 
   result.host.diagnostic?.(event);
@@ -1546,7 +1695,7 @@ test("native diagnostics reach only the main-process observer", async () => {
 
   assert.deepEqual(diagnostics, [event, inputGateEvent]);
   assert.match(harness, /cancelledUriScheme[\s\S]*mimePrefix[\s\S]*webErrorStatus[\s\S]*httpStatus/);
-  assert.match(harness, /foreignChildMatchesBrowserProcess/);
+  assert.doesNotMatch(harness, /foreignChildMatchesBrowserProcess/);
   assert.match(harness, /expectedWidth[\s\S]*expectedHeight[\s\S]*pngWidth[\s\S]*pngHeight[\s\S]*scaleFactor/);
   assert.match(harness, /captureDpi[\s\S]*rasterizationScale[\s\S]*controllerWidth[\s\S]*controllerHeight/);
   assert.match(harness, /rasterizationScaleHresult[\s\S]*controllerBoundsHresult/);
@@ -1556,11 +1705,10 @@ test("native diagnostics reach only the main-process observer", async () => {
 
 test("native input-gate diagnostics report finite reasons without identifiers", async () => {
   const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
-  assert.match(source, /failureStep = "missing-hook"/);
-  assert.match(source, /failureStep = "invalid-host"/);
-  assert.match(source, /failureStep = "foreign-tree"/);
-  assert.match(source, /EmitDiagnostic\("input-gate", failureStep, std::nullopt/);
-  assert.match(source, /event\.Set\("foreignChildMatchesBrowserProcess"/);
+  assert.match(source, /return fail\("controller-parent"\)/);
+  assert.match(source, /return fail\("focus-capture"\)/);
+  assert.match(source, /EmitDiagnostic\("input-gate", step, std::nullopt\)/);
+  assert.doesNotMatch(source, /foreignChildMatchesBrowserProcess/);
   assert.doesNotMatch(source, /event\.Set\("(?:processId|threadId|windowHandle)"/);
 });
 
@@ -1761,29 +1909,52 @@ test("only bounded native policy and capture APIs exist in the add-on", async ()
   assert.match(source, /kMaxCaptureBytes/);
 });
 
-test("native host gates queued input and reports only its owned fixture target", async () => {
+test("native host verifies its owned controller host and closed-gate readback", async () => {
   const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
-  assert.match(source, /SetWindowsHookExW\(WH_GETMESSAGE, InputGateHook, nullptr, threadId\)/);
-  const inputGateHook = source.slice(
-    source.indexOf("LRESULT CALLBACK InputGateHook"),
-    source.indexOf("bool VerifyQueuedInputGate")
+  const hostCreated = source.indexOf("hostWindow_ = CreateWindowExW");
+  const hostDisabled = source.indexOf("EnableWindow(hostWindow_, FALSE)", hostCreated);
+  const controllerCreated = source.indexOf(
+    "environment_->CreateCoreWebView2Controller",
+    hostDisabled
+  );
+  const initialReadback = source.indexOf("if (IsWindowEnabled(hostWindow_))", hostDisabled);
+  assert.ok(hostCreated >= 0 && hostCreated < hostDisabled && hostDisabled < controllerCreated);
+  assert.ok(initialReadback > hostDisabled && initialReadback < controllerCreated);
+  const inputWindowEnumeration = source.slice(
+    source.indexOf("bool EnumerateInputWindows"),
+    source.indexOf("bool SameInputWindows")
   );
   assert.match(
-    inputGateHook,
-    /!gate\.manualInputEnabled &&\s*\(message->hwnd == gate\.hostWindow \|\| IsChild\(gate\.hostWindow, message->hwnd\)\)\)\s*\{\s*message->hwnd = nullptr;\s*message->message = WM_NULL;\s*message->wParam = 0;\s*message->lParam = 0;\s*message->time = 0;\s*message->pt = POINT\{\};\s*break;/
+    inputWindowEnumeration,
+    /EnumChildWindows\(hostWindow,\s*CollectInputWindow,\s*reinterpret_cast<LPARAM>\(&list\)\);\s*if \(!list\.valid\) return false;/
   );
-  assert.match(inputGateHook, /return CallNextHookEx\(g_inputGateHook, code, wParam, lParam\);/);
-  assert.doesNotMatch(inputGateHook, /return\s+1;/);
+  assert.doesNotMatch(inputWindowEnumeration, /if\s*\(\s*!EnumChildWindows/);
   assert.match(
     source,
-    /bool VerifyQueuedInputGate\(HWND hostWindow\)[\s\S]*?PostMessageW\(hostWindow, WM_KEYDOWN, VK_SPACE, 0\)[\s\S]*?PeekMessageW\(&message, hostWindow, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE\)[\s\S]*?message\.message == WM_NULL[\s\S]*?message\.pt\.y == 0/
+    /controller_->get_ParentWindow\(&controllerParentWindow\)[\s\S]*?IsOwnedControllerHost\(controllerParentWindow\)[\s\S]*?inputGateReady_ = true/
   );
-  assert.match(source, /if \(!VerifyQueuedInputGate\(hostWindow_\)\)/);
-  assert.match(source, /IsKeyboardOrPointerInput\(message->message\)/);
-  assert.match(source, /SetInputGateState\(hostWindow_, false\)/);
+  assert.match(source, /GetParent\(hostWindow_\) != parent_ \|\| !IsChild\(parent_, hostWindow_\)/);
+  assert.match(source, /GetWindowThreadProcessId\(hostWindow_, &hostProcessId\) == inputGateThreadId_/);
+  assert.match(source, /GetGUIThreadInfo\(threadId, &first\)/);
+  assert.match(source, /first\.hwndFocus != second\.hwndFocus/);
+  assert.match(source, /first\.hwndCapture != second\.hwndCapture/);
+  assert.match(source, /VerifyInputFocusAndCaptureOutsideHost\(hostWindow_, inputGateThreadId_\)/);
+  const closedGate = source.slice(
+    source.indexOf("if (!enabled) {", source.indexOf("bool SetNativeManualInput")),
+    source.indexOf("Napi::Value Focus", source.indexOf("bool SetNativeManualInput"))
+  );
+  assert.ok(closedGate.indexOf("EnableWindow(hostWindow_, FALSE)") <
+    closedGate.indexOf("IsWindowEnabled(hostWindow_)"));
+  assert.ok(closedGate.indexOf("IsWindowEnabled(hostWindow_)") <
+    closedGate.indexOf("VerifyInputFocusAndCaptureOutsideHost"));
+  assert.match(source, /EnableWindow\(hostWindow_, TRUE\);[\s\S]*?if \(!IsWindowEnabled\(hostWindow_\)\)/);
   assert.match(source, /EnableWindow\(hostWindow_, FALSE\)/);
   assert.match(source, /state\.Set\("inputGateReady"/);
   assert.match(source, /state\.Set\("manualInputEnabled"/);
+  assert.doesNotMatch(
+    source,
+    /WH_GETMESSAGE|SetWindowsHookExW|VerifyQueuedInputGate|InputGateTreeUsesCurrentThread|PostMessageW\(hostWindow/
+  );
   assert.match(source, /GetExtendedTcpTable/);
   assert.match(source, /row\.dwLocalAddr != htonl\(INADDR_LOOPBACK\)/);
   assert.match(source, /row\.dwOwningPid != browserProcessId/);

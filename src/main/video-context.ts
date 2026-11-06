@@ -64,7 +64,8 @@ export interface OcrObservation {
 }
 export interface LocalVideoSettings {
   toolDirectory: string;
-  verifiedToolManifest?: VideoToolManifest;
+  verifiedToolManifest: VideoToolManifest;
+  videoToolGuard: { check: () => Promise<void>; close: () => Promise<void> };
   workDirectory: string;
   packaged: boolean;
   outputDirectory: string;
@@ -115,16 +116,8 @@ export async function inspectVideoTools(directory: string, packaged: boolean, ch
     if ((await lstat(manifestPath)).size > 16384) throw new Error("Video tool manifest exceeds its limit.");
     manifest = JSON.parse(await readFile(manifestPath, "utf8")) as VideoToolManifest;
   }
-  if (!manifest || manifest.schemaVersion !== 1 || typeof manifest.distributionApproved !== "boolean" ||
-      typeof manifest.provenance !== "string" || !manifest.provenance ||
-      typeof manifest.license !== "string" || !manifest.license ||
-      !Array.isArray(manifest.files) || manifest.files.length !== 2 ||
-      new Set(manifest.files.map((file) => file.name)).size !== 2 ||
-      manifest.files.some((file) => !["ffmpeg.exe", "ffprobe.exe"].includes(file.name) ||
-        !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.byteLength) || file.byteLength <= 0 || file.byteLength > videoLimits.toolBytes ||
-        typeof file.version !== "string" || !file.version)) {
-    throw new Error("The fixed decoder manifest is invalid.");
-  }
+  if (!manifest) throw new Error("The fixed decoder manifest is invalid.");
+  validateVideoToolManifest(manifest);
   for (const file of manifest.files) {
     const location = path.join(directory, file.name);
     await regularFile(location);
@@ -139,6 +132,20 @@ export async function inspectVideoTools(directory: string, packaged: boolean, ch
     if (bytes !== file.byteLength || digest.digest("hex") !== file.sha256) {
       throw new Error("A fixed decoder binary failed its size/hash check.");
     }
+  }
+  return manifest;
+}
+
+export function validateVideoToolManifest(manifest: VideoToolManifest): VideoToolManifest {
+  if (!manifest || manifest.schemaVersion !== 1 || typeof manifest.distributionApproved !== "boolean" ||
+      typeof manifest.provenance !== "string" || !manifest.provenance ||
+      typeof manifest.license !== "string" || !manifest.license ||
+      !Array.isArray(manifest.files) || manifest.files.length !== 2 ||
+      new Set(manifest.files.map((file) => file.name)).size !== 2 ||
+      manifest.files.some((file) => !["ffmpeg.exe", "ffprobe.exe"].includes(file.name) ||
+        !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.byteLength) || file.byteLength <= 0 || file.byteLength > videoLimits.toolBytes ||
+        typeof file.version !== "string" || !file.version)) {
+    throw new Error("The fixed decoder manifest is invalid.");
   }
   return manifest;
 }
@@ -381,6 +388,16 @@ export async function recognizeVideoImage(imagePath: string, runner: VideoRunner
 
 export async function extractLocalVideoEvidence(sourceFile: string, settings: LocalVideoSettings,
   runner: VideoRunner = runVideoProcess): Promise<LocalVideoEvidence> {
+  try {
+    await settings.videoToolGuard.check();
+    return await extractLocalVideoEvidenceWithGuard(sourceFile, settings, runner);
+  } finally {
+    await settings.videoToolGuard.close();
+  }
+}
+
+async function extractLocalVideoEvidenceWithGuard(sourceFile: string, settings: LocalVideoSettings,
+  runner: VideoRunner = runVideoProcess): Promise<LocalVideoEvidence> {
   const started = Date.now(), deadline = started + videoLimits.totalMs;
   let peakRss = process.memoryUsage().rss, outputBytes = 0;
   const check = () => {
@@ -399,14 +416,20 @@ export async function extractLocalVideoEvidence(sourceFile: string, settings: Lo
   const original = await readFile(sourceFile), sourceSha256 = hash(original);
   if (sourceSha256 !== settings.sourceSha256) throw new Error("Video source hash changed before extraction.");
   const toolDirectory = settings.toolDirectory;
-  const tools = await inspectVideoTools(toolDirectory, settings.packaged, check, settings.verifiedToolManifest);
+  const tools = validateVideoToolManifest(settings.verifiedToolManifest);
+  await settings.videoToolGuard.check();
   const settingsHash = hash(JSON.stringify({ limits: videoLimits, tools, settings: processingSettings }));
   const work = path.join(settings.workDirectory, randomUUID());
   const stage = path.join(work, "evidence");
   await mkdir(stage, { recursive: true, mode: 0o700 });
   const execute = async (exe: string, args: string[], maxBytes: number) => {
     check();
-    return runner(exe, args, { maxBytes, timeoutMs: Math.min(videoLimits.subprocessMs, deadline - Date.now()), checkCancelled: check });
+    await settings.videoToolGuard.check();
+    const output = await runner(exe, args, {
+      maxBytes, timeoutMs: Math.min(videoLimits.subprocessMs, deadline - Date.now()), checkCancelled: check
+    });
+    await settings.videoToolGuard.check();
+    return output;
   };
   const ffmpeg = path.join(toolDirectory, "ffmpeg.exe"), ffprobe = path.join(toolDirectory, "ffprobe.exe");
   const flags = ["-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1", "-max_alloc", "67108864", "-protocol_whitelist", "file,pipe"];
@@ -486,6 +509,7 @@ export async function extractLocalVideoEvidence(sourceFile: string, settings: Lo
     if (await realpath(sourceFile) !== canonicalSource || (await lstat(sourceFile)).size !== original.length ||
         hash(await readFile(sourceFile)) !== sourceSha256) throw new Error("Video source changed during extraction.");
     check();
+    await settings.videoToolGuard.check();
     const evidence: LocalVideoEvidence = { schemaVersion: 1, sourceSha256, sourceByteLength: original.length,
       binding: settings.binding, settingsHash, processing: { tools, ocr: "Windows.Media.Ocr/en-US; confidence unavailable",
         settings: processingSettings, limits: videoLimits, localOnly: true },
@@ -506,39 +530,52 @@ export async function extractLocalVideoEvidence(sourceFile: string, settings: Lo
   } finally { await rm(work, { recursive: true, force: true }); }
 }
 
-let authorVideoTools: (() => Promise<{ directory: string; manifest: VideoToolManifest }>) | undefined;
-export function configureAuthorVideoTools(provider: () => Promise<{ directory: string; manifest: VideoToolManifest }>): void {
+export interface VideoToolUseGuard {
+  check: () => Promise<void>;
+  close: () => Promise<void>;
+}
+
+let authorVideoTools: (() => Promise<{ directory: string; manifest: VideoToolManifest; guard: VideoToolUseGuard }>) | undefined;
+export function configureAuthorVideoTools(
+  provider: () => Promise<{ directory: string; manifest: VideoToolManifest; guard: VideoToolUseGuard }>
+): void {
   authorVideoTools = provider;
 }
 
 export async function extractRetainedVideoEvidence(store: ProjectStore, resourceId: string, version: string,
-  options: Omit<LocalVideoSettings, "sourceSha256" | "binding" | "assertCurrent">,
+  options: Omit<LocalVideoSettings,
+    "sourceSha256" | "binding" | "assertCurrent" | "toolDirectory" | "verifiedToolManifest" | "videoToolGuard">,
   runner: VideoRunner = runVideoProcess): Promise<LocalVideoEvidence> {
   const current = store.getOpenProjectContext();
   if (!authorVideoTools) throw new Error("Video tools are not Ready. Select and verify external decoders in Settings.");
   const selectedTools = await authorVideoTools();
-  await store.assertCurrentVersion(version);
-  const reference = current.project.references.find((item) => item.id === resourceId);
-  if (!reference || reference.kind !== "walkthroughVideo" || !/^references\/[A-Za-z0-9_.-]+\.(mp4|webm)$/i.test(reference.uri)) {
-    throw new Error("Choose one retained video resource.");
+  try {
+    await store.assertCurrentVersion(version);
+    const reference = current.project.references.find((item) => item.id === resourceId);
+    if (!reference || reference.kind !== "walkthroughVideo" || !/^references\/[A-Za-z0-9_.-]+\.(mp4|webm)$/i.test(reference.uri)) {
+      throw new Error("Choose one retained video resource.");
+    }
+    const root = await realpath(path.dirname(current.filePath)), folder = path.join(root, "references");
+    if ((await lstat(folder)).isSymbolicLink() || await realpath(folder) !== folder) throw new Error("Unsafe retained video folder.");
+    const source = path.join(root, ...reference.uri.split("/"));
+    await regularFile(source);
+    if (await realpath(source) !== source) throw new Error("Unsafe retained video path.");
+    if ((await lstat(source)).size > videoLimits.sourceBytes) throw new Error("Local video source exceeds 50 MiB.");
+    const sourceSha256 = hash(await readFile(source));
+    return await extractLocalVideoEvidence(source, { ...options, toolDirectory: selectedTools.directory,
+      verifiedToolManifest: selectedTools.manifest, videoToolGuard: selectedTools.guard, sourceSha256,
+      binding: { resourceId, projectPath: current.filePath, projectVersion: version },
+      assertCurrent: async () => {
+        const active = store.getOpenProjectContext();
+        if (active.filePath !== current.filePath || active.version !== version) throw new Error("The active video project changed.");
+        if ((await lstat(folder)).isSymbolicLink() || await realpath(folder) !== folder || await realpath(source) !== source) {
+          throw new Error("The retained video path changed.");
+        }
+        await store.assertCurrentVersion(version);
+        if (active.project.references.find((item) => item.id === resourceId)?.uri !== reference.uri) throw new Error("The selected video changed.");
+      } }, runner);
+  } catch (error) {
+    await selectedTools.guard.close();
+    throw error;
   }
-  const root = await realpath(path.dirname(current.filePath)), folder = path.join(root, "references");
-  if ((await lstat(folder)).isSymbolicLink() || await realpath(folder) !== folder) throw new Error("Unsafe retained video folder.");
-  const source = path.join(root, ...reference.uri.split("/"));
-  await regularFile(source);
-  if (await realpath(source) !== source) throw new Error("Unsafe retained video path.");
-  if ((await lstat(source)).size > videoLimits.sourceBytes) throw new Error("Local video source exceeds 50 MiB.");
-  const sourceSha256 = hash(await readFile(source));
-  return extractLocalVideoEvidence(source, { ...options, toolDirectory: selectedTools.directory,
-    verifiedToolManifest: selectedTools.manifest, sourceSha256,
-    binding: { resourceId, projectPath: current.filePath, projectVersion: version },
-    assertCurrent: async () => {
-      const active = store.getOpenProjectContext();
-      if (active.filePath !== current.filePath || active.version !== version) throw new Error("The active video project changed.");
-      if ((await lstat(folder)).isSymbolicLink() || await realpath(folder) !== folder || await realpath(source) !== source) {
-        throw new Error("The retained video path changed.");
-      }
-      await store.assertCurrentVersion(version);
-      if (active.project.references.find((item) => item.id === resourceId)?.uri !== reference.uri) throw new Error("The selected video changed.");
-    } }, runner);
 }

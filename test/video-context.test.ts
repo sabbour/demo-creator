@@ -6,7 +6,7 @@ import test from "node:test";
 import { Resvg } from "@resvg/resvg-js";
 import { addOcrChangeSignals, alignVideoTimes, classifyVideoAudio, configureAuthorVideoTools, extractLocalVideoEvidence, extractRetainedVideoEvidence, findVideoChanges, inspectVideoTools, parseVideoFrameTimes, parseVideoMetadata,
   parseVideoOcr, runVideoProcess, selectAdaptiveTimes, videoLimits, videoSampleTimes,
-  type LocalVideoSettings, type VideoRunner } from "../src/main/video-context.js";
+  type LocalVideoSettings, type VideoRunner, type VideoToolManifest } from "../src/main/video-context.js";
 import { ProjectStore } from "../src/main/project-store.js";
 import { makeTestDirectory, sampleProject } from "./helpers.js";
 
@@ -27,19 +27,21 @@ function syntheticScan(): Buffer {
 async function fixture() {
   const directory = await makeTestDirectory();
   const tools = path.join(directory.path, "tools"); await mkdir(tools);
-  const files = [];
-  for (const name of ["ffmpeg.exe", "ffprobe.exe"]) {
+  const files: VideoToolManifest["files"] = [];
+  for (const name of ["ffmpeg.exe", "ffprobe.exe"] as const) {
     const bytes = Buffer.from(`synthetic ${name}`);
     await writeFile(path.join(tools, name), bytes);
     files.push({ name, sha256: sha(bytes), byteLength: bytes.length, version: "fixture-1" });
   }
-  await writeFile(path.join(tools, "manifest.json"), JSON.stringify({
+  const manifest: VideoToolManifest = {
     schemaVersion: 1, distributionApproved: false, provenance: "synthetic fixture", license: "fixture", files
-  }));
+  };
+  await writeFile(path.join(tools, "manifest.json"), JSON.stringify(manifest));
   const source = path.join(directory.path, "source.mp4"), bytes = Buffer.alloc(24);
   bytes.write("ftyp", 4); bytes.write("isom", 8);
   await writeFile(source, bytes);
   const options: LocalVideoSettings = { sourceSha256: sha(bytes), toolDirectory: tools,
+    verifiedToolManifest: manifest, videoToolGuard: { check: async () => {}, close: async () => {} },
     workDirectory: path.join(directory.path, "work"), outputDirectory: path.join(directory.path, "output"),
     packaged: false, binding: { resourceId: "video-1", projectPath: "fixture.demo", projectVersion: "v1" },
     assertCurrent: async () => {} };
@@ -193,7 +195,10 @@ test("OCR text differences contribute uncertain source-linked change signals, no
 test("retained-resource adapter binds the real project snapshot without mutating notes or stories; project switch rejects", async () => {
   const f = await fixture();
   try {
-    configureAuthorVideoTools(async () => ({ directory: f.tools, manifest: await inspectVideoTools(f.tools, false) }));
+    configureAuthorVideoTools(async () => ({
+      directory: f.tools, manifest: await inspectVideoTools(f.tools, false),
+      guard: { check: async () => {}, close: async () => {} }
+    }));
     const root = path.join(f.directory.path, "project"); await mkdir(root);
     const store = new ProjectStore(), { snapshot: created } = await store.create(root, sampleProject());
     await mkdir(path.join(root, "references"), { recursive: true });

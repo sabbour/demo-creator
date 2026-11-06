@@ -198,19 +198,26 @@ ambiguous targets before preparation. Require a clean, saved project and one
 deliberate Send for each immutable prepared request. A changed bound value
 requires fresh disclosure and Send.
 
-The strict result is:
+For the author's requested visible batch reply and streaming, amend only the
+strict response envelope below. The bounded presentation rules are in
+[CHAT-40/54](../../specs/chat-and-agent-ui.md#one-step-send-and-keyboard);
+implementation and acceptance checks remain Planned.
 
 ```json
 {
+  "message": "the assistant's reply",
   "editions": [
     { "editionId": "stable-edition-id", "story": {} }
   ]
 }
 ```
 
-It must contain each requested edition ID exactly once, with one valid
-generated Story and no other fields. Reject unknown, duplicate, missing, or
-deleted IDs and the entire result if any Story fails validation. The app builds
+`message` is Markdown limited to 16,000 characters and follows CHAT-40's
+bounded streaming rules. The top level contains only `message` and `editions`.
+Each edition entry contains only its stable ID and one valid generated Story.
+The result must contain each requested edition ID exactly once. Reject unknown,
+duplicate, missing, or deleted IDs and the entire result if any Story fails
+validation. The app builds
 one candidate batch and per-edition diffs; one explicit Apply constructs the
 complete next project from the saved source, changes only the target stories,
 sets their review state to `draft`, and calls `ProjectStore.save` once with

@@ -60,7 +60,9 @@ Requirement IDs use the prefix `GATE`.
     and the gates that check output run again on the encoded film.
   - **Publish:** a publish can't start until every blocking gate passes for
     the edition being published.
-  Passing every deterministic blocking gate is sufficient for release.
+  Passing every deterministic blocking gate is sufficient for the
+  quality-gate layer of release; required author, connection and per-action
+  approvals still apply.
   DEC-9's readiness note is advisory and can't block release.
 - **GATE-5:** The author can make a threshold stricter. The app rejects a
   threshold that is looser than the default for final renders and publishing.
@@ -81,7 +83,9 @@ These gates check the timing and render steps of the
 | GATE-P-5 | Every action once, in order | On the virtual clock, each action fires exactly once, in choreography order. | Deterministic | Preflight, final, publish |
 | GATE-P-6 | Drift | The difference between each action's planned and actual start is under 100 ms. | Deterministic | Preflight, final, publish |
 | GATE-P-7 | Runtime cap | The edition's runtime is at or under the length cap. | Deterministic | Preflight, final, publish |
-| GATE-P-8 | Output conformance | The final film is 2560 × 1440 at 50 fps, its duration matches the preflight runtime within one frame (20 ms), and its frame count equals the duration × 50. | Deterministic | Final |
+| GATE-P-8 | Output conformance | The final film matches its selected supported final profile's native resolution/aspect, CFR and clock trace. Default: 2560 × 1440 at 50 fps. Requested example: 3840 × 2160, 16:9, 50 fps; not a new default. For preflight duration T and rate F, capture exactly N = ceiling(T × F) frames, with video duration N/F and less than one frame of declared end padding. At 50 fps that frame is 20 ms. Inspect native capture indices, decoded pixels/PTS, audio/caption/chapter alignment and current Pack fidelity; nominal output size/fps or upscaling alone cannot pass. See DEL-22 through DEL-25. | Deterministic | Final |
+| GATE-P-9 | Cross-mode state and action continuity | Narrated, record and stage runs have the same actual transition order and state at shared logical checkpoints, excluding declared stage audio/zoom omissions. No object is visible before its creation transition; seek/reset/replay rejects stale callbacks and does not duplicate committed actions. | Deterministic | Preflight, final, publish |
+| GATE-P-10 | Production lock integrity | Every compiled input/dependency hash, exact accepted Pack/component, control payload/precondition, reference review, runtime/profile version and stage/gate binding matches the current production lock. Missing, altered, incompatible or stale inputs/results fail. | Deterministic | Preflight, final, publish |
 
 ### Content and style gates
 
@@ -112,9 +116,31 @@ Each guardrail turns a lesson from earlier hand-built demos into a gate.
 | GATE-G-11 | Executive editions avoid setup detail | An `executive` edition shows no surface or target tagged `setup`, and narration has no infrastructure setup detail. | Deterministic with decision support (DEC-4) | Preflight, final, publish |
 | GATE-G-12 | Narration in the presenter's own words | The longest run of consecutive words that a cue's narration shares with visible UI text on its surface is at or under the threshold, and narration explains value rather than describing the UI. | Deterministic with decision support (DEC-4) | Preflight, final, publish |
 | GATE-G-13 | No empty dashboards | Every visible chart, table, and dashboard component binds a non-empty fixture series. | Deterministic with decision support (DEC-8) | Preflight, final, publish |
-| GATE-G-14 | References are fidelity references only | No cue or action has a reference as its source, and adding or removing a reference doesn't change the story hash. | Deterministic | Preflight, final, publish |
+| GATE-G-14 | Reference operations do not write the story | Importing, enriching, linking, refreshing, or removing a reference does not change the story/action hash. Only the explicitly requested, disclosed and author-applied candidate path in PIPE-RESOURCE-9 and PIPE-REF-1 through PIPE-REF-5 may add reference-grounded content, with evidence links. A reference is never an executable cue or action. | Deterministic | Preflight, final, publish |
 | GATE-G-15 | One capture at a time | A capture starts only after it acquires the machine-wide capture slot. | Deterministic | Draft, final |
 | GATE-G-17 | Separate editions | A build reads and writes only its own edition's files, its film names contain its edition ID, and a deploy carries other editions over byte-identical. | Deterministic | Final, publish |
+
+### Production evidence and output profiles (Proposed)
+
+GATE-G-14 retains the reference-operation story-invariance guarantee. Its
+wording follows the already Proposed resource-aware candidate exception;
+it does not permit automatic story changes on intake or a wider model Send.
+GATE-P-8 keeps the existing final default and timing limits while checking a
+selected supported profile. A profile is not a gate override. Drafts still
+record all failures; final/publish have no skip or looser-threshold path.
+
+Use the exact
+[production lock and stage records](./demo-authoring-pipeline.md#repeatable-demo-production-proposed),
+[Pack contract](./product-pack-format.md), and
+[render profile measurements](./render-and-delivery.md#render-profiles-proposed).
+Cross-mode evidence must inspect actual runtime transitions and snapshots,
+not only compare planned actions. Record source/build, Pack/reference hashes,
+profile and capture-clock/actual-PTS mappings with each result. A changed
+input makes that result stale under GATE-2.
+
+Quality results do not authorize model/Speech calls, live capture, Apply,
+publish, upload or permission changes. The relevant review, connection and
+per-action approval boundaries still apply.
 
 ## Contracts and boundaries
 
@@ -158,6 +184,11 @@ Each guardrail turns a lesson from earlier hand-built demos into a gate.
 | A DEC-9 "not ready" note doesn't block release when every deterministic gate passes. | Publish test with a stubbed DEC-9 result. | Planned |
 | A gate with missing input data fails. | Unit test with a missing trace. | Planned |
 | A live-site drift report doesn't block a publish. | Integration test with a mismatched live manifest. | Planned |
+| Reference intake/link/refresh preserves story hashes; only a separately requested and accepted candidate changes story content. | Run reference operations after a story exists, then Discard/Apply a grounded candidate. Verify invariance, current evidence links and review-state changes. | Planned |
+| A nominal 50 fps encode of low-cadence or upscaled source does not pass final conformance. | Mutate the native capture trace/size while keeping encoded width/rate correct; GATE-P-8 must fail. | Planned |
+| The 4K 16:9 50 fps example has 1500 native frames for 30.000 s and current layout/audio/timing evidence. | Probe and decode a profile fixture, inspect capture indices/PTS/asset hashes and seed a missing frame, shifted audio, unsupported viewport and stale fidelity result. Each fails. | Planned |
+| An object visible before its creation step or a reordered actual transition fails cross-mode continuity. | Mutate the real compiled fixture/reducer, drive play/record/stage and compare checkpoint state/actual traces. Comparing planned arrays alone is insufficient. | Planned |
+| An altered Pack/reference/cache artifact or stale approval/gate binding fails production lock validation. | Mutate each input/output hash after acceptance, then preflight/final/publish; assert named failures and preserved last-good outputs. | Planned |
 
 ## Rollout and compatibility
 

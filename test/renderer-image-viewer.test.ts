@@ -1,0 +1,859 @@
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import { runInNewContext } from "node:vm";
+import test from "node:test";
+import * as ts from "typescript";
+import type { ImageAnnotationMark, ImageAnnotationSnapshot, StagedImageAnnotations } from "../src/shared/image-annotations.js";
+import type { ImageAnnotationBinding } from "../src/shared/reference-preview.js";
+import { ImageMarkupWorkflow, reviewAndPersistImageMarkup } from "../src/renderer/image-markup-workflow.js";
+
+const hash = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
+const projectVersion = hash(Buffer.from("project-version"));
+const sourceBytes = Buffer.from("source-image");
+const rasterBytes = Buffer.from("rendered-image");
+const png = (bytes: Uint8Array): string => `data:image/png;base64,${Buffer.from(bytes).toString("base64")}`;
+const referenceId = "image-reference";
+
+function snapshot(overrides: Partial<ImageAnnotationSnapshot> = {}): ImageAnnotationSnapshot {
+  return {
+    referenceId,
+    projectVersion,
+    sourceSha256: hash(sourceBytes),
+    sourceByteLength: sourceBytes.byteLength,
+    width: 100,
+    height: 80,
+    sourceDataUrl: png(sourceBytes),
+    marks: [],
+    preview: {
+      referenceId,
+      projectVersion,
+      mode: "image",
+      mimeType: "image/png",
+      dataUrl: png(sourceBytes),
+      sourceSha256: hash(sourceBytes)
+    },
+    ...overrides
+  };
+}
+
+function bindingFor(
+  rendered: Uint8Array = rasterBytes,
+  overrides: Partial<ImageAnnotationBinding> = {}
+): ImageAnnotationBinding {
+  return {
+    schemaVersion: 1,
+    revisionId: randomUUID(),
+    sourceSha256: hash(sourceBytes),
+    sourceByteLength: sourceBytes.byteLength,
+    sourceProjectVersion: projectVersion,
+    recordUri: `references/${randomUUID()}.annotations.json`,
+    recordSha256: hash(Buffer.from("record")),
+    recordByteLength: 6,
+    renderedUri: `references/${randomUUID()}.annotated.png`,
+    renderedSha256: hash(rendered),
+    renderedByteLength: rendered.byteLength,
+    ...overrides
+  };
+}
+
+function stagedFor(
+  current: ImageAnnotationSnapshot = snapshot(),
+  rendered: Uint8Array = rasterBytes,
+  overrides: Partial<StagedImageAnnotations> = {}
+): StagedImageAnnotations {
+  const binding = bindingFor(rendered);
+  return {
+    referenceId: current.referenceId,
+    projectVersion: current.projectVersion,
+    binding,
+    preview: {
+      referenceId: current.referenceId,
+      projectVersion: current.projectVersion,
+      mode: "image",
+      mimeType: "image/png",
+      dataUrl: png(rendered),
+      sourceSha256: current.sourceSha256
+    },
+    ...overrides
+  };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function waitFor(predicate: () => boolean, message: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+  assert.fail(message);
+}
+
+test("the latest staged image must load and match its hash before Save is allowed", async () => {
+  const current = snapshot();
+  const first = deferred<StagedImageAnnotations>();
+  const latest = deferred<StagedImageAnnotations>();
+  const imageLoad = deferred<{ width: number; height: number }>();
+  const stages: Array<{ revision: number; marks: ImageAnnotationMark[] }> = [];
+  const saves: Array<{ staged: StagedImageAnnotations | null; revision: number }> = [];
+  let closed = false;
+  const workflow = new ImageMarkupWorkflow(
+    current,
+    async (marks, revision) => {
+      stages.push({ revision, marks });
+      return revision === 1 ? first.promise : latest.promise;
+    },
+    async (staged, revision) => { saves.push({ staged, revision }); },
+    () => { closed = true; },
+    () => {},
+    () => imageLoad.promise
+  );
+  const olderMark: ImageAnnotationMark = { type: "rectangle", x: 0.1, y: 0.1, width: 0.2, height: 0.2, color: "#d32f2f" };
+  const latestMark: ImageAnnotationMark = { type: "arrow", x: 0.2, y: 0.2, toX: 0.4, toY: 0.5, color: "#0078d4" };
+  workflow.edit([olderMark]);
+  await waitFor(() => stages.length === 1, "The first stage did not start.");
+  workflow.edit([latestMark]);
+  first.resolve(stagedFor(current));
+  await waitFor(() => stages.length === 2, "The latest stage did not start after the first stage ended.");
+  assert.equal(workflow.canSave([latestMark], true), false, "A stale stage must not enable Save.");
+  latest.resolve(stagedFor(current));
+  await waitFor(() => workflow.state.staged !== null, "The latest stage result was not accepted.");
+  assert.equal(workflow.state.stagedRevision, 2);
+  assert.equal(workflow.canSave([latestMark], true), false, "Save must wait for the returned raster to load.");
+  imageLoad.resolve({ width: current.width, height: current.height });
+  await waitFor(() => workflow.state.previewLoaded, "The returned raster did not become ready.");
+  assert.equal(workflow.canSave([latestMark], true), true);
+
+  assert.equal(await workflow.saveDraft([latestMark], true), true);
+  assert.deepEqual(saves, [{ staged: workflow.state.staged, revision: 2 }]);
+  assert.equal(closed, true);
+});
+
+test("synchronous edits release skipped stage and preview queue entries", async () => {
+  const current = snapshot();
+  const stageCalls: number[] = [];
+  let previewLoads = 0;
+  const workflow = new ImageMarkupWorkflow(
+    current,
+    async (_marks, revision) => {
+      stageCalls.push(revision);
+      return stagedFor(current);
+    },
+    async () => {},
+    () => {},
+    () => {},
+    async () => {
+      previewLoads++;
+      if (previewLoads === 2) throw new Error("Initial preview failed.");
+      return { width: current.width, height: current.height };
+    }
+  );
+  const first: ImageAnnotationMark = { type: "rectangle", x: 0.1, y: 0.1, width: 0.2, height: 0.2, color: "#d32f2f" };
+  const second: ImageAnnotationMark = { type: "rectangle", x: 0.2, y: 0.2, width: 0.2, height: 0.2, color: "#d32f2f" };
+  const latest: ImageAnnotationMark = { type: "rectangle", x: 0.3, y: 0.3, width: 0.2, height: 0.2, color: "#d32f2f" };
+
+  workflow.edit([first]);
+  workflow.edit([second]);
+  workflow.edit([latest]);
+  await waitFor(() => workflow.state.previewLoaded, "The newest synchronous edit did not finish its stage and preview.");
+  assert.deepEqual(stageCalls, [3], "Stale queued stage callbacks must be skipped and accounted for.");
+  assert.equal(workflow.state.pending, false);
+  assert.equal(workflow.canSave([latest], true), true);
+
+  workflow.edit([first]);
+  await waitFor(() => workflow.state.error === "Initial preview failed." && !workflow.state.pending,
+    "The preview retry fixture did not reach its failed-load state.");
+  workflow.retry([first]);
+  workflow.edit([latest]);
+  await waitFor(() => workflow.state.previewLoaded && !workflow.state.pending,
+    "The newest stage did not clear the skipped preview-load queue entry.");
+  assert.deepEqual(stageCalls, [3, 4, 5], "The stale retry must not start another stage.");
+  assert.equal(workflow.canSave([latest], true), true, "Skipped preview work must not leave Save disabled.");
+});
+
+test("destroyed queued callbacks release their counts without publishing to the closed viewer", async () => {
+  const current = snapshot();
+  let published = 0;
+  let staged = 0;
+  const workflow = new ImageMarkupWorkflow(
+    current,
+    async () => { staged++; return stagedFor(current); },
+    async () => {},
+    () => {},
+    () => { published++; }
+  );
+  const mark: ImageAnnotationMark = { type: "rectangle", x: 0.1, y: 0.1, width: 0.2, height: 0.2, color: "#d32f2f" };
+  workflow.edit([mark]);
+  workflow.edit([{ ...mark, x: 0.2 }]);
+  const publishedBeforeDestroy = published;
+  workflow.destroy();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(published, publishedBeforeDestroy);
+  assert.equal(staged, 0);
+});
+
+test("a same-size but different raster hash is rejected, and a failed save keeps the exact draft retryable", async () => {
+  const current = snapshot();
+  let attempt = 0;
+  const published: Array<{ staged: StagedImageAnnotations | null; revision: number }> = [];
+  let closed = false;
+  const staged = stagedFor(current);
+  const workflow = new ImageMarkupWorkflow(
+    current,
+    async () => staged,
+    async (value, revision) => {
+      published.push({ staged: value, revision });
+      if (attempt++ === 0) throw new Error("Save failed.");
+    },
+    () => { closed = true; },
+    () => {},
+    async () => ({ width: current.width, height: current.height })
+  );
+  const mark: ImageAnnotationMark = { type: "solid-redact", x: 0.2, y: 0.2, width: 0.2, height: 0.2 };
+  workflow.edit([mark]);
+  await waitFor(() => workflow.state.error !== "" || workflow.state.previewLoaded, "The image stage did not finish.");
+  assert.equal(workflow.state.previewLoaded, true);
+  assert.equal(await workflow.saveDraft([mark], true), false);
+  assert.equal(workflow.state.error, "Save failed.");
+  assert.equal(workflow.canSave([mark], true), true, "A failed save must leave the same draft available for retry.");
+  assert.equal(await workflow.saveDraft([mark], true), true);
+  assert.equal(closed, true);
+  assert.equal(published.length, 2);
+  assert.equal(published[0]?.staged, staged);
+  assert.equal(published[1]?.staged, staged);
+
+  const mismatch = stagedFor(current, rasterBytes, {
+    preview: {
+      ...staged.preview,
+      dataUrl: png(Buffer.from("rendered-imaGe"))
+    }
+  });
+  const rejected = new ImageMarkupWorkflow(
+    current,
+    async () => mismatch,
+    async () => { assert.fail("A mismatched image must not be saved."); },
+    () => {},
+    () => {},
+    async () => ({ width: current.width, height: current.height })
+  );
+  rejected.edit([mark]);
+  await waitFor(() => rejected.state.error !== "", "A mismatched raster hash was accepted.");
+  assert.match(rejected.state.error, /does not match the reviewed rendering/i);
+  assert.equal(rejected.canSave([mark], true), false);
+});
+
+test("review rejects edits that become stale while review is pending, and zero marks use the original route", async () => {
+  const current = snapshot();
+  const staged = stagedFor(current);
+  const reviewResult = deferred<ImageAnnotationBinding>();
+  let isCurrent = true;
+  let persisted = 0;
+  const review = reviewAndPersistImageMarkup(
+    staged,
+    4,
+    () => isCurrent,
+    () => reviewResult.promise,
+    async () => { persisted++; }
+  );
+  isCurrent = false;
+  reviewResult.resolve(bindingFor(rasterBytes, {
+    ...staged.binding,
+    reviewedRenderedSha256: staged.binding.renderedSha256
+  }));
+  await assert.rejects(review, /no longer current/i);
+  assert.equal(persisted, 0);
+
+  let stagedCount = 0;
+  let saved: StagedImageAnnotations | null | undefined;
+  const zeroMarkFlow = new ImageMarkupWorkflow(
+    current,
+    async () => { stagedCount++; return staged; },
+    async value => { saved = value; },
+    () => {},
+    () => {}
+  );
+  zeroMarkFlow.edit([]);
+  assert.equal(zeroMarkFlow.canSave([], true), true);
+  assert.equal(await zeroMarkFlow.saveDraft([], true), true);
+  assert.equal(saved, null);
+  assert.equal(stagedCount, 0);
+});
+
+type TestContext = Record<string, unknown>;
+type TestFunction = (...args: unknown[]) => unknown;
+
+function findFunction(source: string, name: string): ts.FunctionDeclaration {
+  const file = ts.createSourceFile("renderer.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find(statement =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === name
+  );
+  assert.ok(declaration && ts.isFunctionDeclaration(declaration), `Expected function ${name}.`);
+  return declaration;
+}
+
+function loadFunction(source: string, name: string, context: TestContext): TestFunction {
+  const declaration = findFunction(source, name);
+  const functionText = declaration.getText().replace(/^export\s+/, "");
+  const javascript = ts.transpileModule(functionText, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  runInNewContext(`${javascript}\nglobalThis.__rendererFunction = ${name};`, context);
+  return context.__rendererFunction as TestFunction;
+}
+
+type TestElement = { type: unknown; props: Record<string, unknown> };
+type ReactFunction = (props: unknown) => TestElement;
+
+function reactChildren(element: TestElement): unknown[] {
+  const children = element.props.children;
+  return Array.isArray(children) ? children.flat(Infinity) : children === undefined ? [] : [children];
+}
+
+function reactElements(root: unknown): TestElement[] {
+  if (!root || typeof root !== "object" || !("props" in root)) return [];
+  const element = root as TestElement;
+  return [element, ...reactChildren(element).flatMap(reactElements)];
+}
+
+function reactText(root: unknown): string {
+  if (typeof root === "string" || typeof root === "number") return String(root);
+  return reactElements(root).flatMap(reactChildren).map(reactText).join("");
+}
+
+function makeEditorHarness(component: ReactFunction, props: unknown, context: TestContext) {
+  const state: unknown[] = [];
+  const effects: Array<{ dependencies: unknown[]; cleanup?: () => void } | undefined> = [];
+  let hookIndex = 0;
+  let updateCount = 0;
+  let pendingEffects: Array<() => void> = [];
+  const h = (type: unknown, values: Record<string, unknown> | null, ...children: unknown[]): TestElement => ({
+    type,
+    props: {
+      ...(values ?? {}),
+      ...(children.length ? { children: children.length === 1 ? children[0] : children } : {})
+    }
+  });
+  const useState = (initial: unknown) => {
+    const index = hookIndex++;
+    if (!(index in state)) state[index] = typeof initial === "function" ? (initial as () => unknown)() : initial;
+    return [state[index], (next: unknown) => {
+      state[index] = typeof next === "function" ? (next as (value: unknown) => unknown)(state[index]) : next;
+      updateCount++;
+    }];
+  };
+  const useRef = (initial: unknown) => {
+    const index = hookIndex++;
+    if (!(index in state)) state[index] = { current: initial };
+    return state[index];
+  };
+  const useEffect = (effect: () => unknown, dependencies: unknown[] = []) => {
+    const index = hookIndex++;
+    const previous = effects[index];
+    if (!previous || dependencies.some((value, position) => !Object.is(value, previous.dependencies[position]))) {
+      pendingEffects.push(() => {
+        previous?.cleanup?.();
+        const cleanup = effect();
+        const nextEffect: { dependencies: unknown[]; cleanup?: () => void } = { dependencies };
+        if (typeof cleanup === "function") nextEffect.cleanup = cleanup as () => void;
+        effects[index] = nextEffect;
+      });
+    }
+  };
+  const FakeElement = class {
+    closest(): null { return null; }
+  };
+  class FakeDOMPoint {
+    constructor(readonly x: number, readonly y: number) {}
+    matrixTransform(): FakeDOMPoint { return this; }
+  }
+  Object.assign(context, {
+    h,
+    useState,
+    useRef,
+    useEffect,
+    ImageMarkupWorkflow,
+    Button: "Button",
+    Dialog: "Dialog",
+    DialogActions: "DialogActions",
+    DialogBody: "DialogBody",
+    DialogContent: "DialogContent",
+    DialogSurface: "DialogSurface",
+    DialogTitle: "DialogTitle",
+    Dropdown: "Dropdown",
+    Field: "Field",
+    Input: "Input",
+    MessageBar: "MessageBar",
+    MessageBarBody: "MessageBarBody",
+    Option: "Option",
+    Text: "Text",
+    ArrowRedoRegular: "ArrowRedoRegular",
+    ArrowUndoRegular: "ArrowUndoRegular",
+    DeleteRegular: "DeleteRegular",
+    Element: FakeElement,
+    DOMPoint: FakeDOMPoint
+  });
+  const render = (): TestElement => {
+    let output!: TestElement;
+    for (let pass = 0; pass < 5; pass++) {
+      hookIndex = 0;
+      pendingEffects = [];
+      const before = updateCount;
+      output = component(props);
+      for (const run of pendingEffects) run();
+      if (before === updateCount) break;
+    }
+    return output;
+  };
+  return { context, render, state };
+}
+
+class DeferredImage {
+  static instances: DeferredImage[] = [];
+  naturalWidth = 100;
+  naturalHeight = 80;
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  source = "";
+
+  constructor() { DeferredImage.instances.push(this); }
+  set src(value: string) { this.source = value; }
+  get src(): string { return this.source; }
+  finish(): void { this.onload?.(); }
+}
+
+class TestSvgTarget {
+  captured = false;
+  focused = false;
+  getScreenCTM() {
+    return { inverse() { return this; } };
+  }
+  setPointerCapture(): void { this.captured = true; }
+  focus(): void { this.focused = true; }
+}
+
+test("the viewer starts in Select mode and stages a completed pointer gesture, not pointer moves", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "image-markup.ts"), "utf8");
+  const parsed = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+    reportDiagnostics: true
+  });
+  assert.deepEqual(parsed.diagnostics?.map(diagnostic =>
+    ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n")
+  ) ?? [], [], "The complete image-markup module must parse.");
+  const originalImage = Object.getOwnPropertyDescriptor(globalThis, "Image");
+  Object.defineProperty(globalThis, "Image", { configurable: true, writable: true, value: DeferredImage });
+  DeferredImage.instances = [];
+  try {
+    const current = snapshot();
+    const stageCalls: Array<{ marks: ImageAnnotationMark[]; revision: number }> = [];
+    const saves: Array<{ staged: StagedImageAnnotations | null; revision: number }> = [];
+    let closed = false;
+    const props = {
+      title: "Screenshot",
+      snapshot: current,
+      stage: async (marks: ImageAnnotationMark[], revision: number) => {
+        stageCalls.push({ marks, revision });
+        return stagedFor(current);
+      },
+      save: async (staged: StagedImageAnnotations | null, revision: number) => { saves.push({ staged, revision }); },
+      draftChanged: () => {},
+      close: () => { closed = true; }
+    };
+    const functionContext: TestContext = {
+      tools: [
+        ["select", "Select"], ["rectangle", "Rectangle"], ["arrow", "Arrow"], ["highlight", "Highlight"],
+        ["text", "Text note"], ["solid-redact", "Redact"], ["blur", "Blur"]
+      ],
+      colors: [["#d32f2f", "Red"], ["#f9a825", "Yellow"], ["#107c10", "Green"],
+        ["#0078d4", "Blue"], ["#000000", "Black"], ["#ffffff", "White"]],
+      clamp: (value: number, max = 1) => Math.max(0, Math.min(max, value))
+    };
+    const element = loadFunction(source, "ImageMarkupEditor", functionContext) as ReactFunction;
+    const harness = makeEditorHarness(element, props, functionContext);
+    let tree = harness.render();
+    const controls = reactElements(tree).filter(item => item.type === "Button");
+    const select = controls.find(item => item.props["aria-label"] === "Select");
+    const rectangle = controls.find(item => item.props["aria-label"] === "Rectangle");
+    assert.equal(select?.props["aria-pressed"], true);
+    assert.equal(rectangle?.props["aria-pressed"], false);
+    for (const name of ["Arrow", "Text note", "Redact", "Blur", "Undo image mark", "Redo image mark"]) {
+      assert.ok(controls.some(item =>
+        item.props["aria-label"] === name || reactText(item) === name
+      ), `Missing image tool ${name}.`);
+    }
+    assert.equal(reactText(tree).includes("Pencil"), false);
+    assert.equal(reactText(tree).includes("Comment"), false);
+
+    (rectangle?.props.onClick as () => void)();
+    tree = harness.render();
+    let image = reactElements(tree).find(item => item.type === "svg" && item.props.className === "markup-image");
+    assert.ok(image);
+    const target = new TestSvgTarget();
+    const pointer = (clientX: number, clientY: number) => ({
+      currentTarget: target,
+      target,
+      clientX,
+      clientY,
+      pointerId: 1,
+      preventDefault() {}
+    });
+    (image.props.onPointerDown as (event: unknown) => void)(pointer(10, 8));
+    tree = harness.render();
+    image = reactElements(tree).find(item => item.type === "svg" && item.props.className === "markup-image");
+    assert.ok(image);
+    (image.props.onPointerMove as (event: unknown) => void)(pointer(40, 32));
+    tree = harness.render();
+    image = reactElements(tree).find(item => item.type === "svg" && item.props.className === "markup-image");
+    assert.ok(image);
+    (image.props.onPointerCancel as () => void)();
+    assert.equal(stageCalls.length, 0, "Pointer movement must not create staged files.");
+    assert.deepEqual(harness.state[0], [], "Pointer cancel must discard the unfinished gesture.");
+    tree = harness.render();
+    image = reactElements(tree).find(item => item.type === "svg" && item.props.className === "markup-image");
+    assert.ok(image);
+    (image.props.onPointerDown as (event: unknown) => void)(pointer(10, 8));
+    tree = harness.render();
+    image = reactElements(tree).find(item => item.type === "svg" && item.props.className === "markup-image");
+    assert.ok(image);
+    (image.props.onPointerMove as (event: unknown) => void)(pointer(40, 32));
+    tree = harness.render();
+    image = reactElements(tree).find(item => item.type === "svg" && item.props.className === "markup-image");
+    assert.ok(image);
+    assert.equal(stageCalls.length, 0, "A completed gesture is the first point at which the renderer may stage.");
+    (image.props.onPointerUp as () => void)();
+    await waitFor(() => stageCalls.length === 1, "The completed pointer gesture was not staged.");
+    assert.equal(target.captured, true);
+    assert.equal(DeferredImage.instances.length, 1);
+    tree = harness.render();
+    let save = reactElements(tree).find(item => item.type === "Button" && reactText(item) === "Save");
+    assert.equal(save?.props.disabled, true, "Save must wait for the exact rendered image to load.");
+    DeferredImage.instances[0]?.finish();
+    await waitFor(() => Boolean((harness.state[6] as { previewLoaded: boolean }).previewLoaded),
+      "The staged raster load did not complete.");
+    tree = harness.render();
+    save = reactElements(tree).find(item => item.type === "Button" && reactText(item) === "Save");
+    assert.equal(save?.props.disabled, false);
+    const displayedImage = reactElements(tree).find(item => item.type === "image");
+    assert.equal(displayedImage?.props.href, png(rasterBytes));
+
+    image = reactElements(tree).find(item => item.type === "svg" && item.props.className === "markup-image");
+    assert.ok(image);
+    (image.props.onKeyDown as (event: unknown) => void)({
+      key: "ArrowRight", shiftKey: false, preventDefault() {}
+    });
+    assert.ok((harness.state[0] as ImageAnnotationMark[])[0]!.x > 0.1,
+      "Arrow keys must move the selected mark.");
+    assert.equal(stageCalls.length, 1, "Keyboard movement must also wait for the movement to finish.");
+    await waitFor(() => stageCalls.length === 2, "The completed keyboard edit was not staged.");
+    DeferredImage.instances[1]?.finish();
+    await waitFor(() => Boolean((harness.state[6] as { previewLoaded: boolean }).previewLoaded),
+      "The keyboard-edited raster did not load.");
+    tree = harness.render();
+    const undo = reactElements(tree).find(item => item.type === "Button" && item.props["aria-label"] === "Undo image mark");
+    assert.equal(undo?.props.disabled, false);
+    (undo?.props.onClick as () => void)();
+    await waitFor(() => stageCalls.length === 3, "Undo did not stage the restored mark.");
+    DeferredImage.instances[2]?.finish();
+    await waitFor(() => Boolean((harness.state[6] as { previewLoaded: boolean }).previewLoaded),
+      "The restored raster did not load.");
+    tree = harness.render();
+    const redoAfterUndo = reactElements(tree).find(item =>
+      item.type === "Button" && item.props["aria-label"] === "Redo image mark"
+    );
+    assert.equal(redoAfterUndo?.props.disabled, false, "Redo must be available after Undo.");
+    assert.equal((harness.state[0] as ImageAnnotationMark[])[0]!.x, 0.1);
+    save = reactElements(tree).find(item => item.type === "Button" && reactText(item) === "Save");
+    assert.equal(save?.props.disabled, false);
+    (save?.props.onClick as () => void)();
+    await waitFor(() => saves.length === 1, "Save did not receive the current staged raster.");
+    assert.equal(saves[0]?.revision, 3);
+    assert.equal(saves[0]?.staged?.preview.dataUrl, png(rasterBytes));
+    assert.equal(closed, true);
+  } finally {
+    if (originalImage) Object.defineProperty(globalThis, "Image", originalImage);
+    else Reflect.deleteProperty(globalThis, "Image");
+  }
+});
+
+class MockNode {
+  className = "";
+  title = "";
+  textContent = "";
+  type = "";
+  disabled = false;
+  checked = false;
+  value = "";
+  alt = "";
+  src = "";
+  isConnected = true;
+  parentElement: MockNode | null = null;
+  dataset: Record<string, string> = {};
+  children: MockNode[] = [];
+  action?: () => void;
+  menuItems?: Array<{ label: string; disabled?: boolean; onClick: () => void }>;
+  attributes = new Map<string, string>();
+  listeners = new Map<string, (...args: unknown[]) => void>();
+  classList = {
+    add: (...names: string[]) => { this.className = [this.className, ...names].filter(Boolean).join(" "); },
+    toggle: (name: string, force?: boolean) => {
+      const classes = new Set(this.className.split(/\s+/).filter(Boolean));
+      if (force ?? !classes.has(name)) classes.add(name); else classes.delete(name);
+      this.className = [...classes].join(" ");
+    }
+  };
+
+  constructor(readonly tagName: string) {}
+
+  append(...items: unknown[]): void {
+    for (const item of items) {
+      if (item instanceof MockNode) {
+        item.parentElement = this;
+        this.children.push(item);
+      }
+    }
+  }
+
+  replaceChildren(...items: unknown[]): void {
+    this.children = [];
+    this.append(...items);
+  }
+
+  addEventListener(name: string, callback: (...args: unknown[]) => void): void {
+    this.listeners.set(name, callback);
+  }
+
+  click(): void {
+    if (this.disabled) return;
+    this.action?.();
+    this.listeners.get("click")?.({ type: "click" });
+  }
+
+  pressKey(key: string): void {
+    if (this.tagName === "button" && (key === "Enter" || key === " ")) this.click();
+  }
+
+  setAttribute(name: string, value: string): void { this.attributes.set(name, value); }
+  focus(): void {}
+
+  querySelector(selector: string): MockNode | null {
+    if (selector === "input") return this.children.find(child => child.tagName === "input") ?? null;
+    return this;
+  }
+
+  querySelectorAll(selector: string): MockNode[] {
+    const className = selector.startsWith(".") ? selector.slice(1) : "";
+    return descendants(this).filter(node => className && node.className.split(/\s+/).includes(className));
+  }
+}
+
+function descendants(root: MockNode): MockNode[] {
+  return root.children.flatMap(child => [child, ...descendants(child)]);
+}
+
+function findNode(root: MockNode, predicate: (node: MockNode) => boolean): MockNode | undefined {
+  return [root, ...descendants(root)].find(predicate);
+}
+
+function makeReference(id = "image-1") {
+  return {
+    id,
+    kind: "screenshot",
+    uri: `references/${id}.png`,
+    title: "Screenshot",
+    notes: "Screenshot context",
+    sha256: hash(Buffer.from(id)),
+    byteLength: 12
+  };
+}
+
+function makeRendererContext(reference = makeReference()) {
+  const previewCalls: string[] = [];
+  const opens: Array<{ id: string; origin: string; trigger: MockNode }> = [];
+  let renderCount = 0;
+  const project = {
+    id: "project-1",
+    references: [reference],
+    editions: [{ id: "edition-1", name: "Story", referenceIds: [reference.id], story: { cues: [] } }]
+  };
+  const document = {
+    createElement: (tag: string) => new MockNode(tag),
+    querySelectorAll: () => [] as MockNode[]
+  };
+  const button = (label: string, action: () => void, options: Record<string, unknown> = {}) => {
+    const result = new MockNode("button");
+    result.type = "button";
+    result.textContent = label;
+    result.action = action;
+    result.disabled = Boolean(options.disabled);
+    result.className = String(options.className ?? "");
+    if (options.ariaLabel) result.setAttribute("aria-label", String(options.ariaLabel));
+    return result;
+  };
+  const textElement = (tag: string, text: string, className = "") => {
+    const result = new MockNode(tag);
+    result.textContent = text;
+    result.className = className;
+    return result;
+  };
+  const context: TestContext = {
+    project,
+    savedProject: structuredClone(project),
+    version: projectVersion,
+    activeProjectFilePath: "C:\\project\\demo.json",
+    projectConflict: false,
+    resourceBusy: false,
+    selectedResourceContent: new Set<string>(),
+    chatMentions: [],
+    chatSelectedEditionId: "edition-1",
+    selectedModelId: "unsupported-model",
+    referencePreviews: new Map<string, Promise<unknown>>(),
+    chatImageTiles: new MockNode("div"),
+    chatMessageInput: { value: "", focus() {} },
+    composerValueBeforeInput: "",
+    resizeChatComposer: () => {},
+    document,
+    window: {
+      demoCreator: {
+        getResourcePreview: async (id: string) => {
+          previewCalls.push(id);
+          return {
+            referenceId: id,
+            projectVersion,
+            mode: "image",
+            mimeType: "image/png",
+            dataUrl: png(rasterBytes),
+            sourceSha256: reference.sha256
+          };
+        }
+      }
+    },
+    getMentionDisplayLabel: (_kind: string, id: string) => id === reference.id ? "Screenshot" : id,
+    resourcePreviewIdentity: (value: { id: string; uri: string }) => JSON.stringify([value.id, value.uri]),
+    isCurrentResourcePreview: () => true,
+    getReferenceRepresentation: (value: { notes?: string }) =>
+      value.notes?.trim() ? { type: "text", content: value.notes } : { type: "resource" },
+    supportsNativeDocx: () => { throw new Error("Image selection must not query model compatibility."); },
+    renderChatPanel: () => { renderCount++; },
+    showImageMarkup: (value: { id: string }, trigger: MockNode, origin: string) =>
+      opens.push({ id: value.id, trigger, origin }),
+    showResourceMetadataPreview: () => {},
+    openReference: () => {},
+    showPreview: () => {},
+    editReference: () => {},
+    removeReference: () => {},
+    fluentBadge: (label: string) => textElement("span", label),
+    fluentIcon: (name: string) => textElement("svg", name),
+    button,
+    textElement,
+    fluentCheckbox: (label: string, checked: boolean) => {
+      const wrapper = textElement("label", label);
+      const input = new MockNode("input");
+      input.checked = checked;
+      wrapper.append(input);
+      return wrapper;
+    },
+    documentMenu: (_container: MockNode, label: string, items: NonNullable<MockNode["menuItems"]>) => {
+      const menu = button(label, () => {}, { className: "reference-menu" });
+      menu.menuItems = items;
+      return menu;
+    },
+    sendChatRequest: () => { throw new Error("Viewing or selecting an image must not send chat."); },
+    modelChange: () => { throw new Error("Viewing or selecting an image must not change the model."); }
+  };
+  return { context, project, opens, previewCalls, get renderCount() { return renderCount; } };
+}
+
+test("library and composer image buttons open the same viewer without Send or model changes", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const ui = makeRendererContext();
+  const row = loadFunction(source, "referenceRow", ui.context)(ui.project.references[0]) as MockNode;
+  const thumbnail = findNode(row, node => node.className.includes("reference-thumbnail-button"));
+  assert.ok(thumbnail);
+  assert.equal(thumbnail.tagName, "button");
+  assert.equal(thumbnail.type, "button");
+  assert.equal(thumbnail.attributes.get("aria-label"), "Open Screenshot image");
+  thumbnail.click();
+  thumbnail.pressKey("Enter");
+  assert.deepEqual(ui.opens.map(open => open.origin), ["library", "library"]);
+
+  const renderTiles = loadFunction(source, "renderSelectedImageTiles", ui.context);
+  ui.context.chatMentions = [{
+    kind: "reference", referenceId: "image-1", label: "Screenshot", start: 5, end: 16
+  }];
+  renderTiles();
+  const tiles = ui.context.chatImageTiles as MockNode;
+  const openButton = findNode(tiles, node => node.className === "chat-image-open");
+  assert.ok(openButton);
+  assert.equal(openButton.tagName, "button");
+  assert.equal(openButton.type, "button");
+  openButton.pressKey(" ");
+  await waitFor(() => ui.previewCalls.length >= 1, "The local image preview was not requested.");
+  assert.equal(tiles.children[0]?.children[1]?.children[1]?.textContent, "Saved notes only");
+  assert.deepEqual(ui.opens.map(open => open.origin), ["library", "library", "composer"]);
+
+  const getRepresentation = loadFunction(source, "getReferenceRepresentation", ui.context);
+  const getSelection = loadFunction(source, "getChatSelection", ui.context);
+  (ui.context.selectedResourceContent as Set<string>).add("image-1");
+  const selection = getSelection() as { referenceContexts: Array<{ referenceId: string; representation: { type: string } }> };
+  assert.deepEqual(JSON.parse(JSON.stringify(selection.referenceContexts)), [
+    { referenceId: "image-1", representation: { type: "resource" } }
+  ]);
+  assert.equal((getRepresentation(ui.project.references[0]) as { type: string }).type, "text");
+  assert.equal(ui.renderCount, 0);
+});
+
+test("image row has only thumbnail, Chat selection, and guarded reference actions", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const ui = makeRendererContext();
+  const rowFn = loadFunction(source, "referenceRow", ui.context);
+  const row = rowFn(ui.project.references[0]) as MockNode;
+  const labels = descendants(row).map(node => node.textContent).filter(Boolean);
+  assert.equal(labels.some(label => /^(Preview|Mark up|Include content in chat Send)$/.test(label)), false);
+  const actions = descendants(row).filter(node => node.tagName === "button");
+  const previewRequests = ui.previewCalls.length;
+  const chatAction = actions.find(node => node.textContent === "Add to Chat");
+  assert.ok(chatAction);
+  chatAction.click();
+  assert.equal((ui.context.selectedResourceContent as Set<string>).has("image-1"), true);
+  assert.equal(ui.renderCount, 1);
+  assert.equal(ui.previewCalls.length, previewRequests, "Add to Chat must not start another preview or model request.");
+
+  const menu = actions.find(node => node.className.includes("reference-menu"));
+  assert.ok(menu);
+  assert.deepEqual(JSON.parse(JSON.stringify(menu.menuItems?.map(item => item.label))), [
+    "Edit reference details", "Remove reference"
+  ]);
+  assert.equal(menu.menuItems?.[1]?.disabled, true, "A linked image must keep the existing removal guard.");
+  assert.equal(ui.opens.length, 0, "Adding image content must not open the viewer.");
+});
+
+test("Remove from Chat removes only matching image tokens and keeps other selected context", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const ui = makeRendererContext();
+  const message = "Keep this @Screenshot and @Other later";
+  const imageStart = message.indexOf("@Screenshot");
+  const otherStart = message.indexOf("@Other");
+  ui.context.chatMessageInput = { value: message, focus() {} };
+  ui.context.composerValueBeforeInput = message;
+  ui.context.chatMentions = [
+    { kind: "reference", referenceId: "image-1", label: "Screenshot", start: imageStart, end: imageStart + 11 },
+    { kind: "reference", referenceId: "other-image", label: "Other", start: otherStart, end: otherStart + 6 }
+  ];
+  (ui.context.selectedResourceContent as Set<string>).add("image-1");
+  (ui.context.selectedResourceContent as Set<string>).add("other-image");
+  const remove = loadFunction(source, "removeReferenceFromChat", ui.context);
+  remove("image-1");
+  assert.equal((ui.context.chatMessageInput as { value: string }).value, "Keep this and @Other later");
+  assert.deepEqual(
+    (ui.context.chatMentions as Array<{ referenceId: string }>).map(mention => mention.referenceId),
+    ["other-image"]
+  );
+  assert.equal((ui.context.selectedResourceContent as Set<string>).has("image-1"), false);
+  assert.equal((ui.context.selectedResourceContent as Set<string>).has("other-image"), true);
+});

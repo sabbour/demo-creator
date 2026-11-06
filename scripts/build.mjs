@@ -1,5 +1,6 @@
 import { build } from "esbuild";
-import { cp, mkdir, rm } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { cp, mkdir, readFile, rm } from "node:fs/promises";
 import { resolve } from "node:path";
 
 const root = process.cwd();
@@ -7,6 +8,22 @@ const output = resolve(root, "dist");
 
 await rm(output, { recursive: true, force: true });
 await mkdir(output, { recursive: true });
+
+if (process.platform === "win32") {
+  const nativeRoot = resolve(root, "native", "video-tools-paths");
+  const electronVersion = JSON.parse(await readFile(resolve(root, "node_modules", "electron", "package.json"), "utf8")).version;
+  const nodeGyp = resolve(root, "node_modules", "node-gyp", "bin", "node-gyp.js");
+  const result = spawnSync(process.execPath, [
+    nodeGyp, "rebuild", "--directory", nativeRoot,
+    `--target=${electronVersion}`, "--dist-url=https://electronjs.org/headers"
+  ], { cwd: root, stdio: "inherit", windowsHide: true });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw new Error("The Windows video-tool path helper did not build for this Electron version.");
+  const nativeOutput = resolve(output, "native");
+  await mkdir(nativeOutput, { recursive: true });
+  await cp(resolve(nativeRoot, "build", "Release", "video-tools-paths.node"),
+    resolve(nativeOutput, "video-tools-paths.node"));
+}
 
 await build({
   entryPoints: ["src/main/index.ts"],

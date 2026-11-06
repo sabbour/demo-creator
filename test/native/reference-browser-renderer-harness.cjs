@@ -1,3 +1,4 @@
+const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const net = require("node:net");
@@ -17,6 +18,8 @@ const { isTrustedAppWindow } = require(path.join(repoRoot, "src", "main", "trust
 const { ReferenceBrowserController } = require(path.join(repoRoot, "src", "main", "reference-browser.ts"));
 const { registerReferenceBrowserIpc } = require(path.join(repoRoot, "src", "main", "reference-browser-ipc.ts"));
 const { connectFixtureObservationDriver } = require("./reference-browser-playwright-driver.cjs");
+const selfTestMode = process.argv.includes("--self-test-handoff");
+const selfTestStepDeadlineMs = 10_000;
 
 function writeJson(stream, value) {
   fs.writeSync(stream.fd, `${JSON.stringify(value)}\n`, null, "utf8");
@@ -79,9 +82,268 @@ async function run() {
   let externalRequestCount = 0;
   let loopbackDebugOperations = 0;
   let taskActive = true;
-  let lastCloseResult = { kind: "closed" };
+  let lastCloseResult;
+  let disposeStateObserver = () => undefined;
+  const rendererConsoleErrors = [];
+  const selfTest = selfTestMode
+    ? {
+        status: "running",
+        phase: "startup",
+        opened: false,
+        windowCloseStarted: false,
+        closeHarnessControlRequested: false,
+        controlsActivated: [],
+        stateEvents: [],
+        returnObservations: []
+      }
+    : null;
   const startedAt = Date.now();
   const debuggingPort = await allocateLoopbackPort();
+
+  function getFailureDiagnostics() {
+    return {
+      rendererConsoleErrors: rendererConsoleErrors.slice(),
+      windowState: window && !window.isDestroyed()
+        ? {
+          isVisible: window.isVisible(),
+          isMinimized: window.isMinimized(),
+          isFocused: window.isFocused()
+        }
+        : null
+    };
+  }
+
+  function addFailureDiagnostics(diagnostics) {
+    if (!selfTest) return;
+    selfTest.rendererConsoleErrors = diagnostics.rendererConsoleErrors;
+    if (diagnostics.windowState) selfTest.windowState = diagnostics.windowState;
+  }
+
+  async function waitForSelfTest(check, failureMessage) {
+    const deadline = Date.now() + selfTestStepDeadlineMs;
+    let lastCompletedCheck = null;
+    let hasCompletedCheck = false;
+    let lastCheckStatus = "no-result";
+    while (Date.now() < deadline) {
+      if (closing && !selfTest.closeHarnessControlRequested) {
+        throw new Error("The fixture window closed before the self-test finished.");
+      }
+      let timeout;
+      let matched;
+      try {
+        matched = await Promise.race([
+          Promise.resolve().then(check).then((value) => ({ completed: true, value })),
+          new Promise((resolve) => {
+            timeout = setTimeout(() => resolve({ completed: false }), deadline - Date.now());
+          })
+        ]);
+      } finally {
+        if (timeout) clearTimeout(timeout);
+      }
+      if (matched.completed) {
+        hasCompletedCheck = true;
+        lastCompletedCheck = matched.value;
+        const ready = matched.value === true ||
+          (matched.value !== null &&
+            typeof matched.value === "object" &&
+            matched.value.ready === true);
+        if (ready) return matched.value;
+        lastCheckStatus = "false";
+      } else {
+        lastCheckStatus = "hung";
+      }
+      const remaining = deadline - Date.now();
+      if (remaining > 0) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(25, remaining)));
+      }
+    }
+    const error = new Error(failureMessage);
+    error.selfTestDiagnostic = {
+      lastCheckStatus,
+      lastCompletedCheck: hasCompletedCheck ? lastCompletedCheck : null
+    };
+    throw error;
+  }
+
+  async function readOpenFailureStatus() {
+    if (!window || window.isDestroyed()) {
+      return { status: "unavailable", error: "The fixture window is unavailable." };
+    }
+    let read;
+    try {
+      const result = await waitForSelfTest(() => {
+        read ??= window.webContents.executeJavaScript(`(() => {
+          const operationStatus = document.getElementById("browser-operation-status");
+          const controlStatus = document.getElementById("browser-control-status");
+          const openButton = document.getElementById("open-browser");
+          return {
+            operationStatusText: operationStatus?.textContent ?? null,
+            operationStatusHidden: operationStatus?.hidden ?? null,
+            controlStatusText: controlStatus?.textContent ?? null,
+            rootAriaBusy: document.getElementById("app")?.getAttribute("aria-busy") ?? null,
+            openButtonDisabled: openButton?.disabled ?? null
+          };
+        })()`).then((value) => ({ ready: true, value }));
+        return read;
+      }, "The renderer status diagnostic did not complete.");
+      return { status: "available", ...result.value };
+    } catch (error) {
+      return {
+        status: "unavailable",
+        error: error instanceof Error ? error.message.slice(0, 512) : "The renderer status read failed.",
+        waitDiagnostic: error && typeof error === "object" && error.selfTestDiagnostic
+          ? error.selfTestDiagnostic
+          : null
+      };
+    }
+  }
+
+  async function activateRendererControl(buttonId) {
+    if (!window || window.isDestroyed()) throw new Error("The fixture window is unavailable.");
+    window.focus();
+    window.webContents.focus();
+    const focusExpression = `(() => {
+      const rendererStatus = document.getElementById("browser-control-status")?.textContent ?? null;
+      const button = document.getElementById(${JSON.stringify(buttonId)});
+      if (!button) return { ready: false, reason: "missing", rendererStatus };
+      if (!(button instanceof HTMLButtonElement)) {
+        return { ready: false, reason: "not-button", rendererStatus };
+      }
+      if (button.disabled) return { ready: false, reason: "disabled", rendererStatus };
+      const visibilityState = document.visibilityState;
+      if (visibilityState !== "visible") {
+        return { ready: false, reason: "visibilitystate", visibilityState, rendererStatus };
+      }
+      button.focus();
+      if (document.activeElement !== button) {
+        return { ready: false, reason: "focus-rejected", visibilityState, rendererStatus };
+      }
+      return { ready: true, reason: "ready", visibilityState, rendererStatus };
+    })()`;
+    await waitForSelfTest(
+      () => window.webContents.executeJavaScript(focusExpression),
+      `The ${buttonId} control was not ready for keyboard activation.`
+    );
+    if (buttonId === "close-harness") selfTest.closeHarnessControlRequested = true;
+    selfTest.controlsActivated.push(buttonId);
+    window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Space" });
+    window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Space" });
+  }
+
+  async function waitForState(predicate, startIndex, failureMessage) {
+    let matched;
+    await waitForSelfTest(() => {
+      matched = selfTest.stateEvents.slice(startIndex).find(predicate);
+      return Boolean(matched);
+    }, failureMessage);
+    return matched;
+  }
+
+  async function runHandoffSelfTest() {
+    selfTest.phase = "open";
+    await activateRendererControl("open-browser");
+    const ready = await waitForState(
+      (state) => state.kind === "ready" &&
+        state.controlState === "agent" &&
+        state.visible &&
+        state.driverKind === "synthetic-fixture" &&
+        state.taskBound,
+      0,
+      "The fixture did not reach native and CDP ready state."
+    );
+    assert.equal(ready.protocolVersion, 2);
+    assert.equal(ready.supplyState, "unreviewed");
+    assert.equal(ready.maySend, false);
+    assert.ok(loopbackDebugOperations > 0, "The fixture must verify its loopback CDP binding.");
+    selfTest.nativeAndCdpReady = true;
+    selfTest.openedControlEpoch = ready.controlEpoch;
+
+    selfTest.phase = "take-over";
+    const takeoverStart = selfTest.stateEvents.length;
+    await activateRendererControl("take-over");
+    const manual = await waitForState(
+      (state) => state.kind === "ready" &&
+        state.controlState === "manual" &&
+        state.controlEpoch > ready.controlEpoch,
+      takeoverStart,
+      "The typed Take over control did not reach manual state."
+    );
+    assert.equal(manual.controlEpoch, ready.controlEpoch + 1);
+    assert.ok(selfTest.stateEvents.slice(takeoverStart).some(
+      (state) => state.controlState === "taking-over"
+    ));
+    selfTest.manualControlEpoch = manual.controlEpoch;
+
+    selfTest.phase = "return";
+    const returnStart = selfTest.stateEvents.length;
+    await activateRendererControl("give-control-back");
+    const returned = await waitForState(
+      (state) => state.kind === "ready" &&
+        state.controlState === "agent" &&
+        state.controlEpoch > manual.controlEpoch &&
+        state.visible &&
+        state.driverKind === "synthetic-fixture" &&
+        state.taskBound &&
+        !state.overlayHidden,
+      returnStart,
+      "The typed Give control back control did not return to agent state."
+    );
+    assert.equal(returned.controlEpoch, manual.controlEpoch + 1);
+    assert.equal(returned.supplyState, "unreviewed");
+    assert.equal(returned.maySend, false);
+    assert.ok(selfTest.stateEvents.slice(returnStart).some(
+      (state) => state.controlState === "returning"
+    ));
+    await waitForSelfTest(
+      () => selfTest.returnObservations.length === 1,
+      "The return transition did not produce one fresh viewport observation."
+    );
+    const returnObservation = selfTest.returnObservations[0];
+    assert.equal(returnObservation.pngValid, true);
+    assert.ok(returnObservation.pixelWidth > 0);
+    assert.ok(returnObservation.pixelHeight > 0);
+    selfTest.returnedControlEpoch = returned.controlEpoch;
+    selfTest.freshReturnViewport = returnObservation;
+
+    selfTest.phase = "capture";
+    await activateRendererControl("capture-browser");
+    let captureView;
+    await waitForSelfTest(async () => {
+      captureView = await window.webContents.executeJavaScript(`(() => {
+        const section = document.getElementById("capture-result");
+        const image = section?.querySelector("img");
+        const details = document.getElementById("capture-details")?.textContent ?? "";
+        const operation = document.getElementById("browser-operation-status")?.textContent ?? "";
+        return {
+          visible: Boolean(section && !section.hidden),
+          imageLoaded: Boolean(image && image.complete && image.naturalWidth > 0 && image.naturalHeight > 0),
+          pixelWidth: image?.naturalWidth ?? 0,
+          pixelHeight: image?.naturalHeight ?? 0,
+          sha256Present: /SHA-256 [a-f0-9]{64}/i.test(details),
+          localOnlyMessage: operation.includes("unreviewed and unavailable to Send")
+        };
+      })()`);
+      return captureView.visible && captureView.imageLoaded &&
+        captureView.sha256Present && captureView.localOnlyMessage;
+    }, "The renderer did not present a valid local-only PNG capture.");
+    selfTest.localCapture = captureView;
+
+    selfTest.phase = "close-browser";
+    await activateRendererControl("close-browser");
+    await waitForSelfTest(
+      () => lastCloseResult?.kind === "closed",
+      "The typed Close browser control did not confirm cleanup."
+    );
+    assert.equal(externalRequestCount, 0, "The fixture must not attempt external requests.");
+    assert.ok(selfTest.controlsActivated.includes("close-browser"));
+
+    selfTest.phase = "complete";
+    await activateRendererControl("close-harness");
+    await waitForSelfTest(
+      () => selfTest.windowCloseStarted,
+      "The typed Close fixture window control did not close the harness."
+    );
+  }
 
   try {
     const { htmlPath, preloadPath } = await buildRendererHarnessFiles();
@@ -101,6 +363,16 @@ async function run() {
       }
     });
     window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    if (selfTest) {
+      window.webContents.on("console-message", (details) => {
+        if (details.level === "error" && rendererConsoleErrors.length < 8) {
+          rendererConsoleErrors.push({
+            message: details.message.slice(0, 512),
+            lineNumber: details.lineNumber
+          });
+        }
+      });
+    }
     window.webContents.on("will-navigate", (event, url) => {
       if (url !== trustedUrl) event.preventDefault();
     });
@@ -127,7 +399,16 @@ async function run() {
       sessionGeneration: 1,
       isCurrent: () => taskActive,
       reevaluateCurrentViewport: async (png) => {
-        if (!taskActive || !isPngViewport(png)) return "no-longer-valid";
+        const dimensions = readPngViewportHeader(png);
+        if (selfTest) {
+          selfTest.returnObservations.push({
+            pngValid: dimensions !== null,
+            byteLength: png.byteLength,
+            pixelWidth: dimensions?.pixelWidth ?? 0,
+            pixelHeight: dimensions?.pixelHeight ?? 0
+          });
+        }
+        if (!taskActive || !dimensions) return "no-longer-valid";
         return "ready";
       }
     };
@@ -146,12 +427,32 @@ async function run() {
       loadNativeAddon: () => require(addonPath),
       onCloseResult: (result) => {
         lastCloseResult = result;
+        if (selfTest) selfTest.browserCloseResult = result.kind;
         writeJson(process.stdout, {
           kind: "reference-browser-close",
           result: result.kind
         });
       }
     });
+    if (selfTest) {
+      disposeStateObserver = controller.onStateChanged((owner, state) => {
+        if (owner !== window) return;
+        selfTest.opened = true;
+        selfTest.stateEvents.push({
+          kind: state.kind,
+          protocolVersion: state.protocolVersion,
+          controlState: state.controlState,
+          controlEpoch: state.controlEpoch,
+          visible: state.visible,
+          driverKind: state.driverKind,
+          taskBound: state.taskBound,
+          supplyState: state.supplyState,
+          maySend: state.maySend,
+          overlayHidden: state.overlayHidden,
+          overlayEpoch: state.overlayEpoch
+        });
+      });
+    }
     disposeIpc = registerReferenceBrowserIpc({
       ipcMain: require("electron").ipcMain,
       controller,
@@ -176,6 +477,7 @@ async function run() {
       if (closing) return;
       closing = true;
       phase = "close";
+      if (selfTest) selfTest.windowCloseStarted = true;
       void finish();
     });
     await window.loadURL(trustedUrl);
@@ -187,19 +489,63 @@ async function run() {
       modelCalls: 0,
       sdkCalls: 0,
       artifactDirectory: path.dirname(preloadPath),
-      elapsedMs: Date.now() - startedAt
+      elapsedMs: Date.now() - startedAt,
+      ...(selfTest ? { mode: "self-test-handoff" } : {})
     });
-  } catch {
-    writeJson(process.stderr, {
-      status: "harness-failed",
-      phase,
-      loopbackDebugOperations,
-      externalRequestCount,
-      modelCalls: 0,
-      sdkCalls: 0
-    });
-    exitCode = 1;
-    if (controller) {
+    if (selfTest) await runHandoffSelfTest();
+  } catch (error) {
+    if (selfTest && closing) return;
+    if (selfTest) {
+      const failedPhase = selfTest.phase;
+      const failureDiagnostics = getFailureDiagnostics();
+      selfTest.status = "failed";
+      selfTest.failure = error instanceof Error ? error.message : "The handoff self-test failed.";
+      if (error && typeof error === "object" && error.selfTestDiagnostic) {
+        selfTest.focusDiagnostic = error.selfTestDiagnostic;
+      }
+      if (failedPhase === "open") {
+        selfTest.openFailureStatus = await readOpenFailureStatus();
+      }
+      addFailureDiagnostics(failureDiagnostics);
+      const close = controller && window ? controller.invalidate(window) : null;
+      taskActive = false;
+      let cleanupResult = selfTest.opened
+        ? lastCloseResult?.kind ?? "not-confirmed"
+        : "not-opened";
+      if (close) {
+        try {
+          cleanupResult = (await close).kind;
+        } catch {
+          cleanupResult = "cleanup-pending";
+        }
+      }
+      selfTest.cleanupResult = cleanupResult;
+      selfTest.cleanupConfirmed = cleanupResult === "closed";
+      exitCode = selfTest.opened && cleanupResult !== "closed" ? 3 : 1;
+      writeJson(process.stderr, {
+        status: "self-test-failed",
+        phase: failedPhase,
+        cleanupResult,
+        loopbackDebugOperations,
+        externalRequestAttempts: externalRequestCount,
+        modelCalls: 0,
+        sdkCalls: 0,
+        physicalInputProof: false,
+        selfTest
+      });
+    } else {
+      writeJson(process.stderr, {
+        status: "harness-failed",
+        phase,
+        loopbackDebugOperations,
+        externalRequestCount,
+        modelCalls: 0,
+        sdkCalls: 0
+      });
+      exitCode = 1;
+    }
+    disposeStateObserver();
+    if (controller && !selfTest) {
       const close = window ? controller.invalidate(window) : null;
       taskActive = false;
       try { await close; } catch { /* Keep the harness failure result. */ }
@@ -210,6 +556,10 @@ async function run() {
   }
 
   async function finish() {
+    const failureDiagnostics = selfTest &&
+      (selfTest.phase !== "complete" || !selfTest.closeHarnessControlRequested)
+      ? getFailureDiagnostics()
+      : null;
     const close = controller ? controller.invalidate(window) : null;
     taskActive = false;
     let closeResult = lastCloseResult;
@@ -218,7 +568,24 @@ async function run() {
     } catch {
       closeResult = { kind: "cleanup-pending" };
     }
+    closeResult ??= { kind: "closed" };
     if (closeResult.kind !== "closed") exitCode = 3;
+    if (selfTest) {
+      selfTest.cleanupResult = closeResult.kind;
+      selfTest.cleanupConfirmed = closeResult.kind === "closed";
+      selfTest.status = selfTest.phase === "complete" &&
+        selfTest.windowCloseStarted &&
+        selfTest.closeHarnessControlRequested &&
+        closeResult.kind === "closed"
+        ? "passed"
+        : "failed";
+      if (selfTest.status !== "passed" && exitCode === 0) exitCode = 1;
+      if (selfTest.status !== "passed") {
+        selfTest.failure ??= "The harness closed before the handoff self-test completed.";
+        addFailureDiagnostics(failureDiagnostics ?? getFailureDiagnostics());
+      }
+    }
+    disposeStateObserver();
     disposeIpc();
     if (window && !window.isDestroyed()) {
       window.removeAllListeners("close");
@@ -231,7 +598,11 @@ async function run() {
       externalRequestCount,
       modelCalls: 0,
       sdkCalls: 0,
-      elapsedMs: Date.now() - startedAt
+      elapsedMs: Date.now() - startedAt,
+      ...(selfTest ? {
+        selfTest,
+        physicalInputProof: false
+      } : {})
     });
     app.exit(exitCode);
   }
@@ -248,6 +619,15 @@ function isPngViewport(bytes) {
     String.fromCharCode(...bytes.slice(12, 16)) === "IHDR" &&
     new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(16) > 0 &&
     new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(20) > 0;
+}
+
+function readPngViewportHeader(bytes) {
+  if (!isPngViewport(bytes)) return null;
+  const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return {
+    pixelWidth: header.getUint32(16),
+    pixelHeight: header.getUint32(20)
+  };
 }
 
 run().catch(() => {

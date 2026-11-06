@@ -1,0 +1,657 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { runInNewContext } from "node:vm";
+import * as ts from "typescript";
+
+type TestContext = Record<string, unknown>;
+type TestFunction = (...args: unknown[]) => unknown;
+
+async function readRendererSource(): Promise<string> {
+  return readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+}
+
+function findFunction(source: string, name: string): ts.FunctionDeclaration {
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === name
+  );
+  assert.ok(declaration && ts.isFunctionDeclaration(declaration), `Expected function ${name}.`);
+  return declaration;
+}
+
+function loadFunction(source: string, name: string, context: TestContext): TestFunction {
+  const declaration = findFunction(source, name);
+  const javascript = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  runInNewContext(`${javascript}\nglobalThis.__errorContractFunction = ${name};`, context);
+  return context.__errorContractFunction as TestFunction;
+}
+
+function makeDraftContext(
+  generateDescriptionDraft: () => Promise<unknown>
+): {
+  context: TestContext;
+  messages: Array<{ id: string; text: string; outcome: string }>;
+  notices: Array<[string, boolean]>;
+} {
+  const messages: Array<{ id: string; text: string; outcome: string }> = [];
+  const notices: Array<[string, boolean]> = [];
+  const edition = { id: "edition-1", name: "Main edition" };
+  let messageNumber = 0;
+  return {
+    context: {
+      Error,
+      project: { id: "project-1", editions: [edition] },
+      view: { kind: "edition", id: edition.id },
+      copilotReady: true,
+      selectedModelId: "model-1",
+      isWorkspaceBusy: () => false,
+      findEdition: () => edition,
+      savedProject: { description: "A saved description." },
+      chatRequestGeneration: 0,
+      chatFailure: null,
+      appendChatMessage: (role: string, text: string, outcome: string) => {
+        const id = role === "user" ? "user-card" : `assistant-${++messageNumber}`;
+        messages.push({ id, text, outcome });
+        return id;
+      },
+      activeChatMessageId: "",
+      generating: false,
+      chatRequestActive: false,
+      chatRequestDispatched: false,
+      updateHeader: () => {},
+      renderContent: () => {},
+      renderChatPanel: () => {},
+      setNotice: (text: string, isError = false) => notices.push([text, isError]),
+      persistChatState: async () => true,
+      beginChatStream: () => () => {},
+      markChatStreamIncomplete: () => {},
+      window: { demoCreator: { generateDescriptionDraft } },
+      version: "version-1",
+      chatState: { messages },
+      chatCandidate: null,
+      chatRequestDetails: null,
+      chatBatchRequestDetails: null,
+      chatAppliedChange: null,
+      chatUndoId: null,
+      chatEditorDiffIndex: 0,
+      chatStream: null,
+      requestDraft: () => {},
+      render: () => {}
+    },
+    messages,
+    notices
+  };
+}
+
+function makeChatRequestContext(
+  sendChatRequest: () => Promise<unknown>,
+  options: {
+    selection?: { editionIds: string[]; referenceContexts: unknown[]; error: null };
+    sendChatBatchRequest?: (...args: unknown[]) => Promise<unknown>;
+  } = {}
+): {
+  context: TestContext;
+  messages: Array<{ id: string; role: string; text: string; outcome: string }>;
+  notices: Array<[string, boolean]>;
+  input: { value: string };
+  mentions: unknown[];
+} {
+  const messages: Array<{ id: string; role: string; text: string; outcome: string }> = [];
+  const notices: Array<[string, boolean]> = [];
+  const input = { value: "Keep this message." };
+  const mentions: unknown[] = [];
+  let messageNumber = 0;
+  const project = { id: "project-1", editions: [{ id: "edition-1", name: "Launch", story: { cues: [] } }] };
+  const demoCreator: Record<string, unknown> = {
+    sendChatRequest,
+    cancelChatRequest: async () => {}
+  };
+  if (options.sendChatBatchRequest) {
+    demoCreator.sendChatBatchRequest = options.sendChatBatchRequest;
+  }
+  const context: TestContext = {
+    Error,
+    project,
+    chatState: { messages },
+    chatMessageInput: input,
+    chatModeSelect: { value: "interactive" },
+    chatRequestActive: false,
+    chatRequestGeneration: 0,
+    chatRequestDispatched: false,
+    chatBusy: false,
+    activeChatMessageId: "",
+    chatFailure: null,
+    chatStream: null,
+    chatCandidate: null,
+    chatBatchCandidate: null,
+    chatRequestDetails: null,
+    chatBatchRequestDetails: null,
+    chatMentions: mentions,
+    localVoiceController: null,
+    composerValueBeforeInput: input.value,
+    selectedModelId: "model-1",
+    selectedReasoningEffort: "balanced",
+    copilotReady: true,
+    projectConflict: false,
+    version: "version-1",
+    isWorkspaceBusy: () => false,
+    isDirty: () => false,
+    getChatSelection: () => options.selection ?? ({
+      editionIds: ["edition-1"],
+      referenceContexts: [],
+      error: null
+    }),
+    clearChatRequestDetails: () => {
+      context.chatRequestDetails = null;
+      context.chatBatchRequestDetails = null;
+    },
+    updateHeader: () => {},
+    refreshCopilotUsage: async () => {},
+    renderChatPanel: () => {},
+    render: () => {},
+    renderChatHistory: () => {},
+    markComposerDraftChange: () => {},
+    setNotice: (text: string, isError = false) => notices.push([text, isError]),
+    appendChatMessage: (role: string, text: string, outcome: string) => {
+      const id = `${role}-${++messageNumber}`;
+      messages.push({ id, role, text, outcome });
+      return id;
+    },
+    updateChatOutcome: (id: string, outcome: string) => {
+      const message = messages.find((entry) => entry.id === id);
+      if (message) message.outcome = outcome;
+    },
+    persistChatState: async () => true,
+    beginChatStream: () => () => {},
+    ensureBatchEditionCanvases: () => {},
+    openCanvas: () => {},
+    markChatStreamIncomplete: () => {},
+    window: { demoCreator }
+  };
+  return {
+    context,
+    messages,
+    notices,
+    input,
+    mentions
+  };
+}
+
+function connectChatStream(context: TestContext, source: string): (requestId: string) => void {
+  const listeners: Array<(event: Record<string, unknown>) => void> = [];
+  const window = context.window as { demoCreator: Record<string, unknown> };
+  window.demoCreator.onChatStream = (listener: (event: Record<string, unknown>) => void) => {
+    listeners.push(listener);
+    return () => {};
+  };
+  context.beginChatStream = loadFunction(source, "beginChatStream", context);
+  return (requestId) => {
+    const listener = listeners.at(-1);
+    assert.ok(listener, "Expected the request to subscribe to chat stream events.");
+    listener({
+      projectId: "project-1",
+      projectVersion: "version-1",
+      editionIds: ["edition-1"],
+      sequence: 1,
+      type: "start",
+      requestId
+    });
+  };
+}
+
+test("draft failures reach workspace status only for the current generation", async () => {
+  const source = await readRendererSource();
+  const failed = makeDraftContext(async () => {
+    throw new Error("Draft service failed.");
+  });
+  const generate = loadFunction(source, "generateDraft", failed.context);
+
+  await generate();
+
+  assert.deepEqual(failed.notices, [
+    ["Generating a draft from the project description…", false],
+    ["Draft service failed.", true]
+  ]);
+  assert.equal(failed.messages[0]?.outcome, "failed");
+  assert.equal(failed.messages.some((message) => message.outcome === "failed"), true);
+  assert.equal(failed.context.generating, false);
+  assert.equal(failed.context.chatRequestActive, false);
+
+  let rejectGeneration!: (error: Error) => void;
+  let signalStarted!: () => void;
+  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+  const pendingModel = new Promise<never>((_resolve, reject) => { rejectGeneration = reject; });
+  const stale = makeDraftContext(() => {
+    signalStarted();
+    return pendingModel;
+  });
+  const generateStale = loadFunction(source, "generateDraft", stale.context);
+  const pending = generateStale();
+  await started;
+  stale.context.chatRequestGeneration = Number(stale.context.chatRequestGeneration) + 1;
+  rejectGeneration(new Error("Late draft failure."));
+  await pending;
+
+  assert.deepEqual(stale.notices, [["Generating a draft from the project description…", false]]);
+  assert.equal(stale.messages.some((message) => message.text === "Late draft failure."), false);
+});
+
+test("Changes actions pass Apply and Discard promises to the existing run handler", async () => {
+  const source = await readRendererSource();
+  const declaration = findFunction(source, "renderEditionChanges");
+  const actions = new Map<string, ts.Expression>();
+  const visit = (node: ts.Node): void => {
+    const label = ts.isCallExpression(node) ? node.arguments[0] : undefined;
+    if (ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === "button" &&
+        label &&
+        ts.isStringLiteral(label) &&
+        (label.text === "Discard" || label.text === "Apply changes")) {
+      const callback = node.arguments[1];
+      if (callback) actions.set(label.text, callback);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(declaration);
+
+  for (const [label, expected] of [
+    ["Discard", "discardChatCandidate"],
+    ["Apply changes", "applyChatProposal"]
+  ] as const) {
+    const callback = actions.get(label);
+    assert.ok(callback && ts.isIdentifier(callback), `${label} must pass its async function directly.`);
+    assert.equal(callback.text, expected);
+  }
+
+  const notices: Array<[string, boolean]> = [];
+  let headerUpdates = 0;
+  const context: TestContext = {
+    Error,
+    projectConflict: false,
+    updateHeader: () => { headerUpdates++; },
+    setNotice: (text: string, isError = false) => notices.push([text, isError])
+  };
+  const run = loadFunction(source, "run", context);
+  run(async () => {
+    throw new Error("The project changed outside Demo Creator.");
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(notices, [
+    ["", false],
+    ["The project changed outside Demo Creator.", true]
+  ]);
+  assert.equal(context.projectConflict, true);
+  assert.equal(headerUpdates, 1);
+});
+
+test("chat send failures reach workspace status with the failed card text", async () => {
+  const source = await readRendererSource();
+  const errorText = "Provider request failed.";
+  let emitStart!: (requestId: string) => void;
+  const failed = makeChatRequestContext(async () => {
+    emitStart("stream-request-1");
+    throw new Error(errorText);
+  });
+  emitStart = connectChatStream(failed.context, source);
+  const mentions = [{ kind: "reference", referenceId: "reference-1", label: "Notes", start: 5, end: 11 }];
+  failed.mentions.push(...mentions);
+  failed.context.composerValueBeforeInput = failed.input.value;
+  const send = loadFunction(source, "sendChatRequest", failed.context);
+
+  await send();
+
+  assert.deepEqual(failed.notices.filter(([, isError]) => isError), [[errorText, true]]);
+  const failedCard = failed.messages.find((message) =>
+    message.id.startsWith("assistant-") && message.outcome === "failed"
+  );
+  assert.ok(failedCard, "Expected a failed assistant card.");
+  assert.equal(failedCard.text, errorText);
+  assert.equal(failed.context.chatBusy, false);
+  assert.equal(failed.context.chatRequestActive, false);
+  assert.equal(failed.context.activeChatMessageId, "");
+  assert.equal(failed.input.value, "Keep this message.");
+  assert.deepEqual(failed.mentions, mentions);
+  assert.equal((failed.context.chatFailure as { requestId: string }).requestId, "stream-request-1");
+
+  let renderedFailure: { text: string; requestId: string } | null = null;
+  const makeNode = () => ({
+    children: [] as unknown[],
+    className: "",
+    title: "",
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 100,
+    classList: { add: () => {} },
+    append(...items: unknown[]) { this.children.push(...items); },
+    prepend(...items: unknown[]) { this.children.unshift(...items); },
+    replaceChildren(...items: unknown[]) { this.children = items; },
+    setAttribute: () => {}
+  });
+  failed.context.chatHistory = makeNode();
+  failed.context.document = { createElement: makeNode };
+  failed.context.formatChatTime = () => "";
+  failed.context.textElement = () => makeNode();
+  failed.context.renderChatMarkdown = () => makeNode();
+  failed.context.fluentChatError = (text: string, requestId: string) => {
+    renderedFailure = { text, requestId };
+    return makeNode();
+  };
+  failed.context.chatPendingLabel = () => null;
+  failed.context.generating = false;
+  failed.context.isWorkspaceBusy = () => false;
+  failed.context.run = () => {};
+  failed.context.window = { demoCreator: { openExternalLink: () => {} } };
+  loadFunction(source, "renderChatHistory", failed.context)();
+  assert.deepEqual(renderedFailure, { text: errorText, requestId: "stream-request-1" });
+});
+
+test("an image rejection keeps the prompt, selected image, review work, and model", async () => {
+  const source = await readRendererSource();
+  const errorText = "The selected model rejected this image.";
+  let dispatchCount = 0;
+  const selection = {
+    editionIds: ["edition-1"],
+    referenceContexts: [{ referenceId: "image-1" }],
+    error: null
+  };
+  const failed = makeChatRequestContext(async () => {
+    throw new Error("The single-edition request must not run.");
+  }, {
+    selection,
+    sendChatBatchRequest: async () => {
+      dispatchCount += 1;
+      throw new Error(errorText);
+    }
+  });
+  const project = failed.context.project as {
+    editions: Array<{ reviewState?: string }>;
+    references?: unknown[];
+  };
+  const image = {
+    id: "image-1",
+    kind: "screenshot",
+    uri: "references/image.png",
+    annotations: { reviewedRenderedSha256: "reviewed-image-digest" }
+  };
+  project.editions[0]!.reviewState = "reviewed";
+  project.references = [image];
+  const projectBeforeSend = structuredClone(project);
+  const selectedImages = new Set(["image-1"]);
+  failed.context.selectedResourceContent = selectedImages;
+  failed.input.value = "Use @Image in this scene.";
+  failed.context.composerValueBeforeInput = failed.input.value;
+  const mention = {
+    kind: "reference",
+    referenceId: "image-1",
+    label: "Image",
+    start: 4,
+    end: 10
+  };
+  failed.mentions.push(mention);
+  const selectedModelId = "vision-model";
+  failed.context.selectedModelId = selectedModelId;
+  const send = loadFunction(source, "sendChatRequest", failed.context);
+
+  await send();
+
+  assert.equal(dispatchCount, 1, "The app must not retry a rejected image automatically.");
+  assert.deepEqual(failed.notices.filter(([, isError]) => isError), [[errorText, true]]);
+  assert.equal(failed.input.value, "Use @Image in this scene.");
+  assert.deepEqual(failed.mentions, [mention]);
+  assert.equal(selectedImages.has("image-1"), true);
+  assert.deepEqual(project, projectBeforeSend);
+  assert.equal(failed.context.selectedModelId, selectedModelId);
+  assert.equal(failed.context.chatBusy, false);
+  assert.equal(failed.context.chatRequestActive, false);
+});
+
+test("batch request details identify failures when no stream ID arrives", async () => {
+  const source = await readRendererSource();
+  const batchSelection = {
+    editionIds: ["edition-1"],
+    referenceContexts: [{ referenceId: "reference-1" }],
+    error: null
+  };
+  const failed = makeChatRequestContext(async () => {
+    throw new Error("The single-edition request must not run.");
+  }, {
+    selection: batchSelection,
+    sendChatBatchRequest: async () => ({
+      candidate: {
+        message: "The story already matches.",
+        editions: [{ editionId: "edition-1", editionName: "Launch", diff: [] }]
+      },
+      details: { requestId: "batch-details-request" }
+    })
+  });
+  failed.context.ensureBatchEditionCanvases = () => {
+    throw new Error("Could not open the target canvas.");
+  };
+  const send = loadFunction(source, "sendChatRequest", failed.context);
+
+  await send();
+
+  assert.equal((failed.context.chatFailure as { requestId: string }).requestId, "batch-details-request");
+  assert.equal(failed.input.value, "Keep this message.");
+});
+
+test("no-change single and batch replies keep the exact response and clear the submitted composer", async () => {
+  const source = await readRendererSource();
+  const response = "The selected stories already match this request.";
+  const batchSelection = {
+    editionIds: ["edition-1"],
+    referenceContexts: [{ referenceId: "reference-1" }],
+    error: null
+  };
+  const batchCalls: unknown[][] = [];
+  const batch = makeChatRequestContext(async () => {
+    throw new Error("The single-edition request must not run.");
+  }, {
+    selection: batchSelection,
+    sendChatBatchRequest: async (...args: unknown[]) => {
+      batchCalls.push(args);
+      return {
+        candidate: {
+          message: response,
+          editions: [{ editionId: "edition-1", editionName: "Launch", diff: [] }]
+        },
+        details: { requestId: "batch-request-1" }
+      };
+    }
+  });
+  batch.input.value = "Keep @Notes unchanged.";
+  batch.context.composerValueBeforeInput = batch.input.value;
+  batch.mentions.push({
+    kind: "reference",
+    referenceId: "reference-1",
+    label: "Notes",
+    start: 5,
+    end: 11
+  });
+  const previousMessage = { id: "earlier", role: "assistant", text: "Earlier reply.", outcome: "sent" };
+  batch.messages.push(previousMessage);
+  const originalProject = structuredClone(batch.context.project);
+  const sendBatch = loadFunction(source, "sendChatRequest", batch.context);
+
+  await sendBatch();
+
+  assert.equal(batch.messages.find((entry) => entry.text === response)?.text, response);
+  assert.deepEqual(
+    (batch.context.chatBatchCandidate as { editions: Array<{ diff: unknown[] }> }).editions[0]?.diff,
+    []
+  );
+  assert.deepEqual(batchCalls, [[
+    "Keep @Notes unchanged.",
+    ["edition-1"],
+    "model-1",
+    "version-1",
+    "balanced",
+    batchSelection.referenceContexts
+  ]]);
+  assert.equal(batch.input.value, "");
+  assert.equal(batch.context.composerValueBeforeInput, "");
+  assert.deepEqual(batch.mentions, []);
+  assert.equal(batch.messages.find((entry) => entry.id === "earlier"), previousMessage);
+  assert.deepEqual(batch.context.project, originalProject);
+  assert.equal(batch.context.selectedModelId, "model-1");
+  assert.equal(batch.context.selectedReasoningEffort, "balanced");
+  assert.deepEqual(batchSelection.editionIds, ["edition-1"]);
+  assert.equal(batch.notices.at(-1)?.[0], "No story changes. Discard the proposal to continue.");
+
+  const renderedButtons: Array<{ text: string; disabled: boolean }> = [];
+  const makeNode = () => ({
+    children: [] as unknown[],
+    className: "",
+    append(...items: unknown[]) { this.children.push(...items); }
+  });
+  const liveCard = makeNode() as ReturnType<typeof makeNode> & {
+    hidden: boolean;
+    replaceChildren(...items: unknown[]): void;
+  };
+  liveCard.hidden = true;
+  liveCard.replaceChildren = (...items) => { liveCard.children = items; };
+  batch.context.chatLiveCard = liveCard;
+  batch.context.document = { createElement: makeNode };
+  batch.context.textElement = (_tag: string, text: string) => ({ text });
+  batch.context.getMentionDisplayLabel = () => null;
+  batch.context.button = (
+    text: string,
+    _action: () => void,
+    buttonOptions: { disabled?: boolean } = {}
+  ) => {
+    const button = { text, disabled: Boolean(buttonOptions.disabled) };
+    renderedButtons.push(button);
+    return button;
+  };
+  batch.context.openBatchEditionReview = () => {};
+  batch.context.discardChatBatchCandidate = () => {};
+  batch.context.applyChatBatchProposal = () => {};
+  loadFunction(source, "renderChatLiveCard", batch.context)();
+  assert.equal(renderedButtons.find((button) => button.text === "Apply changes")?.disabled, true);
+  assert.equal(renderedButtons.some((button) => button.text === "Discard batch"), true);
+  assert.equal(liveCard.children.some((child) =>
+    (child as { text?: string }).text === "The batch does not change any stories."
+  ), true);
+
+  const single = makeChatRequestContext(async () => ({
+    candidate: {
+      message: response,
+      diff: [],
+      story: { cues: [] },
+      editionId: "edition-1"
+    },
+    details: { requestId: "single-request-1" }
+  }));
+  const sendSingle = loadFunction(source, "sendChatRequest", single.context);
+
+  await sendSingle();
+
+  assert.equal(single.messages.find((entry) => entry.text === response)?.text, response);
+  assert.deepEqual((single.context.chatCandidate as { diff: unknown[] }).diff, []);
+  assert.equal(single.input.value, "");
+  assert.equal(single.notices.at(-1)?.[0], "No story changes. Discard the proposal to continue.");
+});
+
+test("pre-dispatch save failure keeps the draft and mention tags", async () => {
+  const source = await readRendererSource();
+  const preflight = makeChatRequestContext(async () => {
+    throw new Error("The request must not be sent.");
+  });
+  const mention = { kind: "reference", referenceId: "reference-1", label: "Notes", start: 5, end: 11 };
+  preflight.input.value = "Keep @Notes in the draft.";
+  preflight.context.composerValueBeforeInput = preflight.input.value;
+  preflight.mentions.push(mention);
+  preflight.context.persistChatState = async () => false;
+  const send = loadFunction(source, "sendChatRequest", preflight.context);
+
+  await assert.rejects(() => send() as Promise<unknown>, /chat state could not be saved/);
+
+  assert.equal(preflight.input.value, "Keep @Notes in the draft.");
+  assert.equal(preflight.context.composerValueBeforeInput, "Keep @Notes in the draft.");
+  assert.deepEqual(preflight.mentions, [mention]);
+  assert.equal(preflight.context.chatRequestDispatched, false);
+  assert.equal(preflight.messages.at(-1)?.outcome, "not-sent");
+});
+
+test("stopping a dispatched request keeps its draft, mentions, and stream request ID", async () => {
+  const source = await readRendererSource();
+  let emitStart!: (requestId: string) => void;
+  let rejectRequest!: (error: Error) => void;
+  let signalStarted!: () => void;
+  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+  const pendingRequest = new Promise<never>((_resolve, reject) => { rejectRequest = reject; });
+  const stopped = makeChatRequestContext(() => {
+    emitStart("stopped-request-1");
+    signalStarted();
+    return pendingRequest;
+  });
+  const mention = { kind: "reference", referenceId: "reference-1", label: "Notes", start: 5, end: 11 };
+  stopped.input.value = "Keep @Notes after stop.";
+  stopped.context.composerValueBeforeInput = stopped.input.value;
+  stopped.mentions.push(mention);
+  emitStart = connectChatStream(stopped.context, source);
+  const send = loadFunction(source, "sendChatRequest", stopped.context);
+  const pending = send();
+  await started;
+  await loadFunction(source, "stopChatRequest", stopped.context)();
+
+  assert.equal((stopped.context.chatStream as { requestId: string }).requestId, "stopped-request-1");
+  assert.equal(stopped.input.value, "Keep @Notes after stop.");
+  assert.equal(stopped.context.composerValueBeforeInput, "Keep @Notes after stop.");
+  assert.deepEqual(stopped.mentions, [mention]);
+  assert.equal(stopped.messages[0]?.outcome, "interrupted");
+
+  rejectRequest(new Error("Late response after stop."));
+  await pending;
+
+  assert.equal(stopped.messages.some((entry) => entry.text === "Late response after stop."), false);
+  assert.equal(stopped.input.value, "Keep @Notes after stop.");
+});
+
+test("stale chat send failures do not replace newer request state", async () => {
+  const source = await readRendererSource();
+  const errorText = "Late provider failure.";
+  let rejectRequest!: (error: Error) => void;
+  let signalStarted!: () => void;
+  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+  const pendingRequest = new Promise<never>((_resolve, reject) => { rejectRequest = reject; });
+  const stale = makeChatRequestContext(() => {
+    signalStarted();
+    return pendingRequest;
+  });
+  const send = loadFunction(source, "sendChatRequest", stale.context);
+  const pending = send();
+  await started;
+  stale.context.chatRequestGeneration = Number(stale.context.chatRequestGeneration) + 1;
+  stale.context.chatRequestActive = true;
+  stale.context.chatRequestDispatched = false;
+  stale.context.chatBusy = true;
+  stale.context.activeChatMessageId = "newer-user";
+  const newerFailure = { messageId: "newer-error", requestId: "newer-request", retry: async () => {} };
+  const newerStream = { requestId: "newer-request", sequence: 1, text: "", terminal: false, incomplete: false };
+  stale.context.chatFailure = newerFailure;
+  stale.context.chatStream = newerStream;
+  stale.mentions.push({ kind: "reference", referenceId: "newer-reference" });
+  stale.input.value = "Newer composer draft.";
+  stale.context.composerValueBeforeInput = "Newer composer draft.";
+  rejectRequest(new Error(errorText));
+  await pending;
+
+  assert.deepEqual(stale.notices.filter(([, isError]) => isError), []);
+  assert.equal(stale.messages.some((message) => message.text === errorText), false);
+  assert.equal(stale.context.chatRequestActive, true);
+  assert.equal(stale.context.chatRequestDispatched, false);
+  assert.equal(stale.context.chatBusy, true);
+  assert.equal(stale.context.activeChatMessageId, "newer-user");
+  assert.equal(stale.input.value, "Newer composer draft.");
+  assert.equal(stale.context.composerValueBeforeInput, "Newer composer draft.");
+  assert.equal(stale.context.chatFailure, newerFailure);
+  assert.equal(stale.context.chatStream, newerStream);
+  assert.deepEqual(stale.mentions, [{ kind: "reference", referenceId: "newer-reference" }]);
+});

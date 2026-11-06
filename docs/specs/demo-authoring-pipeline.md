@@ -110,7 +110,9 @@ one source:
 2. Every on-screen action is anchored to a narration word or to a fraction of
    the cue's audio clock, so timing follows the narration when it changes.
 3. Every stage produces content-hashed outputs, so the same source produces
-   the same outputs and a change invalidates only the affected stages.
+   reproducible compiled artifacts from pinned accepted inputs, and a change
+   invalidates only affected stages. Fresh model generation is not promised
+   to produce identical text.
 4. Language models draft open-ended content, a decision model makes
    closed-ended calls, and deterministic checks decide pass or fail. See
    [ADR 0002](../architecture/decisions/0002-llm-generation-with-decision-model-control.md)
@@ -168,6 +170,10 @@ project service, or team sync. See
 
 - **PIPE-M1-1:** An author can create and edit a project name and description,
   add and edit project-level references, and create, rename, and edit editions.
+  When no project is active, Chat may initiate this same creation flow under
+  the Proposed [CHAT-55 Welcome flow](./chat-and-agent-ui.md#create-a-project-from-welcome-chat--proposed).
+  It does not bypass the required project fields, folder choice, or storage
+  safeguards.
 - **PIPE-M1-2:** An edition links to project references only by their IDs. It
   cannot own, copy, or change the project reference records. An author must
   unlink a reference from every edition before deleting it.
@@ -376,9 +382,58 @@ documents. It does not introduce a parallel `Resource` model.
 
   Current `safe-media.ts` has no explicit file-size ceiling; do not describe
   one as existing validation. Keep the applicable validation above. Use
-  documented SDK and selected-model constraints when available, with their
-  stated units. Do not add local file, batch, clipboard, preview, IPC, or
-  pixel budgets as product requirements.
+  Copilot-reported image constraints under `PIPE-RESOURCE-10`, with their
+  established units. Do not add app-specific outbound image-count or byte
+  ceilings. Preserve existing local file validation, exact-byte and provenance
+  checks, and IPC and memory-safety limits; these are not model ceilings.
+  Do not add local file, batch, clipboard, preview, IPC, or pixel budgets as
+  product requirements. Missing numeric image limits do not establish that
+  the selected model is incompatible.
+
+  **Retained-image interaction revision — Proposed.** The current renderer
+  has local thumbnails but separate Preview, Mark up, Edit, Remove, and
+  content-selection controls. Replace that image-row pattern with a clickable
+  thumbnail, **Add to Chat**, and an overflow menu. The thumbnail is a named
+  button, such as **Open Clipboard image**, with visible focus and Enter/Space
+  support. It opens the same expanded-image viewer as a selected image in
+  [CHAT-54](./chat-and-agent-ui.md#intended-behavior-and-requirements).
+  Put markup on the expanded image under PIPE-RESOURCE-14; do not retain
+  separate image-row Preview and Mark up buttons. Keep **Edit reference
+  details** and **Remove reference** in the existing Fluent overflow pattern.
+  Preserve linked-reference removal protection and ordinary safe save ordering.
+
+  Replace **Include content in chat Send** with **Add to Chat**. For a retained
+  image, this explicitly selects image content for a later Chat request and
+  shows its composer tile. Once image content is selected, offer **Remove
+  from Chat**. That action removes the corresponding composer selection, not
+  the library Reference or its file. Keep a notes-only mention visibly distinct
+  until the author explicitly selects image content. Adding a Reference to the
+  library alone does not add it to Chat. These controls do not send a request,
+  select another model, change edition targets/links, or grant apply authority.
+
+  Reuse `getResourcePreview(referenceId, expectedVersion)` through the existing
+  trusted preload/main IPC. Filesystem access, validation, safe SVG conversion,
+  and flattened-annotation reading stay in main. Display the current flattened
+  rendering when annotations exist; expansion must not silently substitute the
+  original image for a redacted rendering. Accept only the expected image-mode
+  response with matching Reference ID/version and supported raster MIME/data
+  URL. Do not use a Reference URI, clipboard text, arbitrary `data:` value,
+  external URL, or `file://` path as the image source. No custom image protocol
+  or second media pipeline is needed.
+
+  Reuse the existing preview cache and bind results to the project path/version,
+  Reference identity, current viewer/composer owner, and connected target.
+  Reject late results after removal, source/annotation change, viewer close,
+  or project switch, including a same-version switch to a different path.
+  Clear invalidated preview state; do not persist image bytes/URLs in Chat
+  metadata or create object URLs. A cached thumbnail is not a live filesystem
+  watcher or an immutable outgoing-request preview; retain exact content
+  validation at Send. Show loading, then the real image or **Preview
+  unavailable**, keeping its name and recovery/removal controls usable.
+  Preview failures never authorize omitting selected content. Local previews
+  remain available without Copilot or model image support. Do not invoke
+  enrichment, model calls, uploads, new document rendering, or video decoding
+  to implement this retained-image interaction.
 - **PIPE-RESOURCE-7 — Drop and operation safety:** Show idle, drag-over,
   unsupported, busy/disabled, and error states on the target. Import only a
   drop on that target. Prevent a file or URL drop elsewhere from navigating
@@ -464,11 +519,63 @@ documents. It does not introduce a parallel `Resource` model.
   | Resource | Proposed runtime representation |
   | --- | --- |
   | Markdown and plain text | Decode supported text locally and include the exact text in the inspectable prompt with its resource ID and display name. Do not expand Markdown links, includes, or embedded resources. Report decoding failure; do not send a filename as if it were the text. |
-  | Images | Supply the exact validated image bytes as SDK blob attachments (`type: "blob"`, `data`, `mimeType`, optional `displayName`) when the image has no annotations. If it has annotations, supply only the current, reviewed flattened rendering; never supply the original or editable marks. Rasterize SVG through the safe path first; disclose any conversion and show the actual supplied image. Require a selected model with verified vision support and follow its documented media, image-count, and size constraints. |
+  | Images | Supply the exact validated image bytes as SDK blob attachments (`type: "blob"`, `data`, `mimeType`, optional `displayName`) when the image has no annotations. If it has annotations, supply only the current, reviewed flattened rendering; never supply the original or editable marks. Rasterize SVG through the safe path first; disclose any conversion and show the actual supplied image. Require an explicitly selected, currently available model whose account-bound Copilot SDK metadata reports `capabilities.supports.vision === true`. Apply the image capability and limit policy below, not a model-ID allowlist. |
   | Word (`.docx` only) | Let the selected model interpret the original file natively. Supply the exact original bytes from the retained project copy, unchanged, as a native file attachment only when the installed SDK transport and currently selected model have a verified DOCX-input contract with compatible documented limits. Do not parse ZIP/XML, extract text, convert to local text, add parser dependencies, or launch Office. A filename, path, or accepted attachment alone does not prove Word comprehension. If SDK transport or selected-model support is absent or unverified, block the relevant content-aware Send with a clear error and preserve the import; do not switch models or fetch a URL. Reject `.doc` with a clear unsupported-format error. |
   | Videos | Build a timestamped evidence package from the selected local MP4/WebM using the adaptive, reviewable pipeline in `PIPE-RESOURCE-12`. Decode media locally; send only selected evidence frames to the chosen image-capable model and, after separate disclosure and consent, the extracted audio to configured Azure Speech for transcription. Do not send the original video to either service. Keep observed facts separate from inferences; link every claim to a source time and evidence item. No resource is included without selection, analysis does not edit a story, and a later story request needs its own deliberate Send and explicit Apply. The architecture is accepted, but the Azure connection, adaptive limits, evidence format, and renderer are not implemented capabilities. |
   | Public URLs | Include only the sanitized origin/path, selected validated public metadata, and page evidence reviewed under `PIPE-RESOURCE-15`. Remove query/fragment values and secret-like path segments. A direct image uses its reviewed page capture, or only its reviewed flattened rendering when marked. A video link uses a reviewed page/poster capture only; never send remote video bytes or claim to have read the video. |
   | Authenticated pages | Include only screenshots and visible text or accessibility data that the author selected, locally redacted, and reviewed through `PIPE-RESOURCE-15`. Do not include cookies, tokens, browser storage, raw tenant or subscription IDs, or unreviewed content. |
+
+  **Copilot-reported image limits amendment — Proposed; acceptance Planned.**
+  On 2026-11-06, the author selected: "Use only Copilot-reported limits; let
+  Copilot reject larger requests". This records the chosen policy, not
+  implementation or successful Sonnet image-request evidence.
+
+  - Require `ModelInfo.capabilities.supports.vision === true` in the current,
+    account-bound model inventory. Explicit false means unsupported; absent
+    support means unknown. Both block image Send. Malformed vision capability
+    or image-limit metadata also blocks Send. Model availability, a display
+    name, and prior comprehension evidence for another model do not replace
+    this check.
+  - Read optional image constraints independently from
+    `capabilities.limits.vision`: `supported_media_types`,
+    `max_prompt_images`, and `max_prompt_image_size`. Missing fields mean
+    **Not reported**, not unsupported. When present, media types must be an
+    array of nonblank strings and numeric limits must be positive safe
+    integers. Reject malformed values rather than treating them as absent.
+    Keep the app's PNG/JPEG/WebP allowlist. Intersect it with reported media
+    types when present, and enforce a reported image count. An empty reported
+    media list allows no image MIME type.
+  - Enforce a reported size constraint only when the pinned SDK source
+    establishes its unit and scope. The inspected SDK 1.0.28
+    `dist\types.d.ts` declares `max_prompt_image_size` as a number without a
+    unit. Preserve that raw value as evidence, but do not compare it with
+    decoded bytes, base64 length, pixels, or an aggregate request size by
+    inference. Show **Size limit: Not reported (unit unknown)** when a valid
+    value has no established unit. This uncertainty alone does not block a
+    vision-capable model.
+  - Do not add local outbound image-count or byte budgets. Do not infer
+    Copilot limits from another model, context-window size, direct provider
+    API limits, or IDE format support. Keep the existing main-process trust,
+    local file validation, SDK blob transport, exact reviewed bytes, MIME,
+    digest, provenance, consent, and IPC and memory-safety checks. Recheck
+    current model eligibility, reported constraints, and the bound resource
+    bytes immediately before outbound dispatch. A changed model, account,
+    readiness state, or resource must not reuse stale eligibility.
+  - Copilot may reject a request that passes local checks, including one
+    whose size limit was not reported. Report the rejection without claiming
+    image comprehension. Preserve the draft, selected References, and
+    retained imports. Do not switch models or resend automatically. This
+    image policy does not change the separate native DOCX contract.
+
+  **Planned offline acceptance:** Use recording or fake SDK fixtures, not a
+  live model request. Verify Sonnet with valid vision metadata and compatible
+  reported limits; vision true with missing optional limits; false or unknown
+  vision; and malformed metadata. Check reported count boundaries and MIME
+  mismatches, with zero outbound sends for rejected inputs. A valid,
+  unit-unknown `max_prompt_image_size` must not become a byte ceiling. Check
+  model/account/readiness changes and changed resource bytes before dispatch.
+  Simulate server rejection and verify preserved work, no model switch, and
+  no automatic retry. These checks remain Planned.
 
   SDK evidence is the installed official `@github/copilot-sdk` **1.0.28**:
   `README.md` documents file-path and base64 image attachments;
@@ -799,6 +906,12 @@ documents. It does not introduce a parallel `Resource` model.
   or install tools. It also provides official Windows links and `winget`
   instructions.
 
+  **Proposed production extension:** Automatic FFmpeg discovery/recheck and
+  manual override are specified in
+  [SET-31 through SET-35](./setup-and-connections-wizard.md#local-ffmpeg-prerequisite-proposed).
+  They do not change this accepted detect-then-select/verify baseline until
+  their bounded verification and WinGet-resolution contract is reviewed.
+
   The reported FFmpeg 9.0.2 pair is GPLv3 and 455,444,480 bytes.
   `THIRD_PARTY_NOTICES.md` is included in distribution. The author-provided
   model avoids bundling that pair; it does not establish that every
@@ -928,6 +1041,56 @@ documents. It does not introduce a parallel `Resource` model.
   it. If the registry is absent after restart, a binding is unknown, or a
   file is unknown or changed, preserve it and refuse deletion. Do not infer
   ownership from file contents or scan the project for unclaimed files.
+
+  **Expanded image interaction revision — Proposed.** Reuse the existing
+  annotation editor inside the shared expanded-image viewer in PIPE-RESOURCE-6.
+  The current engine supports rectangle, arrow, highlight, text label, redact,
+  and blur marks, with Select and local Undo/Redo. It does not implement
+  Pencil/freehand, pinned comments, or comment threads. Do not show controls
+  that imply those capabilities or relabel a text label as a comment system.
+  No new annotation engine, schema, or persistence system is part of this
+  interaction revision.
+
+  Open in view/select mode without creating a mark. Keep the image dominant,
+  with a compact floating toolbar on the image rather than a separate,
+  permanently visible inspector. Offer Arrow, Rectangle, Text note, color,
+  selected-mark deletion, and accessible selection controls. Keep the other
+  supported tools and Undo/Redo in compact secondary controls; keep **Redact**
+  named and discoverable. Show **Blur is not secure redaction** when relevant.
+  Keep numeric position/size fields, keyboard mark creation, and mark selection
+  available through **Mark details**, not as the default layout. Preserve
+  pointer-cancel behavior and keyboard movement/delete/Undo/Redo. All controls
+  need accessible names, visible focus, and usable narrow/200%-zoom layouts.
+
+  Use **Discard** and **Save** for the local edit, not a second review dialog.
+  For a draft with marks, prepare the flattened preview through the existing
+  stage operation after a completed edit gesture. Serialize staging; do not
+  stage every pointer movement. Show the exact returned raster in the same viewer; keep
+  Save disabled until that raster loads successfully and matches the latest
+  draft. Editing again invalidates its ready-to-save state. Staging alone
+  grants no review or save approval. Clicking Save explicitly reviews the
+  displayed revision/rendered hash through the existing main review operation,
+  then saves its binding through the guarded project-store path. Do not bind
+  an unreviewed draft into the saved project. Preserve the zero-mark validated
+  original route without an empty-render requirement.
+
+  Bind pending stage/review/save work to the viewer instance, project
+  path/version, Reference ID, source identity, annotation revision, and current
+  draft. Recheck after asynchronous work; reject wrong-owner or stale results
+  rather than showing or saving them as current. On rendering or save failure,
+  keep editable marks, local Undo/Redo, the last saved binding, and required
+  recovery files; show the failure and do not close or report success. Discard
+  abandons the current draft and keeps the last saved revision. Closing a
+  dirty viewer must offer continued editing or explicit discard, not silently
+  lose marks. Retain the existing staged-file ownership and history-pinning
+  rules; no file scan or new draft-persistence system is authorized.
+
+  Return focus to the actual invoking thumbnail, or a surviving parent control
+  if that thumbnail no longer exists. Local Save does not add an image to Chat,
+  send a model request, or authorize Apply. Show **Saved locally. Not sent to
+  Copilot.** only after successful project persistence. A later content-aware
+  request still requires explicit Send, exact-render review when marks exist,
+  and all selected-model capability and source/digest checks.
 - **PIPE-RESOURCE-15 — Public and authenticated page references:** The full
   reference-reading flow remains Proposed.
   [ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md#decision)
@@ -1092,6 +1255,18 @@ not evidence that the new navigation or settings exist.
   the separately proposed
   [target and batch contract](./chat-and-agent-ui.md#cross-edition-chat-and-canvas-scope-proposed);
   it does not change ownership of project references.
+- **PIPE-PROJECT-UI-7 — Screenshot corrections (Proposed):** Refine the
+  existing Fluent 2 sidebar under `PIPE-PROJECT-UI-1`, `2`, and `6`; do not
+  redesign it. Show **Projects** and **Editions** at least at navigation-body
+  text size, with readable chevrons and aligned label baselines. Use consistent
+  indentation for project → section → child: align Project details,
+  References, and Editions at the project-child level; indent reference
+  items, including clipboard images, under References and edition rows under
+  Editions. Align sibling labels, icons, and expansion controls consistently.
+  Put the sidebar collapse control in the top Projects header, not above
+  Settings in the footer. Keep Settings at the bottom and retain the collapsed
+  rail's expand control, keyboard expansion, focus, active selection, and
+  dirty/busy navigation guards.
 - **PIPE-PROJECT-UI-3 — Project settings:** Keep the existing white,
   two-pane Settings dialog with a top-right Close control. Keep global
   **Copilot** settings distinct from a **Projects** heading with named
@@ -1403,7 +1578,10 @@ app drafts a story.
   persist a pending `Reference` record. A reference without a URL or file can't
   be used for capture or citations.
 - **PIPE-IN-11:** References are fidelity references only. A reference must
-  never add a cue, an action, or a story step. See guardrail GATE-G-14 in
+  never add a cue, an action, or a story step merely because it is imported,
+  edited, or linked. The explicitly requested and reviewed candidate path in
+  PIPE-RESOURCE-9 is the proposed exception for reference-grounded content.
+  See the production workflow below and guardrail GATE-G-14 in
   [Quality gates](./quality-gates.md).
 
 **Scenario fixtures.** Fixtures are the shared values that surfaces display.
@@ -1437,6 +1615,56 @@ app drafts a story.
   distinct from the Microsoft Foundry purple. The measure is in
   [Quality gates](./quality-gates.md).
 - **PIPE-IN-19:** The edition has a target UI scale. The default is 125%.
+
+### References in demo production (Proposed)
+
+Intake, preview, model transport, and grounded demo production are different
+capabilities. Current `src\shared\model.ts:29–62` stores project reference IDs,
+URI, optional byte hashes and preview/annotation bindings.
+`src\main\resource-service.ts:18–85` prepares purpose-specific representations;
+`src\shared\resources.ts:5–8` limits verified native DOCX transport to
+`gpt-6.1-sol`. Those implementations do not establish Pack creation, a saved
+production recipe, or general document/video comprehension.
+
+- **PIPE-REF-1 — Select by purpose:** The author selects references for a
+  named operation: Pack surface fidelity, control/state evidence, factual
+  claims, or a requested story/narration/action candidate. Show each selected
+  representation and its actual availability. Pack Creator uses Pack-owned
+  references; a demo uses project references through edition links.
+  Importing, enriching, linking, refreshing, or removing a reference leaves
+  story/action data unchanged. A deliberate content-generation request can
+  propose changes only through PIPE-RESOURCE-9's Send and explicit Apply.
+- **PIPE-REF-2 — Ground the candidate:** Map a proposed surface/control to
+  captured appearance and behavior. Map narration claims and proposed
+  actions to selected evidence and the author's brief. Show unsupported
+  states, missing action evidence, conflicting sources, and factual
+  uncertainty for review. A video observation is not proof of a hidden click
+  or state; a screenshot is not proof of product behavior. References never
+  become an executable story. Keep factual citations under
+  [AI-20 and AI-21](./ai-decision-layer.md#citations).
+- **PIPE-REF-3 — Pin evidence:** The production lock records the selected
+  reference ID, exact representation/evidence hash, source revision or
+  retrieval/capture time, provenance and rights, redaction version, and
+  current review binding. Grounding links connect that evidence to the
+  candidate, accepted cue/claim/control, and generated Pack version. A live
+  URL alone is not a pinned body. Content hashes identify what was used;
+  sanitized citations explain where it came from.
+- **PIPE-REF-4 — Refresh and invalidate:** Refresh is an explicit operation,
+  not a background re-read. Keep the prior pinned evidence and propose a new
+  revision. Changed bytes, selection, redaction, or rights invalidate the
+  dependent candidate review, Pack fidelity result, production lock, and
+  affected stage/gate results. Do not regenerate or overwrite the accepted
+  story or a published output. The author reviews and explicitly adopts the
+  new evidence before production uses it.
+- **PIPE-REF-5 — Supply and rights:** Apply PIPE-RESOURCE-10 through
+  PIPE-RESOURCE-15 unchanged. Selection, an edition link, or a saved recipe
+  is not model-send consent. Only exact selected/disclosed representations
+  may be supplied for the requested purpose; authenticated evidence needs
+  its separate redaction review and reviewed Send. Do not send raw video,
+  browser profiles, cookies, tokens, private raw captures, or unselected Pack
+  content. Missing verified DOCX/video/runtime support blocks the relevant
+  operation while preserving the import. Reuse and hosted redistribution
+  need rights/provenance review; technical access does not grant permission.
 
 ### Data model
 
@@ -1581,6 +1809,11 @@ defaults:
 | Base hold | Open question |
 | Gate thresholds | Defined in [Quality gates](./quality-gates.md). The author can make a threshold stricter, but not looser. |
 
+These existing defaults are unchanged. A production recipe may select a
+different explicitly supported, reviewed render profile under
+[DEL-22 through DEL-25](./render-and-delivery.md#render-profiles-proposed).
+The requested 3840 × 2160, 16:9, 50 fps profile is an example, not a new default.
+
 ### Pipeline stages
 
 These stages are not part of M1. When implemented in later milestones, the
@@ -1591,7 +1824,7 @@ the stages whose input hashes changed.
 | # | Stage | Inputs | Outputs |
 | --- | --- | --- | --- |
 | 1 | Reference capture | References, packs | Captures with provenance |
-| 2 | Story drafting | Brief, cast, fixtures, style | Story and choreography |
+| 2 | Story drafting | Brief, cast, fixtures, style, explicitly selected and approved reference representations when requested | Reviewable story/action candidate, grounding links, and accepted story/choreography after author review |
 | 3 | TTS synthesis | Story, cast voices | WAV per cue, word boundaries, captions |
 | 4 | Timing layout | Story, choreography, word boundaries | Timeline |
 | 5 | Strict virtual preflight | Timeline, surfaces | Preflight report |
@@ -1605,7 +1838,8 @@ the stages whose input hashes changed.
    [live capture browser](./live-capture-browser.md). This stage is optional
    when the packs already contain the needed references.
 2. **Story drafting.** **PIPE-ST-3:** A language model drafts cues and actions
-   from the brief, cast, fixtures, and style rules. The author edits the
+   from the brief, cast, fixtures, and style rules, with selected reference
+   evidence only through PIPE-REF-1 through PIPE-REF-5. The author edits the
    draft. The narration and action-plan rubrics in the
    [decision catalog](./ai-decision-layer.md#decision-catalog) grade each
    cue before the author accepts it.
@@ -1640,9 +1874,12 @@ the stages whose input hashes changed.
 7. **Quick draft.** **PIPE-ST-10:** The app records the record-mode playback in
    real time and assembles a draft film with FFmpeg. The draft is for review
    only. It records every gate failure in its review metadata and doesn't stop
-   on failures. See [Render and delivery](./render-and-delivery.md).
+   on quality failures. Safe input, integrity and ownership checks remain
+   prerequisites; a missing or unsafe input stops the stage rather than
+   executing unknown content. See [Render and delivery](./render-and-delivery.md).
 8. **Final render.** **PIPE-ST-11:** The app renders the film frame by frame on
-   the virtual clock at 1440p and 50 fps. Every blocking gate must pass before
+   the virtual clock at the selected final profile (default 1440p and 50 fps).
+   Every blocking gate must pass before
    the render starts and again on the rendered output.
 9. **Publish.** **PIPE-ST-12:** The app deploys the site and delivers films and
    presenter assets as described in [Render and delivery](./render-and-delivery.md).
@@ -1655,6 +1892,241 @@ session. The app acquires a machine-wide capture slot before a capture starts
 and releases it when the capture ends or its process exits. A second capture
 request waits in a queue or fails with a message that names the running
 capture. It never runs in parallel.
+
+### Repeatable demo production (Proposed)
+
+The existing stage sequence is the production path, not a chat prompt
+playbook. Extend it with a saved typed recipe and a content lock under
+[ADR 0001](../architecture/decisions/0001-single-source-story-compiles-to-site-and-film.md).
+This is later M2/M4 work. It changes neither M1/M1b's isolated authoring
+requests nor their approval, storage, or C8 closeout.
+
+- **PIPE-PROD-1 — Saved recipe:** Save a versioned declarative recipe for one
+  edition. It selects the brief/cast/fixtures/style, exact accepted story and
+  executable actions, component mappings and Pack pins, reference evidence
+  selections, runtime/compiler versions, synthesis settings/audio evidence,
+  gate definitions, and draft/final render profile. The app owns the finite
+  typed stages. A recipe contains no arbitrary scripts, model tools, secrets,
+  hidden chat history, or source-specific operating instructions.
+- **PIPE-PROD-2 — Resolve before running:** Validate all inputs and resolve
+  exact versions/hashes into an immutable production lock. Check required
+  fixture values, targets/control payloads/preconditions, narration anchors,
+  evidence rights/review, runtime/profile compatibility, and stage readiness.
+  An unsupported or missing input names the blocked stage; never substitute
+  a Pack/model/profile or silently omit selected evidence.
+- **PIPE-PROD-3 — Explicit generation:** A first generation or requested
+  regeneration produces a schema-validated candidate from the recipe's
+  inputs through the existing AI boundary. Record the exact prompt/schema,
+  model and settings, selected evidence, response and hashes. Model output
+  remains stochastic. Accepting a candidate pins those bytes; future builds
+  reuse them rather than asking a model to reconstruct prior decisions.
+  Author review of story, actions and Pack candidates remains required.
+  A generated result cannot approve itself or apply a later external action.
+- **PIPE-PROD-4 — App-owned execution:** From a validated lock, one explicit
+  production command runs the defined stages without extra author prompts
+  about how to perform each step. It resolves surfaces and controls, builds
+  narration/timing, compiles the runtime and presenter data, runs preflight,
+  and produces requested local preview/draft/final artifacts when each stage's
+  prerequisites are met. A stage that needs new content review, service
+  consent, sign-in, or publish/upload approval stops at that boundary.
+  A saved recipe does not authorize model/Speech calls, live capture, resource
+  changes, or publishing on reopen. Rebuilding from current accepted local
+  assets needs no model call.
+- **PIPE-PROD-5 — Persisted stage contract:** Each stage records its type and
+  implementation/schema version, input lock/hash, dependency artifact hashes,
+  state (`pending`, `running`, `waiting-review`, `succeeded`, `failed`,
+  `cancelled`, or `stale`), output hashes/locations, evidence and diagnostics.
+  Write artifacts to a new app-owned run location, verify them, then commit
+  the completed stage record. Never replace a last-good artifact with partial
+  output or put credentials/send approvals in a run record.
+- **PIPE-PROD-6 — Invalidation and reuse:** Cache only verified artifacts with
+  matching stage version, complete input/dependency hash, and current
+  review/gate bindings. A reference/Pack/runtime/fixture/action change
+  invalidates affected compilation and downstream outputs; a narration/voice
+  change invalidates that cue's synthesis, timing, later timing offsets and
+  dependent renders. A render-profile-only change preserves accepted story
+  and audio but reruns profile-sensitive layout/preflight/capture/output
+  checks. Unaffected content can be reused. Never mix segments from different
+  locks merely because their cue names or time ranges match.
+- **PIPE-PROD-7 — Resume and cancel:** Reopening shows interrupted runs without
+  restarting them. An explicit Resume revalidates the lock and completed
+  artifact hashes, then resumes only missing valid local stages. A changed
+  lock requires a new run; a corrupt cache entry is rejected. Cancellation
+  stops owned work, releases the capture slot, preserves last-good outputs,
+  and leaves partials diagnostic-only. Network requests or approvals are not
+  replayed by resume; uncertain external effects need inspection and a new
+  deliberate action.
+- **PIPE-PROD-8 — Comparable outputs:** One compiled edition supplies narrated,
+  stage and record modes, the published-site control surface, video timeline,
+  captions/chapters and presenter assets. At shared logical checkpoints,
+  modes must agree on action order and simulation state, excluding documented
+  stage-only omissions such as scripted zoom/audio. Objects cannot appear
+  before their creation transition. Seek/reset/replay must restore the same
+  state and reject stale callbacks. Compare actual traces and rendered state,
+  not only the planned action list or successful process exit.
+
+### Verified reuse map and remaining manual work
+
+Source identity was checked on 2026-11-06. Git worktree metadata locates the
+source owner's `caldova-v2-custom-training` branch at
+`Q:\Copilot\repos\copilot-worktrees\caldova-demo\caldova-v2-custom-training`,
+HEAD `b60c37485dff8592cdcfc8aa10f44edbba9efedf`. The named primary
+`C:\Users\asabbour\Git\caldova-demo` instead contains `main` at
+`b13231cb1ce3b96b0ed92e771c70f5962456bb12`, without these playback files.
+The historical `sabbour-upgraded-waddle` source at
+`b9382453ce722ec340cd0f9804d0226fab5155d0` is secondary and lacks the newer
+frame-clock API. The following file/line citations refer to the verified
+`caldova-v2-custom-training` checkout. They are adaptation points, not Demo
+Creator implementation evidence. No source test, media, or service was run.
+
+| Verified source contract | Proposed extraction/adaptation |
+| --- | --- |
+| `src\demo\types.ts:19–41,133–171`, `scenario.ts:5–99`, `interactions.ts:5–17`: typed cues, shared story IDs/route/view/speaker, fixture state, phrase/fraction anchors and click/hover/scroll/type/select/focus/zoom/switch/drag operations. | Normalize supported operations to the app's typed choreography and Pack controls; parameterize edition fixtures. Do not copy Caldova facts or hand-authored per-edition decisions into generic defaults. |
+| `src\demo\reducer.ts:193–275`, `store.tsx:40–55`: initial state, checkpoint reconstruction, reset generation, guarded stale processing ticks, route/beat initialization. | Extract state transition/checkpoint semantics into versioned Pack state and runtime contracts; add shared cross-mode continuity checks. A URL jump is checkpoint navigation, not arbitrary-time seeking. |
+| `src\playback\DemoPlayer.tsx:19–31,393–418`: `window.__DEMO_API__` provides `state`, `status`, `enableNarration`, `start`, `pause`, `jump`, `log`, `interactions`, and capture-only `advanceCaptureFrame`. | Preserve verified semantics behind the typed published-demo runtime; generalize only the missing operations in the playback spec. This is not the authoring-session SDK canvas adapter. |
+| `src\playback\stage.ts:13–43`: `stageActions`, `isQuiet`, `pressCount`, `cueStartPosition`, `restorePlan`. `zoom-bounds.ts:7–14`: `clampZoomTranslate`. | Reuse stage derivation, checkpoint-plus-replay and bounded zoom math. Validate quiet-step grouping against visible changes and pre-creation state, not source-specific cue assumptions. |
+| `scripts\narration-tools.mjs:22,256–421`, `synthesize-narration.mjs:193–333`: input hashes, word-boundary captions/evidence, 500 ms HD tail silence, staged immutable assets and manifest-last publication. | Adapt synthesis/cache/evidence helpers to the app's cue/voice contracts. Keep original audio and boundary events. The app's PIPE-ST-6 requires enough verified zero PCM padding to cover the last boundary, not merely a fixed source tail. Service readiness/consent remains separate. |
+| `scripts\capture-demo.mjs:21–44,513–635,778–779,908–914,1193–1225`: real-time capture versus full frame sequence, 50 fps, exact 20 ms stepping, progress/resume and recapture boundaries. | Adapt a local capture worker with the full production lock, verified asset hashes, one capture slot and explicit resume. Pair audio-clock stepping with browser-clock and animation-time stepping; `advanceCaptureFrame(20)` alone does not advance all motion. |
+| `scripts\assemble-demo.mjs:21–145`, `media-captions.mjs`, `media-chapters.mjs`, `mp4-subtitle-flags.mjs`: validate ordered contiguous cue segments, mux audio, captions/chapters and probe output. `package.json:7–26` exposes `talk-track:sync`, `talk-track:timing`, `audio:generate`, `audio:validate`, `capture`, `assemble`. | Replace fixed size/cue/edition assumptions with the approved lock/profile. Keep output probing and provenance; do not copy overwrite flags or per-run delivery behavior into the app. These are source commands, not callable Demo Creator commands. |
+| `tests\unit\stage-mode.test.ts`, `scenario.test.ts`; `tests\e2e\frame-capture-sync.spec.ts:3–104`, `narrated-rehearsal.spec.ts`, `manual-controls.spec.ts`, `viewport-fit.spec.ts`: checkpoint, anchor, frame-clock, control and layout assertions. | Adapt contract fixtures and add an integrated play/record/stage actual-order and checkpoint-state comparison. Reading tests is not a passing run or acceptance evidence. |
+
+The source snapshot includes uncommitted changes in `StageMode.tsx`,
+`interact.ts` and `tests\e2e\stage-mode.spec.ts`. The committed C-to-clear
+binding differs from the working C-to-toggle-cursor, X-to-clear, P-to-pause
+and H-help experiment. Keep the app's existing C/ Esc contract until a
+separate presenter-key amendment is approved; see the playback spec.
+Core snapshot SHA-256 values are `DemoPlayer.tsx`
+`9873130BE5EDA759F4A05C722C7E5EFAF73F7D6E04E697638CA4CB0ED4EB7571`,
+`capture-demo.mjs`
+`D81955645F5D449E23D46F43F86EF6887B9AB01EEFB9573554CE9558C5A8D910`,
+and `assemble-demo.mjs`
+`690015AFAD757319B2ACB28F021B1480E174D91B5FE00CAB736AB701E941DD09`.
+
+The source owner reports that reference capture, fidelity composites/fix
+lists, per-edition story decisions, deployment staging/hash checks and
+delivery ledgers still require manual work. Those are handoff observations,
+not implemented app workflows. Personal Edge profile copying must not be
+adopted: [ADR 0005](../architecture/decisions/0005-app-owned-capture-browser-profile.md)
+and the current reference-review boundaries govern product capture. The
+minimum adaptation is the typed local stage runner above, not another agent
+or orchestration framework.
+
+### Demo Preview canvas and feedback (Proposed)
+
+The author needs to review a generated demo where it plays, pause it, pick
+or annotate an issue, and send feedback through Chat. This section owns that
+production review workflow. It refines the existing later Preview/Live preview
+entries, not the first editor-only SDK adapter slice. All Preview
+implementation and acceptance remain Planned. The author selected **both the
+interactive demo and video drafts** for the first Preview milestone. One
+Demo Preview canvas uses explicit interactive and draft-video artifact modes
+with the common workflow below; this choice does not authorize implementation.
+
+- **PIPE-PREVIEW-1 — Open the real artifact:** Open a generated, app-owned
+  preview artifact in the existing tab/canvas host. Show its edition, source/
+  build revision, mode/profile and current gate/review state. Reopening or
+  focusing a panel preserves its stable instance and local notes. Do not
+  present an arbitrary unshared browser, an inactive placeholder tab, or a
+  live product as a generated preview. The editor remains available when
+  preview is missing, loading, failed, incompatible or stale.
+- **PIPE-PREVIEW-2 — Pause and pick:** Use the
+  [published-demo runtime controls](./playback-and-stage-mode.md#published-demo-control-contract-proposed)
+  to pause or navigate interactive preview; use the artifact player's
+  verified pause for a video draft. Wait for an acknowledged frozen image/
+  state before picking. Both modes support pause, annotation/text feedback,
+  explicit Chat Send, guarded proposed changes and regenerated preview.
+  Pick a declared control ID when available, or mark
+  the pinned image. Picking and annotation operate on a feedback overlay,
+  not the live surface DOM or control state. Resume must not Send, Apply,
+  clear notes, move marks to another frame, or repeat a committed action.
+- **PIPE-PREVIEW-3 — Frozen feedback context:** Create an immutable feedback
+  snapshot and keep the author's feedback text/marks as a separate local
+  draft. The snapshot records:
+
+  | Context | Required binding |
+  | --- | --- |
+  | Source and artifact | Project/edition IDs, saved source version, local author draft revision, accepted story hash, exact Pack versions/hashes, production lock, build/artifact hash and revision, selected render profile/mode, and gate/review-only state. |
+  | Runtime position | Known cue/action ID, paused clock time and exact capture frame identity when available; selected component/control ID when known. Do not infer an ID from a screen resemblance. |
+  | Video position | Actual decoded PTS and time base, image hash, timing-manifest hash and verified cue/action mapping. Use Unknown cue/action if no mapping exists; nominal fps and wall time cannot establish a frame's story position. |
+  | Image and annotation | Exact pinned image bytes/hash, pixel dimensions, CSS viewport/DPR, zoom/letterbox transform, normalized mark coordinates, selected control bounds when known, and author's text. |
+  | Local authority | Canvas provider/type/instance, current SDK owner/request/epoch when bound, and current source/draft guards. SDK IDs remain distinct from edition/control/clock IDs. These authority fields are validated locally, not supplied as proof by the model. |
+
+- **PIPE-PREVIEW-4 — Reuse bounded annotation primitives:** Reuse mark
+  validation and inert image rendering from
+  `src\shared\image-annotations.ts:4–25` and the existing Fluent image-markup
+  editor in `src\renderer\image-markup.ts:13–64`. These support normalized
+  rectangle/arrow/highlight/text/redact/blur marks, Undo/Redo and a separate
+  staged result. Retain the validators' bounds, 64-mark, eight-blur and
+  240-character text limits. Do not reuse a project-reference write binding
+  or invent a `referenceId` for a runtime screenshot. This future feedback artifact has
+  its own ownership guard. A send with image evidence uses only the selected,
+  current reviewed flattened image and verified model attachment support,
+  with the applicable redaction rules; annotation tools alone do not prove
+  private content is safe.
+- **PIPE-PREVIEW-5 — Deliberate feedback Send:** The author adds text, inspects
+  the pinned image/context, and explicitly chooses Send in the existing Chat
+  request path. Pause, annotation, selection, a canvas action, rebind or
+  resume never starts a model turn. Prepare a bounded, inspectable feedback
+  descriptor and exact selected image/text for that one request. This is a
+  Proposed purpose-specific extension, not additional hidden context in
+  M1's description-only generation or existing `{message, story}` Sends.
+  Approve its request schema/disclosure before enablement. Validate model
+  capabilities, source/draft/artifact hashes, owner/epoch and target scope
+  before dispatch and after asynchronous work. Failed or stale preflight
+  sends nothing and retains the draft; it does not retire a valid owner.
+  Keep the existing one-step Send pattern: no second feedback confirmation
+  or automatic canvas Send. Existing image/capture review prerequisites
+  still apply before that Send.
+  If the selected image cannot be supplied safely to the chosen model,
+  block that request and keep its notes/image; never silently omit it.
+  The author can instead compose an explicitly text-only request.
+- **PIPE-PREVIEW-6 — Review, then regenerate:** Chat may propose an edition
+  change set or direct the author to a Pack candidate. Only the existing
+  trusted, guarded editor review path applies source changes. Preserve
+  whole-batch validation/Apply/Undo, dirty-buffer guards, exact source
+  versions and author review; an SDK callback cannot Apply or accept a Pack.
+  Shared-Pack changes follow Pack Creator's new-version review and an
+  explicit edition pin update. After acceptance, invalidate affected stages
+  and let the author explicitly regenerate/refresh the preview from the
+  current saved inputs. Keep the old pinned feedback snapshot and label its
+  source revision. A new render or candidate does not erase or send notes.
+- **PIPE-PREVIEW-7 — Stale context and recovery:** Preserve unsubmitted notes
+  and pinned snapshots across local resize/zoom, tab changes, pause/resume,
+  cache invalidation, source/build changes and SDK owner loss/replacement.
+  Resize uses the stored image-to-display transform; never reuse raw screen
+  coordinates on a resized artifact. Flag stale source/artifact or unknown
+  timing visibly. A stale target blocks Send until the author captures/
+  selects current context and passes current guards; do not silently
+  reanchor old marks. Owner rebinding transfers neither Send nor approval.
+  Reload shows retained drafts without replay; storage failure must report
+  unsaved feedback and leave notes available, not claim persistence.
+- **PIPE-PREVIEW-8 — Accessible, focused review:** Use the incumbent Fluent
+  controls and tab host, not a new toolbar framework or copied browser UI.
+  Give Pause, Resume, pick/annotation selection and Send distinct accessible
+  names and visible focus. Offer a keyboard control list and coordinate/text
+  annotation alternative, plus accessible mark selection/delete/Undo. Keep
+  text feedback possible without pointer drawing. Announce paused, stale,
+  loading and failed states without stealing editor focus. Controls and
+  notes stay usable at narrow widths and 200% zoom. Respect reduced motion
+  for authoring affordances; authored runtime/profile motion retains its
+  explicit playback contract.
+
+Use SDK registration, `session.rpc.canvas.action.invoke` transport, typed
+main-owned operations and owner lifecycle from
+[CHAT-50](./chat-and-agent-ui.md#canvas-and-owning-session-integration-proposed);
+do not add a custom canvas API or infer an owner from a runtime global.
+Each valid Send creates a fresh one-turn owner under CHAT-50. Do not send a
+second model turn on a retained owner. Mounted panels/notes survive retirement,
+but only an explicit eligible rebind to the new epoch authorizes later canvas
+actions; old callbacks cannot inherit it. Restore/rebind does not replay Send.
+`src\shared\sdk-canvas.ts` currently defines editor navigation/status ownership,
+not a delivered Preview type. The first F1/adapter implementation remains
+the editor round trip. Register Preview only when its runtime, feedback
+request contract and native boundary are implemented and verified. First
+Preview also requires a draft artifact producer with a source/profile/timing
+manifest under DEL-6 and DEL-26. Deliver that minimal review path with M2's
+preview checkpoint; M4 retains specification-verified final rendering and
+the remaining film deliverables.
 
 ### Authoring interface
 
@@ -1675,7 +2147,135 @@ authoring behavior and does not change the project or story data contract.
 | PIPE-M1-UI-3 | Edition editor | Create, rename, and edit editions. Link or unlink project references by selecting existing project references. |
 | PIPE-M1-UI-4 | Story planner | Request a model draft; add, edit, reorder, and remove cues and their planned actions. Show the cue order, narration, action kind, target when present, and action summary. Use a document-first reading state: keep story content primary and reveal row-level controls on pointer hover or keyboard focus. Do not make controls hover-only; keep them keyboard reachable with visible focus. Do not show Pack component IDs, fields, pickers, badges, or other Pack UI in M1. |
 | PIPE-M1-UI-5 | Plan review | Show a candidate beside the current plan when replacement is proposed; let the author **Discard** or explicitly **Apply** it. Show the saved story and actions in order and let the author separately mark the edition reviewed. Show the draft state again after a story, action, or reference-link edit. Keep existing Pack component fields in the schema and preserve them unchanged across load, unrelated edits, candidate review, Apply, and save; never render them as M1 editor or diff content. Keep essential review actions visible while row-level controls follow the document-first hover/focus behavior. |
-| PIPE-M1-UI-6 | App shell | Use a custom title bar with Demo Creator branding and Fluent 2 as the design language. Keep the title bar limited to branding, project identity, and custom minimize, maximize/restore, and close controls. Put **New project**, **Open**, and **Save** in a compact workspace command area outside the draggable title bar. Put **Settings** at the bottom of the sidebar and make it available with or without an open project. Open a minimal, keyboard-accessible two-pane Settings dialog with only a **Copilot** section. Keep **Check Copilot** and connection diagnostics in Settings. When Copilot blocks generation, show its diagnostic beside the disabled **Generate draft** button and direct the author to Settings. Show save state and other operation status or errors in the workspace command area, not in the title bar. Apply Fluent 2 typography, spacing, neutral and semantic color tokens, corner radii, interaction states, visible focus, and consistent monochrome outline icons. Use the official [Fluent 2 guidance](https://fluent2.microsoft.design/) and the public [Copilot Desktop screenshot](https://github.com/user-attachments/assets/50f215b5-f708-444e-83f7-3303bfa97963) and [video](https://youtu.be/SsFU0w3KrI4?t=2705) as close visual references for the frame, pane hierarchy, navigation, spacing, and neutral surfaces. Keep the main pane white, the navigation compact and gray-blue, its selected row tinted, and its dividers thin. Keep the shell usable at smaller supported window widths. The current navigation target is about 248 CSS pixels; this is a proposed value, not a measurement from either reference. Keep Demo Creator branding and the approved M1 workflows. Provide a draggable blank/title area and keyboard-reachable window controls with visible focus. Keep controls outside the drag region. Preserve native resizing, Snap Layouts, title-bar double-click, and Windows shortcuts. Route custom close, Alt+F4, and other native close requests through one gate. If work is dirty, offer Save, Discard, and Cancel. A failed save or Cancel keeps the window and edits. Wait for an active save to finish before closing. Use narrow allowlisted IPC actions only from the trusted app window, and request a normal window close rather than force-exiting. Do not copy GitHub branding, assets, or source. |
+| PIPE-M1-UI-6 | App shell | Use a custom title bar with Demo Creator branding and Fluent 2 as the design language. Keep the title bar limited to branding, project identity, and custom minimize, maximize/restore, and close controls. Put **New project**, **Open**, and **Save** in a compact workspace command area outside the draggable title bar. Put **Settings** at the bottom of the sidebar and make it available with or without an open project. Open a minimal, keyboard-accessible two-pane Settings dialog with only a **Copilot** section. Keep connection status and diagnostics in Settings, as defined in the [CHAT-36/44 readiness contract](./chat-and-agent-ui.md#copilot-readiness-and-connection-card-contract--proposed). When Copilot blocks generation, show its diagnostic beside the disabled **Generate draft** button and direct the author to Settings. Show save state and other operation status or errors in the workspace command area, not in the title bar. Apply Fluent 2 typography, spacing, neutral and semantic color tokens, corner radii, interaction states, visible focus, and consistent monochrome outline icons. Use the official [Fluent 2 guidance](https://fluent2.microsoft.design/) and the public [Copilot Desktop screenshot](https://github.com/user-attachments/assets/50f215b5-f708-444e-83f7-3303bfa97963) and [video](https://youtu.be/SsFU0w3KrI4?t=2705) as close visual references for the frame, pane hierarchy, navigation, spacing, and neutral surfaces. Keep the main pane white, the navigation compact and gray-blue, its selected row tinted, and its dividers thin. Keep the shell usable at smaller supported window widths. The current navigation target is about 248 CSS pixels; this is a proposed value, not a measurement from either reference. Keep Demo Creator branding and the approved M1 workflows. Provide a draggable blank/title area and keyboard-reachable window controls with visible focus. Keep controls outside the drag region. Preserve native resizing, Snap Layouts, title-bar double-click, and Windows shortcuts. Route custom close, Alt+F4, and other native close requests through one gate. If work is dirty, offer Save, Discard, and Cancel. A failed save or Cancel keeps the window and edits. Wait for an active save to finish before closing. Use narrow allowlisted IPC actions only from the trusted app window, and request a normal window close rather than force-exiting. Do not copy GitHub branding, assets, or source. |
+
+**Cue screenshot corrections — Proposed.** These additions refine
+`PIPE-M1-UI-4`; they do not change story data or authored text.
+
+- **PIPE-M1-UI-7 — Action row alignment:** Format the action-kind selector,
+  including **Click**, as a readable Fluent control at the action-text size.
+  Keep resting and hovered views quiet and document-like, with tight, consistent
+  spacing between cue headings, narration, and action rows.
+  Align action kind, optional target, and action summary in a stable row.
+  Provide exactly one **Add action** control per cue, after its action list,
+  including when the list is empty. Keep append and reorder behavior; do not
+  repeat insertion controls between action rows. Align **Add action** with
+  the action content without overlapping fields. Remove the
+  decorative leading em dash between target and summary, not punctuation
+  from authored content. Keep accessible field labels and editing behavior.
+  Wrap long narration, targets, and summaries without overlap. Empty targets
+  must remain usable; stack fields in the same reading and focus order when
+  the edition pane is narrow.
+- **PIPE-M1-UI-8 — Direct cue controls:** Replace the cue ellipsis menu with
+  direct **Move up**, **Move down**, and **Remove cue** Fluent icon buttons in the cue
+  heading. Reveal them on cue hover or keyboard focus within the cue, with
+  visible focus, accessible names, and tooltips. Use compact icon-only buttons
+  for cue/action row operations, including the single **Add action** control
+  and action drag handle,
+  with targets at least 32 × 32 CSS pixels. This treatment applies only to
+  these operations; keep action kind, target, and summary text readable and
+  unchanged. Keep
+  them visible on devices without hover and reserve space so they do not
+  shift or cover content. Disable unavailable moves at the first and last
+  cue, including a single-cue story. Keep cue selection keyboard reachable
+  through the heading or a labelled direct control.
+  Reveal action-row editing controls only on hover or keyboard
+  focus within that action row. Cue hover or focus must not reveal every
+  action row's controls or repeated action-insertion chrome.
+  Let the author drag actions within one cue using a dedicated compact drag
+  handle, revealed only on that row's hover or focus. Dragging must start from
+  the handle, not editable text; preserve normal text selection and editing.
+  Commit the new order only on a valid drop within the same cue. Escape,
+  pointer cancellation, or a drop outside that cue leaves the order unchanged.
+  Keep keyboard **Move up** and **Move down** buttons with disabled boundary
+  states. Reuse existing order, save/autosave, and Undo/Redo behavior; preserve
+  stable IDs and exact content. Do not add cross-cue action moves, cue
+  dragging, a new drag framework, persistence, or schema.
+
+Retain existing action-row and edition actions, save/autosave and Undo/Redo
+behavior, review-state reset, stable IDs, selection, and focus recovery after
+cue moves or removal. Preserve existing deletion confirmation and cancellation
+rules. These corrections must not rewrite narration, targets, or summaries,
+send a model request, or change the project schema.
+
+#### Copy the active script for review (Proposed)
+
+**Status:** Proposed. All acceptance criteria for this addition are Planned.
+An author can paste a readable script into an existing email, Teams message,
+or document. Copying produces a snapshot; it does not send the script or start
+a collaboration workflow.
+
+**Source-verified baseline.** The current
+[M1 model](../../src/shared/model.ts) stores project and edition names,
+ordered `story.cues`, cue `narration`, and ordered actions with `kind`,
+`summary`, and optional `target`. The
+[edition editor](../../src/renderer/index.ts) labels cues by their current
+one-based position and shows all three action fields. Its input handlers
+update the working project before autosave completes. `savedProject` is a
+separate saved snapshot; `ProjectStore.getOpenProjectContext()` also returns
+saved data, not the latest renderer edits. The current preload has no
+clipboard-write operation. Electron clipboard access already exists in the
+main process for resource intake; that clipboard-read path is not part of
+this proposal.
+
+- **PIPE-M1-UI-9 — Copy for review:**
+  - **Placement and scope.** Add one always-visible Fluent **Copy for review**
+    button beside the active edition heading and its existing edition
+    actions, outside the draggable title bar. Show it only in that edition's
+    **Editor** pane, not **Changes**, project details, references, or Welcome.
+    Copy every cue in that edition, regardless of cue/action selection.
+    Never substitute the default edition, a chat candidate, other editions,
+    or other projects.
+  - **Snapshot and save state.** At activation, capture the working project
+    name and active edition's name and story from renderer memory. Include
+    input changes already reflected in that memory, even while autosave is
+    queued, pending, or failed. Freeze these values before awaiting the
+    clipboard response; later edits or navigation cannot change the copy.
+    Do not copy the older `savedProject` or reread saved YAML. Do not queue,
+    flush, retry, or wait for a save as part of copying. Existing automatic
+    saving and window-blur saving continue independently. Copying is not
+    evidence that edits reached disk.
+  - **Reading order and labels.** Use the project name as the document title,
+    followed by **Edition:** and the edition name. For each cue in stored
+    array order, add **Cue 1**, **Cue 2**, and so on, then **Narration** and
+    that cue's narration, then **Planned actions**. Number actions within
+    each cue in stored array order. Each action contains **Action type**,
+    **Target** only when nonblank, then **Action summary**. Use the editor's
+    current kind labels: **Click**, **Type**, **Select**, **Scroll**,
+    **AltTab**, **Zoom**, **Hover**, and **Hold**. Preserve authored
+    punctuation, Unicode, and line breaks as text; do not interpret Markdown
+    or HTML. Show **(empty)** for an empty name, narration, or summary,
+    and **No planned actions.** for a cue with no actions. These reading
+    placeholders do not change authored values.
+  - **Included and omitted data.** Include a target only from the action's
+    visible authored `target` field; do not resolve it into another value.
+    Omit project/edition descriptions, references and asset contents,
+    review badges, candidates/diffs, chat, controls, selection, internal
+    project/edition/cue/action IDs, Pack/component references, app-owned file
+    locations, hashes, and credential or other hidden metadata. M1 has no
+    authored cue title, speaker/persona, duration, or timing field. Do not invent
+    these fields or add timestamps or runtime estimates. Field selection, not
+    blanket text redaction, defines the copy: keep intended authored text
+    in the included fields. Do not add app-derived local paths, secret
+    metadata, or resource addresses. Do not claim to detect secrets that
+    an author has written in the visible script.
+  - **Availability and accessibility.** Disable the button when the edition
+    has no cues, while the existing `isWorkspaceBusy()` gate applies, or
+    while a copy request is outstanding. Do not require reviewed status,
+    a successful save, a model, or a connected account. Incomplete draft
+    cues remain copyable. Explain the empty state with **Add a cue to copy
+    the script.** Explain busy states without starting work. Keep the
+    button keyboard reachable with a visible focus indicator and the
+    accessible name **Copy for review**. Keep it visible without hover;
+    wrap the heading actions without overlap in a narrow pane.
+  - **No authoring effect.** Copying must not change source data, review
+    state, selected cue/action, candidates, editor or chat Undo/Redo,
+    pending edits, save/error indicators, or normal focus behavior. It
+    creates no file or saved review record. The clipboard write is its
+    only requested external effect. No messaging, feedback import,
+    email/upload, share service, PDF, generalized export API, dependency,
+    clipboard read, permission prompt, account/model call, or network
+    request is added.
 
 #### Later pipeline interface
 
@@ -1716,6 +2316,24 @@ proposals.
   checkpoint, and GitHub publishing behavior is a separate proposal in the
   [project version history specification](./project-version-history-and-github-publishing.md);
   it does not follow from the physical folder layout alone.
+- **Copy-for-review clipboard (Proposed, PIPE-M1-UI-9).** Add one narrow,
+  typed operation through `src\shared\ipc.ts` and `src\preload\index.ts`.
+  The renderer supplies only the captured names and ordered narration/action
+  fields needed by the reading format, not a DOM dump, full project, file
+  path, arbitrary HTML, or generic clipboard command. Keep working drafts
+  copyable without requiring the stricter saved/reviewed-plan validation.
+  The main handler checks the allowed payload shape and action kinds and
+  uses the existing trusted-app-window/main-frame gate before touching the
+  clipboard. It generates both formats from the same captured data and
+  uses Electron `clipboard.write({ html, text })` for formatted paste plus
+  plain-text fallback. Escape every authored string as text in app-owned,
+  inert headings, paragraphs, and lists. Generate no links, scripts, event
+  attributes, images, embeds, local-file references, hidden metadata,
+  external styles/fonts, or resource loads. Authored URL-like text remains
+  literal text, never an app-generated link. If the formatted write is
+  unavailable or fails, try `clipboard.writeText` once with the same plain
+  reading view. Expose neither clipboard reads nor a general clipboard
+  service. This local Electron extension needs no data migration or ADR.
 - **Recent-project metadata (Approved).** The main process owns one
   `recent-projects.json` file under Electron `app.getPath("userData")`.
   Its shape is `{ "schemaVersion": 1, "entries": [...] }`; each
@@ -1831,8 +2449,27 @@ proposals.
   Projects own references. Editions link to project references and own their
   story plan. This ownership applies in M1 and replaces the earlier
   edition-owned reference proposal.
+- **Production contract (Proposed).** The recipe, lock, grounding links and
+  stage records are later versioned production artifacts, not new fields that
+  M1 schema version `1` already understands. Approve their serialization and
+  compatibility before enabling them. Pack serialization and exact component
+  resolution use [Product Pack format](./product-pack-format.md). A local
+  preview or render has no implicit publish authority.
 
 ## Failure and recovery
+
+**Copy for review (Proposed).** Report success through the existing polite
+status region only after the clipboard-write call returns successfully:
+**Script copied for review.** For the text-only fallback, say **Script copied
+as plain text for review.** If the captured values were dirty, queued,
+pending, or in a save-error state, append **Includes edits that may not be
+saved.** Capture that condition with the content; do not infer saved state
+from a later autosave event. Keep existing save errors visible. If both
+writes fail, show **Could not copy the script. Try again.** Re-enable the
+button for an explicit retry. Reject an unavailable edition, empty story,
+untrusted caller, or malformed payload before any write. Never read or
+restore the prior clipboard; a failed write cannot promise that its prior
+contents remain unchanged. Preserve the working editor in every branch.
 
 M1 must safely parse YAML and report invalid YAML or an invalid or unsupported
 project schema without changing the source file. It must identify duplicate
@@ -1855,11 +2492,24 @@ saving its YAML link. Never overwrite an existing file, even when the imported
 file has the same name. A failed or interrupted import or YAML save must leave
 the last good saved project and all previously saved media unchanged. An
 unused new or partial media file may remain. When editing a reference's media,
-create the new media first. Delete the old media only after the validated YAML
-change is saved and only if no remaining project reference uses it. Reference
-removal follows the same save-before-delete rule. If media deletion fails,
-report the failure and leave the unreferenced file in place. See
+create the new media first. Reference removal saves the removal of its metadata;
+it does not promise immediate physical deletion. Delete unpinned app-owned media
+only after the validated YAML change is saved. Keep files needed by current
+project data or available editor Undo/Redo. The Proposed Resources contract in
+`PIPE-RESOURCE-14` also protects files needed by another staged reference and
+requires exact ownership and byte checks before staged-file retirement.
+If media deletion fails, report the failure and leave the unreferenced file in
+place. See
 [ADR 0009](../architecture/decisions/0009-m1-project-file-layout.md).
+
+The current editor keeps removed media while saved history needs it. Opening or
+reloading a project resets editor Undo/Redo; closing clears that history. These
+transitions do not promise collection of the previously retained media. A file
+can remain after reopen and a later save. Eventual collection after history
+ends remains unresolved. The author has not chosen between documenting
+conservative retention as the product policy and defining a separate bounded
+collection contract. This clarification approves neither permanent retention
+nor new cleanup behavior.
 
 The approved recent-project list follows `PIPE-M1-RECENT-6` and
 `PIPE-M1-RECENT-7`. A removal-write failure leaves the row visible with an
@@ -1884,6 +2534,9 @@ silently convert them to catalog removal or permanent deletion.
 
 The following failure rules apply only to later pipeline stages:
 
+- A stale lock or failed dependency blocks the stage and keeps the last-good
+  artifacts. Follow PIPE-PROD-5 through PIPE-PROD-7; no automatic model rerun,
+  silent cache substitution, partial completion claim, or external replay.
 - If TTS synthesis fails for a cue, the app keeps the previous audio for that
   cue, if any, marks the cue as stale, and blocks timing layout until the cue
   has current audio.
@@ -1909,6 +2562,46 @@ linking, cue and action edits, review state, candidate acceptance, and media
 cleanup. It sends no project data to Copilot. The package checks below are
 separate from this smoke and from live SDK checks.
 
+### Demo-production acceptance (Planned)
+
+These checks cover the new production proposal, not current authoring
+closeout. The retained authoring evidence below does not establish them.
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| From saved accepted inputs, one app production command rebuilds a playable edition, timeline, gate report and presenter metadata without extra author prompts or model calls. | Run the defined app workflow twice from the same lock with accepted local narration evidence. Inspect exact story/Pack/reference hashes, ordered actions, checkpoint state, timings and output inventory; compare compiled artifacts excluding declared run timestamps. Do not compare fresh LLM text for byte identity. | Planned |
+| Selected references ground a reviewed candidate and remain traceable through Pack/story/control/claim outputs. Reference operations alone preserve the story hash. | Exercise select, request, inspect, Discard and Apply. Refresh a reference without Apply; assert unchanged story and stale dependent results. Reject unsupported DOCX/video representations and unreviewed page evidence before send. | Planned |
+| Saved generation machinery replaces ad-hoc prompting while preserving review and consent gates. | First-run recipe fixture returns a candidate and waits for review; rerun from its accepted bytes needs no regeneration. Reopen/resume must make no model, Speech, browser or publish call. | Planned |
+| Invalidation reuses only unaffected valid artifacts. | Mutate one reference, Pack, fixture, narration/voice and profile separately. Inspect the affected stage set, preserved accepted content and rejected stale gates/cache entries. | Planned |
+| An interrupted run resumes only verified completed local stages and never mixes output locks. | Interrupt after a completed cue artifact; alter one cached byte and one lock field. Resume rejects each mismatch, keeps last-good artifacts and reports the failed stage. | Planned |
+| Narrated, record and stage modes preserve actual action order and simulation state at logical checkpoints. | Drive one compiled fixture through all modes; compare actual traces/state and seek/reset/replay. Seed an object visible before creation, a missed action and a stale callback; each must fail. Stage audio/zoom omissions must not hide transition differences. | Planned |
+| The selected final profile is checked end to end, not proved by upscale or output metadata alone. | Apply DEL-22 through DEL-25 and GATE-P-8 to native captured/decoded frames, clock trace, audio, frame count and timings. | Planned |
+| A real Demo Preview canvas can pause, pick/annotate and send feedback through Chat, then review and regenerate. | Open a generated fixture, pause, select a control or image area, add text, inspect the frozen context, deliberately Send, review/Discard or guarded Apply, then regenerate. Inspect changed source and new artifact hashes. No unrelated browser access. | Planned |
+| Pause/annotation/resume/reopen has no automatic Send, Apply or control mutation. | Recording request/store/runtime fixture across each gesture and SDK callback; assert no model/source write and no repeated committed action before explicit actions. | Planned |
+| Frozen feedback identifies the correct artifact/position and maps marks after resize/zoom. | Compare image/hash/control ID, paused clock/frame or actual video PTS, profile and source/Pack lock. Resize/200% zoom and letterbox the view; mark coordinates must still identify the same pixels. | Planned |
+| The first Preview supports both interactive demos and generated video drafts through the same feedback/review/repreview workflow. | Complete pause, annotation/text, one explicit Send, guarded review and explicit regeneration independently in both artifact modes. Compare new source/build artifacts and retained prior notes. | Planned |
+| A variable-cadence video draft does not use requested fps to guess cue/action context. | Draft fixture with 50 fps requested, low observed cadence and drift. Select decoded PTS; assert verified manifest mapping or Unknown IDs and preserved review-only status. | Planned |
+| Source/draft/build/owner changes reject stale feedback without losing notes. | Edit source, replace Pack/build, resize, invalidate cache and retire/rebind an SDK owner while feedback is drafted. Assert retained snapshot/text, visible stale state, no late Send/Apply and no silent mark reanchoring. | Planned |
+| Feedback uses existing whole-set review/Undo and produces a new preview, not a live page edit. | Seed an invalid/foreign/stale change set and failed save; assert unchanged last-good source. Apply a valid set and Undo through the editor; compare source hashes and explicitly refreshed artifact versions. | Planned |
+| Preview failures and keyboard-only feedback preserve the working editor. | Missing/loading/error/offline-model/unsupported-image fixtures; complete text/pick/annotation/Undo with keyboard at narrow width, 200% zoom and reduced motion. Check accessible names, focus and truthful save/status messages. | Planned |
+
+### Copy-for-review acceptance (Planned)
+
+These are source-only offline checks to add for `PIPE-M1-UI-9`. They use
+synthetic stories and stub clipboard/IPC services, not the desktop app,
+the system clipboard, author media, accounts, SDK sessions, or live services.
+They do not establish paste fidelity in email, Teams, or document editors.
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| The copy contains only the active edition's readable script, in order. | Extend `test\helpers.ts`'s synthetic project with a second edition, reordered cues/actions, every action kind, optional/blank targets, empty narration/summary, no-action cues, multiline Unicode, and authored punctuation. Execute the proposed formatter and compare complete HTML/text outputs, labels, numbering, and placeholders. Seed distinct IDs, component references, descriptions, references, local asset paths, and hidden metadata; assert their absence. Keep literal authored URL-like text without generating a link. | Planned |
+| The copy includes current input changes without saving or changing authoring state. | Follow the source-function/stub pattern in `test\renderer-chat-ui-contract.test.ts`. Make working and saved stories differ; hold the clipboard response and independently simulate queued, pending, failed, and successful autosave plus later edits/navigation. Assert the frozen activation-time output and truthful unsaved note. Assert zero copy-triggered save/flush/retry/Apply/review/history calls and unchanged working data, selection, candidates, Undo/Redo, and save-error indicators. Independent autosave may complete normally. | Planned |
+| HTML is inert, and both formats use only the permitted fields. | Execute the proposed formatter with synthetic markup, quotes, ampersands, script/event/style/image/resource payloads, and URL-like target text. Assert escaped authored text and only the app-owned headings/paragraphs/lists, with no executable markup, generated link, embedded bytes, file reference, hidden metadata, or external load. Do not treat authored text as markup or resolve a target. | Planned |
+| One trusted operation writes both formats, falls back truthfully, and preserves the editor on failure. | Use the mocked-preload pattern in `test\copilot-preload.test.ts` and trusted-sender cases in `test\trusted-app-window.test.ts` for the new operation. Stub the main clipboard calls: formatted success writes both formats once; rich-write failure attempts text once; double failure reports an error and permits retry. Reject untrusted frames and invalid/empty payloads before writes. Assert no clipboard read, file/store write, permission, SDK, account, model, or network call. Never read the real clipboard. | Planned |
+| Placement and state handling stay usable without hover or a pointer. | Source-driven renderer/control fixtures assert the single labelled button only in the active edition Editor, not Changes; visible focus and polite success/failure status; no-cue, busy, and in-flight disabling; re-enabling after failure; and incomplete-draft/offline availability. Check heading CSS for wrapping without changing cue-row rules. Source fixtures do not prove native focus, narrow-window appearance, or destination-app paste behavior. | Planned |
+
+### Existing authoring and pipeline acceptance
+
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | A project can be created, saved, reopened, and edited as `demo.yaml` without losing its name, description, references, editions, scalar types, or cue/action order. | YAML round-trip test against the approved logical schema, including integer `schemaVersion: 1` for the project and every edition. | Verified by `npm run smoke:electron`: the real Electron renderer, preload, IPC, and store created, saved, reopened, and edited the project. Assertions checked project and edition versions, names, description, references, two editions, review states, saved cue/action order, and edited narration after reopen. Only native dialog choices and local Copilot responses were stubbed. |
@@ -1919,10 +2612,13 @@ separate from this smoke and from live SDK checks.
 | Every edition links only to project reference IDs, and missing or duplicate reference links fail validation. | Schema tests for a valid link, an unknown ID, and a duplicate ID. | Verified by `npm test` (`test/validation.test.ts`): fixtures reject unknown and duplicate edition reference IDs. |
 | A linked project reference cannot be deleted until the author unlinks it from every edition. | UI and validation tests with one linked and one unlinked reference. | Verified by `npm run smoke:electron`: the screenshot was linked to two editions. Remove stayed disabled after unlinking only one edition and became available after unlinking both. The copied media stayed on disk until the removal save completed. |
 | Reference imports and media replacements use fresh, unused paths and exclusive/no-overwrite writes before saving YAML links; project updates validate a sibling file before replacing `demo.yaml`. | Import different content with the same filename as saved media. Force a destination collision, then simulate failures and interruptions during media write, YAML write, validation, and replacement. Confirm no existing file is overwritten and the last good saved YAML and previously saved media stay byte-identical on failure or interruption. After a successful save, confirm the new reference uses a new path and existing references still resolve. | Partial; `npm test` verifies fresh paths for same-name imports and uses an injected copy function to simulate `EEXIST` and a partial `EIO` write. The tests check `COPYFILE_EXCL`, preserve the collision file and saved source bytes, and remove the simulated partial copy. Other media-write interruption points remain untested. |
-| Reference removal and media replacement save the YAML change before deleting old media and delete it only if no remaining project reference uses the same file. | Replace a reference's media and remove a reference, both with and without another reference using the old media. On Windows, use case variants such as `Screen.png` and `screen.png` for one path. Simulate YAML save and media deletion failures. Confirm new-media-before-save and save-before-delete order, preservation of old media on save failure and of shared media after success, and a reported deletion failure with an orphan file but no broken live reference. | Verified for the tested cases by `npm test` and `npm run smoke:electron`: store fixtures check failed-save ordering, replacement, deletion warnings, shared media, and Windows case variants. The Electron smoke confirms media stays on disk until a successful UI save. It does not simulate power loss or every write-interruption point. |
+| Reference removal and media replacement save the YAML change before deleting old media and delete it only if no remaining project reference uses the same file. For current editor history, also apply the next criterion. | Replace a reference's media and remove a reference, both with and without another reference using the old media. On Windows, use case variants such as `Screen.png` and `screen.png` for one path. Simulate YAML save and media deletion failures. Confirm new-media-before-save and save-before-delete order, preservation of old media on save failure and of shared media after success, and a reported deletion failure with an orphan file but no broken live reference. | Verified for the tested cases by `npm test` and `npm run smoke:electron`: store fixtures check failed-save ordering, replacement, deletion warnings, shared media, and Windows case variants. The Electron smoke confirms media stays on disk until a successful UI save. It does not simulate power loss or every write-interruption point. This is historical evidence for that tested version, not acceptance of current integrated Undo/Redo retention or eventual collection after history is cleared. |
+| Saving reference removal changes metadata without deleting files still needed by current project data, editor Undo/Redo, or another staged reference. Apply the scoped Proposed staged-file rules in `PIPE-RESOURCE-14` and the [failure and recovery rules](#failure-and-recovery). | Hold the removal save and compare saved metadata and exact media bytes. After success, assert that the saved reference is absent and history-pinned bytes are unchanged. Undo must restore the reference and usable exact bytes; Redo must remove its metadata while retaining the required bytes. Cover shared and staged file users, failed saves, and unpinned owned deletion after validated persistence. Reopen must not restore the removed reference or its editor Undo. Record any retained file separately; do not assert eventual collection while its contract is unresolved. | Planned for the current integrated UI. Historical ordering evidence above and scoped annotation evidence below do not establish this combined acceptance. |
 | Adding, editing, or linking a reference does not change story cues or actions. | Save before and after each reference operation; compare cue and action data. | Verified by `npm run smoke:electron`: the smoke edits a reference title and notes, adds a link after the story exists, and links a screenshot. It compares the saved story after each operation. |
 | An author can create, edit, reorder, and remove cues and planned actions, then review the saved plan. | UI test covering each operation and the review view. | Verified by `npm run smoke:electron`: the smoke reorders cues and actions, checks saved order, removes a cue and an action, edits an action, and reviews the saved plan. |
 | The M1 story planner uses a document-first reading state with keyboard-accessible row controls. | Check the resting editor with no row controls obscuring story content. Reveal row controls with pointer hover and keyboard focus; tab to each control, verify visible focus, and perform each action without a pointer. Confirm essential review actions remain visible. | Planned |
+| Cue action rows match the requested alignment (`PIPE-M1-UI-7`). | With synthetic cues containing zero, one, and four actions, assert exactly one icon-only Add action control per cue and no between-row insertion controls; verify append and reorder still work. Inspect quiet resting and hovered views, tight cue/narration/action spacing, readable Click text, field baselines, Add action alignment, narrow-pane stacking, and keyboard editing. Use long narration/targets/summaries and empty targets to check wrapping without overlap. Assert no generated em dash appears; authored text and punctuation remain unchanged. | Planned |
+| Cue controls are direct and preserve authoring behavior (`PIPE-M1-UI-8`). | Assert no cue menu remains. Verify cue/action row operations, including Add action and the drag handle, use compact Fluent icon-only buttons with tooltips, accessible names, and targets at least 32 × 32 CSS pixels. Reveal and activate each cue button by hover and keyboard; check visible cue controls without hover, disabled first/last/single-cue moves, and empty-story insertion. In a four-action cue, hover or focus one action row and assert only that row's editing controls appear; focus the cue heading or narration and assert other rows' controls and repeated insertion chrome stay hidden. Drag actions from the handle to first, middle, and last positions within the same cue; verify boundary and same-position drops, Escape, pointer cancellation, and out-of-cue drops. Assert canceled/invalid drops change nothing, valid drops change only action order, text selection does not start dragging, and keyboard moves remain usable with disabled boundaries. Check empty/single-action cues, save/reopen, and Undo/Redo after a valid drop; compare stable IDs and exact content. Verify selection, reorder/remove focus recovery, existing confirmation/Cancel behavior, draft reset, and unchanged readable kind/target/summary text. Use disposable fixtures and a stub model; assert no model request. | Planned |
 | Editing a cue, action, or edition reference link resets `reviewState` to `draft`. | State-transition test for each edit type. | Verified by `npm run smoke:electron`: after review, the smoke unlinks and relinks a reference and edits narration and an action. Each edit resets the badge to Draft, and the smoke checks the saved state. |
 | Duplicate IDs, dangling reference links, paths outside `references/`, and unsupported schema versions are reported without changing the source. | Validation tests with one invalid input for each case, including an unsupported project version and an unsupported edition version; compare the source before and after validation. | Verified by `npm test` (`test/validation.test.ts`): fixtures reject duplicate reference, edition, cue, and action IDs; unknown or duplicate edition links; escaped media paths; and unsupported project or edition versions. These validation fixtures do not test preservation of a user's on-disk source file. |
 | M1 hides Pack UI and preserves stored `PackComponentRef` values unchanged. | Seed a project with a complete `componentRef`; open the M1 editor and candidate diff and confirm no Pack IDs, fields, pickers, badges, or Pack status appear. Return a candidate with a different or null `componentRef`, apply a narration change, and verify the saved value remains exactly as it was; verify a candidate cannot create the field when the source has none. | Planned |
@@ -1968,6 +2664,9 @@ directories.
 | Links use one type-detecting input and preserve existing records (`PIPE-RESOURCE-1`, `4`). | Add URLs for every listed class through the single input. Verify the detected class, readable label, **Needs sign-in to read** state, and preserved legacy `webPage`/`figma` IDs and edition links. | Planned |
 | Add-time metadata fetch is anonymous, bounded, and SSRF-safe (`PIPE-RESOURCE-13`). | Use a fake network and DNS resolver for public/private/loopback addresses, rebinding, credentials, HTTP choice, at most 5 redirects, 401/403, Azure/Figma login redirects, malformed content, and exact 10-second, 1 MiB HTML, 8 MiB direct-image, and 1 MiB thumbnail limits. Assert only kind/title/site/thumbnail/oEmbed are retained, login-page metadata is never stored, no cookies/scripts/crawl/video fetch occur, and the notice is accurate. | Planned |
 | Image marks preserve source bytes and control the model payload (`PIPE-RESOURCE-14`). | Test each mark type, deterministic flattening, source-hash mismatch, sidecar save/delete, and reviewed-render changes. With marks, assert Send blocks until the exact flattened output is current and reviewed and sends no original/sidecar. With zero marks, assert the validated original route still works without an empty-render gate. Verify secret redaction uses an opaque fill. For replacement, prove that current project data, Undo history, and other staged references pin shared files; verify that only registered unpinned files are retired after the all-candidate check and the immediate version/byte recheck. Verify restart, unknown bindings, unknown files, and changed hashes refuse deletion and preserve bytes. | Partial; Integrations reports 117/117 focused tests and typecheck passing, including staged-file registration/retirement, shared-file pinning, and recovery-file preservation. Experience reports the final typecheck and build passed, with References fixtures for all six mark tools, review-before-binding autosave, no pre-review YAML binding, Send locking with composer preservation, Undo/Redo, failure retention, clear-all original-image behavior, and stale-source restaging without rewriting the primary source. Evidence: `test-results\references-20261105\tests.log`, `test\artifacts\renderer-references-1793914551457`, and `test\artifacts\renderer-shell-1793914535585`. These are fixture and build results, not native annotation-dialog acceptance or live model/network evidence; those checks remain open. |
+| Retained-image rows and Chat tiles share a safe clickable viewer (`PIPE-RESOURCE-6`, `CHAT-54`). | Offline renderer/IPC fixtures: activate both thumbnails by pointer, Enter, and Space; assert the current flattened/redacted raster, shared viewer behavior, named controls, focus restoration, Add/Remove from Chat semantics, overflow-only reference edit/removal, and unchanged linked-removal protection. Reject missing/corrupt images, unsafe source forms, mismatched IDs/versions, and delayed results across close, removal, identity change, and same-version project-path switch. With an incompatible-image model or Copilot unavailable, verify a valid local preview and unchanged Send gates. | Planned |
+| Expanded markup stays compact and preserves supported tools and accessibility (`PIPE-RESOURCE-14`). | Offline behavioral renderer fixtures: open in view/select mode without creating a mark; exercise all six existing mark types, discoverable Redact, relevant blur warning, color, selected-mark deletion, Undo/Redo, pointer cancellation, and keyboard Add/move/delete through Mark details. Verify no fake Pencil or pinned-comment controls, no permanent geometry inspector or second review dialog, visible focus, narrow layout, and 200% zoom. | Planned |
+| Local Save reviews the exact current raster and preserves discard/recovery (`PIPE-RESOURCE-14`). | Defer, reorder, fail, and invalidate local staging and image loading. Assert serialized gesture-level staging, disabled Save until the latest raster loads, and no review or saved binding before explicit Save. Compare the reviewed revision/hash with the displayed bytes. Exercise edits after rendering, stale source/owner, failed review/save, dirty close, explicit Discard, zero marks, and reopen. Compare original bytes, saved binding, editable draft/Undo state, and required recovery files. Preserve existing ownership/history-pin tests. Recording-model fixtures assert zero model requests/uploads from viewing, markup, local Save, and Add to Chat; later explicit Send retains reviewed-only attachment and capability checks. | Planned |
 | Page capture is request-bound, reviewed, and cancellable (`PIPE-RESOURCE-15`). | Start with the accepted fixture-only host slice and its planned acceptance cases in [ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md#implementation-ownership-and-acceptance); that slice does not authorize real-site connections or page-content Send. For the full flow, satisfy the remaining native/privacy gates and use synthetic Azure-like, Figma-like, public-page, cross-origin-frame, delayed-ready, and sensitive-text pages. Verify the capture runs before model dispatch, shows chat activity and timestamp, redacts before review, requires **Send with reviewed page**, deletes temporary data on Cancel, and never sends cookies/tokens/raw tenant IDs. Test cache staleness, explicit Refresh, Disconnect clearing the isolated profile, and model-suggested references requiring author action. | Planned for product acceptance; the full flow remains Proposed. ADR 0014 accepts only the bounded host decision and fixture implementation slice, not this request/redaction/Send flow. The recovered spike report remains conditional machine-local host/sign-in evidence. |
 | Owned copies, `.docx`, and previews survive save/reopen (`PIPE-RESOURCE-5`, `6`). | Round-trip every supported format, delete or move external originals, then reopen. Compare original `.docx` bytes with the retained project copy; assert no local ZIP/XML parsing, text extraction/conversion, or parser dependencies. Cover media MIME/signature mismatch, bad text encoding, unsafe SVG/Markdown, native `.docx` attachment failures and a clear `.doc` rejection, non-regular files, escaped/reparse paths, same-name collisions, shared local references, and copy/YAML/cleanup failures. Test the safety checks and any documented SDK/model boundaries without allocating hostile fixtures. | Partial; text and opaque `.docx` resources persist and reopen without the original files. Synthetic DOCX fixtures verify the original attachment payload and disclosure without local parsing or conversion. The recovered live probe establishes the bounded native transport and marker-retrieval result below, not full selected-model support or hostile-input coverage. |
 | Native DOCX transport and document-body marker retrieval are established for the tested model and fixture (`PIPE-RESOURCE-10`). | Compare the retained original, live SDK blob, app-adapter blob, and post-Send hashes. Check the exact model answer against the known synthetic body marker, which must be absent from the prompt, display name, and session configuration. Inspect request count and tool/model events; distinguish the live probe from the recording app-flow fixture. | Verified for one 938-byte, single-paragraph synthetic DOCX on `gpt-6.1-sol`, SDK 1.0.28, Copilot runtime 1.0.105. Run `native-attachment-probes-c9502570-2a1f-4be8-9242-7b668a873928` returned the exact marker `638FQNUPKZ`; original, live blob, app-adapter blob, and retained project copies match. See the recovered native DOCX evidence in `PIPE-RESOURCE-10`. Maximum DOCX limits, wider document comprehension, live app story generation, and package acceptance remain open. |
@@ -1984,6 +2683,7 @@ directories.
 | Story Send and editor review stay separate from enrichment and page capture (`PIPE-RESOURCE-9`, `11`, `15`). | Assert description-only M1 drafting, its bounded Markdown stream, and exact no-resource `{message, story}` context. For URL references, verify first Send starts only local reading; require review and a separate **Send with reviewed page** before the model call. Cancel, Stop, change bound inputs, retry, and reopen. Confirm no unintended request/replay, editor-local structured diffs, explicit Apply/Discard with version checks, and `draft` state. | Planned |
 | Settings has distinct global and per-project navigation (`PIPE-PROJECT-UI-3`). | Open Settings without a project and with same-name known projects. Select inactive project settings while the active project is dirty; assert no project-file read/open/save or model call. Test keyboard/focus, independent scrolling, narrow layout, toggle persistence, pending-save guards, unreadable settings, and OFF-write failure. | Planned |
 | The main Projects tree and its menu reuse guarded operations (`PIPE-PROJECT-UI-1`, `2`). | Check + create/open, normal row Open, exactly the five approved menu actions, inactive expansion, nested edition selection/create, keyboard expand/collapse, active markers, empty/error states, and no duplicate Editions list. Rename through normal edit/save; confirm only name/catalog display changes, no filesystem move or recency change. Remove retains YAML/assets/chat/settings and does not close or re-add the project. | Planned |
+| Sidebar hierarchy and controls match the requested corrections (`PIPE-PROJECT-UI-7`). | Inspect Projects/Editions text and chevrons at normal size and 200% zoom. With disposable projects, check sibling alignment and project → section → child indentation for a clipboard image and edition rows, including long names and narrow widths. With and without an open project, assert the collapse button is in the top header, Settings remains below, and keyboard collapse/expand, focus, selection, and dirty/busy guards still work. | Planned |
 | Default edition identity and legacy behavior are safe (`PIPE-PROJECT-UI-4`). | Create and reopen a project: expect Default selected, stable `defaultEditionId`, and a draft empty story. Rename it, choose another default, save/reopen with prior canvas state, and test non-default/default/last-edition deletion and cancellation. Legacy projects with zero/multiple editions remain unchanged; dangling IDs fail without rewrite. | Planned |
 | New projects use the bounded project/edition folder layout (`PIPE-PROJECT-UI-5`). | Create a project and inspect the canonical root, manifest, project references, edition index, and stable-ID edition folders. Rename and reorder editions; confirm their paths do not change. Inject invalid files and interrupted multi-file saves; assert recovery reports the exact state and never acknowledges a partial save. | Verified for C6's automated scope: physical-layout tests passed 26/26, including staging and pre-manifest ENOSPC failures, unchanged source bytes, recovery, retry, and third-hash refusal. The focused Electron smoke confirmed migration Cancel preserves source bytes; Confirm preserves stories and saved OFF policy, and adds the first `defaultEditionId` only when a legacy project lacks one. Open/save does not migrate. Final package and native-shell acceptance remains tracked in the [roadmap](./milestone-roadmap.md#m1m1b-completion-plan). |
 | Version-1 nested-YAML projects remain compatible; storage migration is explicit (`PIPE-PROJECT-UI-5`). | Open, edit, save, and reopen version-1 projects with zero, one, and multiple editions without conversion. Separately test explicit version-1-to-version-2 migration: cancellation, source change, staged failure, interruption before/after manifest commit, recovery, and older-app open. Compare original bytes and media; assert no silent conversion or loss. | Partial; legacy saves remain unchanged. Migration Cancel preserves exact source bytes. Confirm preserves stories and saved OFF policy and adds `defaultEditionId` only when missing. No data migration occurs on open or save. Broader older-app and source-change cases remain unverified. |
@@ -2010,6 +2710,15 @@ The following criteria remain planned for later milestones:
 | The total-time meter matches the preflight runtime within one frame (20 ms at 50 fps). | UI test against a preflight report. | Planned |
 
 ## Rollout and compatibility
+
+**Retained-image interaction revision — Proposed.** Deliver the shared viewer,
+compact markup controls, and Add/Remove from Chat with CHAT-54's composer tiles.
+Reuse current preview IPC, annotation sidecars, source/revision/hash checks,
+guarded saving, and staged-file recovery; no schema migration or new media
+engine is required. Do not change resource enrichment policy, model limits,
+attachment transmission, or production/preview-stage contracts in this work.
+The new interaction criteria remain Planned. Existing annotation-engine
+evidence does not establish this revised UI's implementation or acceptance.
 
 M1 accepts only integer `schemaVersion` value `1` for the project document
 and each nested edition record. The app rejects other versions without
@@ -2165,6 +2874,10 @@ generate an M1 draft.
 
 The remaining product questions apply to later milestones:
 
+Before M2 implementation, Lead/Pipeline must approve the recipe/lock and typed
+stage contract. Current M1/C8 closeout remains the prerequisite; this update
+grants no implementation, live-send or publication permission.
+
 1. Which Pack version and compatibility rules will validate
    `PackComponentRef`? Resolve this in the Pack format specification before
    M2 implementation depends on it.
@@ -2177,6 +2890,13 @@ The remaining product questions apply to later milestones:
 5. How old can a cited price be before the app must refresh it?
 6. Should the speaker script and story support localization in a later
    version?
+7. Author scope choice recorded: the first Demo Preview canvas covers both
+   the interactive demo and rendered video drafts. Implement its minimal
+   draft-artifact/manifest dependency with M2 preview; keep final-profile
+   rendering in M4. This scope choice is not implementation approval.
+8. Lead/Integrations: approve the bounded feedback request/schema and exact
+   flattened-image attachment contract before Preview Send is enabled.
+   CHAT-50's editor-only F1 slice is unchanged.
 
 Related decisions:
 [ADR 0001](../architecture/decisions/0001-single-source-story-compiles-to-site-and-film.md),

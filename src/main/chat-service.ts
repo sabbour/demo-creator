@@ -25,9 +25,10 @@ import {
   CopilotService,
   generatedChatBatchResponseSchema
 } from "./copilot.js";
+import type { EditionCanvasOwnerContext } from "./sdk-canvas-adapter.js";
 import { ExternalProjectEditError, ProjectStore } from "./project-store.js";
 import { prepareResourceContent } from "./resource-service.js";
-import type { ResourceBlob } from "../shared/resources.js";
+import { docxMimeType, type ResourceBlob } from "../shared/resources.js";
 import type { ChatStreamEvent, ChatStreamPayload } from "../shared/chat-stream.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
 
@@ -438,7 +439,8 @@ export class ChatService {
           const beforeSend = this.projectStore.getOpenProjectContext();
           assertBatchRequestCurrent(request, beforeSend, this.copilot.isModelAvailable(request.modelId));
           await this.assertResourceBytesCurrent(request, beforeSend);
-        }
+        },
+        (delta) => stream.delta(delta)
       );
       const result = validateChatBatchResult(
         generated,
@@ -470,9 +472,6 @@ export class ChatService {
           diff: buildStoryDiff(target.story, story)
         };
       });
-      if (!editions.some((edition) => edition.diff.length > 0)) {
-        throw new Error("The batch proposal makes no story changes.");
-      }
       const before = request.editions.map((target) => {
         const source = after.project.editions.find((item) => item.id === target.editionId);
         if (!source) {
@@ -485,7 +484,7 @@ export class ChatService {
         };
       });
       const record: BatchCandidateRecord = {
-        message: `Prepared changes for ${request.editions.length} ${request.editions.length === 1 ? "edition" : "editions"}.`,
+        message: result.message,
         candidateId: randomUUID(),
         applyApprovalId: randomUUID(),
         requestId: request.requestId,
@@ -503,7 +502,7 @@ export class ChatService {
         before
       };
       this.batchCandidate = record;
-      stream.complete(record.message);
+      stream.complete(result.message);
       return publicBatchCandidate(record);
     } catch (error) {
       stream.fail(error);
@@ -527,7 +526,8 @@ export class ChatService {
       return reference;
     });
     const current = await prepareResourceContent(context.filePath, references, "story");
-    if (current.attachments.length) this.copilot.assertImageAttachments(request.modelId, current.attachments);
+    const documents = current.attachments.filter((item) => item.mimeType === docxMimeType);
+    if (documents.length) this.copilot.assertImageAttachments(request.modelId, documents);
     if (digest(current) !== request.resourceDigest) {
       throw new Error("Selected resource bytes changed. Send again with the current context.");
     }
@@ -551,6 +551,7 @@ export class ChatService {
     this.busy = true;
     this.activeRequestId = request.requestId;
     const stream = this.startStream(request, [request.editionId]);
+    let canvasOwnerCreated = false;
     try {
       const current = this.projectStore.getOpenProjectContext();
       await this.projectStore.assertCurrentVersion(request.projectVersion);
@@ -573,8 +574,10 @@ export class ChatService {
         request.prompt,
         request.modelId,
         request.reasoningEffort,
-        stream.delta
+        stream.delta,
+        this.canvasOwnerContext(request)
       );
+      canvasOwnerCreated = !request.descriptionOnly;
       const story = validateStory(generated.story);
       let a2uiUnavailable = false;
       let a2uiSurface: ChatCandidate["a2uiSurface"];
@@ -631,6 +634,16 @@ export class ChatService {
       stream.complete(record.message);
       return publicCandidate(record);
     } catch (error) {
+      if (canvasOwnerCreated) {
+        try {
+          await this.copilot.retireCanvasOwner();
+        } catch (cleanupError) {
+          error = new AggregateError(
+            [error, cleanupError],
+            `${error instanceof Error ? error.message : String(error)} SDK canvas owner cleanup also failed.`
+          );
+        }
+      }
       stream.fail(error);
       throw error;
     } finally {
@@ -654,6 +667,28 @@ export class ChatService {
     }
     this.abandonedRequestId = this.activeRequestId;
     await this.copilot.abortCurrentRequest();
+  }
+
+  private canvasOwnerContext(request: PreparedRequest): EditionCanvasOwnerContext {
+    const sourceStory = structuredClone(request.sourceStory);
+    return {
+      requestId: request.requestId,
+      projectId: request.projectId,
+      projectVersion: request.projectVersion,
+      editionId: request.editionId,
+      sourceStory,
+      isCurrent: () => {
+        try {
+          const current = this.projectStore.getOpenProjectContext();
+          const edition = current.project.editions.find((item) => item.id === request.editionId);
+          return current.project.id === request.projectId &&
+            current.version === request.projectVersion &&
+            Boolean(edition && JSON.stringify(edition.story) === JSON.stringify(sourceStory));
+        } catch {
+          return false;
+        }
+      }
+    };
   }
 
   private startStream(
