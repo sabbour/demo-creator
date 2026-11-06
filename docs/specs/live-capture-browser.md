@@ -169,6 +169,13 @@ or private from other local processes. Stop/drain before takeover and a fresh
 current-view observation on return remain required; disconnecting is not a
 stop barrier. Disabled-page-script compatibility still needs proof without
 policy relaxation. All related acceptance criteria remain Planned.
+The [native input-gate correction](../architecture/decisions/0014-authenticated-reference-capture.md#native-input-gate-correction--proposed)
+is Proposed on 2026-11-06 and **blocked for implementation**: no supported
+queued-input fence is established from the checked sources. A disabled ancestor
+alone is not a complete fix. The accepted handoff guarantees remain unchanged;
+return/agent readiness remains blocked until the acknowledgement prerequisite
+is resolved and proved. No complete-fix handoff, predicate bypass, or retry is
+approved.
 
 ### Captures
 

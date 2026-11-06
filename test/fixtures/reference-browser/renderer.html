@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'"
+    >
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="stylesheet" href="./styles.css">
+    <title>Local browser fixture</title>
+    <style>
+      .reference-browser-page {
+        display: flex;
+        width: min(100%, 1120px);
+        min-height: 100vh;
+        flex-direction: column;
+        gap: var(--size120);
+        margin: 0 auto;
+        padding: var(--size240);
+      }
+
+      .reference-browser-toolbar,
+      .reference-browser-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: var(--size80);
+      }
+
+      .reference-browser-slot {
+        position: relative;
+        flex: 1 1 360px;
+        min-height: 320px;
+        height: 52vh;
+        max-height: 600px;
+        overflow: hidden;
+        border: 1px solid var(--colorNeutralStrokeAccessible);
+        background: var(--colorNeutralBackground1);
+      }
+
+      .reference-browser-overlay {
+        position: absolute;
+        z-index: 1;
+        inset: 0;
+        display: grid;
+        align-content: center;
+        justify-items: center;
+        gap: var(--size120);
+        padding: var(--size240);
+        background: var(--colorNeutralBackground1);
+        text-align: center;
+      }
+
+      .reference-browser-capture {
+        max-width: 100%;
+        max-height: 240px;
+        object-fit: contain;
+      }
+
+      #browser-operation-status,
+      #capture-details {
+        overflow-wrap: anywhere;
+      }
+
+      @media (max-width: 640px) {
+        .reference-browser-page {
+          padding: var(--size120);
+        }
+
+        .reference-browser-slot {
+          min-height: 280px;
+          height: 48vh;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="app" class="reference-browser-page">
+      <header class="page-heading">
+        <h1>Local browser fixture</h1>
+        <p class="page-description">Use this fixture to check browser control and local capture.</p>
+      </header>
+      <div id="browser-toolbar" class="reference-browser-toolbar" role="group" aria-label="Browser controls"></div>
+      <p id="browser-control-status" role="status" aria-live="polite"></p>
+      <p id="browser-operation-status" role="status" aria-live="polite" hidden></p>
+      <section id="browser-slot" class="reference-browser-slot" role="region" aria-label="Synthetic browser viewport">
+        <div id="browser-overlay" class="reference-browser-overlay" role="group" aria-label="Browser overlay" hidden>
+          <p>The browser is hidden and native focus is released.</p>
+          <div id="overlay-actions" class="reference-browser-actions"></div>
+        </div>
+      </section>
+      <section id="capture-result" aria-labelledby="capture-title" hidden>
+        <h2 id="capture-title">Local viewport capture</h2>
+        <p id="capture-details"></p>
+      </section>
+      <div id="capture-toolbar" class="reference-browser-actions" role="group" aria-label="Capture controls"></div>
+      <div id="harness-actions" class="reference-browser-actions"></div>
+    </main>
+    <script src="./renderer.js"></script>
+  </body>
+</html>

@@ -1,13 +1,17 @@
 #include <napi.h>
+#include <winsock2.h>
 #include <windows.h>
+#include <iphlpapi.h>
 #include <wrl.h>
 #include <ole2.h>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
 
@@ -20,6 +24,251 @@ namespace {
 constexpr size_t kMaxFixtureBytes = 256 * 1024;
 constexpr size_t kMaxCaptureBytes = 8 * 1024 * 1024;
 const wchar_t kHostClass[] = L"DemoCreatorReferenceBrowserHost";
+
+struct InputGateRegistration {
+  HWND hostWindow;
+  bool manualInputEnabled;
+};
+
+HHOOK g_inputGateHook = nullptr;
+DWORD g_inputGateThread = 0;
+std::vector<InputGateRegistration> g_inputGates;
+
+std::string ToUtf8(LPCWSTR value);
+
+bool IsKeyboardOrPointerInput(UINT message) {
+  if ((message >= WM_KEYFIRST && message <= WM_KEYLAST) ||
+      (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) ||
+      (message >= WM_NCMOUSEMOVE && message <= WM_NCMBUTTONDBLCLK) ||
+      (message >= WM_POINTERUPDATE && message <= WM_POINTERLEAVE) ||
+      (message >= WM_NCPOINTERUPDATE && message <= WM_NCPOINTERUP)) {
+    return true;
+  }
+  switch (message) {
+    case WM_INPUT:
+    case WM_INPUT_DEVICE_CHANGE:
+    case WM_TOUCH:
+    case WM_GESTURE:
+    case WM_GESTURENOTIFY:
+    case WM_APPCOMMAND:
+    case WM_CONTEXTMENU:
+    case WM_DROPFILES:
+    case WM_IME_STARTCOMPOSITION:
+    case WM_IME_ENDCOMPOSITION:
+    case WM_IME_COMPOSITION:
+    case WM_IME_SETCONTEXT:
+    case WM_IME_NOTIFY:
+    case WM_IME_CONTROL:
+    case WM_IME_COMPOSITIONFULL:
+    case WM_IME_SELECT:
+    case WM_IME_CHAR:
+    case WM_IME_REQUEST:
+    case WM_IME_KEYDOWN:
+    case WM_IME_KEYUP:
+      return true;
+    default:
+      return false;
+  }
+}
+
+LRESULT CALLBACK InputGateHook(int code, WPARAM wParam, LPARAM lParam) {
+  if (code == HC_ACTION && lParam != 0) {
+    auto* message = reinterpret_cast<MSG*>(lParam);
+    if (IsKeyboardOrPointerInput(message->message)) {
+      for (const auto& gate : g_inputGates) {
+        if (!gate.manualInputEnabled &&
+            (message->hwnd == gate.hostWindow || IsChild(gate.hostWindow, message->hwnd))) {
+          message->hwnd = nullptr;
+          message->message = WM_NULL;
+          message->wParam = 0;
+          message->lParam = 0;
+          message->time = 0;
+          message->pt = POINT{};
+          break;
+        }
+      }
+    }
+  }
+  return CallNextHookEx(g_inputGateHook, code, wParam, lParam);
+}
+
+bool VerifyQueuedInputGate(HWND hostWindow) {
+  if (!hostWindow ||
+      !PostMessageW(hostWindow, WM_KEYDOWN, VK_SPACE, 0)) {
+    return false;
+  }
+  MSG message{};
+  return PeekMessageW(&message, hostWindow, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE) &&
+      message.hwnd == nullptr &&
+      message.message == WM_NULL &&
+      message.wParam == 0 &&
+      message.lParam == 0 &&
+      message.time == 0 &&
+      message.pt.x == 0 &&
+      message.pt.y == 0;
+}
+
+bool RegisterInputGate(HWND hostWindow, DWORD threadId) {
+  if (!hostWindow || threadId == 0 || threadId != GetCurrentThreadId()) return false;
+  if (g_inputGateHook && g_inputGateThread != threadId) return false;
+  if (!g_inputGateHook) {
+    g_inputGateHook = SetWindowsHookExW(WH_GETMESSAGE, InputGateHook, nullptr, threadId);
+    if (!g_inputGateHook) return false;
+    g_inputGateThread = threadId;
+  }
+  g_inputGates.push_back({hostWindow, false});
+  return true;
+}
+
+bool SetInputGateState(HWND hostWindow, bool manualInputEnabled) {
+  const auto found = std::find_if(g_inputGates.begin(), g_inputGates.end(),
+      [hostWindow](const InputGateRegistration& gate) {
+        return gate.hostWindow == hostWindow;
+      });
+  if (found == g_inputGates.end()) return false;
+  found->manualInputEnabled = manualInputEnabled;
+  return true;
+}
+
+void RemoveInputGate(HWND hostWindow) {
+  g_inputGates.erase(
+      std::remove_if(g_inputGates.begin(), g_inputGates.end(),
+          [hostWindow](const InputGateRegistration& gate) {
+            return gate.hostWindow == hostWindow;
+          }),
+      g_inputGates.end());
+  if (g_inputGates.empty() && g_inputGateHook) {
+    UnhookWindowsHookEx(g_inputGateHook);
+    g_inputGateHook = nullptr;
+    g_inputGateThread = 0;
+  }
+}
+
+bool InputGateTreeUsesCurrentThread(
+    HWND hostWindow,
+    DWORD browserProcessId,
+    std::optional<bool>* firstForeignChildMatchesBrowserProcess) {
+  struct TreeCheck {
+    DWORD currentThread;
+    DWORD currentProcess;
+    DWORD browserProcess;
+    std::optional<bool>* firstForeignChildMatchesBrowserProcess;
+    bool valid = true;
+  } check{GetCurrentThreadId(), GetCurrentProcessId(), browserProcessId,
+          firstForeignChildMatchesBrowserProcess};
+  EnumChildWindows(hostWindow, [](HWND child, LPARAM parameter) -> BOOL {
+    auto* check = reinterpret_cast<TreeCheck*>(parameter);
+    DWORD processId = 0;
+    if (GetWindowThreadProcessId(child, &processId) != check->currentThread ||
+        processId != check->currentProcess) {
+      if (check->firstForeignChildMatchesBrowserProcess) {
+        *check->firstForeignChildMatchesBrowserProcess =
+            check->browserProcess != 0 && processId == check->browserProcess;
+      }
+      check->valid = false;
+      return FALSE;
+    }
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&check));
+  return check.valid && check.currentThread == g_inputGateThread;
+}
+
+std::optional<std::string> ReadJsonStringField(
+    const std::string& json,
+    const std::string& field,
+    size_t start,
+    size_t end) {
+  const std::string key = "\"" + field + "\"";
+  const size_t keyPosition = json.find(key, start);
+  if (keyPosition == std::string::npos || keyPosition >= end) return std::nullopt;
+  if (json.find(key, keyPosition + key.size()) < end) return std::nullopt;
+  size_t position = keyPosition + key.size();
+  while (position < end && (json[position] == ' ' || json[position] == '\t' ||
+                            json[position] == '\r' || json[position] == '\n')) {
+    ++position;
+  }
+  if (position >= end || json[position++] != ':') return std::nullopt;
+  while (position < end && (json[position] == ' ' || json[position] == '\t' ||
+                            json[position] == '\r' || json[position] == '\n')) {
+    ++position;
+  }
+  if (position >= end || json[position++] != '"') return std::nullopt;
+  const size_t valueStart = position;
+  while (position < end && json[position] != '"') {
+    if (json[position] == '\\' || static_cast<unsigned char>(json[position]) < 0x20) {
+      return std::nullopt;
+    }
+    ++position;
+  }
+  if (position >= end) return std::nullopt;
+  return json.substr(valueStart, position - valueStart);
+}
+
+std::optional<std::string> TargetIdFromResult(LPCWSTR result) {
+  if (!result) return std::nullopt;
+  const std::string json = ToUtf8(result);
+  if (json.empty() || json.size() > 16 * 1024) return std::nullopt;
+  const size_t targetInfoKey = json.find("\"targetInfo\"");
+  if (targetInfoKey == std::string::npos) return std::nullopt;
+  size_t objectStart = json.find('{', targetInfoKey);
+  if (objectStart == std::string::npos) return std::nullopt;
+  size_t objectEnd = objectStart + 1;
+  int depth = 1;
+  bool inString = false;
+  bool escaped = false;
+  for (; objectEnd < json.size() && depth > 0; ++objectEnd) {
+    const char value = json[objectEnd];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (value == '\\') escaped = true;
+      else if (value == '"') inString = false;
+    } else if (value == '"') {
+      inString = true;
+    } else if (value == '{') {
+      ++depth;
+    } else if (value == '}') {
+      --depth;
+    }
+  }
+  if (depth != 0) return std::nullopt;
+  const auto targetId = ReadJsonStringField(json, "targetId", objectStart, objectEnd);
+  const auto type = ReadJsonStringField(json, "type", objectStart, objectEnd);
+  if (!targetId || !type || *type != "page" || targetId->size() != 32 ||
+      !std::all_of(targetId->begin(), targetId->end(), [](unsigned char value) {
+        return (value >= '0' && value <= '9') ||
+               (value >= 'a' && value <= 'f') ||
+               (value >= 'A' && value <= 'F');
+      })) {
+    return std::nullopt;
+  }
+  return targetId;
+}
+
+std::string GetFixtureDebugListenerStatus(UINT16 port, UINT32 browserProcessId) {
+  if (port == 0 || browserProcessId == 0) return "unknown";
+  ULONG tableSize = 0;
+  DWORD result = GetExtendedTcpTable(nullptr, &tableSize, FALSE, AF_INET,
+                                     TCP_TABLE_OWNER_PID_LISTENER, 0);
+  if (result != ERROR_INSUFFICIENT_BUFFER && result != NO_ERROR) return "unknown";
+  if (tableSize == 0) return "absent";
+  std::vector<uint8_t> tableBytes(tableSize);
+  result = GetExtendedTcpTable(tableBytes.data(), &tableSize, FALSE, AF_INET,
+                               TCP_TABLE_OWNER_PID_LISTENER, 0);
+  if (result != NO_ERROR) return "unknown";
+  const auto* table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(tableBytes.data());
+  size_t matchingPortCount = 0;
+  for (DWORD index = 0; index < table->dwNumEntries; ++index) {
+    const auto& row = table->table[index];
+    if (ntohs(static_cast<u_short>(row.dwLocalPort)) != port) continue;
+    ++matchingPortCount;
+    if (row.dwLocalAddr != htonl(INADDR_LOOPBACK) ||
+        row.dwOwningPid != browserProcessId) {
+      return "foreign";
+    }
+  }
+  return matchingPortCount == 1 ? "owned"
+      : matchingPortCount == 0 ? "absent" : "unknown";
+}
 
 struct CaptureViewportMetrics {
   int expectedWidth;
@@ -111,6 +360,11 @@ std::string HresultText(HRESULT result) {
   std::snprintf(text, sizeof(text), "0x%08lX",
                 static_cast<unsigned long>(static_cast<uint32_t>(result)));
   return text;
+}
+
+HRESULT LastErrorHresult() {
+  const DWORD error = GetLastError();
+  return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
 }
 
 std::string NativeFailureMessage(const char* phase, const char* step, HRESULT result,
@@ -224,9 +478,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       InstanceMethod("loadFixture", &WebView2Host::LoadFixture),
       InstanceMethod("setBounds", &WebView2Host::SetBounds),
       InstanceMethod("setVisible", &WebView2Host::SetVisible),
+      InstanceMethod("setManualInput", &WebView2Host::SetManualInput),
       InstanceMethod("focus", &WebView2Host::Focus),
       InstanceMethod("releaseFocus", &WebView2Host::ReleaseFocus),
       InstanceMethod("captureLocal", &WebView2Host::CaptureLocal),
+      InstanceMethod("fixtureDebugIdentity", &WebView2Host::FixtureDebugIdentity),
+      InstanceMethod("fixtureDebugListenerStatus", &WebView2Host::FixtureDebugListenerStatus),
       InstanceMethod("reportCaptureViewportMismatch", &WebView2Host::ReportCaptureViewportMismatch),
       InstanceMethod("state", &WebView2Host::State),
       InstanceMethod("onTabOut", &WebView2Host::OnTabOut),
@@ -242,7 +499,8 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
 
   explicit WebView2Host(const Napi::CallbackInfo& info) : Napi::ObjectWrap<WebView2Host>(info) {
     Napi::Env env = info.Env();
-    if (info.Length() != 2 || !info[0].IsBuffer() || !info[1].IsString()) {
+    if (info.Length() < 2 || info.Length() > 3 ||
+        !info[0].IsBuffer() || !info[1].IsString()) {
       Napi::TypeError::New(env, "Expected the native window handle and owned profile path.")
           .ThrowAsJavaScriptException();
       return;
@@ -257,6 +515,48 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     if (!parent_ || userDataFolder_.empty()) {
       Napi::TypeError::New(env, "The native window handle or owned profile path is invalid.")
           .ThrowAsJavaScriptException();
+      return;
+    }
+    if (info.Length() == 3) {
+      if (!info[2].IsObject() || info[2].IsArray()) {
+        Napi::TypeError::New(env, "The fixture debugging option is invalid.")
+            .ThrowAsJavaScriptException();
+        return;
+      }
+      const auto options = info[2].As<Napi::Object>();
+      const auto optionKeys = options.GetPropertyNames();
+      if (optionKeys.Length() != 1 ||
+          !optionKeys.Get(uint32_t{0}).IsString() ||
+          optionKeys.Get(uint32_t{0}).As<Napi::String>().Utf8Value() != "fixtureDebugging") {
+        Napi::TypeError::New(env, "The fixture debugging option is invalid.")
+            .ThrowAsJavaScriptException();
+        return;
+      }
+      const Napi::Value debuggingValue = options.Get("fixtureDebugging");
+      if (!debuggingValue.IsObject() || debuggingValue.IsArray()) {
+        Napi::TypeError::New(env, "The fixture debugging option is invalid.")
+            .ThrowAsJavaScriptException();
+        return;
+      }
+      const auto debugging = debuggingValue.As<Napi::Object>();
+      const auto debuggingKeys = debugging.GetPropertyNames();
+      const Napi::Value portValue = debugging.Get("port");
+      if (debuggingKeys.Length() != 1 ||
+          !debuggingKeys.Get(uint32_t{0}).IsString() ||
+          debuggingKeys.Get(uint32_t{0}).As<Napi::String>().Utf8Value() != "port" ||
+          !portValue.IsNumber()) {
+        Napi::TypeError::New(env, "The fixture debugging option is invalid.")
+            .ThrowAsJavaScriptException();
+        return;
+      }
+      const double port = portValue.As<Napi::Number>().DoubleValue();
+      if (!std::isfinite(port) || std::floor(port) != port || port < 1 || port > 65535) {
+        Napi::RangeError::New(env, "The fixture debugging port is invalid.")
+            .ThrowAsJavaScriptException();
+        return;
+      }
+      fixtureDebuggingEnabled_ = true;
+      fixtureDebugPort_ = static_cast<UINT16>(port);
     }
   }
 
@@ -269,7 +569,8 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   void EmitDiagnostic(const char* phase, const char* step, std::optional<HRESULT> result,
                       const std::string& uriScheme = "", const std::string& mimePrefix = "",
                       int webErrorStatus = -1, int httpStatus = -1,
-                      const CaptureViewportMetrics* viewport = nullptr) {
+                      const CaptureViewportMetrics* viewport = nullptr,
+                      std::optional<bool> foreignChildMatchesBrowserProcess = std::nullopt) {
     if (!diagnostic_) return;
     Napi::Env env = diagnostic_.Env();
     InJs(env, [&] {
@@ -287,6 +588,10 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
           ? Napi::Value(env.Null()) : Napi::Value(Napi::Number::New(env, webErrorStatus)));
       event.Set("httpStatus", httpStatus < 0
           ? Napi::Value(env.Null()) : Napi::Value(Napi::Number::New(env, httpStatus)));
+      if (foreignChildMatchesBrowserProcess) {
+        event.Set("foreignChildMatchesBrowserProcess",
+            Napi::Boolean::New(env, *foreignChildMatchesBrowserProcess));
+      }
       if (viewport) {
         event.Set("expectedWidth", Napi::Number::New(env, viewport->expectedWidth));
         event.Set("expectedHeight", Napi::Number::New(env, viewport->expectedHeight));
@@ -368,6 +673,13 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       return ThrowNative(env, "init", "validate-parent-window",
                          HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
     }
+    DWORD parentProcessId = 0;
+    const DWORD parentThreadId = GetWindowThreadProcessId(parent_, &parentProcessId);
+    if (parentThreadId != GetCurrentThreadId() ||
+        parentProcessId != GetCurrentProcessId()) {
+      MaybeUninitializeCom();
+      return ThrowNative(env, "init", "validate-parent-thread", E_ACCESSDENIED);
+    }
     if (!EnsureHostClass()) {
       const DWORD error = GetLastError();
       MaybeUninitializeCom();
@@ -384,6 +696,36 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       return ThrowNative(env, "init", "create-child-window",
                          error ? HRESULT_FROM_WIN32(error) : E_FAIL);
     }
+    inputGateThreadId_ = GetCurrentThreadId();
+    inputGateReady_ = RegisterInputGate(hostWindow_, inputGateThreadId_);
+    inputGateRegistered_ = inputGateReady_;
+    if (!inputGateReady_) {
+      DestroyWindow(hostWindow_);
+      hostWindow_ = nullptr;
+      MaybeUninitializeCom();
+      return ThrowNative(env, "init", "install-input-gate",
+                         LastErrorHresult());
+    }
+    EnableWindow(hostWindow_, FALSE);
+    if (IsWindowEnabled(hostWindow_)) {
+      RemoveInputGate(hostWindow_);
+      inputGateRegistered_ = false;
+      inputGateReady_ = false;
+      DestroyWindow(hostWindow_);
+      hostWindow_ = nullptr;
+      MaybeUninitializeCom();
+      return ThrowNative(env, "init", "disable-initial-input",
+                         E_FAIL);
+    }
+    if (!VerifyQueuedInputGate(hostWindow_)) {
+      RemoveInputGate(hostWindow_);
+      inputGateRegistered_ = false;
+      inputGateReady_ = false;
+      DestroyWindow(hostWindow_);
+      hostWindow_ = nullptr;
+      MaybeUninitializeCom();
+      return ThrowNative(env, "init", "verify-input-gate", E_FAIL);
+    }
 
     initPending_ = std::make_shared<Pending>(env);
     Ref();
@@ -391,6 +733,17 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     const Napi::Promise promise = initPending_->deferred.Promise();
     auto options = Make<CoreWebView2EnvironmentOptions>();
     options->put_AllowSingleSignOnUsingOSPrimaryAccount(FALSE);
+    if (fixtureDebuggingEnabled_) {
+      const std::wstring browserArguments = L"--remote-debugging-port=" +
+          std::to_wstring(fixtureDebugPort_);
+      const HRESULT argumentResult =
+          options->put_AdditionalBrowserArguments(browserArguments.c_str());
+      if (FAILED(argumentResult)) {
+        RejectNative(initPending_, "init", "set-fixture-debugging-port", argumentResult);
+        FinishInitRef();
+        return promise;
+      }
+    }
     const HRESULT result = CreateCoreWebView2EnvironmentWithOptions(
         nullptr, userDataFolder_.c_str(), options.Get(),
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
@@ -631,10 +984,14 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
             [this](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*) -> HRESULT {
               processFailed_ = true;
               loaded_ = false;
+              if (!SetNativeManualInput(false)) inputGateReady_ = false;
+              if (hostWindow_ && IsWindow(hostWindow_)) ShowWindow(hostWindow_, SW_HIDE);
+              if (controller_) controller_->put_IsVisible(FALSE);
               Napi::Env env = Env();
               InJs(env, [&] {
                 Reject(loadPending_, "The browser process failed.");
                 Reject(capturePending_, "The browser process failed.");
+                Reject(fixtureIdentityPending_, "The fixture target identity is unavailable.");
               });
               loadPending_.reset();
               FinishLoadRef();
@@ -796,6 +1153,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     const bool visible = info[0].As<Napi::Boolean>().Value() &&
                          width_ > 0 && height_ > 0 && !closed_;
     if (!hostWindow_ || !IsWindow(hostWindow_)) return Napi::Boolean::New(env, false);
+    if (visible && (!loaded_ || !inputGateReady_ || processFailed_)) {
+      return Napi::Boolean::New(env, false);
+    }
+    if (!visible && !SetNativeManualInput(false)) {
+      return Napi::Boolean::New(env, false);
+    }
     if (!visible) ShowWindow(hostWindow_, SW_HIDE);
     if (controller_ && FAILED(controller_->put_IsVisible(visible ? TRUE : FALSE))) {
       return Napi::Boolean::New(env, false);
@@ -804,12 +1167,146 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     return Napi::Boolean::New(env, true);
   }
 
+  Napi::Value SetManualInput(const Napi::CallbackInfo& info) {
+    if (info.Length() != 1 || !info[0].IsBoolean()) {
+      Napi::TypeError::New(info.Env(), "The browser input gate request is invalid.")
+          .ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+    return Napi::Boolean::New(
+        info.Env(), SetNativeManualInput(info[0].As<Napi::Boolean>().Value()));
+  }
+
+  bool SetNativeManualInput(bool enabled) {
+    if (enabled && (!loaded_ || closed_ || processFailed_)) {
+      EmitDiagnostic("input-gate", "unavailable-state", std::nullopt);
+      return false;
+    }
+
+    const char* failureStep = nullptr;
+    std::optional<bool> foreignChildMatchesBrowserProcess;
+    if (!inputGateRegistered_ || !inputGateReady_) {
+      failureStep = "missing-hook";
+    } else if (!hostWindow_ || !IsWindow(hostWindow_)) {
+      failureStep = "invalid-host";
+    } else if (GetCurrentThreadId() != inputGateThreadId_ ||
+               !InputGateTreeUsesCurrentThread(
+                   hostWindow_, browserProcessId_, &foreignChildMatchesBrowserProcess)) {
+      failureStep = "foreign-tree";
+    }
+    if (failureStep) {
+      inputGateReady_ = false;
+      manualInputEnabled_ = false;
+      SetInputGateState(hostWindow_, false);
+      if (hostWindow_ && IsWindow(hostWindow_)) EnableWindow(hostWindow_, FALSE);
+      EmitDiagnostic("input-gate", failureStep, std::nullopt, "", "", -1, -1,
+                     nullptr, foreignChildMatchesBrowserProcess);
+      return false;
+    }
+    if (!enabled) {
+      if (!SetInputGateState(hostWindow_, false)) {
+        EmitDiagnostic("input-gate", "missing-hook", std::nullopt);
+        return false;
+      }
+      manualInputEnabled_ = false;
+      EnableWindow(hostWindow_, FALSE);
+      const bool disabled = !IsWindowEnabled(hostWindow_);
+      if (!disabled) EmitDiagnostic("input-gate", "invalid-host", std::nullopt);
+      return disabled;
+    }
+    if (!parent_ || !IsWindowEnabled(parent_)) {
+      EmitDiagnostic("input-gate", "invalid-host", std::nullopt);
+      return false;
+    }
+    if (!SetInputGateState(hostWindow_, true)) {
+      EmitDiagnostic("input-gate", "missing-hook", std::nullopt);
+      return false;
+    }
+    EnableWindow(hostWindow_, TRUE);
+    if (!IsWindowEnabled(hostWindow_)) {
+      SetInputGateState(hostWindow_, false);
+      manualInputEnabled_ = false;
+      EnableWindow(hostWindow_, FALSE);
+      EmitDiagnostic("input-gate", "invalid-host", std::nullopt);
+      return false;
+    }
+    manualInputEnabled_ = true;
+    return true;
+  }
+
   Napi::Value Focus(const Napi::CallbackInfo& info) {
-    if (info.Length() != 0 || !controller_ || closed_ || !loaded_) {
+    if (info.Length() != 0 || !controller_ || closed_ || !loaded_ ||
+        !inputGateReady_ || !manualInputEnabled_) {
       return Napi::Boolean::New(info.Env(), false);
     }
     return Napi::Boolean::New(info.Env(),
       SUCCEEDED(controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)));
+  }
+
+  Napi::Value FixtureDebugIdentity(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 0 || !fixtureDebuggingEnabled_ ||
+        !webView_ || closed_ || processFailed_ || browserProcessId_ == 0 ||
+        fixtureIdentityPending_) {
+      Napi::Error::New(env, "The fixture target identity is unavailable.")
+          .ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    fixtureIdentityPending_ = std::make_shared<Pending>(env);
+    Ref();
+    fixtureIdentityRefHeld_ = true;
+    const Napi::Promise promise = fixtureIdentityPending_->deferred.Promise();
+    // This fixed query returns only the native-owned page target identity.
+    const HRESULT result = webView_->CallDevToolsProtocolMethod(
+        L"Target.getTargetInfo", L"{}",
+        Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [this, env](HRESULT status, LPCWSTR response) -> HRESULT {
+              const PendingPtr pending = fixtureIdentityPending_;
+              if (!pending) {
+                FinishFixtureIdentityRef();
+                return S_OK;
+              }
+              if (closed_ || processFailed_ || FAILED(status)) {
+                if (FAILED(status)) {
+                  RejectNative(pending, "init", "read-fixture-debug-identity", status);
+                } else {
+                  RejectInJs(pending, "The fixture target identity is unavailable.");
+                }
+              } else {
+                const auto targetId = TargetIdFromResult(response);
+                if (!targetId) {
+                  RejectInJs(pending, "The fixture target identity is unavailable.");
+                } else {
+                  InJs(env, [&] {
+                    Napi::Object identity = Napi::Object::New(env);
+                    identity.Set("processId", Napi::Number::New(env, browserProcessId_));
+                    identity.Set("targetId", Napi::String::New(env, *targetId));
+                    Resolve(pending, identity);
+                  });
+                }
+              }
+              fixtureIdentityPending_.reset();
+              FinishFixtureIdentityRef();
+              return S_OK;
+            }).Get());
+    if (FAILED(result)) {
+      RejectNative(fixtureIdentityPending_, "init", "start-fixture-debug-identity", result);
+      fixtureIdentityPending_.reset();
+      FinishFixtureIdentityRef();
+    }
+    return promise;
+  }
+
+  Napi::Value FixtureDebugListenerStatus(const Napi::CallbackInfo& info) {
+    if (info.Length() != 0) {
+      Napi::TypeError::New(info.Env(), "The fixture listener status request is invalid.")
+          .ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+    const std::string status = fixtureDebuggingEnabled_
+        ? GetFixtureDebugListenerStatus(fixtureDebugPort_, browserProcessId_)
+        : "unknown";
+    return Napi::String::New(info.Env(), status);
   }
 
   Napi::Value ReleaseFocus(const Napi::CallbackInfo& info) {
@@ -979,6 +1476,8 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     state.Set("ready", Napi::Boolean::New(env, webView_ && controller_ && !closed_));
     state.Set("loaded", Napi::Boolean::New(env, loaded_));
     state.Set("processFailed", Napi::Boolean::New(env, processFailed_));
+    state.Set("inputGateReady", Napi::Boolean::New(env, inputGateReady_));
+    state.Set("manualInputEnabled", Napi::Boolean::New(env, manualInputEnabled_));
     return state;
   }
 
@@ -1024,6 +1523,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       Reject(initPending_, "The browser was closed.");
       Reject(loadPending_, "The browser was closed.");
       Reject(capturePending_, "The browser was closed.");
+      Reject(fixtureIdentityPending_, "The fixture target identity is unavailable.");
     });
     return Napi::Boolean::New(info.Env(), CloseNative());
   }
@@ -1062,6 +1562,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     if (closeAttempted_) return nativeCloseSucceeded_;
     bool succeeded = true;
     closed_ = true;
+    if (inputGateRegistered_ && hostWindow_ && IsWindow(hostWindow_)) {
+      if (!SetInputGateState(hostWindow_, false)) succeeded = false;
+      manualInputEnabled_ = false;
+      EnableWindow(hostWindow_, FALSE);
+      if (IsWindowEnabled(hostWindow_)) succeeded = false;
+    }
     if (webView_) {
       if (hasNavigationToken_ && FAILED(webView_->remove_NavigationStarting(navigationToken_))) succeeded = false;
       if (hasFrameNavigationToken_ && FAILED(webView_->remove_FrameNavigationStarting(frameNavigationToken_))) succeeded = false;
@@ -1100,6 +1606,9 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     blockedResponse_.Reset();
     if (hostWindow_) {
       if (DestroyWindow(hostWindow_)) {
+        if (inputGateRegistered_) RemoveInputGate(hostWindow_);
+        inputGateRegistered_ = false;
+        inputGateReady_ = false;
         hostWindow_ = nullptr;
       } else {
         succeeded = false;
@@ -1141,9 +1650,18 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     MaybeUninitializeCom();
   }
 
+  void FinishFixtureIdentityRef() {
+    if (fixtureIdentityRefHeld_) {
+      fixtureIdentityRefHeld_ = false;
+      Unref();
+    }
+    MaybeUninitializeCom();
+  }
+
   void MaybeUninitializeCom() {
     if (comInitialized_ && nativeCloseSucceeded_ &&
-        !initRefHeld_ && !loadRefHeld_ && !captureRefHeld_) {
+        !initRefHeld_ && !loadRefHeld_ && !captureRefHeld_ &&
+        !fixtureIdentityRefHeld_) {
       comInitialized_ = false;
       CoUninitialize();
     }
@@ -1166,6 +1684,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   PendingPtr initPending_;
   PendingPtr loadPending_;
   PendingPtr capturePending_;
+  PendingPtr fixtureIdentityPending_;
   EventRegistrationToken navigationToken_{};
   EventRegistrationToken frameNavigationToken_{};
   EventRegistrationToken navigationCompletedToken_{};
@@ -1179,6 +1698,8 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   EventRegistrationToken certificateToken_{};
   EventRegistrationToken externalSchemeToken_{};
   UINT32 browserProcessId_ = 0;
+  UINT16 fixtureDebugPort_ = 0;
+  DWORD inputGateThreadId_ = 0;
   int x_ = 0;
   int y_ = 0;
   int width_ = 0;
@@ -1189,11 +1710,16 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   bool initRefHeld_ = false;
   bool loadRefHeld_ = false;
   bool captureRefHeld_ = false;
+  bool fixtureIdentityRefHeld_ = false;
   bool closed_ = false;
   bool closeAttempted_ = false;
   bool nativeCloseSucceeded_ = false;
   bool loaded_ = false;
   bool processFailed_ = false;
+  bool fixtureDebuggingEnabled_ = false;
+  bool inputGateReady_ = false;
+  bool inputGateRegistered_ = false;
+  bool manualInputEnabled_ = false;
   bool initialNavigationSeen_ = false;
   bool hasNavigationToken_ = false;
   bool hasFrameNavigationToken_ = false;

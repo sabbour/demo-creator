@@ -21,7 +21,9 @@
         "ole32.lib",
         "advapi32.lib",
         "version.lib",
-        "shlwapi.lib"
+        "shlwapi.lib",
+        "iphlpapi.lib",
+        "ws2_32.lib"
       ],
       "msvs_settings": {
         "VCCLCompilerTool": {

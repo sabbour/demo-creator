@@ -11,6 +11,9 @@ The author also approved `playwright-core` and fixture-only debugging on
 2026-11-05. The bounded Playwright contract delta below is **Accepted on
 2026-11-05** after parent review; the existing accepted handoff is unchanged.
 This acceptance does not establish implementation.
+The native input-gate correction below is **Proposed on 2026-11-06** and
+**blocked for implementation**: no supported queued-input fence is established.
+It does not approve a predicate bypass, runtime retry, or weaker handoff guarantee.
 
 ## Context
 
@@ -455,6 +458,102 @@ a live/unknown profile or acknowledge successful handoff after uncertainty.
 These are local fixture checks, not real-site automation, author acceptance,
 normal-app enablement, full M1d/M2 completion, or release evidence. No
 production agent runtime is commissioned.
+
+### Native input-gate correction — Proposed
+
+**Implementation readiness: Blocked.** No supported fence for already queued
+or dispatched browser input is established from the official sources checked
+below. This does not establish that such a fence is impossible. The disabled
+app-owned ancestor remains a physical-input gate candidate, not a complete
+correction that satisfies the accepted acknowledgement. Keep the accepted
+handoff, including queued-input rejection, unchanged. No implementation or
+runtime retry is authorized.
+
+The current add-on's `InputGateTreeUsesCurrentThread` requires every descendant
+to share the app thread/process. `WH_GETMESSAGE` is installed on that one
+thread. `VerifyQueuedInputGate` posts to the app-owned host, not a WebView2
+child. Those checks cannot establish coverage of the browser's queues.
+The reported default fixture failure at `input-gate/foreign-tree`, with
+`foreignChildMatchesBrowserProcess: true`, is consistent with that source
+restriction; it is not PNG, handoff, or independent cleanup evidence.
+
+#### Supported basis and limits
+
+- Windows [EnableWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enablewindow)
+  documents implicit disabling of children and exclusion of disabled children
+  from mouse targeting. [Disabled windows](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features#disabled-windows)
+  documents loss of focus for a focused descendant when its parent is disabled.
+  These HWND ancestry rules do not require every descendant to use the app
+  thread. The WebView2 [controller](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2controller)
+  supports an app-created child HWND as its parent; its
+  [process model](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/process-model)
+  is explicitly multi-process. A foreign thread is not by itself a reason to
+  replace that host architecture.
+- This supports an ancestor gate for normal physical keyboard/mouse input and
+  focus, **not a cross-process queue-purge guarantee**. Disabled windows can
+  still receive programmatic messages.
+  [GetMessage](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getmessage)
+  retrieves the calling thread's messages; an app-thread hook or sentinel
+  cannot certify a browser thread's backlog. Do not treat parent readback,
+  a sleep, loss of focus, or Playwright drain as proof of native input drain.
+- [SetWindowsHookEx](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowshookexw)
+  requires a DLL hook for another process's thread. Do not inject a hook,
+  subclass a foreign window, or add a global input hook to extend this gate.
+  [Composition hosting](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2compositioncontroller)
+  adds visual-tree and mouse/pointer forwarding work and still uses controller
+  focus. It is not selected here and is not documented as a pending-input
+  purge. The present failure does not establish that composition is necessary.
+
+#### Proposed correction boundary
+
+1. Keep the existing app-owned parent/thread and generation checks. Create the
+   dedicated child host disabled before creating its WebView2 controller.
+   Validate that the live controller's `ParentWindow` is that owned host under
+   the trusted Electron window. Use public HWND ancestry and owned-environment
+   provenance, not Chromium window-class names or a browser-PID allowlist.
+   Do not change the enabled state of foreign children individually.
+2. Main alone toggles the owned host with `EnableWindow` and reads its state
+   back. The function's return value reports the previous state, not success.
+   Keep the host disabled outside acknowledged `manual`; keep the Electron
+   toolbar usable. A local queue hook may cover app-owned queues only, never
+   claim coverage of foreign descendants. Replacing the readiness proof is not
+   permission to change `foreign-tree` into a successful PID-match check.
+3. Before acknowledging a closed input gate, verify focus and mouse capture are
+   outside the gated subtree. [GetGUIThreadInfo](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo)
+   can inspect another GUI thread; unknown or unstable state must fail closed.
+   [ReleaseCapture](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-releasecapture)
+   affects the calling thread, not every WebView2 child. Do not infer that it
+   cancelled foreign capture. Retain the separate acknowledged native hide
+   and focus release before an Electron overlay; disabling alone does not hide.
+4. The accepted queued-input rejection remains a **blocking proof condition**.
+   The cited APIs do not establish it for already queued/dispatched browser
+   input. Until a supported fence and adversarial native evidence establish
+   the complete acknowledgement, keep return/agent readiness unavailable and
+   use existing stopped/close behavior. Do not weaken the requirement or use
+   a new screenshot as a substitute for the fence.
+
+No renderer API, control state, protocol version, Playwright permission, page
+guard, disabled-script policy, capture limit, or cleanup deadline changes.
+The driver remains screenshot-only; only the author may supply manual input
+after takeover. Existing ownership reservations do not authorize Integrations
+to implement a complete fix while the fence prerequisite is unresolved.
+Experience's consumer contract is unchanged.
+This document authorizes neither source edits nor a runtime run.
+
+| Correction proof | Required evidence | State |
+| --- | --- | --- |
+| Physical denial with positive controls | On the actual cross-process WebView2 child, use a real keyboard and mouse with a static scrollable synthetic page and harmless local input control. Show that manual input changes the intended page only after takeover; the same clicks, wheel, typing, Tab/Shift+Tab, and focus attempts do not affect it in agent/transition states. Include held keys, drag/capture, child creation/recreation, and supported pointer/IME routes. Posted messages, DOM events, Playwright input, and native booleans alone are not physical-input proof. | Planned |
+| Queue fence and explicit return | Establish the supported fence first, then race queued/held physical input with return, cancellation, and context change on the actual browser child. Verify no pre-fence input can act after acknowledgement, no late driver dispatch follows takeover, and return fences input before a fresh current-viewport observation and reevaluation of the same task. If the fence cannot be established, record blocked rather than pass. | Planned |
+| Overlay, focus, and visible capture | Verify hide plus focus/capture release before overlays, stale-layout/release rejection, explicit restore, and no ownership change on overlay dismissal. Verify real Tab in both directions, toolbar access, resize and mixed DPI, and a nonblank correctly bounded local PNG while gated. Keep all existing screenshot-only, 8 MiB, unreviewed/Send-block, and traffic checks. | Planned |
+| Failure and independent cleanup | Force gate/ancestry/focus/capture uncertainty, timeout, cancel, and native failure. Verify one stopped result, no late acknowledgement, owned process exit and debugger-listener closure where enabled, and separately observed owned-profile removal or cleanup-pending. A `closed` result alone is not process/profile proof; never delete a live or unknown profile. | Planned |
+
+The next prerequisite is a documented fence that rejects pre-gate queued input
+and prevents already dispatched browser input from acting after acknowledgement.
+Lead must bring its ordering guarantees to parent review before a complete-fix
+implementation assignment. Native proof then requires separate authorization
+after the source freeze. If no such fence is established, keep the correction
+blocked and refer the unmet accepted requirement for separate contract review.
+No premature host choice, weaker guarantee, or permission expansion is approved.
 
 ### Gates outside this decision
 

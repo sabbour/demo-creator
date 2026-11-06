@@ -50,18 +50,51 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
     options.controller.close(window, requireBrowserId(args[0])));
   handle(referenceBrowserChannels.state, 1, (window, args) =>
     options.controller.state(window, requireBrowserId(args[0])));
+  handle(referenceBrowserChannels.takeOver, 2, (window, args) =>
+    options.controller.takeOver(
+      window,
+      requireBrowserId(args[0]),
+      requireEpoch(args[1], "control")
+    ));
+  handle(referenceBrowserChannels.giveControlBack, 2, (window, args) =>
+    options.controller.giveControlBack(
+      window,
+      requireBrowserId(args[0]),
+      requireEpoch(args[1], "control")
+    ));
+  handle(referenceBrowserChannels.hideForOverlay, 2, (window, args) =>
+    options.controller.hideForOverlay(
+      window,
+      requireBrowserId(args[0]),
+      requireEpoch(args[1], "overlay")
+    ));
+  handle(referenceBrowserChannels.releaseOverlay, 2, (window, args) =>
+    options.controller.releaseOverlay(
+      window,
+      requireBrowserId(args[0]),
+      requireEpoch(args[1], "overlay")
+    ));
 
   const removeTabOutListener = options.controller.onTabOut((window, event) => {
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
       window.webContents.send(referenceBrowserChannels.tabOut, event);
     }
   });
+  const removeStateChangedListener = options.controller.onStateChanged((window, state) => {
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send(referenceBrowserChannels.stateChanged, state);
+    }
+  });
 
   return () => {
     for (const channel of Object.values(referenceBrowserChannels)) {
-      if (channel !== referenceBrowserChannels.tabOut) options.ipcMain.removeHandler(channel);
+      if (channel !== referenceBrowserChannels.tabOut &&
+          channel !== referenceBrowserChannels.stateChanged) {
+        options.ipcMain.removeHandler(channel);
+      }
     }
     removeTabOutListener();
+    removeStateChangedListener();
   };
 }
 
@@ -84,12 +117,17 @@ function requireLayout(value: unknown): ReferenceBrowserLayout {
   }
   const layout = value as Record<string, unknown>;
   const keys = Object.keys(layout).sort();
-  if (keys.join(",") !== "height,sequence,width,x,y" ||
+  if (keys.join(",") !== "height,overlayEpoch,sequence,width,x,y" ||
       typeof layout.x !== "number" ||
       typeof layout.y !== "number" ||
       typeof layout.width !== "number" ||
       typeof layout.height !== "number" ||
-      typeof layout.sequence !== "number") {
+      typeof layout.sequence !== "number" ||
+      typeof layout.overlayEpoch !== "number" ||
+      !Number.isSafeInteger(layout.sequence) ||
+      layout.sequence < 1 ||
+      !Number.isSafeInteger(layout.overlayEpoch) ||
+      layout.overlayEpoch < 0) {
     throw new Error("The browser layout is invalid.");
   }
   return {
@@ -97,6 +135,16 @@ function requireLayout(value: unknown): ReferenceBrowserLayout {
     y: layout.y,
     width: layout.width,
     height: layout.height,
-    sequence: layout.sequence
+    sequence: layout.sequence,
+    overlayEpoch: layout.overlayEpoch
   };
+}
+
+function requireEpoch(value: unknown, kind: "control" | "overlay"): number {
+  if (typeof value !== "number" ||
+      !Number.isSafeInteger(value) ||
+      value < 0) {
+    throw new Error(`The browser ${kind} epoch is invalid.`);
+  }
+  return value;
 }

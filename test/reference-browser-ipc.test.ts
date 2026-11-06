@@ -19,11 +19,19 @@ type Handler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
 
 class FakeHost {
   visible = false;
+  manualInputEnabled = false;
+  inputGateReady = true;
   bounds = { x: 0, y: 0, width: 0, height: 0 };
   onTabOutListener?: (direction: "next" | "previous") => void;
 
   async init() {
-    return { ready: true, loaded: false, processFailed: false };
+    return {
+      ready: true,
+      loaded: false,
+      processFailed: false,
+      inputGateReady: this.inputGateReady,
+      manualInputEnabled: this.manualInputEnabled
+    };
   }
   async loadFixture() {}
   setBounds(x: number, y: number, width: number, height: number) {
@@ -31,17 +39,30 @@ class FakeHost {
     return true;
   }
   setVisible(value: boolean) { this.visible = value; return true; }
-  focus() { return this.visible; }
+  setManualInput(value: boolean) {
+    if (value && !this.inputGateReady) return false;
+    this.manualInputEnabled = value;
+    return this.inputGateReady;
+  }
+  focus() { return this.visible && this.manualInputEnabled; }
   releaseFocus() { return true; }
   async captureLocal() { return new Uint8Array(); }
   reportCaptureViewportMismatch() {}
-  state() { return { ready: true, loaded: true, processFailed: false }; }
+  state() {
+    return {
+      ready: true,
+      loaded: true,
+      processFailed: false,
+      inputGateReady: this.inputGateReady,
+      manualInputEnabled: this.manualInputEnabled
+    };
+  }
   onTabOut(listener: (direction: "next" | "previous") => void) {
     this.onTabOutListener = listener;
   }
   onProcessFailure() {}
   onDiagnostic() {}
-  close() { this.visible = false; return true; }
+  close() { this.visible = false; this.manualInputEnabled = false; return true; }
   async waitForProcessExit() { return true; }
 }
 
@@ -139,7 +160,8 @@ test("browser IPC rejects untrusted, subframe, and stale-window callers first", 
   first.frame.url = "file:///demo-creator/other.html";
 
   for (const channel of Object.values(referenceBrowserChannels).filter(
-    (value) => value !== referenceBrowserChannels.tabOut
+    (value) => value !== referenceBrowserChannels.tabOut &&
+      value !== referenceBrowserChannels.stateChanged
   )) {
     await assert.rejects(invoke(handlers, channel, untrusted, "not-an-id"), /only available/);
     await assert.rejects(invoke(handlers, channel, subframe, "not-an-id"), /only available/);
@@ -167,7 +189,7 @@ test("IPC accepts only registered fixtures and exact bounded layout data", async
   assert.match(opened.browserId, /^[0-9a-f-]{36}$/i);
 
   const extraField: ReferenceBrowserLayout & { html: string } = {
-    x: 0, y: 0, width: 10, height: 10, sequence: 1, html: "<script>"
+    x: 0, y: 0, width: 10, height: 10, sequence: 1, overlayEpoch: 0, html: "<script>"
   };
   await assert.rejects(
     invoke(handlers, referenceBrowserChannels.layout, first.event, opened.browserId, extraField),
@@ -175,12 +197,12 @@ test("IPC accepts only registered fixtures and exact bounded layout data", async
   );
   await assert.rejects(
     invoke(handlers, referenceBrowserChannels.layout, first.event, opened.browserId, {
-      x: 0, y: 0, width: 10, height: 10, sequence: 0
+      x: 0, y: 0, width: 10, height: 10, sequence: 0, overlayEpoch: 0
     }),
     /layout is invalid/
   );
   await invoke(handlers, referenceBrowserChannels.layout, first.event, opened.browserId, {
-    x: 0, y: 0, width: 10, height: 10, sequence: 1
+    x: 0, y: 0, width: 10, height: 10, sequence: 1, overlayEpoch: 0
   });
   assert.deepEqual(host.bounds, { x: 0, y: 0, width: 10, height: 10 });
   await assert.rejects(
@@ -202,11 +224,63 @@ test("browser IDs stay bound to the opening window and tab-out keeps its directi
     /not available to this window/
   );
 
+  first.sent.length = 0;
   host.onTabOutListener?.("previous");
   assert.deepEqual(first.sent, [[referenceBrowserChannels.tabOut, {
     browserId: opened.browserId,
     direction: "previous"
   }]]);
+});
+
+test("handoff IPC accepts only typed epochs and requires layout after overlay release", async () => {
+  const { handlers, first, host, controller } = makeHarness();
+  const opened = await invoke(
+    handlers,
+    referenceBrowserChannels.open,
+    first.event,
+    "synthetic-reference"
+  ) as { kind: string; browserId: string };
+  assert.equal(opened.kind, "ready");
+  await assert.rejects(
+    invoke(handlers, referenceBrowserChannels.takeOver, first.event, opened.browserId, "0"),
+    /control epoch is invalid/
+  );
+  await assert.rejects(
+    invoke(handlers, referenceBrowserChannels.takeOver, first.event, opened.browserId, 0),
+    /stale or unavailable/
+  );
+  const hidden = await invoke(
+    handlers,
+    referenceBrowserChannels.hideForOverlay,
+    first.event,
+    opened.browserId,
+    0
+  ) as { kind: string; overlayEpoch: number; overlayHidden: boolean };
+  assert.equal(hidden.kind, "ready");
+  assert.equal(hidden.overlayEpoch, 1);
+  assert.equal(hidden.overlayHidden, true);
+  assert.equal(host.visible, false);
+
+  const released = await invoke(
+    handlers,
+    referenceBrowserChannels.releaseOverlay,
+    first.event,
+    opened.browserId,
+    1
+  ) as { kind: string; overlayEpoch: number; visible: boolean };
+  assert.equal(released.overlayEpoch, 2);
+  assert.equal(released.visible, false);
+  await assert.rejects(
+    invoke(handlers, referenceBrowserChannels.layout, first.event, opened.browserId, {
+      x: 0, y: 0, width: 10, height: 10, sequence: 1, overlayEpoch: 1
+    }),
+    /overlay epoch is stale/
+  );
+  await invoke(handlers, referenceBrowserChannels.layout, first.event, opened.browserId, {
+    x: 0, y: 0, width: 10, height: 10, sequence: 1, overlayEpoch: 2
+  });
+  assert.equal(host.visible, true);
+  await controller.close(first.window, opened.browserId);
 });
 
 test("preload exposes only typed operations through its factory", async () => {
@@ -225,7 +299,8 @@ test("preload exposes only typed operations through its factory", async () => {
   const api = createReferenceBrowserApi(ipcRenderer);
 
   assert.deepEqual(Object.keys(api).sort(), [
-    "cancel", "captureLocal", "close", "focus", "layout", "onTabOut", "open", "state"
+    "cancel", "captureLocal", "close", "focus", "giveControlBack", "hideForOverlay",
+    "layout", "onStateChanged", "onTabOut", "open", "releaseOverlay", "state", "takeOver"
   ]);
   await api.open("synthetic-reference");
   assert.deepEqual(calls, [[referenceBrowserChannels.open, "synthetic-reference"]]);
@@ -233,6 +308,10 @@ test("preload exposes only typed operations through its factory", async () => {
   assert.ok(listeners.has(referenceBrowserChannels.tabOut));
   unsubscribe();
   assert.equal(removed.length, 1);
+  const unsubscribeState = api.onStateChanged(() => undefined);
+  assert.ok(listeners.has(referenceBrowserChannels.stateChanged));
+  unsubscribeState();
+  assert.equal(removed.length, 2);
 });
 
 test("IPC cleanup removes every handler but leaves no generic browser dispatch", () => {
@@ -243,9 +322,13 @@ test("IPC cleanup removes every handler but leaves no generic browser dispatch",
     referenceBrowserChannels.captureLocal,
     referenceBrowserChannels.close,
     referenceBrowserChannels.focus,
+    referenceBrowserChannels.giveControlBack,
+    referenceBrowserChannels.hideForOverlay,
     referenceBrowserChannels.layout,
     referenceBrowserChannels.open,
-    referenceBrowserChannels.state
+    referenceBrowserChannels.releaseOverlay,
+    referenceBrowserChannels.state,
+    referenceBrowserChannels.takeOver
   ].sort());
   assert.equal(Object.values(referenceBrowserChannels).some((channel) =>
     /script|cdp|navigate|execute/i.test(channel)), false);

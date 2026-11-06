@@ -86,6 +86,7 @@ async function run() {
           phase,
           step,
           hresult,
+          foreignChildMatchesBrowserProcess,
           cancelledUriScheme,
           mimePrefix,
           webErrorStatus,
@@ -107,6 +108,7 @@ async function run() {
           phase,
           step,
           hresult,
+          foreignChildMatchesBrowserProcess,
           cancelledUriScheme,
           mimePrefix,
           webErrorStatus,
@@ -138,7 +140,7 @@ async function run() {
     } else {
       browserId = opened.browserId;
       const [width, height] = window.getContentSize();
-      const layout = { x: 0, y: 0, width, height, sequence: 1 };
+      const layout = { x: 0, y: 0, width, height, sequence: 1, overlayEpoch: 0 };
       phase = "layout";
       if (diagnosticViewport) {
         diagnosticScaleFactor = screen.getDisplayMatching(window.getBounds()).scaleFactor;

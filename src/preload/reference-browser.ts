@@ -29,10 +29,39 @@ export function createReferenceBrowserApi(
       ipcRenderer.invoke(referenceBrowserChannels.close, browserId) as Promise<ReferenceBrowserCloseResult>,
     state: (browserId: string) =>
       ipcRenderer.invoke(referenceBrowserChannels.state, browserId) as Promise<ReferenceBrowserState>,
+    takeOver: (browserId: string, expectedControlEpoch: number) =>
+      ipcRenderer.invoke(
+        referenceBrowserChannels.takeOver,
+        browserId,
+        expectedControlEpoch
+      ) as Promise<ReferenceBrowserState>,
+    giveControlBack: (browserId: string, expectedControlEpoch: number) =>
+      ipcRenderer.invoke(
+        referenceBrowserChannels.giveControlBack,
+        browserId,
+        expectedControlEpoch
+      ) as Promise<ReferenceBrowserState>,
+    hideForOverlay: (browserId: string, expectedOverlayEpoch: number) =>
+      ipcRenderer.invoke(
+        referenceBrowserChannels.hideForOverlay,
+        browserId,
+        expectedOverlayEpoch
+      ) as Promise<ReferenceBrowserState>,
+    releaseOverlay: (browserId: string, expectedOverlayEpoch: number) =>
+      ipcRenderer.invoke(
+        referenceBrowserChannels.releaseOverlay,
+        browserId,
+        expectedOverlayEpoch
+      ) as Promise<ReferenceBrowserState>,
     onTabOut: (listener: (event: ReferenceBrowserTabOut) => void) => {
       const handler = (_event: IpcRendererEvent, value: ReferenceBrowserTabOut) => listener(value);
       ipcRenderer.on(referenceBrowserChannels.tabOut, handler);
       return () => ipcRenderer.removeListener(referenceBrowserChannels.tabOut, handler);
+    },
+    onStateChanged: (listener: (state: ReferenceBrowserState) => void) => {
+      const handler = (_event: IpcRendererEvent, value: ReferenceBrowserState) => listener(value);
+      ipcRenderer.on(referenceBrowserChannels.stateChanged, handler);
+      return () => ipcRenderer.removeListener(referenceBrowserChannels.stateChanged, handler);
     }
   });
 }
