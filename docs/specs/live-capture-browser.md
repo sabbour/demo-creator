@@ -693,6 +693,56 @@ permission gate. Merely opening or connecting still does not read page
 content or send it to a model. C3 and exact Review/Send remain required
 for evidence supply.
 
+**Popup implementation clarification — Proposed; no new product approval.**
+For C2 author browsing, permit one app-owned popup per browser session,
+including requests without a user gesture. Count initialization and a live
+popup against the same limit. Deny a second request or a request from the
+popup; report the limit to the author. Do not queue or automatically retry.
+The fixture still denies all popups. These bounds do not guarantee that every
+site's sign-in flow works.
+
+Only a current, visible author browser in acknowledged manual control may
+open a popup. Reject requests during overlay, handoff, shutdown, or stale
+ownership. Do not navigate the opener instead, launch an external browser,
+or let WebView2 create an unmanaged window. Create a fresh popup WebView in
+the opener's existing environment and profile. Install its restrictions
+before handing it to WebView2. Reserve the popup slot before async creation;
+keep its host hidden and input-disabled until setup and currentness checks
+succeed. Use the existing 10-second operation deadline. Complete or cancel
+each deferred request once; close any late-created controller. Preserve
+browser-managed opener, named-window, and close behavior. Permit an initial
+empty `about:blank` popup for scripts
+that populate or navigate it; apply the author HTTP/HTTPS navigation rules to
+all subsequent top-level and frame navigation. Retain the existing restrictions
+on downloads, permissions, certificate errors, and external protocols. Do not
+apply fixture script or egress permissions to the author browser, or author
+permissions to the fixture.
+
+Use the existing browser slot for the popup while keeping the opener alive.
+Show an app-owned **Sign-in window** label and **Close sign-in window** control.
+The author can close the popup and return to the opener. Site titles and URLs
+are not app authority or popup identifiers. A popup never grants page-read or
+model-supply permission. Block new reads and Give control back while the
+popup is open or initializing; invalidate pending evidence when it opens.
+Close the popup before Return. A later read must use the current opener and
+existing C3 and Review/Send checks.
+
+The popup shares the browser's owner, input gate, overlay latch, layout and
+lifecycle. Before acknowledging an overlay, hide and release focus and input
+for both views. Cancel or drain an initializing popup before acknowledgement;
+a late callback cannot show it. Overlay release alone cannot show either view;
+require a fresh current-epoch layout. Gate, focus, layout,
+and hide uncertainty stop the owned host. Closing the browser, Disconnect,
+owner change, cancellation, process failure, or app shutdown first prevents
+new requests and invalidates pending popup creation, then closes the popup and
+opener. Drain initialization and close any late-created controller before
+checking process exit. If initialization cannot be drained, retain the profile
+as `cleanup-pending`. Wait for the owned browser process before profile
+deletion under the existing five-second and `cleanup-pending` rules. Stale or foreign popup selectors do
+not affect a current popup or another owner. On creation or navigation failure,
+show a safe error and keep a sound opener available; if ownership or teardown
+is uncertain, stop the host and use the existing cleanup-pending path.
+
 Propose this strict renderer/preload input and local state:
 
 ```ts
@@ -1101,6 +1151,7 @@ The following cases belong to the wider Proposed M2 flow:
 | Transient reviewed cache and protocol boundaries fail closed (CAP-22/23). | Assert one bounded in-memory bundle, no raw/disk/restart cache, timestamp disclosure, explicit Refresh and new review for reuse; clear on cancellation/navigation/context/disconnect/close and preserve separately saved stale references. Version-2 and legacy read calls cannot enable the extension; missing actual owner producers leave Open unavailable. | Planned |
 | M1d-C1 resolves a real project/window lifetime without fixture authority. | With ProjectStore/window fakes, cover missing or wrong-window association, canonical path/link identity, disk version changes, overlapping profile roots, owner-request versus page-request IDs, ambiguous Pack/project ownership, same-byte reload, disposal, and invalidation during each asynchronous check. Assert admission closes before notifications and old completions cannot reopen or affect another owner. | Planned |
 | M1d-C2 permits author browsing/sign-in without address or dependency blocking. | Provider/browser fixtures cover previously unknown sites, Azure portal dependencies, redirects/federation, frames/resources/WebSockets, and sign-in without an app site-policy ID or origin approval. Assert no address filter or dependency inventory gate, while C1-owned profile isolation, duplicate/late Connect, Disconnect/cleanup, C3 extraction boundaries, and no credential export remain. Actual browser/site failures are shown; no live-site run is authorized here. | Planned |
+| C2 popup clarification preserves owned sign-in behavior. | Exercise user- and script-created requests, initial blank and redirects, opener messaging and close, named-window reuse, limits and nested requests. Check all-view gate/overlay, stale creation and close, fixture denial, navigation and permission restrictions, process exit and cleanup-pending. Verify that popup evidence and implicit model supply remain blocked. | Planned |
 | M1d-C3 proves visibility and ordered revision invalidation per supported representation. | Collector fixtures cover clipped/occluded/opacity-hidden text, frame counting including skipped frames, unsupported composition/shadow content, SPA/style/history/canvas/viewport changes during collection/redaction/review and immediately before dispatch, lost events/overflow, drain failure, and viewport-only independence. Require page-isolated collector and ordered native invalidation evidence before enabling a real-page capability; fakes alone are insufficient. | Planned |
 | M1d-C4 attempts the reviewed request without model-budget or metadata blocking. | Transport spies reconstruct and hash the exact prompt/blob projection. With no token accounting, model-limit metadata, or image-size units, assert explicit Send still attempts transport and reports an actual SDK/model error if rejected. Cover unchanged C1/C3/review currentness, unsupported target consumers, payload identity, final-fence denial, duplicate/cancel/uncertain invocation, and no automatic retry, payload reduction, model switch, or Apply. These are Planned checks, not model/native execution evidence. | Planned |
 | After one sign-in with MFA, a new app session opens the Azure portal without signing in again until the session expires. | Manual check with a test account. | Planned |
