@@ -26,3 +26,8 @@ establish the publisher's identity or replace a license review.
 
 This notice describes the external decoder integration. It does not replace
 the notices supplied with other application dependencies or assets.
+
+## MXC process isolation
+
+The process-isolation runner uses `@microsoft/mxc-sdk` version 1.0.1 under
+the MIT license.
