@@ -41,8 +41,8 @@ The [M1 recent-project list](#m1-recent-project-list-approved) is an approved,
 bounded addition to the local M1 app. It shows saved projects at startup
 without reopening one and lets the author remove a list entry without deleting
 project files. Its acceptance evidence below covers only this catalog and
-startup view; the proposed sidebar, row actions, and project settings remain
-separate and unapproved.
+startup view. The sidebar, row actions, and project settings have separate
+C4 evidence in the [roadmap](./milestone-roadmap.md#m1m1b-completion-plan).
 
 Approval is limited to the logical M1 Demo schema, model generation with author
 review, YAML storage, and the M1 reference inputs listed below, plus a Windows
@@ -1190,8 +1190,10 @@ documents. It does not introduce a parallel `Resource` model.
 #### Project navigation and settings extension (Proposed)
 
 The following requirements extend the recent-project list and the
-Copilot-only Settings baseline in `PIPE-M1-UI-6`. They are Proposed additions,
-not evidence that the new navigation or settings exist.
+Copilot-only Settings baseline in `PIPE-M1-UI-6`. C4 implements
+`PIPE-PROJECT-UI-1`–`4`; its bounded acceptance evidence is recorded in the
+[roadmap](./milestone-roadmap.md#m1m1b-completion-plan). `PIPE-PROJECT-UI-6`
+and `7` remain Proposed.
 
 - **PIPE-PROJECT-UI-1 — Projects sidebar:** Add a persistent **Projects**
   section with a labelled **+** control and compact project icon/name rows.
@@ -1296,8 +1298,8 @@ not evidence that the new navigation or settings exist.
   project with the active import or model-request project.
 - **PIPE-PROJECT-UI-4 — Default edition:** A new project starts with one
   edition named **Default**, a fresh stable ID, `reviewState: draft`, empty
-  `referenceIds`, and an empty story. Add the proposed optional project field
-  `defaultEditionId` and set it to that ID. A saved value must resolve to one
+  `referenceIds`, and an empty story. Set the optional project field
+  `defaultEditionId` to that ID. A saved value must resolve to one
   edition in the same project. Keep identity independent of its editable
   name: renaming Default must not change which edition is the default.
 
@@ -1331,7 +1333,7 @@ not evidence that the new navigation or settings exist.
 
 - **PIPE-PROJECT-UI-5 — Physical project and edition folders:** The requested
   target layout is a project root with a stable `editions/` child and one
-  subfolder per stable edition ID. The proposed file layout is:
+  subfolder per stable edition ID. The bounded C6 file layout is:
 
   ```text
   <project>/
@@ -1342,7 +1344,7 @@ not evidence that the new navigation or settings exist.
         edition.yaml
   ```
 
-  **Proposed schema version 2:** `demo.yaml` stores project-level fields,
+  **Schema version 2:** `demo.yaml` stores project-level fields,
   `references`, ordered `editionIds`, optional `defaultEditionId`, and a fresh
   `revision` token. It stores no edition bodies. Each edition file stores one
   record with matching stable ID. Both manifest and edition files use
@@ -1350,9 +1352,10 @@ not evidence that the new navigation or settings exist.
   match exactly, with no missing, duplicate, or unindexed edition files.
   Reject unknown fields and unsupported versions without rewriting the source.
   [ADR 0009](../architecture/decisions/0009-m1-project-file-layout.md)
-  defines the proposed manifest fields, journal, manifest-last commit marker,
-  restart recovery, and explicit migration protocol. This remains a proposal,
-  not a changed validator or an implementation authorization.
+  defines the bounded manifest fields, journal, manifest-last commit marker,
+  restart recovery, and explicit migration protocol. D6 is accepted for its
+  bounded scope; C6 implementation and automated evidence are recorded below.
+  The broader physical-layout architecture remains Proposed.
 
   Continue to open and save existing M1 projects in their nested-edition
   version-1 `demo.yaml` format without loss. Opening, listing, renaming, or
@@ -2350,19 +2353,18 @@ proposals.
   Open and remove must resolve an entry in the main-owned list, not accept
   an arbitrary renderer-supplied filesystem target. Keep filesystem access
   in the main process. The current worktree implements these approved
-  catalog operations; the separate sidebar, rename, and settings actions
-  below remain Proposed.
+  catalog operations. C4 also implements the separate sidebar, rename, and
+  settings actions below.
 - **Resource/project extensions (Proposed).** Keep the existing project-owned
   `references` collection and edition links. Extend `Reference.kind` with
   `document`; retain `title` and map the resource description to `notes`.
-  Extend the project with optional `defaultEditionId` under
-  `PIPE-PROJECT-UI-4`. These are proposed extensions to logical schema version
-  `1`, not fields understood by the current validator. The updated validator
-  must accept unchanged legacy projects and preserve legacy `figma` kinds.
+  The optional project field `defaultEditionId` is implemented under
+  `PIPE-PROJECT-UI-4`. The validator must accept unchanged legacy projects
+  and preserve legacy `figma` kinds.
   Older binaries will reject new document records or the new field; they must
   never rewrite them as if supported. The same source/file validation and
   last-good-save boundary applies to every new resource.
-- **Project settings (Proposed).** Store the nonsecret
+- **Project settings.** Store the nonsecret
   `autoEnrichResources` boolean in main-owned app-local per-project settings
   under Electron `userData`, separate from `demo.yaml`, the recent catalog,
   and disposable chat/request history. Reuse the main-owned local metadata
@@ -2638,8 +2640,9 @@ They do not establish paste fidelity in email, Teams, or document editors.
 The following criteria cover only the approved catalog and startup view.
 Existing M1 evidence above does not verify this addition. Use isolated
 user-data folders and disposable project fixtures for these tests; do not
-change the author's app data. The proposed persistent sidebar, row actions,
-and project settings have separate acceptance criteria and remain Proposed.
+change the author's app data. The persistent sidebar, row actions, and project
+settings have separate acceptance criteria and C4 evidence in the
+[roadmap](./milestone-roadmap.md#m1m1b-completion-plan).
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
@@ -2730,18 +2733,18 @@ separate proposal. M1 creates no playback output, published site, or film.
 The approved recent-project catalog uses an absent list as no recent entries;
 it does not scan for older projects or import OS history. Existing projects
 enter the list through normal successful create or open. The project schema
-and M1b metadata remain unchanged. This bounded local Electron change does
-not require a new ADR. The separately proposed Projects tree, row actions,
-rename, and project settings are not approved by that catalog addition. The
+and M1b metadata remain unchanged by the catalog addition. This bounded local
+Electron change does not require a new ADR. C4 separately implements the
+Projects tree, row actions, rename, and project settings. The
 bounded D6 storage contract in
 [ADR 0009](../architecture/decisions/0009-m1-project-file-layout.md) was
 accepted for C1, and its C6 implementation and automated evidence are recorded
 above. The broader physical-layout architecture remains Proposed.
 
-The Resources/project extension outside accepted PIPE-RESOURCE-12 remains
-Proposed. Upgrade the schema,
+The remaining Resources/project extension outside accepted PIPE-RESOURCE-12
+remains Proposed. Upgrade the schema,
 main/preload boundary, renderer, and request adapters together before writing
-document records or `defaultEditionId`. Read legacy projects without modifying
+document records. Read legacy projects without modifying
 them; no source migration is implied by listing, opening, or selecting settings.
 For valid missing settings, the automatic-enrichment default is ON; preserve
 an explicit OFF through reopen and settings migration. Disclose the effective
@@ -2768,9 +2771,9 @@ implementation.
 
 ## Open questions and decisions
 
-The Resources/project additions remain Proposed except for the accepted
-PIPE-RESOURCE-12 video architecture, as recorded in
-[ADR 0011](../architecture/decisions/0011-bounded-resource-context-and-enrichment.md).
+The Resources/project additions remain Proposed except for the bounded C4 and
+D6 scopes. The PIPE-RESOURCE-12 video architecture is also accepted, as
+recorded in [ADR 0011](../architecture/decisions/0011-bounded-resource-context-and-enrichment.md).
 The author choices recorded for this proposal are URL references without
 downloads, no manual link type, paste/drop/files, editable LLM titles and
 descriptions, automatic enrichment **ON by default** with a per-project OFF
@@ -2791,7 +2794,7 @@ resource changes need separate authorization. The approved architecture
 does not authorize installation, OS changes, deletion, or deployment. The roadmap
 assigns adding accepted reference Packs to M2. Its
 [completion plan](./milestone-roadmap.md#m1m1b-completion-plan) keeps current
-closeout work separate from the proposed storage migration.
+closeout work separate from the explicit storage migration.
 
 Remaining implementation evidence and contract review:
 
