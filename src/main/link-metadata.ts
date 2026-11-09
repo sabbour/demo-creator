@@ -24,9 +24,9 @@ export class LinkMetadataService {
       treatment: ["video", "youtube", "vimeo", "loom", "microsoft-stream"].includes(classified.kind)
         ? "metadata-and-thumbnail" : classified.kind === "figma" ? "sign-in-later" : "text-only"
     };
-    const deadline = Date.now() + linkFetchLimits.milliseconds;
+    const budget = { remainingMs: linkFetchLimits.milliseconds };
     try {
-      const requestOptions = { ...options, deadline };
+      const requestOptions = { ...options, budget };
       if (isSignInRequiredUrl(sourceUrl)) throw new SignInRequiredError();
       let metadata: PageMetadata = {};
       const oembed = publicOembedUrl(sourceUrl);

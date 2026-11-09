@@ -145,20 +145,29 @@ export function formatReviewScript(value: unknown): { html: string; text: string
 export function registerReviewScriptClipboardHandler(
   ipcMain: Pick<IpcMain, "handle">,
   requireTrusted: (event: IpcMainInvokeEvent) => unknown,
-  clipboard: ReviewClipboard
+  clipboard: ReviewClipboard,
+  authorize: () => Promise<void> = async () => {},
+  recordOutcome: (outcome: "succeeded" | "failed") => Promise<void> = async () => {}
 ): void {
   ipcMain.handle(reviewScriptClipboardChannel, async (event, value: unknown) => {
     requireTrusted(event);
     const { html, text } = formatReviewScript(value);
+    await authorize();
+    requireTrusted(event);
+    let formatted = false;
     if (typeof clipboard.write === "function") {
       try {
         clipboard.write({ html, text });
-        return { kind: "formatted" } as const;
+        formatted = true;
       } catch {
         // Fall through to the same captured text if rich clipboard writing is unavailable.
       }
     }
-    clipboard.writeText(text);
-    return { kind: "plain" } as const;
+    if (!formatted) {
+      try { clipboard.writeText(text); }
+      catch (error) { await recordOutcome("failed"); throw error; }
+    }
+    await recordOutcome("succeeded");
+    return { kind: formatted ? "formatted" : "plain" } as const;
   });
 }

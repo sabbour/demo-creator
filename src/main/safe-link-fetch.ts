@@ -21,6 +21,7 @@ export interface LinkFetchOptions {
   maxBytes?: number;
   deadline?: number;
   signal?: AbortSignal;
+  budget?: { remainingMs: number };
 }
 type Address = { address: string; family: number };
 export interface PinnedRequest {
@@ -39,21 +40,38 @@ export class SafeLinkFetcher {
   constructor(
     private readonly resolve: (hostname: string) => Promise<Address[]> =
       (hostname) => lookup(hostname, { all: true, verbatim: true }),
-    private readonly transport: LinkTransport = createPinnedLinkTransport()
+    private readonly transport: LinkTransport = createPinnedLinkTransport(),
+    private readonly authorize: (origin: string, signal: AbortSignal) => Promise<void> = async () => {},
+    private readonly recordOutcome: (origin: string, outcome: "succeeded" | "failed") => Promise<void> = async () => {}
   ) {}
 
   async fetch(value: string, options: LinkFetchOptions = {}): Promise<LinkResponse> {
     const controller = new AbortController();
-    const deadline = Math.min(options.deadline ?? Infinity, Date.now() + linkFetchLimits.milliseconds);
     const cancel = () => controller.abort();
-    const timer = setTimeout(cancel, Math.max(0, deadline - Date.now()));
+    let remaining = Math.min(options.budget?.remainingMs ?? Infinity, linkFetchLimits.milliseconds);
+    let started: number | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let authorizedOrigin: string | undefined;
+    const pauseTimer = () => {
+      if (started !== undefined) remaining = Math.max(0, remaining - (Date.now() - started));
+      started = undefined;
+      clearTimeout(timer);
+    };
     options.signal?.addEventListener("abort", cancel, { once: true });
-    if (options.signal?.aborted || deadline <= Date.now()) cancel();
+    if (options.signal?.aborted) cancel();
     try {
       let url = checkedUrl(value, options.allowHttp === true);
       for (let redirects = 0; ; redirects += 1) {
         controller.signal.throwIfAborted();
         if (isSignInRequiredUrl(url)) throw new SignInRequiredError();
+        pauseTimer();
+        await this.authorize(url.origin, controller.signal);
+        authorizedOrigin = url.origin;
+        controller.signal.throwIfAborted();
+        started = Date.now();
+        const timeLeft = Math.min(remaining, (options.deadline ?? Infinity) - started);
+        if (timeLeft <= 0) { cancel(); controller.signal.throwIfAborted(); }
+        timer = setTimeout(cancel, timeLeft);
         const hostname = url.hostname.replace(/^\[|\]$/g, "");
         const family = isIP(hostname);
         const addresses = family ? [{ address: hostname, family }] :
@@ -67,6 +85,8 @@ export class SafeLinkFetcher {
           ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
           signal: controller.signal
         }), controller.signal);
+        await this.recordOutcome(url.origin, "succeeded");
+        authorizedOrigin = undefined;
         if ([301, 302, 303, 307, 308].includes(response.status)) {
           if (redirects >= linkFetchLimits.redirects || !response.headers.location) {
             throw new Error("The link preview exceeded its redirect limit.");
@@ -94,10 +114,12 @@ export class SafeLinkFetcher {
         return { ...response, url: url.href, contentType: actual };
       }
     } catch (error) {
+      if (authorizedOrigin) await this.recordOutcome(authorizedOrigin, "failed");
       if (controller.signal.aborted) throw new Error("The link preview was stopped or took too long.");
       throw error;
     } finally {
-      clearTimeout(timer);
+      pauseTimer();
+      if (options.budget) options.budget.remainingMs = remaining;
       options.signal?.removeEventListener("abort", cancel);
     }
   }

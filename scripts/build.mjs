@@ -1,4 +1,5 @@
 import { build } from "esbuild";
+import { loadPolicy } from "@open-policy-agent/opa-wasm";
 import { spawnSync } from "node:child_process";
 import { cp, mkdir, readFile, rm } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -11,6 +12,31 @@ const sdkPackage = process.platform === "win32" ? await ensureWebView2Sdk(root) 
 
 await rm(output, { recursive: true, force: true });
 await mkdir(output, { recursive: true });
+
+const permissionsPolicyPath = resolve(root, "src", "main", "permissions-policy.wasm");
+const permissionsPolicy = await loadPolicy(await readFile(permissionsPolicyPath));
+const policyInput = {
+  capability: "network.fetch",
+  target: "https://policy-check.invalid",
+  grants: []
+};
+const denied = permissionsPolicy.evaluate(policyInput);
+const allowed = permissionsPolicy.evaluate({
+  ...policyInput,
+  grants: [{
+    capability: "network.fetch",
+    target: "https://policy-check.invalid",
+    scope: "always"
+  }]
+});
+if (denied?.[0]?.result !== false || allowed?.[0]?.result !== true) {
+  throw new Error("The compiled OPA permissions policy failed its build check.");
+}
+await mkdir(resolve(output, "main"), { recursive: true });
+await cp(permissionsPolicyPath, resolve(output, "main", "permissions-policy.wasm"));
+await mkdir(resolve(output, "licenses"), { recursive: true });
+await cp(resolve(root, "node_modules", "@open-policy-agent", "opa-wasm", "LICENSE"),
+  resolve(output, "licenses", "opa-wasm-LICENSE"));
 
 if (process.platform === "win32") {
   const sdkNotices = resolve(output, "licenses", "webview2");

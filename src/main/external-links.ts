@@ -3,7 +3,8 @@ import type { IpcMain, IpcMainInvokeEvent } from "electron";
 export function registerExternalLinks(
   ipc: Pick<IpcMain, "handle">,
   requireTrustedWindow: (event: IpcMainInvokeEvent) => unknown,
-  openExternal: (url: string) => Promise<void>
+  openExternal: (url: string) => Promise<void>,
+  authorize: (origin: string) => Promise<void> = async () => {}
 ): void {
   ipc.handle("external:open-url", async (event, value: unknown) => {
     requireTrustedWindow(event);
@@ -15,6 +16,8 @@ export function registerExternalLinks(
     if (!["http:", "https:"].includes(url.protocol) || !url.hostname || url.username || url.password) {
       throw new Error("Open an HTTP or HTTPS link without sign-in details.");
     }
+    await authorize(url.origin);
+    requireTrustedWindow(event);
     await openExternal(url.href);
   });
 }

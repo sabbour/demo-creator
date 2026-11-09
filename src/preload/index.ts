@@ -8,6 +8,8 @@ import {
 import { projectIpcChannels } from "../shared/project-ipc.js";
 import { autosaveIpcChannels, type AutosaveState } from "../shared/autosave.js";
 import { videoToolsChannels } from "../shared/video-tools.js";
+import { permissionChannels } from "../shared/permissions-ipc.js";
+import { sandboxStatusChannels, type SandboxStatus } from "../shared/sandbox-status.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
 import { chatStreamChannel, type ChatStreamEvent } from "../shared/chat-stream.js";
 import { resourcePreviewChannels } from "../shared/reference-preview.js";
@@ -34,6 +36,14 @@ async function invokeCopilot(channel: string, ...args: unknown[]) {
 
 const api: DesktopApi = {
   referenceBrowser: createReferenceBrowserApi(ipcRenderer),
+  getPermissionGrants: () => ipcRenderer.invoke(permissionChannels.list),
+  revokePermissionGrant: (id) => ipcRenderer.invoke(permissionChannels.revoke, id),
+  getSandboxStatus: () => ipcRenderer.invoke(sandboxStatusChannels.get),
+  onSandboxStatus: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, status: SandboxStatus) => listener(status);
+    ipcRenderer.on(sandboxStatusChannels.changed, handler);
+    return () => ipcRenderer.removeListener(sandboxStatusChannels.changed, handler);
+  },
   getLocalVoiceSetupStatus: () => ipcRenderer.invoke(voiceIpcChannels.setupStatus),
   startDictation: (request) => ipcRenderer.invoke(voiceIpcChannels.start, request),
   appendDictationAudio: (request) => ipcRenderer.invoke(voiceIpcChannels.appendAudio, request),

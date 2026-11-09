@@ -170,6 +170,13 @@ summary:focus-visible {
   flex: 1;
 }
 
+#sandbox-status {
+  align-self: center;
+  margin-inline: var(--size120);
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBase200);
+}
+
 .titlebar-drag-region {
   display: flex;
   min-width: 0;

@@ -410,6 +410,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0013](./decisions/0013-project-version-history-and-github-publishing.md) | Give each project explicit local Git history | Proposed; local checkpoints and GitHub publishing remain unimplemented and require separate approval |
 | [ADR 0014](./decisions/0014-authenticated-reference-capture.md) | Capture authenticated references through a WebView2 host in Electron | Accepted 2026-11-05 for the Windows native host boundary and fixture-only first implementation slice, using the documented SSO API for later connections; full authenticated capture remains Proposed; native acceptance, real-site/Send, and package/release gates remain open; Edge app mode remains a fallback proposal |
 | [ADR 0015](./decisions/0015-windows-video-tool-path-boundary.md) | Validate local video-tool paths and the fixed WinGet alias with an independent Windows-only Node-API helper | Proposed; native implementation, package checks and acceptance remain Planned |
+| [ADR 0016](./decisions/0016-local-portable-permission-policy.md) | Evaluate scoped permissions locally with portable OPA/Rego policy | Proposed; implementation evidence is tracked in the shared-permissions specification |
 
 ## 10. Quality Requirements
 

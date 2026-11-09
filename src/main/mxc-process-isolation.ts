@@ -1,5 +1,6 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { reportSandboxStatus } from "./sandbox-status.js";
 import type { Readable, Writable } from "node:stream";
 import type {
   ContainerRequest,
@@ -283,6 +284,7 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
     }
 
     this.launching = true;
+    reportSandboxStatus(this, "launching");
     let scratchDirectory: string | undefined;
     let record: MxcProcessRecordV1 | undefined;
     try {
@@ -364,6 +366,7 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
         }
         throw new MxcProcessIsolationError("cancelled", "The MXC process launch was cancelled.");
       }
+      reportSandboxStatus(this, "active");
       return lease;
     } catch (error) {
       if (record && !record.terminated && !await this.terminateRecord(record)) {
@@ -388,6 +391,8 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
       throw new MxcProcessIsolationError("sdk-unavailable", "The MXC SDK could not prepare the process.");
     } finally {
       this.launching = false;
+      if (this.orphan || this.orphanScratch) reportSandboxStatus(this, "cleanup-unconfirmed");
+      else if (!this.active) reportSandboxStatus(this, "idle");
     }
   }
 
@@ -404,6 +409,7 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
         waiting = (async () => {
           try {
             const result = await record.process.wait();
+            reportSandboxStatus(this, "cleaning");
             record.process.dispose();
             record.terminated = true;
             await this.removeScratchDirectory(record.scratchDirectory);
@@ -412,6 +418,7 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
           } catch {
             this.orphan = record;
             if (this.active === record) this.active = undefined;
+            reportSandboxStatus(this, "cleanup-unconfirmed");
             throw new MxcProcessIsolationError(
               "cleanup-unconfirmed",
               "The MXC process or its scratch directory did not confirm cleanup."
@@ -424,6 +431,8 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
       return waiting;
     };
     const terminateAndWait = async (): Promise<boolean> => {
+      if (record.terminated && this.active !== record && this.orphan !== record) return true;
+      reportSandboxStatus(this, "cleaning");
       if (!record.terminated) {
         try { record.process.kill(); } catch { /* Wait below to confirm process-tree termination. */ }
       }
@@ -431,6 +440,7 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
         await wait();
         return record.terminated && this.orphan !== record;
       } catch {
+        reportSandboxStatus(this, "cleanup-unconfirmed");
         return false;
       }
     };
@@ -462,6 +472,7 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
   }
 
   private async terminateRecord(record: MxcProcessRecordV1): Promise<boolean> {
+    reportSandboxStatus(this, "cleaning");
     if (!record.terminated) {
       try { record.process.kill(); } catch { /* Check the exact process below. */ }
       try {
@@ -471,6 +482,7 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
       } catch {
         this.orphan = record;
         if (this.active === record) this.active = undefined;
+        reportSandboxStatus(this, "cleanup-unconfirmed");
         return false;
       }
     }
@@ -481,6 +493,7 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
     } catch {
       this.orphan = record;
       if (this.active === record) this.active = undefined;
+      reportSandboxStatus(this, "cleanup-unconfirmed");
       return false;
     }
   }
@@ -488,6 +501,7 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
   private release(record: MxcProcessRecordV1): void {
     if (this.active === record) this.active = undefined;
     if (this.orphan === record) this.orphan = undefined;
+    reportSandboxStatus(this, this.launching ? "launching" : "idle");
   }
 }
 

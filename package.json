@@ -20,6 +20,7 @@
     "@fluentui/react-icons": "2.0.345",
     "@github/copilot-sdk": "1.0.28",
     "@microsoft/mxc-sdk": "1.0.1",
+    "@open-policy-agent/opa-wasm": "1.10.0",
     "@resvg/resvg-js": "2.6.2",
     "ajv": "8.17.1",
     "ajv-formats": "3.0.1",

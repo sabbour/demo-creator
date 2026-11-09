@@ -15,6 +15,8 @@ import type { ProjectLifecycleApi } from "./project-ipc.js";
 import type { ProjectAutosaveApi } from "./autosave.js";
 import type { ResourceBatch, ResourceEnrichment, ResourceTransfer } from "./resources.js";
 import type { AutomaticVideoToolsChoice, VideoToolsDiscovery, VideoToolsStatus } from "./video-tools.js";
+import type { PermissionGrant } from "./permissions.js";
+import type { SandboxStatus } from "./sandbox-status.js";
 import type { ChatStreamEvent } from "./chat-stream.js";
 import type {
   SdkCanvasNavigationHandler,
@@ -165,6 +167,10 @@ export interface WindowState {
 
 export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, VoiceDictationApi {
   referenceBrowser: ReferenceBrowserApi;
+  getPermissionGrants(): Promise<PermissionGrant[]>;
+  revokePermissionGrant(id: string): Promise<void>;
+  getSandboxStatus(): Promise<SandboxStatus>;
+  onSandboxStatus(listener: (status: SandboxStatus) => void): () => void;
   getLocalVoiceSetupStatus(): Promise<VoiceSetupStatus>;
   copyReviewScript(payload: ReviewScriptPayload): Promise<ReviewScriptClipboardResult>;
   getResourcePreview(referenceId: string, expectedVersion: string): Promise<ResourcePreview>;

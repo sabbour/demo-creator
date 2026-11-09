@@ -4,6 +4,8 @@ import { ReferenceBrowserCleanup } from "./reference-browser-cleanup.js";
 import { ReferenceBrowserDialogs } from "./reference-browser-dialogs.js";
 import { navigationNotice } from "./reference-browser-navigation.js";
 import { videoToolsSettings } from "./video-tools-settings.js";
+import { permissionsSettings } from "./permissions-settings.js";
+import type { SandboxStatus } from "../shared/sandbox-status.js";
 import { BrowserVoiceCaptureProvider } from "./voice-capture.js";
 import {
   LocalVoiceController,
@@ -138,6 +140,7 @@ root.innerHTML = `
           <span>Demo Creator</span>
         </a>
       </div>
+      <span id="sandbox-status" role="status" aria-live="polite">Sandbox status unavailable</span>
       <div class="window-controls" role="group" aria-label="Window controls">
         <button id="window-minimize" class="window-control" type="button" aria-label="Minimize window" title="Minimize">
           <svg class="window-control-fallback-icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M3 8h10"/></svg>
@@ -348,6 +351,9 @@ root.innerHTML = `
           <span id="settings-category-video-icon" class="nav-icon" aria-hidden="true"></span>
           <span class="nav-label">Video tools</span>
         </div>
+        <div id="settings-category-permissions" class="settings-nav-item nav-item" role="button" tabindex="0">
+          <span class="nav-label">Permissions</span>
+        </div>
         <p id="settings-projects-heading" class="settings-nav-heading">Projects</p>
         <div id="settings-project-list" class="settings-project-list" role="list"></div>
       </nav>
@@ -507,6 +513,7 @@ const settingsProjectPath = mustGet<HTMLElement>("#settings-project-path");
 const settingsProjectControls = mustGet<HTMLElement>("#settings-project-controls");
 const settingsSearchNoResults = mustGet<HTMLElement>("#settings-search-no-results");
 const settingsVideoCategory = mustGet<HTMLElement>("#settings-category-video");
+const settingsPermissionsCategory = mustGet<HTMLElement>("#settings-category-permissions");
 const localVoiceSettingsTitle = mustGet<HTMLElement>("#settings-local-voice-title");
 const voiceSettingsElements: VoiceSettingsElements = {
   status: mustGet<HTMLElement>("#settings-local-voice-status"),
@@ -524,6 +531,26 @@ const videoToolsPane = videoToolsSettings(window.demoCreator);
 settingsSearchNoResults.before(videoToolsPane.host);
 videoToolsPane.host.hidden = true;
 let videoSettingsSelected = false;
+let permissionSettingsSelected = false;
+const permissionPane = permissionsSettings(window.demoCreator);
+settingsSearchNoResults.before(permissionPane.host);
+permissionPane.host.hidden = true;
+const sandboxStatus = mustGet<HTMLElement>("#sandbox-status");
+const sandboxLabels: Record<SandboxStatus, string> = {
+  idle: "No sandbox active", launching: "Sandbox starting", active: "Sandbox active",
+  cleaning: "Sandbox stopping", "cleanup-unconfirmed": "Sandbox cleanup not confirmed"
+};
+let sandboxStatusReceived = false;
+window.demoCreator.onSandboxStatus((status) => {
+  sandboxStatusReceived = true;
+  sandboxStatus.textContent = sandboxLabels[status] ?? "Sandbox status unavailable";
+});
+void window.demoCreator.getSandboxStatus().then((status) => {
+  if (!sandboxStatusReceived) sandboxStatus.textContent = sandboxLabels[status] ?? "Sandbox status unavailable";
+}).catch((error: unknown) => {
+  if (!sandboxStatusReceived) sandboxStatus.textContent = "Sandbox status unavailable";
+  console.error("Could not read sandbox status:", error);
+});
 const copilotStatus = mustGet<HTMLElement>("#copilot-status");
 const copilotAccount = mustGet<HTMLElement>("#copilot-account");
 const copilotCardMark = mustGet<HTMLElement>("#copilot-card-mark");
@@ -6413,12 +6440,17 @@ function applySettingsSearch(): void {
   settingsProjectsHeading.hidden = !projectsMatch;
   settingsProjectList.hidden = !projectsMatch;
   const videoMatches = !query || "video ffmpeg ffprobe decoder download binary path local tools".includes(query);
+  const permissionsMatch = !query || "permissions grants allow session workspace always network browser clipboard revoke".includes(query);
+  settingsPermissionsCategory.hidden = !permissionsMatch;
+  permissionPane.host.hidden = !permissionSettingsSelected || !permissionsMatch;
+  settingsPermissionsCategory.classList.toggle("active", permissionSettingsSelected);
+  settingsPermissionsCategory.setAttribute("aria-current", permissionSettingsSelected ? "page" : "false");
   settingsVideoCategory.hidden = !videoMatches;
-  const hasResults = videoSettingsSelected ? videoMatches : settingsProjectFilePath ? projectsMatch : copilotMatches;
+  const hasResults = permissionSettingsSelected ? permissionsMatch : videoSettingsSelected ? videoMatches : settingsProjectFilePath ? projectsMatch : copilotMatches;
   videoToolsPane.host.hidden = !videoSettingsSelected || !videoMatches;
   settingsVideoCategory.classList.toggle("active", videoSettingsSelected);
   settingsVideoCategory.setAttribute("aria-current", videoSettingsSelected ? "page" : "false");
-  settingsCopilotResults.hidden = videoSettingsSelected || Boolean(settingsProjectFilePath) || !copilotMatches;
+  settingsCopilotResults.hidden = permissionSettingsSelected || videoSettingsSelected || Boolean(settingsProjectFilePath) || !copilotMatches;
   settingsProjectResults.hidden = !settingsProjectFilePath || !projectsMatch;
   settingsSearchNoResults.hidden = hasResults;
 }
@@ -6599,8 +6631,8 @@ function projectSettingsStatusText(state: ProjectSettingsState): string {
 }
 
 function renderSettingsProjectListSelection(): void {
-  settingsCategory.classList.toggle("active", !settingsProjectFilePath && !videoSettingsSelected);
-  if (settingsProjectFilePath || videoSettingsSelected) {
+  settingsCategory.classList.toggle("active", !settingsProjectFilePath && !videoSettingsSelected && !permissionSettingsSelected);
+  if (settingsProjectFilePath || videoSettingsSelected || permissionSettingsSelected) {
     settingsCategory.removeAttribute("aria-current");
   } else {
     settingsCategory.setAttribute("aria-current", "page");
@@ -6937,6 +6969,7 @@ async function retryProjectEnrichmentSetting(): Promise<void> {
 }
 
 async function selectProjectSettings(filePath: string): Promise<void> {
+  permissionSettingsSelected = false;
   videoSettingsSelected = false;
   if (settingsProjectFilePath !== filePath && blockProjectTransitionForSettings()) {
     renderSettingsProjectListSelection();
@@ -6959,6 +6992,7 @@ async function selectProjectSettings(filePath: string): Promise<void> {
 }
 
 function selectCopilotSettings(): void {
+  permissionSettingsSelected = false;
   videoSettingsSelected = false;
   if (settingsProjectFilePath && blockProjectTransitionForSettings()) {
     return;
@@ -10180,6 +10214,19 @@ const selectVideoSettings = () => {
   void videoToolsPane.refresh();
 };
 settingsVideoCategory.addEventListener("click", selectVideoSettings);
+const selectPermissionSettings = () => {
+  if (blockProjectTransitionForSettings()) return;
+  selectCopilotSettings();
+  permissionSettingsSelected = true;
+  settingsTitle.textContent = "Permissions";
+  renderSettingsProjectListSelection();
+  applySettingsSearch();
+  void permissionPane.refresh();
+};
+settingsPermissionsCategory.addEventListener("click", selectPermissionSettings);
+settingsPermissionsCategory.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectPermissionSettings(); }
+});
 settingsVideoCategory.addEventListener("keydown", (event) => {
   if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectVideoSettings(); }
 });

@@ -1,0 +1,763 @@
+import { createHash, randomUUID } from "node:crypto";
+import { renameSync } from "node:fs";
+import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
+import { loadPolicy, type LoadedPolicy } from "@open-policy-agent/opa-wasm";
+import path from "node:path";
+import {
+  permissionCapabilities,
+  type PermissionCapability,
+  type PermissionChoice,
+  type PermissionGrant,
+  type PermissionGrantScope
+} from "../shared/permissions.js";
+
+type PermissionRequest = {
+  capability: PermissionCapability;
+  target: string;
+  workspace?: string;
+};
+
+type PermissionPrompt = (request: PermissionRequest) => Promise<PermissionChoice>;
+
+interface PolicyInput {
+  capability: PermissionCapability;
+  target: string;
+  workspace?: string;
+  grants: Array<{
+    capability: PermissionCapability;
+    target: string;
+    scope: PermissionGrantScope | "once";
+    workspace?: string;
+  }>;
+}
+
+interface PolicyEvaluator {
+  evaluate(input: PolicyInput): unknown | Promise<unknown>;
+}
+
+interface AuditRecord {
+  at: string;
+  event: "request" | "decision" | "grant-created" | "grant-revoked" |
+    "outcome" | "stale" | "evaluation-failed";
+  capability: PermissionCapability;
+  target: string;
+  workspace?: string;
+  decision?: PermissionChoice | "existing";
+  scope?: PermissionGrantScope | "once";
+  outcome?: "succeeded" | "failed";
+}
+
+interface PermissionDocument {
+  schemaVersion: 1;
+  grants: PermissionGrant[];
+  audit: AuditRecord[];
+}
+
+interface PermissionFileSystem {
+  lstat: typeof lstat;
+  mkdir: typeof mkdir;
+  open: typeof open;
+  readFile: typeof readFile;
+  rename: typeof rename;
+  renameSync: typeof renameSync;
+  rm: typeof rm;
+}
+
+export interface PermissionServiceDependencies {
+  policyEvaluator?: PolicyEvaluator;
+  fileSystem?: Partial<PermissionFileSystem>;
+  now?: () => Date;
+  createId?: () => string;
+}
+
+const maximumTargetLength = 2048;
+const maximumGrants = 1000;
+const maximumAuditRecords = 1000;
+const maximumDocumentBytes = 8 * 1024 * 1024;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const emptyDocument: PermissionDocument = { schemaVersion: 1, grants: [], audit: [] };
+
+export class PermissionService {
+  private readonly permissionsDirectory: string;
+  private readonly documentPath: string;
+  private readonly fileSystem: PermissionFileSystem;
+  private readonly policyEvaluator: PolicyEvaluator | undefined;
+  private readonly now: () => Date;
+  private readonly createId: () => string;
+  private readonly prompt: PermissionPrompt;
+  private sessionGrants: PermissionGrant[] = [];
+  private policyPromise: Promise<PolicyEvaluator> | undefined;
+  private queue: Promise<void> = Promise.resolve();
+
+  constructor(
+    userDataDirectory: string,
+    prompt: PermissionPrompt,
+    dependencies: PermissionServiceDependencies = {}
+  ) {
+    if (!path.isAbsolute(userDataDirectory)) {
+      throw new Error("Permission storage needs an absolute app data path.");
+    }
+    this.permissionsDirectory = path.join(userDataDirectory, "permissions");
+    this.documentPath = path.join(this.permissionsDirectory, "permissions.json");
+    this.fileSystem = {
+      lstat: dependencies.fileSystem?.lstat ?? lstat,
+      mkdir: dependencies.fileSystem?.mkdir ?? mkdir,
+      open: dependencies.fileSystem?.open ?? open,
+      readFile: dependencies.fileSystem?.readFile ?? readFile,
+      rename: dependencies.fileSystem?.rename ?? rename,
+      renameSync: dependencies.fileSystem?.renameSync ?? renameSync,
+      rm: dependencies.fileSystem?.rm ?? rm
+    };
+    this.policyEvaluator = dependencies.policyEvaluator;
+    this.now = dependencies.now ?? (() => new Date());
+    this.createId = dependencies.createId ?? randomUUID;
+    this.prompt = prompt;
+  }
+
+  authorize(
+    capability: PermissionCapability,
+    target: string,
+    workspace?: string,
+    stillCurrent?: () => boolean
+  ): Promise<void> {
+    return this.serialize(async () => {
+      const request = normalizeRequest(capability, target, workspace);
+      let document = await this.readDocument();
+      const auditWorkspace = request.workspaceHash
+        ? { workspace: request.workspaceHash }
+        : {};
+      document = await this.saveDocument({
+        ...document,
+        audit: appendAudit(document.audit, this.auditRecord({
+          event: "request",
+          capability,
+          target: request.target,
+          ...auditWorkspace
+        }))
+      });
+
+      if (!isCurrent(stillCurrent)) {
+        await this.saveDocument({
+          ...document,
+          audit: appendAudit(document.audit, this.auditRecord({
+            event: "stale",
+            capability,
+            target: request.target,
+            ...auditWorkspace
+          }))
+        });
+        throw new Error("The permission request is no longer current.");
+      }
+
+      const currentGrants = [...document.grants, ...this.sessionGrants];
+      let allowed: boolean;
+      try {
+        allowed = await this.evaluatePolicy({
+          capability,
+          target: request.target,
+          ...(request.workspaceHash ? { workspace: request.workspaceHash } : {}),
+          grants: currentGrants.map((grant) => policyGrant(grant))
+        });
+      } catch {
+        await this.saveDocument({
+          ...document,
+          audit: appendAudit(document.audit, this.auditRecord({
+            event: "evaluation-failed",
+            capability,
+            target: request.target,
+            ...auditWorkspace
+          }))
+        });
+        throw new Error("The permission policy could not be evaluated.");
+      }
+
+      if (allowed) {
+        document = await this.saveDocument({
+          ...document,
+          audit: appendAudit(document.audit, this.auditRecord({
+            event: "decision",
+            capability,
+            target: request.target,
+            decision: "existing",
+            ...auditWorkspace
+          }))
+        });
+        if (!isCurrent(stillCurrent)) {
+          await this.saveDocument({
+            ...document,
+            audit: appendAudit(document.audit, this.auditRecord({
+              event: "stale",
+              capability,
+              target: request.target,
+              ...auditWorkspace
+            }))
+          });
+          throw new Error("The permission request is no longer current.");
+        }
+        return;
+      }
+
+      let choice: PermissionChoice;
+      try {
+        choice = await this.prompt({
+          capability,
+          target: request.target,
+          ...(workspace !== undefined ? { workspace } : {})
+        });
+      } catch {
+        await this.saveDocument({
+          ...document,
+          audit: appendAudit(document.audit, this.auditRecord({
+            event: "decision",
+            capability,
+            target: request.target,
+            decision: "deny",
+            ...auditWorkspace
+          }))
+        });
+        throw new Error("Permission was denied.");
+      }
+
+      if (!isPermissionChoice(choice) || choice === "deny" ||
+          (choice === "workspace" && !request.workspaceHash)) {
+        await this.saveDocument({
+          ...document,
+          audit: appendAudit(document.audit, this.auditRecord({
+            event: "decision",
+            capability,
+            target: request.target,
+            decision: "deny",
+            ...auditWorkspace
+          }))
+        });
+        throw new Error("Permission was denied.");
+      }
+
+      if (!isCurrent(stillCurrent)) {
+        await this.saveDocument({
+          ...document,
+          audit: appendAudit(document.audit,
+            this.auditRecord({
+              event: "decision",
+              capability,
+              target: request.target,
+              decision: choice,
+              ...auditWorkspace
+            }),
+            this.auditRecord({
+              event: "stale",
+              capability,
+              target: request.target,
+              ...auditWorkspace
+            }))
+        });
+        throw new Error("The permission request is no longer current.");
+      }
+
+      const scope = choiceToScope(choice);
+      const grant: PermissionGrant = {
+        id: this.createId(),
+        capability,
+        target: request.target,
+        scope: scope ?? "session",
+        ...(choice === "workspace" && request.workspaceHash
+          ? { workspace: request.workspaceHash }
+          : {}),
+        createdAt: this.timestamp()
+      };
+      if (!uuidPattern.test(grant.id)) {
+        throw new Error("A permission grant could not be created.");
+      }
+
+      try {
+        const permitted = await this.evaluatePolicy({
+          capability,
+          target: request.target,
+          ...(request.workspaceHash ? { workspace: request.workspaceHash } : {}),
+          grants: [
+            ...currentGrants.map((currentGrant) => policyGrant(currentGrant)),
+            policyGrant(grant, choice === "once")
+          ]
+        });
+        if (!permitted) {
+          throw new Error("The policy did not approve the requested grant.");
+        }
+      } catch {
+        await this.saveDocument({
+          ...document,
+          audit: appendAudit(document.audit,
+            this.auditRecord({
+              event: "decision",
+              capability,
+              target: request.target,
+              decision: choice,
+              ...auditWorkspace
+            }),
+            this.auditRecord({
+              event: "evaluation-failed",
+              capability,
+              target: request.target,
+              ...auditWorkspace
+            }))
+        });
+        throw new Error("The permission policy could not approve this grant.");
+      }
+
+      const audit = [
+        this.auditRecord({
+          event: "decision",
+          capability,
+          target: request.target,
+          decision: choice,
+          ...auditWorkspace
+        }),
+        this.auditRecord({
+          event: "grant-created",
+          capability,
+          target: request.target,
+          scope: choice === "once" ? "once" : scope!,
+          ...auditWorkspace
+        })
+      ];
+      const persistent = choice === "always" || choice === "workspace";
+      const next = {
+        ...document,
+        grants: persistent ? [...document.grants, grant] : document.grants,
+        audit: appendAudit(document.audit, ...audit)
+      };
+      if (next.grants.length + this.sessionGrants.length +
+          (choice === "session" ? 1 : 0) > maximumGrants) {
+        throw new Error("The permission grant limit was reached.");
+      }
+
+      document = await this.saveDocument(next, stillCurrent);
+      if (!isCurrent(stillCurrent)) {
+        const staleDocument = {
+          ...document,
+          grants: persistent
+            ? document.grants.filter((item) => item.id !== grant.id)
+            : document.grants,
+          audit: appendAudit(document.audit, this.auditRecord({
+            event: "stale",
+            capability,
+            target: request.target,
+            ...auditWorkspace
+          }))
+        };
+        try {
+          await this.saveDocument(staleDocument);
+        } catch {
+          throw new Error("The stale permission grant could not be removed.");
+        }
+        throw new Error("The permission request is no longer current.");
+      }
+      if (choice === "session") {
+        this.sessionGrants = [...this.sessionGrants, grant];
+      }
+    });
+  }
+
+  list(): Promise<PermissionGrant[]> {
+    return this.serialize(async () => {
+      const document = await this.readDocument();
+      return structuredClone([...document.grants, ...this.sessionGrants]);
+    });
+  }
+
+  revoke(id: string): Promise<void> {
+    return this.serialize(async () => {
+      if (typeof id !== "string" || !uuidPattern.test(id)) {
+        throw new Error("The permission grant ID is invalid.");
+      }
+      const document = await this.readDocument();
+      const saved = document.grants.find((grant) => grant.id === id);
+      const session = this.sessionGrants.find((grant) => grant.id === id);
+      const grant = saved ?? session;
+      if (!grant) {
+        throw new Error("The permission grant was not found.");
+      }
+      const audit = this.auditRecord({
+        event: "grant-revoked",
+        capability: grant.capability,
+        target: grant.target,
+        scope: grant.scope,
+        ...(grant.workspace ? { workspace: grant.workspace } : {})
+      });
+      if (saved) {
+        await this.saveDocument({
+          ...document,
+          grants: document.grants.filter((item) => item.id !== id),
+          audit: appendAudit(document.audit, audit)
+        });
+      } else {
+        await this.saveDocument({
+          ...document,
+          audit: appendAudit(document.audit, audit)
+        });
+        this.sessionGrants = this.sessionGrants.filter((item) => item.id !== id);
+      }
+    });
+  }
+
+  recordOutcome(
+    capability: PermissionCapability,
+    target: string,
+    outcome: "succeeded" | "failed"
+  ): Promise<void> {
+    return this.serialize(async () => {
+      if (outcome !== "succeeded" && outcome !== "failed") {
+        throw new Error("The operation outcome is invalid.");
+      }
+      const request = normalizeRequest(capability, target);
+      const document = await this.readDocument();
+      await this.saveDocument({
+        ...document,
+        audit: appendAudit(document.audit, this.auditRecord({
+          event: "outcome",
+          capability,
+          target: request.target,
+          outcome
+        }))
+      });
+    });
+  }
+
+  private async evaluatePolicy(input: PolicyInput): Promise<boolean> {
+    const evaluator = await this.getEvaluator();
+    const result = await evaluator.evaluate(input);
+    if (!Array.isArray(result) || result.length !== 1 || !isRecord(result[0]) ||
+        typeof result[0].result !== "boolean") {
+      throw new Error("The permission policy returned an invalid result.");
+    }
+    return result[0].result;
+  }
+
+  private getEvaluator(): Promise<PolicyEvaluator> {
+    if (this.policyEvaluator) return Promise.resolve(this.policyEvaluator);
+    this.policyPromise ??= (async () => {
+      const wasm = await this.fileSystem.readFile(
+        path.join(__dirname, "permissions-policy.wasm")
+      );
+      const policy: LoadedPolicy = await loadPolicy(wasm);
+      return policy;
+    })();
+    return this.policyPromise;
+  }
+
+  private async readDocument(): Promise<PermissionDocument> {
+    await this.ensureStorageDirectory();
+    try {
+      const info = await this.fileSystem.lstat(this.documentPath);
+      if (!info.isFile() || info.isSymbolicLink() || info.size > maximumDocumentBytes) {
+        throw new Error("The permission file is unsafe or too large.");
+      }
+      return parseDocument((await this.fileSystem.readFile(this.documentPath, "utf8")) as string);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return structuredClone(emptyDocument);
+      throw new Error("Permission data could not be loaded.");
+    }
+  }
+
+  private async saveDocument(
+    document: PermissionDocument,
+    stillCurrent?: () => boolean
+  ): Promise<PermissionDocument> {
+    if (document.grants.length > maximumGrants) {
+      throw new Error("The permission grant limit was reached.");
+    }
+    const bounded: PermissionDocument = {
+      schemaVersion: 1,
+      grants: document.grants,
+      audit: document.audit.slice(-maximumAuditRecords)
+    };
+    const contents = `${JSON.stringify(bounded, null, 2)}\n`;
+    if (Buffer.byteLength(contents, "utf8") > maximumDocumentBytes) {
+      throw new Error("Permission data is too large to save.");
+    }
+    await this.ensureStorageDirectory();
+    const temporaryPath = path.join(this.permissionsDirectory, `.permissions.${randomUUID()}.tmp`);
+    let handle: FileHandle | undefined;
+    let committed = false;
+    try {
+      handle = await this.fileSystem.open(temporaryPath, "wx", 0o600);
+      await handle.writeFile(contents, "utf8");
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
+
+      const written = await this.fileSystem.readFile(temporaryPath, "utf8");
+      if (JSON.stringify(parseDocument(written as string)) !== JSON.stringify(bounded)) {
+        throw new Error("The saved permission data did not match.");
+      }
+      if (!isCurrent(stillCurrent)) {
+        throw new Error("The permission request is no longer current.");
+      }
+      if (stillCurrent) {
+        // Keep the final context check and grant commit in the same event-loop turn.
+        this.fileSystem.renameSync(temporaryPath, this.documentPath);
+      } else {
+        await this.fileSystem.rename(temporaryPath, this.documentPath);
+      }
+      committed = true;
+      return bounded;
+    } catch {
+      throw new Error("Permission data could not be saved.");
+    } finally {
+      await handle?.close().catch(() => undefined);
+      if (!committed) {
+        await this.fileSystem.rm(temporaryPath, { force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  private async ensureStorageDirectory(): Promise<void> {
+    try {
+      await this.fileSystem.mkdir(this.permissionsDirectory, { recursive: true, mode: 0o700 });
+      const info = await this.fileSystem.lstat(this.permissionsDirectory);
+      if (!info.isDirectory() || info.isSymbolicLink()) {
+        throw new Error("The permission folder is not a regular folder.");
+      }
+    } catch {
+      throw new Error("Permission storage is not available.");
+    }
+  }
+
+  private auditRecord(
+    record: Omit<AuditRecord, "at"> & { at?: string }
+  ): AuditRecord {
+    return { ...record, at: record.at ?? this.timestamp() };
+  }
+
+  private timestamp(): string {
+    const value = this.now().toISOString();
+    if (!Number.isFinite(Date.parse(value))) {
+      throw new Error("The permission clock returned an invalid time.");
+    }
+    return value;
+  }
+
+  private serialize<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(action, action);
+    this.queue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+}
+
+function normalizeRequest(
+  capability: PermissionCapability,
+  target: string,
+  workspace?: string
+): { target: string; workspaceHash?: string } {
+  if (!(permissionCapabilities as readonly string[]).includes(capability)) {
+    throw new Error("The permission capability is not supported.");
+  }
+  if (typeof target !== "string" || target.length === 0 || target.length > maximumTargetLength) {
+    throw new Error("The permission target is invalid.");
+  }
+
+  if (capability === "clipboard.write") {
+    if (target !== "review-script") {
+      throw new Error("The clipboard permission target is invalid.");
+    }
+  } else {
+    let url: URL;
+    try {
+      url = new URL(target);
+    } catch {
+      throw new Error("The permission target must be an origin.");
+    }
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+        url.origin !== target) {
+      throw new Error("The permission target must be a safe HTTP or HTTPS origin.");
+    }
+  }
+
+  if (workspace === undefined) return { target };
+  if (typeof workspace !== "string" || !path.isAbsolute(workspace)) {
+    throw new Error("The trusted workspace identity is invalid.");
+  }
+  const canonical = path.normalize(path.resolve(workspace));
+  const identity = process.platform === "win32" ? canonical.toLowerCase() : canonical;
+  return {
+    target,
+    workspaceHash: createHash("sha256").update(identity, "utf8").digest("hex")
+  };
+}
+
+function policyGrant(
+  grant: PermissionGrant,
+  once = false
+): PolicyInput["grants"][number] {
+  return {
+    capability: grant.capability,
+    target: grant.target,
+    scope: once ? "once" : grant.scope,
+    ...(grant.workspace ? { workspace: grant.workspace } : {})
+  };
+}
+
+function choiceToScope(choice: PermissionChoice): PermissionGrantScope | undefined {
+  switch (choice) {
+    case "once":
+      return undefined;
+    case "session":
+    case "workspace":
+    case "always":
+      return choice;
+    case "deny":
+      return undefined;
+  }
+}
+
+function isPermissionChoice(value: unknown): value is PermissionChoice {
+  return value === "deny" || value === "once" || value === "session" ||
+    value === "workspace" || value === "always";
+}
+
+function isCurrent(stillCurrent?: () => boolean): boolean {
+  if (!stillCurrent) return true;
+  try {
+    return stillCurrent() === true;
+  } catch {
+    return false;
+  }
+}
+
+function appendAudit(audit: AuditRecord[], ...records: AuditRecord[]): AuditRecord[] {
+  return [...audit, ...records].slice(-maximumAuditRecords);
+}
+
+function parseDocument(contents: string): PermissionDocument {
+  let value: unknown;
+  try {
+    value = JSON.parse(contents);
+  } catch {
+    throw new Error("The permission file is not valid JSON.");
+  }
+  if (!isRecord(value) || !hasExactKeys(value, ["schemaVersion", "grants", "audit"]) ||
+      value.schemaVersion !== 1 || !Array.isArray(value.grants) || !Array.isArray(value.audit) ||
+      value.grants.length > maximumGrants || value.audit.length > maximumAuditRecords) {
+    throw new Error("The permission file has an invalid format.");
+  }
+
+  const grants = value.grants.map(parseGrant);
+  const keys = grants.map((grant) =>
+    `${grant.capability}\0${grant.target}\0${grant.scope}\0${grant.workspace ?? ""}`
+  );
+  if (new Set(grants.map((grant) => grant.id)).size !== grants.length ||
+      new Set(keys).size !== grants.length) {
+    throw new Error("The permission file has duplicate grants.");
+  }
+  return {
+    schemaVersion: 1,
+    grants,
+    audit: value.audit.map(parseAuditRecord)
+  };
+}
+
+function parseGrant(value: unknown): PermissionGrant {
+  if (!isRecord(value) || !hasOnlyKeys(value,
+    ["id", "capability", "target", "scope", "workspace", "createdAt"],
+    ["workspace"]) ||
+      typeof value.id !== "string" || !uuidPattern.test(value.id) ||
+      !isCapability(value.capability) || typeof value.target !== "string" ||
+      !isScope(value.scope) || typeof value.createdAt !== "string" ||
+      !isIsoTimestamp(value.createdAt)) {
+    throw new Error("The permission file has an invalid grant.");
+  }
+  const request = normalizeRequest(value.capability, value.target);
+  if (value.scope === "workspace") {
+    if (typeof value.workspace !== "string" || !/^[0-9a-f]{64}$/.test(value.workspace)) {
+      throw new Error("The permission file has an invalid workspace grant.");
+    }
+  } else if (value.workspace !== undefined) {
+    throw new Error("The permission file has an unexpected workspace identity.");
+  }
+  return {
+    id: value.id,
+    capability: value.capability,
+    target: request.target,
+    scope: value.scope,
+    ...(value.workspace !== undefined ? { workspace: value.workspace } : {}),
+    createdAt: value.createdAt
+  };
+}
+
+function parseAuditRecord(value: unknown): AuditRecord {
+  if (!isRecord(value) || !isAuditEvent(value.event)) {
+    throw new Error("The permission file has an invalid audit record.");
+  }
+  const required = ["at", "event", "capability", "target"];
+  const optional = ["workspace"];
+  if (value.event === "decision") required.push("decision");
+  if (value.event === "grant-created" || value.event === "grant-revoked") required.push("scope");
+  if (value.event === "outcome") required.push("outcome");
+  if (!hasOnlyKeys(value, [...required, ...optional], optional) ||
+      typeof value.at !== "string" || !isIsoTimestamp(value.at) ||
+      !isCapability(value.capability) || typeof value.target !== "string") {
+    throw new Error("The permission file has an invalid audit record.");
+  }
+  normalizeRequest(value.capability, value.target);
+  if (value.workspace !== undefined &&
+      (typeof value.workspace !== "string" || !/^[0-9a-f]{64}$/.test(value.workspace))) {
+    throw new Error("The permission file has an invalid workspace hash.");
+  }
+  if (value.decision !== undefined &&
+      !(isPermissionChoice(value.decision) || value.decision === "existing")) {
+    throw new Error("The permission file has an invalid decision.");
+  }
+  if (value.scope !== undefined && value.scope !== "once" && !isScope(value.scope)) {
+    throw new Error("The permission file has an invalid scope.");
+  }
+  if (value.outcome !== undefined &&
+      value.outcome !== "succeeded" && value.outcome !== "failed") {
+    throw new Error("The permission file has an invalid outcome.");
+  }
+  return value as unknown as AuditRecord;
+}
+
+function isCapability(value: unknown): value is PermissionCapability {
+  return typeof value === "string" &&
+    (permissionCapabilities as readonly string[]).includes(value);
+}
+
+function isScope(value: unknown): value is PermissionGrantScope {
+  return value === "session" || value === "workspace" || value === "always";
+}
+
+function isAuditEvent(value: unknown): value is AuditRecord["event"] {
+  return value === "request" || value === "decision" || value === "grant-created" ||
+    value === "grant-revoked" || value === "outcome" || value === "stale" ||
+    value === "evaluation-failed";
+}
+
+function isIsoTimestamp(value: string): boolean {
+  const parsed = new Date(value);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString() === value;
+}
+
+function hasExactKeys(value: Record<string, unknown>, expected: string[]): boolean {
+  return hasOnlyKeys(value, expected);
+}
+
+function hasOnlyKeys(
+  value: Record<string, unknown>,
+  allowed: string[],
+  optional: string[] = []
+): boolean {
+  const keys = Object.keys(value).sort();
+  const sortedAllowed = allowed.filter((key) => !optional.includes(key)).sort();
+  return sortedAllowed.every((key) => keys.includes(key)) &&
+    keys.every((key) => allowed.includes(key));
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorCode(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null && "code" in error
+    ? String((error as NodeJS.ErrnoException).code)
+    : undefined;
+}

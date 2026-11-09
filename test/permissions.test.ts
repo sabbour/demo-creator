@@ -1,0 +1,351 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { PermissionService } from "../src/main/permissions.js";
+import type { PermissionChoice } from "../src/shared/permissions.js";
+
+const target = "https://example.test";
+
+async function makeUserData(): Promise<{ path: string; cleanup: () => Promise<void> }> {
+  const directory = path.join(process.cwd(), "test", ".permissions-data", randomUUID());
+  await mkdir(directory, { recursive: true });
+  return {
+    path: directory,
+    cleanup: () => rm(directory, { recursive: true, force: true })
+  };
+}
+
+function choose(choice: PermissionChoice) {
+  return async () => choice;
+}
+
+test("the compiled OPA policy matches the exact capability and origin", async () => {
+  const data = await makeUserData();
+  try {
+    let prompts = 0;
+    const service = new PermissionService(data.path, async () => {
+      prompts += 1;
+      return prompts === 1 ? "session" : "deny";
+    });
+
+    await service.authorize("network.fetch", target);
+    await service.authorize("network.fetch", target);
+    assert.equal(prompts, 1);
+    await assert.rejects(service.authorize("network.fetch", "https://other.test"));
+    await assert.rejects(service.authorize("external.open", target));
+  } finally {
+    await data.cleanup();
+  }
+});
+
+test("session and one-time grants do not survive a new service", async () => {
+  const data = await makeUserData();
+  try {
+    const session = new PermissionService(data.path, choose("session"));
+    await session.authorize("network.fetch", target);
+    assert.equal((await session.list())[0]?.scope, "session");
+    assert.equal((await new PermissionService(data.path, choose("deny")).list()).length, 0);
+
+    let oncePrompts = 0;
+    const once = new PermissionService(data.path, async () => { oncePrompts++; return "once"; });
+    await once.authorize("external.open", target);
+    await once.authorize("external.open", target);
+    assert.equal(oncePrompts, 2);
+    assert.equal((await once.list()).length, 0);
+    await assert.rejects(
+      new PermissionService(data.path, choose("deny")).authorize("external.open", target)
+    );
+  } finally {
+    await data.cleanup();
+  }
+});
+
+test("workspace grants store only a hash and apply only to the same workspace", async () => {
+  const data = await makeUserData();
+  try {
+    const workspace = path.join(data.path, "trusted-workspace");
+    const service = new PermissionService(data.path, choose("workspace"));
+    await service.authorize("network.fetch", target, workspace);
+
+    const [grant] = await service.list();
+    assert.equal(grant?.scope, "workspace");
+    assert.notEqual(grant?.workspace, workspace);
+    assert.match(grant?.workspace ?? "", /^[0-9a-f]{64}$/);
+
+    await new PermissionService(data.path, async () => {
+      throw new Error("A matching saved grant must not prompt.");
+    }).authorize("network.fetch", target, workspace);
+    await assert.rejects(
+      new PermissionService(data.path, choose("deny")).authorize(
+        "network.fetch",
+        target,
+        path.join(data.path, "different-workspace")
+      )
+    );
+
+    const saved = await readFile(path.join(data.path, "permissions", "permissions.json"), "utf8");
+    assert.doesNotMatch(saved, /trusted-workspace/);
+  } finally {
+    await data.cleanup();
+  }
+});
+
+test("always grants reload, and revocation blocks the next authorization", async () => {
+  const data = await makeUserData();
+  try {
+    const service = new PermissionService(data.path, choose("always"));
+    await service.authorize("external.open", target);
+    const [grant] = await service.list();
+    assert.ok(grant);
+
+    const reloaded = new PermissionService(data.path, async () => {
+      throw new Error("A matching saved grant must not prompt.");
+    });
+    await reloaded.authorize("external.open", target);
+    await reloaded.revoke(grant.id);
+    assert.deepEqual(await reloaded.list(), []);
+    await assert.rejects(
+      new PermissionService(data.path, choose("deny")).authorize("external.open", target)
+    );
+  } finally {
+    await data.cleanup();
+  }
+});
+
+test("revocation waits for an authorization already in progress", async () => {
+  const data = await makeUserData();
+  try {
+    const grantService = new PermissionService(data.path, choose("always"));
+    await grantService.authorize("external.open", target);
+    const [grant] = await grantService.list();
+    assert.ok(grant);
+
+    let markEvaluationStarted!: () => void;
+    let releaseEvaluation!: () => void;
+    const evaluationStarted = new Promise<void>((resolve) => {
+      markEvaluationStarted = resolve;
+    });
+    const evaluationGate = new Promise<void>((resolve) => {
+      releaseEvaluation = resolve;
+    });
+    const service = new PermissionService(data.path, choose("deny"), {
+      policyEvaluator: {
+        async evaluate() {
+          markEvaluationStarted();
+          await evaluationGate;
+          return [{ result: true }];
+        }
+      }
+    });
+    const authorization = service.authorize("external.open", target);
+    await evaluationStarted;
+    let revoked = false;
+    const revocation = service.revoke(grant.id).then(() => {
+      revoked = true;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(revoked, false);
+
+    releaseEvaluation();
+    await authorization;
+    await revocation;
+    assert.equal(revoked, true);
+    assert.deepEqual(await service.list(), []);
+  } finally {
+    await data.cleanup();
+  }
+});
+
+test("dismissal, denial, and stale approval do not create grants", async () => {
+  const data = await makeUserData();
+  try {
+    const denied = new PermissionService(data.path, choose("deny"));
+    await assert.rejects(denied.authorize("network.fetch", target));
+
+    const dismissed = new PermissionService(data.path, async () => {
+      throw new Error("Dialog dismissed.");
+    });
+    await assert.rejects(dismissed.authorize("network.fetch", target));
+
+    const stale = new PermissionService(data.path, choose("always"));
+    let currentChecks = 0;
+    await assert.rejects(stale.authorize("network.fetch", target, undefined, () => {
+      currentChecks += 1;
+      return currentChecks === 1;
+    }));
+    assert.deepEqual(await stale.list(), []);
+
+    const saved = JSON.parse(await readFile(
+      path.join(data.path, "permissions", "permissions.json"),
+      "utf8"
+    )) as { audit: Array<{ event: string; decision?: string }> };
+    assert.ok(saved.audit.some((record) => record.event === "decision" && record.decision === "deny"));
+    assert.ok(saved.audit.some((record) => record.event === "stale"));
+  } finally {
+    await data.cleanup();
+  }
+});
+
+test("audit history keeps a bounded number of local records", async () => {
+  const data = await makeUserData();
+  try {
+    const directory = path.join(data.path, "permissions");
+    await mkdir(directory);
+    const firstRecord = Date.UTC(2024, 0, 1);
+    const audit = Array.from({ length: 1000 }, (_, index) => ({
+      at: new Date(firstRecord + index * 1000).toISOString(),
+      event: "request",
+      capability: "network.fetch",
+      target
+    }));
+    await writeFile(path.join(directory, "permissions.json"), JSON.stringify({
+      schemaVersion: 1,
+      grants: [],
+      audit
+    }));
+
+    await new PermissionService(data.path, choose("deny")).recordOutcome(
+      "network.fetch",
+      target,
+      "succeeded"
+    );
+    const saved = JSON.parse(await readFile(
+      path.join(directory, "permissions.json"),
+      "utf8"
+    )) as { audit: Array<{ at: string; event: string }> };
+    assert.equal(saved.audit.length, 1000);
+    assert.equal(saved.audit[0]?.at, new Date(firstRecord + 1000).toISOString());
+    assert.equal(saved.audit.at(-1)?.event, "outcome");
+  } finally {
+    await data.cleanup();
+  }
+});
+
+test("a workspace change during grant preparation prevents the saved grant", async () => {
+  const data = await makeUserData();
+  try {
+    let current = true;
+    let approved = false;
+    let commits = 0;
+    const service = new PermissionService(data.path, async () => {
+      approved = true;
+      return "always";
+    }, {
+      fileSystem: {
+        readFile: (async (...args: Parameters<typeof readFile>) => {
+          const contents = await readFile(...args);
+          if (approved && String(args[0]).endsWith(".tmp")) current = false;
+          return contents;
+        }) as typeof readFile,
+        renameSync: () => { commits++; }
+      }
+    });
+    await assert.rejects(service.authorize("network.fetch", target, undefined, () => current),
+      /could not be saved/);
+    assert.equal(commits, 0);
+    assert.deepEqual(await service.list(), []);
+    assert.deepEqual(await new PermissionService(data.path, choose("deny")).list(), []);
+  } finally {
+    await data.cleanup();
+  }
+});
+
+test("a failed guarded grant commit provides no saved authority", async () => {
+  const data = await makeUserData();
+  try {
+    const service = new PermissionService(data.path, choose("always"), {
+      fileSystem: {
+        renameSync: () => { throw new Error("Injected final commit failure."); }
+      }
+    });
+    await assert.rejects(service.authorize("network.fetch", target, undefined, () => true),
+      /could not be saved/);
+    assert.deepEqual(await service.list(), []);
+    assert.deepEqual(await new PermissionService(data.path, choose("deny")).list(), []);
+    assert.deepEqual(
+      (await readdir(path.join(data.path, "permissions"))).filter((name) => name.endsWith(".tmp")),
+      []
+    );
+  } finally {
+    await data.cleanup();
+  }
+});
+
+test("corrupt storage, evaluator errors, and failed saves fail closed", async () => {
+  const data = await makeUserData();
+  try {
+    let prompts = 0;
+    const badPolicy = new PermissionService(data.path, async () => {
+      prompts += 1;
+      return "always";
+    }, {
+      policyEvaluator: { evaluate: () => null }
+    });
+    await assert.rejects(badPolicy.authorize("network.fetch", target));
+    assert.equal(prompts, 0);
+
+    const documentPath = path.join(data.path, "permissions", "permissions.json");
+    const original = await readFile(documentPath);
+    await writeFile(documentPath, '{"schemaVersion":1,"grants":[]}');
+    await assert.rejects(
+      new PermissionService(data.path, async () => {
+        prompts += 1;
+        return "always";
+      }).authorize("network.fetch", target)
+    );
+    assert.equal(prompts, 0);
+    assert.deepEqual(await readFile(documentPath), Buffer.from('{"schemaVersion":1,"grants":[]}'));
+
+    await writeFile(documentPath, original);
+    let failSave = false;
+    const failingSave = new PermissionService(data.path, async () => {
+      failSave = true;
+      return "always";
+    }, {
+      fileSystem: {
+        rename: async (source, destination) => {
+          if (failSave) throw new Error("Injected save failure.");
+          await rename(source, destination);
+        }
+      }
+    });
+    await assert.rejects(failingSave.authorize("external.open", target));
+    assert.equal((await failingSave.list()).length, 0);
+    assert.deepEqual(
+      (await readdir(path.join(data.path, "permissions"))).filter((name) => name.endsWith(".tmp")),
+      []
+    );
+  } finally {
+    await data.cleanup();
+  }
+});
+
+test("audit records are local, bounded, and contain sanitized operation data", async () => {
+  const data = await makeUserData();
+  try {
+    const workspace = path.join(data.path, "private-workspace");
+    const service = new PermissionService(data.path, choose("always"));
+    await service.authorize("network.fetch", target, workspace);
+    await service.recordOutcome("network.fetch", target, "succeeded");
+    await service.recordOutcome("clipboard.write", "review-script", "failed");
+
+    await assert.rejects(
+      service.authorize("network.fetch", "https://example.test/?token=private")
+    );
+
+    const contents = await readFile(path.join(data.path, "permissions", "permissions.json"), "utf8");
+    assert.doesNotMatch(contents, /private-workspace|token=private/);
+    const document = JSON.parse(contents) as {
+      audit: Array<{ event: string; target: string; outcome?: string }>;
+    };
+    assert.equal(document.audit.filter((record) => record.event === "outcome").length, 2);
+    assert.ok(document.audit.some((record) =>
+      record.event === "outcome" && record.target === "https://example.test" &&
+      record.outcome === "succeeded"
+    ));
+  } finally {
+    await data.cleanup();
+  }
+});

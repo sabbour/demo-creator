@@ -6,6 +6,12 @@ import { CopilotService } from "./copilot.js";
 import { z } from "zod";
 import { ResourceService } from "./resource-service.js";
 import { LinkMetadataService } from "./link-metadata.js";
+import { SafeLinkFetcher } from "./safe-link-fetch.js";
+import { PermissionService } from "./permissions.js";
+import type { PermissionCapability } from "../shared/permissions.js";
+import { permissionChannels } from "../shared/permissions-ipc.js";
+import { sandboxStatusChannels } from "../shared/sandbox-status.js";
+import { getSandboxStatus, onSandboxStatus } from "./sandbox-status.js";
 import { ResourcePreviewService } from "./resource-preview.js";
 import { ImageAnnotationService } from "./image-annotations.js";
 import { registerResourcePreviewIpc } from "./resource-preview-ipc.js";
@@ -160,6 +166,47 @@ if (!hasSingleInstanceLock) {
   app.quit();
 }
 const projectStore = new ProjectStore();
+let permissionGeneration = 0;
+const permissions = new PermissionService(app.getPath("userData"), async (request) => {
+  const window = mainWindow;
+  if (!window || window.isDestroyed()) throw new Error("The app window is not available.");
+  const choices = ["deny", "once", "session", "workspace", "always"] as const;
+  const buttons = ["Deny", "Allow once", "Allow for this session",
+    ...(request.workspace ? ["Allow for this workspace"] : []), "Always allow"];
+  const available = request.workspace ? choices : choices.filter((choice) => choice !== "workspace");
+  const result = await dialog.showMessageBox(window, {
+    type: "question", title: "Permission required",
+    message: request.capability === "network.fetch" ? "Fetch public link metadata?"
+      : request.capability === "external.open" ? "Open a link in your browser?" : "Copy the review script?",
+    detail: `Target: ${request.target}\nThis permission does not approve model requests or remove safety checks.`,
+    buttons, defaultId: 0, cancelId: 0, noLink: true
+  });
+  return available[result.response] ?? "deny";
+});
+function permissionContext(): { workspace?: string; stillCurrent: () => boolean } {
+  const generation = permissionGeneration;
+  const window = mainWindow;
+  let workspace: string | undefined;
+  try { workspace = projectStore.getOpenProjectContext().filePath; } catch { /* No project is open. */ }
+  return { ...(workspace ? { workspace } : {}), stillCurrent: () =>
+    generation === permissionGeneration && window === mainWindow && !!window &&
+    !window.isDestroyed() && !window.webContents.isDestroyed() && !closing };
+}
+async function authorizePermission(capability: PermissionCapability, target: string, signal?: AbortSignal): Promise<void> {
+  const context = permissionContext();
+  await permissions.authorize(capability, target, context.workspace,
+    () => context.stillCurrent() && !signal?.aborted);
+}
+async function openPermittedExternal(url: string): Promise<void> {
+  const target = new URL(url).origin;
+  await authorizePermission("external.open", target);
+  try { await shell.openExternal(url); }
+  catch (error) {
+    await permissions.recordOutcome("external.open", target, "failed");
+    throw error;
+  }
+  await permissions.recordOutcome("external.open", target, "succeeded");
+}
 let recentProjects = new RecentProjectsStore(
   app.getPath("userData"),
   electronSmoke
@@ -208,7 +255,9 @@ const copilot = new CopilotService(
   app.isPackaged ? process.resourcesPath : undefined
 );
 const resources = new ResourceService(projectStore, projectSettingsStore, copilot,
-  electronSmoke ? undefined : new LinkMetadataService());
+  electronSmoke ? undefined : new LinkMetadataService(new SafeLinkFetcher(
+    undefined, undefined, (origin, signal) => authorizePermission("network.fetch", origin, signal),
+    (origin, outcome) => permissions.recordOutcome("network.fetch", origin, outcome))));
 const videoTools = new VideoToolsStore(app.getPath("userData"));
 const annotations = new ImageAnnotationService(projectStore);
 registerResourcePreviewIpc(
@@ -226,7 +275,7 @@ registerVideoToolsIpc(
       properties: ["openFile"], filters: [{ name: "FFmpeg executable", extensions: ["exe"] }] });
     return result.canceled ? null : result.filePaths[0] ?? null;
   },
-  async (url) => { await shell.openExternal(url); }
+  openPermittedExternal
 );
 const chat = new ChatService(projectStore, copilot, () => resources.isBusy, (event) => {
   if (mainWindow && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send(chatStreamChannel, event);
@@ -351,6 +400,7 @@ copilot.setSdkCanvasListeners({
 });
 
 projectStore.onDidChange((change) => {
+  permissionGeneration += 1;
   if (mainWindow && !mainWindow.isDestroyed()) {
     projectReferenceOwners.associate(
       mainWindow as ReferenceBrowserWindow,
@@ -380,7 +430,26 @@ registerProjectAutosaveIpc(ipcMain, autosave, requireTrustedAppWindow, (state) =
     mainWindow.webContents.send(autosaveIpcChannels.changed, state);
   }
 });
-registerReviewScriptClipboardHandler(ipcMain, requireTrustedAppWindow, clipboard);
+registerReviewScriptClipboardHandler(ipcMain, requireTrustedAppWindow, clipboard,
+  () => authorizePermission("clipboard.write", "review-script"),
+  (outcome) => permissions.recordOutcome("clipboard.write", "review-script", outcome));
+ipcMain.handle(permissionChannels.list, (event) => {
+  requireTrustedAppWindow(event);
+  return permissions.list();
+});
+ipcMain.handle(sandboxStatusChannels.get, (event) => {
+  requireTrustedAppWindow(event);
+  return getSandboxStatus();
+});
+onSandboxStatus((status) => {
+  if (mainWindow && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(sandboxStatusChannels.changed, status);
+  }
+});
+ipcMain.handle(permissionChannels.revoke, async (event, id: unknown) => {
+  requireTrustedAppWindow(event);
+  await permissions.revoke(z.string().uuid().parse(id));
+});
 
 async function beforeGuardedProjectWrite(): Promise<void> {
   await autosave.flush();
@@ -579,7 +648,10 @@ function createWindow(): void {
     void localVoiceService.cancelOwner(voiceOwner);
   });
   window.webContents.on("did-start-navigation", (_event, _url, _isInPlace, isMainFrame) => {
-    if (isMainFrame) projectReferenceOwners.invalidate(window as ReferenceBrowserWindow);
+    if (isMainFrame) {
+      permissionGeneration += 1;
+      projectReferenceOwners.invalidate(window as ReferenceBrowserWindow);
+    }
   });
   window.webContents.on("did-finish-load", () => {
     if (projectStore.hasOpenProject()) {
@@ -587,6 +659,7 @@ function createWindow(): void {
     }
   });
   window.webContents.on("render-process-gone", () => {
+    permissionGeneration += 1;
     void localVoiceService.cancelOwner(voiceOwner);
   });
   window.once("ready-to-show", () => {
@@ -603,6 +676,7 @@ function createWindow(): void {
   window.on("unmaximize", () => publishWindowState(window));
   window.on("restore", () => publishWindowState(window));
   window.on("close", (event) => {
+    permissionGeneration += 1;
     void localVoiceService.cancelOwner(voiceOwner);
     if (
       allowCloseOnce ||
@@ -1071,12 +1145,15 @@ ipcMain.handle("reference:preview", async (_event, referenceId: unknown) => {
   return projectStore.preview(requiredString(referenceId, "Reference ID"));
 });
 
-ipcMain.handle("reference:open", async (_event, referenceId: unknown) => {
+ipcMain.handle("reference:open", async (event, referenceId: unknown) => {
+  requireTrustedAppWindow(event);
+  const context = permissionContext();
   const url = await projectStore.openReference(requiredString(referenceId, "Reference ID"));
-  await shell.openExternal(url);
+  if (!context.stillCurrent()) throw new Error("The project changed. Open the link again.");
+  await openPermittedExternal(url);
 });
 
-registerExternalLinks(ipcMain, requireTrustedAppWindow, (url) => shell.openExternal(url));
+registerExternalLinks(ipcMain, requireTrustedAppWindow, openPermittedExternal);
 
 ipcMain.handle("copilot:check", async (event) => {
   requireTrustedAppWindow(event);

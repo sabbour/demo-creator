@@ -29,5 +29,21 @@ the notices supplied with other application dependencies or assets.
 
 ## MXC process isolation
 
-The process-isolation runner uses `@microsoft/mxc-sdk` version 1.0.1 under
-the MIT license.
+The Windows process-isolation integration uses `@microsoft/mxc-sdk` version
+1.0.1 under the MIT license. The package and its dependencies are installed
+with the application. Their license files remain with those packages.
+
+## Local permission policy
+
+The local permission evaluator uses `@open-policy-agent/opa-wasm` version
+1.10.0 under the Apache License 2.0. The bundled evaluator's license is copied
+to `dist/licenses/opa-wasm-LICENSE`.
+
+The compiled permission policy includes the OPA WebAssembly runtime, built
+with Open Policy Agent version 1.22.2, also under the Apache License 2.0.
+The application does not need an OPA executable or a hosted policy service
+to evaluate permissions.
+
+- Evaluator source: <https://github.com/open-policy-agent/npm-opa-wasm>
+- OPA source and license: <https://github.com/open-policy-agent/opa>
+- Policy source: `policy/permissions.rego`

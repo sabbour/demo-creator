@@ -27,3 +27,28 @@ test("external Markdown links require a trusted caller and explicit credential-f
   await assert.rejects(() => handler(event, "https://example.test"), /Untrusted/);
   assert.equal(opened.length, 2);
 });
+
+test("external links validate before permission and never open after denial or owner change", async () => {
+  let handler!: (event: IpcMainInvokeEvent, url: unknown) => Promise<void>;
+  let trusted = true;
+  let deny = true;
+  const targets: string[] = [];
+  const opened: string[] = [];
+  registerExternalLinks({
+    handle: (_channel: string, callback: unknown) => { handler = callback as typeof handler; }
+  } as Pick<IpcMain, "handle">, () => {
+    if (!trusted) throw new Error("Untrusted window.");
+  }, async (url) => { opened.push(url); }, async (origin) => {
+    targets.push(origin);
+    if (deny) throw new Error("Permission denied.");
+    trusted = false;
+  });
+  const event = {} as IpcMainInvokeEvent;
+  await assert.rejects(() => handler(event, "file:///C:/private"));
+  assert.deepEqual(targets, []);
+  await assert.rejects(() => handler(event, "https://example.test/a?token=private"), /Permission denied/);
+  assert.deepEqual(targets, ["https://example.test"]);
+  deny = false;
+  await assert.rejects(() => handler(event, "https://example.test"), /Untrusted/);
+  assert.deepEqual(opened, []);
+});
