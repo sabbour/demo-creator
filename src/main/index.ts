@@ -9,6 +9,12 @@ import { LinkMetadataService } from "./link-metadata.js";
 import { ResourcePreviewService } from "./resource-preview.js";
 import { ImageAnnotationService } from "./image-annotations.js";
 import { registerResourcePreviewIpc } from "./resource-preview-ipc.js";
+import {
+  ReferenceBrowserController,
+  type ReferenceBrowserWindow
+} from "./reference-browser.js";
+import { registerReferenceBrowserIpc } from "./reference-browser-ipc.js";
+import { ProjectReferenceOwnerResolverV3 } from "./project-reference-owner.js";
 import { configureAuthorVideoTools } from "./video-context.js";
 import { VideoToolsStore } from "./video-tools-store.js";
 import { registerVideoToolsIpc } from "./video-tools-ipc.js";
@@ -255,6 +261,26 @@ const chatMetadata = new ChatMetadataStore(app.getPath("userData"), async (sourc
 });
 const welcomeChatStore = new WelcomeChatStore(app.getPath("userData"));
 let mainWindow: BrowserWindow | null = null;
+const projectReferenceOwners = new ProjectReferenceOwnerResolverV3(projectStore);
+const referenceBrowser = new ReferenceBrowserController({
+  tempDirectory: app.getPath("temp"),
+  fixtures: new Map([[
+    "synthetic-reference",
+    "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\"><main>Local reference fixture</main>"
+  ]]),
+  projectOwnerResolver: projectReferenceOwners,
+  openProjectReference: (referenceId) => projectStore.openReference(referenceId),
+  prepareReviewedPageRequest: (input, owner) => chat.prepareReviewedPageRequest(input, owner),
+  assertReviewedPageReady: (requestId) => chat.assertReviewedPageReady(requestId),
+  sendReviewedPage: (envelope, fence) => chat.sendReviewedPage(envelope, fence),
+  cancelReviewedPageRequest: (requestId) => chat.cancelReviewedPageRequest(requestId),
+  getScaleFactor: (window) => screen.getDisplayMatching(window.getBounds()).scaleFactor
+});
+registerReferenceBrowserIpc({
+  ipcMain,
+  controller: referenceBrowser,
+  requireTrustedWindow: requireTrustedAppWindow
+});
 const voiceOwnerIds = new WeakMap<BrowserWindow, string>();
 function voiceOwnerForWindow(window: BrowserWindow): string {
   let owner = voiceOwnerIds.get(window);
@@ -325,6 +351,12 @@ copilot.setSdkCanvasListeners({
 });
 
 projectStore.onDidChange((change) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    projectReferenceOwners.associate(
+      mainWindow as ReferenceBrowserWindow,
+      change.kind === "closed" ? null : change.context
+    );
+  }
   if (change.kind === "saved" || change.kind === "opened" || change.kind === "closed") {
     if (mainWindow && !mainWindow.isDestroyed()) {
       void localVoiceService.cancelOwner(voiceOwnerForWindow(mainWindow));
@@ -533,11 +565,25 @@ function createWindow(): void {
     sdkCanvasNavigationBroker.cancelWindow(mainWindow.webContents);
   }
   mainWindow = window;
+  if (projectStore.hasOpenProject()) {
+    projectReferenceOwners.associate(window as ReferenceBrowserWindow, projectStore.getOpenProjectContext());
+  } else {
+    projectReferenceOwners.associate(window as ReferenceBrowserWindow, null);
+  }
   const voiceOwner = voiceOwnerForWindow(window);
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", (event) => {
     event.preventDefault();
+    projectReferenceOwners.invalidate(window as ReferenceBrowserWindow);
     void localVoiceService.cancelOwner(voiceOwner);
+  });
+  window.webContents.on("did-start-navigation", (_event, _url, _isInPlace, isMainFrame) => {
+    if (isMainFrame) projectReferenceOwners.invalidate(window as ReferenceBrowserWindow);
+  });
+  window.webContents.on("did-finish-load", () => {
+    if (projectStore.hasOpenProject()) {
+      projectReferenceOwners.associate(window as ReferenceBrowserWindow, projectStore.getOpenProjectContext());
+    }
   });
   window.webContents.on("render-process-gone", () => {
     void localVoiceService.cancelOwner(voiceOwner);
@@ -563,6 +609,7 @@ function createWindow(): void {
       window.webContents.isLoadingMainFrame()
     ) {
       allowCloseOnce = false;
+      projectReferenceOwners.invalidate(window as ReferenceBrowserWindow);
       return;
     }
     event.preventDefault();
@@ -572,6 +619,7 @@ function createWindow(): void {
     }
   });
   window.on("closed", () => {
+    projectReferenceOwners.invalidate(window as ReferenceBrowserWindow);
     void localVoiceService.releaseOwner(voiceOwner).then((released) => {
       if (!released) {
         console.error("Local voice cleanup was not confirmed after the window closed.");
@@ -1205,6 +1253,9 @@ if (hasSingleInstanceLock) {
     void flushForClose(null).then(async (canClose) => {
       if (!canClose) { quitRequested = false; return; }
       closing = true;
+      await referenceBrowser.dispose().catch((error: unknown) =>
+        console.error("Reference browser cleanup failed during shutdown:", error)
+      );
       await copilot.stop().catch((error: unknown) => console.error("Copilot cleanup failed during shutdown:", error));
       app.quit();
     }).catch((error: unknown) => console.error("Could not flush the project during shutdown:", error))

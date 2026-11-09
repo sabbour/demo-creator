@@ -119,6 +119,31 @@ export interface ChatBatchPromptPayload {
   references?: ChatReferenceContext[];
 }
 
+export interface ReviewedPageChatContextV3 {
+  payloadSha256: string;
+  provenance: {
+    source: { origin: string; path: string };
+    capturedAt: string;
+    viewport: { widthCss: number; heightCss: number; dpr: number };
+    coverage: "viewport-only";
+    omissions: Array<"cross-origin-frame" | "form-value" | "canvas">;
+    contextLabel?: string | undefined;
+  };
+  text?: string | undefined;
+  png?: {
+    mimeType: "image/png";
+    sha256: string;
+    byteLength: number;
+    pixelWidth: number;
+    pixelHeight: number;
+    attachmentIndex: number;
+  } | undefined;
+}
+
+export interface ReviewedPageChatBatchPromptPayload extends ChatBatchPromptPayload {
+  reviewedPage: ReviewedPageChatContextV3;
+}
+
 export interface ChatBatchRequestTarget {
   editionId: string;
   editionName: string;
@@ -184,7 +209,7 @@ const referenceRepresentationSchema = z.discriminatedUnion("type", [
   }).strict()
 ]);
 
-const chatBatchPromptSchema = z.object({
+const chatBatchPromptShape = {
   message: z.string().min(1).max(12000),
   editions: z.array(z.object({
     editionId: nonBlank,
@@ -193,14 +218,65 @@ const chatBatchPromptSchema = z.object({
   references: z.array(z.object({
     referenceId: nonBlank,
     representation: referenceRepresentationSchema
-  }).strict()).min(1).optional()
-}).strict().refine(
+  }).strict()).optional()
+};
+
+const hasBatchContext = (value: { editions: unknown[]; references?: unknown[] | undefined }) =>
+  value.editions.length > 1 || Boolean(value.references?.length);
+
+const chatBatchPromptBaseSchema = z.object(chatBatchPromptShape).strict();
+const chatBatchPromptSchema = chatBatchPromptBaseSchema.refine(
   ({ editions, references }) => editions.length > 1 || Boolean(references?.length),
   "A one-edition batch requires at least one selected Reference."
 );
 
+const reviewedPageChatContextSchema = z.object({
+  payloadSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  provenance: z.object({
+    source: z.object({
+      origin: z.string().url().refine((value) => new URL(value).protocol === "https:"),
+      path: z.string().min(1)
+    }).strict(),
+    capturedAt: z.string().datetime({ offset: true }),
+    viewport: z.object({
+      widthCss: z.number().finite().positive(),
+      heightCss: z.number().finite().positive(),
+      dpr: z.number().finite().positive()
+    }).strict(),
+    coverage: z.literal("viewport-only"),
+    omissions: z.array(z.enum(["cross-origin-frame", "form-value", "canvas"])),
+    contextLabel: z.string().optional()
+  }).strict(),
+  text: z.string().optional(),
+  png: z.object({
+    mimeType: z.literal("image/png"),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    byteLength: z.number().int().positive(),
+    pixelWidth: z.number().int().positive(),
+    pixelHeight: z.number().int().positive(),
+    attachmentIndex: z.number().int().nonnegative()
+  }).strict().optional()
+}).strict().refine(
+  (value) => value.text !== undefined || value.png !== undefined,
+  "A reviewed page must include text or an image."
+);
+
+const reviewedPageChatBatchPromptSchema = z.object({
+  ...chatBatchPromptShape,
+  reviewedPage: reviewedPageChatContextSchema
+}).strict();
+
 export function validateChatBatchPrompt(value: unknown): ChatBatchPromptPayload {
-  const parsed = chatBatchPromptSchema.parse(value);
+  return normalizeChatBatchPrompt(chatBatchPromptSchema.parse(value));
+}
+
+export function validateReviewedPagePreparationPrompt(value: unknown): ChatBatchPromptPayload {
+  return normalizeChatBatchPrompt(chatBatchPromptBaseSchema.parse(value));
+}
+
+function normalizeChatBatchPrompt(
+  parsed: z.infer<typeof chatBatchPromptBaseSchema>
+): ChatBatchPromptPayload {
   if (!parsed.message.trim()) {
     throw new Error("Enter a chat message of 1 to 12,000 characters.");
   }
@@ -223,6 +299,30 @@ export function validateChatBatchPrompt(value: unknown): ChatBatchPromptPayload 
     message: parsed.message,
     editions,
     ...(parsed.references ? { references: parsed.references } : {})
+  };
+}
+
+export function validateReviewedPageChatBatchPrompt(
+  value: unknown
+): ReviewedPageChatBatchPromptPayload {
+  const parsed = reviewedPageChatBatchPromptSchema.parse(value);
+  return {
+    ...normalizeChatBatchPrompt(parsed),
+    reviewedPage: {
+      payloadSha256: parsed.reviewedPage.payloadSha256,
+      provenance: {
+        source: { ...parsed.reviewedPage.provenance.source },
+        capturedAt: parsed.reviewedPage.provenance.capturedAt,
+        viewport: { ...parsed.reviewedPage.provenance.viewport },
+        coverage: parsed.reviewedPage.provenance.coverage,
+        omissions: [...parsed.reviewedPage.provenance.omissions],
+        ...(parsed.reviewedPage.provenance.contextLabel !== undefined
+          ? { contextLabel: parsed.reviewedPage.provenance.contextLabel } : {})
+      },
+      ...(parsed.reviewedPage.text !== undefined ? { text: parsed.reviewedPage.text } : {}),
+      ...(parsed.reviewedPage.png !== undefined
+        ? { png: { ...parsed.reviewedPage.png } } : {})
+    }
   };
 }
 

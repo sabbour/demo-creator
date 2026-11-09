@@ -22,6 +22,7 @@ import type {
   SdkSessionEventFact
 } from "./sdk-canvas.js";
 import type { AuthenticatedReferenceReadResult, ImageAnnotationBinding, ResourcePreview } from "./reference-preview.js";
+import type { ReferenceBrowserApi } from "./reference-browser.js";
 import type { ImageAnnotationMark, ImageAnnotationSnapshot, StagedImageAnnotations } from "./image-annotations.js";
 import type { VoiceDictationApi, VoiceSetupStatus } from "./voice.js";
 import type {
@@ -163,6 +164,7 @@ export interface WindowState {
 }
 
 export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, VoiceDictationApi {
+  referenceBrowser: ReferenceBrowserApi;
   getLocalVoiceSetupStatus(): Promise<VoiceSetupStatus>;
   copyReviewScript(payload: ReviewScriptPayload): Promise<ReviewScriptClipboardResult>;
   getResourcePreview(referenceId: string, expectedVersion: string): Promise<ResourcePreview>;

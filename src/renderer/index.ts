@@ -1,4 +1,8 @@
 import { resetReviewState } from "../shared/drafts.js";
+import { visibleBrowserBounds } from "./reference-browser-layout.js";
+import { ReferenceBrowserCleanup } from "./reference-browser-cleanup.js";
+import { ReferenceBrowserDialogs } from "./reference-browser-dialogs.js";
+import { navigationNotice } from "./reference-browser-navigation.js";
 import { videoToolsSettings } from "./video-tools-settings.js";
 import { BrowserVoiceCaptureProvider } from "./voice-capture.js";
 import {
@@ -50,6 +54,13 @@ import {
 } from "./fluent.js";
 import type { A2UIChatAction } from "../shared/a2ui.js";
 import type { ResourceBatch, ResourceRequestDetails, ResourceTransfer } from "../shared/resources.js";
+import type {
+  ReferenceBrowserStateV3,
+  ReferencePageEvidenceV3,
+  PageReviewPreviewV3,
+  ReferenceSiteConnectionV3,
+  FrozenPageRequestV3
+} from "../shared/reference-browser.js";
 import type { ImageAnnotationBinding, ResourcePreview } from "../shared/reference-preview.js";
 import { applyResourceMetadata, supportsNativeDocx } from "../shared/resources.js";
 import {
@@ -162,6 +173,7 @@ root.innerHTML = `
             <span id="save-state" class="save-state"></span>
             <button id="retry-project-save" class="button button-quiet" type="button" hidden>Retry</button>
             <span id="notice" class="notice" role="status" aria-live="polite"></span>
+            <button id="retry-browser-cleanup" class="button button-quiet" type="button" hidden>Retry browser cleanup</button>
           </div>
           <div class="workspace-command-actions" role="group" aria-label="Workspace controls">
             <button id="open-project-button" class="button" type="button" aria-label="Open project" title="Open project">Open</button>
@@ -615,8 +627,139 @@ let activeProjectFilePath: string | null = null;
 let activeProjectLayoutVersion: 1 | 2 | undefined;
 let savedFingerprint = "";
 let version = "";
+let m1dReferenceBrowserState: ReferenceBrowserStateV3 | null = null;
+const m1dBrowserCleanup = new ReferenceBrowserCleanup();
+const m1dOpeningClosePending = new Set<string>();
+let m1dBrowserCleanupRestoring = true;
+let m1dBrowserCleanupRestoreError = false;
+let m1dBrowserOpening: Promise<void> | null = null;
+let m1dReferenceOwnerVersion: string | null = null;
+let m1dReferenceId: string | null = null;
+let m1dAddressValue = "";
+let m1dPageEvidence: ReferencePageEvidenceV3 | null = null;
+let m1dPageReview: PageReviewPreviewV3 | null = null;
+let m1dFrozenPageRequest: FrozenPageRequestV3 | null = null;
+let m1dReviewImageUrl: { payloadSha256: string; url: string } | null = null;
+let m1dPageRepresentation: "text" | "viewport" | "text-and-viewport" = "text-and-viewport";
+let m1dReviewTextSelected = true;
+let m1dReviewImageSelected = true;
+let m1dTextRangesValue = "";
+let m1dReviewImageRedactionValue = "";
+let m1dBrowserNotice = "";
+let m1dBrowserOperationPending = false;
+let m1dLayoutSequence = 0;
 let view: View = { kind: "project" };
 const unavailableProjects = new Set<string>();
+
+const m1dDialogs = new ReferenceBrowserDialogs<{
+  browserId: string; ownerGeneration: number; overlayEpoch: number;
+}>({
+  waitForOpening: async () => { await m1dBrowserOpening; },
+  hide: async () => {
+    if (m1dBrowserCleanup.size || m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError) {
+      throw new Error("Finish browser cleanup before opening a dialog.");
+    }
+    const state = m1dReferenceBrowserState;
+    if (!state || state.kind !== "ready" || state.overlayHidden) return null;
+    const hidden = await window.demoCreator.referenceBrowser.hideForOverlay(
+      state.browserId, state.overlayEpoch
+    );
+    const current = m1dReferenceBrowserState;
+    if (hidden.kind !== "ready" || !hidden.overlayHidden ||
+        hidden.browserId !== state.browserId || hidden.ownerGeneration !== state.ownerGeneration ||
+        hidden.overlayEpoch <= state.overlayEpoch || !current || current.kind !== "ready" ||
+        current.browserId !== state.browserId || current.ownerGeneration !== state.ownerGeneration ||
+        current.overlayEpoch > hidden.overlayEpoch) {
+      throw new Error("The browser could not be hidden for the dialog.");
+    }
+    m1dReferenceBrowserState = {
+      ...current, visible: false, overlayHidden: true, overlayEpoch: hidden.overlayEpoch
+    };
+    return {
+      browserId: state.browserId,
+      ownerGeneration: state.ownerGeneration,
+      overlayEpoch: hidden.overlayEpoch
+    };
+  },
+  release: async (held) => {
+    const state = m1dReferenceBrowserState;
+    if (!state || state.kind !== "ready" || state.browserId !== held.browserId ||
+        state.ownerGeneration !== held.ownerGeneration) return;
+    const released = await window.demoCreator.referenceBrowser.releaseOverlay(
+      held.browserId, held.overlayEpoch
+    );
+    const current = m1dReferenceBrowserState;
+    if (released.kind !== "ready" || released.overlayHidden ||
+        released.browserId !== held.browserId || released.ownerGeneration !== held.ownerGeneration ||
+        released.overlayEpoch <= held.overlayEpoch) {
+      throw new Error("The browser could not be restored after the dialog.");
+    }
+    if (!current || current.kind !== "ready" || current.browserId !== held.browserId ||
+        current.ownerGeneration !== held.ownerGeneration || current.overlayEpoch > released.overlayEpoch) return;
+    m1dReferenceBrowserState = {
+      ...current, overlayHidden: false, overlayEpoch: released.overlayEpoch
+    };
+    await layoutM1dReferenceBrowser();
+  },
+  onError: (error) => {
+    setNotice(error instanceof Error ? error.message : "The browser dialog is unavailable.", true);
+  }
+});
+for (const dialog of [
+  settingsDialog, newProjectDialog, projectDeleteDialog, defaultEditionDeleteDialog,
+  migrationCompleteDialog, previewDialog
+]) m1dDialogs.guard(dialog);
+
+window.demoCreator.referenceBrowser.onStateChangedV3((state) => {
+  const previous = m1dReferenceBrowserState;
+  if (!previous || state.browserId !== previous.browserId ||
+      state.ownerGeneration !== previous.ownerGeneration ||
+      state.navigationGeneration < previous.navigationGeneration ||
+      state.pageRevision < previous.pageRevision ||
+      state.controlEpoch < previous.controlEpoch ||
+      state.overlayEpoch < previous.overlayEpoch) {
+    return;
+  }
+  const pageChanged = state.navigationGeneration !== previous.navigationGeneration ||
+    state.pageRevision !== previous.pageRevision ||
+    state.connection?.connectionRevision !== previous.connection?.connectionRevision;
+  const popupChanged = state.popupStatus !== previous.popupStatus ||
+    state.popupGeneration !== previous.popupGeneration;
+  m1dReferenceBrowserState = state;
+  if (state.kind === "stopped" || pageChanged ||
+      (popupChanged && state.popupStatus && state.popupStatus !== "none")) {
+    clearM1dPageData();
+  }
+  if (state.kind === "stopped") {
+    m1dBrowserCleanup.remember(state.browserId);
+    updateM1dCleanupButton();
+    m1dBrowserNotice = "The reference browser stopped. Open it again to continue.";
+  } else if (state.navigationStatus !== previous.navigationStatus ||
+      state.navigationGeneration !== previous.navigationGeneration) {
+    m1dBrowserNotice = navigationNotice(state) ?? m1dBrowserNotice;
+  }
+  if (state.popupNotice === "limit") {
+    m1dBrowserNotice = "Only one sign-in window can be open at a time.";
+  } else if (state.popupNotice === "failed") {
+    m1dBrowserNotice = "The sign-in window could not open or load. Try again.";
+  }
+  if (state.kind === "stopped" || pageChanged || popupChanged) render();
+  else updateM1dReferenceBrowserPanel();
+});
+window.demoCreator.referenceBrowser.onPageEvidenceStateChanged((event) => {
+  if (event.requestId !== m1dPageEvidence?.requestId) return;
+  if (event.state === "stale" || event.state === "cancelled") {
+    clearM1dPageData();
+    m1dBrowserNotice = "The page changed. Read and review it again.";
+  } else if (m1dPageReview && event.reviewId === m1dPageReview.reviewId && !event.maySend) {
+    m1dPageReview = { ...m1dPageReview, maySend: false };
+    if (event.state === "failed") m1dBrowserNotice = "The reviewed-page request failed. Review it again before sending.";
+  }
+  render();
+});
+window.addEventListener("resize", () => { void layoutM1dReferenceBrowser(); });
+content.addEventListener("scroll", () => { void layoutM1dReferenceBrowser(); });
+new ResizeObserver(() => { void layoutM1dReferenceBrowser(); }).observe(content);
 let chatFailure: { messageId: string; requestId: string; retry(): Promise<void> } | null = null;
 let chatStream: { requestId: string; sequence: number; text: string; terminal: boolean; incomplete: boolean } | null = null;
 let visibleChatMentionOptions: FluentMentionOption[] = [];
@@ -1431,6 +1574,12 @@ function applySnapshot(
   const projectPathChanged = projectFilePath !== undefined &&
     (!activeProjectFilePath ||
       projectPathIdentity(projectFilePath) !== projectPathIdentity(activeProjectFilePath));
+  if ((projectChanged || projectPathChanged) && m1dReferenceBrowserState) {
+    m1dBrowserCleanup.remember(m1dReferenceBrowserState.browserId);
+    m1dReferenceBrowserState = null;
+    clearM1dPageData();
+    updateM1dCleanupButton();
+  }
   if (snapshot.layoutVersion === 1 || snapshot.layoutVersion === 2) {
     activeProjectLayoutVersion = snapshot.layoutVersion;
   } else if (projectChanged || projectPathChanged || snapshot.layoutVersion !== undefined) {
@@ -1662,6 +1811,7 @@ function syncPanelLayout(): void {
   sidebar.querySelector<HTMLButtonElement>("#collapse-projects")
     ?.setAttribute("aria-expanded", String(!projectsPanelCollapsed));
   resizeChatComposer();
+  void layoutM1dReferenceBrowser();
 }
 
 function updateSplitterValue(
@@ -6634,6 +6784,12 @@ async function finishProjectDelete(plan: ProjectDeletePlan, projectFilePath: str
 }
 
 function clearDeletedProjectFromWorkspace(): void {
+  if (m1dReferenceBrowserState) {
+    m1dBrowserCleanup.remember(m1dReferenceBrowserState.browserId);
+    m1dReferenceBrowserState = null;
+    clearM1dPageData();
+    updateM1dCleanupButton();
+  }
   project = null;
   savedProject = null;
   activeProjectFilePath = null;
@@ -7424,8 +7580,781 @@ function renderReferences(): void {
     }
     page.append(list);
   }
+  if (m1dReferenceBrowserState) {
+    page.append(createM1dReferenceBrowserPanel());
+  }
   content.append(page);
 }
+
+async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
+  if (m1dBrowserOperationPending || m1dBrowserCleanup.size || m1dBrowserCleanupRestoring ||
+      m1dBrowserCleanupRestoreError || m1dReferenceBrowserState ||
+      m1dDialogs.busy) {
+    resourceNotice = "Close the browser and finish any pending cleanup before opening another.";
+    render();
+    return;
+  }
+  m1dBrowserOperationPending = true;
+  let finishOpening!: () => void;
+  m1dBrowserOpening = new Promise<void>((resolve) => { finishOpening = resolve; });
+  m1dBrowserNotice = "Opening the app browser…";
+  const projectPath = activeProjectFilePath;
+  const projectId = project?.id;
+  const projectVersion = version;
+  let openingBrowserId: string | null = null;
+  const retireOpening = async (browserId: string): Promise<void> => {
+    try {
+      m1dBrowserCleanup.complete(browserId, await window.demoCreator.referenceBrowser.close(browserId));
+      m1dOpeningClosePending.delete(browserId);
+    } catch {
+      m1dOpeningClosePending.add(browserId);
+    }
+    updateM1dCleanupButton();
+  };
+  try {
+    const owner = await window.demoCreator.referenceBrowser.projectOwner();
+    const state = await window.demoCreator.referenceBrowser.openProjectReference({
+      protocolVersion: 3,
+      referenceId,
+      expectedOwnerVersion: owner.projectVersion,
+      expectedOwnerGeneration: owner.ownerGeneration
+    });
+    openingBrowserId = state.browserId;
+    m1dBrowserCleanup.remember(state.browserId);
+    updateM1dCleanupButton();
+    if (state.kind === "cleanup-pending") {
+      if (project?.id === projectId && activeProjectFilePath === projectPath &&
+          version === projectVersion) {
+        resourceNotice = "The browser could not open. Browser cleanup is still pending.";
+        if (view.kind === "references") render();
+      }
+      return;
+    }
+    if (project?.id !== projectId || activeProjectFilePath !== projectPath ||
+        version !== projectVersion) {
+      await retireOpening(state.browserId);
+      return;
+    }
+    m1dReferenceBrowserState = state;
+    const current = await window.demoCreator.referenceBrowser.stateV3(state.browserId);
+    if (project?.id !== projectId || activeProjectFilePath !== projectPath ||
+        version !== projectVersion || m1dReferenceBrowserState?.kind !== "ready" ||
+        m1dReferenceBrowserState.browserId !== state.browserId ||
+        current.kind !== "ready" || current.ownerGeneration !== owner.ownerGeneration) {
+      if (m1dReferenceBrowserState?.browserId === state.browserId) {
+        m1dReferenceBrowserState = null;
+        clearM1dPageData();
+      }
+      await retireOpening(state.browserId);
+      return;
+    }
+    if (current.navigationGeneration >= m1dReferenceBrowserState.navigationGeneration &&
+        current.pageRevision >= m1dReferenceBrowserState.pageRevision) {
+      m1dReferenceBrowserState = current;
+    }
+    m1dBrowserCleanup.activate(state.browserId);
+    updateM1dCleanupButton();
+    m1dReferenceOwnerVersion = owner.projectVersion;
+    m1dReferenceId = referenceId;
+    m1dAddressValue = "";
+    clearM1dPageData();
+    m1dBrowserNotice = navigationNotice(m1dReferenceBrowserState) ??
+      "Browser opened. You can navigate to any website.";
+    render();
+    requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
+  } catch (error) {
+    if (openingBrowserId) await retireOpening(openingBrowserId);
+    if (openingBrowserId && m1dReferenceBrowserState?.browserId === openingBrowserId) {
+      m1dReferenceBrowserState = null;
+      clearM1dPageData();
+    }
+    if (project?.id === projectId && activeProjectFilePath === projectPath &&
+        version === projectVersion) {
+      m1dBrowserNotice = error instanceof Error ? error.message : String(error);
+      resourceNotice = m1dBrowserNotice;
+      if (view.kind === "references") render();
+    }
+  } finally {
+    m1dBrowserOperationPending = false;
+    finishOpening();
+    m1dBrowserOpening = null;
+    updateM1dCleanupButton();
+    updateM1dReferenceBrowserPanel();
+  }
+}
+
+function createM1dReferenceBrowserPanel(): HTMLElement {
+  const state = m1dReferenceBrowserState;
+  if (!state) return document.createElement("section");
+  const panel = document.createElement("section");
+  panel.className = "reference-browser-panel";
+  panel.setAttribute("aria-label", "App-owned reference browser");
+  panel.append(textElement("h2", "App browser"));
+  const status = textElement("p", "", "reference-browser-status");
+  status.id = "m1d-reference-browser-status";
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  panel.append(status);
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "reference-browser-toolbar";
+  const addressForm = document.createElement("form");
+  addressForm.className = "reference-browser-address";
+  const address = inputField(m1dAddressValue, (value) => { m1dAddressValue = value; }, {
+    placeholder: "https://example.com"
+  });
+  address.setAttribute("aria-label", "Website address");
+  addressForm.append(address, button("Go", () => {
+    void navigateM1dReferenceBrowser(address.value);
+  }, { disabled: state.kind !== "ready" || m1dBrowserOperationPending }));
+  addressForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void navigateM1dReferenceBrowser(address.value);
+  });
+  toolbar.append(addressForm);
+
+  if (state.connection?.state === "connecting") {
+    toolbar.append(button("I finished signing in", () => {
+      void completeM1dSiteConnect();
+    }, { disabled: m1dBrowserOperationPending }));
+  } else if (state.connection?.state === "connected") {
+    toolbar.append(button("Disconnect", () => {
+      void disconnectM1dSite();
+    }, { disabled: m1dBrowserOperationPending }));
+  } else {
+    toolbar.append(button("Connect", () => { void connectM1dSite(); }, {
+      disabled: state.kind !== "ready" || m1dBrowserOperationPending
+    }));
+  }
+  const representation = document.createElement("select");
+  representation.setAttribute("aria-label", "Page content to read");
+  for (const [value, label] of [
+    ["text", "Visible text"],
+    ["viewport", "Viewport image"],
+    ["text-and-viewport", "Visible text and viewport image"]
+  ] as const) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    representation.append(option);
+  }
+  representation.value = m1dPageRepresentation;
+  representation.addEventListener("change", () => {
+    if (representation.value === "text" || representation.value === "viewport" ||
+        representation.value === "text-and-viewport") {
+      m1dPageRepresentation = representation.value;
+    }
+  });
+  toolbar.append(representation);
+  toolbar.append(button("Read visible page", () => { void readM1dPage(); }, {
+    disabled: state.kind !== "ready" || m1dBrowserOperationPending ||
+      (state.popupStatus !== undefined && state.popupStatus !== "none") ||
+      state.connection?.state !== "connected" ||
+      state.collectorCapabilities.viewportRevision !== "supported" ||
+      (m1dPageRepresentation !== "viewport" &&
+        state.collectorCapabilities.textVisibility !== "supported")
+  }));
+  if (m1dPageEvidence && !m1dPageReview) {
+    const textSelection = document.createElement("label");
+    const textCheckbox = document.createElement("input");
+    textCheckbox.type = "checkbox";
+    textCheckbox.checked = m1dReviewTextSelected;
+    textCheckbox.disabled = m1dPageEvidence.representations.text === undefined;
+    textCheckbox.addEventListener("change", () => { m1dReviewTextSelected = textCheckbox.checked; });
+    textSelection.append(textCheckbox, document.createTextNode(" Include visible text"));
+    toolbar.append(textSelection);
+    const imageSelection = document.createElement("label");
+    const imageCheckbox = document.createElement("input");
+    imageCheckbox.type = "checkbox";
+    imageCheckbox.checked = m1dReviewImageSelected;
+    imageCheckbox.disabled = !m1dPageEvidence.representations.png;
+    imageCheckbox.addEventListener("change", () => { m1dReviewImageSelected = imageCheckbox.checked; });
+    imageSelection.append(imageCheckbox, document.createTextNode(" Include viewport image"));
+    toolbar.append(imageSelection);
+  }
+  toolbar.append(button("Review", () => { void beginM1dPageReview(); }, {
+    disabled: !m1dPageEvidence || m1dBrowserOperationPending
+  }));
+  toolbar.append(button("Confirm review", () => { void completeM1dPageReview(); }, {
+    disabled: !m1dPageReview || m1dPageReview.supplyState !== "reviewing" ||
+      m1dBrowserOperationPending
+  }));
+  toolbar.append(button("Update redactions", () => { void updateM1dPageReview(); }, {
+    disabled: !m1dPageReview || m1dBrowserOperationPending
+  }));
+  toolbar.append(button("Cancel page request", () => { void cancelM1dPageRequest(); }, {
+    disabled: !m1dFrozenPageRequest && !m1dPageEvidence && !m1dPageReview
+  }));
+  toolbar.append(button("Send with reviewed page", () => { void sendM1dReviewedPage(); }, {
+    disabled: !m1dPageReview?.maySend || m1dBrowserOperationPending
+  }));
+  toolbar.append(button("Close browser", () => { void closeM1dReferenceBrowser(); }, {
+    disabled: m1dBrowserOperationPending
+  }));
+  panel.append(toolbar);
+
+  const popupBar = document.createElement("div");
+  popupBar.className = "reference-browser-popup-bar";
+  popupBar.style.visibility = state.popupStatus && state.popupStatus !== "none" ? "visible" : "hidden";
+  popupBar.append(textElement("span", "Sign-in window"));
+  popupBar.append(button("Close sign-in window", () => {
+    void closeM1dPopup(state.browserId, state.popupGeneration);
+  }, { disabled: m1dBrowserOperationPending || !state.popupGeneration }));
+  panel.append(popupBar);
+
+  const viewport = document.createElement("div");
+  viewport.id = "m1d-reference-browser-viewport";
+  viewport.className = "reference-browser-viewport";
+  viewport.setAttribute("role", "region");
+  viewport.setAttribute("aria-label", "Website viewport");
+  viewport.style.minHeight = "480px";
+  viewport.style.border = "1px solid #8a8886";
+  viewport.style.position = "relative";
+  panel.append(viewport);
+
+  if (m1dPageReview) {
+    const review = document.createElement("div");
+    review.className = "reference-browser-review";
+    review.append(textElement("h3", "Exact page review"));
+    review.append(textElement("p",
+      `Source: ${m1dPageReview.payload.provenance.source.origin}${m1dPageReview.payload.provenance.source.path}`));
+    review.append(textElement("p", `Captured: ${m1dPageReview.payload.provenance.capturedAt}`));
+    review.append(textElement("p",
+      `Viewport: ${m1dPageReview.payload.provenance.viewport.widthCss} × ${m1dPageReview.payload.provenance.viewport.heightCss} CSS pixels at ${m1dPageReview.payload.provenance.viewport.dpr}×`));
+    review.append(textElement("p",
+      `Omissions: ${m1dPageReview.payload.provenance.omissions.join(", ") || "none"}`));
+    review.append(textElement("p", `Payload SHA-256: ${m1dPageReview.payloadSha256}`));
+    if (m1dPageReview.payload.representations.text) {
+      const textPreview = document.createElement("pre");
+      textPreview.textContent = m1dPageReview.payload.representations.text;
+      review.append(textPreview);
+      const textRanges = inputField(m1dTextRangesValue, (value) => {
+        m1dTextRangesValue = value;
+      }, { placeholder: "start-end; ..." });
+      textRanges.setAttribute("aria-label", "Text character ranges to replace with redaction");
+      review.append(textRanges);
+    }
+    if (m1dPageReview.payload.representations.png) {
+      const png = m1dPageReview.payload.representations.png;
+      const previewImage = document.createElement("img");
+      previewImage.alt = "Exact redacted page image for review";
+      previewImage.width = png.pixelWidth;
+      previewImage.height = png.pixelHeight;
+      if (m1dReviewImageUrl?.payloadSha256 !== m1dPageReview.payloadSha256) {
+        if (m1dReviewImageUrl) URL.revokeObjectURL(m1dReviewImageUrl.url);
+        m1dReviewImageUrl = {
+          payloadSha256: m1dPageReview.payloadSha256,
+          url: URL.createObjectURL(new Blob([Uint8Array.from(png.data).buffer], {
+            type: "image/png"
+          }))
+        };
+      }
+      previewImage.src = m1dReviewImageUrl.url;
+      review.append(previewImage);
+      review.append(textElement("p",
+        "The image can include pixels from cross-origin frames. Review every pixel before you confirm."));
+      const imageRanges = inputField(m1dReviewImageRedactionValue, (value) => {
+        m1dReviewImageRedactionValue = value;
+      }, { placeholder: "x,y,width,height PNG pixels; ..." });
+      imageRanges.setAttribute("aria-label", "Opaque image redaction rectangles in PNG pixels");
+      review.append(imageRanges);
+    }
+    panel.append(review);
+  }
+  updateM1dReferenceBrowserPanel();
+  return panel;
+}
+
+async function closeM1dPopup(browserId: string, generation: string | undefined): Promise<void> {
+  if (!generation || m1dBrowserOperationPending) return;
+  m1dBrowserOperationPending = true;
+  try {
+    await window.demoCreator.referenceBrowser.closePopup(browserId, generation);
+  } catch (error) {
+    m1dBrowserNotice = error instanceof Error ? error.message : "The sign-in window could not close.";
+  } finally {
+    m1dBrowserOperationPending = false;
+    render();
+  }
+}
+
+function updateM1dReferenceBrowserPanel(): void {
+  const status = document.querySelector<HTMLElement>("#m1d-reference-browser-status");
+  if (status) {
+    const state = m1dReferenceBrowserState;
+    status.textContent = m1dBrowserNotice || (state?.kind === "stopped"
+      ? "The reference browser stopped."
+      : state
+          ? state.collectorCapabilities.viewportRevision !== "supported"
+            ? "Browsing and sign-in are available, but this host cannot safely read or supply page content."
+            : state.connection?.state === "connected"
+              ? "Connected. Sign-in completion is author-confirmed, not verified by the app."
+              : "The page stays local until you read, review, and choose Send."
+        : "No page content is shared.");
+  }
+}
+
+async function layoutM1dReferenceBrowser(): Promise<void> {
+  const state = m1dReferenceBrowserState;
+  const viewport = document.querySelector<HTMLElement>("#m1d-reference-browser-viewport");
+  if (!state || state.kind !== "ready") return;
+  const bounds = visibleBrowserBounds(
+    viewport && viewport.getClientRects().length ? viewport.getBoundingClientRect() : null,
+    content.getClientRects().length ? content.getBoundingClientRect() : null
+  );
+  try {
+    await window.demoCreator.referenceBrowser.layout(state.browserId, {
+      ...bounds,
+      sequence: ++m1dLayoutSequence,
+      overlayEpoch: state.overlayEpoch
+    });
+  } catch (error) {
+    m1dBrowserNotice = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function clearM1dPageData(): void {
+  m1dPageEvidence = null;
+  m1dPageReview = null;
+  m1dFrozenPageRequest = null;
+  m1dTextRangesValue = "";
+  m1dReviewImageRedactionValue = "";
+  m1dReviewTextSelected = true;
+  m1dReviewImageSelected = true;
+  if (m1dReviewImageUrl) URL.revokeObjectURL(m1dReviewImageUrl.url);
+  m1dReviewImageUrl = null;
+}
+
+async function runM1dBrowserOperation(action: () => Promise<void>): Promise<void> {
+  if (m1dBrowserOperationPending) return;
+  m1dBrowserOperationPending = true;
+  m1dBrowserNotice = "";
+  updateM1dReferenceBrowserPanel();
+  try {
+    await action();
+  } catch (error) {
+    m1dBrowserNotice = error instanceof Error ? error.message : String(error);
+  } finally {
+    m1dBrowserOperationPending = false;
+    updateM1dReferenceBrowserPanel();
+  }
+}
+
+async function navigateM1dReferenceBrowser(value: string): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    const state = m1dReferenceBrowserState;
+    if (!state || state.kind !== "ready") throw new Error("The reference browser is not available.");
+    m1dAddressValue = value;
+    m1dBrowserNotice = "Opening the page…";
+    updateM1dReferenceBrowserPanel();
+    const result = await window.demoCreator.referenceBrowser.navigateReference(
+      state.browserId,
+      value
+    );
+    const current = m1dReferenceBrowserState;
+    if (!current || current.kind !== "ready" || current.browserId !== state.browserId ||
+        current.ownerGeneration !== state.ownerGeneration) return;
+    const newerCompletion = current.navigationGeneration > result.navigationGeneration ||
+      (current.navigationGeneration === result.navigationGeneration &&
+        current.pageRevision >= result.pageRevision &&
+        current.navigationStatus !== "loading" && result.navigationStatus === "loading");
+    if (!newerCompletion) m1dReferenceBrowserState = result;
+    clearM1dPageData();
+  });
+}
+
+async function connectM1dSite(): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    const state = m1dReferenceBrowserState;
+    if (!state || state.kind !== "ready" || !m1dReferenceId || !m1dReferenceOwnerVersion) {
+      throw new Error("The saved-reference browser is not available.");
+    }
+    const connection = await window.demoCreator.referenceBrowser.connectSite({
+      protocolVersion: 3,
+      referenceId: m1dReferenceId,
+      expectedOwnerVersion: m1dReferenceOwnerVersion,
+      expectedOwnerGeneration: state.ownerGeneration
+    });
+    const current = m1dReferenceBrowserState;
+    if (!current || current.kind !== "ready" || current.browserId !== state.browserId ||
+        current.ownerGeneration !== state.ownerGeneration) return;
+    m1dBrowserNotice = "Sign in in the browser, then choose I finished signing in.";
+    m1dReferenceBrowserState = { ...current, connection };
+    render();
+  });
+}
+
+async function completeM1dSiteConnect(): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    const state = m1dReferenceBrowserState;
+    const connection = state?.connection;
+    if (!state || state.kind !== "ready" || !connection) {
+      throw new Error("The site connection is not waiting for confirmation.");
+    }
+    const completed = await window.demoCreator.referenceBrowser.completeSiteConnect({
+      protocolVersion: 3,
+      connectionId: connection.connectionId,
+      expectedConnectionRevision: connection.connectionRevision
+    });
+    const current = m1dReferenceBrowserState;
+    if (!current || current.kind !== "ready" || current.browserId !== state.browserId ||
+        current.ownerGeneration !== state.ownerGeneration ||
+        current.connection?.connectionId !== connection.connectionId ||
+        current.connection.connectionRevision > completed.connectionRevision) return;
+    m1dReferenceBrowserState = { ...current, connection: completed, pageMode: "authenticated" };
+    m1dBrowserNotice = "Sign-in completion recorded. The app has not verified the account or site access.";
+    render();
+  });
+}
+
+async function disconnectM1dSite(): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    const state = m1dReferenceBrowserState;
+    const connection = state?.connection;
+    if (!state || !connection) throw new Error("There is no active site connection.");
+    m1dBrowserCleanup.remember(state.browserId);
+    updateM1dCleanupButton();
+    const result = await window.demoCreator.referenceBrowser.disconnectSite({
+      protocolVersion: 3,
+      connectionId: connection.connectionId,
+      expectedConnectionRevision: connection.connectionRevision
+    });
+    m1dBrowserCleanup.complete(state.browserId, result);
+    updateM1dCleanupButton();
+    if (m1dReferenceBrowserState?.browserId === state.browserId) {
+      clearM1dPageData();
+      m1dReferenceBrowserState = null;
+    }
+    m1dBrowserNotice = result.kind === "cleanup-pending"
+      ? "Browser cleanup is still pending. The connection is not available."
+      : "Disconnected and closed the app-owned browser.";
+    render();
+  });
+}
+
+async function readM1dPage(): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    const state = m1dReferenceBrowserState;
+    const referenceId = m1dReferenceId;
+    if (!state || state.kind !== "ready" || !referenceId) {
+      throw new Error("The saved-reference browser is not available.");
+    }
+    if (state.collectorCapabilities.viewportRevision !== "supported" ||
+        (m1dPageRepresentation !== "viewport" &&
+          state.collectorCapabilities.textVisibility !== "supported")) {
+      throw new Error("This host cannot safely read the selected page representation.");
+    }
+    const selection = getChatSelection();
+    if (selection.error) throw new Error(selection.error);
+    if (!selection.editionIds.length) throw new Error("Choose at least one edition before reading a page.");
+    const selectedReferenceIds = [...new Set([
+      ...selection.referenceContexts.map((item) => item.referenceId),
+      referenceId
+    ])];
+    const pageReference = project?.references.find((item) => item.id === referenceId);
+    if (!pageReference) throw new Error("The saved page reference is no longer in the project.");
+    const pageRepresentation = getReferenceRepresentation(pageReference);
+    if (!pageRepresentation) throw new Error("The saved page reference is not available for chat.");
+    const references = [...selection.referenceContexts];
+    if (!references.some((item) => item.referenceId === referenceId)) {
+      references.push({ referenceId, representation: pageRepresentation });
+    }
+    const prepared = await window.demoCreator.referenceBrowser.prepareReviewedPageRequest({
+      message: chatMessageInput.value,
+      targetEditionIds: selection.editionIds,
+      selectedReferenceIds,
+      references,
+      pageReferenceId: referenceId,
+      modelId: selectedModelId,
+      ...(selectedReasoningEffort ? { reasoningEffort: selectedReasoningEffort } : {})
+    });
+    m1dFrozenPageRequest = prepared;
+    const evidence = await window.demoCreator.referenceBrowser.readPageLocal({
+      protocolVersion: 3,
+      browserId: state.browserId,
+      requestId: prepared.requestId,
+      referenceId,
+      expectedOwnerGeneration: state.ownerGeneration,
+      expectedNavigationGeneration: state.navigationGeneration,
+      expectedPageRevision: state.pageRevision,
+      expectedControlEpoch: state.controlEpoch,
+      representation: m1dPageRepresentation
+    });
+    m1dPageEvidence = evidence;
+    m1dPageReview = null;
+    if (m1dReviewImageUrl) URL.revokeObjectURL(m1dReviewImageUrl.url);
+    m1dReviewImageUrl = null;
+    m1dBrowserNotice = "Page content was read locally.";
+    render();
+  });
+}
+
+async function updateM1dPageReview(): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    const review = m1dPageReview;
+    if (!review) throw new Error("There is no page review to update.");
+    const textRanges = parseTextRedactionRanges(m1dTextRangesValue);
+    const imageRedactions = parseRedactionRectangles(m1dReviewImageRedactionValue, 1);
+    m1dPageReview = await window.demoCreator.referenceBrowser.updatePageReview({
+      reviewId: review.reviewId,
+      expectedReviewRevision: review.reviewRevision,
+      ...(review.payload.representations.text !== undefined ? { textRanges } : {}),
+      ...(review.payload.representations.png ? { imageRedactions } : {})
+    });
+    if (m1dReviewImageUrl) URL.revokeObjectURL(m1dReviewImageUrl.url);
+    m1dReviewImageUrl = null;
+    m1dBrowserNotice = "Redactions changed. Review the exact replacement preview before confirming.";
+    render();
+  });
+}
+
+async function cancelM1dPageRequest(): Promise<void> {
+  const requestId = m1dPageEvidence?.requestId ?? m1dPageReview?.requestId;
+  if (!requestId) return;
+  try {
+    await window.demoCreator.referenceBrowser.cancelPageRead({ requestId });
+    clearM1dPageData();
+    m1dBrowserNotice = "The page request was cancelled.";
+    render();
+  } catch (error) {
+    m1dBrowserNotice = error instanceof Error ? error.message : String(error);
+    updateM1dReferenceBrowserPanel();
+  }
+}
+
+function parseRedactionRectangles(
+  value: string,
+  scale: number
+): Array<{ x: number; y: number; width: number; height: number }> {
+  if (!value.trim()) return [];
+  if (!Number.isFinite(scale) || scale <= 0) throw new Error("The viewport scale is invalid.");
+  return value.split(";").map((item) => {
+    const numbers = item.split(",").map((part) => Number(part.trim()));
+    if (numbers.length !== 4 || numbers.some((number) => !Number.isFinite(number))) {
+      throw new Error("Enter image redactions as x,y,width,height values separated by semicolons.");
+    }
+    const [x, y, width, height] = numbers;
+    if (x! < 0 || y! < 0 || width! <= 0 || height! <= 0) {
+      throw new Error("Image redaction coordinates must be positive viewport values.");
+    }
+    return {
+      x: Math.floor(x! * scale),
+      y: Math.floor(y! * scale),
+      width: Math.ceil(width! * scale),
+      height: Math.ceil(height! * scale)
+    };
+  });
+}
+
+function parseTextRedactionRanges(value: string): Array<{ start: number; end: number }> {
+  if (!value.trim()) return [];
+  return value.split(";").map((item) => {
+    const match = /^\s*(\d+)\s*-\s*(\d+)\s*$/u.exec(item);
+    if (!match) throw new Error("Enter text ranges as start-end values separated by semicolons.");
+    return { start: Number(match[1]), end: Number(match[2]) };
+  });
+}
+
+async function beginM1dPageReview(): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    const evidence = m1dPageEvidence;
+    if (!evidence) throw new Error("Read the page before Review.");
+    if (!m1dReviewTextSelected && !m1dReviewImageSelected) {
+      throw new Error("Select visible text, the viewport image, or both before Review.");
+    }
+    const review = await window.demoCreator.referenceBrowser.beginPageReview({
+      requestId: evidence.requestId,
+      evidenceId: evidence.evidenceId,
+      expectedEvidenceRevision: evidence.evidenceRevision,
+      expectedPayloadSha256: evidence.payloadSha256,
+      selection: {
+        text: m1dReviewTextSelected && evidence.representations.text !== undefined,
+        png: m1dReviewImageSelected && Boolean(evidence.representations.png)
+      }
+    });
+    m1dPageReview = review;
+    m1dBrowserNotice = "Review the exact redacted content below.";
+    render();
+  });
+}
+
+async function completeM1dPageReview(): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    const review = m1dPageReview;
+    if (!review) throw new Error("There is no page review to confirm.");
+    m1dPageReview = await window.demoCreator.referenceBrowser.completePageReview({
+      reviewId: review.reviewId,
+      expectedReviewRevision: review.reviewRevision,
+      expectedPayloadSha256: review.payloadSha256,
+      redactionConfirmed: true
+    });
+    if (m1dReviewImageUrl &&
+        m1dReviewImageUrl.payloadSha256 !== m1dPageReview.payloadSha256) {
+      URL.revokeObjectURL(m1dReviewImageUrl.url);
+      m1dReviewImageUrl = null;
+    }
+    m1dBrowserNotice = m1dPageReview.maySend
+      ? "The exact reviewed page is ready for explicit Send."
+      : "The page remains local. Review did not enable Send.";
+    render();
+  });
+}
+
+async function sendM1dReviewedPage(): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    const review = m1dPageReview;
+    const evidence = m1dPageEvidence;
+    const frozen = m1dFrozenPageRequest;
+    if (!review || !evidence || !review.maySend) {
+      throw new Error("Review the current page before Send.");
+    }
+    const selection = getChatSelection();
+    const currentReferenceIds = [...new Set([
+      ...selection.referenceContexts.map((item) => item.referenceId),
+      ...(m1dReferenceId ? [m1dReferenceId] : [])
+    ])];
+    if (!frozen || selection.error || chatMessageInput.value !== frozen.message ||
+        selectedModelId !== frozen.modelId ||
+        (selectedReasoningEffort || undefined) !== frozen.reasoningEffort ||
+        JSON.stringify(selection.editionIds) !== JSON.stringify(frozen.targetEditionIds) ||
+        JSON.stringify(currentReferenceIds) !== JSON.stringify(frozen.selectedReferenceIds) ||
+        frozen.projectVersion !== version) {
+      await cancelM1dPageRequest();
+      throw new Error("The chat message, selected references, target, model, or project changed. Prepare and review again.");
+    }
+    if (chatBusy || chatRequestActive || chatModeSelect.value !== "interactive") {
+      throw new Error("Finish the current chat operation and select Interactive before sending.");
+    }
+    const generation = ++chatRequestGeneration;
+    chatBusy = true;
+    chatRequestActive = true;
+    chatRequestDispatched = false;
+    chatStream = null;
+    clearChatRequestDetails();
+    updateHeader();
+    renderChatPanel();
+    activeChatMessageId = appendChatMessage("user", frozen.message, "pending", undefined, false) ?? "";
+    if (!activeChatMessageId || !(await persistChatState())) {
+      chatBusy = false;
+      chatRequestActive = false;
+      throw new Error("The request was not sent because chat state could not be saved.");
+    }
+    const unsubscribe = beginChatStream(frozen.targetEditionIds, generation);
+    try {
+      chatRequestDispatched = true;
+      const result = await window.demoCreator.referenceBrowser.sendWithReviewedPage({
+        requestId: review.requestId,
+        reviewId: review.reviewId,
+        expectedReviewRevision: review.reviewRevision,
+        expectedPayloadSha256: review.payloadSha256
+      });
+      if (generation !== chatRequestGeneration) return;
+      chatBatchCandidate = result.candidate;
+      chatBatchAppliedChange = null;
+      chatBatchUndoId = null;
+      chatBatchRequestDetails = result.details;
+      chatRequestDetails = null;
+      updateChatOutcome(activeChatMessageId, "sent");
+      appendChatMessage("assistant", result.candidate.message, "candidate", "candidate-diff");
+      markComposerDraftChange(chatMessageInput.value, "");
+      chatMessageInput.value = "";
+      composerValueBeforeInput = "";
+      chatMentions.splice(0);
+      m1dBrowserNotice = "The model returned a candidate. Review it before applying.";
+      void persistChatState();
+      renderChatPanel();
+    } catch (error) {
+      if (generation === chatRequestGeneration) {
+        updateChatOutcome(activeChatMessageId, chatRequestDispatched ? "failed" : "not-sent");
+        const message = error instanceof Error ? error.message : String(error);
+        appendChatMessage("assistant", message, "failed");
+        throw error;
+      }
+    } finally {
+      unsubscribe();
+      if (generation === chatRequestGeneration) {
+        chatBusy = false;
+        chatRequestActive = false;
+        activeChatMessageId = "";
+        render();
+      }
+    }
+  });
+}
+
+async function closeM1dReferenceBrowser(): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    const state = m1dReferenceBrowserState;
+    if (!state) return;
+    m1dBrowserCleanup.remember(state.browserId);
+    updateM1dCleanupButton();
+    const result = await window.demoCreator.referenceBrowser.close(state.browserId);
+    m1dBrowserCleanup.complete(state.browserId, result);
+    updateM1dCleanupButton();
+    if (m1dReferenceBrowserState?.browserId === state.browserId) {
+      clearM1dPageData();
+      m1dReferenceBrowserState = null;
+    }
+    m1dBrowserNotice = result.kind === "cleanup-pending"
+      ? "Browser cleanup is still pending."
+      : "Browser closed.";
+    render();
+  });
+}
+
+function updateM1dCleanupButton(): void {
+  const control = document.querySelector<HTMLButtonElement>("#retry-browser-cleanup");
+  if (control) {
+    control.hidden = m1dBrowserCleanup.size === 0 && !m1dBrowserCleanupRestoreError;
+    control.disabled = m1dBrowserOpening !== null || m1dBrowserCleanupRestoring;
+  }
+}
+
+async function recoverM1dBrowserCleanup(): Promise<void> {
+  m1dBrowserCleanupRestoring = true;
+  updateM1dCleanupButton();
+  try {
+    const pending = await window.demoCreator.referenceBrowser.pendingCleanup();
+    for (const id of pending) m1dBrowserCleanup.remember(id);
+    m1dBrowserCleanupRestoreError = false;
+  } catch {
+    m1dBrowserCleanupRestoreError = true;
+    setNotice("Browser cleanup status is unavailable. Try again.", true);
+  } finally {
+    m1dBrowserCleanupRestoring = false;
+    updateM1dCleanupButton();
+  }
+}
+
+mustGet<HTMLButtonElement>("#retry-browser-cleanup").addEventListener("click", () => {
+  if (m1dBrowserCleanupRestoreError) {
+    void recoverM1dBrowserCleanup();
+    return;
+  }
+  const browserId = m1dBrowserCleanup.first;
+  if (!browserId) return;
+  void m1dBrowserCleanup.retry(browserId, async (id) => {
+    if (!m1dOpeningClosePending.has(id)) {
+      return window.demoCreator.referenceBrowser.retryCleanup(id);
+    }
+    const result = await window.demoCreator.referenceBrowser.close(id);
+    m1dOpeningClosePending.delete(id);
+    return result;
+  }).catch((error: unknown) => {
+      setNotice(error instanceof Error ? error.message : "Browser cleanup could not finish.", true);
+    }).finally(() => {
+      if (!m1dBrowserCleanup.has(browserId) &&
+          m1dReferenceBrowserState?.browserId === browserId) {
+        m1dReferenceBrowserState = null;
+        clearM1dPageData();
+        render();
+      }
+      updateM1dCleanupButton();
+      if (m1dBrowserCleanup.first) setNotice("Browser cleanup is still pending.");
+      else setNotice("Browser cleanup finished.");
+    });
+});
+void recoverM1dBrowserCleanup();
 
 function focusReferenceInput(): void {
   document.querySelector<HTMLTextAreaElement>("#resource-intake-input")?.focus();
@@ -7490,6 +8419,14 @@ function referenceRow(reference: DemoReference): HTMLElement {
     actions.append(button("Open link", () => window.demoCreator.openReference(reference.id), {
       disabled: !unchanged
     }));
+    const appBrowserButton = button("Open in app browser", () => {
+      void openM1dReferenceBrowser(reference.id);
+    }, {
+      disabled: !unchanged || isWorkspaceBusy() || projectConflict ||
+        Boolean(m1dReferenceBrowserState && m1dReferenceBrowserState.kind === "ready")
+    });
+    appBrowserButton.title = "Open this saved link in the app-owned browser.";
+    actions.append(appBrowserButton);
   } else if (reference.kind !== "document" && !isImage) {
     actions.append(button("Preview", () => showPreview(reference), {
       disabled: !unchanged
@@ -8006,6 +8943,7 @@ function editReference(referenceId: string): void {
   form.append(controls);
   document.body.append(nativeDialog);
   dialog = fluentDialogFromElement(nativeDialog);
+  m1dDialogs.guard(dialog);
   dialog.addEventListener("close", () => dialog.remove());
   dialog.showModal();
 }
@@ -8127,6 +9065,7 @@ async function migrateStorageLayout(): Promise<void> {
   dialog.append(cancel, confirm);
   document.body.append(dialog);
   host = fluentDialogFromElement(dialog);
+  m1dDialogs.guard(host);
   host.addEventListener("close", () => { if (!resolved) run(() => finish(false)); });
   host.showModal();
 }

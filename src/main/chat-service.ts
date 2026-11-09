@@ -10,9 +10,11 @@ import {
   type ChatCandidate,
   type ChatRequestPreview,
   type ChatReferenceContext,
+  type ReviewedPageChatContextV3,
   type ChatSendResult,
   type ChatUndoResult,
   validateChatBatchPrompt,
+  validateReviewedPagePreparationPrompt,
   validateChatBatchResult
 } from "../shared/chat.js";
 import type { DemoProject, Story } from "../shared/model.js";
@@ -31,6 +33,12 @@ import { prepareResourceContent } from "./resource-service.js";
 import { docxMimeType, type ResourceBlob } from "../shared/resources.js";
 import type { ChatStreamEvent, ChatStreamPayload } from "../shared/chat-stream.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
+import type {
+  FrozenPageRequestV3,
+  ReviewedPageEnvelopeV3,
+  PrepareReviewedPageRequestV3
+} from "../shared/reference-browser.js";
+import { canonicalJson, sha256 } from "./reference-page.js";
 
 interface PreparedRequest extends ChatRequestPreview {
   sourceStory: Story;
@@ -46,6 +54,13 @@ interface PreparedBatchRequest extends ChatBatchRequestPreview {
   sourceFilePath: string;
   sourceReviewStates: Array<{ editionId: string; reviewState: "draft" | "reviewed" }>;
   referenceDigests: string[];
+  reviewedPagePending?: boolean;
+  reviewedPage?: {
+    envelope: ReviewedPageEnvelopeV3;
+    assertCurrent(): Promise<void>;
+    beforeDispatch(): void;
+  };
+  reviewedPagePrompt?: ReviewedPageChatContextV3;
 }
 
 interface CandidateRecord extends ChatCandidate {
@@ -128,6 +143,10 @@ export class ChatService {
   private abandonedRequestId: string | undefined;
   private activeSendGeneration: number | undefined;
   private sendGeneration = 0;
+  private reviewedPageSettingsRevision = 0;
+  private reviewedPagePreparationPending = false;
+  private preparedReviewedPage: FrozenPageRequestV3 | undefined;
+  private activeReviewedPageRequestId: string | undefined;
 
   constructor(
     private readonly projectStore: ProjectStore,
@@ -146,7 +165,7 @@ export class ChatService {
     modelId: unknown,
     reasoningEffort?: unknown
   ): Promise<ChatRequestPreview> {
-    if (this.busy || this.resourceBusy()) {
+    if (this.busy || this.resourceBusy() || this.reviewedPagePreparationPending) {
       throw new Error("Wait for the current chat request to finish.");
     }
     if (this.candidate || this.batchCandidate) {
@@ -203,9 +222,11 @@ export class ChatService {
     modelId: unknown,
     expectedProjectVersion: unknown,
     reasoningEffort?: unknown,
-    references?: unknown
+    references?: unknown,
+    reviewedPagePending = false
   ): Promise<ChatBatchRequestPreview> {
-    if (this.busy || this.resourceBusy()) {
+    if (this.busy || this.resourceBusy() ||
+        (this.reviewedPagePreparationPending && !reviewedPagePending)) {
       throw new Error("Wait for the current chat request to finish.");
     }
     if (this.candidate || this.batchCandidate) {
@@ -218,13 +239,14 @@ export class ChatService {
         editionIds.some((id) => typeof id !== "string" || id.trim().length === 0)) {
       throw new Error("Choose at least one edition by stable ID before you prepare a batch request.");
     }
-    if (typeof modelId !== "string" || !this.copilot.isModelAvailable(modelId)) {
+    if (typeof modelId !== "string" || !modelId.trim() ||
+        (!reviewedPagePending && !this.copilot.isModelAvailable(modelId))) {
       throw new Error("Check Copilot and choose an available model before you prepare a chat request.");
     }
     if (typeof expectedProjectVersion !== "string" || !/^[a-f0-9]{64}$/.test(expectedProjectVersion)) {
       throw new Error("Refresh the target disclosure before preparing a batch request.");
     }
-    if (reasoningEffort !== undefined &&
+    if (!reviewedPagePending && reasoningEffort !== undefined &&
         (typeof reasoningEffort !== "string" ||
           !this.copilot.isReasoningEffortAvailable(modelId, reasoningEffort))) {
       throw new Error("Choose a reasoning effort reported for the selected model.");
@@ -247,11 +269,14 @@ export class ChatService {
         story: validateStory(edition.story)
       };
     });
-    const payload = validateChatBatchPrompt({
+    const promptInput = {
       message,
       editions: targets.map(({ editionId, story }) => ({ editionId, story })),
       ...(references === undefined ? {} : { references })
-    });
+    };
+    const payload = reviewedPagePending
+      ? validateReviewedPagePreparationPrompt(promptInput)
+      : validateChatBatchPrompt(promptInput);
     const selectedResourceIds = (payload.references ?? [])
       .filter((item) => item.representation.type === "resource").map((item) => item.referenceId);
     const selectedResources = selectedResourceIds.map((id) => {
@@ -263,7 +288,9 @@ export class ChatService {
     const resourceContent = await prepareResourceContent(context.filePath, selectedResources, "story", () => {
       if (preparationGeneration !== this.activeSendGeneration) throw new Error("Resource processing was cancelled.");
     });
-    if (resourceContent.attachments.length) this.copilot.assertImageAttachments(modelId, resourceContent.attachments);
+    if (!reviewedPagePending && resourceContent.attachments.length) {
+      this.copilot.assertImageAttachments(modelId, resourceContent.attachments);
+    }
     assertReferenceContextAvailable(context.project,
       (payload.references ?? []).filter((item) => !selectedResourceIds.includes(item.referenceId)));
     if (payload.references) payload.references = payload.references.map((item) => {
@@ -304,11 +331,199 @@ export class ChatService {
         editionId,
         reviewState: editionsById.get(editionId)!.reviewState
       })),
-      referenceDigests: (payload.references ?? []).map((reference) => digest(reference))
+      referenceDigests: (payload.references ?? []).map((reference) => digest(reference)),
+      ...(reviewedPagePending ? { reviewedPagePending: true } : {})
     };
     this.prepared = undefined;
     this.preparedBatch = prepared;
     return withoutBatchConsent(prepared);
+  }
+
+  async prepareReviewedPageRequest(
+    input: PrepareReviewedPageRequestV3,
+    owner: { ownerRequestId: string; ownerGeneration: number; projectVersion: string }
+  ): Promise<FrozenPageRequestV3> {
+    if (this.reviewedPagePreparationPending) {
+      throw new Error("A reviewed-page request is already being prepared.");
+    }
+    this.reviewedPagePreparationPending = true;
+    try {
+      if (!input.references ||
+          input.references.length !== input.selectedReferenceIds.length ||
+          new Set(input.selectedReferenceIds).size !== input.selectedReferenceIds.length ||
+          input.selectedReferenceIds.filter((id) => id === input.pageReferenceId).length !== 1 ||
+          input.selectedReferenceIds.some((id) =>
+            !input.references!.some((reference) => reference.referenceId === id)) ||
+          input.references.some((reference) =>
+            !input.selectedReferenceIds.includes(reference.referenceId))) {
+        throw new Error("Select the page and each chat reference before reading.");
+      }
+      const context = this.projectStore.getOpenProjectContext();
+      const pageReference = context.project.references.find((item) =>
+        item.id === input.pageReferenceId);
+      const pageContext = input.references.find((item) =>
+        item.referenceId === input.pageReferenceId);
+      if (!pageReference || pageReference.kind !== "webPage" ||
+          !pageContext || pageContext.representation.type !== "url" ||
+          pageContext.representation.url !== pageReference.uri) {
+        throw new Error("Select the current saved web page as the reviewed reference.");
+      }
+      if (context.version !== owner.projectVersion) {
+        throw new Error("The project changed. Refresh the browser owner before preparing this request.");
+      }
+      const preview = await this.prepareBatchRequest(
+        input.message,
+        input.targetEditionIds,
+        input.modelId,
+        owner.projectVersion,
+        input.reasoningEffort,
+        input.references.filter((reference) => reference.referenceId !== input.pageReferenceId),
+        true
+      );
+      const prepared = this.preparedBatch;
+      if (!prepared || prepared.requestId !== preview.requestId ||
+          prepared.projectId !== context.project.id ||
+          prepared.message !== input.message) {
+        this.preparedBatch = undefined;
+        throw new Error("The reviewed-page request changed during preparation.");
+      }
+      const frozenFields = {
+        requestId: prepared.requestId,
+        projectId: prepared.projectId,
+        projectVersion: prepared.projectVersion,
+        ownerRequestId: owner.ownerRequestId,
+        pageReferenceId: input.pageReferenceId,
+        message: prepared.message,
+        selectedReferenceIds: [...input.selectedReferenceIds],
+        targetEditionIds: prepared.editions.map(({ editionId }) => editionId),
+        modelId: prepared.modelId,
+        ...(prepared.reasoningEffort ? { reasoningEffort: prepared.reasoningEffort } : {}),
+        settingsRevision: ++this.reviewedPageSettingsRevision,
+        preparedContextDigest: digest({
+          prompt: prepared.prompt,
+          resourceDigest: prepared.resourceDigest,
+          referenceDigests: prepared.referenceDigests
+        }),
+        ownerGeneration: owner.ownerGeneration
+      };
+      const frozen: FrozenPageRequestV3 = {
+        ...frozenFields,
+        requestSha256: sha256(canonicalJson(frozenFields))
+      };
+      this.preparedReviewedPage = frozen;
+      return structuredClone(frozen);
+    } finally {
+      this.reviewedPagePreparationPending = false;
+    }
+  }
+
+  async sendReviewedPage(
+    envelope: ReviewedPageEnvelopeV3,
+    fence: { assertCurrent(): Promise<void>; beforeDispatch(): void }
+  ): Promise<ChatBatchSendResult> {
+    const frozen = this.preparedReviewedPage;
+    const prepared = this.preparedBatch;
+    if (!frozen || !prepared || envelope.requestId !== frozen.requestId ||
+        envelope.requestSha256 !== frozen.requestSha256 ||
+        envelope.stamp.ownerGeneration !== frozen.ownerGeneration ||
+        !/^[a-f0-9]{64}$/u.test(envelope.payloadSha256) ||
+        pagePayloadDigest(envelope.payload) !== envelope.payloadSha256 ||
+        prepared.projectVersion !== frozen.projectVersion ||
+        prepared.projectId !== frozen.projectId ||
+        prepared.modelId !== frozen.modelId ||
+        prepared.message !== frozen.message) {
+      throw new Error("The reviewed page no longer matches the frozen chat request.");
+    }
+    await this.assertReviewedPageReady(envelope.requestId);
+    await fence.assertCurrent();
+    if (this.busy || this.sendPreparing || this.candidate || this.batchCandidate) {
+      throw new Error("Wait for the current chat operation to finish before sending the reviewed page.");
+    }
+    const payload = JSON.parse(prepared.prompt) as {
+      message: string;
+      editions: unknown[];
+      references?: ChatReferenceContext[];
+    };
+    const references = [...(payload.references ?? [])];
+    const attachments = [...prepared.attachments];
+    const png = envelope.payload.representations.png;
+    const reviewedPagePrompt: ReviewedPageChatContextV3 = {
+      payloadSha256: envelope.payloadSha256,
+      provenance: structuredClone(envelope.payload.provenance),
+      ...(envelope.payload.representations.text !== undefined
+        ? { text: envelope.payload.representations.text } : {})
+    };
+    if (png) {
+      const bytes = Buffer.from(png.data);
+      if (bytes.byteLength !== png.byteLength || sha256(bytes) !== png.sha256) {
+        throw new Error("The reviewed page image failed its integrity check.");
+      }
+      const attachmentIndex = attachments.length;
+      attachments.push({
+        type: "blob",
+        data: bytes.toString("base64"),
+        mimeType: "image/png",
+        displayName: "Reviewed page viewport.png"
+      });
+      reviewedPagePrompt.png = {
+        mimeType: "image/png",
+        sha256: png.sha256,
+        byteLength: png.byteLength,
+        pixelWidth: png.pixelWidth,
+        pixelHeight: png.pixelHeight,
+        attachmentIndex
+      };
+    }
+    const augmentedPayload = { ...payload, reviewedPage: reviewedPagePrompt };
+    const pageRequest: PreparedBatchRequest = {
+      ...prepared,
+      prompt: JSON.stringify(augmentedPayload),
+      references,
+      attachments,
+      referenceDigests: references.map((reference) => digest(reference)),
+      reviewedPage: {
+        envelope: structuredClone(envelope),
+        assertCurrent: fence.assertCurrent,
+        beforeDispatch: fence.beforeDispatch
+      },
+      reviewedPagePrompt
+    };
+    delete pageRequest.reviewedPagePending;
+    this.preparedReviewedPage = undefined;
+    this.preparedBatch = pageRequest;
+    try {
+      const candidate = await this.sendPreparedBatchRequest(pageRequest.consentId);
+      const details = withoutBatchConsent(pageRequest);
+      delete details.attachments;
+      return { candidate, details };
+    } finally {
+      envelope.payload.representations.png?.data.fill(0);
+    }
+  }
+
+  async assertReviewedPageReady(requestId: string): Promise<void> {
+    const frozen = this.preparedReviewedPage;
+    const request = this.preparedBatch;
+    if (!frozen || frozen.requestId !== requestId || !request ||
+        request.requestId !== requestId || (!request.reviewedPagePending && !request.reviewedPage)) {
+      throw new Error("The frozen reviewed-page request is no longer available.");
+    }
+    const context = this.projectStore.getOpenProjectContext();
+    await this.projectStore.assertCurrentVersion(frozen.projectVersion);
+    assertBatchRequestCurrent(request, context, this.copilot.isModelAvailable(request.modelId));
+    await this.assertResourceBytesCurrent(request, context, true);
+    this.copilot.assertReviewedPageTransportAvailable();
+  }
+
+  cancelReviewedPageRequest(requestId: string): void {
+    if (this.preparedReviewedPage?.requestId === requestId) this.preparedReviewedPage = undefined;
+    if (this.preparedBatch?.requestId === requestId) {
+      const consentId = this.preparedBatch.consentId;
+      this.cancelPreparedBatchRequest(consentId);
+    }
+    if (this.activeReviewedPageRequestId === requestId) {
+      void this.cancelCurrentRequest();
+    }
   }
 
   async sendMessage(
@@ -437,12 +652,14 @@ export class ChatService {
     this.preparedBatch = undefined;
     this.busy = true;
     this.activeRequestId = request.requestId;
+    if (request.reviewedPage) this.activeReviewedPageRequestId = request.requestId;
     const stream = this.startStream(request, request.editions.map(({ editionId }) => editionId));
     try {
       const current = this.projectStore.getOpenProjectContext();
       await this.projectStore.assertCurrentVersion(request.projectVersion);
       assertBatchRequestCurrent(request, current, this.copilot.isModelAvailable(request.modelId));
-      await this.assertResourceBytesCurrent(request, current);
+      await this.assertResourceBytesCurrent(request, current, Boolean(request.reviewedPage));
+      await request.reviewedPage?.assertCurrent();
 
       const generated = await this.copilot.generateChatBatch(
         request.prompt,
@@ -454,9 +671,13 @@ export class ChatService {
           await this.projectStore.assertCurrentVersion(request.projectVersion);
           const beforeSend = this.projectStore.getOpenProjectContext();
           assertBatchRequestCurrent(request, beforeSend, this.copilot.isModelAvailable(request.modelId));
-          await this.assertResourceBytesCurrent(request, beforeSend);
+          await this.assertResourceBytesCurrent(request, beforeSend, Boolean(request.reviewedPage));
+          await request.reviewedPage?.assertCurrent();
         },
-        (delta) => stream.delta(delta)
+        (delta) => stream.delta(delta),
+        request.reviewedPage
+          ? { beforeDispatch: request.reviewedPage.beforeDispatch }
+          : undefined
       );
       const result = validateChatBatchResult(
         generated,
@@ -468,7 +689,8 @@ export class ChatService {
       await this.projectStore.assertCurrentVersion(request.projectVersion);
       const after = this.projectStore.getOpenProjectContext();
       assertBatchRequestCurrent(request, after, this.copilot.isModelAvailable(request.modelId));
-      await this.assertResourceBytesCurrent(request, after);
+      await this.assertResourceBytesCurrent(request, after, Boolean(request.reviewedPage));
+      await request.reviewedPage?.assertCurrent();
 
       const sourceReviews = new Map(request.sourceReviewStates.map((entry) => [
         entry.editionId,
@@ -528,6 +750,10 @@ export class ChatService {
       if (this.activeRequestId === request.requestId) {
         this.activeRequestId = undefined;
       }
+      if (this.activeReviewedPageRequestId === request.requestId) {
+        this.activeReviewedPageRequestId = undefined;
+      }
+      request.reviewedPage?.envelope.payload.representations.png?.data.fill(0);
       if (this.abandonedRequestId === request.requestId) {
         this.abandonedRequestId = undefined;
       }
@@ -535,8 +761,11 @@ export class ChatService {
     }
   }
 
-  private async assertResourceBytesCurrent(request: Pick<PreparedBatchRequest, "selectedResourceIds" | "resourceDigest" | "modelId">,
-    context: ReturnType<ProjectStore["getOpenProjectContext"]>): Promise<void> {
+  private async assertResourceBytesCurrent(
+    request: Pick<PreparedBatchRequest, "selectedResourceIds" | "resourceDigest" | "modelId">,
+    context: ReturnType<ProjectStore["getOpenProjectContext"]>,
+    skipAttachmentPreflight = false
+  ): Promise<void> {
     const references = request.selectedResourceIds.map((id) => {
       const reference = context.project.references.find((item) => item.id === id);
       if (!reference) throw new Error("A selected resource was removed.");
@@ -544,7 +773,9 @@ export class ChatService {
     });
     const current = await prepareResourceContent(context.filePath, references, "story");
     const documents = current.attachments.filter((item) => item.mimeType === docxMimeType);
-    if (documents.length) this.copilot.assertImageAttachments(request.modelId, documents);
+    if (documents.length && !skipAttachmentPreflight) {
+      this.copilot.assertImageAttachments(request.modelId, documents);
+    }
     if (digest(current) !== request.resourceDigest) {
       throw new Error("Selected resource bytes changed. Send again with the current context.");
     }
@@ -1253,6 +1484,9 @@ function withoutBatchConsent(request: PreparedBatchRequest): ChatBatchRequestPre
     resourceDigest: _resourceDigest,
     attachments: _attachments,
     resourceInputs: _resourceInputs,
+    reviewedPage: _reviewedPage,
+    reviewedPagePrompt: _reviewedPagePrompt,
+    reviewedPagePending: _reviewedPagePending,
     ...preview
   } = request;
   return structuredClone({ ...preview,
@@ -1296,13 +1530,14 @@ function assertBatchRequestCurrent(
     context.filePath !== request.sourceFilePath ||
     context.project.id !== request.projectId ||
     context.version !== request.projectVersion ||
-    !modelAvailable
+    (!modelAvailable && !request.reviewedPagePending && !request.reviewedPage)
   ) {
     throw new Error("The project, target editions, model, or saved version changed. Review the request again.");
   }
   if (
     request.editions.length < 1 ||
-    (request.editions.length === 1 && !request.references?.length) ||
+    (request.editions.length === 1 && !request.references?.length &&
+      !request.reviewedPagePending && !request.reviewedPage) ||
     request.sourceReviewStates.length !== request.editions.length
   ) {
     throw new Error("The prepared batch request is invalid. Review the target editions again.");
@@ -1322,11 +1557,13 @@ function assertBatchRequestCurrent(
     }
   }
   assertReferenceContextAvailable(context.project, (request.references ?? [])
-    .filter((item) => !request.selectedResourceIds.includes(item.referenceId)));
+    .filter((item) => !request.selectedResourceIds.includes(item.referenceId) &&
+      !(request.reviewedPage && item.referenceId.startsWith(`reviewed-page-${request.requestId}-`))));
   const payload = {
     message: request.message,
     editions: request.editions.map(({ editionId, story }) => ({ editionId, story })),
-    ...(request.references ? { references: request.references } : {})
+    ...(request.references ? { references: request.references } : {}),
+    ...(request.reviewedPagePrompt ? { reviewedPage: request.reviewedPagePrompt } : {})
   };
   const referenceDigests = (request.references ?? []).map((reference) => digest(reference));
   if (
@@ -1366,4 +1603,24 @@ function generatedStorySchemaForPreview(): Record<string, unknown> {
 
 function digest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
+}
+
+function pagePayloadDigest(payload: ReviewedPageEnvelopeV3["payload"]): string {
+  return sha256(canonicalJson({
+    representations: {
+      ...(payload.representations.text !== undefined
+        ? { text: payload.representations.text } : {}),
+      ...(payload.representations.png ? {
+        png: {
+          data: Buffer.from(payload.representations.png.data).toString("base64"),
+          mimeType: payload.representations.png.mimeType,
+          sha256: payload.representations.png.sha256,
+          byteLength: payload.representations.png.byteLength,
+          pixelWidth: payload.representations.png.pixelWidth,
+          pixelHeight: payload.representations.png.pixelHeight
+        }
+      } : {})
+    },
+    provenance: payload.provenance
+  }));
 }

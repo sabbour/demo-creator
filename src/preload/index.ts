@@ -11,6 +11,7 @@ import { videoToolsChannels } from "../shared/video-tools.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
 import { chatStreamChannel, type ChatStreamEvent } from "../shared/chat-stream.js";
 import { resourcePreviewChannels } from "../shared/reference-preview.js";
+import { createReferenceBrowserApi } from "./reference-browser.js";
 import { voiceIpcChannels } from "../shared/voice.js";
 import { welcomeChatChannels } from "../shared/welcome-chat.js";
 import {
@@ -32,6 +33,7 @@ async function invokeCopilot(channel: string, ...args: unknown[]) {
 }
 
 const api: DesktopApi = {
+  referenceBrowser: createReferenceBrowserApi(ipcRenderer),
   getLocalVoiceSetupStatus: () => ipcRenderer.invoke(voiceIpcChannels.setupStatus),
   startDictation: (request) => ipcRenderer.invoke(voiceIpcChannels.start, request),
   appendDictationAudio: (request) => ipcRenderer.invoke(voiceIpcChannels.appendAudio, request),

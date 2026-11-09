@@ -1126,6 +1126,10 @@ export function fluentDialogFromElement(
     if (!element) {
       return;
     }
+    if (surface === element) {
+      setPortalVisibility(open);
+      return;
+    }
     surface = element as FluentDialogElement;
     setPortalVisibility(open);
     Object.defineProperties(surface, {

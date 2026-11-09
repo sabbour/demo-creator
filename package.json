@@ -33,6 +33,7 @@
     "electron": "42.11.18",
     "electron-builder": "26.18.0",
     "esbuild": "0.28.2",
+    "node-addon-api": "8.9.2",
     "node-gyp": "12.4.0",
     "playwright-core": "1.64.1",
     "tsx": "4.23.15",
@@ -52,7 +53,8 @@
       "node_modules/@github/copilot-sdk/**/*",
       "node_modules/@github/copilot-sdk-win32-x64/**/*",
       "node_modules/@resvg/resvg-js/**/*",
-      "dist/native/video-tools-paths.node"
+      "dist/native/video-tools-paths.node",
+      "dist/native/webview2_host.node"
     ],
     "win": {
       "target": "dir"

@@ -1,0 +1,158 @@
+import assert from "node:assert/strict";
+import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import path from "node:path";
+import test from "node:test";
+import { makeTestDirectory } from "./helpers.js";
+
+test("build stages and unpacks the browser addon at its fixed loader path", async () => {
+  const build = await readFile("scripts/build.mjs", "utf8");
+  const sdk = await readFile("scripts/webview2-sdk.mjs", "utf8");
+  const manifest = JSON.parse(await readFile("package.json", "utf8"));
+  const lock = JSON.parse(await readFile("package-lock.json", "utf8"));
+  const spikeLock = JSON.parse(await readFile("spikes/webview2-host/package-lock.json", "utf8"));
+  const gyp = await readFile("native/webview2-host/binding.gyp", "utf8");
+  const controller = await readFile("src/main/reference-browser.ts", "utf8");
+  assert.match(build, /"native", "webview2-host"/);
+  assert.match(build, /"Release", "webview2_host\.node"/);
+  assert.match(build, /nativeOutput, "webview2_host\.node"/);
+  assert.ok(manifest.build.asarUnpack.includes("dist/native/webview2_host.node"));
+  assert.match(controller, /"native", "webview2_host\.node"/);
+  assert.equal(manifest.devDependencies["node-addon-api"], "8.9.2");
+  assert.equal(lock.packages[""].devDependencies["node-addon-api"], "8.9.2");
+  assert.equal(lock.packages["node_modules/node-addon-api"].integrity,
+    spikeLock.packages["node_modules/node-addon-api"].integrity);
+  assert.match(gyp, /require\('node-addon-api'\)\.include_dir/);
+  assert.match(build, /await ensureWebView2Sdk\(root\)/);
+  assert.ok(build.indexOf("await ensureWebView2Sdk(root)") < build.indexOf("await rm(output"));
+  assert.match(sdk, /WebView2EnvironmentOptions\.h/);
+  assert.match(sdk, /WebView2LoaderStatic\.lib/);
+  assert.match(sdk, /1\.0\.4314\.35/);
+  assert.match(build, /sdkPackage, "LICENSE\.txt"/);
+  assert.match(build, /sdkPackage, "NOTICE\.txt"/);
+});
+
+test("Windows build rejects missing or wrong-version SDK inputs before native builds", async (t) => {
+  if (process.platform !== "win32") return t.skip("Windows build preflight");
+  const fixture = await makeTestDirectory();
+  try {
+    const scripts = path.join(fixture.path, "scripts");
+    const sdk = path.join(fixture.path, "spikes", "webview2-host", "third_party", "Microsoft.Web.WebView2");
+    await mkdir(scripts, { recursive: true });
+    await copyFile("scripts/build.mjs", path.join(scripts, "build.mjs"));
+    await copyFile("scripts/webview2-sdk.mjs", path.join(scripts, "webview2-sdk.mjs"));
+    await mkdir(path.join(fixture.path, "dist"), { recursive: true });
+    await writeFile(path.join(fixture.path, "dist", "sentinel.txt"), "keep");
+    const rejects = (message: RegExp, env = process.env) => assert.throws(
+      () => execFileSync(process.execPath, ["scripts\\build.mjs"], {
+        cwd: fixture.path, encoding: "utf8", stdio: "pipe", env, timeout: 30000
+      }),
+      message
+    );
+    rejects(/WebView2 SDK setup requires NuGet CLI on PATH/, { ...process.env, PATH: "" });
+    assert.equal(await readFile(path.join(fixture.path, "dist", "sentinel.txt"), "utf8"), "keep");
+    await mkdir(path.join(sdk, "build", "native", "include"), { recursive: true });
+    await mkdir(path.join(sdk, "build", "native", "x64"), { recursive: true });
+    await writeFile(path.join(sdk, "Microsoft.Web.WebView2.nuspec"), "<id>Microsoft.Web.WebView2</id><version>1.0.0.0</version>");
+    await writeFile(path.join(sdk, "build", "native", "include", "WebView2.h"), "");
+    await writeFile(path.join(sdk, "build", "native", "include", "WebView2EnvironmentOptions.h"), "");
+    await writeFile(path.join(sdk, "build", "native", "x64", "WebView2LoaderStatic.lib"), "");
+    await writeFile(path.join(sdk, "LICENSE.txt"), "");
+    await writeFile(path.join(sdk, "NOTICE.txt"), "");
+    rejects(/WebView2 SDK 1\.0\.4314\.35 build inputs or notices are missing or have the wrong version/);
+    assert.equal(await readFile(path.join(fixture.path, "dist", "sentinel.txt"), "utf8"), "keep");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("SDK setup uses the official pinned package and publishes only valid inputs", async () => {
+  const fixture = await makeTestDirectory();
+  try {
+    const modulePath = path.resolve("scripts/webview2-sdk.mjs");
+    const script = `
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+      const { ensureWebView2Sdk } = await import(pathToFileURL(process.argv[1]));
+      const root = process.argv[2];
+      let calls = 0;
+      const run = (exe, args) => {
+        calls++;
+        assert.equal(exe, "nuget");
+        assert.deepEqual(args.slice(0, 6), ["install", "Microsoft.Web.WebView2", "-Version", "1.0.4314.35", "-Source", "https://www.nuget.org/api/v2/"]);
+        assert.ok(args.includes("-NonInteractive"));
+        assert.ok(args.includes("-DirectDownload"));
+        assert.equal(args[args.indexOf("-PackageSaveMode") + 1], "nuspec;nupkg");
+        const sdk = path.join(args[args.indexOf("-OutputDirectory") + 1], "Microsoft.Web.WebView2");
+        for (const [file, text] of [
+          ["Microsoft.Web.WebView2.nuspec", "<id>Microsoft.Web.WebView2</id><version>1.0.4314.35</version>"],
+          ["build/native/include/WebView2.h", ""],
+          ["build/native/include/WebView2EnvironmentOptions.h", ""],
+          ["build/native/x64/WebView2LoaderStatic.lib", ""],
+          ["LICENSE.txt", "license"], ["NOTICE.txt", "notice"]
+        ]) {
+          const target = path.join(sdk, file);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.writeFileSync(target, text);
+        }
+        return { status: 0 };
+      };
+      const sdk = await ensureWebView2Sdk(root, run);
+      assert.equal(fs.readFileSync(path.join(sdk, "LICENSE.txt"), "utf8"), "license");
+      assert.equal(fs.readFileSync(path.join(sdk, "NOTICE.txt"), "utf8"), "notice");
+      assert.equal(await ensureWebView2Sdk(root, run), sdk);
+      assert.equal(calls, 1);
+      assert.equal(fs.existsSync(path.join(path.dirname(sdk), ".webview2-installing")), false);
+    `;
+    execFileSync(process.execPath, ["--input-type=module", "-e", script, modulePath, fixture.path], {
+      encoding: "utf8", timeout: 30000
+    });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("SDK setup failure and concurrent setup leave the SDK destination untouched", async () => {
+  const fixture = await makeTestDirectory();
+  try {
+    const modulePath = path.resolve("scripts/webview2-sdk.mjs");
+    const script = `
+      import assert from "node:assert/strict";
+      import fs from "node:fs";
+      import path from "node:path";
+      import { pathToFileURL } from "node:url";
+      const { ensureWebView2Sdk } = await import(pathToFileURL(process.argv[1]));
+      const root = process.argv[2];
+      const parent = path.join(root, "spikes", "webview2-host", "third_party");
+      await assert.rejects(ensureWebView2Sdk(root, () => ({ status: 1 })), /NuGet could not install/);
+      assert.equal(fs.existsSync(path.join(parent, "Microsoft.Web.WebView2")), false);
+      assert.equal(fs.existsSync(path.join(parent, ".webview2-installing")), false);
+      await assert.rejects(ensureWebView2Sdk(root, (exe, args) => {
+        fs.mkdirSync(path.join(args[args.indexOf("-OutputDirectory") + 1], "Microsoft.Web.WebView2"));
+        return { status: 0 };
+      }), /build inputs or notices are missing/);
+      assert.equal(fs.existsSync(path.join(parent, "Microsoft.Web.WebView2")), false);
+      assert.equal(fs.existsSync(path.join(parent, ".webview2-installing")), false);
+      fs.mkdirSync(path.join(parent, ".webview2-installing"));
+      await assert.rejects(ensureWebView2Sdk(root, () => { throw Error("must not run"); }), /already in progress or was interrupted/);
+      assert.equal(fs.existsSync(path.join(parent, "Microsoft.Web.WebView2")), false);
+    `;
+    execFileSync(process.execPath, ["--input-type=module", "-e", script, modulePath, fixture.path], {
+      encoding: "utf8", timeout: 30000
+    });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("native navigation can recover after a page load fails but not after process failure", async () => {
+  const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
+  const method = source.slice(source.indexOf("Napi::Value NavigateReferenceUrl("),
+    source.indexOf("Napi::Value SetBounds("));
+  assert.match(method, /!authorReferenceEnabled_.*!IsHttpAuthorUri/s);
+  assert.match(method, /!webView_ \|\| closed_ \|\| processFailed_ \|\| loadPending_/);
+  assert.doesNotMatch(method, /!loaded_/);
+  assert.match(method, /webView_->Navigate/);
+});

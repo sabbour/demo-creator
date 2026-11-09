@@ -78,6 +78,8 @@ function makeRendererContext(): RendererContext {
     activeProjectLayoutVersion: undefined,
     settingsProjectFilePath: null,
     project: null,
+    m1dReferenceBrowserState: null,
+    m1dDialogs: { guard() {} },
     savedProject: null,
     savedFingerprint: "",
     version: "",

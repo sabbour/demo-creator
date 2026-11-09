@@ -159,14 +159,33 @@ test("browser IPC rejects untrusted, subframe, and stale-window callers first", 
   first.webContents.getURL = () => "file:///demo-creator/index.html";
   first.frame.url = "file:///demo-creator/other.html";
 
+  const eventChannels = new Set([
+    referenceBrowserChannels.tabOut,
+    referenceBrowserChannels.stateChanged,
+    referenceBrowserChannels.stateChangedV3,
+    referenceBrowserChannels.pageEvidenceChanged
+  ]);
   for (const channel of Object.values(referenceBrowserChannels).filter(
-    (value) => value !== referenceBrowserChannels.tabOut &&
-      value !== referenceBrowserChannels.stateChanged
+    (value) => !eventChannels.has(value as typeof referenceBrowserChannels.tabOut)
   )) {
     await assert.rejects(invoke(handlers, channel, untrusted, "not-an-id"), /only available/);
     await assert.rejects(invoke(handlers, channel, subframe, "not-an-id"), /only available/);
     await assert.rejects(invoke(handlers, channel, staleUrl, "not-an-id"), /only available/);
   }
+});
+
+test("every reference-browser invoke channel has a registered main handler", () => {
+  const { handlers } = makeHarness();
+  const eventChannels = new Set<string>([
+    referenceBrowserChannels.tabOut,
+    referenceBrowserChannels.stateChanged,
+    referenceBrowserChannels.stateChangedV3,
+    referenceBrowserChannels.pageEvidenceChanged
+  ]);
+  const expected = Object.values(referenceBrowserChannels)
+    .filter((channel) => !eventChannels.has(channel))
+    .sort();
+  assert.deepEqual([...handlers.keys()].sort(), expected);
 });
 
 test("IPC accepts only registered fixtures and exact bounded layout data", async () => {
@@ -299,11 +318,24 @@ test("preload exposes only typed operations through its factory", async () => {
   const api = createReferenceBrowserApi(ipcRenderer);
 
   assert.deepEqual(Object.keys(api).sort(), [
-    "cancel", "captureLocal", "close", "focus", "giveControlBack", "hideForOverlay",
-    "layout", "onStateChanged", "onTabOut", "open", "releaseOverlay", "state", "takeOver"
+    "beginPageReview", "cancel", "cancelPageRead", "captureLocal", "close", "closePopup",
+    "completePageReview", "completeSiteConnect", "connectSite", "disconnectSite",
+    "focus", "giveControlBack", "hideForOverlay", "layout", "navigateReference",
+    "onPageEvidenceStateChanged", "onStateChanged", "onStateChangedV3", "onTabOut",
+    "open", "openProjectReference", "pendingCleanup", "prepareReviewedPageRequest", "projectOwner",
+    "readPageLocal", "releaseOverlay", "retryCleanup", "sendWithReviewedPage", "state", "stateV3",
+    "takeOver", "updatePageReview"
   ]);
   await api.open("synthetic-reference");
   assert.deepEqual(calls, [[referenceBrowserChannels.open, "synthetic-reference"]]);
+  await api.closePopup("browser-id", "123");
+  assert.deepEqual(calls[1], [referenceBrowserChannels.closePopup, "browser-id", "123"]);
+  await api.pendingCleanup();
+  await api.retryCleanup("browser-id");
+  assert.deepEqual(calls.slice(2), [
+    [referenceBrowserChannels.pendingCleanup],
+    [referenceBrowserChannels.retryCleanup, "browser-id"]
+  ]);
   const unsubscribe = api.onTabOut(() => undefined);
   assert.ok(listeners.has(referenceBrowserChannels.tabOut));
   unsubscribe();
@@ -317,19 +349,18 @@ test("preload exposes only typed operations through its factory", async () => {
 test("IPC cleanup removes every handler but leaves no generic browser dispatch", () => {
   const { dispose, removed } = makeHarness();
   dispose();
-  assert.deepEqual(removed.sort(), [
-    referenceBrowserChannels.cancel,
-    referenceBrowserChannels.captureLocal,
-    referenceBrowserChannels.close,
-    referenceBrowserChannels.focus,
-    referenceBrowserChannels.giveControlBack,
-    referenceBrowserChannels.hideForOverlay,
-    referenceBrowserChannels.layout,
-    referenceBrowserChannels.open,
-    referenceBrowserChannels.releaseOverlay,
-    referenceBrowserChannels.state,
-    referenceBrowserChannels.takeOver
-  ].sort());
+  const eventChannels = new Set<string>([
+    referenceBrowserChannels.tabOut,
+    referenceBrowserChannels.stateChanged,
+    referenceBrowserChannels.stateChangedV3,
+    referenceBrowserChannels.pageEvidenceChanged
+  ]);
+  assert.deepEqual(removed.sort(), Object.values(referenceBrowserChannels)
+    .filter((channel) => !eventChannels.has(channel))
+    .sort());
   assert.equal(Object.values(referenceBrowserChannels).some((channel) =>
-    /script|cdp|navigate|execute/i.test(channel)), false);
+    /script|cdp|execute/i.test(channel)), false);
+  assert.ok(Object.values(referenceBrowserChannels).includes(
+    referenceBrowserChannels.navigateReference
+  ));
 });

@@ -4820,3 +4820,10 @@ svg.empty-state-icon {
   .chat-image-open { width: 72px; height: 56px; }
   .chat-image-remove { grid-column: 2; justify-self: start; }
 }
+.reference-browser-popup-bar {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  min-height: 40px;
+}

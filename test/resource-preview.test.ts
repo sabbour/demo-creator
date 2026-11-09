@@ -171,13 +171,24 @@ test("video poster uses only verified configured tools, fixed bounded commands, 
   } finally { await directory.cleanup(); }
 });
 
-test("preview/annotation/authenticated-read IPC checks trust first and binds every request to retained identities", async () => {
+test("preview and annotation IPC checks trust first and keeps authenticated page reads unsupported", async () => {
   const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
   const id = randomUUID(), version = "a".repeat(64), revision = randomUUID(), calls: unknown[][] = [];
   const trusted = { allowed: true };
+  const store = {
+    getOpenProjectContext: () => ({
+      project: {
+        references: [{
+          id,
+          kind: "webPage",
+          preview: { sourceUrl: "https://example.test/account" }
+        }]
+      }
+    })
+  } as unknown as ProjectStore;
   registerResourcePreviewIpc((channel, handler) => handlers.set(channel, handler),
     (event) => { if (event !== trusted) throw new Error("Untrusted"); },
-    { getOpenProjectContext: () => ({ project: { references: [{ id, kind: "webPage", uri: "https://portal.azure.com" }] } }) } as any,
+    store,
     { refreshLink: async (...args) => { calls.push(["refresh", ...args]); return {} as any; } },
     { get: async (...args) => { calls.push(["preview", ...args]); return {} as any; } },
     { get: async (...args) => { calls.push(["get", ...args]); return {} as any; },
@@ -193,9 +204,16 @@ test("preview/annotation/authenticated-read IPC checks trust first and binds eve
   await handlers.get(resourcePreviewChannels.annotationsReview)!(trusted, id, version, revision, version);
   assert.deepEqual(calls, [["preview", id, version], ["refresh", id, version, false], ["get", id, version],
     ["stage", id, version, version, []], ["review", id, version, revision, version]]);
-  const unsupported = handlers.get(resourcePreviewChannels.authenticatedRead)!(trusted, id) as { status: string; message: string };
-  assert.equal(unsupported.status, "unsupported"); assert.match(unsupported.message, /No sign-in page was opened/);
-  assert.throws(() => handlers.get(resourcePreviewChannels.authenticatedRead)!(trusted, randomUUID()), /saved link/);
+  const unsupported = handlers.get(resourcePreviewChannels.authenticatedRead)!(trusted, id);
+  assert.deepEqual(unsupported, {
+    referenceId: id,
+    status: "unsupported",
+    message: "Authenticated reference reading is not available yet. No sign-in page was opened and no private content was read."
+  });
+  assert.throws(
+    () => handlers.get(resourcePreviewChannels.authenticatedRead)!(trusted, randomUUID()),
+    /Choose a saved link reference to read/
+  );
   assert.throws(() => handlers.get(resourcePreviewChannels.preview)!(trusted, "..\\private", version));
   assert.throws(() => handlers.get(resourcePreviewChannels.refreshLink)!(trusted, id, version, "true"));
 });

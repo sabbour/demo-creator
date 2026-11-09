@@ -1,8 +1,14 @@
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron";
 import {
   referenceBrowserChannels,
-  referenceBrowserFixtureIds,
-  type ReferenceBrowserLayout
+  referenceBrowserSourceIds,
+  type ReferenceSiteActionV3,
+  type ReferenceBrowserLayout,
+  type PrepareReviewedPageRequestV3,
+  type PageReadRequestV3,
+  type BeginPageReviewV3,
+  type UpdatePageReviewV3,
+  type CompletePageReviewV3
 } from "../shared/reference-browser.js";
 import {
   ReferenceBrowserController,
@@ -32,9 +38,9 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
   };
 
   handle(referenceBrowserChannels.open, 1, (window, args) => {
-    const fixtureId = args[0];
-    if (!isFixtureId(fixtureId)) throw new Error("This browser fixture is not registered.");
-    return options.controller.open(window, fixtureId);
+    const sourceId = args[0];
+    if (!isSourceId(sourceId)) throw new Error("This browser source is not registered.");
+    return options.controller.open(window, sourceId);
   });
   handle(referenceBrowserChannels.layout, 2, (window, args) => {
     const browserId = requireBrowserId(args[0]);
@@ -48,8 +54,50 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
     options.controller.cancel(window, requireBrowserId(args[0])));
   handle(referenceBrowserChannels.close, 1, (window, args) =>
     options.controller.close(window, requireBrowserId(args[0])));
+  handle(referenceBrowserChannels.pendingCleanup, 0, (window) =>
+    options.controller.listPendingCleanup(window));
+  handle(referenceBrowserChannels.retryCleanup, 1, (window, args) =>
+    options.controller.retryCleanup(window, requireBrowserId(args[0])));
   handle(referenceBrowserChannels.state, 1, (window, args) =>
     options.controller.state(window, requireBrowserId(args[0])));
+  handle(referenceBrowserChannels.stateV3, 1, (window, args) =>
+    options.controller.stateV3(window, requireBrowserId(args[0])));
+  handle(referenceBrowserChannels.projectOwner, 0, (window) =>
+    options.controller.projectOwner(window));
+  handle(referenceBrowserChannels.navigateReference, 2, (window, args) =>
+    options.controller.navigateReference(
+      window,
+      requireBrowserId(args[0]),
+      requireWebsiteAddress(args[1])
+    ));
+  handle(referenceBrowserChannels.closePopup, 2, (window, args) => {
+    if (typeof args[1] !== "string" || !/^[1-9][0-9]{0,19}$/u.test(args[1])) {
+      throw new Error("The sign-in window request is invalid.");
+    }
+    return options.controller.closePopup(window, requireBrowserId(args[0]), args[1]);
+  });
+  handle(referenceBrowserChannels.openProjectReference, 1, (window, args) =>
+    options.controller.openProjectReference(window, requireProjectAction(args[0])));
+  handle(referenceBrowserChannels.connectSite, 1, (window, args) =>
+    options.controller.connectSite(window, requireProjectAction(args[0])));
+  handle(referenceBrowserChannels.completeSiteConnect, 1, (window, args) =>
+    options.controller.completeSiteConnect(window, requireConnectionAction(args[0])));
+  handle(referenceBrowserChannels.disconnectSite, 1, (window, args) =>
+    options.controller.disconnectSite(window, requireConnectionAction(args[0])));
+  handle(referenceBrowserChannels.prepareReviewedPageRequest, 1, (window, args) =>
+    options.controller.prepareReviewedPageRequest(window, requirePagePreparation(args[0])));
+  handle(referenceBrowserChannels.readPageLocal, 1, (window, args) =>
+    options.controller.readPageLocal(window, requirePageRead(args[0])));
+  handle(referenceBrowserChannels.beginPageReview, 1, (window, args) =>
+    options.controller.beginPageReview(window, requireBeginPageReview(args[0])));
+  handle(referenceBrowserChannels.updatePageReview, 1, (window, args) =>
+    options.controller.updatePageReview(window, requireUpdatePageReview(args[0])));
+  handle(referenceBrowserChannels.completePageReview, 1, (window, args) =>
+    options.controller.completePageReview(window, requireCompletePageReview(args[0])));
+  handle(referenceBrowserChannels.sendWithReviewedPage, 1, (window, args) =>
+    options.controller.sendWithReviewedPage(window, requireReviewedPageSend(args[0])));
+  handle(referenceBrowserChannels.cancelPageRead, 1, (window, args) =>
+    options.controller.cancelPageRead(window, requireCancelPageRead(args[0]).requestId));
   handle(referenceBrowserChannels.takeOver, 2, (window, args) =>
     options.controller.takeOver(
       window,
@@ -85,22 +133,129 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
       window.webContents.send(referenceBrowserChannels.stateChanged, state);
     }
   });
+  const removeStateChangedV3Listener = options.controller.onStateChangedV3((window, state) => {
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send(referenceBrowserChannels.stateChangedV3, state);
+    }
+  });
+  const removePageEvidenceListener = options.controller.onPageEvidenceStateChanged((window, state) => {
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send(referenceBrowserChannels.pageEvidenceChanged, state);
+    }
+  });
 
   return () => {
     for (const channel of Object.values(referenceBrowserChannels)) {
       if (channel !== referenceBrowserChannels.tabOut &&
-          channel !== referenceBrowserChannels.stateChanged) {
+          channel !== referenceBrowserChannels.stateChanged &&
+          channel !== referenceBrowserChannels.stateChangedV3 &&
+          channel !== referenceBrowserChannels.pageEvidenceChanged) {
         options.ipcMain.removeHandler(channel);
       }
     }
     removeTabOutListener();
     removeStateChangedListener();
+    removeStateChangedV3Listener();
+    removePageEvidenceListener();
   };
 }
 
-function isFixtureId(value: unknown): value is (typeof referenceBrowserFixtureIds)[number] {
+function requireRecord(value: unknown, keys: string, allowed?: string[]): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("The page review request is invalid.");
+  }
+  const record = value as Record<string, unknown>;
+  const actual = Object.keys(record).sort().join(",");
+  if (actual !== keys && (!allowed || Object.keys(record).some((key) => !allowed.includes(key)))) {
+    throw new Error("The page review request is invalid.");
+  }
+  return record;
+}
+
+function requirePagePreparation(value: unknown): PrepareReviewedPageRequestV3 {
+  const record = requireRecord(value, [
+    "message", "pageReferenceId", "selectedReferenceIds", "targetEditionIds", "modelId"
+  ].sort().join(","), [
+    "message", "pageReferenceId", "selectedReferenceIds", "targetEditionIds",
+    "modelId", "reasoningEffort", "references"
+  ]);
+  if (typeof record.message !== "string" ||
+      !Array.isArray(record.targetEditionIds) ||
+      !Array.isArray(record.selectedReferenceIds) ||
+      typeof record.pageReferenceId !== "string" ||
+      typeof record.modelId !== "string" ||
+      (record.reasoningEffort !== undefined && typeof record.reasoningEffort !== "string") ||
+      (record.references !== undefined && !Array.isArray(record.references))) {
+    throw new Error("The page request is invalid.");
+  }
+  return record as unknown as PrepareReviewedPageRequestV3;
+}
+
+function requirePageRead(value: unknown): PageReadRequestV3 {
+  const record = requireRecord(value, [
+    "browserId", "expectedControlEpoch", "expectedNavigationGeneration", "expectedOwnerGeneration",
+    "expectedPageRevision", "protocolVersion", "referenceId", "representation", "requestId"
+  ].sort().join(","));
+  return record as unknown as PageReadRequestV3;
+}
+
+function requireBeginPageReview(value: unknown): BeginPageReviewV3 {
+  const record = requireRecord(value, "evidenceId,expectedEvidenceRevision,expectedPayloadSha256,requestId,selection");
+  if (typeof record.requestId !== "string" || typeof record.evidenceId !== "string" ||
+      typeof record.expectedEvidenceRevision !== "number" ||
+      typeof record.expectedPayloadSha256 !== "string" ||
+      !record.selection || typeof record.selection !== "object" || Array.isArray(record.selection)) {
+    throw new Error("The page review request is invalid.");
+  }
+  return record as unknown as BeginPageReviewV3;
+}
+
+function requireUpdatePageReview(value: unknown): UpdatePageReviewV3 {
+  const record = requireRecord(value, "expectedReviewRevision,reviewId", [
+    "reviewId", "expectedReviewRevision", "textRanges", "imageRedactions"
+  ]);
+  if (typeof record.reviewId !== "string" || typeof record.expectedReviewRevision !== "number" ||
+      (record.textRanges !== undefined && !Array.isArray(record.textRanges)) ||
+      (record.imageRedactions !== undefined && !Array.isArray(record.imageRedactions))) {
+    throw new Error("The page review update is invalid.");
+  }
+  return record as unknown as UpdatePageReviewV3;
+}
+
+function requireCompletePageReview(value: unknown): CompletePageReviewV3 {
+  const record = requireRecord(value, "expectedPayloadSha256,expectedReviewRevision,redactionConfirmed,reviewId");
+  if (typeof record.reviewId !== "string" ||
+      typeof record.expectedReviewRevision !== "number" ||
+      typeof record.expectedPayloadSha256 !== "string" ||
+      record.redactionConfirmed !== true) {
+    throw new Error("The page review confirmation is invalid.");
+  }
+  return record as unknown as CompletePageReviewV3;
+}
+
+function requireReviewedPageSend(value: unknown): {
+  requestId: string; reviewId: string; expectedReviewRevision: number; expectedPayloadSha256: string;
+} {
+  const record = requireRecord(value, "expectedPayloadSha256,expectedReviewRevision,requestId,reviewId");
+  if (typeof record.requestId !== "string" || typeof record.reviewId !== "string" ||
+      typeof record.expectedReviewRevision !== "number" ||
+      typeof record.expectedPayloadSha256 !== "string") {
+    throw new Error("The reviewed-page Send request is invalid.");
+  }
+  return record as unknown as {
+    requestId: string; reviewId: string; expectedReviewRevision: number; expectedPayloadSha256: string;
+  };
+}
+
+function requireCancelPageRead(value: unknown): { requestId: string } {
+  const record = requireRecord(value, "requestId");
+  if (typeof record.requestId !== "string") throw new Error("The page cancellation is invalid.");
+  return { requestId: record.requestId };
+}
+
+function isSourceId(value: unknown): value is (typeof referenceBrowserSourceIds)[number] {
   return typeof value === "string" &&
-    (referenceBrowserFixtureIds as readonly string[]).includes(value);
+    (referenceBrowserSourceIds as readonly string[]).includes(value);
 }
 
 function requireBrowserId(value: unknown): string {
@@ -109,6 +264,75 @@ function requireBrowserId(value: unknown): string {
     throw new Error("The browser ID is invalid.");
   }
   return value;
+}
+
+function requireProjectAction(value: unknown): ReferenceSiteActionV3 {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("The saved-reference browser request is invalid.");
+  }
+  const action = value as Record<string, unknown>;
+  const keys = Object.keys(action).sort();
+  if (keys.join(",") !== "expectedOwnerGeneration,expectedOwnerVersion,protocolVersion,referenceId" ||
+      action.protocolVersion !== 3 ||
+      typeof action.referenceId !== "string" ||
+      action.referenceId.trim().length === 0 ||
+      action.referenceId.length > 200 ||
+      typeof action.expectedOwnerVersion !== "string" ||
+      !/^[a-f0-9]{64}$/i.test(action.expectedOwnerVersion) ||
+      typeof action.expectedOwnerGeneration !== "number" ||
+      !Number.isSafeInteger(action.expectedOwnerGeneration) ||
+      action.expectedOwnerGeneration < 0) {
+    throw new Error("The saved-reference browser request is invalid.");
+  }
+  return {
+    protocolVersion: 3,
+    referenceId: action.referenceId,
+    expectedOwnerVersion: action.expectedOwnerVersion,
+    expectedOwnerGeneration: action.expectedOwnerGeneration
+  };
+}
+
+function requireConnectionAction(value: unknown): {
+  protocolVersion: 3;
+  connectionId: string;
+  expectedConnectionRevision: number;
+} {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("The site connection request is invalid.");
+  }
+  const action = value as Record<string, unknown>;
+  const keys = Object.keys(action).sort();
+  if (keys.join(",") !== "connectionId,expectedConnectionRevision,protocolVersion" ||
+      action.protocolVersion !== 3 ||
+      typeof action.connectionId !== "string" ||
+      !/^[0-9a-f-]{36}$/i.test(action.connectionId) ||
+      typeof action.expectedConnectionRevision !== "number" ||
+      !Number.isSafeInteger(action.expectedConnectionRevision) ||
+      action.expectedConnectionRevision < 1) {
+    throw new Error("The site connection request is invalid.");
+  }
+  return {
+    protocolVersion: 3,
+    connectionId: action.connectionId,
+    expectedConnectionRevision: action.expectedConnectionRevision
+  };
+}
+
+function requireWebsiteAddress(value: unknown): string {
+  if (typeof value !== "string" || value.length > 8192) {
+    throw new Error("Enter a valid website address.");
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("Enter a valid website address.");
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") ||
+      !url.hostname || url.username || url.password) {
+    throw new Error("Use an HTTP or HTTPS website address without embedded credentials.");
+  }
+  return url.toString();
 }
 
 function requireLayout(value: unknown): ReferenceBrowserLayout {

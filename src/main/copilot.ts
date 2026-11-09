@@ -12,7 +12,9 @@ import { z } from "zod";
 import { a2uiCatalogId } from "../shared/a2ui.js";
 import {
   normalizeGeneratedChatBatchResult,
-  validateChatBatchPrompt
+  validateChatBatchPrompt,
+  validateReviewedPageChatBatchPrompt,
+  type ReviewedPageChatBatchPromptPayload
 } from "../shared/chat.js";
 import {
   welcomeProjectSetupResponseSchema,
@@ -50,6 +52,12 @@ import type {
   SdkCanvasStatusListener,
   SdkSessionEventListener
 } from "../shared/sdk-canvas.js";
+import {
+  canonicalJson,
+  readPngDimensions,
+  safePageSource,
+  sha256
+} from "./reference-page.js";
 
 export const resourceMetadataInstructions = [
   "Generate a title and description for each resource ID in the JSON message.",
@@ -1079,7 +1087,8 @@ export class CopilotService {
     reasoningEffort?: string,
     attachments: ResourceBlob[] = [],
     beforeSend?: () => Promise<void>,
-    onMessageDelta?: (delta: string) => void
+    onMessageDelta?: (delta: string) => void,
+    reviewedPageOptions?: { beforeDispatch: () => void }
   ): Promise<{ message: string; editions: Array<{ editionId: string; story: Story }> }> {
     if (typeof prompt !== "string" || prompt.trim().length === 0) {
       throw new Error("Review a chat message before you request a batch story change.");
@@ -1090,22 +1099,49 @@ export class CopilotService {
     } catch {
       throw new Error("The consented batch chat prompt is not valid JSON.");
     }
-    const request = validateChatBatchPrompt(payload);
+    if (Boolean(reviewedPageOptions) !== Boolean(
+      payload && typeof payload === "object" && "reviewedPage" in payload
+    )) {
+      throw new Error("The reviewed-page transport does not match the batch prompt.");
+    }
+    const reviewedRequest = reviewedPageOptions
+      ? validateReviewedPageChatBatchPrompt(payload)
+      : undefined;
+    const request = reviewedRequest ?? validateChatBatchPrompt(payload);
     if (request.references?.some(({ representation }) => representation.type === "resource")) {
       throw new Error("Resource selections must be prepared from retained project bytes before Send.");
     }
     const descriptors = (request.references ?? []).filter(({ representation }) => representation.type === "attachment");
-    if (descriptors.length !== attachments.length || descriptors.some(({ representation }, index) =>
+    const pagePng = reviewedRequest?.reviewedPage.png;
+    const ordinaryAttachmentCount = descriptors.length;
+    if (ordinaryAttachmentCount + (pagePng ? 1 : 0) !== attachments.length ||
+        descriptors.some(({ representation }, index) =>
       representation.type === "attachment" && (
         representation.mimeType !== attachments[index]!.mimeType ||
         representation.sha256 !== createHash("sha256").update(Buffer.from(attachments[index]!.data, "base64")).digest("hex") ||
         representation.byteLength !== Buffer.from(attachments[index]!.data, "base64").length))) {
       throw new Error("Attachment References need a verified SDK byte-attachment route before they can be sent.");
     }
-    this.assertImageAttachments(modelId, attachments);
-    if (reasoningEffort && !this.isReasoningEffortAvailable(modelId, reasoningEffort)) {
+    if (pagePng) {
+      const attachment = attachments[pagePng.attachmentIndex];
+      if (pagePng.attachmentIndex !== ordinaryAttachmentCount ||
+          pagePng.attachmentIndex !== attachments.length - 1 ||
+          !attachment || attachment.mimeType !== pagePng.mimeType) {
+        throw new Error("The reviewed page image is not in the expected attachment position.");
+      }
+      const bytes = Buffer.from(attachment.data, "base64");
+      if (bytes.toString("base64") !== attachment.data ||
+          bytes.byteLength !== pagePng.byteLength ||
+          createHash("sha256").update(bytes).digest("hex") !== pagePng.sha256) {
+        throw new Error("The reviewed page image failed its integrity check.");
+      }
+    }
+    if (!reviewedPageOptions) this.assertImageAttachments(modelId, attachments);
+    if (!reviewedPageOptions && reasoningEffort &&
+        !this.isReasoningEffortAvailable(modelId, reasoningEffort)) {
       throw new Error("The selected reasoning effort is no longer available for this model.");
     }
+    if (reviewedRequest) assertReviewedPagePayload(reviewedRequest, attachments);
     const editionIds = request.editions.map(({ editionId }) => editionId);
     return this.generateWithSchema(
       prompt,
@@ -1121,13 +1157,21 @@ export class CopilotService {
       beforeSend,
       onMessageDelta,
       undefined,
-      true
+      true,
+      undefined,
+      Boolean(reviewedPageOptions),
+      reviewedPageOptions?.beforeDispatch
     );
   }
 
   isModelAvailable(modelId: string): boolean {
     return !this.readinessPromise && !isRouterModel(modelId) &&
       this.client !== undefined && this.readyModels.has(modelId);
+  }
+
+  assertReviewedPageTransportAvailable(): void {
+    if (!this.client) throw new Error("The Copilot transport is unavailable.");
+    if (this.requestInFlight) throw new Error("Wait for the current Copilot request to finish.");
   }
 
   assertImageAttachments(modelId: string, attachments: ResourceBlob[]): void {
@@ -1302,12 +1346,17 @@ export class CopilotService {
     beforeSend?: () => Promise<void>,
     onMessageDelta?: (delta: string) => void,
     canvasOwnerContext?: EditionCanvasOwnerContext,
-    quotaEligible = false
+    quotaEligible = false,
+    signal?: AbortSignal,
+    skipReviewedImagePreflight = false,
+    beforeDispatch?: () => void
   ): Promise<T> {
-    if (isRouterModel(modelId)) {
+    if (!skipReviewedImagePreflight && isRouterModel(modelId)) {
       throw new Error(unsupportedModelMessage);
     }
-    if (!this.client || this.readinessPromise || !this.readyModels.has(modelId)) {
+    if (!this.client ||
+        (!skipReviewedImagePreflight &&
+          (this.readinessPromise || !this.readyModels.has(modelId)))) {
       throw new Error("Check Copilot and select a currently available model before you request a draft.");
     }
     if (this.requestInFlight) throw new Error("Wait for the current Copilot request to finish.");
@@ -1392,7 +1441,7 @@ export class CopilotService {
           if (delta) onMessageDelta(delta);
         });
       }
-      const recheckAccount = await Promise.race([
+      const recheckAccount = skipReviewedImagePreflight ? undefined : await Promise.race([
         this.recheckImageModelBeforeSend(modelId, attachments, session),
         interrupted
       ]);
@@ -1407,6 +1456,7 @@ export class CopilotService {
       if (attachments.length && !session.sendWithAttachments) {
         throw new Error("This SDK session has no verified attachment route. No request was sent.");
       }
+      beforeDispatch?.();
       const result = await Promise.race([interrupted, attachments.length
         ? this.sdkRequest(runId, () => session!.sendWithAttachments!(prompt, schema, attachments, this.requestTimeoutMs))
         : this.sdkRequest(runId, () => session!.sendAndWait(prompt, schema, this.requestTimeoutMs))]);
@@ -1671,6 +1721,57 @@ export class CopilotService {
       const { client: retiringClient, runtime: retiringRuntime } = this.retiringResources;
       await this.retireClientResources(retiringClient, retiringRuntime);
     }
+  }
+}
+
+function assertReviewedPagePayload(
+  request: ReviewedPageChatBatchPromptPayload,
+  attachments: ResourceBlob[]
+): void {
+  const page = request.reviewedPage;
+  const origin = new URL(page.provenance.source.origin);
+  const safeSource = safePageSource(`${page.provenance.source.origin}${page.provenance.source.path}`);
+  if (origin.protocol !== "https:" || origin.origin !== page.provenance.source.origin ||
+      safeSource.origin !== page.provenance.source.origin ||
+      safeSource.path !== page.provenance.source.path ||
+      page.provenance.source.path.includes("?") ||
+      page.provenance.source.path.includes("#") ||
+      !page.provenance.source.path.startsWith("/") ||
+      !page.provenance.capturedAt.endsWith("Z") ||
+      (page.text !== undefined && Buffer.byteLength(page.text, "utf8") > 65_536)) {
+    throw new Error("The reviewed page provenance or text is invalid.");
+  }
+  const png = page.png;
+  const blob = png ? attachments[png.attachmentIndex] : undefined;
+  const representations: Record<string, unknown> = {};
+  if (page.text !== undefined) representations.text = page.text;
+  if (png) {
+    if (!blob) throw new Error("The reviewed page image is missing from the attachment list.");
+    const bytes = Buffer.from(blob.data, "base64");
+    if (blob.mimeType !== png.mimeType || bytes.toString("base64") !== blob.data ||
+        bytes.byteLength !== png.byteLength ||
+        createHash("sha256").update(bytes).digest("hex") !== png.sha256) {
+      throw new Error("The reviewed page image failed its integrity check.");
+    }
+    const dimensions = readPngDimensions(bytes);
+    if (dimensions.width !== png.pixelWidth || dimensions.height !== png.pixelHeight) {
+      throw new Error("The reviewed page image dimensions changed before transport.");
+    }
+    representations.png = {
+      data: bytes.toString("base64"),
+      mimeType: png.mimeType,
+      sha256: png.sha256,
+      byteLength: png.byteLength,
+      pixelWidth: png.pixelWidth,
+      pixelHeight: png.pixelHeight
+    };
+  }
+  const digest = sha256(canonicalJson({
+    representations,
+    provenance: page.provenance
+  }));
+  if (digest !== page.payloadSha256) {
+    throw new Error("The reviewed page payload changed before transport.");
   }
 }
 

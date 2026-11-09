@@ -2,6 +2,7 @@ import {
   fluentButton,
   updateFluentButton
 } from "./fluent.js";
+import { ReferenceBrowserCleanup } from "./reference-browser-cleanup.js";
 import type {
   ReferenceBrowserApi,
   ReferenceBrowserCapture,
@@ -248,6 +249,9 @@ export function mountReferenceBrowser(
   const captureDetails = mustGet<HTMLElement>(root, "#capture-details");
 
   let browserId: string | null = null;
+  const cleanup = new ReferenceBrowserCleanup();
+  let recovering = true;
+  let recoveryFailed = false;
   let ownerGeneration: number | null = null;
   let state: ReferenceBrowserState | null = null;
   let captureUrl: string | null = null;
@@ -325,7 +329,7 @@ export function mountReferenceBrowser(
     operationStatus.textContent = operationMessage;
     operationStatus.hidden = operationMessage.length === 0;
     root.setAttribute("aria-busy", String(opening || controlPending || overlayPending || capturePending || closing));
-    setButtonDisabled(openButton, disposed || opening || browserId !== null ||
+    setButtonDisabled(openButton, disposed || opening || recovering || recoveryFailed || browserId !== null ||
       controlPending || overlayPending || capturePending || closing || closeUncertain);
     setButtonDisabled(takeOverButton, !actions.takeOver || invalidated);
     setButtonDisabled(giveControlBackButton, !actions.giveControlBack || invalidated);
@@ -342,7 +346,7 @@ export function mountReferenceBrowser(
       controlTransition || capturePending || controlPending || closing ||
       closeUncertain || overlayPending);
     setButtonDisabled(cancelButton, !ready || closing);
-    setButtonDisabled(closeButton, browserId === null || closing);
+    setButtonDisabled(closeButton, (browserId === null && !recoveryFailed) || closing || recovering);
     setButtonDisabled(closeHarnessButton, disposed);
   }
 
@@ -558,7 +562,7 @@ export function mountReferenceBrowser(
   }
 
   async function openBrowser(): Promise<void> {
-    if (disposed || opening || browserId !== null ||
+    if (disposed || opening || recovering || recoveryFailed || browserId !== null ||
         controlPending || overlayPending || capturePending || closing || closeUncertain) return;
     opening = true;
     invalidated = false;
@@ -579,6 +583,13 @@ export function mountReferenceBrowser(
         return;
       }
       if (result.kind === "unavailable") {
+        if (result.cleanupBrowserId) {
+          cleanup.remember(result.cleanupBrowserId);
+          browserId = result.cleanupBrowserId;
+          closeUncertain = true;
+          operationMessage = "Browser cleanup is still pending. Select Close browser to retry.";
+          return;
+        }
         const messages = {
           "unsupported-platform": "This fixture is available only on Windows.",
           "native-addon-missing": "The native browser is not available.",
@@ -821,6 +832,10 @@ export function mountReferenceBrowser(
   }
 
   async function closeBrowser(action: "close" | "cancel"): Promise<void> {
+    if (recoveryFailed && !disposed && !recovering) {
+      await recoverCleanup();
+      return;
+    }
     if (!browserId || closing || disposed) return;
     closing = true;
     const id = browserId;
@@ -830,24 +845,30 @@ export function mountReferenceBrowser(
     render();
     let focusOpen = false;
     let focusClose = false;
-    let focusWindow = false;
-    const result = await closeReferenceBrowser(api, id, action);
+    const result = cleanup.has(id)
+      ? await api.retryCleanup(id).catch(() => null)
+      : await closeReferenceBrowser(api, id, action);
     if (!disposed && browserId === id) {
       if (result?.kind === "closed") {
-        browserId = null;
+        cleanup.complete(id, result);
+        browserId = cleanup.first ?? null;
         ownerGeneration = null;
         state = null;
         invalidated = false;
-        closeUncertain = false;
+        closeUncertain = browserId !== null;
         overlayVisible = false;
         inactiveOverlayLatch = false;
         overlay.hidden = true;
-        operationMessage = action === "cancel" ? "The fixture browser was cancelled." : "The fixture browser was closed.";
-        focusOpen = true;
+        operationMessage = browserId
+          ? "Browser cleanup is still pending. Select Close browser to retry."
+          : action === "cancel" ? "The fixture browser was cancelled." : "The fixture browser was closed.";
+        focusOpen = browserId === null;
+        focusClose = browserId !== null;
       } else if (result?.kind === "cleanup-pending") {
+        cleanup.remember(id);
         closeUncertain = true;
-        operationMessage = "Browser cleanup is still pending. Close this fixture window.";
-        focusWindow = true;
+        operationMessage = "Browser cleanup is still pending. Select Close browser to retry.";
+        focusClose = true;
       } else {
         closeUncertain = true;
         operationMessage = "The browser could not be closed. Select Close browser to retry.";
@@ -859,7 +880,6 @@ export function mountReferenceBrowser(
       render();
       if (focusOpen) openButton.focus();
       else if (focusClose) closeButton.focus();
-      else if (focusWindow) closeHarnessButton.focus();
     }
   }
 
@@ -893,7 +913,30 @@ export function mountReferenceBrowser(
   window.addEventListener("resize", requestLayout);
   document.addEventListener("visibilitychange", onVisibilityChange);
 
+  async function recoverCleanup(): Promise<void> {
+    recovering = true;
+    render();
+    try {
+      const pending = await api.pendingCleanup();
+      if (disposed) return;
+      for (const id of pending) cleanup.remember(id);
+      browserId = cleanup.first ?? null;
+      closeUncertain = browserId !== null;
+      recoveryFailed = false;
+      if (browserId) operationMessage = "Browser cleanup is still pending. Select Close browser to retry.";
+    } catch {
+      if (!disposed) {
+        recoveryFailed = true;
+        operationMessage = "Browser cleanup status is unavailable. Select Close browser to try again.";
+      }
+    } finally {
+      recovering = false;
+      if (!disposed) render();
+    }
+  }
+
   render();
+  void recoverCleanup();
   return () => {
     if (disposed) return;
     disposed = true;

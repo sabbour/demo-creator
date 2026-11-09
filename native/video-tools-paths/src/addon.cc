@@ -23,6 +23,7 @@ constexpr size_t kMaxBuildNames = 100;
 constexpr size_t kMaxBuildSentinel = kMaxBuildNames + 1;
 constexpr DWORD kDirectoryShare = FILE_SHARE_READ;
 constexpr DWORD kFileShare = FILE_SHARE_READ;
+constexpr ULONG kSymlinkFlagRelative = 1;  // The user-mode SDK omits SYMLINK_FLAG_RELATIVE.
 
 struct Failure {
   std::string code;
@@ -322,13 +323,13 @@ std::wstring ReadAliasTarget(HANDLE alias, const std::wstring& linksDirectory) {
   const size_t targetEnd = targetStart + substituteLength;
   if (tag != IO_REPARSE_TAG_SYMLINK || payloadEnd > returned || targetStart < 20 ||
       targetEnd > payloadEnd || substituteLength == 0 || substituteLength % sizeof(wchar_t) != 0 ||
-      (flags & ~SYMLINK_FLAG_RELATIVE) != 0) {
+      (flags & ~kSymlinkFlagRelative) != 0) {
     Fail("unsafe", "The WinGet link is not one supported symbolic link.");
   }
   std::wstring target(reinterpret_cast<const wchar_t*>(data.data() + targetStart),
       substituteLength / sizeof(wchar_t));
   if (target.find(L'\0') != std::wstring::npos) Fail("unsafe", "The WinGet link target contains a null character.");
-  if (flags & SYMLINK_FLAG_RELATIVE) return NormalizeRelativeTarget(linksDirectory, target);
+  if (flags & kSymlinkFlagRelative) return NormalizeRelativeTarget(linksDirectory, target);
   if (target.rfind(L"\\??\\", 0) == 0) target.erase(0, 4);
   if (!IsDrivePath(target)) Fail("unsafe", "The WinGet link target uses an unsupported namespace.");
   return target;

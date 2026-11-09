@@ -14,6 +14,8 @@ describe playback, Pack Builder, live capture, or publishing.
   display width if it is smaller. At 720 CSS pixels or less, Chat moves below
   the active editor. At wider widths, Chat sits beside it.
 - For a source run, install Node.js `>=24`.
+- To build the Windows browser host, make the NuGet CLI available on `PATH`.
+  The build downloads WebView2 SDK `1.0.4314.35` from NuGet when it is missing.
 - To generate a draft or send a chat request, sign in with the stored Copilot
   user account. The app does not accept a token or use `gh` sign-in as a
   fallback.

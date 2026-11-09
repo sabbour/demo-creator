@@ -1,16 +1,46 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
 import type {
+  ProjectBrowserOwnerBindingV3,
+  ProjectReferenceOwnerResolverV3
+} from "./project-reference-owner.js";
+import type { ChatBatchSendResult } from "../shared/chat.js";
+import { ReferenceProfileProviderV3, type ReferenceProfileLeaseV3 } from "./reference-profile.js";
+import {
+  canonicalJson,
+  readPngDimensions,
+  redactPng,
+  safePageSource,
+  sanitizePageText,
+  sha256,
+  type VisiblePageRead
+} from "./reference-page.js";
+import type {
   ReferenceBrowserCapture,
   ReferenceBrowserCloseResult,
-  ReferenceBrowserFixtureId,
+  ReferenceBrowserSourceId,
   ReferenceBrowserLayout,
   ReferenceBrowserOpenResult,
   ReferenceBrowserState,
-  ReferenceBrowserTabOut
+  ReferenceBrowserTabOut,
+  ReferenceBrowserStateV3,
+  PageReadRequestV3,
+  ReferencePageEvidenceV3,
+  ProjectReferenceOwnerSnapshotV3,
+  ReferenceSiteActionV3,
+  ReferenceSiteConnectionV3,
+  PrepareReviewedPageRequestV3,
+  FrozenPageRequestV3,
+  BeginPageReviewV3,
+  PageReviewPreviewV3,
+  UpdatePageReviewV3,
+  CompletePageReviewV3,
+  PageStampV3,
+  ReviewedPageEnvelopeV3,
+  ReviewedPagePayloadV3
 } from "../shared/reference-browser.js";
 
 const captureLimitBytes = 8 * 1024 * 1024;
@@ -23,6 +53,21 @@ export interface ReferenceBrowserContext {
   projectFilePath: string;
   projectVersion: string;
   requestId: string;
+}
+
+export interface ReferenceBrowserProjectOwner extends ReferenceBrowserContext {
+  kind: "project";
+}
+
+export type ReferenceBrowserOwner = ReferenceBrowserProjectOwner;
+
+export interface ReferenceBrowserOwnerPort {
+  getCurrentOwner(window: ReferenceBrowserWindow): ReferenceBrowserOwner | null;
+  onChanged(listener: (window: ReferenceBrowserWindow) => void): () => void;
+}
+
+interface CanonicalOwner extends ReferenceBrowserProjectOwner {
+  projectFilePath: string;
 }
 
 function fixtureTaskIdentity(
@@ -82,17 +127,37 @@ interface NativeState {
   processFailed: boolean;
   inputGateReady: boolean;
   manualInputEnabled: boolean;
+  navigationGeneration?: number;
+  navigationPending?: boolean;
+  navigationError?: number;
+  popupStatus?: "none" | "initializing" | "open";
+  popupGeneration?: string;
+  popupPhase?: "" | "authorize" | "creating" | "attach" | "attaching";
+  popupNotice?: "" | "failed" | "limit";
 }
 
 interface NativeWebView {
   init(): Promise<NativeState>;
   loadFixture(html: string): Promise<void>;
+  loadPublicUrl?(url: string): Promise<void>;
+  loadReferenceUrl?(url: string): Promise<void>;
+  navigateReferenceUrl?(url: string): boolean;
   setBounds(x: number, y: number, width: number, height: number): boolean;
   setVisible(visible: boolean): boolean;
   setManualInput(enabled: boolean): boolean;
   focus(): boolean;
   releaseFocus(): boolean;
   captureLocal(): Promise<Uint8Array>;
+  initializePageTracker?(): Promise<void>;
+  readVisiblePage?(): Promise<string>;
+  readPageInfo?(): Promise<string>;
+  pageRevision?(): Promise<number>;
+  currentUri?(): string | null;
+  pageCollectorCapabilities?(): {
+    viewportRevision: "supported" | "unsupported";
+    textVisibility: "supported" | "unsupported";
+  };
+  isPageStampCurrent?(stamp: PageStampV3): boolean;
   fixtureDebugIdentity?(): Promise<ReferenceBrowserFixtureDebugIdentity>;
   fixtureDebugListenerStatus?(): "owned" | "absent" | "foreign" | "unknown";
   reportCaptureViewportMismatch(
@@ -105,6 +170,12 @@ interface NativeWebView {
   state(): NativeState;
   onTabOut(listener: (direction: "next" | "previous") => void): void;
   onProcessFailure(listener: () => void): void;
+  onNavigationCompleted?(listener: () => void): void;
+  onPopupAdmission?(listener: (phase: "start" | "ready") => boolean): void;
+  onPopupChanged?(listener: () => void): void;
+  cancelPopupCreation?(): Promise<boolean>;
+  closePopup?(generation: string): boolean;
+  approvePopup?(generation: string, phase: "authorize" | "attach"): boolean;
   onDiagnostic(listener: (diagnostic: ReferenceBrowserDiagnostic) => void): void;
   close(): boolean;
   waitForProcessExit(timeoutMs: number): Promise<boolean>;
@@ -115,14 +186,11 @@ interface NativeAddon {
   WebView2Host: new (
     parentHandle: Buffer,
     profilePath: string,
-    options?: { fixtureDebugging: { port: number } }
+    options?: {
+      fixtureDebugging?: { port: number };
+      authorReference?: boolean;
+    }
   ) => NativeWebView;
-}
-
-interface CanonicalContext {
-  projectFilePath: string;
-  projectVersion: string;
-  requestId: string;
 }
 
 interface PhysicalBounds {
@@ -180,16 +248,36 @@ export interface ReferenceBrowserFixtureTaskBinding {
 
 interface BrowserSession {
   browserId: string;
+  sourceKind: "fixture" | "project";
   window: ReferenceBrowserWindow;
-  owner: CanonicalContext;
+  owner: CanonicalOwner;
+  projectOwnerBinding?: ProjectBrowserOwnerBindingV3;
+  projectReference?: {
+    referenceId: string;
+    pageMode: "public" | "authenticated";
+    connection: ReferenceSiteConnectionV3 | null;
+    connectionRevision: number;
+    connectionOperationPending: boolean;
+    pageRevision: number;
+    nativePageRevision: number;
+    nativeNavigationGeneration: number;
+    profileLease: ReferenceProfileLeaseV3 | null;
+    pageRequestIds: Set<string>;
+    activePageReadRequestId: string | null;
+  };
   ownerGeneration: number;
-  navigationGeneration: 1;
+  navigationGeneration: number;
   host: NativeWebView | null;
   profilePath: string | null;
   profileAllocation: Promise<void> | null;
   profileAllocationUncertain: boolean;
+  pageRevisionPoll: ReturnType<typeof setInterval> | null;
+  pageRevisionPollPending: boolean;
+  popupTimer: ReturnType<typeof setTimeout> | null;
+  popupApproval: string | null;
   generation: number;
   lastLayoutSequence: number;
+  lastLayout: ReferenceBrowserLayout | null;
   bounds: PhysicalBounds;
   scaleFactor: number | null;
   visible: boolean;
@@ -212,6 +300,8 @@ interface BrowserSession {
   pendingCaptures: Set<Promise<ReferenceBrowserCapture>>;
   inputGateEstablished: boolean;
   closed: boolean;
+  hostCloseAcknowledged: boolean;
+  hostProcessExited: boolean;
   closeReason: "cancelled" | "context-changed" | "task-ended" | "operation-failed";
   closePromise: Promise<ReferenceBrowserCloseResult> | null;
   onWindowClosed: () => void;
@@ -219,8 +309,21 @@ interface BrowserSession {
 
 export interface ReferenceBrowserControllerOptions {
   tempDirectory: string;
-  fixtures: ReadonlyMap<ReferenceBrowserFixtureId, string>;
-  getContext(window: ReferenceBrowserWindow): ReferenceBrowserContext | null;
+  fixtures: ReadonlyMap<ReferenceBrowserSourceId, string>;
+  getContext?(window: ReferenceBrowserWindow): ReferenceBrowserContext | null;
+  projectOwnerResolver?: ProjectReferenceOwnerResolverV3;
+  openProjectReference?(referenceId: string): Promise<string>;
+  prepareReviewedPageRequest?(
+    input: PrepareReviewedPageRequestV3,
+    owner: { ownerRequestId: string; ownerGeneration: number; projectVersion: string }
+  ): Promise<FrozenPageRequestV3>;
+  assertReviewedPageReady?(requestId: string): Promise<void>;
+  sendReviewedPage?(
+    envelope: ReviewedPageEnvelopeV3,
+    fence: { assertCurrent(): Promise<void>; beforeDispatch(): void }
+  ): Promise<ChatBatchSendResult>;
+  cancelReviewedPageRequest?(requestId: string): void;
+  profileProvider?: ReferenceProfileProviderV3;
   getScaleFactor(window: ReferenceBrowserWindow, layout: ReferenceBrowserLayout): number;
   fixtureDebugging?: { port: number };
   fixtureTask?: ReferenceBrowserFixtureTaskBinding;
@@ -239,6 +342,7 @@ export interface ReferenceBrowserControllerOptions {
 
 export class ReferenceBrowserController {
   private readonly sessions = new Map<string, BrowserSession>();
+  private readonly pendingProfileCleanup = new Map<string, BrowserSession>();
   private readonly windows = new Map<number, string>();
   private readonly closeResults = new Map<string, Promise<ReferenceBrowserCloseResult>>();
   private readonly terminalStates = new Map<string, {
@@ -248,12 +352,66 @@ export class ReferenceBrowserController {
   private readonly stateChangedListeners = new Set<
     (window: ReferenceBrowserWindow, state: ReferenceBrowserState) => void
   >();
+  private readonly stateChangedV3Listeners = new Set<
+    (window: ReferenceBrowserWindow, state: ReferenceBrowserStateV3) => void
+  >();
+  private readonly pageEvidenceListeners = new Set<
+    (window: ReferenceBrowserWindow, state: import("../shared/reference-browser.js").PageEvidenceStateChangedV3) => void
+  >();
   private readonly tabOutListeners = new Set<
     (window: ReferenceBrowserWindow, event: ReferenceBrowserTabOut) => void
   >();
+  private readonly pendingProjectOpens = new WeakMap<ReferenceBrowserWindow, {
+    input: ReferenceSiteActionV3;
+    binding: ProjectBrowserOwnerBindingV3;
+    url: string;
+    session: BrowserSession | undefined;
+  }>();
+  private readonly ownerSubscriptions: Array<() => void> = [];
+  private readonly profileProvider: ReferenceProfileProviderV3;
+  private readonly pageRequests = new Map<string, {
+    session: BrowserSession;
+    frozen: FrozenPageRequestV3;
+    stamp: import("../shared/reference-browser.js").PageStampV3;
+    representation?: import("../shared/reference-browser.js").PageReadRepresentationV3;
+  }>();
+  private readonly pageEvidence = new Map<string, {
+    session: BrowserSession;
+    request: FrozenPageRequestV3;
+    evidence: ReferencePageEvidenceV3;
+    payload: ReviewedPagePayloadV3;
+  }>();
+  private readonly pageReviews = new Map<string, {
+    session: BrowserSession;
+    request: FrozenPageRequestV3;
+    evidence: ReferencePageEvidenceV3;
+    preview: PageReviewPreviewV3;
+    consumed: boolean;
+    sent: boolean;
+  }>();
   private generation = 0;
 
-  constructor(private readonly options: ReferenceBrowserControllerOptions) {}
+  constructor(private readonly options: ReferenceBrowserControllerOptions) {
+    this.profileProvider = options.profileProvider ?? new ReferenceProfileProviderV3();
+    const removeProjectOwnerListener = options.projectOwnerResolver?.onChanged((window) => {
+      const browserId = this.windows.get(window.id);
+      const session = browserId ? this.sessions.get(browserId) : undefined;
+      if (session?.window === window && session.projectOwnerBinding) {
+        void this.closeSession(session, this.bindingFailureReason(session) ?? "context-changed");
+      }
+    });
+    if (removeProjectOwnerListener) this.ownerSubscriptions.push(removeProjectOwnerListener);
+  }
+
+  async dispose(): Promise<void> {
+    for (const unsubscribe of this.ownerSubscriptions.splice(0)) unsubscribe();
+    const sessions = [...this.sessions.values(), ...this.pendingProfileCleanup.values()];
+    await Promise.all(sessions.map((session) => this.closeSession(session)));
+    this.stateChangedListeners.clear();
+    this.stateChangedV3Listeners.clear();
+    this.pageEvidenceListeners.clear();
+    this.tabOutListeners.clear();
+  }
 
   onTabOut(
     listener: (window: ReferenceBrowserWindow, event: ReferenceBrowserTabOut) => void
@@ -269,13 +427,28 @@ export class ReferenceBrowserController {
     return () => this.stateChangedListeners.delete(listener);
   }
 
+  onStateChangedV3(
+    listener: (window: ReferenceBrowserWindow, state: ReferenceBrowserStateV3) => void
+  ): () => void {
+    this.stateChangedV3Listeners.add(listener);
+    return () => this.stateChangedV3Listeners.delete(listener);
+  }
+
+  onPageEvidenceStateChanged(
+    listener: (window: ReferenceBrowserWindow, state: import("../shared/reference-browser.js").PageEvidenceStateChangedV3) => void
+  ): () => void {
+    this.pageEvidenceListeners.add(listener);
+    return () => this.pageEvidenceListeners.delete(listener);
+  }
+
   async open(
     window: ReferenceBrowserWindow,
-    fixtureId: ReferenceBrowserFixtureId
+    sourceId: ReferenceBrowserSourceId
   ): Promise<ReferenceBrowserOpenResult> {
-    const html = this.options.fixtures.get(fixtureId);
-    if (!html) throw new Error("This browser fixture is not registered.");
-    const fixtureDebugging = validateFixtureDebugging(this.options.fixtureDebugging);
+    const projectOpen = this.pendingProjectOpens.get(window);
+    const html = this.options.fixtures.get(sourceId);
+    if (!projectOpen && !html) throw new Error("This browser fixture is not registered.");
+    const fixtureDebugging = projectOpen ? null : validateFixtureDebugging(this.options.fixtureDebugging);
     if (fixtureDebugging &&
         (!this.options.fixtureTask || !this.options.createFixtureObservationDriver)) {
       return { kind: "unavailable", reason: "observation-driver-unavailable" };
@@ -287,10 +460,20 @@ export class ReferenceBrowserController {
       return { kind: "unavailable", reason: "unsupported-platform" };
     }
 
-    const owner = canonicalContext(this.options.getContext(window));
+    const owner = projectOpen
+      ? canonicalOwner({
+          kind: "project",
+          projectFilePath: projectOpen.binding.projectFilePath,
+          projectVersion: projectOpen.binding.projectVersion,
+          requestId: projectOpen.binding.ownerRequestId
+        })
+      : this.currentOwner(window);
     if (!owner) throw new Error("Open a project before opening the fixture browser.");
-    if (this.windows.has(window.id)) {
-      throw new Error("Close the current fixture browser before opening another.");
+    const currentBrowserId = this.windows.get(window.id);
+    if (currentBrowserId) {
+      throw new Error(this.sessions.has(currentBrowserId)
+        ? "Close the current fixture browser before opening another."
+        : "The previous fixture browser cleanup is still pending.");
     }
 
     let addon: NativeAddon;
@@ -310,16 +493,38 @@ export class ReferenceBrowserController {
     const browserId = randomUUID();
     const session: BrowserSession = {
       browserId,
+      sourceKind: projectOpen ? "project" : "fixture",
       window,
       owner,
-      ownerGeneration: ++this.generation,
+      ...(projectOpen ? {
+        projectOwnerBinding: projectOpen.binding,
+        projectReference: {
+          referenceId: projectOpen.input.referenceId,
+          pageMode: "public" as const,
+          connection: null,
+          connectionRevision: 0,
+          connectionOperationPending: false,
+          pageRevision: 0,
+          nativePageRevision: 0,
+          nativeNavigationGeneration: 0,
+          profileLease: null,
+          pageRequestIds: new Set<string>(),
+          activePageReadRequestId: null
+        }
+      } : {}),
+      ownerGeneration: projectOpen?.binding.ownerGeneration ?? ++this.generation,
       navigationGeneration: 1,
       host: null,
       profilePath: null,
       profileAllocation: null,
       profileAllocationUncertain: false,
+      pageRevisionPoll: null,
+      pageRevisionPollPending: false,
+      popupTimer: null,
+      popupApproval: null,
       generation: this.generation,
       lastLayoutSequence: 0,
+      lastLayout: null,
       bounds: { x: 0, y: 0, width: 0, height: 0 },
       scaleFactor: null,
       visible: false,
@@ -339,12 +544,15 @@ export class ReferenceBrowserController {
       pendingCaptures: new Set(),
       inputGateEstablished: false,
       closed: false,
+      hostCloseAcknowledged: false,
+      hostProcessExited: false,
       closeReason: "cancelled",
       closePromise: null,
       onWindowClosed: () => {
         void this.closeSession(session);
       }
     };
+    if (projectOpen) projectOpen.session = session;
     this.sessions.set(browserId, session);
     this.windows.set(window.id, browserId);
     window.once("closed", session.onWindowClosed);
@@ -354,16 +562,27 @@ export class ReferenceBrowserController {
     try {
       const tempRoot = path.resolve(this.options.tempDirectory);
       const profileAllocation = (async () => {
-        const profilePath = await (this.options.createProfile ?? createProfile)(
+        const canonicalTempRoot = projectOpen ? await realpath(tempRoot) : tempRoot;
+        const allocatedPath = await (this.options.createProfile ?? createProfile)(
           tempRoot,
           "demo-creator-reference-browser-"
         );
-        if (!isPathInside(tempRoot, profilePath) ||
-            pathsOverlap(path.dirname(owner.projectFilePath), profilePath)) {
+        session.profileAllocationUncertain = true;
+        const profilePath = projectOpen ? await realpath(allocatedPath) : allocatedPath;
+        const projectDirectory = projectOpen
+          ? projectOpen.binding.canonicalProjectDirectory
+          : owner.kind === "project" ? path.dirname(owner.projectFilePath) : null;
+        const profileDirectoryInfo = projectOpen ? await lstat(profilePath) : null;
+        if (!isPathInside(canonicalTempRoot, profilePath) ||
+            (projectDirectory && pathsOverlap(projectDirectory, profilePath)) ||
+            (profileDirectoryInfo && (!profileDirectoryInfo.isDirectory() ||
+              profileDirectoryInfo.isSymbolicLink()))) {
           session.profileAllocationUncertain = true;
           throw new Error("The temporary browser profile is not isolated.");
         }
         session.profilePath = profilePath;
+        session.profileAllocationUncertain = false;
+        if (projectOpen) await this.assertProjectBindingCurrent(session);
       })();
       session.profileAllocation = profileAllocation;
       await profileAllocation;
@@ -376,8 +595,12 @@ export class ReferenceBrowserController {
       if (!Buffer.isBuffer(parentHandle) || parentHandle.length < 8) {
         throw new Error("The native window handle is not available.");
       }
-      session.host = fixtureDebugging
-        ? new addon.WebView2Host(parentHandle, profilePath, { fixtureDebugging })
+      const nativeOptions = {
+        ...(fixtureDebugging ? { fixtureDebugging } : {}),
+        ...(projectOpen ? { authorReference: true } : {}),
+      };
+      session.host = Object.keys(nativeOptions).length > 0
+        ? new addon.WebView2Host(parentHandle, profilePath, nativeOptions)
         : new addon.WebView2Host(parentHandle, profilePath);
       session.host.onTabOut((direction) => {
         if (this.isCurrent(session)) {
@@ -391,21 +614,126 @@ export class ReferenceBrowserController {
           if (this.isCurrent(session)) void this.closeSession(session, "operation-failed");
         });
       });
+      session.host.onPopupAdmission?.((phase) => {
+        const valid = session.sourceKind === "project" && this.isCurrent(session) &&
+          session.controlState === "manual" && session.visible &&
+          !session.overlayLatchHeld && !session.overlayHidden && !session.overlayTransition &&
+          !session.projectReference?.activePageReadRequestId;
+        if (valid && phase === "start") this.invalidatePageEvidence(session);
+        return valid;
+      });
+      session.host.onPopupChanged?.(() => {
+        setImmediate(() => {
+          if (!this.isCurrent(session)) return;
+          const native = requireHost(session).state();
+          if (native.popupStatus === "initializing" && !session.popupTimer) {
+            session.popupTimer = setTimeout(() => {
+              session.popupTimer = null;
+              if (this.isCurrent(session) &&
+                  requireHost(session).state().popupStatus === "initializing") {
+                void this.closeSession(session, "operation-failed");
+              }
+            }, operationDeadlineMs);
+          } else if (native.popupStatus !== "initializing" && session.popupTimer) {
+            clearTimeout(session.popupTimer);
+            session.popupTimer = null;
+          }
+          if (native.popupStatus === "initializing" && native.popupGeneration &&
+              (native.popupPhase === "authorize" || native.popupPhase === "attach")) {
+            const generation = native.popupGeneration;
+            const phase = native.popupPhase;
+            const approval = `${generation}:${phase}`;
+            if (session.popupApproval !== approval) {
+              session.popupApproval = approval;
+              void (async () => {
+                try {
+                  await this.assertProjectBindingCurrent(session);
+                  const current = requireHost(session).state();
+                  if (current.popupStatus !== "initializing" ||
+                      current.popupGeneration !== generation || current.popupPhase !== phase ||
+                      session.overlayLatchHeld || session.overlayHidden || session.overlayTransition) return;
+                  if (!requireHost(session).approvePopup?.(generation, phase)) {
+                    await this.closeSession(session, "operation-failed");
+                  }
+                } catch {
+                  if (this.isCurrent(session)) await this.closeSession(session, "operation-failed");
+                }
+              })();
+            }
+          }
+          this.emitState(session);
+        });
+      });
+      if (projectOpen && !session.host.onNavigationCompleted) {
+        throw new Error("The native browser navigation state is unavailable.");
+      }
+      session.host.onNavigationCompleted?.(() => {
+        setImmediate(() => {
+          if (!this.isCurrent(session)) return;
+          try { this.assertCurrent(session); } catch { return; }
+          const reference = session.projectReference;
+          if (reference) {
+            const native = requireHost(session).state();
+            if (Number.isSafeInteger(native.navigationGeneration) &&
+                native.navigationGeneration! > reference.nativeNavigationGeneration) {
+              if (reference.pageRevision >= Number.MAX_SAFE_INTEGER) {
+                void this.closeSession(session, "operation-failed");
+                return;
+              }
+              reference.nativeNavigationGeneration = native.navigationGeneration!;
+              session.navigationGeneration = native.navigationGeneration!;
+              reference.nativePageRevision = 0;
+              reference.pageRevision++;
+              this.invalidatePageEvidence(session);
+            }
+            this.emitState(session);
+          }
+          const layout = session.lastLayout;
+          if (!layout || session.overlayTransition ||
+              layout.overlayEpoch !== session.overlayEpoch) return;
+          void this.applyLayout(session, layout).catch(() => {
+            if (this.isCurrent(session)) void this.closeSession(session, "operation-failed");
+          });
+        });
+      });
       session.host.onDiagnostic((diagnostic) => this.reportDiagnostic(diagnostic));
 
       openStep = "init";
       await withDeadline(session.host.init(), operationDeadlineMs, "Browser initialization timed out.");
       this.assertCurrent(session);
+      if (projectOpen) await this.assertProjectBindingCurrent(session);
       assertNativeReady(session.host.state());
 
       openStep = "load";
+      if (projectOpen && !session.host.loadReferenceUrl) {
+        throw new Error("The native browser does not support saved author references.");
+      }
       await withDeadline(
-        session.host.loadFixture(html),
+        projectOpen
+          ? session.host.loadReferenceUrl!(projectOpen.url)
+          : session.host.loadFixture(html!),
         operationDeadlineMs,
-        "Fixture loading timed out."
+        projectOpen ? "The saved reference did not load in time."
+          : "Fixture loading timed out."
       );
       this.assertCurrent(session);
+      if (projectOpen) await this.assertProjectBindingCurrent(session);
       assertNativeReady(session.host.state());
+      if (projectOpen &&
+          this.pageCollectorCapabilities(session.host).viewportRevision === "supported" &&
+          session.host.initializePageTracker) {
+        await withDeadline(session.host.initializePageTracker(), operationDeadlineMs,
+          "The page revision tracker could not be started.");
+        const nativeRevision = await readHostPageRevision(session.host);
+        const navigationGeneration = session.host.state().navigationGeneration;
+        if (!Number.isSafeInteger(navigationGeneration) || navigationGeneration! < 1) {
+          throw new Error("The page navigation state is unavailable.");
+        }
+        session.projectReference!.pageRevision = 1;
+        session.projectReference!.nativePageRevision = nativeRevision;
+        session.projectReference!.nativeNavigationGeneration = navigationGeneration!;
+        session.navigationGeneration = navigationGeneration!;
+      }
       openStep = "hide";
       if (!session.host.setVisible(false)) {
         throw new Error("The native browser could not be hidden.");
@@ -474,7 +802,10 @@ export class ReferenceBrowserController {
         session.controlState = "manual";
       }
 
+      this.assertCurrent(session);
+      if (projectOpen) await this.assertProjectBindingCurrent(session);
       openStep = "ready";
+      if (projectOpen) this.startPageRevisionPolling(session);
       this.emitState(session);
       return {
         kind: "ready",
@@ -487,10 +818,14 @@ export class ReferenceBrowserController {
       this.reportDiagnostic({ phase: "open", step: openStep, hresult: null });
       const closeResult = await this.closeSession(session,
         stillCurrent ? "operation-failed" : this.bindingFailureReason(session) ?? "operation-failed");
+      if (projectOpen && closeResult.kind !== "cleanup-pending") {
+        throw error instanceof Error ? error : new Error(String(error));
+      }
       if (closeResult.kind === "cleanup-pending") {
         return {
           kind: "unavailable",
-          reason: driverUnavailable ? "observation-driver-unavailable" : "initialization-failed"
+          reason: driverUnavailable ? "observation-driver-unavailable" : "initialization-failed",
+          cleanupBrowserId: browserId
         };
       }
       if (!stillCurrent && error instanceof Error && error.message === "The browser owner changed.") {
@@ -501,6 +836,803 @@ export class ReferenceBrowserController {
         reason: driverUnavailable ? "observation-driver-unavailable" : "initialization-failed"
       };
     }
+  }
+
+  async openProjectReference(
+    window: ReferenceBrowserWindow,
+    input: ReferenceSiteActionV3
+  ): Promise<import("../shared/reference-browser.js").ProjectReferenceOpenResultV3> {
+    const resolver = this.options.projectOwnerResolver;
+    const openReference = this.options.openProjectReference;
+    if (!resolver || !openReference) {
+      throw new Error("Saved-reference browsing is unavailable.");
+    }
+    validateProjectAction(input);
+    const resolution = await resolver.resolve(window);
+    if (resolution.kind !== "ready") {
+      throw new Error("The project browser owner is unavailable.");
+    }
+    const binding = resolution.binding;
+    assertExpectedOwner(input, binding);
+    const urlValue = await openReference(input.referenceId);
+    const url = new URL(urlValue);
+    if ((url.protocol !== "http:" && url.protocol !== "https:") ||
+        !url.hostname || url.username || url.password) {
+      throw new Error("Open a saved HTTP or HTTPS reference without embedded credentials.");
+    }
+    await resolver.assertCurrent(binding);
+    if (resolver.getBinding(window) !== binding) {
+      throw new Error("The project browser owner changed.");
+    }
+    const projectOpen = { input, binding, url: url.toString(), session: undefined as BrowserSession | undefined };
+    this.pendingProjectOpens.set(window, projectOpen);
+    let result: ReferenceBrowserOpenResult;
+    try {
+      result = await this.open(window, "synthetic-reference");
+    } finally {
+      this.pendingProjectOpens.delete(window);
+    }
+    if (result.kind !== "ready") {
+      if (result.cleanupBrowserId) {
+        return { kind: "cleanup-pending", browserId: result.cleanupBrowserId };
+      }
+      throw new Error(`The saved-reference browser is unavailable: ${result.reason}.`);
+    }
+    const session = projectOpen.session!;
+    try {
+      this.assertCurrent(session);
+      await resolver.assertCurrent(binding);
+      this.assertCurrent(session);
+      return this.toStateV3(session);
+    } catch (error) {
+      const closeResult = await this.closeSession(session, "context-changed");
+      if (closeResult.kind === "cleanup-pending") {
+        return { kind: "cleanup-pending", browserId: session.browserId };
+      }
+      throw error;
+    }
+  }
+
+  async projectOwner(
+    window: ReferenceBrowserWindow
+  ): Promise<ProjectReferenceOwnerSnapshotV3> {
+    const resolver = this.options.projectOwnerResolver;
+    if (!resolver) throw new Error("The project browser owner is unavailable.");
+    const resolution = await resolver.resolve(window);
+    if (resolution.kind !== "ready") throw new Error("The project browser owner is unavailable.");
+    await resolver.assertCurrent(resolution.binding);
+    if (resolver.getBinding(window) !== resolution.binding) {
+      throw new Error("The project browser owner changed.");
+    }
+    return {
+      projectVersion: resolution.binding.projectVersion,
+      ownerGeneration: resolution.binding.ownerGeneration
+    };
+  }
+
+  async navigateReference(
+    window: ReferenceBrowserWindow,
+    browserId: string,
+    value: string
+  ): Promise<ReferenceBrowserStateV3> {
+    const session = this.requireProjectSessionById(window, browserId);
+    await this.assertProjectBindingCurrent(session);
+    if (typeof value !== "string" || value.length > 8192) {
+      throw new Error("Enter a valid website address.");
+    }
+    let url: URL;
+    try {
+      url = new URL(value);
+    } catch {
+      throw new Error("Enter a valid website address.");
+    }
+    if ((url.protocol !== "http:" && url.protocol !== "https:") ||
+        !url.hostname || url.username || url.password) {
+      throw new Error("Use an HTTP or HTTPS website address without embedded credentials.");
+    }
+    const host = requireHost(session);
+    if (host.state().popupStatus && host.state().popupStatus !== "none") {
+      throw new Error("Close the sign-in window before navigating the main page.");
+    }
+    if (!host.navigateReferenceUrl ||
+        !host.navigateReferenceUrl(url.toString())) {
+      throw new Error("The native browser could not open that website.");
+    }
+    this.assertCurrent(session);
+    const navigationGeneration = host.state().navigationGeneration;
+    if (!Number.isSafeInteger(navigationGeneration) || navigationGeneration! < 1) {
+      await this.closeSession(session, "operation-failed");
+      throw new Error("The native browser navigation state is unavailable.");
+    }
+    session.navigationGeneration = navigationGeneration!;
+    session.projectReference!.nativeNavigationGeneration = navigationGeneration!;
+    session.projectReference!.nativePageRevision = 0;
+    session.projectReference!.pageRevision++;
+    this.invalidatePageEvidence(session);
+    await this.assertProjectBindingCurrent(session);
+    this.emitState(session);
+    return this.toStateV3(session);
+  }
+
+  async closePopup(window: ReferenceBrowserWindow, browserId: string, generation: string): Promise<void> {
+    const session = this.requireProjectSessionById(window, browserId);
+    await this.assertProjectBindingCurrent(session);
+    const host = requireHost(session);
+    const native = host.state();
+    if (!/^[1-9][0-9]{0,19}$/u.test(generation) ||
+        native.popupGeneration !== generation ||
+        (native.popupStatus !== "initializing" && native.popupStatus !== "open") ||
+        session.overlayLatchHeld || session.overlayHidden || session.overlayTransition) {
+      throw new Error("The sign-in window is no longer available.");
+    }
+    if (native.popupStatus === "initializing") {
+      try {
+        if (!host.cancelPopupCreation || !await withDeadline(
+          host.cancelPopupCreation(), operationDeadlineMs, "The sign-in window did not close in time."
+        )) throw new Error("The sign-in window could not be closed.");
+        await this.assertProjectBindingCurrent(session);
+        if (session.lastLayout) await this.applyLayout(session, session.lastLayout);
+      } catch (error) {
+        await this.closeSession(session, "operation-failed");
+        throw error;
+      }
+    } else if (!host.closePopup?.(generation)) {
+      await this.closeSession(session, "operation-failed");
+      throw new Error("The sign-in window could not be closed.");
+    }
+    this.emitState(session);
+  }
+
+  async connectSite(
+    window: ReferenceBrowserWindow,
+    input: ReferenceSiteActionV3
+  ): Promise<ReferenceSiteConnectionV3> {
+    const session = this.requireProjectSession(window, input);
+    const reference = session.projectReference!;
+    if (reference.connectionOperationPending ||
+        (reference.connection &&
+          reference.connection.state !== "disconnected" &&
+          reference.connection.state !== "reauthentication-required")) {
+      throw new Error("A site connection is already active.");
+    }
+    const currentRevision = reference.connectionRevision;
+    if (currentRevision >= Number.MAX_SAFE_INTEGER) {
+      await this.closeSession(session, "operation-failed");
+      throw new Error("The site connection revision is exhausted.");
+    }
+    const connection: ReferenceSiteConnectionV3 = {
+      protocolVersion: 3,
+      connectionId: randomUUID(),
+      referenceId: session.projectReference!.referenceId,
+      connectionRevision: currentRevision + 1,
+      state: "connecting"
+    };
+    reference.connectionOperationPending = true;
+    reference.connectionRevision = connection.connectionRevision;
+    reference.connection = connection;
+    reference.pageMode = "authenticated";
+    reference.pageRevision++;
+    this.invalidatePageEvidence(session);
+    this.emitState(session);
+    try {
+      await this.assertProjectBindingCurrent(session);
+      if (reference.connection !== connection || session.closed) {
+        throw new Error("The site connection changed while Connect was starting.");
+      }
+      const profilePath = session.profilePath;
+      if (!profilePath) throw new Error("The isolated site profile is unavailable.");
+      reference.profileLease = this.profileProvider.acquire({
+        browserId: session.browserId,
+        ownerGeneration: session.ownerGeneration,
+        connectionRevision: connection.connectionRevision,
+        profilePath
+      });
+      this.assertCurrent(session);
+      await this.assertProjectBindingCurrent(session);
+      if (reference.connection !== connection ||
+          !this.profileProvider.isCurrent(reference.profileLease)) {
+        throw new Error("The site connection changed while Connect was starting.");
+      }
+      return { ...connection };
+    } catch (error) {
+      if (reference.connection === connection) {
+        if (reference.profileLease) this.profileProvider.release(reference.profileLease);
+        reference.profileLease = null;
+        if (reference.connectionRevision < Number.MAX_SAFE_INTEGER) {
+          reference.connectionRevision++;
+        }
+        reference.connection = {
+          ...connection,
+          connectionRevision: reference.connectionRevision,
+          state: "disconnected"
+        };
+        reference.pageRevision++;
+        this.invalidatePageEvidence(session);
+        this.emitState(session);
+      }
+      throw error;
+    } finally {
+      reference.connectionOperationPending = false;
+    }
+  }
+
+  async completeSiteConnect(
+    window: ReferenceBrowserWindow,
+    input: { protocolVersion: 3; connectionId: string; expectedConnectionRevision: number }
+  ): Promise<ReferenceSiteConnectionV3> {
+    const session = this.requireConnectionSession(window, input);
+    await this.assertProjectBindingCurrent(session);
+    const current = session.projectReference!.connection!;
+    if (current.state !== "connecting") {
+      throw new Error("This site connection is no longer waiting for confirmation.");
+    }
+    if (session.projectReference!.connectionRevision >= Number.MAX_SAFE_INTEGER) {
+      void this.closeSession(session, "operation-failed");
+      throw new Error("The site connection revision is exhausted.");
+    }
+    const connection = {
+      ...current,
+      connectionRevision: session.projectReference!.connectionRevision + 1,
+      state: "connected" as const
+    };
+    const lease = session.projectReference!.profileLease;
+    if (!lease || !this.profileProvider.isCurrent(lease)) {
+      await this.closeSession(session, "operation-failed");
+      throw new Error("The isolated site profile lease is no longer active.");
+    }
+    session.projectReference!.connectionRevision = connection.connectionRevision;
+    session.projectReference!.connection = connection;
+    session.projectReference!.pageMode = "authenticated";
+    session.projectReference!.pageRevision++;
+    this.profileProvider.release(lease);
+    session.projectReference!.profileLease = this.profileProvider.acquire({
+      browserId: session.browserId,
+      ownerGeneration: session.ownerGeneration,
+      connectionRevision: connection.connectionRevision,
+      profilePath: lease.profilePath
+    });
+    this.invalidatePageEvidence(session);
+    this.emitState(session);
+    return { ...connection };
+  }
+
+  async disconnectSite(
+    window: ReferenceBrowserWindow,
+    input: { protocolVersion: 3; connectionId: string; expectedConnectionRevision: number }
+  ): Promise<ReferenceBrowserCloseResult> {
+    const session = this.requireConnectionSession(window, input);
+    await this.assertProjectBindingCurrent(session);
+    const connection = session.projectReference!.connection!;
+    if (session.projectReference!.connectionRevision >= Number.MAX_SAFE_INTEGER) {
+      void this.closeSession(session, "operation-failed");
+      throw new Error("The site connection revision is exhausted.");
+    }
+    session.projectReference!.connectionRevision++;
+    session.projectReference!.connection = {
+      ...connection,
+      connectionRevision: session.projectReference!.connectionRevision,
+      state: "disconnecting"
+    };
+    this.emitState(session);
+    this.invalidatePageEvidence(session);
+    const result = await this.closeSession(session);
+    if (result.kind === "cleanup-pending") {
+      session.projectReference!.connection = { ...connection, state: "cleanup-pending" };
+      return result;
+    }
+    return { kind: "closed" };
+  }
+
+  async prepareReviewedPageRequest(
+    window: ReferenceBrowserWindow,
+    input: PrepareReviewedPageRequestV3
+  ): Promise<FrozenPageRequestV3> {
+    validatePageRequestPreparation(input);
+    const browserId = this.windows.get(window.id);
+    const session = browserId ? this.sessions.get(browserId) : undefined;
+    if (!session?.projectOwnerBinding || !session.projectReference ||
+        session.window !== window || session.closed) {
+      throw new Error("Open a saved reference before preparing a page request.");
+    }
+    await this.assertConnectedPageSession(session);
+    await this.syncPageRevision(session);
+    if (session.projectReference!.pageRequestIds.size > 0) {
+      const onlySent = [...session.projectReference!.pageRequestIds].every((requestId) =>
+        [...this.pageReviews.values()].some((review) =>
+          review.session === session && review.preview.requestId === requestId && review.sent));
+      if (!onlySent) {
+        throw new Error("Cancel the current page request before preparing another one.");
+      }
+      for (const requestId of [...session.projectReference!.pageRequestIds]) {
+        this.invalidatePageEvidence(session, requestId);
+      }
+    }
+    const binding = session.projectOwnerBinding;
+    const frozen = await this.options.prepareReviewedPageRequest?.(input, {
+      ownerRequestId: binding.ownerRequestId,
+      ownerGeneration: binding.ownerGeneration,
+      projectVersion: binding.projectVersion
+    });
+    if (!frozen) throw new Error("Reviewed-page chat preparation is unavailable.");
+    await this.assertConnectedPageSession(session);
+    await this.syncPageRevision(session);
+    if (frozen.ownerGeneration !== session.ownerGeneration ||
+        frozen.projectVersion !== binding.projectVersion ||
+        frozen.ownerRequestId !== binding.ownerRequestId ||
+        frozen.pageReferenceId !== session.projectReference.referenceId ||
+        !/^[a-f0-9]{64}$/u.test(frozen.requestSha256)) {
+      throw new Error("The project or page changed while the chat request was prepared.");
+    }
+    const stamp = this.pageStamp(session);
+    this.pageRequests.set(frozen.requestId, { session, frozen: structuredClone(frozen), stamp });
+    session.projectReference.pageRequestIds.add(frozen.requestId);
+    this.emitPageEvidence(session, frozen.requestId, undefined, "unreviewed", false);
+    return structuredClone(frozen);
+  }
+
+  async stateV3(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserStateV3> {
+    const session = this.requireProjectSessionById(window, browserId);
+    await this.assertProjectBindingCurrent(session);
+    await this.syncPageRevision(session);
+    return this.toStateV3(session);
+  }
+
+  async readPageLocal(
+    window: ReferenceBrowserWindow,
+    request: PageReadRequestV3
+  ): Promise<ReferencePageEvidenceV3> {
+    validatePageReadRequest(request);
+    const session = this.requireProjectSessionById(window, request.browserId);
+    const pending = this.pageRequests.get(request.requestId);
+    if (!pending || pending.session !== session ||
+        !session.projectReference!.pageRequestIds.has(request.requestId)) {
+      throw new Error("Prepare a current chat request before reading the page.");
+    }
+    await this.assertConnectedPageSession(session);
+    await this.syncPageRevision(session);
+    const expectedStamp: PageStampV3 = {
+      browserId: request.browserId,
+      ownerGeneration: request.expectedOwnerGeneration,
+      connectionRevision: session.projectReference!.connectionRevision,
+      navigationGeneration: request.expectedNavigationGeneration,
+      pageRevision: request.expectedPageRevision,
+      controlEpoch: request.expectedControlEpoch
+    };
+    assertPageReadBinding(request, expectedStamp, pending.stamp, session);
+    if (!session.visible || session.overlayHidden || session.overlayLatchHeld ||
+        session.bounds.width < 1 || session.bounds.height < 1) {
+      throw new Error("Show the current page before reading its visible viewport.");
+    }
+    if (session.projectReference!.activePageReadRequestId !== null ||
+        [...this.pageReviews.values()].some((review) =>
+          review.session === session && !review.consumed)) {
+      throw new Error("Finish or cancel the current page operation before another read.");
+    }
+    this.clearEvidenceForSession(session);
+    const generation = session.generation;
+    const host = requireHost(session);
+    if (!host.readPageInfo || !host.pageRevision ||
+        (request.representation !== "viewport" && !host.readVisiblePage) ||
+        this.pageCollectorCapabilities(host).viewportRevision !== "supported" ||
+        (request.representation !== "viewport" &&
+          this.pageCollectorCapabilities(host).textVisibility !== "supported")) {
+      throw new Error("The native host does not provide the fixed page collector.");
+    }
+    if (pending.representation && pending.representation !== request.representation) {
+      throw new Error("Cancel the current page request before changing its representation.");
+    }
+    pending.representation = request.representation;
+    if (host.state().navigationPending) {
+      throw new Error("Wait for the current page navigation before reading it.");
+    }
+    let gateClosed = false;
+    let rawText = "";
+    let screenshot: Uint8Array | undefined;
+    let redactedScreenshot: Uint8Array | undefined;
+    let viewport: VisiblePageRead["viewport"];
+    let omissions: VisiblePageRead["omissions"] = [];
+    session.projectReference!.activePageReadRequestId = request.requestId;
+    try {
+      const beforeRevision = await readHostPageRevision(host);
+      if (beforeRevision !== session.projectReference!.nativePageRevision) {
+        await this.syncPageRevision(session);
+        throw new Error("The page changed. Read it again before review.");
+      }
+      if (!host.setManualInput(false) || host.state().manualInputEnabled ||
+          !host.releaseFocus()) {
+        await this.closeSession(session, "operation-failed");
+        throw new Error("The browser input gate could not be closed for page reading.");
+      }
+      gateClosed = true;
+      const operationStart = (this.options.now ?? Date.now)();
+      const remaining = () => Math.max(1, operationDeadlineMs -
+        ((this.options.now ?? Date.now)() - operationStart));
+      let observation: VisiblePageRead;
+      if (request.representation === "viewport") {
+        const info = await withDeadline(host.readPageInfo(), remaining(),
+          "The page read exceeded its 10-second deadline.");
+        observation = parseVisiblePageRead(info, false);
+      } else {
+        rawText = await withDeadline(host.readVisiblePage!(), remaining(),
+          "The page read exceeded its 10-second deadline.");
+        observation = parseVisiblePageRead(rawText, true);
+      }
+      if (request.representation !== "viewport") {
+        rawText = observation.text;
+      }
+      viewport = observation.viewport;
+      omissions = observation.omissions;
+      if (observation.pageRevision !== beforeRevision) {
+        await this.syncPageRevision(session);
+        throw new Error("The page changed while the collector started. Read it again.");
+      }
+      if ((observation.documentsEncountered ?? 0) > 16 ||
+          (request.representation !== "viewport" &&
+            Buffer.byteLength(rawText, "utf8") > 65_536)) {
+        throw new Error("The visible page exceeds the local read limits.");
+      }
+      if (request.representation === "text-and-viewport" ||
+          request.representation === "viewport") {
+        screenshot = await withDeadline(host.captureLocal(), remaining(),
+          "The page capture exceeded its 10-second deadline.");
+        if (screenshot.byteLength > captureLimitBytes) {
+          throw new Error("The page image exceeds the 8 MiB limit.");
+        }
+        const dimensions = readPngDimensions(screenshot);
+        const source = this.options.createCaptureImage?.(screenshot);
+        if (source && source.isEmpty()) throw new Error("The page image is invalid.");
+        const redacted = redactPng(screenshot, []);
+        if (redacted.width !== dimensions.width || redacted.height !== dimensions.height) {
+          throw new Error("The page image changed while it was captured.");
+        }
+        redactedScreenshot = redacted.data;
+      }
+      const afterRevision = await readHostPageRevision(host);
+      if (afterRevision !== beforeRevision || observation.pageRevision !== beforeRevision) {
+        await this.syncPageRevision(session);
+        throw new Error("The page changed during reading. Read it again before review.");
+      }
+      this.assertCaptureCurrent(session, generation, session.controlEpoch, session.overlayEpoch);
+      await this.assertConnectedPageSession(session);
+      await this.syncPageRevision(session);
+      if (session.projectReference!.nativePageRevision !== beforeRevision ||
+          session.projectReference!.pageRevision !== request.expectedPageRevision) {
+        throw new Error("The page changed during reading. Read it again before review.");
+      }
+      if (gateClosed) {
+        const currentHost = requireHost(session);
+        if (!currentHost.setManualInput(true) || !currentHost.state().manualInputEnabled) {
+          await this.closeSession(session, "operation-failed");
+          throw new Error("The browser input gate could not be restored.");
+        }
+        gateClosed = false;
+      }
+      await this.assertConnectedPageSession(session);
+      await this.syncPageRevision(session);
+      if (session.projectReference!.nativePageRevision !== beforeRevision ||
+          session.projectReference!.pageRevision !== request.expectedPageRevision) {
+        throw new Error("The page changed while input was restored. Read it again.");
+      }
+      const url = host.currentUri?.() ?? "";
+      const provenance = {
+        source: safePageSource(url),
+        capturedAt: new Date((this.options.now ?? Date.now)()).toISOString(),
+        viewport: { ...viewport },
+        coverage: "viewport-only" as const,
+        omissions: [...new Set(omissions)],
+        ...(observation.title ? { contextLabel: sanitizePageText(observation.title) } : {})
+      };
+      const representations: ReviewedPagePayloadV3["representations"] = {};
+      if (request.representation !== "viewport") {
+        representations.text = sanitizePageText(rawText);
+      }
+      if (screenshot && redactedScreenshot) {
+        const dimensions = readPngDimensions(redactedScreenshot);
+        representations.png = {
+          data: Uint8Array.from(redactedScreenshot),
+          mimeType: "image/png",
+          sha256: sha256(redactedScreenshot),
+          byteLength: redactedScreenshot.byteLength,
+          pixelWidth: dimensions.width,
+          pixelHeight: dimensions.height
+        };
+      }
+      const payload: ReviewedPagePayloadV3 = { representations, provenance };
+      const payloadSha256 = payloadDigest(payload);
+      const stamp = this.pageStamp(session);
+      const evidence: ReferencePageEvidenceV3 = {
+        protocolVersion: 3,
+        kind: "local-only",
+        evidenceId: randomUUID(),
+        evidenceRevision: 1,
+        browserId: session.browserId,
+        requestId: request.requestId,
+        referenceId: request.referenceId,
+        ownerGeneration: session.ownerGeneration,
+        navigationGeneration: session.navigationGeneration,
+        pageRevision: session.projectReference!.pageRevision,
+        stamp,
+        capturedAt: provenance.capturedAt,
+        provenance: structuredClone(provenance),
+        representations: cloneRepresentations(representations),
+        payloadSha256,
+        supplyState: "unreviewed",
+        maySend: false
+      };
+      this.pageEvidence.set(request.requestId, {
+        session,
+        request: pending.frozen,
+        evidence,
+        payload: clonePayload(payload)
+      });
+      this.emitPageEvidence(session, request.requestId, evidence.evidenceId, "unreviewed", false);
+      return structuredClone(evidence);
+    } catch (error) {
+      if (isDeadlineError(error)) {
+        await this.closeSession(session, "operation-failed");
+      } else if (gateClosed) {
+        try {
+          await this.assertConnectedPageSession(session);
+          const currentRevision = await readHostPageRevision(requireHost(session));
+          if (currentRevision === session.projectReference!.nativePageRevision &&
+              session.projectReference!.pageRevision === request.expectedPageRevision &&
+              requireHost(session).setManualInput(true) &&
+              requireHost(session).state().manualInputEnabled) {
+            gateClosed = false;
+          } else {
+            await this.closeSession(session, "operation-failed");
+          }
+        } catch {
+          await this.closeSession(session, "operation-failed");
+        }
+      }
+      this.invalidatePageEvidence(session, request.requestId);
+      this.emitPageEvidence(session, request.requestId, undefined, "failed", false);
+      throw error;
+    } finally {
+      if (session.projectReference?.activePageReadRequestId === request.requestId) {
+        session.projectReference.activePageReadRequestId = null;
+      }
+      rawText = "";
+      screenshot?.fill(0);
+      if (redactedScreenshot && redactedScreenshot !== screenshot) redactedScreenshot.fill(0);
+    }
+  }
+
+  async beginPageReview(window: ReferenceBrowserWindow, input: BeginPageReviewV3): Promise<PageReviewPreviewV3> {
+    const evidence = this.pageEvidence.get(input.requestId);
+    if (!evidence || evidence.session.window !== window ||
+        evidence.evidence.evidenceId !== input.evidenceId ||
+        evidence.evidence.evidenceRevision !== input.expectedEvidenceRevision ||
+        evidence.evidence.payloadSha256 !== input.expectedPayloadSha256 ||
+        (!input.selection.text && !input.selection.png)) {
+      throw new Error("The page evidence changed. Read it again before Review.");
+    }
+    if ([...this.pageReviews.values()].some((review) =>
+      review.session === evidence.session && !review.consumed)) {
+      throw new Error("A page review is already active for this browser.");
+    }
+    await this.assertCurrentPageEvidence(evidence.session, evidence.evidence);
+    const payload: ReviewedPagePayloadV3 = {
+      provenance: structuredClone(evidence.payload.provenance),
+      representations: {
+        ...(input.selection.text && evidence.payload.representations.text !== undefined
+          ? { text: evidence.payload.representations.text } : {}),
+        ...(input.selection.png && evidence.payload.representations.png
+          ? { png: clonePng(evidence.payload.representations.png) } : {})
+      }
+    };
+    if (!Object.keys(payload.representations).length) {
+      throw new Error("Select at least one captured page representation.");
+    }
+    const preview: PageReviewPreviewV3 = {
+      protocolVersion: 3,
+      reviewId: randomUUID(),
+      reviewRevision: 1,
+      requestId: input.requestId,
+      evidenceId: evidence.evidence.evidenceId,
+      payloadSha256: payloadDigest(payload),
+      payload,
+      redactionConfirmed: false,
+      supplyState: "reviewing",
+      maySend: false
+    };
+    this.pageReviews.set(preview.reviewId, {
+      session: evidence.session,
+      request: evidence.request,
+      evidence: evidence.evidence,
+      preview,
+      consumed: false,
+      sent: false
+    });
+    this.emitPageEvidence(evidence.session, input.requestId, evidence.evidence.evidenceId,
+      "reviewing", false, preview.reviewId, preview.reviewRevision);
+    return structuredClone(preview);
+  }
+
+  async updatePageReview(window: ReferenceBrowserWindow, input: UpdatePageReviewV3): Promise<PageReviewPreviewV3> {
+    const record = this.pageReviews.get(input.reviewId);
+    if (!record || record.session.window !== window || record.consumed ||
+        record.preview.reviewRevision !== input.expectedReviewRevision) {
+      throw new Error("The page review changed. Open the current review again.");
+    }
+    await this.assertCurrentPageEvidence(record.session, record.evidence);
+    if (record.preview.reviewRevision !== input.expectedReviewRevision) {
+      throw new Error("The page review changed while the update was being checked.");
+    }
+    if (record.preview.reviewRevision >= Number.MAX_SAFE_INTEGER) {
+      this.invalidatePageEvidence(record.session);
+      throw new Error("The page review revision is exhausted.");
+    }
+    const payload = clonePayload(record.preview.payload);
+    if (input.textRanges !== undefined) {
+      if (payload.representations.text === undefined) {
+        throw new Error("This review has no text to redact.");
+      }
+      payload.representations.text = redactTextRanges(payload.representations.text, input.textRanges);
+    }
+    if (input.imageRedactions !== undefined) {
+      const png = payload.representations.png;
+      if (!png) throw new Error("This review has no image to redact.");
+      const redacted = redactPng(png.data, input.imageRedactions);
+      png.data.fill(0);
+      payload.representations.png = {
+        ...png,
+        data: redacted.data,
+        byteLength: redacted.data.byteLength,
+        pixelWidth: redacted.width,
+        pixelHeight: redacted.height,
+        sha256: sha256(redacted.data)
+      };
+    }
+    const preview: PageReviewPreviewV3 = {
+      ...record.preview,
+      reviewRevision: record.preview.reviewRevision + 1,
+      payload,
+      payloadSha256: payloadDigest(payload),
+      redactionConfirmed: false,
+      supplyState: "reviewing",
+      maySend: false
+    };
+    record.preview = preview;
+    this.emitPageEvidence(record.session, preview.requestId, preview.evidenceId,
+      "reviewing", false, preview.reviewId, preview.reviewRevision);
+    return structuredClone(preview);
+  }
+
+  async completePageReview(window: ReferenceBrowserWindow, input: CompletePageReviewV3): Promise<PageReviewPreviewV3> {
+    const record = this.pageReviews.get(input.reviewId);
+    if (!record || record.session.window !== window || record.consumed ||
+        record.preview.reviewRevision !== input.expectedReviewRevision ||
+        record.preview.payloadSha256 !== input.expectedPayloadSha256 ||
+        input.redactionConfirmed !== true) {
+      throw new Error("Confirm the exact current page preview before Send.");
+    }
+    await this.assertCurrentPageEvidence(record.session, record.evidence);
+    if (record.preview.reviewRevision !== input.expectedReviewRevision ||
+        record.preview.payloadSha256 !== input.expectedPayloadSha256) {
+      throw new Error("The page review changed while the confirmation was checked.");
+    }
+    if (!this.options.assertReviewedPageReady) {
+      throw new Error("Reviewed-page Send is unavailable.");
+    }
+    await this.options.assertReviewedPageReady(record.request.requestId);
+    await this.assertCurrentPageEvidence(record.session, record.evidence);
+    record.preview = {
+      ...record.preview,
+      redactionConfirmed: true,
+      supplyState: "reviewed",
+      maySend: true
+    };
+    this.emitPageEvidence(record.session, record.preview.requestId, record.preview.evidenceId,
+      "reviewed", true, record.preview.reviewId, record.preview.reviewRevision);
+    return structuredClone(record.preview);
+  }
+
+  async sendWithReviewedPage(
+    window: ReferenceBrowserWindow,
+    input: { requestId: string; reviewId: string; expectedReviewRevision: number; expectedPayloadSha256: string }
+  ): Promise<ChatBatchSendResult> {
+    const record = this.pageReviews.get(input.reviewId);
+    if (!record || record.session.window !== window || record.consumed ||
+        record.preview.requestId !== input.requestId ||
+        record.preview.reviewRevision !== input.expectedReviewRevision ||
+        record.preview.payloadSha256 !== input.expectedPayloadSha256 ||
+        record.preview.supplyState !== "reviewed" || !record.preview.redactionConfirmed ||
+        !record.preview.maySend) {
+      throw new Error("The current reviewed page is not eligible for Send.");
+    }
+    record.consumed = true;
+    record.preview = { ...record.preview, supplyState: "reviewed", maySend: false };
+    this.emitPageEvidence(record.session, input.requestId, record.evidence.evidenceId,
+      "submitting", false, record.preview.reviewId, record.preview.reviewRevision);
+    const envelope: ReviewedPageEnvelopeV3 = {
+      protocolVersion: 3,
+      requestId: record.request.requestId,
+      requestSha256: record.request.requestSha256,
+      reviewId: record.preview.reviewId,
+      reviewRevision: record.preview.reviewRevision,
+      stamp: record.evidence.stamp,
+      payloadSha256: record.preview.payloadSha256,
+      payload: clonePayload(record.preview.payload)
+    };
+    try {
+      await this.assertCurrentPageEvidence(record.session, record.evidence);
+      if (!this.options.assertReviewedPageReady) {
+        throw new Error("Reviewed-page Send is unavailable.");
+      }
+      await this.options.assertReviewedPageReady(record.request.requestId);
+      await this.assertCurrentPageEvidence(record.session, record.evidence);
+      const result = await this.options.sendReviewedPage?.(envelope, {
+        assertCurrent: async () => {
+          await this.assertCurrentPageEvidence(record.session, record.evidence);
+        },
+        beforeDispatch: () => {
+          const currentEvidence = this.pageEvidence.get(input.requestId);
+          const currentRequest = this.pageRequests.get(input.requestId);
+          const session = record.session;
+          const host = requireHost(session);
+          const reference = session.projectReference;
+          const binding = session.projectOwnerBinding;
+          const capabilities = this.pageCollectorCapabilities(host);
+          const nativeState = host.state();
+          const hasText = record.preview.payload.representations.text !== undefined;
+          const hasPng = record.preview.payload.representations.png !== undefined;
+          const representationMatches = currentRequest?.representation === "text"
+            ? hasText && !hasPng
+            : currentRequest?.representation === "viewport"
+              ? !hasText && hasPng
+              : currentRequest?.representation === "text-and-viewport" && hasText && hasPng;
+          if (this.pageReviews.get(input.reviewId) !== record ||
+              currentEvidence?.evidence !== record.evidence ||
+              currentEvidence?.request !== record.request ||
+              currentRequest?.frozen !== record.request ||
+              !record.consumed || record.sent ||
+              record.preview.reviewRevision !== input.expectedReviewRevision ||
+              record.preview.payloadSha256 !== input.expectedPayloadSha256 ||
+              payloadDigest(record.preview.payload) !== input.expectedPayloadSha256 ||
+              !record.preview.redactionConfirmed ||
+              !representationMatches ||
+              !this.isCurrent(session) ||
+              !reference || reference.pageMode !== "authenticated" ||
+              reference.connection?.state !== "connected" ||
+              !reference.profileLease || !this.profileProvider.isCurrent(reference.profileLease) ||
+              !binding || this.options.projectOwnerResolver?.getBinding(session.window) !== binding ||
+              capabilities.viewportRevision !== "supported" ||
+              (hasText && capabilities.textVisibility !== "supported") ||
+              !host.isPageStampCurrent ||
+              canonicalJson(this.pageStamp(session)) !== canonicalJson(record.evidence.stamp) ||
+              !nativeState.ready || !nativeState.loaded || nativeState.processFailed ||
+              nativeState.navigationPending ||
+              (nativeState.popupStatus && nativeState.popupStatus !== "none") ||
+              !host.isPageStampCurrent(record.evidence.stamp)) {
+            throw new Error("The reviewed page changed before Send.");
+          }
+        }
+      });
+      if (!result) throw new Error("Reviewed-page Send is unavailable.");
+      await this.assertCurrentPageEvidence(record.session, record.evidence);
+      record.preview = { ...record.preview, supplyState: "reviewed", maySend: false };
+      record.sent = true;
+      this.emitPageEvidence(record.session, input.requestId, record.evidence.evidenceId,
+        "sent", false, record.preview.reviewId, record.preview.reviewRevision);
+      return result;
+    } catch (error) {
+      record.preview = { ...record.preview, supplyState: "reviewing", maySend: false };
+      this.emitPageEvidence(record.session, input.requestId, record.evidence.evidenceId,
+        "failed", false, record.preview.reviewId, record.preview.reviewRevision);
+      throw error;
+    } finally {
+      envelope.payload.representations.png?.data.fill(0);
+    }
+  }
+
+  async cancelPageRead(window: ReferenceBrowserWindow, requestId: string): Promise<void> {
+    const pending = this.pageRequests.get(requestId);
+    if (!pending || pending.session.window !== window) return;
+    const activeRead = pending.session.projectReference?.activePageReadRequestId === requestId;
+    this.invalidatePageEvidence(pending.session, requestId);
+    if (activeRead) await this.closeSession(pending.session);
   }
 
   async layout(
@@ -520,13 +1652,44 @@ export class ReferenceBrowserController {
     if (layout.sequence <= session.lastLayoutSequence) {
       throw new Error("The browser layout sequence is stale.");
     }
-    const [contentWidth, contentHeight] = window.getContentSize();
-    const scaleFactor = this.options.getScaleFactor(window, layout);
+    await this.applyLayout(session, layout);
+  }
+
+  private async applyLayout(session: BrowserSession, layout: ReferenceBrowserLayout): Promise<void> {
+    const [contentWidth, contentHeight] = session.window.getContentSize();
+    const scaleFactor = this.options.getScaleFactor(session.window, layout);
     const bounds = toPhysicalBounds(layout, contentWidth, contentHeight,
       scaleFactor);
     const host = requireHost(session);
-    const shouldShow = bounds.width > 0 && bounds.height > 0 &&
+    if (host.state().popupStatus === "initializing") {
+      if (bounds.width < 1 || bounds.height < 1 || session.overlayLatchHeld || session.overlayHidden) {
+        try {
+          if (!host.cancelPopupCreation || !await withDeadline(
+            host.cancelPopupCreation(), operationDeadlineMs, "The sign-in window did not close in time."
+          )) throw new Error("The sign-in window could not be closed.");
+          this.assertCurrent(session);
+        } catch (error) {
+          await this.closeSession(session, "operation-failed");
+          throw error;
+        }
+      } else {
+        if (!host.setBounds(bounds.x, bounds.y, bounds.width, bounds.height)) {
+          await this.closeSession(session, "operation-failed");
+          throw new Error("The native browser layout failed.");
+        }
+        session.lastLayoutSequence = layout.sequence;
+        session.lastLayout = { ...layout };
+        session.bounds = bounds;
+        session.scaleFactor = scaleFactor;
+        return;
+      }
+    }
+    let shouldShow = bounds.width > 0 && bounds.height > 0 && host.state().loaded &&
       !session.overlayLatchHeld && !session.overlayHidden;
+    const isUnloaded = () => {
+      const state = host.state();
+      return state.ready && !state.loaded && !state.processFailed && state.inputGateReady;
+    };
     if (!shouldShow && session.controlState === "manual" &&
         host.state().manualInputEnabled && !host.setManualInput(false)) {
       await this.closeSession(session, "operation-failed");
@@ -537,21 +1700,31 @@ export class ReferenceBrowserController {
       void this.closeSession(session, "operation-failed");
       throw new Error("The native browser layout failed.");
     }
+    if (shouldShow && isUnloaded()) shouldShow = false;
     if (shouldShow && session.controlState === "manual" &&
         !host.state().manualInputEnabled && !host.setManualInput(true)) {
-      await this.closeSession(session, "operation-failed");
-      throw new Error("The native browser input gate could not be opened.");
+      if (isUnloaded()) {
+        shouldShow = false;
+      } else {
+        await this.closeSession(session, "operation-failed");
+        throw new Error("The native browser input gate could not be opened.");
+      }
     }
     if (!host.setVisible(shouldShow)) {
-      if (host.setVisible(false)) session.visible = false;
-      void this.closeSession(session, "operation-failed");
-      throw new Error("The native browser visibility update failed.");
+      if (shouldShow && isUnloaded() && host.setVisible(false)) {
+        shouldShow = false;
+      } else {
+        if (host.setVisible(false)) session.visible = false;
+        void this.closeSession(session, "operation-failed");
+        throw new Error("The native browser visibility update failed.");
+      }
     }
     if (!shouldShow && !host.releaseFocus()) {
       await this.closeSession(session, "operation-failed");
       throw new Error("The native browser focus could not be released.");
     }
     session.lastLayoutSequence = layout.sequence;
+    session.lastLayout = { ...layout };
     session.bounds = bounds;
     session.scaleFactor = scaleFactor;
     session.visible = shouldShow;
@@ -616,6 +1789,10 @@ export class ReferenceBrowserController {
     }
 
     try {
+      if (host.state().popupStatus === "initializing" &&
+          (!host.cancelPopupCreation || !await withDeadline(
+            host.cancelPopupCreation(), operationDeadlineMs, "The sign-in window did not close in time."
+          ))) throw new Error("The sign-in window could not be closed.");
       await withDeadline(this.drainPendingCaptures(session), operationDeadlineMs,
         "The browser overlay handoff timed out.");
       if (session.driver) {
@@ -669,6 +1846,9 @@ export class ReferenceBrowserController {
   ): Promise<ReferenceBrowserCapture> {
     const session = this.requireSession(window, browserId);
     this.assertCurrent(session);
+    if (session.sourceKind !== "fixture") {
+      throw new Error("Local capture is available only for fixture browsers.");
+    }
     if (session.overlayLatchHeld || session.overlayHidden ||
         !session.visible || session.bounds.width < 1 || session.bounds.height < 1) {
       throw new Error("Show the fixture browser before capturing it.");
@@ -813,15 +1993,38 @@ export class ReferenceBrowserController {
 
   async cancel(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCloseResult> {
     const session = this.sessions.get(browserId);
-    if (!session) return this.closeResults.get(browserId)
-      ? await this.closeResults.get(browserId)!
-      : { kind: "closed" };
+    if (!session) {
+      const pending = this.pendingProfileCleanup.get(browserId);
+      if (pending) {
+        if (pending.window !== window) throw new Error("This browser belongs to another window.");
+        return this.closeSession(pending);
+      }
+      return this.closeResults.get(browserId)
+        ? await this.closeResults.get(browserId)!
+        : { kind: "closed" };
+    }
     if (session.window !== window) throw new Error("This browser belongs to another window.");
     return this.closeSession(session);
   }
 
   async close(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCloseResult> {
     return this.cancel(window, browserId);
+  }
+
+  listPendingCleanup(window: ReferenceBrowserWindow): string[] {
+    return [...this.pendingProfileCleanup.values()]
+      .filter((session) => session.window === window && session.closed)
+      .map((session) => session.browserId);
+  }
+
+  async retryCleanup(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCloseResult> {
+    const pending = this.pendingProfileCleanup.get(browserId);
+    if (pending) {
+      if (pending.window !== window) throw new Error("This browser belongs to another window.");
+      return this.closeSession(pending);
+    }
+    if (this.sessions.has(browserId)) throw new Error("This browser is not awaiting cleanup.");
+    return { kind: "closed" };
   }
 
   async state(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserState> {
@@ -845,6 +2048,9 @@ export class ReferenceBrowserController {
     expectedControlEpoch: number
   ): Promise<ReferenceBrowserState> {
     const session = this.requireSession(window, browserId);
+    if (session.projectReference) {
+      throw new Error("Agent control is not available for the app-owned project browser.");
+    }
     this.assertCurrent(session);
     if (!Number.isSafeInteger(expectedControlEpoch) ||
         expectedControlEpoch !== session.controlEpoch ||
@@ -892,6 +2098,9 @@ export class ReferenceBrowserController {
     expectedControlEpoch: number
   ): Promise<ReferenceBrowserState> {
     const session = this.requireSession(window, browserId);
+    if (session.projectReference) {
+      throw new Error("Public Return is disabled until the separate WebView2 spike passes.");
+    }
     this.assertCurrent(session);
     if (!Number.isSafeInteger(expectedControlEpoch) ||
         expectedControlEpoch !== session.controlEpoch ||
@@ -1110,12 +2319,337 @@ export class ReferenceBrowserController {
     return this.bindingFailureReason(session) === null;
   }
 
+  private currentOwner(window: ReferenceBrowserWindow): CanonicalOwner | null {
+    if (this.options.projectOwnerResolver) {
+      return canonicalOwner(this.options.projectOwnerResolver.getCurrentOwner(window));
+    }
+    const context = this.options.getContext?.(window) ?? null;
+    return canonicalOwner(context ? { ...context, kind: "project" } : null);
+  }
+
+  private requireProjectSession(
+    window: ReferenceBrowserWindow,
+    input: ReferenceSiteActionV3
+  ): BrowserSession {
+    validateProjectAction(input);
+    const browserId = this.windows.get(window.id);
+    const session = browserId ? this.sessions.get(browserId) : undefined;
+    if (!session || session.window !== window || !session.projectOwnerBinding ||
+        !session.projectReference) {
+      throw new Error("The saved-reference browser is not available to this window.");
+    }
+    assertExpectedOwner(input, session.projectOwnerBinding);
+    if (session.projectReference.referenceId !== input.referenceId) {
+      throw new Error("This saved-reference browser belongs to another reference.");
+    }
+    return session;
+  }
+
+  private requireProjectSessionById(
+    window: ReferenceBrowserWindow,
+    browserId: string
+  ): BrowserSession {
+    const session = this.sessions.get(browserId);
+    if (!session || session.window !== window || !session.projectOwnerBinding ||
+        !session.projectReference || session.closed) {
+      throw new Error("The saved-reference browser is not available to this window.");
+    }
+    return session;
+  }
+
+  private requireConnectionSession(
+    window: ReferenceBrowserWindow,
+    input: { protocolVersion: 3; connectionId: string; expectedConnectionRevision: number }
+  ): BrowserSession {
+    if (!input || input.protocolVersion !== 3 ||
+        typeof input.connectionId !== "string" ||
+        !Number.isSafeInteger(input.expectedConnectionRevision) ||
+        input.expectedConnectionRevision < 1) {
+      throw new Error("The site connection request is invalid.");
+    }
+    const browserId = this.windows.get(window.id);
+    const session = browserId ? this.sessions.get(browserId) : undefined;
+    const connection = session?.projectReference?.connection;
+    if (!session || session.window !== window || !session.projectOwnerBinding ||
+        !session.projectReference || !connection ||
+        connection.connectionId !== input.connectionId ||
+        connection.connectionRevision !== input.expectedConnectionRevision) {
+      throw new Error("The site connection request is stale.");
+    }
+    return session;
+  }
+
+  private async assertProjectBindingCurrent(session: BrowserSession): Promise<void> {
+    const binding = session.projectOwnerBinding;
+    const resolver = this.options.projectOwnerResolver;
+    if (!binding || !resolver) throw new Error("The project browser owner is unavailable.");
+    this.assertCurrent(session);
+    await resolver.assertCurrent(binding);
+    this.assertCurrent(session);
+    if (resolver.getBinding(session.window) !== binding) {
+      throw new Error("The project browser owner changed.");
+    }
+  }
+
+  private async assertConnectedPageSession(session: BrowserSession): Promise<void> {
+    await this.assertProjectBindingCurrent(session);
+    const reference = session.projectReference;
+    const lease = reference?.profileLease;
+    if (!reference || reference.pageMode !== "authenticated" ||
+        reference.connection?.state !== "connected" || !lease ||
+        !this.profileProvider.isCurrent(lease)) {
+      throw new Error("Connect to this site and confirm sign-in before reading the page.");
+    }
+    const hostState = requireHost(session).state();
+    assertNativeReady(hostState);
+    if (hostState.navigationPending) {
+      throw new Error("Wait for the current page navigation before reading it.");
+    }
+    if (hostState.popupStatus && hostState.popupStatus !== "none") {
+      throw new Error("Close the sign-in window before reading the page.");
+    }
+  }
+
+  private pageStamp(session: BrowserSession): PageStampV3 {
+    const reference = session.projectReference;
+    if (!reference) throw new Error("The saved-reference browser is unavailable.");
+    return {
+      browserId: session.browserId,
+      ownerGeneration: session.ownerGeneration,
+      connectionRevision: reference.connectionRevision,
+      navigationGeneration: session.navigationGeneration,
+      pageRevision: reference.pageRevision,
+      controlEpoch: session.controlEpoch
+    };
+  }
+
+  private async syncPageRevision(session: BrowserSession): Promise<void> {
+    const reference = session.projectReference;
+    const host = requireHost(session);
+    if (!reference) {
+      throw new Error("The native page revision is unavailable.");
+    }
+    if (this.pageCollectorCapabilities(host).viewportRevision !== "supported" ||
+        !host.pageRevision) return;
+    const [nativeRevision, nativeState] = await Promise.all([
+      readHostPageRevision(host, true),
+      Promise.resolve(host.state())
+    ]);
+    assertNativeReady(nativeState);
+    if (nativeState.navigationPending) {
+      throw new Error("Wait for the current page navigation before reading it.");
+    }
+    if (nativeRevision !== reference.nativePageRevision ||
+        nativeState.navigationGeneration !== reference.nativeNavigationGeneration) {
+      if (reference.pageRevision >= Number.MAX_SAFE_INTEGER) {
+        await this.closeSession(session, "operation-failed");
+        throw new Error("The page revision is exhausted.");
+      }
+      reference.nativePageRevision = nativeRevision;
+      if (Number.isSafeInteger(nativeState.navigationGeneration)) {
+        reference.nativeNavigationGeneration = nativeState.navigationGeneration!;
+        session.navigationGeneration = nativeState.navigationGeneration!;
+      }
+      reference.pageRevision++;
+      this.invalidatePageEvidence(session);
+      this.emitState(session);
+    }
+  }
+
+  private startPageRevisionPolling(session: BrowserSession): void {
+    if (session.pageRevisionPoll ||
+        this.pageCollectorCapabilities(session.host).viewportRevision !== "supported" ||
+        !session.host?.pageRevision) return;
+    session.pageRevisionPoll = setInterval(() => {
+      if (session.closed || session.pageRevisionPollPending ||
+          session.host?.state().navigationPending) return;
+      session.pageRevisionPollPending = true;
+      void this.syncPageRevision(session).catch(() => {
+        if (!session.closed) void this.closeSession(session, "operation-failed");
+      }).finally(() => {
+        session.pageRevisionPollPending = false;
+      });
+    }, 350);
+    session.pageRevisionPoll.unref?.();
+  }
+
+  private async assertCurrentPageEvidence(
+    session: BrowserSession,
+    evidence: ReferencePageEvidenceV3
+  ): Promise<void> {
+    const host = requireHost(session);
+    const capabilities = this.pageCollectorCapabilities(host);
+    if (capabilities.viewportRevision !== "supported" ||
+        ((evidence.representations.text !== undefined) &&
+          capabilities.textVisibility !== "supported") ||
+        !host.isPageStampCurrent) {
+      throw new Error("The native host cannot safely verify this reviewed page.");
+    }
+    await this.assertConnectedPageSession(session);
+    await this.syncPageRevision(session);
+    if (evidence.browserId !== session.browserId ||
+        evidence.ownerGeneration !== session.ownerGeneration ||
+        evidence.navigationGeneration !== session.navigationGeneration ||
+        evidence.pageRevision !== session.projectReference!.pageRevision ||
+        evidence.stamp.connectionRevision !== session.projectReference!.connectionRevision ||
+        evidence.stamp.controlEpoch !== session.controlEpoch) {
+      this.invalidatePageEvidence(session);
+      throw new Error("The page or connection changed. Read and review the current page again.");
+    }
+    if (!host.isPageStampCurrent(evidence.stamp)) {
+      this.invalidatePageEvidence(session, evidence.requestId);
+      throw new Error("The page changed. Read and review the current page again.");
+    }
+  }
+
+  private clearEvidenceForSession(session: BrowserSession): void {
+    for (const [requestId, evidence] of this.pageEvidence) {
+      if (evidence.session === session) {
+        evidence.payload.representations.png?.data.fill(0);
+        this.pageEvidence.delete(requestId);
+      }
+    }
+    for (const [reviewId, review] of this.pageReviews) {
+      if (review.session === session) {
+        review.preview.payload.representations.png?.data.fill(0);
+        this.pageReviews.delete(reviewId);
+      }
+    }
+  }
+
+  private invalidatePageEvidence(session: BrowserSession, onlyRequestId?: string): void {
+    if (onlyRequestId) {
+      const request = this.pageRequests.get(onlyRequestId);
+      if (request?.session === session) this.pageRequests.delete(onlyRequestId);
+      this.options.cancelReviewedPageRequest?.(onlyRequestId);
+      session.projectReference?.pageRequestIds.delete(onlyRequestId);
+      const evidence = this.pageEvidence.get(onlyRequestId);
+      evidence?.payload.representations.png?.data.fill(0);
+      this.pageEvidence.delete(onlyRequestId);
+      for (const [reviewId, review] of this.pageReviews) {
+        if (review.session === session && review.preview.requestId === onlyRequestId) {
+          review.preview.payload.representations.png?.data.fill(0);
+          this.pageReviews.delete(reviewId);
+        }
+      }
+      this.emitPageEvidence(session, onlyRequestId, undefined, "cancelled", false);
+      return;
+    }
+    for (const requestId of session.projectReference?.pageRequestIds ?? []) {
+      this.pageRequests.delete(requestId);
+      this.options.cancelReviewedPageRequest?.(requestId);
+      const evidence = this.pageEvidence.get(requestId);
+      evidence?.payload.representations.png?.data.fill(0);
+      this.pageEvidence.delete(requestId);
+      this.emitPageEvidence(session, requestId, evidence?.evidence.evidenceId, "stale", false);
+    }
+    this.clearEvidenceForSession(session);
+    session.projectReference?.pageRequestIds.clear();
+  }
+
+  private emitPageEvidence(
+    session: BrowserSession,
+    requestId: string,
+    evidenceId: string | undefined,
+    state: import("../shared/reference-browser.js").PageEvidenceStateChangedV3["state"],
+    maySend: boolean,
+    reviewId?: string,
+    revision = 1
+  ): void {
+    const event: import("../shared/reference-browser.js").PageEvidenceStateChangedV3 = {
+      protocolVersion: 3,
+      requestId,
+      ...(evidenceId ? { evidenceId } : {}),
+      ...(reviewId ? { reviewId } : {}),
+      revision,
+      state,
+      maySend
+    };
+    for (const listener of this.pageEvidenceListeners) {
+      try { listener(session.window, event); } catch { /* State observers cannot change page ownership. */ }
+    }
+  }
+
+  private toStateV3(session: BrowserSession): ReferenceBrowserStateV3 {
+    const reference = session.projectReference;
+    if (!reference) throw new Error("The saved-reference browser is unavailable.");
+    let controlState: ReferenceBrowserStateV3["controlState"] = "app";
+    if (session.controlState === "taking-over" || session.controlState === "returning" ||
+        session.controlState === "stopped") {
+      controlState = session.controlState;
+    }
+    const nativeState = session.closed ? null : session.host?.state();
+    const navigationStatus = nativeState?.navigationPending ? "loading"
+      : nativeState?.loaded ? "loaded" : "failed";
+    return {
+      kind: session.closed ? "stopped" : "ready",
+      protocolVersion: 3,
+      browserId: session.browserId,
+      ownerGeneration: session.ownerGeneration,
+      navigationGeneration: session.navigationGeneration,
+      pageRevision: reference.pageRevision,
+      popupStatus: nativeState?.popupStatus ?? "none",
+      ...(nativeState?.popupGeneration ? { popupGeneration: nativeState.popupGeneration } : {}),
+      ...(nativeState?.popupNotice ? { popupNotice: nativeState.popupNotice } : {}),
+      ...(!session.closed ? {
+        navigationStatus,
+        ...(navigationStatus === "failed" && Number.isSafeInteger(nativeState?.navigationError) &&
+            nativeState!.navigationError! >= 0
+          ? { navigationError: nativeState!.navigationError } : {})
+      } : {}),
+      collectorCapabilities: this.pageCollectorCapabilities(session.host),
+      pageMode: reference.pageMode,
+      visible: session.closed ? false : session.visible,
+      supplyState: session.closed ? "cancelled" : "unreviewed",
+      maySend: false,
+      controlState,
+      controlEpoch: session.controlEpoch,
+      driverKind: "none",
+      taskBound: false,
+      overlayHidden: session.overlayHidden,
+      overlayEpoch: session.overlayEpoch,
+      connection: reference.connection ? { ...reference.connection } : null,
+      ...(session.closed ? {
+        reason: session.closeReason === "task-ended" ? "context-changed" : session.closeReason
+      } : {})
+    };
+  }
+
+  private pageCollectorCapabilities(host: NativeWebView | null): {
+    viewportRevision: "supported" | "unsupported";
+    textVisibility: "supported" | "unsupported";
+  } {
+    const unsupported = {
+      viewportRevision: "unsupported" as const,
+      textVisibility: "unsupported" as const
+    };
+    if (!host?.pageCollectorCapabilities || !host.initializePageTracker ||
+        !host.pageRevision || !host.isPageStampCurrent ||
+        !host.readPageInfo || !host.captureLocal) return unsupported;
+    try {
+      const declared = host.pageCollectorCapabilities();
+      const viewportRevision = declared?.viewportRevision === "supported"
+        ? "supported" as const : "unsupported" as const;
+      const textVisibility = viewportRevision === "supported" &&
+        declared?.textVisibility === "supported" && Boolean(host.readVisiblePage)
+        ? "supported" as const : "unsupported" as const;
+      return { viewportRevision, textVisibility };
+    } catch {
+      return unsupported;
+    }
+  }
+
   private bindingFailureReason(
     session: BrowserSession
   ): "context-changed" | "task-ended" | null {
     if (session.closed || this.sessions.get(session.browserId) !== session) return "context-changed";
     try {
-      if (!sameContext(session.owner, canonicalContext(this.options.getContext(session.window)))) {
+      const currentOwner = session.projectOwnerBinding
+        ? canonicalOwner(this.options.projectOwnerResolver?.getCurrentOwner(session.window) ?? null)
+        : this.currentOwner(session.window);
+      if (!sameOwner(session.owner, currentOwner) ||
+          (session.projectOwnerBinding &&
+            this.options.projectOwnerResolver?.getBinding(session.window) !== session.projectOwnerBinding)) {
         return "context-changed";
       }
       if (session.task &&
@@ -1175,6 +2709,12 @@ export class ReferenceBrowserController {
     for (const listener of this.stateChangedListeners) {
       try { listener(session.window, state); } catch { /* State observers cannot change ownership. */ }
     }
+    if (session.projectReference) {
+      const stateV3 = this.toStateV3(session);
+      for (const listener of this.stateChangedV3Listeners) {
+        try { listener(session.window, stateV3); } catch { /* State observers cannot change ownership. */ }
+      }
+    }
   }
 
   private reportDiagnostic(diagnostic: ReferenceBrowserDiagnostic): void {
@@ -1194,12 +2734,25 @@ export class ReferenceBrowserController {
     reason: BrowserSession["closeReason"] = session.closeReason
   ): Promise<ReferenceBrowserCloseResult> {
     if (session.closePromise) return session.closePromise;
+    if (session.closed) {
+      return this.trackClose(session);
+    }
     session.closeReason = reason;
     session.closed = true;
     session.generation++;
     session.controlEpoch++;
     session.controlState = "stopped";
     session.visible = false;
+    if (session.popupTimer) {
+      clearTimeout(session.popupTimer);
+      session.popupTimer = null;
+    }
+    if (session.pageRevisionPoll) {
+      clearInterval(session.pageRevisionPoll);
+      session.pageRevisionPoll = null;
+    }
+    this.pendingProfileCleanup.set(session.browserId, session);
+    const closing = this.trackClose(session);
     this.sessions.delete(session.browserId);
     if (this.windows.get(session.window.id) === session.browserId) {
       this.windows.delete(session.window.id);
@@ -1219,8 +2772,24 @@ export class ReferenceBrowserController {
     for (const listener of this.stateChangedListeners) {
       try { listener(session.window, stoppedState); } catch { /* State observers cannot change teardown. */ }
     }
+    if (session.projectReference) {
+      const stoppedV3 = this.toStateV3(session);
+      for (const listener of this.stateChangedV3Listeners) {
+        try { listener(session.window, stoppedV3); } catch { /* State observers cannot change teardown. */ }
+      }
+    }
 
-    const closing = this.finishClose(session).then((result) => {
+    return closing;
+  }
+
+  private trackClose(session: BrowserSession): Promise<ReferenceBrowserCloseResult> {
+    const closing = Promise.resolve().then(() => this.finishClose(session)).then((result) => {
+      if (result.kind === "cleanup-pending") {
+        this.pendingProfileCleanup.set(session.browserId, session);
+        session.closePromise = null;
+      } else {
+        this.pendingProfileCleanup.delete(session.browserId);
+      }
       try {
         this.options.onCloseResult?.(result);
       } catch {
@@ -1243,6 +2812,7 @@ export class ReferenceBrowserController {
   }
 
   private async finishClose(session: BrowserSession): Promise<ReferenceBrowserCloseResult> {
+    this.invalidatePageEvidence(session);
     if (session.profileAllocation) {
       try {
         await session.profileAllocation;
@@ -1284,16 +2854,26 @@ export class ReferenceBrowserController {
         driverClosed = false;
       }
     }
-    let closeAcknowledged = host === null;
-    if (host) {
+    let closeAcknowledged = host === null || session.hostCloseAcknowledged;
+    if (host && !closeAcknowledged) {
       try { host.setManualInput(false); } catch { /* Keep teardown fail-closed. */ }
       try { host.setVisible(false); } catch { /* Continue safe teardown. */ }
       try { host.releaseFocus(); } catch { /* Continue safe teardown. */ }
+      try {
+        if (host.state().popupStatus === "initializing") {
+          if (!host.cancelPopupCreation || !await withDeadline(
+            host.cancelPopupCreation(), operationDeadlineMs, "The sign-in window did not close in time."
+          )) return this.cleanupPending();
+        }
+      } catch {
+        return this.cleanupPending();
+      }
       try { closeAcknowledged = host.close(); } catch { /* Keep the profile if close is uncertain. */ }
+      session.hostCloseAcknowledged = closeAcknowledged;
     }
 
-    let processExited = host === null;
-    if (host && closeAcknowledged) {
+    let processExited = host === null || session.hostProcessExited;
+    if (host && closeAcknowledged && !processExited) {
       try {
         processExited = await withDeadline(
           host.waitForProcessExit(processExitDeadlineMs),
@@ -1303,6 +2883,7 @@ export class ReferenceBrowserController {
       } catch {
         processExited = false;
       }
+      session.hostProcessExited = processExited;
     }
 
     const listenerReleased = !this.options.fixtureDebugging || !host ||
@@ -1312,6 +2893,10 @@ export class ReferenceBrowserController {
       try {
         await (this.options.removeProfile ?? removeProfile)(session.profilePath);
         session.profilePath = null;
+        if (session.projectReference?.profileLease) {
+          this.profileProvider.release(session.projectReference.profileLease);
+          session.projectReference.profileLease = null;
+        }
       } catch {
         return this.cleanupPending();
       }
@@ -1347,40 +2932,271 @@ function createProfile(tempRoot: string, prefix: string): Promise<string> {
   return mkdtemp(path.join(tempRoot, prefix));
 }
 
+function validateProjectAction(value: ReferenceSiteActionV3): void {
+  if (!value || value.protocolVersion !== 3 ||
+      typeof value.referenceId !== "string" ||
+      value.referenceId.trim().length === 0 ||
+      value.referenceId.length > 200 ||
+      typeof value.expectedOwnerVersion !== "string" ||
+      !/^[a-f0-9]{64}$/i.test(value.expectedOwnerVersion) ||
+      !Number.isSafeInteger(value.expectedOwnerGeneration) ||
+      value.expectedOwnerGeneration < 0) {
+    throw new Error("The saved-reference browser request is invalid.");
+  }
+}
+
+function assertExpectedOwner(
+  input: ReferenceSiteActionV3,
+  binding: ProjectBrowserOwnerBindingV3
+): void {
+  if (input.expectedOwnerVersion !== binding.projectVersion ||
+      input.expectedOwnerGeneration !== binding.ownerGeneration) {
+    throw new Error("The saved-reference browser request is stale.");
+  }
+}
+
+function validatePageRequestPreparation(value: PrepareReviewedPageRequestV3): void {
+  if (!value || typeof value !== "object" || typeof value.message !== "string" ||
+      !value.message.trim() || value.message.length > 12_000 ||
+      !Array.isArray(value.targetEditionIds) || value.targetEditionIds.length === 0 ||
+      value.targetEditionIds.some((id) => typeof id !== "string" || !id.trim()) ||
+      new Set(value.targetEditionIds).size !== value.targetEditionIds.length ||
+      !Array.isArray(value.selectedReferenceIds) || value.selectedReferenceIds.length === 0 ||
+      value.selectedReferenceIds.some((id) => typeof id !== "string" || !id.trim()) ||
+      new Set(value.selectedReferenceIds).size !== value.selectedReferenceIds.length ||
+      typeof value.pageReferenceId !== "string" ||
+      !value.selectedReferenceIds.includes(value.pageReferenceId) ||
+      typeof value.modelId !== "string" || !value.modelId.trim() ||
+      (value.reasoningEffort !== undefined &&
+        (typeof value.reasoningEffort !== "string" || !value.reasoningEffort.trim())) ||
+      (value.references !== undefined &&
+        (!Array.isArray(value.references) ||
+          value.references.some((reference) => !reference ||
+            typeof reference.referenceId !== "string" ||
+            !value.selectedReferenceIds.includes(reference.referenceId))))) {
+    throw new Error("The reviewed-page request is invalid.");
+  }
+}
+
+function assertPageReadBinding(
+  request: PageReadRequestV3,
+  expected: PageStampV3,
+  prepared: PageStampV3,
+  session: BrowserSession
+): void {
+  if (request.protocolVersion !== 3 ||
+      request.browserId !== expected.browserId ||
+      request.expectedOwnerGeneration !== expected.ownerGeneration ||
+      request.expectedNavigationGeneration !== expected.navigationGeneration ||
+      request.expectedPageRevision !== expected.pageRevision ||
+      request.expectedControlEpoch !== expected.controlEpoch ||
+      session.projectReference?.referenceId !== request.referenceId ||
+      prepared.browserId !== expected.browserId ||
+      prepared.ownerGeneration !== expected.ownerGeneration ||
+      prepared.connectionRevision !== expected.connectionRevision ||
+      prepared.navigationGeneration !== expected.navigationGeneration ||
+      prepared.pageRevision !== expected.pageRevision ||
+      prepared.controlEpoch !== expected.controlEpoch) {
+    throw new Error("The page read request is stale.");
+  }
+}
+
+function parseVisiblePageRead(value: string, requiresText: boolean): VisiblePageRead {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error("The fixed page collector returned invalid data.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("The fixed page collector returned invalid data.");
+  }
+  const result = parsed as Record<string, unknown>;
+  if (typeof result.error === "string") {
+    throw new Error("The page could not be read safely.");
+  }
+  const text = result.text;
+  const omissions = result.omissions;
+  const viewport = result.viewport;
+  const documentCount = typeof result.documentsEncountered === "number" &&
+    Number.isSafeInteger(result.documentsEncountered) && result.documentsEncountered >= 1
+    ? result.documentsEncountered : undefined;
+  if ((requiresText && typeof text !== "string") ||
+      (requiresText && documentCount === undefined) ||
+      (!requiresText && result.documentsEncountered !== undefined && documentCount === undefined) ||
+      !Array.isArray(omissions) ||
+      omissions.some((entry) => entry !== "cross-origin-frame" &&
+        entry !== "form-value" && entry !== "canvas") ||
+      !viewport || typeof viewport !== "object" || Array.isArray(viewport)) {
+    throw new Error("The fixed page collector returned invalid data.");
+  }
+  const dimensions = viewport as Record<string, unknown>;
+  if (![dimensions.widthCss, dimensions.heightCss, dimensions.dpr].every((item) =>
+    typeof item === "number" && Number.isFinite(item) && item > 0) ||
+      typeof result.pageRevision !== "number" ||
+      !Number.isSafeInteger(result.pageRevision) ||
+      result.pageRevision < 1 ||
+      (result.title !== undefined && typeof result.title !== "string")) {
+    throw new Error("The fixed page collector returned invalid page metadata.");
+  }
+  const collectedText = typeof text === "string" ? text : "";
+  if (requiresText && Buffer.byteLength(collectedText, "utf8") > 65_536) {
+    throw new Error("The visible page text exceeds the 65,536-byte limit.");
+  }
+  return {
+    text: collectedText,
+    ...(typeof result.title === "string" ? { title: result.title } : {}),
+    ...(documentCount !== undefined ? { documentsEncountered: documentCount } : {}),
+    omissions: [...new Set(omissions as VisiblePageRead["omissions"])],
+    pageRevision: result.pageRevision,
+    viewport: {
+      widthCss: dimensions.widthCss as number,
+      heightCss: dimensions.heightCss as number,
+      dpr: dimensions.dpr as number
+    }
+  };
+}
+
+async function readHostPageRevision(host: NativeWebView, allowMissing = false): Promise<number> {
+  if (!host.pageRevision) throw new Error("The native page revision is unavailable.");
+  const revision = await withDeadline(host.pageRevision(), operationDeadlineMs,
+    "The native page revision check timed out.");
+  if (!Number.isSafeInteger(revision) || revision < (allowMissing ? 0 : 1)) {
+    throw new Error("The native page revision is unavailable.");
+  }
+  return revision;
+}
+
+function payloadDigest(payload: ReviewedPagePayloadV3): string {
+  return sha256(canonicalJson({
+    representations: {
+      ...(payload.representations.text !== undefined
+        ? { text: payload.representations.text } : {}),
+      ...(payload.representations.png ? {
+        png: {
+          data: Buffer.from(payload.representations.png.data).toString("base64"),
+          mimeType: payload.representations.png.mimeType,
+          sha256: payload.representations.png.sha256,
+          byteLength: payload.representations.png.byteLength,
+          pixelWidth: payload.representations.png.pixelWidth,
+          pixelHeight: payload.representations.png.pixelHeight
+        }
+      } : {})
+    },
+    provenance: payload.provenance
+  }));
+}
+
+function clonePng(png: NonNullable<ReviewedPagePayloadV3["representations"]["png"]>) {
+  return { ...png, data: Uint8Array.from(png.data) };
+}
+
+function cloneRepresentations(
+  value: ReviewedPagePayloadV3["representations"]
+): ReviewedPagePayloadV3["representations"] {
+  return {
+    ...(value.text !== undefined ? { text: value.text } : {}),
+    ...(value.png ? { png: clonePng(value.png) } : {})
+  };
+}
+
+function clonePayload(value: ReviewedPagePayloadV3): ReviewedPagePayloadV3 {
+  return { provenance: structuredClone(value.provenance), representations: cloneRepresentations(value.representations) };
+}
+
+function redactTextRanges(
+  source: string,
+  ranges: Array<{ start: number; end: number }>
+): string {
+  if (!Array.isArray(ranges) || ranges.length > 128) {
+    throw new Error("The text redactions are invalid.");
+  }
+  let previousEnd = -1;
+  for (const range of ranges) {
+    if (!range || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) ||
+        range.start < 0 || range.end <= range.start || range.end > source.length ||
+        range.start < previousEnd ||
+        Object.keys(range).sort().join(",") !== "end,start" ||
+        isInsideSurrogatePair(source, range.start) ||
+        isInsideSurrogatePair(source, range.end)) {
+      throw new Error("The text redactions overlap or are outside the preview.");
+    }
+    previousEnd = range.end;
+  }
+  let text = source;
+  for (const range of [...ranges].reverse()) {
+    text = `${text.slice(0, range.start)}[REDACTED]${text.slice(range.end)}`;
+  }
+  if (Buffer.byteLength(text, "utf8") > 65_536) {
+    throw new Error("The redacted page text exceeds the 65,536-byte limit.");
+  }
+  return sanitizePageText(text);
+}
+
+function isInsideSurrogatePair(value: string, index: number): boolean {
+  if (index <= 0 || index >= value.length) return false;
+  const previous = value.charCodeAt(index - 1);
+  const current = value.charCodeAt(index);
+  return previous >= 0xd800 && previous <= 0xdbff &&
+    current >= 0xdc00 && current <= 0xdfff;
+}
+
+function validatePageReadRequest(value: PageReadRequestV3): void {
+  const allowedKeys = new Set([
+    "browserId", "expectedControlEpoch", "expectedNavigationGeneration", "expectedOwnerGeneration",
+    "expectedPageRevision", "protocolVersion", "referenceId", "representation", "requestId"
+  ]);
+  if (!value || typeof value !== "object" ||
+      Object.keys(value).some((key) => !allowedKeys.has(key)) ||
+      value.protocolVersion !== 3 ||
+      typeof value.browserId !== "string" ||
+      typeof value.requestId !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(value.requestId) ||
+      typeof value.referenceId !== "string" || value.referenceId.length === 0 ||
+      !Number.isSafeInteger(value.expectedOwnerGeneration) || value.expectedOwnerGeneration < 0 ||
+      !Number.isSafeInteger(value.expectedNavigationGeneration) || value.expectedNavigationGeneration < 0 ||
+      !Number.isSafeInteger(value.expectedPageRevision) || value.expectedPageRevision < 0 ||
+      !Number.isSafeInteger(value.expectedControlEpoch) || value.expectedControlEpoch < 0 ||
+      !["text", "viewport", "text-and-viewport"].includes(value.representation)) {
+    throw new Error("The page read request is invalid.");
+  }
+}
+
 function removeProfile(profilePath: string): Promise<void> {
   return rm(profilePath, { recursive: true, force: false });
 }
 
 function loadNativeAddon(): NativeAddon {
   if (process.platform !== "win32") throw new Error("Unsupported platform.");
-  const addonPath = path.resolve(
-    __dirname,
-    "../../native/webview2-host/build/Release/webview2_host.node"
-  );
+  const addonPath = path.resolve(__dirname, "..", "native", "webview2_host.node");
   return requireFromMain(addonPath) as NativeAddon;
 }
 
-function canonicalContext(context: ReferenceBrowserContext | null): CanonicalContext | null {
-  if (!context ||
-      typeof context.projectFilePath !== "string" ||
-      !path.isAbsolute(context.projectFilePath) ||
-      path.basename(context.projectFilePath).toLowerCase() !== "demo.yaml" ||
-      typeof context.projectVersion !== "string" ||
-      context.projectVersion.length === 0 ||
-      typeof context.requestId !== "string" ||
-      context.requestId.length === 0) {
+function canonicalOwner(
+  owner: ReferenceBrowserProjectOwner | ReferenceBrowserContext | null
+): CanonicalOwner | null {
+  if (!owner ||
+      typeof owner.projectFilePath !== "string" ||
+      !path.isAbsolute(owner.projectFilePath) ||
+      path.basename(owner.projectFilePath).toLowerCase() !== "demo.yaml" ||
+      typeof owner.projectVersion !== "string" ||
+      owner.projectVersion.length === 0 ||
+      typeof owner.requestId !== "string" ||
+      owner.requestId.length === 0) {
     return null;
   }
-  const projectFilePath = path.resolve(context.projectFilePath);
+  const projectFilePath = path.resolve(owner.projectFilePath);
   return {
+    kind: "project",
     projectFilePath: process.platform === "win32" ? projectFilePath.toLowerCase() : projectFilePath,
-    projectVersion: context.projectVersion,
-    requestId: context.requestId
+    projectVersion: owner.projectVersion,
+    requestId: owner.requestId
   };
 }
 
-function sameContext(left: CanonicalContext, right: CanonicalContext | null): boolean {
+function sameOwner(left: CanonicalOwner, right: CanonicalOwner | null): boolean {
   return Boolean(right &&
+    left.kind === right.kind &&
     left.projectFilePath === right.projectFilePath &&
     left.projectVersion === right.projectVersion &&
     left.requestId === right.requestId);
@@ -1574,22 +3390,6 @@ function assertNativeReady(state: NativeState): void {
   if (!state.ready || state.processFailed) {
     throw new Error("The fixture browser is not available.");
   }
-}
-
-function readPngDimensions(bytes: Uint8Array): { width: number; height: number } {
-  const signature = [137, 80, 78, 71, 13, 10, 26, 10];
-  if (bytes.byteLength < 24 ||
-      !signature.every((value, index) => bytes[index] === value) ||
-      String.fromCharCode(...bytes.slice(12, 16)) !== "IHDR") {
-    throw new Error("The browser returned an invalid PNG.");
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const width = view.getUint32(16);
-  const height = view.getUint32(20);
-  if (width < 1 || height < 1 || width > 32_768 || height > 32_768) {
-    throw new Error("The browser returned invalid PNG dimensions.");
-  }
-  return { width, height };
 }
 
 function withDeadline<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {

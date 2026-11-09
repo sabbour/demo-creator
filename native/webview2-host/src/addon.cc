@@ -8,12 +8,14 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <cwchar>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
+#include "process-handle.h"
 
 using Microsoft::WRL::Callback;
 using Microsoft::WRL::ComPtr;
@@ -24,7 +26,6 @@ namespace {
 constexpr size_t kMaxFixtureBytes = 256 * 1024;
 constexpr size_t kMaxCaptureBytes = 8 * 1024 * 1024;
 const wchar_t kHostClass[] = L"DemoCreatorReferenceBrowserHost";
-
 std::string ToUtf8(LPCWSTR value);
 
 struct InputWindowThread {
@@ -384,6 +385,15 @@ std::string DataMimePrefix(LPCWSTR uri) {
   return slashCount == 1 ? mime : "";
 }
 
+bool IsHttpAuthorUri(LPCWSTR uri) {
+  if (!uri) return false;
+  const std::wstring value(uri);
+  return value.size() >= 8 && value.size() <= 8192 &&
+      (value.compare(0, 8, L"https://") == 0 ||
+       value.compare(0, 7, L"http://") == 0) &&
+      value.find_first_of(L"\\\r\n") == std::wstring::npos;
+}
+
 bool IsPng(const uint8_t* data, size_t length, uint32_t* width, uint32_t* height) {
   static const uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
   if (!data || length < 24 || memcmp(data, signature, sizeof(signature)) != 0 ||
@@ -435,18 +445,27 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     const auto constructor = DefineClass(env, "WebView2Host", {
       InstanceMethod("init", &WebView2Host::InitWebView),
       InstanceMethod("loadFixture", &WebView2Host::LoadFixture),
+      InstanceMethod("loadReferenceUrl", &WebView2Host::LoadReferenceUrl),
+      InstanceMethod("navigateReferenceUrl", &WebView2Host::NavigateReferenceUrl),
       InstanceMethod("setBounds", &WebView2Host::SetBounds),
       InstanceMethod("setVisible", &WebView2Host::SetVisible),
       InstanceMethod("setManualInput", &WebView2Host::SetManualInput),
       InstanceMethod("focus", &WebView2Host::Focus),
       InstanceMethod("releaseFocus", &WebView2Host::ReleaseFocus),
       InstanceMethod("captureLocal", &WebView2Host::CaptureLocal),
+      InstanceMethod("pageCollectorCapabilities", &WebView2Host::PageCollectorCapabilities),
       InstanceMethod("fixtureDebugIdentity", &WebView2Host::FixtureDebugIdentity),
       InstanceMethod("fixtureDebugListenerStatus", &WebView2Host::FixtureDebugListenerStatus),
       InstanceMethod("reportCaptureViewportMismatch", &WebView2Host::ReportCaptureViewportMismatch),
       InstanceMethod("state", &WebView2Host::State),
       InstanceMethod("onTabOut", &WebView2Host::OnTabOut),
       InstanceMethod("onProcessFailure", &WebView2Host::OnProcessFailure),
+      InstanceMethod("onNavigationCompleted", &WebView2Host::OnNavigationCompleted),
+      InstanceMethod("onPopupAdmission", &WebView2Host::OnPopupAdmission),
+      InstanceMethod("onPopupChanged", &WebView2Host::OnPopupChanged),
+      InstanceMethod("cancelPopupCreation", &WebView2Host::CancelPopupCreation),
+      InstanceMethod("closePopup", &WebView2Host::ClosePopup),
+      InstanceMethod("approvePopup", &WebView2Host::ApprovePopup),
       InstanceMethod("onDiagnostic", &WebView2Host::OnDiagnostic),
       InstanceMethod("close", &WebView2Host::Close),
       InstanceMethod("waitForProcessExit", &WebView2Host::WaitForProcessExit)
@@ -484,38 +503,56 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       }
       const auto options = info[2].As<Napi::Object>();
       const auto optionKeys = options.GetPropertyNames();
-      if (optionKeys.Length() != 1 ||
-          !optionKeys.Get(uint32_t{0}).IsString() ||
-          optionKeys.Get(uint32_t{0}).As<Napi::String>().Utf8Value() != "fixtureDebugging") {
+      if (optionKeys.Length() != 1 || !optionKeys.Get(uint32_t{0}).IsString()) {
         Napi::TypeError::New(env, "The fixture debugging option is invalid.")
             .ThrowAsJavaScriptException();
         return;
       }
-      const Napi::Value debuggingValue = options.Get("fixtureDebugging");
-      if (!debuggingValue.IsObject() || debuggingValue.IsArray()) {
-        Napi::TypeError::New(env, "The fixture debugging option is invalid.")
+      const std::string optionName = optionKeys.Get(uint32_t{0}).As<Napi::String>().Utf8Value();
+      if (optionName == "authorReference") {
+        const Napi::Value authorValue = options.Get("authorReference");
+        if (!authorValue.IsBoolean() || !authorValue.As<Napi::Boolean>().Value()) {
+          Napi::TypeError::New(env, "The author reference option is invalid.")
+              .ThrowAsJavaScriptException();
+          return;
+        }
+        authorReferenceEnabled_ = true;
+      } else if (optionName == "fixtureDebugging") {
+        const Napi::Value debuggingValue = options.Get("fixtureDebugging");
+        if (!debuggingValue.IsObject() || debuggingValue.IsArray()) {
+          Napi::TypeError::New(env, "The fixture debugging option is invalid.")
+              .ThrowAsJavaScriptException();
+          return;
+        }
+        const auto debugging = debuggingValue.As<Napi::Object>();
+        const auto debuggingKeys = debugging.GetPropertyNames();
+        const Napi::Value portValue = debugging.Get("port");
+        if (debuggingKeys.Length() != 1 ||
+            !debuggingKeys.Get(uint32_t{0}).IsString() ||
+            debuggingKeys.Get(uint32_t{0}).As<Napi::String>().Utf8Value() != "port" ||
+            !portValue.IsNumber()) {
+          Napi::TypeError::New(env, "The fixture debugging option is invalid.")
+              .ThrowAsJavaScriptException();
+          return;
+        }
+        const double port = portValue.As<Napi::Number>().DoubleValue();
+        if (!std::isfinite(port) || std::floor(port) != port || port < 1 || port > 65535) {
+          Napi::RangeError::New(env, "The fixture debugging port is invalid.")
+              .ThrowAsJavaScriptException();
+          return;
+        }
+        fixtureDebuggingEnabled_ = true;
+        fixtureDebugPort_ = static_cast<UINT16>(port);
+      } else {
+        Napi::TypeError::New(env, "The browser mode option is invalid.")
             .ThrowAsJavaScriptException();
         return;
       }
-      const auto debugging = debuggingValue.As<Napi::Object>();
-      const auto debuggingKeys = debugging.GetPropertyNames();
-      const Napi::Value portValue = debugging.Get("port");
-      if (debuggingKeys.Length() != 1 ||
-          !debuggingKeys.Get(uint32_t{0}).IsString() ||
-          debuggingKeys.Get(uint32_t{0}).As<Napi::String>().Utf8Value() != "port" ||
-          !portValue.IsNumber()) {
-        Napi::TypeError::New(env, "The fixture debugging option is invalid.")
-            .ThrowAsJavaScriptException();
-        return;
-      }
-      const double port = portValue.As<Napi::Number>().DoubleValue();
-      if (!std::isfinite(port) || std::floor(port) != port || port < 1 || port > 65535) {
-        Napi::RangeError::New(env, "The fixture debugging port is invalid.")
-            .ThrowAsJavaScriptException();
-        return;
-      }
-      fixtureDebuggingEnabled_ = true;
-      fixtureDebugPort_ = static_cast<UINT16>(port);
+    }
+    if (fixtureDebuggingEnabled_ && authorReferenceEnabled_) {
+      Napi::TypeError::New(env, "Web browsing cannot use fixture debugging.")
+          .ThrowAsJavaScriptException();
+      return;
     }
   }
 
@@ -700,7 +737,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
                             if (controller) {
                               ComPtr<ICoreWebView2> lateView;
                               if (SUCCEEDED(controller->get_CoreWebView2(&lateView)) && lateView) {
-                                lateView->get_BrowserProcessId(&browserProcessId_);
+                                TrackBrowserProcess(lateView.Get());
                               }
                               controller->Close();
                             }
@@ -726,7 +763,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
                           if (SUCCEEDED(setupResult)) setupResult = FailAt(
                               "get-webview", controller_->get_CoreWebView2(&webView_));
                           if (SUCCEEDED(setupResult) && webView_) {
-                            webView_->get_BrowserProcessId(&browserProcessId_);
+                            setupResult = FailAt("track-browser-process", TrackBrowserProcess(webView_.Get()));
                           } else if (SUCCEEDED(setupResult)) {
                             setupResult = FailAt("get-webview", E_FAIL);
                           }
@@ -764,7 +801,9 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     ComPtr<ICoreWebView2Settings> settings;
     HRESULT result = webView_->get_Settings(&settings);
     if (FAILED(result)) return result;
-    if (FAILED(result = FailAt("disable-script", settings->put_IsScriptEnabled(FALSE))) ||
+    if (FAILED(result = FailAt("set-script-policy",
+                               settings->put_IsScriptEnabled(
+                                   authorReferenceEnabled_ ? TRUE : FALSE))) ||
         FAILED(result = FailAt("disable-web-message", settings->put_IsWebMessageEnabled(FALSE))) ||
         FAILED(result = FailAt("disable-devtools", settings->put_AreDevToolsEnabled(FALSE))) ||
         FAILED(result = FailAt("disable-context-menu", settings->put_AreDefaultContextMenusEnabled(FALSE))) ||
@@ -789,12 +828,25 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
             [this](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
               LPWSTR uri = nullptr;
               const HRESULT uriResult = args->get_Uri(&uri);
-              const bool allow = SUCCEEDED(uriResult) && uri && loadPending_ && !initialNavigationSeen_ &&
-                                 (wcscmp(uri, L"about:blank") == 0 ||
-                                  (UriScheme(uri) == "data" &&
-                                   DataMimePrefix(uri) == "text/html"));
+              const bool fixtureNavigation = SUCCEEDED(uriResult) && uri &&
+                  !authorReferenceEnabled_ && loadPending_ && !initialNavigationSeen_ &&
+                  (wcscmp(uri, L"about:blank") == 0 ||
+                   (UriScheme(uri) == "data" && DataMimePrefix(uri) == "text/html"));
+              const bool authorNavigation = authorReferenceEnabled_ &&
+                  SUCCEEDED(uriResult) && IsHttpAuthorUri(uri);
+              const bool allow = SUCCEEDED(uriResult) && uri &&
+                  (fixtureNavigation || authorNavigation);
               if (allow) {
                 initialNavigationSeen_ = true;
+                if (authorReferenceEnabled_) {
+                  UINT64 navigationId = 0;
+                  hasNavigationId_ = SUCCEEDED(args->get_NavigationId(&navigationId));
+                  if (hasNavigationId_) navigationId_ = navigationId;
+                  navigationRequested_ = false;
+                  ++navigationGeneration_;
+                  navigationPending_ = true;
+                  navigationError_ = -1;
+                }
                 CoTaskMemFree(uri);
                 return S_OK;
               }
@@ -821,6 +873,11 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
             [this](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
               LPWSTR uri = nullptr;
               const HRESULT uriResult = args->get_Uri(&uri);
+              if (authorReferenceEnabled_ && SUCCEEDED(uriResult) &&
+                  IsHttpAuthorUri(uri)) {
+                CoTaskMemFree(uri);
+                return S_OK;
+              }
               const std::string scheme = UriScheme(uri);
               const std::string mimePrefix = DataMimePrefix(uri);
               const HRESULT cancelResult = args->put_Cancel(TRUE);
@@ -836,11 +893,33 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     result = webView_->add_NavigationCompleted(
         Callback<ICoreWebView2NavigationCompletedEventHandler>(
             [this](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
-              if (!loadPending_) return S_OK;
+              if (authorReferenceEnabled_) {
+                UINT64 navigationId = 0;
+                if (navigationRequested_ || !hasNavigationId_ ||
+                    FAILED(args->get_NavigationId(&navigationId)) || navigationId != navigationId_) {
+                  return S_OK;
+                }
+              }
               BOOL succeeded = FALSE;
               HRESULT statusResult = args->get_IsSuccess(&succeeded);
               COREWEBVIEW2_WEB_ERROR_STATUS webError = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
               const HRESULT webErrorResult = args->get_WebErrorStatus(&webError);
+              navigationPending_ = false;
+              navigationError_ = FAILED(statusResult) || FAILED(webErrorResult) || !succeeded
+                  ? (SUCCEEDED(webErrorResult) ? static_cast<int>(webError) : 0) : -1;
+              if (!loadPending_) {
+                if (authorReferenceEnabled_ && SUCCEEDED(statusResult) &&
+                    SUCCEEDED(webErrorResult) && succeeded) {
+                  loaded_ = true;
+                } else if (authorReferenceEnabled_) {
+                  loaded_ = false;
+                }
+                if (navigationCompleted_) {
+                  Napi::Env env = Env();
+                  InJs(env, [&] { navigationCompleted_.Call({}); });
+                }
+                return S_OK;
+              }
               Napi::Env env = loadPending_->deferred.Env();
               if (FAILED(statusResult) || FAILED(webErrorResult) ||
                   !succeeded || !initialNavigationSeen_) {
@@ -892,6 +971,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     result = webView_->add_WebResourceRequested(
         Callback<ICoreWebView2WebResourceRequestedEventHandler>(
             [this](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+              if (authorReferenceEnabled_) return S_OK;
               const HRESULT responseResult = blockedResponse_
                   ? args->put_Response(blockedResponse_.Get()) : E_FAIL;
               if (FAILED(responseResult)) {
@@ -914,8 +994,8 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     failureStep_ = "register-new-window-requested";
     result = webView_->add_NewWindowRequested(
         Callback<ICoreWebView2NewWindowRequestedEventHandler>(
-            [](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
-              return args->put_Handled(TRUE);
+            [this](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+              return RequestPopup(args);
             }).Get(), &newWindowToken_);
     if (FAILED(result)) return result;
     hasNewWindowToken_ = true;
@@ -949,20 +1029,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     result = controller_->add_MoveFocusRequested(
         Callback<ICoreWebView2MoveFocusRequestedEventHandler>(
             [this](ICoreWebView2Controller*, ICoreWebView2MoveFocusRequestedEventArgs* args) -> HRESULT {
-              COREWEBVIEW2_MOVE_FOCUS_REASON reason = COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
-              args->get_Reason(&reason);
-              args->put_Handled(TRUE);
-              SetFocus(parent_);
-              if (tabOut_ && (reason == COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT ||
-                              reason == COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS)) {
-                Napi::Env env = tabOut_.Env();
-                InJs(env, [&] {
-                  const char* direction = reason == COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT
-                      ? "next" : "previous";
-                  tabOut_.Call({Napi::String::New(env, direction)});
-                });
-              }
-              return S_OK;
+              return HandleMoveFocusRequested(args);
             }).Get(), &moveFocusToken_);
     if (FAILED(result)) return result;
     hasMoveFocusToken_ = true;
@@ -1012,6 +1079,359 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     return FailAt("update-rasterization-scale", UpdateRasterizationScale());
   }
 
+  bool PopupAdmitted(const char* phase) {
+    if (!popupAdmission_) return false;
+    bool admitted = false;
+    Napi::Env env = popupAdmission_.Env();
+    InJs(env, [&] {
+      Napi::Value result = popupAdmission_.Call({Napi::String::New(env, phase)});
+      if (!env.IsExceptionPending() && result.IsBoolean()) {
+        admitted = result.As<Napi::Boolean>().Value();
+      }
+      if (env.IsExceptionPending()) env.GetAndClearPendingException();
+    });
+    return admitted;
+  }
+
+  void NotifyPopup() {
+    if (!popupChanged_) return;
+    Napi::Env env = popupChanged_.Env();
+    InJs(env, [&] {
+      popupChanged_.Call({});
+      if (env.IsExceptionPending()) env.GetAndClearPendingException();
+    });
+  }
+
+  void FailPopupHost() {
+    popupUncertain_ = true;
+    if (hostWindow_ && IsWindow(hostWindow_)) {
+      EnableWindow(hostWindow_, FALSE);
+      ShowWindow(hostWindow_, SW_HIDE);
+    }
+    manualInputEnabled_ = false;
+    if (processFailure_) {
+      Napi::Env env = processFailure_.Env();
+      InJs(env, [&] { processFailure_.Call({}); });
+    }
+  }
+
+  bool CompletePopupDeferral() {
+    if (!popupDeferral_) return true;
+    const HRESULT result = popupDeferral_->Complete();
+    popupDeferral_.Reset();
+    popupRequest_.Reset();
+    if (FAILED(result)) {
+      FailPopupHost();
+      return false;
+    }
+    return true;
+  }
+
+  void FinishPopupCreation() {
+    popupPending_ = false;
+    popupPhase_.clear();
+    for (const auto& pending : popupDrainWaiters_) {
+      Napi::Env env = pending->deferred.Env();
+      InJs(env, [&] { Resolve(pending, Napi::Boolean::New(env, !popupUncertain_)); });
+    }
+    popupDrainWaiters_.clear();
+    NotifyPopup();
+    if (popupRefHeld_) {
+      popupRefHeld_ = false;
+      Unref();
+    }
+  }
+
+  HRESULT RequestPopup(ICoreWebView2NewWindowRequestedEventArgs* args) {
+    HRESULT result = args->put_Handled(TRUE);
+    if (FAILED(result)) {
+      FailPopupHost();
+      return result;
+    }
+    if (popupPending_ || popupController_) {
+      popupNotice_ = "limit";
+      NotifyPopup();
+      return S_OK;
+    }
+    if (!authorReferenceEnabled_ || closed_ || processFailed_ || popupUncertain_ ||
+        !loaded_ || !manualInputEnabled_ || !inputGateReady_ ||
+        !hostWindow_ || !IsWindowVisible(hostWindow_) || !IsControllerParentOwned() ||
+        !PopupAdmitted("start")) return S_OK;
+
+    ComPtr<ICoreWebView2Deferral> deferral;
+    result = args->GetDeferral(&deferral);
+    if (FAILED(result) || !deferral) {
+      popupNotice_ = "failed";
+      NotifyPopup();
+      return S_OK;
+    }
+    popupRequest_ = args;
+    popupDeferral_ = deferral;
+    popupPending_ = true;
+    popupCancelled_ = false;
+    popupNavigated_ = false;
+    popupNotice_.clear();
+    ++popupGeneration_;
+    Ref();
+    popupRefHeld_ = true;
+    if (!SetNativeManualInput(false) || FAILED(controller_->put_IsVisible(FALSE))) {
+      CompletePopupDeferral();
+      FailPopupHost();
+      FinishPopupCreation();
+      return S_OK;
+    }
+    ShowWindow(hostWindow_, SW_HIDE);
+    NotifyPopup();
+    popupPhase_ = "authorize";
+    NotifyPopup();
+    return S_OK;
+  }
+
+  void PopupCreationFailed(ICoreWebView2Controller* created) {
+    if (popupController_) {
+      if (!ClosePopupNative(false)) FailPopupHost();
+    } else if (created && FAILED(created->Close())) {
+      FailPopupHost();
+    }
+    CompletePopupDeferral();
+    if (!popupCancelled_ && !closed_ && !processFailed_ && !popupUncertain_ &&
+        PopupAdmitted("ready")) {
+      popupNotice_ = "failed";
+      if (!SetNativeManualInput(true) || FAILED(controller_->put_IsVisible(TRUE))) {
+        FailPopupHost();
+      } else {
+        ShowWindow(hostWindow_, SW_SHOWNA);
+      }
+    }
+    FinishPopupCreation();
+  }
+
+  Napi::Value ApprovePopup(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 2 || !info[0].IsString() || !info[1].IsString() ||
+        info[0].As<Napi::String>().Utf8Value() != std::to_string(popupGeneration_) ||
+        info[1].As<Napi::String>().Utf8Value() != popupPhase_ || !popupPending_ ||
+        popupCancelled_ || closed_ || processFailed_ || !PopupAdmitted("ready")) {
+      return Napi::Boolean::New(env, false);
+    }
+    if (popupPhase_ == "authorize") {
+      popupPhase_ = "creating";
+      const HRESULT result = environment_->CreateCoreWebView2Controller(
+          hostWindow_, Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+              [this](HRESULT status, ICoreWebView2Controller* created) -> HRESULT {
+                HRESULT setup = status;
+                if (SUCCEEDED(setup) && (!created || popupCancelled_ || closed_ || processFailed_ ||
+                    !PopupAdmitted("ready"))) setup = E_ABORT;
+                if (SUCCEEDED(setup)) {
+                  popupController_ = created;
+                  setup = popupController_->put_IsVisible(FALSE);
+                }
+                HWND parent = nullptr;
+                if (SUCCEEDED(setup)) setup = popupController_->get_ParentWindow(&parent);
+                if (SUCCEEDED(setup) && !IsOwnedControllerHost(parent)) setup = E_ACCESSDENIED;
+                if (SUCCEEDED(setup)) setup = popupController_->get_CoreWebView2(&popupWebView_);
+                if (SUCCEEDED(setup) && !popupWebView_) setup = E_FAIL;
+                if (SUCCEEDED(setup)) setup = InstallPopupPolicy();
+                if (SUCCEEDED(setup)) {
+                  popupPhase_ = "attach";
+                  NotifyPopup();
+                } else {
+                  PopupCreationFailed(created);
+                }
+                return S_OK;
+              }).Get());
+      if (FAILED(result)) PopupCreationFailed(nullptr);
+      return Napi::Boolean::New(env, SUCCEEDED(result));
+    }
+    if (popupPhase_ != "attach") return Napi::Boolean::New(env, false);
+    popupPhase_ = "attaching";
+    HRESULT result = popupRequest_->put_NewWindow(popupWebView_.Get());
+    if (SUCCEEDED(result) && !CompletePopupDeferral()) result = E_FAIL;
+    if (SUCCEEDED(result) && (!popupController_ || popupCancelled_ || closed_ ||
+        processFailed_ || !PopupAdmitted("ready"))) result = E_ABORT;
+    if (SUCCEEDED(result) && !SetNativeManualInput(true)) result = E_FAIL;
+    if (SUCCEEDED(result)) result = popupController_->put_IsVisible(TRUE);
+    if (SUCCEEDED(result)) {
+      ShowWindow(hostWindow_, SW_SHOWNA);
+      FinishPopupCreation();
+    } else {
+      PopupCreationFailed(nullptr);
+    }
+    return Napi::Boolean::New(env, SUCCEEDED(result));
+  }
+
+  HRESULT HandleMoveFocusRequested(ICoreWebView2MoveFocusRequestedEventArgs* args) {
+    COREWEBVIEW2_MOVE_FOCUS_REASON reason = COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+    args->get_Reason(&reason);
+    args->put_Handled(TRUE);
+    SetFocus(parent_);
+    if (tabOut_ && (reason == COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT ||
+                    reason == COREWEBVIEW2_MOVE_FOCUS_REASON_PREVIOUS)) {
+      Napi::Env env = tabOut_.Env();
+      InJs(env, [&] {
+        const char* direction = reason == COREWEBVIEW2_MOVE_FOCUS_REASON_NEXT ? "next" : "previous";
+        tabOut_.Call({Napi::String::New(env, direction)});
+      });
+    }
+    return S_OK;
+  }
+
+  HRESULT InstallPopupPolicy() {
+    ComPtr<ICoreWebView2Settings> settings;
+    HRESULT result = popupWebView_->get_Settings(&settings);
+    if (SUCCEEDED(result)) result = settings->put_IsScriptEnabled(TRUE);
+    if (SUCCEEDED(result)) result = settings->put_IsWebMessageEnabled(FALSE);
+    if (SUCCEEDED(result)) result = settings->put_AreDevToolsEnabled(FALSE);
+    if (SUCCEEDED(result)) result = settings->put_AreDefaultContextMenusEnabled(FALSE);
+    if (SUCCEEDED(result)) result = settings->put_IsStatusBarEnabled(FALSE);
+    ComPtr<ICoreWebView2Settings2> settings2;
+    if (SUCCEEDED(result)) result = settings.As(&settings2);
+    if (SUCCEEDED(result)) result = settings2->put_AreHostObjectsAllowed(FALSE);
+    if (FAILED(result)) return result;
+
+    result = popupWebView_->add_NavigationStarting(
+        Callback<ICoreWebView2NavigationStartingEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* event) -> HRESULT {
+              LPWSTR uri = nullptr;
+              const HRESULT hr = event->get_Uri(&uri);
+              const bool allow = SUCCEEDED(hr) && uri &&
+                  (IsHttpAuthorUri(uri) || (!popupNavigated_ && wcscmp(uri, L"about:blank") == 0));
+              if (allow) popupNavigated_ = true;
+              CoTaskMemFree(uri);
+              return allow ? S_OK : event->put_Cancel(TRUE);
+            }).Get(), &popupNavigationToken_);
+    if (FAILED(result)) return result;
+    popupHasNavigation_ = true;
+    result = popupWebView_->add_FrameNavigationStarting(
+        Callback<ICoreWebView2NavigationStartingEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* event) -> HRESULT {
+              LPWSTR uri = nullptr;
+              const HRESULT hr = event->get_Uri(&uri);
+              const bool allow = SUCCEEDED(hr) && IsHttpAuthorUri(uri);
+              CoTaskMemFree(uri);
+              return allow ? S_OK : event->put_Cancel(TRUE);
+            }).Get(), &popupFrameToken_);
+    if (FAILED(result)) return result;
+    popupHasFrame_ = true;
+    result = popupWebView_->add_NavigationCompleted(
+        Callback<ICoreWebView2NavigationCompletedEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* event) -> HRESULT {
+              BOOL succeeded = FALSE;
+              if (FAILED(event->get_IsSuccess(&succeeded)) || !succeeded) {
+                if (!ClosePopupNative(true)) FailPopupHost();
+                popupNotice_ = "failed";
+                NotifyPopup();
+              }
+              return S_OK;
+            }).Get(), &popupCompletedToken_);
+    if (FAILED(result)) return result;
+    popupHasCompleted_ = true;
+    result = popupWebView_->add_NewWindowRequested(
+        Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* event) -> HRESULT {
+              popupNotice_ = "limit";
+              NotifyPopup();
+              const HRESULT handled = event->put_Handled(TRUE);
+              if (FAILED(handled)) FailPopupHost();
+              return handled;
+            }).Get(), &popupNestedToken_);
+    if (FAILED(result)) return result;
+    popupHasNested_ = true;
+    result = popupWebView_->add_PermissionRequested(
+        Callback<ICoreWebView2PermissionRequestedEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2PermissionRequestedEventArgs* event) -> HRESULT {
+              return event->put_State(COREWEBVIEW2_PERMISSION_STATE_DENY);
+            }).Get(), &popupPermissionToken_);
+    if (FAILED(result)) return result;
+    popupHasPermission_ = true;
+    result = popupWebView_->add_WindowCloseRequested(
+        Callback<ICoreWebView2WindowCloseRequestedEventHandler>(
+            [this](ICoreWebView2*, IUnknown*) -> HRESULT {
+              if (!ClosePopupNative(true)) FailPopupHost();
+              NotifyPopup();
+              return S_OK;
+            }).Get(), &popupCloseToken_);
+    if (FAILED(result)) return result;
+    popupHasClose_ = true;
+    result = popupWebView_->add_ProcessFailed(
+        Callback<ICoreWebView2ProcessFailedEventHandler>(
+            [this](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs*) -> HRESULT {
+              FailPopupHost();
+              return S_OK;
+            }).Get(), &popupProcessToken_);
+    if (FAILED(result)) return result;
+    popupHasProcess_ = true;
+    result = popupWebView_.As(&popup4_);
+    if (SUCCEEDED(result)) result = popup4_->add_DownloadStarting(
+        Callback<ICoreWebView2DownloadStartingEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2DownloadStartingEventArgs* event) -> HRESULT {
+              return event->put_Cancel(TRUE);
+            }).Get(), &popupDownloadToken_);
+    if (FAILED(result)) return result;
+    popupHasDownload_ = true;
+    result = popupWebView_.As(&popup14_);
+    if (SUCCEEDED(result)) result = popup14_->add_ServerCertificateErrorDetected(
+        Callback<ICoreWebView2ServerCertificateErrorDetectedEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2ServerCertificateErrorDetectedEventArgs* event) -> HRESULT {
+              return event->put_Action(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL);
+            }).Get(), &popupCertToken_);
+    if (FAILED(result)) return result;
+    popupHasCert_ = true;
+    result = popupWebView_.As(&popup18_);
+    if (SUCCEEDED(result)) result = popup18_->add_LaunchingExternalUriScheme(
+        Callback<ICoreWebView2LaunchingExternalUriSchemeEventHandler>(
+            [](ICoreWebView2*, ICoreWebView2LaunchingExternalUriSchemeEventArgs* event) -> HRESULT {
+              return event->put_Cancel(TRUE);
+            }).Get(), &popupExternalToken_);
+    if (FAILED(result)) return result;
+    popupHasExternal_ = true;
+    result = popupController_->add_MoveFocusRequested(
+        Callback<ICoreWebView2MoveFocusRequestedEventHandler>(
+            [this](ICoreWebView2Controller*, ICoreWebView2MoveFocusRequestedEventArgs* args) -> HRESULT {
+              return HandleMoveFocusRequested(args);
+            }).Get(), &popupMoveFocusToken_);
+    if (FAILED(result)) return result;
+    popupHasMoveFocus_ = true;
+    RECT bounds{0, 0, width_, height_};
+    result = popupController_->put_Bounds(bounds);
+    ComPtr<ICoreWebView2Controller3> popup3;
+    if (SUCCEEDED(result)) result = popupController_.As(&popup3);
+    const UINT dpi = GetDpiForWindow(hostWindow_);
+    if (SUCCEEDED(result)) result = popup3->put_RasterizationScale(
+        dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0);
+    return result;
+  }
+
+  bool ClosePopupNative(bool restore) {
+    bool ok = true;
+    if (popupWebView_) {
+      if (popupHasNavigation_ && FAILED(popupWebView_->remove_NavigationStarting(popupNavigationToken_))) ok = false;
+      if (popupHasFrame_ && FAILED(popupWebView_->remove_FrameNavigationStarting(popupFrameToken_))) ok = false;
+      if (popupHasCompleted_ && FAILED(popupWebView_->remove_NavigationCompleted(popupCompletedToken_))) ok = false;
+      if (popupHasNested_ && FAILED(popupWebView_->remove_NewWindowRequested(popupNestedToken_))) ok = false;
+      if (popupHasPermission_ && FAILED(popupWebView_->remove_PermissionRequested(popupPermissionToken_))) ok = false;
+      if (popupHasClose_ && FAILED(popupWebView_->remove_WindowCloseRequested(popupCloseToken_))) ok = false;
+      if (popupHasProcess_ && FAILED(popupWebView_->remove_ProcessFailed(popupProcessToken_))) ok = false;
+    }
+    if (popupHasDownload_ && FAILED(popup4_->remove_DownloadStarting(popupDownloadToken_))) ok = false;
+    if (popupHasCert_ && FAILED(popup14_->remove_ServerCertificateErrorDetected(popupCertToken_))) ok = false;
+    if (popupHasExternal_ && FAILED(popup18_->remove_LaunchingExternalUriScheme(popupExternalToken_))) ok = false;
+    if (popupHasMoveFocus_ && FAILED(popupController_->remove_MoveFocusRequested(popupMoveFocusToken_))) ok = false;
+    if (popupController_ && FAILED(popupController_->Close())) ok = false;
+    popup4_.Reset();
+    popup14_.Reset();
+    popup18_.Reset();
+    popupWebView_.Reset();
+    popupController_.Reset();
+    popupHasNavigation_ = popupHasFrame_ = popupHasCompleted_ = popupHasNested_ = popupHasPermission_ = false;
+    popupHasClose_ = popupHasProcess_ = popupHasDownload_ = popupHasCert_ = popupHasExternal_ = false;
+    popupHasMoveFocus_ = false;
+    popupNotice_.clear();
+    if (restore && ok && !closed_ && !processFailed_ && IsWindowVisible(hostWindow_) &&
+        FAILED(controller_->put_IsVisible(TRUE))) ok = false;
+    return ok;
+  }
+
   Napi::Value LoadFixture(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() != 1 || !info[0].IsString() || !webView_ || closed_ ||
@@ -1044,6 +1464,53 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       return promise;
     }
     return promise;
+  }
+
+  Napi::Value LoadReferenceUrl(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    const std::wstring uri = info.Length() == 1 && info[0].IsString()
+        ? ToWide(info[0].As<Napi::String>().Utf8Value()) : std::wstring();
+    if (!authorReferenceEnabled_ || !IsHttpAuthorUri(uri.c_str()) ||
+        !webView_ || closed_ || loaded_ || loadPending_) {
+      Napi::TypeError::New(env, "The saved author reference URL is invalid.")
+          .ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    loadPending_ = std::make_shared<Pending>(env);
+    initialNavigationSeen_ = false;
+    lastHttpStatus_ = -1;
+    Ref();
+    loadRefHeld_ = true;
+    const Napi::Promise promise = loadPending_->deferred.Promise();
+    const HRESULT result = webView_->Navigate(uri.c_str());
+    if (FAILED(result)) {
+      RejectNative(loadPending_, "load", "navigate-to-reference", result);
+      loadPending_.reset();
+      FinishLoadRef();
+      return promise;
+    }
+    return promise;
+  }
+
+  Napi::Value NavigateReferenceUrl(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    const std::wstring uri = info.Length() == 1 && info[0].IsString()
+        ? ToWide(info[0].As<Napi::String>().Utf8Value()) : std::wstring();
+    if (!authorReferenceEnabled_ || !IsHttpAuthorUri(uri.c_str()) ||
+        !webView_ || closed_ || processFailed_ || loadPending_ || popupPending_ || popupController_) {
+      return Napi::Boolean::New(env, false);
+    }
+    navigationRequested_ = true;
+    navigationPending_ = true;
+    navigationError_ = -1;
+    const HRESULT result = webView_->Navigate(uri.c_str());
+    if (FAILED(result)) {
+      navigationRequested_ = false;
+      navigationPending_ = false;
+      navigationError_ = 0;
+      loaded_ = false;
+    }
+    return Napi::Boolean::New(env, SUCCEEDED(result));
   }
 
   Napi::Value SetBounds(const Napi::CallbackInfo& info) {
@@ -1082,6 +1549,11 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
           FAILED(UpdateRasterizationScale())) {
         return Napi::Boolean::New(env, false);
       }
+      if (popupController_ &&
+          (FAILED(popupController_->put_Bounds(bounds)) ||
+           FAILED(popupController_->NotifyParentWindowPositionChanged()))) {
+        return Napi::Boolean::New(env, false);
+      }
     }
     return Napi::Boolean::New(env, true);
   }
@@ -1102,10 +1574,15 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       return Napi::Boolean::New(env, false);
     }
     if (!visible) ShowWindow(hostWindow_, SW_HIDE);
-    if (controller_ && FAILED(controller_->put_IsVisible(visible ? TRUE : FALSE))) {
+    if (controller_ && FAILED(controller_->put_IsVisible(
+        visible && !popupController_ && !popupPending_ ? TRUE : FALSE))) {
       return Napi::Boolean::New(env, false);
     }
-    if (visible) ShowWindow(hostWindow_, SW_SHOWNA);
+    if (popupController_ &&
+        FAILED(popupController_->put_IsVisible(visible ? TRUE : FALSE))) {
+      return Napi::Boolean::New(env, false);
+    }
+    if (visible && !popupPending_) ShowWindow(hostWindow_, SW_SHOWNA);
     return Napi::Boolean::New(env, true);
   }
 
@@ -1114,6 +1591,9 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       Napi::TypeError::New(info.Env(), "The browser input gate request is invalid.")
           .ThrowAsJavaScriptException();
       return info.Env().Undefined();
+    }
+    if (popupPending_ && info[0].As<Napi::Boolean>().Value()) {
+      return Napi::Boolean::New(info.Env(), false);
     }
     return Napi::Boolean::New(
         info.Env(), SetNativeManualInput(info[0].As<Napi::Boolean>().Value()));
@@ -1157,12 +1637,20 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       if (GetCurrentThreadId() != inputGateThreadId_) return fail("host-thread");
       if (!inputGateReady_) return fail("unready-gate");
       if (!IsControllerParentOwned()) return fail("controller-parent");
-      if (!VerifyInputFocusAndCaptureOutsideHost(hostWindow_, inputGateThreadId_)) {
+      bool inputOutsideHost = false;
+      for (int attempt = 0; attempt < 3 && !inputOutsideHost; ++attempt) {
+        inputOutsideHost = VerifyInputFocusAndCaptureOutsideHost(hostWindow_, inputGateThreadId_);
+      }
+      if (!inputOutsideHost) {
         return fail("focus-capture");
       }
       return true;
     }
 
+    if (!loaded_ && !closed_ && !processFailed_) {
+      SetNativeManualInput(false);
+      return false;
+    }
     if (!loaded_ || closed_ || processFailed_) return fail("unavailable-state");
     if (GetCurrentThreadId() != inputGateThreadId_) return fail("host-thread");
     if (!inputGateReady_) return fail("unready-gate");
@@ -1181,8 +1669,9 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
         !inputGateReady_ || !manualInputEnabled_) {
       return Napi::Boolean::New(info.Env(), false);
     }
+    ICoreWebView2Controller* target = popupController_ ? popupController_.Get() : controller_.Get();
     return Napi::Boolean::New(info.Env(),
-      SUCCEEDED(controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)));
+      SUCCEEDED(target->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)));
   }
 
   Napi::Value FixtureDebugIdentity(const Napi::CallbackInfo& info) {
@@ -1257,9 +1746,22 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     return Napi::Boolean::New(info.Env(), focused != nullptr || GetFocus() == parent_);
   }
 
+  Napi::Value PageCollectorCapabilities(const Napi::CallbackInfo& info) {
+    if (info.Length() != 0) {
+      Napi::TypeError::New(info.Env(), "The page collector capability request is invalid.")
+          .ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+    Napi::Object capabilities = Napi::Object::New(info.Env());
+    capabilities.Set("viewportRevision", "unsupported");
+    capabilities.Set("textVisibility", "unsupported");
+    return capabilities;
+  }
+
   Napi::Value CaptureLocal(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     if (info.Length() != 0 || !webView_ || closed_ || !loaded_ || processFailed_ ||
+        popupPending_ || popupController_ ||
         capturePending_) {
       Napi::TypeError::New(env, "The local browser capture is not available.")
           .ThrowAsJavaScriptException();
@@ -1420,7 +1922,67 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     state.Set("processFailed", Napi::Boolean::New(env, processFailed_));
     state.Set("inputGateReady", Napi::Boolean::New(env, inputGateReady_));
     state.Set("manualInputEnabled", Napi::Boolean::New(env, manualInputEnabled_));
+    state.Set("navigationGeneration", Napi::Number::New(env, navigationGeneration_));
+    state.Set("navigationPending", Napi::Boolean::New(env, navigationPending_));
+    state.Set("navigationError", Napi::Number::New(env, navigationError_));
+    state.Set("popupStatus", Napi::String::New(env,
+        popupPending_ ? "initializing" : popupController_ ? "open" : "none"));
+    state.Set("popupGeneration", Napi::String::New(env, std::to_string(popupGeneration_)));
+    state.Set("popupPhase", Napi::String::New(env, popupPhase_));
+    state.Set("popupNotice", Napi::String::New(env, popupNotice_));
     return state;
+  }
+
+  Napi::Value OnPopupAdmission(const Napi::CallbackInfo& info) {
+    if (info.Length() != 1 || !info[0].IsFunction()) {
+      Napi::TypeError::New(info.Env(), "A popup admission listener is required.").ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+    popupAdmission_ = Napi::Persistent(info[0].As<Napi::Function>());
+    return info.Env().Undefined();
+  }
+
+  Napi::Value OnPopupChanged(const Napi::CallbackInfo& info) {
+    if (info.Length() != 1 || !info[0].IsFunction()) {
+      Napi::TypeError::New(info.Env(), "A popup state listener is required.").ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+    popupChanged_ = Napi::Persistent(info[0].As<Napi::Function>());
+    return info.Env().Undefined();
+  }
+
+  Napi::Value CancelPopupCreation(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    auto pending = std::make_shared<Pending>(env);
+    auto promise = pending->deferred.Promise();
+    if (info.Length() != 0) {
+      Reject(pending, "The popup cancellation request is invalid.");
+      return promise;
+    }
+    if (!popupPending_) {
+      Resolve(pending, Napi::Boolean::New(env, !popupUncertain_));
+      return promise;
+    }
+    popupCancelled_ = true;
+    popupDrainWaiters_.push_back(pending);
+    CompletePopupDeferral();
+    if (popupPhase_ == "authorize" || popupPhase_ == "attach") {
+      if (popupController_ && !ClosePopupNative(false)) FailPopupHost();
+      FinishPopupCreation();
+    }
+    return promise;
+  }
+
+  Napi::Value ClosePopup(const Napi::CallbackInfo& info) {
+    if (info.Length() != 1 || !info[0].IsString() ||
+        info[0].As<Napi::String>().Utf8Value() != std::to_string(popupGeneration_) ||
+        !popupController_ || popupPending_ || closed_) {
+      return Napi::Boolean::New(info.Env(), false);
+    }
+    const bool ok = ClosePopupNative(true);
+    if (!ok) FailPopupHost();
+    NotifyPopup();
+    return Napi::Boolean::New(info.Env(), ok);
   }
 
   Napi::Value OnTabOut(const Napi::CallbackInfo& info) {
@@ -1440,6 +2002,16 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       return info.Env().Undefined();
     }
     processFailure_ = Napi::Persistent(info[0].As<Napi::Function>());
+    return info.Env().Undefined();
+  }
+
+  Napi::Value OnNavigationCompleted(const Napi::CallbackInfo& info) {
+    if (info.Length() != 1 || !info[0].IsFunction()) {
+      Napi::TypeError::New(info.Env(), "A navigation listener is required.")
+          .ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+    navigationCompleted_ = Napi::Persistent(info[0].As<Napi::Function>());
     return info.Env().Undefined();
   }
 
@@ -1467,7 +2039,22 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       Reject(capturePending_, "The browser was closed.");
       Reject(fixtureIdentityPending_, "The fixture target identity is unavailable.");
     });
+    initPending_.reset();
+    loadPending_.reset();
+    capturePending_.reset();
+    fixtureIdentityPending_.reset();
     return Napi::Boolean::New(info.Env(), CloseNative());
+  }
+
+  HRESULT TrackBrowserProcess(ICoreWebView2* view) {
+    HRESULT result = view->get_BrowserProcessId(&browserProcessId_);
+    if (FAILED(result)) return result;
+    if (browserProcessId_ == 0) return E_FAIL;
+    if (!browserProcess_.open(browserProcessId_)) {
+      const DWORD error = GetLastError();
+      return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
+    }
+    return S_OK;
   }
 
   Napi::Value WaitForProcessExit(const Napi::CallbackInfo& info) {
@@ -1478,12 +2065,13 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     }
     const double limit = info[0].As<Napi::Number>().DoubleValue();
     if (!std::isfinite(limit) || limit < 0 || limit > 5000 ||
-        limit != static_cast<DWORD>(limit) || browserProcessId_ == 0) {
+        limit != static_cast<DWORD>(limit)) {
       return Napi::Boolean::New(env, false);
     }
-    HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                                 FALSE, browserProcessId_);
-    if (!process) return Napi::Boolean::New(env, false);
+    HANDLE process = browserProcess_.duplicate();
+    if (!process) {
+      return Napi::Boolean::New(env, false);
+    }
     auto pending = std::make_shared<Pending>(env);
     auto* worker = new ProcessWaitWorker(env, process, static_cast<DWORD>(limit), pending);
     worker->Queue();
@@ -1497,7 +2085,13 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     if (FAILED(result)) return result;
     const UINT dpi = GetDpiForWindow(hostWindow_);
     const double scale = dpi > 0 ? static_cast<double>(dpi) / 96.0 : 1.0;
-    return controller3->put_RasterizationScale(scale);
+    result = controller3->put_RasterizationScale(scale);
+    if (SUCCEEDED(result) && popupController_) {
+      ComPtr<ICoreWebView2Controller3> popup3;
+      result = popupController_.As(&popup3);
+      if (SUCCEEDED(result)) result = popup3->put_RasterizationScale(scale);
+    }
+    return result;
   }
 
   bool CloseNative() {
@@ -1536,6 +2130,8 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
         FAILED(controller_->remove_MoveFocusRequested(moveFocusToken_))) {
       succeeded = false;
     }
+    if (popupPending_ || popupUncertain_) succeeded = false;
+    if (popupController_ && !ClosePopupNative(false)) succeeded = false;
     if (controller_ && FAILED(controller_->Close())) succeeded = false;
     webView_.Reset();
     webView2_.Reset();
@@ -1555,6 +2151,9 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     }
     tabOut_.Reset();
     processFailure_.Reset();
+    navigationCompleted_.Reset();
+    popupAdmission_.Reset();
+    popupChanged_.Reset();
     diagnostic_.Reset();
     FinishLoadRef();
     loaded_ = false;
@@ -1600,7 +2199,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   void MaybeUninitializeCom() {
     if (comInitialized_ && nativeCloseSucceeded_ &&
         !initRefHeld_ && !loadRefHeld_ && !captureRefHeld_ &&
-        !fixtureIdentityRefHeld_) {
+        !fixtureIdentityRefHeld_ && !popupRefHeld_) {
       comInitialized_ = false;
       CoUninitialize();
     }
@@ -1613,12 +2212,53 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   ComPtr<ICoreWebView2WebResourceResponse> blockedResponse_;
   ComPtr<ICoreWebView2Controller> controller_;
   ComPtr<ICoreWebView2> webView_;
+  ComPtr<ICoreWebView2Controller> popupController_;
+  ComPtr<ICoreWebView2> popupWebView_;
+  ComPtr<ICoreWebView2_4> popup4_;
+  ComPtr<ICoreWebView2_14> popup14_;
+  ComPtr<ICoreWebView2_18> popup18_;
+  ComPtr<ICoreWebView2NewWindowRequestedEventArgs> popupRequest_;
+  ComPtr<ICoreWebView2Deferral> popupDeferral_;
+  Napi::FunctionReference popupAdmission_;
+  Napi::FunctionReference popupChanged_;
+  std::vector<PendingPtr> popupDrainWaiters_;
+  std::string popupNotice_;
+  std::string popupPhase_;
+  uint64_t popupGeneration_ = 0;
+  EventRegistrationToken popupNavigationToken_{};
+  EventRegistrationToken popupFrameToken_{};
+  EventRegistrationToken popupCompletedToken_{};
+  EventRegistrationToken popupNestedToken_{};
+  EventRegistrationToken popupPermissionToken_{};
+  EventRegistrationToken popupDownloadToken_{};
+  EventRegistrationToken popupCertToken_{};
+  EventRegistrationToken popupExternalToken_{};
+  EventRegistrationToken popupMoveFocusToken_{};
+  EventRegistrationToken popupCloseToken_{};
+  EventRegistrationToken popupProcessToken_{};
+  bool popupPending_ = false;
+  bool popupCancelled_ = false;
+  bool popupUncertain_ = false;
+  bool popupRefHeld_ = false;
+  bool popupNavigated_ = false;
+  bool popupHasNavigation_ = false;
+  bool popupHasFrame_ = false;
+  bool popupHasCompleted_ = false;
+  bool popupHasNested_ = false;
+  bool popupHasPermission_ = false;
+  bool popupHasClose_ = false;
+  bool popupHasProcess_ = false;
+  bool popupHasDownload_ = false;
+  bool popupHasCert_ = false;
+  bool popupHasExternal_ = false;
+  bool popupHasMoveFocus_ = false;
   ComPtr<ICoreWebView2_2> webView2_;
   ComPtr<ICoreWebView2_4> webView4_;
   ComPtr<ICoreWebView2_14> webView14_;
   ComPtr<ICoreWebView2_18> webView18_;
   Napi::FunctionReference tabOut_;
   Napi::FunctionReference processFailure_;
+  Napi::FunctionReference navigationCompleted_;
   Napi::FunctionReference diagnostic_;
   PendingPtr initPending_;
   PendingPtr loadPending_;
@@ -1637,6 +2277,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   EventRegistrationToken certificateToken_{};
   EventRegistrationToken externalSchemeToken_{};
   UINT32 browserProcessId_ = 0;
+  BrowserProcessHandle browserProcess_;
   UINT16 fixtureDebugPort_ = 0;
   DWORD inputGateThreadId_ = 0;
   int x_ = 0;
@@ -1656,9 +2297,16 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   bool loaded_ = false;
   bool processFailed_ = false;
   bool fixtureDebuggingEnabled_ = false;
+  bool authorReferenceEnabled_ = false;
+  uint32_t navigationGeneration_ = 0;
   bool inputGateReady_ = false;
   bool manualInputEnabled_ = false;
   bool initialNavigationSeen_ = false;
+  bool navigationPending_ = false;
+  bool navigationRequested_ = false;
+  bool hasNavigationId_ = false;
+  UINT64 navigationId_ = 0;
+  int navigationError_ = -1;
   bool hasNavigationToken_ = false;
   bool hasFrameNavigationToken_ = false;
   bool hasNavigationCompletedToken_ = false;

@@ -37,6 +37,7 @@ import { makeTestDirectory, sampleProject } from "./helpers.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import { copilotErrorMessage, copilotRequestFailedMessage, unsupportedModelMessage } from "../src/shared/copilot-errors.js";
 import { welcomeProjectSetupResponseSchema } from "../src/shared/welcome-chat.js";
+import { canonicalJson, sha256 } from "../src/main/reference-page.js";
 
 const generatedStory = {
   cues: [{
@@ -309,6 +310,29 @@ class FakeClient implements DraftClient {
   }
 }
 
+class FakeAttachmentClient extends FakeClient {
+  attachments: Parameters<NonNullable<DraftSession["sendWithAttachments"]>>[2] = [];
+
+  override async createSession(config: SessionConfig): Promise<DraftSession> {
+    const session = await super.createSession(config);
+    const sendWithAttachments: NonNullable<DraftSession["sendWithAttachments"]> =
+      async (prompt, schema, attachments) => {
+        this.sendCount += 1;
+        this.prompt = prompt;
+        this.schema = schema;
+        this.attachments = attachments.map((attachment) => ({ ...attachment }));
+        this.sendStarted?.();
+        await this.sendGate;
+        if (this.generationError) throw this.generationError;
+        return this.chatResponse ?? {
+          message: "Page draft ready.",
+          editions: [{ editionId: "edition-1", story: { cues: [] } }]
+        };
+      };
+    return { ...session, sendWithAttachments };
+  }
+}
+
 test("runtime options use the stored user account and omit token and gh-cli credentials", () => {
   const environment = {
     APPDATA: "C:\\Users\\sample\\AppData\\Roaming",
@@ -521,6 +545,105 @@ test("session settings isolate generation to one description and a fixed schema"
           assert.equal(fake.sessionConfig.enableSessionStore, false);
           assert.equal(fake.sessionConfig.enableSkills, false);
           assert.equal("attachments" in fake.sessionConfig, false);
+        } finally {
+          await service.stop();
+          await testDirectory.cleanup();
+        }
+      });
+
+      test("reviewed page transport sends its image without model metadata and surfaces transport errors", async () => {
+        const testDirectory = await makeTestDirectory();
+        const fake = new FakeAttachmentClient();
+        fake.models = [];
+        const service = new CopilotService(testDirectory.path, () => fake);
+        const png = Buffer.alloc(24);
+        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(png);
+        png.write("IHDR", 12);
+        png.writeUInt32BE(1, 16);
+        png.writeUInt32BE(1, 20);
+        const pngHash = sha256(png);
+        const provenance = {
+          source: { origin: "https://example.test", path: "/account" },
+          capturedAt: "2026-11-09T00:00:00.000Z",
+          viewport: { widthCss: 100, heightCss: 80, dpr: 1 },
+          coverage: "viewport-only",
+          omissions: []
+        };
+        const representations = {
+          text: "Visible page text",
+          png: {
+            data: png.toString("base64"),
+            mimeType: "image/png",
+            sha256: pngHash,
+            byteLength: png.length,
+            pixelWidth: 1,
+            pixelHeight: 1
+          }
+        };
+        const prompt = JSON.stringify({
+          message: "Review this page.",
+          editions: [{ editionId: "edition-1", story }],
+          reviewedPage: {
+            payloadSha256: sha256(canonicalJson({ representations, provenance })),
+            provenance,
+            text: representations.text,
+            png: {
+              mimeType: "image/png",
+              sha256: pngHash,
+              byteLength: png.length,
+              pixelWidth: 1,
+              pixelHeight: 1,
+              attachmentIndex: 0
+            }
+          }
+        });
+        const attachments = [{
+          type: "blob" as const,
+          data: png.toString("base64"),
+          mimeType: "image/png",
+          displayName: "reviewed-page.png"
+        }];
+        const dispatches: string[] = [];
+        try {
+          const status = await service.check();
+          assert.equal(status.state, "no-models");
+          assert.equal(service.getModelChoice("unknown-model"), undefined);
+
+          const reviewedPageOptions = {
+            beforeDispatch: () => { dispatches.push("allowed"); }
+          };
+          const result = await service.generateChatBatch(
+            prompt,
+            "unknown-model",
+            undefined,
+            attachments,
+            undefined,
+            undefined,
+            reviewedPageOptions
+          );
+          assert.equal(result.message, "Page draft ready.");
+          assert.equal(fake.sendCount, 1);
+          assert.deepEqual(fake.attachments, attachments);
+          assert.deepEqual(dispatches, ["allowed"]);
+
+          const modelError = new Error("The requested model failed in the SDK.");
+          fake.generationError = modelError;
+          await assert.rejects(() => service.generateChatBatch(
+            prompt,
+            "unknown-model",
+            undefined,
+            attachments,
+            undefined,
+            undefined,
+            reviewedPageOptions
+          ), (error: unknown) => {
+            assert.ok(error instanceof Error);
+            assert.equal(error.message, copilotRequestFailedMessage);
+            assert.equal(error.cause, modelError);
+            return true;
+          });
+          assert.equal(fake.sendCount, 2);
+          assert.deepEqual(dispatches, ["allowed", "allowed"]);
         } finally {
           await service.stop();
           await testDirectory.cleanup();

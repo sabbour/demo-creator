@@ -389,3 +389,10 @@ test("Windows package inputs do not include external decoders; build copies the 
   const notices = await readFile(path.join(process.cwd(), "THIRD_PARTY_NOTICES.md"), "utf8");
   assert.match(notices, /does not\s+bundle, download, install, or redistribute/);
 });
+
+test("native alias validation accepts only the relative symlink flag", async () => {
+  const source = await readFile(path.join(process.cwd(), "native", "video-tools-paths", "src", "addon.cc"), "utf8");
+  assert.match(source, /constexpr ULONG kSymlinkFlagRelative = 1;/);
+  assert.match(source, /\(flags & ~kSymlinkFlagRelative\) != 0/);
+  assert.match(source, /flags & kSymlinkFlagRelative\) return NormalizeRelativeTarget/);
+});

@@ -4,19 +4,74 @@ import {
   type ReferenceBrowserApi,
   type ReferenceBrowserCapture,
   type ReferenceBrowserCloseResult,
-  type ReferenceBrowserFixtureId,
+  type ReferenceBrowserStateV3,
+  type ReferenceBrowserSourceId,
   type ReferenceBrowserLayout,
   type ReferenceBrowserOpenResult,
+  type ProjectReferenceOpenResultV3,
   type ReferenceBrowserState,
-  type ReferenceBrowserTabOut
+  type ReferenceBrowserTabOut,
+  type ReferenceSiteActionV3,
+  type ProjectReferenceOwnerSnapshotV3,
+  type ReferenceSiteConnectionV3,
+  type PrepareReviewedPageRequestV3,
+  type FrozenPageRequestV3,
+  type PageReadRequestV3,
+  type ReferencePageEvidenceV3,
+  type BeginPageReviewV3,
+  type PageReviewPreviewV3,
+  type UpdatePageReviewV3,
+  type CompletePageReviewV3,
+  type PageEvidenceStateChangedV3
 } from "../shared/reference-browser.js";
 
 export function createReferenceBrowserApi(
   ipcRenderer: Pick<IpcRenderer, "invoke" | "on" | "removeListener">
 ): ReferenceBrowserApi {
   return Object.freeze({
-    open: (fixtureId: ReferenceBrowserFixtureId) =>
-      ipcRenderer.invoke(referenceBrowserChannels.open, fixtureId) as Promise<ReferenceBrowserOpenResult>,
+    open: (sourceId: ReferenceBrowserSourceId) =>
+      ipcRenderer.invoke(referenceBrowserChannels.open, sourceId) as Promise<ReferenceBrowserOpenResult>,
+    openProjectReference: (input: ReferenceSiteActionV3) =>
+      ipcRenderer.invoke(referenceBrowserChannels.openProjectReference, input) as Promise<ProjectReferenceOpenResultV3>,
+    projectOwner: () =>
+      ipcRenderer.invoke(referenceBrowserChannels.projectOwner) as Promise<ProjectReferenceOwnerSnapshotV3>,
+    navigateReference: (browserId: string, url: string) =>
+      ipcRenderer.invoke(referenceBrowserChannels.navigateReference, browserId, url) as Promise<ReferenceBrowserStateV3>,
+    closePopup: (browserId: string, generation: string) =>
+      ipcRenderer.invoke(referenceBrowserChannels.closePopup, browserId, generation) as Promise<void>,
+    connectSite: (input: ReferenceSiteActionV3) =>
+      ipcRenderer.invoke(referenceBrowserChannels.connectSite, input) as Promise<ReferenceSiteConnectionV3>,
+    completeSiteConnect: (input: {
+      protocolVersion: 3;
+      connectionId: string;
+      expectedConnectionRevision: number;
+    }) =>
+      ipcRenderer.invoke(referenceBrowserChannels.completeSiteConnect, input) as Promise<ReferenceSiteConnectionV3>,
+    disconnectSite: (input: {
+      protocolVersion: 3;
+      connectionId: string;
+      expectedConnectionRevision: number;
+    }) =>
+      ipcRenderer.invoke(referenceBrowserChannels.disconnectSite, input) as Promise<ReferenceBrowserCloseResult>,
+    prepareReviewedPageRequest: (input: PrepareReviewedPageRequestV3) =>
+      ipcRenderer.invoke(referenceBrowserChannels.prepareReviewedPageRequest, input) as Promise<FrozenPageRequestV3>,
+    readPageLocal: (request: PageReadRequestV3) =>
+      ipcRenderer.invoke(referenceBrowserChannels.readPageLocal, request) as Promise<ReferencePageEvidenceV3>,
+    beginPageReview: (input: BeginPageReviewV3) =>
+      ipcRenderer.invoke(referenceBrowserChannels.beginPageReview, input) as Promise<PageReviewPreviewV3>,
+    updatePageReview: (input: UpdatePageReviewV3) =>
+      ipcRenderer.invoke(referenceBrowserChannels.updatePageReview, input) as Promise<PageReviewPreviewV3>,
+    completePageReview: (input: CompletePageReviewV3) =>
+      ipcRenderer.invoke(referenceBrowserChannels.completePageReview, input) as Promise<PageReviewPreviewV3>,
+    sendWithReviewedPage: (input: {
+      requestId: string;
+      reviewId: string;
+      expectedReviewRevision: number;
+      expectedPayloadSha256: string;
+    }) =>
+      ipcRenderer.invoke(referenceBrowserChannels.sendWithReviewedPage, input) as Promise<import("../shared/chat.js").ChatBatchSendResult>,
+    cancelPageRead: (input: { requestId: string }) =>
+      ipcRenderer.invoke(referenceBrowserChannels.cancelPageRead, input) as Promise<void>,
     layout: (browserId: string, layout: ReferenceBrowserLayout) =>
       ipcRenderer.invoke(referenceBrowserChannels.layout, browserId, layout) as Promise<void>,
     focus: (browserId: string) =>
@@ -27,8 +82,14 @@ export function createReferenceBrowserApi(
       ipcRenderer.invoke(referenceBrowserChannels.cancel, browserId) as Promise<ReferenceBrowserCloseResult>,
     close: (browserId: string) =>
       ipcRenderer.invoke(referenceBrowserChannels.close, browserId) as Promise<ReferenceBrowserCloseResult>,
+    pendingCleanup: () =>
+      ipcRenderer.invoke(referenceBrowserChannels.pendingCleanup) as Promise<string[]>,
+    retryCleanup: (browserId: string) =>
+      ipcRenderer.invoke(referenceBrowserChannels.retryCleanup, browserId) as Promise<ReferenceBrowserCloseResult>,
     state: (browserId: string) =>
       ipcRenderer.invoke(referenceBrowserChannels.state, browserId) as Promise<ReferenceBrowserState>,
+    stateV3: (browserId: string) =>
+      ipcRenderer.invoke(referenceBrowserChannels.stateV3, browserId) as Promise<ReferenceBrowserStateV3>,
     takeOver: (browserId: string, expectedControlEpoch: number) =>
       ipcRenderer.invoke(
         referenceBrowserChannels.takeOver,
@@ -62,6 +123,16 @@ export function createReferenceBrowserApi(
       const handler = (_event: IpcRendererEvent, value: ReferenceBrowserState) => listener(value);
       ipcRenderer.on(referenceBrowserChannels.stateChanged, handler);
       return () => ipcRenderer.removeListener(referenceBrowserChannels.stateChanged, handler);
+    },
+    onStateChangedV3: (listener: (state: ReferenceBrowserStateV3) => void) => {
+      const handler = (_event: IpcRendererEvent, value: ReferenceBrowserStateV3) => listener(value);
+      ipcRenderer.on(referenceBrowserChannels.stateChangedV3, handler);
+      return () => ipcRenderer.removeListener(referenceBrowserChannels.stateChangedV3, handler);
+    },
+    onPageEvidenceStateChanged: (listener: (state: PageEvidenceStateChangedV3) => void) => {
+      const handler = (_event: IpcRendererEvent, value: PageEvidenceStateChangedV3) => listener(value);
+      ipcRenderer.on(referenceBrowserChannels.pageEvidenceChanged, handler);
+      return () => ipcRenderer.removeListener(referenceBrowserChannels.pageEvidenceChanged, handler);
     }
   });
 }

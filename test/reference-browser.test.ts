@@ -3,9 +3,15 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import { readFile } from "node:fs/promises";
+import { deflateSync } from "node:zlib";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
+import { ChatService } from "../src/main/chat-service.js";
+import { ProjectReferenceOwnerResolverV3 } from "../src/main/project-reference-owner.js";
+import { registerReferenceBrowserIpc } from "../src/main/reference-browser-ipc.js";
+import { createReferenceBrowserApi } from "../src/preload/reference-browser.js";
+import type { CopilotService } from "../src/main/copilot.js";
 import {
   ReferenceBrowserController,
   type ReferenceBrowserContext,
@@ -15,6 +21,16 @@ import {
   type ReferenceBrowserFixtureTaskBinding,
   type ReferenceBrowserWindow
 } from "../src/main/reference-browser.js";
+import type { OpenProjectContext, ProjectStore } from "../src/main/project-store.js";
+import type { IpcMainInvokeEvent, IpcRenderer } from "electron";
+import type { ChatBatchSendResult } from "../src/shared/chat.js";
+import type {
+  FrozenPageRequestV3,
+  ReferenceSiteActionV3,
+  ReviewedPageEnvelopeV3,
+  ReviewedPagePayloadV3
+} from "../src/shared/reference-browser.js";
+import { canonicalJson, sha256 } from "../src/main/reference-page.js";
 
 const tempRoot = path.resolve("test/fixtures/reference-browser");
 const fixture = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\">";
@@ -51,6 +67,7 @@ class FakeHost {
   debugIdentity = { processId: 1234, targetId: "a".repeat(32) };
   tabOut?: (direction: "next" | "previous") => void;
   processFailure?: () => void;
+  navigationCompleted?: () => void;
   diagnostic?: (diagnostic: ReferenceBrowserDiagnostic) => void;
   nextCapture: Promise<Uint8Array> | null = null;
   captureBytes: Uint8Array | null = null;
@@ -63,6 +80,24 @@ class FakeHost {
   nativePromiseSettlement: (() => void) | null = null;
   nativeCalls: string[] = [];
   nativeReentries: string[] = [];
+  referenceUrl: string | null = null;
+  uri = "";
+  navigationGeneration = 1;
+  navigationPending = false;
+  navigationError = -1;
+  popupStatus: "none" | "initializing" | "open" = "none";
+  popupGeneration = "0";
+  popupPhase: "" | "authorize" | "creating" | "attach" | "attaching" = "";
+  popupNotice: "" | "failed" | "limit" = "";
+  popupAdmission?: (phase: "start" | "ready") => boolean;
+  popupChanged?: () => void;
+  popupDrain: Promise<void> | null = null;
+  popupApprovals: string[] = [];
+  nativePageRevision = 1;
+  collectorSupported = false;
+  pageStampCurrent = true;
+  viewportOnlyMetadata = false;
+  visiblePageText = "Visible account page";
 
   init() {
     this.recordNativeCall("init");
@@ -87,6 +122,69 @@ class FakeHost {
       : Promise.resolve();
   }
 
+  loadReferenceUrl(value: string) {
+    this.recordNativeCall("loadReferenceUrl");
+    this.referenceUrl = value;
+    this.uri = value;
+    this.loaded = true;
+    this.navigationGeneration = 1;
+    return Promise.resolve();
+  }
+
+  navigateReferenceUrl(value: string) {
+    this.recordNativeCall("navigateReferenceUrl");
+    this.referenceUrl = value;
+    this.uri = value;
+    this.navigationGeneration++;
+    this.nativePageRevision++;
+    return true;
+  }
+
+  initializePageTracker() {
+    this.recordNativeCall("initializePageTracker");
+    this.nativePageRevision = 1;
+    return Promise.resolve();
+  }
+
+  readVisiblePage() {
+    this.recordNativeCall("readVisiblePage");
+    return Promise.resolve(JSON.stringify({
+      text: this.visiblePageText,
+      documentsEncountered: 1,
+      omissions: ["form-value", "canvas"],
+      pageRevision: this.nativePageRevision,
+      viewport: { widthCss: 100, heightCss: 80, dpr: 1 }
+    }));
+  }
+
+  readPageInfo() {
+    this.recordNativeCall("readPageInfo");
+    return Promise.resolve(JSON.stringify({
+      ...(this.viewportOnlyMetadata ? {} : { documentsEncountered: 1 }),
+      omissions: ["form-value", "canvas"],
+      pageRevision: this.nativePageRevision,
+      title: "Current page",
+      viewport: { widthCss: 100, heightCss: 80, dpr: 1 }
+    }));
+  }
+
+  pageRevision() {
+    this.recordNativeCall("pageRevision");
+    return Promise.resolve(this.nativePageRevision);
+  }
+
+  pageCollectorCapabilities() {
+    return this.collectorSupported
+      ? { viewportRevision: "supported" as const, textVisibility: "supported" as const }
+      : { viewportRevision: "unsupported" as const, textVisibility: "unsupported" as const };
+  }
+
+  isPageStampCurrent(stamp: { navigationGeneration: number }) {
+    return this.pageStampCurrent && stamp.navigationGeneration === this.navigationGeneration;
+  }
+
+  currentUri() { return this.uri; }
+
   setBounds(x: number, y: number, width: number, height: number) {
     this.recordNativeCall("setBounds");
     this.bounds = { x, y, width, height };
@@ -95,7 +193,9 @@ class FakeHost {
 
   setVisible(value: boolean) {
     this.recordNativeCall("setVisible");
+    if (value && !this.loaded) return false;
     if (!value && this.failHide) return false;
+    if (!value) this.manualInputEnabled = false;
     this.visible = value;
     return true;
   }
@@ -169,7 +269,14 @@ class FakeHost {
       loaded: this.loaded,
       processFailed: this.processFailed,
       inputGateReady: this.inputGateReady,
-      manualInputEnabled: this.manualInputEnabled
+      manualInputEnabled: this.manualInputEnabled,
+      navigationGeneration: this.navigationGeneration,
+      navigationPending: this.navigationPending,
+      navigationError: this.navigationError,
+      popupStatus: this.popupStatus,
+      popupGeneration: this.popupGeneration,
+      popupPhase: this.popupPhase,
+      popupNotice: this.popupNotice,
     };
   }
 
@@ -179,6 +286,60 @@ class FakeHost {
 
   onProcessFailure(listener: () => void) {
     this.processFailure = listener;
+  }
+
+  onNavigationCompleted(listener: () => void) {
+    this.navigationCompleted = listener;
+  }
+
+  onPopupAdmission(listener: (phase: "start" | "ready") => boolean) {
+    this.popupAdmission = listener;
+  }
+
+  onPopupChanged(listener: () => void) {
+    this.popupChanged = listener;
+  }
+
+  startPopup(): boolean {
+    if (!this.popupAdmission?.("start")) return false;
+    this.popupStatus = "initializing";
+    this.popupPhase = "authorize";
+    this.popupGeneration = String(Number(this.popupGeneration) + 1);
+    this.manualInputEnabled = false;
+    this.popupChanged?.();
+    return true;
+  }
+
+  finishPopup(): boolean {
+    if (!this.popupAdmission?.("ready")) return false;
+    this.popupStatus = "open";
+    this.popupPhase = "";
+    this.manualInputEnabled = true;
+    this.popupChanged?.();
+    return true;
+  }
+
+  async cancelPopupCreation(): Promise<boolean> {
+    await this.popupDrain;
+    this.popupStatus = "none";
+    this.popupPhase = "";
+    this.popupChanged?.();
+    return true;
+  }
+
+  closePopup(generation: string): boolean {
+    if (this.popupStatus !== "open" || generation !== this.popupGeneration) return false;
+    this.popupStatus = "none";
+    this.popupChanged?.();
+    return true;
+  }
+
+  approvePopup(generation: string, phase: "authorize" | "attach"): boolean {
+    if (this.popupStatus !== "initializing" ||
+        generation !== this.popupGeneration || phase !== this.popupPhase) return false;
+    this.popupApprovals.push(phase);
+    this.popupPhase = phase === "authorize" ? "creating" : "attaching";
+    return true;
   }
 
   onDiagnostic(listener: (diagnostic: ReferenceBrowserDiagnostic) => void) {
@@ -296,6 +457,41 @@ function makePng(width: number, height: number): Uint8Array {
   return png;
 }
 
+function pngCrc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) {
+      crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Uint8Array): Uint8Array {
+  const chunk = Buffer.alloc(data.byteLength + 12);
+  chunk.writeUInt32BE(data.byteLength, 0);
+  chunk.write(type, 4, "ascii");
+  chunk.set(data, 8);
+  chunk.writeUInt32BE(pngCrc32(chunk.subarray(4, 8 + data.byteLength)), 8 + data.byteLength);
+  return chunk;
+}
+
+function makeValidPng(): Uint8Array {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(1, 0);
+  header.writeUInt32BE(1, 4);
+  header[8] = 8;
+  header[9] = 6;
+  const chunks = [
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", header),
+    pngChunk("IDAT", deflateSync(Buffer.from([0, 20, 40, 60, 255]))),
+    pngChunk("IEND", new Uint8Array())
+  ];
+  return Uint8Array.from(Buffer.concat(chunks));
+}
+
 function makeCaptureImage(options: {
   sourceSize: { width: number; height: number };
   croppedSize: { width: number; height: number };
@@ -406,6 +602,333 @@ async function openBrowser(
   if (opened.kind !== "ready") throw new Error("The fake browser did not open.");
   return { browserId: opened.browserId, window };
 }
+
+async function makeM1dProjectHarness(
+  t: { after(callback: () => void | Promise<void>): void },
+  options: {
+    failTransport?: Error;
+    beforeDispatch?: () => void;
+    collectorSupported?: boolean;
+    beforeOwnerCheck?: () => Promise<void>;
+  } = {}
+) {
+  await mkdir(tempRoot, { recursive: true });
+  const root = await mkdtemp(path.join(tempRoot, "m1d-source-flow-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const projectDirectory = path.join(root, "project");
+  await mkdir(projectDirectory);
+  const projectFilePath = path.join(projectDirectory, "demo.yaml");
+  await writeFile(projectFilePath, "id: m1d-project\n");
+  const savedUrl = "https://author.example.test/start";
+  const version = "a".repeat(64);
+  const context = {
+    filePath: projectFilePath,
+    project: {
+      schemaVersion: 1,
+      id: "m1d-project",
+      name: "M1d fixture",
+      description: "Offline page-read fixture",
+      references: [{
+        id: "saved-page",
+        kind: "webPage",
+        uri: savedUrl,
+        title: "Saved page"
+      }],
+      editions: [{
+        schemaVersion: 1,
+        id: "edition-1",
+        name: "Desktop",
+        referenceIds: [],
+        reviewState: "reviewed",
+        story: { cues: [] }
+      }]
+    },
+    version
+  } as OpenProjectContext;
+  const projectStore = {
+    getOpenProjectContext: () => context,
+    assertCurrentVersion: async (expected: string) => {
+      await options.beforeOwnerCheck?.();
+      if (expected !== context.version) throw new Error("The project version changed.");
+    }
+  };
+  const window = createWindow(Math.floor(Math.random() * 1_000_000) + 10_000);
+  const ownerResolver = new ProjectReferenceOwnerResolverV3(projectStore);
+  ownerResolver.associate(window, context);
+
+  const host = new FakeHost();
+  host.collectorSupported = options.collectorSupported ?? true;
+  host.visiblePageText = "Owner: user@example.test; access_token=abc123";
+  host.captureBytes = makeValidPng();
+  let transportCalls = 0;
+  let transportedPrompt: string | undefined;
+  let transportedAttachments: Array<{ type: string; data: string; mimeType: string }> = [];
+  let transportModelId: string | undefined;
+  const copilot = {
+    isModelAvailable: () => false,
+    isReasoningEffortAvailable: () => false,
+    getModelChoice: () => undefined,
+    assertReviewedPageTransportAvailable: () => undefined,
+    generateChatBatch: async (
+      prompt: string,
+      modelId: string,
+      _reasoningEffort: string | undefined,
+      attachments: Array<{ type: string; data: string; mimeType: string }>,
+      beforeSend?: () => Promise<void>,
+      _onMessageDelta?: (delta: string) => void,
+      reviewedPageOptions?: { beforeDispatch: () => void }
+    ) => {
+      await beforeSend?.();
+      options.beforeDispatch?.();
+      reviewedPageOptions?.beforeDispatch();
+      transportCalls++;
+      transportedPrompt = prompt;
+      transportedAttachments = attachments.map((attachment) => ({ ...attachment }));
+      transportModelId = modelId;
+      if (options.failTransport) throw options.failTransport;
+      return {
+        message: "Draft ready",
+        editions: [{ editionId: "edition-1", story: { cues: [] } }]
+      };
+    }
+  } as unknown as CopilotService;
+  const chat = new ChatService(projectStore as unknown as ProjectStore, copilot);
+  const controller = new ReferenceBrowserController({
+    tempDirectory: root,
+    fixtures: new Map(),
+    getContext: () => null,
+    projectOwnerResolver: ownerResolver,
+    openProjectReference: async (referenceId) => {
+      assert.equal(referenceId, "saved-page");
+      return savedUrl;
+    },
+    prepareReviewedPageRequest: (input, owner) =>
+      chat.prepareReviewedPageRequest(input, owner),
+    assertReviewedPageReady: (requestId) => chat.assertReviewedPageReady(requestId),
+    sendReviewedPage: (envelope, fence) => chat.sendReviewedPage(envelope, fence),
+    cancelReviewedPageRequest: (requestId) => chat.cancelReviewedPageRequest(requestId),
+    getScaleFactor: () => 1,
+    createProfile: async (profileRoot, prefix) =>
+      mkdtemp(path.join(profileRoot, prefix)),
+    removeProfile: async (profilePath) =>
+      rm(profilePath, { recursive: true, force: true }),
+    loadNativeAddon: () => ({
+      runtimeVersion: () => "offline-fixture",
+      WebView2Host: class {
+        constructor() { return host; }
+      } as unknown as new () => FakeHost
+    })
+  });
+  t.after(() => controller.dispose());
+
+  const owner = await controller.projectOwner(window);
+  const action: ReferenceSiteActionV3 = {
+    protocolVersion: 3,
+    referenceId: "saved-page",
+    expectedOwnerVersion: owner.projectVersion,
+    expectedOwnerGeneration: owner.ownerGeneration
+  };
+  const opened = await controller.openProjectReference(window, action);
+  const browserId = opened.browserId;
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 100, height: 80, sequence: 1, overlayEpoch: 0
+  });
+  return {
+    controller,
+    ownerResolver,
+    host,
+    window,
+    action,
+    browserId,
+    version,
+    savedUrl,
+    context,
+    transport: {
+      get calls() { return transportCalls; },
+      get prompt() { return transportedPrompt; },
+      get attachments() { return transportedAttachments; },
+      get modelId() { return transportModelId; }
+    }
+  };
+}
+
+async function prepareConnectedPage(
+  harness: Awaited<ReturnType<typeof makeM1dProjectHarness>>,
+  representation: "text" | "viewport" | "text-and-viewport" = "text-and-viewport"
+) {
+  const { controller, window, browserId, action, savedUrl, host } = harness;
+  const connecting = await controller.connectSite(window, action);
+  assert.equal(connecting.state, "connecting");
+  const connected = await controller.completeSiteConnect(window, {
+    protocolVersion: 3,
+    connectionId: connecting.connectionId,
+    expectedConnectionRevision: connecting.connectionRevision
+  });
+  assert.equal(connected.state, "connected");
+  await controller.navigateReference(
+    window,
+    browserId,
+    "https://login.other-company.example/sign-in?tenant=private"
+  );
+  assert.equal(host.currentUri(), "https://login.other-company.example/sign-in?tenant=private");
+
+  const frozen = await controller.prepareReviewedPageRequest(window, {
+    message: "Summarize the visible account page.",
+    targetEditionIds: ["edition-1"],
+    selectedReferenceIds: ["saved-page"],
+    references: [{
+      referenceId: "saved-page",
+      representation: { type: "url", url: savedUrl }
+    }],
+    pageReferenceId: "saved-page",
+    modelId: "model-without-readiness-metadata"
+  });
+  const state = await controller.stateV3(window, browserId);
+  const evidence = await controller.readPageLocal(window, {
+    protocolVersion: 3,
+    browserId,
+    requestId: frozen.requestId,
+    referenceId: "saved-page",
+    expectedOwnerGeneration: state.ownerGeneration,
+    expectedNavigationGeneration: state.navigationGeneration,
+    expectedPageRevision: state.pageRevision,
+    expectedControlEpoch: state.controlEpoch,
+    representation
+  });
+  return { connecting, connected, frozen, evidence };
+}
+
+test("popup creation waits for a current project version", async (t) => {
+  let blocked = false;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const harness = await makeM1dProjectHarness(t, {
+    beforeOwnerCheck: async () => { if (blocked) await gate; }
+  });
+  blocked = true;
+  assert.equal(harness.host.startPopup(), true);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(harness.host.popupApprovals, []);
+  harness.context.version = "b".repeat(64);
+  release();
+  await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(harness.host.popupApprovals, []);
+  assert.equal(harness.host.closed, true);
+});
+
+test("popup attachment checks the project version again", async (t) => {
+  let blocked = false;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const harness = await makeM1dProjectHarness(t, {
+    beforeOwnerCheck: async () => { if (blocked) await gate; }
+  });
+  assert.equal(harness.host.startPopup(), true);
+  for (let attempt = 0; attempt < 50 && !harness.host.popupApprovals.length; attempt++) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  assert.deepEqual(harness.host.popupApprovals, ["authorize"]);
+  blocked = true;
+  harness.host.popupPhase = "attach";
+  harness.host.popupChanged?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  harness.context.version = "b".repeat(64);
+  release();
+  await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(harness.host.popupApprovals, ["authorize"]);
+  assert.equal(harness.host.closed, true);
+});
+
+test("popup admission invalidates evidence and rejects stale close selectors", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, host } = harness;
+  const { frozen, evidence } = await prepareConnectedPage(harness);
+  assert.equal(host.startPopup(), true);
+  assert.equal(host.finishPopup(), true);
+  await assert.rejects(controller.beginPageReview(window, {
+    requestId: frozen.requestId,
+    evidenceId: evidence.evidenceId,
+    expectedEvidenceRevision: evidence.evidenceRevision,
+    expectedPayloadSha256: evidence.payloadSha256,
+    selection: { text: true, png: true }
+  }));
+  await assert.rejects(controller.navigateReference(window, browserId, "https://example.test/"),
+    /Close the sign-in window/);
+  await assert.rejects(controller.closePopup(window, browserId, "999"),
+    /no longer available/);
+  assert.equal(host.popupStatus, "open");
+  await controller.closePopup(window, browserId, host.popupGeneration);
+  assert.equal(host.popupStatus, "none");
+});
+
+test("overlay waits for popup creation to drain before acknowledgement", async (t) => {
+  const { controller, window, browserId, host } = await makeM1dProjectHarness(t);
+  let release!: () => void;
+  host.popupDrain = new Promise<void>((resolve) => { release = resolve; });
+  assert.equal(host.startPopup(), true);
+  let acknowledged = false;
+  const hiding = controller.hideForOverlay(window, browserId, 0).then((value) => {
+    acknowledged = true;
+    return value;
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(acknowledged, false);
+  assert.equal(host.popupAdmission?.("ready"), false);
+  release();
+  const hidden = await hiding;
+  assert.equal(hidden.kind, "ready");
+  assert.equal(hidden.overlayHidden, true);
+  assert.equal(host.startPopup(), false);
+});
+
+test("browser close waits for pending popup creation before closing its host", async (t) => {
+  const { controller, window, browserId, host } = await makeM1dProjectHarness(t);
+  let release!: () => void;
+  host.popupDrain = new Promise<void>((resolve) => { release = resolve; });
+  assert.equal(host.startPopup(), true);
+  const closing = controller.close(window, browserId);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(host.closed, false);
+  assert.equal(host.popupAdmission?.("ready"), false);
+  release();
+  assert.deepEqual(await closing, { kind: "closed" });
+  assert.equal(host.closed, true);
+});
+
+test("legacy capture rejects project browsers without requesting pixels", async (t) => {
+  for (const collectorSupported of [false, true]) {
+    const { controller, window, browserId, host } = await makeM1dProjectHarness(t, {
+      collectorSupported
+    });
+    host.nativeCalls.length = 0;
+    await assert.rejects(controller.captureLocal(window, browserId), /only for fixture browsers/);
+    assert.equal(host.nativeCalls.includes("captureLocal"), false);
+    assert.equal(host.nativeCalls.includes("readVisiblePage"), false);
+  }
+});
+
+test("project navigation completion reports failures and allows recovery", async (t) => {
+  const { controller, window, browserId, host } = await makeM1dProjectHarness(t, {
+    collectorSupported: false
+  });
+  const events: Array<{ navigationStatus?: string; navigationError?: number; navigationGeneration: number }> = [];
+  controller.onStateChangedV3((_window, state) => events.push(state));
+  host.navigationGeneration++;
+  host.loaded = false;
+  host.navigationError = 13;
+  host.navigationCompleted?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(events.at(-1)?.navigationStatus, "failed");
+  assert.equal(events.at(-1)?.navigationError, 13);
+  assert.equal(events.at(-1)?.navigationGeneration, host.navigationGeneration);
+  await controller.navigateReference(window, browserId, "https://recover.example.test/");
+  host.loaded = true;
+  host.navigationError = -1;
+  host.navigationCompleted?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(events.at(-1)?.navigationStatus, "loaded");
+  assert.equal(events.at(-1)?.navigationError, undefined);
+});
 
 function makeFixtureTask(overrides: Partial<ReferenceBrowserFixtureTaskBinding> = {}) {
   let active = true;
@@ -530,6 +1053,274 @@ function makeFixtureDriverBinding(port: number, targetId: string): ReferenceBrow
     onInvalid: () => undefined
   };
 }
+
+test("unsupported native collector denies page reads before capture or text access", async (t) => {
+  const harness = await makeM1dProjectHarness(t, { collectorSupported: false });
+  const { controller, window, browserId, action, host, transport } = harness;
+  const connecting = await controller.connectSite(window, action);
+  const connected = await controller.completeSiteConnect(window, {
+    protocolVersion: 3,
+    connectionId: connecting.connectionId,
+    expectedConnectionRevision: connecting.connectionRevision
+  });
+  assert.equal(connected.state, "connected");
+  const frozen = await controller.prepareReviewedPageRequest(window, {
+    message: "Summarize the visible account page.",
+    targetEditionIds: ["edition-1"],
+    selectedReferenceIds: ["saved-page"],
+    references: [{
+      referenceId: "saved-page",
+      representation: { type: "url", url: harness.savedUrl }
+    }],
+    pageReferenceId: "saved-page",
+    modelId: "model-without-readiness-metadata"
+  });
+  const state = await controller.stateV3(window, browserId);
+  assert.equal(state.collectorCapabilities.viewportRevision, "unsupported");
+  const callsBeforeRead = [...host.nativeCalls];
+
+  await assert.rejects(controller.readPageLocal(window, {
+    protocolVersion: 3,
+    browserId,
+    requestId: frozen.requestId,
+    referenceId: "saved-page",
+    expectedOwnerGeneration: state.ownerGeneration,
+    expectedNavigationGeneration: state.navigationGeneration,
+    expectedPageRevision: state.pageRevision,
+    expectedControlEpoch: state.controlEpoch,
+    representation: "text-and-viewport"
+  }), /does not provide the fixed page collector/);
+  assert.equal(host.nativeCalls.slice(callsBeforeRead.length).some((call) =>
+    ["readVisiblePage", "readPageInfo", "captureLocal"].includes(call)), false);
+  assert.equal(transport.calls, 0);
+  await controller.close(window, browserId);
+});
+
+test("authenticated page read, exact review, and reviewed Send use the project batch transport", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, transport } = harness;
+  const { frozen, evidence } = await prepareConnectedPage(harness);
+  assert.equal(evidence.supplyState, "unreviewed");
+  assert.equal(evidence.maySend, false);
+  assert.equal(evidence.representations.text, "Owner: [REDACTED]; access_token=[REDACTED]");
+  assert.deepEqual(evidence.provenance.source, {
+    origin: "https://login.other-company.example",
+    path: "/sign-in"
+  });
+  assert.ok(evidence.representations.png);
+
+  const preview = await controller.beginPageReview(window, {
+    requestId: frozen.requestId,
+    evidenceId: evidence.evidenceId,
+    expectedEvidenceRevision: evidence.evidenceRevision,
+    expectedPayloadSha256: evidence.payloadSha256,
+    selection: { text: true, png: true }
+  });
+  assert.equal(preview.supplyState, "reviewing");
+  assert.equal(preview.maySend, false);
+  assert.equal(preview.payload.representations.text, evidence.representations.text);
+  const reviewed = await controller.completePageReview(window, {
+    reviewId: preview.reviewId,
+    expectedReviewRevision: preview.reviewRevision,
+    expectedPayloadSha256: preview.payloadSha256,
+    redactionConfirmed: true
+  });
+  assert.equal(reviewed.supplyState, "reviewed");
+  assert.equal(reviewed.maySend, true);
+
+  const sent = await controller.sendWithReviewedPage(window, {
+    requestId: frozen.requestId,
+    reviewId: reviewed.reviewId,
+    expectedReviewRevision: reviewed.reviewRevision,
+    expectedPayloadSha256: reviewed.payloadSha256
+  });
+  assert.equal(sent.candidate.message, "Draft ready");
+  assert.equal(transport.calls, 1);
+  assert.equal(transport.modelId, "model-without-readiness-metadata");
+  const prompt = JSON.parse(transport.prompt!) as {
+    reviewedPage: {
+      payloadSha256: string;
+      text: string;
+      png: { attachmentIndex: number; sha256: string; byteLength: number };
+      provenance: ReviewedPagePayloadV3["provenance"];
+    };
+    references?: unknown[];
+  };
+  assert.equal(prompt.reviewedPage.payloadSha256, reviewed.payloadSha256);
+  assert.equal(prompt.reviewedPage.text, evidence.representations.text);
+  assert.equal(prompt.reviewedPage.png.attachmentIndex, 0);
+  assert.equal(prompt.reviewedPage.png.byteLength, transport.attachments[0]!.data.length * 3 / 4 -
+    (transport.attachments[0]!.data.endsWith("==") ? 2 :
+      transport.attachments[0]!.data.endsWith("=") ? 1 : 0));
+  assert.equal(sha256(Buffer.from(transport.attachments[0]!.data, "base64")),
+    prompt.reviewedPage.png.sha256);
+  assert.deepEqual(prompt.references, []);
+  assert.deepEqual(prompt.reviewedPage.provenance.source, {
+    origin: "https://login.other-company.example",
+    path: "/sign-in"
+  });
+  assert.doesNotMatch(transport.prompt!, /access_token=abc123|private/);
+  await assert.rejects(
+    controller.sendWithReviewedPage(window, {
+      requestId: frozen.requestId,
+      reviewId: reviewed.reviewId,
+      expectedReviewRevision: reviewed.reviewRevision,
+      expectedPayloadSha256: reviewed.payloadSha256
+    }),
+    /not eligible for Send/
+  );
+  assert.equal(transport.calls, 1);
+  await controller.close(window, browserId);
+});
+
+test("viewport-only reads do not call the text collector or require frame counts", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  harness.host.viewportOnlyMetadata = true;
+  const { controller, window, browserId } = harness;
+  const { evidence } = await prepareConnectedPage(harness, "viewport");
+
+  assert.equal(evidence.representations.text, undefined);
+  assert.ok(evidence.representations.png);
+  assert.equal(harness.host.nativeCalls.includes("readVisiblePage"), false);
+  assert.equal(harness.host.nativeCalls.includes("readPageInfo"), true);
+  await controller.close(window, browserId);
+});
+
+test("the final reviewed-page fence denies stale dispatch before the transport call", async (t) => {
+  let host: FakeHost | undefined;
+  const harness = await makeM1dProjectHarness(t, {
+    beforeDispatch: () => { if (host) host.pageStampCurrent = false; }
+  });
+  host = harness.host;
+  const { controller, window, browserId, transport } = harness;
+  const { frozen, evidence } = await prepareConnectedPage(harness);
+  const preview = await controller.beginPageReview(window, {
+    requestId: frozen.requestId,
+    evidenceId: evidence.evidenceId,
+    expectedEvidenceRevision: evidence.evidenceRevision,
+    expectedPayloadSha256: evidence.payloadSha256,
+    selection: { text: true, png: true }
+  });
+  const reviewed = await controller.completePageReview(window, {
+    reviewId: preview.reviewId,
+    expectedReviewRevision: preview.reviewRevision,
+    expectedPayloadSha256: preview.payloadSha256,
+    redactionConfirmed: true
+  });
+
+  await assert.rejects(
+    controller.sendWithReviewedPage(window, {
+      requestId: frozen.requestId,
+      reviewId: reviewed.reviewId,
+      expectedReviewRevision: reviewed.reviewRevision,
+      expectedPayloadSha256: reviewed.payloadSha256
+    }),
+    /changed before Send/
+  );
+  assert.equal(transport.calls, 0);
+  await controller.close(window, browserId);
+});
+
+test("owner invalidation closes reviewed-page admission before Send", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, ownerResolver, window, browserId, transport } = harness;
+  const { frozen, evidence } = await prepareConnectedPage(harness);
+  const preview = await controller.beginPageReview(window, {
+    requestId: frozen.requestId,
+    evidenceId: evidence.evidenceId,
+    expectedEvidenceRevision: evidence.evidenceRevision,
+    expectedPayloadSha256: evidence.payloadSha256,
+    selection: { text: true, png: true }
+  });
+  const reviewed = await controller.completePageReview(window, {
+    reviewId: preview.reviewId,
+    expectedReviewRevision: preview.reviewRevision,
+    expectedPayloadSha256: preview.payloadSha256,
+    redactionConfirmed: true
+  });
+  ownerResolver.invalidate(window);
+
+  await assert.rejects(
+    controller.sendWithReviewedPage(window, {
+      requestId: frozen.requestId,
+      reviewId: reviewed.reviewId,
+      expectedReviewRevision: reviewed.reviewRevision,
+      expectedPayloadSha256: reviewed.payloadSha256
+    })
+  );
+  assert.equal(transport.calls, 0);
+  await controller.close(window, browserId);
+});
+
+test("actual reviewed-page transport errors reach the caller without an automatic retry", async (t) => {
+  const failure = new Error("The model rejected the reviewed request.");
+  const harness = await makeM1dProjectHarness(t, { failTransport: failure });
+  const { controller, window, browserId, transport } = harness;
+  const { frozen, evidence } = await prepareConnectedPage(harness);
+  const preview = await controller.beginPageReview(window, {
+    requestId: frozen.requestId,
+    evidenceId: evidence.evidenceId,
+    expectedEvidenceRevision: evidence.evidenceRevision,
+    expectedPayloadSha256: evidence.payloadSha256,
+    selection: { text: true, png: true }
+  });
+  const reviewed = await controller.completePageReview(window, {
+    reviewId: preview.reviewId,
+    expectedReviewRevision: preview.reviewRevision,
+    expectedPayloadSha256: preview.payloadSha256,
+    redactionConfirmed: true
+  });
+  const send = {
+    requestId: frozen.requestId,
+    reviewId: reviewed.reviewId,
+    expectedReviewRevision: reviewed.reviewRevision,
+    expectedPayloadSha256: reviewed.payloadSha256
+  };
+
+  await assert.rejects(controller.sendWithReviewedPage(window, send), (error) => error === failure);
+  assert.equal(transport.calls, 1);
+  await assert.rejects(controller.sendWithReviewedPage(window, send), /not eligible for Send/);
+  assert.equal(transport.calls, 1);
+  await controller.close(window, browserId);
+});
+
+test("Connect allows author-selected cross-origin navigation and Disconnect closes its profile", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, host, window, browserId, action } = harness;
+  const connecting = await controller.connectSite(window, action);
+  assert.equal(connecting.state, "connecting");
+  const connected = await controller.completeSiteConnect(window, {
+    protocolVersion: 3,
+    connectionId: connecting.connectionId,
+    expectedConnectionRevision: connecting.connectionRevision
+  });
+  await controller.navigateReference(
+    window,
+    browserId,
+    "https://new-site.example/auth/continue?tenant=private"
+  );
+  assert.equal(host.currentUri(), "https://new-site.example/auth/continue?tenant=private");
+
+  assert.deepEqual(await controller.disconnectSite(window, {
+    protocolVersion: 3,
+    connectionId: connected.connectionId,
+    expectedConnectionRevision: connected.connectionRevision
+  }), { kind: "closed" });
+  assert.equal(host.closed, true);
+});
+
+test("Public Return remains disabled without calling the native host", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, host, window, browserId } = harness;
+  const callsBefore = [...host.nativeCalls];
+
+  await assert.rejects(
+    controller.giveControlBack(window, browserId, 0),
+    /Public Return is disabled until the separate WebView2 spike passes/
+  );
+  assert.deepEqual(host.nativeCalls, callsBefore);
+  await controller.close(window, browserId);
+});
 
 test("Playwright adapter connects only to the attested synthetic target and drains a stale shot", async (t) => {
   const targetId = "b".repeat(32);
@@ -1202,13 +1993,567 @@ test("an invalid profile path is retained and reported as cleanup pending", asyn
     onCloseResult: (closeResult) => closeResults.push(closeResult)
   });
 
-  assert.deepEqual(
-    await result.controller.open(createWindow(8), "synthetic-reference"),
-    { kind: "unavailable", reason: "initialization-failed" }
-  );
+  const opened = await result.controller.open(createWindow(8), "synthetic-reference");
+  assert.equal(opened.kind, "unavailable");
+  if (opened.kind !== "unavailable") throw new Error("The fixture unexpectedly opened.");
+  assert.equal(opened.reason, "initialization-failed");
+  assert.match(opened.cleanupBrowserId ?? "", /^[0-9a-f-]{36}$/u);
   assert.deepEqual(result.removedProfiles, []);
   assert.equal(result.cleanupPendingCount, 1);
   assert.deepEqual(closeResults, [{ kind: "cleanup-pending" }]);
+});
+
+test("unresolved allocated project profile is not reported as cleaned or deleted", async (t) => {
+  await mkdir(tempRoot, { recursive: true });
+  const root = await mkdtemp(path.join(tempRoot, "unresolved-profile-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const window = createWindow(803);
+  const projectFilePath = path.join(tempRoot, "project", "demo.yaml");
+  const context = {
+    filePath: projectFilePath, version: "a".repeat(64), project: { id: "project" }
+  } as OpenProjectContext;
+  const resolver = new ProjectReferenceOwnerResolverV3({
+    getOpenProjectContext: () => context, assertCurrentVersion: async () => {}
+  }, async () => ({
+    projectFilePath, projectDirectory: path.dirname(projectFilePath),
+    device: 1, inode: 2, directoryDevice: 1, directoryInode: 3
+  }));
+  resolver.associate(window, context);
+  let removals = 0;
+  const controller = new ReferenceBrowserController({
+    tempDirectory: root, fixtures: new Map(), getContext: () => null,
+    projectOwnerResolver: resolver, openProjectReference: async () => "https://example.test/",
+    getScaleFactor: () => 1,
+    createProfile: async (directory, prefix) => {
+      const allocated = await mkdtemp(path.join(directory, prefix));
+      return path.join(allocated, "unresolved");
+    },
+    removeProfile: async () => { removals++; },
+    loadNativeAddon: () => ({
+      runtimeVersion: () => "fixture",
+      WebView2Host: class extends FakeHost {}
+    })
+  });
+  const owner = await controller.projectOwner(window);
+  const result = await controller.openProjectReference(window, {
+    protocolVersion: 3, referenceId: "saved",
+    expectedOwnerVersion: owner.projectVersion, expectedOwnerGeneration: owner.ownerGeneration
+  });
+  assert.equal(result.kind, "cleanup-pending");
+  assert.deepEqual(Object.keys(result).sort(), ["browserId", "kind"]);
+  assert.deepEqual(await controller.retryCleanup(window, result.browserId), { kind: "cleanup-pending" });
+  assert.equal(removals, 0);
+  await controller.dispose();
+});
+
+test("failed profile removal can be retried after confirmed exit", async () => {
+  let attempts = 0;
+  const result = makeController({
+    removeProfile: async () => { if (++attempts === 1) throw new Error("locked"); }
+  });
+
+  const { browserId, window } = await openBrowser(result.controller);
+  assert.deepEqual(await result.controller.close(window, browserId), { kind: "cleanup-pending" });
+  await assert.rejects(result.controller.close(createWindow(99), browserId), /another window/);
+  assert.deepEqual(await result.controller.close(window, browserId), { kind: "closed" });
+  assert.equal(attempts, 2);
+  assert.equal(result.removedProfiles[0], result.removedProfiles[1]);
+});
+
+test("same-window reload can recover an in-flight failed open without controlling a browser", async () => {
+  const host = new FakeHost();
+  host.failHide = true;
+  let entered!: () => void;
+  let release!: () => void;
+  const removing = new Promise<void>((resolve) => { entered = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let attempts = 0;
+  const result = makeController({
+    host,
+    removeProfile: async () => {
+      if (++attempts === 1) {
+        entered();
+        await gate;
+        throw new Error("locked");
+      }
+    }
+  });
+  const window = createWindow(801);
+  const foreign = createWindow(802);
+  const opening = result.controller.open(window, "synthetic-reference");
+  await removing;
+  const ids = result.controller.listPendingCleanup(window);
+  assert.equal(ids.length, 1);
+  assert.deepEqual(result.controller.listPendingCleanup(foreign), []);
+  await assert.rejects(result.controller.retryCleanup(foreign, ids[0]!), /another window/);
+  await assert.rejects(result.controller.focus(window, ids[0]!));
+  const pending = result.controller.retryCleanup(window, ids[0]!);
+  release();
+  assert.deepEqual(await pending, { kind: "cleanup-pending" });
+  const opened = await opening;
+  assert.equal(opened.kind, "unavailable");
+  if (opened.kind !== "unavailable") throw new Error("The fixture unexpectedly opened.");
+  assert.equal(opened.cleanupBrowserId, ids[0]);
+  assert.deepEqual(await result.controller.retryCleanup(window, ids[0]!), { kind: "closed" });
+  assert.deepEqual(result.controller.listPendingCleanup(window), []);
+  await result.controller.dispose();
+});
+
+test("post-allocation failures retain an owned cleanup handle", async (t) => {
+  for (const stage of ["construct", "init", "load", "tracker", "hide", "gate-off", "gate-state", "gate-on"] as const) {
+    await t.test(stage, async (t) => {
+      await mkdir(tempRoot, { recursive: true });
+      const root = await mkdtemp(path.join(tempRoot, "open-failure-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const window = createWindow(800);
+      const projectFilePath = path.join(tempRoot, "project", "demo.yaml");
+      const context = {
+        filePath: projectFilePath, version: "a".repeat(64), project: { id: "project" }
+      } as OpenProjectContext;
+      const resolver = new ProjectReferenceOwnerResolverV3({
+        getOpenProjectContext: () => context, assertCurrentVersion: async () => {}
+      }, async () => ({
+        projectFilePath, projectDirectory: path.dirname(projectFilePath),
+        device: 1, inode: 2, directoryDevice: 1, directoryInode: 3
+      }));
+      resolver.associate(window, context);
+      const host = new FakeHost();
+      if (stage === "init") host.init = () => Promise.reject(new Error("init failed"));
+      if (stage === "load") host.loadReferenceUrl = () => Promise.reject(new Error("load failed"));
+      if (stage === "tracker") {
+        host.collectorSupported = true;
+        host.initializePageTracker = () => Promise.reject(new Error("tracker failed"));
+      }
+      if (stage === "hide") host.failHide = true;
+      if (stage === "gate-off" || stage === "gate-on") {
+        const setInput = host.setManualInput.bind(host);
+        host.setManualInput = (enabled) =>
+          (stage === "gate-off" ? !enabled : enabled) ? false : setInput(enabled);
+      }
+      if (stage === "gate-state") {
+        const setInput = host.setManualInput.bind(host);
+        host.setManualInput = (enabled) => {
+          const result = setInput(enabled);
+          if (!enabled) host.inputGateReady = false;
+          return result;
+        };
+      }
+      let blocked = true;
+      let profile = "";
+      const controller = new ReferenceBrowserController({
+        tempDirectory: root, fixtures: new Map(), getContext: () => null,
+        projectOwnerResolver: resolver, openProjectReference: async () => "https://example.test/",
+        getScaleFactor: () => 1,
+        createProfile: async (directory, prefix) => {
+          profile = await mkdtemp(path.join(directory, prefix));
+          return profile;
+        },
+        removeProfile: async (value) => {
+          if (blocked) throw new Error("locked");
+          await rm(value, { recursive: true, force: true });
+        },
+        loadNativeAddon: () => ({
+          runtimeVersion: () => "fixture",
+          WebView2Host: class {
+            constructor() {
+              if (stage === "construct") throw new Error("construct failed");
+              return host;
+            }
+          } as unknown as new () => FakeHost
+        })
+      });
+      const owner = await controller.projectOwner(window);
+      const result = await controller.openProjectReference(window, {
+        protocolVersion: 3, referenceId: "saved",
+        expectedOwnerVersion: owner.projectVersion, expectedOwnerGeneration: owner.ownerGeneration
+      });
+      assert.equal(result.kind, "cleanup-pending", stage);
+      assert.deepEqual(Object.keys(result).sort(), ["browserId", "kind"]);
+      assert.deepEqual(controller.listPendingCleanup(window), [result.browserId]);
+      assert.equal((await stat(profile)).isDirectory(), true);
+      await assert.rejects(controller.stateV3(window, result.browserId));
+      blocked = false;
+      assert.deepEqual(await controller.retryCleanup(window, result.browserId), { kind: "closed" });
+      await assert.rejects(stat(profile), { code: "ENOENT" });
+      assert.deepEqual(controller.listPendingCleanup(window), []);
+      await controller.dispose();
+    });
+  }
+});
+
+test("post-allocation owner changes and cancellation retain only a cleanup handle", async (t) => {
+  for (const [label, check, cancel] of [
+    ["profile", 3, false], ["init", 4, false], ["load", 5, false],
+    ["pre-ready", 6, false], ["final owner check", 7, false],
+    ["final check rejects without notification", 7, false],
+    ["cancellation at final check", 7, true], ["ready notification changes owner", 0, false]
+  ] as const) {
+    await t.test(label, async (t) => {
+      await mkdir(tempRoot, { recursive: true });
+      const root = await mkdtemp(path.join(tempRoot, "open-exit-"));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const window = createWindow(801);
+      const foreign = createWindow(802);
+      const projectFilePath = path.join(tempRoot, "project", "demo.yaml");
+      const context = {
+        filePath: projectFilePath, version: "a".repeat(64), project: { id: "project" }
+      } as OpenProjectContext;
+      const resolver = new ProjectReferenceOwnerResolverV3({
+        getOpenProjectContext: () => context,
+        assertCurrentVersion: async () => {}
+      }, async () => ({
+        projectFilePath, projectDirectory: path.dirname(projectFilePath),
+        device: 1, inode: 2, directoryDevice: 1, directoryInode: 3
+      }));
+      resolver.associate(window, context);
+      const host = new FakeHost();
+      let blocked = true;
+      let removals = 0;
+      let profile = "";
+      const controller = new ReferenceBrowserController({
+        tempDirectory: root, fixtures: new Map(), getContext: () => null,
+        projectOwnerResolver: resolver,
+        openProjectReference: async () => "https://example.test/",
+        getScaleFactor: () => 1,
+        createProfile: async (directory, prefix) => {
+          profile = await mkdtemp(path.join(directory, prefix));
+          return profile;
+        },
+        removeProfile: async (value) => {
+          removals++;
+          if (blocked) throw new Error("locked");
+          await rm(value, { recursive: true, force: true });
+        },
+        loadNativeAddon: () => ({
+          runtimeVersion: () => "fixture",
+          WebView2Host: class {
+            constructor() { return host; }
+          } as unknown as new () => FakeHost
+        })
+      });
+      const assertCurrent = resolver.assertCurrent.bind(resolver);
+      let checks = 0;
+      if (check === 0) {
+        controller.onStateChangedV3((_window, state) => {
+          if (state.kind === "ready") resolver.associate(window, context);
+        });
+      }
+      resolver.assertCurrent = async (binding) => {
+        checks++;
+        if (checks === check) {
+          if (label === "final check rejects without notification") throw new Error("stale");
+          if (cancel) void controller.invalidate(window);
+          else resolver.associate(window, context);
+        }
+        await assertCurrent(binding);
+      };
+      const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>();
+      const ownEvent = {} as IpcMainInvokeEvent;
+      const foreignEvent = {} as IpcMainInvokeEvent;
+      const removeIpc = registerReferenceBrowserIpc({
+        ipcMain: {
+          handle: (channel, handler) => { handlers.set(channel, handler); },
+          removeHandler: (channel) => { handlers.delete(channel); }
+        },
+        controller,
+        requireTrustedWindow: (event) => {
+          if (event === ownEvent) return window as never;
+          if (event === foreignEvent) return foreign as never;
+          throw new Error("untrusted");
+        }
+      });
+      const apiFor = (event: IpcMainInvokeEvent) => createReferenceBrowserApi({
+        invoke: async (channel: string, ...args: unknown[]) => {
+          const handler = handlers.get(channel);
+          assert.ok(handler);
+          return handler(event, ...args);
+        },
+        on: () => undefined, removeListener: () => undefined
+      } as unknown as IpcRenderer);
+      const api = apiFor(ownEvent);
+      const owner = await api.projectOwner();
+      checks = 0;
+      const result = await api.openProjectReference({
+        protocolVersion: 3, referenceId: "saved",
+        expectedOwnerVersion: owner.projectVersion,
+        expectedOwnerGeneration: owner.ownerGeneration
+      });
+      assert.equal(result.kind, "cleanup-pending", label);
+      assert.deepEqual(Object.keys(result).sort(), ["browserId", "kind"]);
+      assert.ok(removals >= 1);
+      assert.equal((await stat(profile)).isDirectory(), true);
+      assert.deepEqual(await api.pendingCleanup(), [result.browserId]);
+      assert.deepEqual(await apiFor(foreignEvent).pendingCleanup(), []);
+      await assert.rejects(apiFor({} as IpcMainInvokeEvent).pendingCleanup(), /untrusted/);
+      await assert.rejects(api.stateV3(result.browserId));
+      await assert.rejects(apiFor(foreignEvent).retryCleanup(result.browserId), /another window/);
+      assert.deepEqual(await api.retryCleanup(result.browserId), { kind: "cleanup-pending" });
+      blocked = false;
+      assert.deepEqual(await api.retryCleanup(result.browserId), { kind: "closed" });
+      assert.deepEqual(await api.pendingCleanup(), []);
+      await assert.rejects(stat(profile), { code: "ENOENT" });
+      removeIpc();
+      await controller.dispose();
+    });
+  }
+});
+
+test("failed project open returns only an owned cleanup reference through IPC and preload", async (t) => {
+  await mkdir(tempRoot, { recursive: true });
+  const root = await mkdtemp(path.join(tempRoot, "failed-open-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const window = createWindow(701);
+  const foreign = createWindow(702);
+  const projectFilePath = path.join(tempRoot, "project", "demo.yaml");
+  const context = {
+    filePath: projectFilePath, version: "a".repeat(64), project: { id: "project" }
+  } as OpenProjectContext;
+  const resolver = new ProjectReferenceOwnerResolverV3({
+    getOpenProjectContext: () => context,
+    assertCurrentVersion: async (version) => {
+      if (version !== context.version) throw new Error("stale");
+    }
+  }, async () => ({
+    projectFilePath, projectDirectory: path.dirname(projectFilePath),
+    device: 1, inode: 2, directoryDevice: 1, directoryInode: 3
+  }));
+  resolver.associate(window, context);
+  let profiles = 0;
+  let removals = 0;
+  const profilePaths: string[] = [];
+  const failedHost = new FakeHost();
+  failedHost.failHide = true;
+  const replacementHost = new FakeHost();
+  const controller = new ReferenceBrowserController({
+    tempDirectory: root,
+    fixtures: new Map(),
+    getContext: () => null,
+    projectOwnerResolver: resolver,
+    openProjectReference: async () => "https://example.test/",
+    getScaleFactor: () => 1,
+    createProfile: async (profileRoot, prefix) => {
+      profiles++;
+      const profile = await mkdtemp(path.join(profileRoot, prefix));
+      profilePaths.push(profile);
+      return profile;
+    },
+    removeProfile: async (profilePath) => {
+      if (++removals <= 2) throw new Error("locked");
+      await rm(profilePath, { recursive: true, force: true });
+    },
+    loadNativeAddon: () => ({
+      runtimeVersion: () => "fixture",
+      WebView2Host: class {
+        constructor() { return profiles === 1 ? failedHost : replacementHost; }
+      } as unknown as new () => FakeHost
+    })
+  });
+  const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>();
+  const firstEvent = {} as IpcMainInvokeEvent;
+  const foreignEvent = {} as IpcMainInvokeEvent;
+  const dispose = registerReferenceBrowserIpc({
+    ipcMain: {
+      handle: (channel, handler) => { handlers.set(channel, handler); },
+      removeHandler: (channel) => { handlers.delete(channel); }
+    },
+    controller,
+    requireTrustedWindow: (event) => {
+      if (event === firstEvent) return window as never;
+      if (event === foreignEvent) return foreign as never;
+      throw new Error("untrusted");
+    }
+  });
+  const apiFor = (event: IpcMainInvokeEvent) => createReferenceBrowserApi({
+    invoke: async (channel: string, ...args: unknown[]) => {
+      const handler = handlers.get(channel);
+      assert.ok(handler);
+      return handler(event, ...args);
+    },
+    on: () => undefined,
+    removeListener: () => undefined
+  } as unknown as IpcRenderer);
+  const api = apiFor(firstEvent);
+  const owner = await api.projectOwner();
+  const action = {
+    protocolVersion: 3 as const, referenceId: "saved",
+    expectedOwnerVersion: owner.projectVersion, expectedOwnerGeneration: owner.ownerGeneration
+  };
+  const failed = await api.openProjectReference(action);
+  assert.equal(failed.kind, "cleanup-pending");
+  assert.deepEqual(Object.keys(failed).sort(), ["browserId", "kind"]);
+  assert.match(failed.browserId, /^[0-9a-f-]{36}$/u);
+  assert.equal(removals, 1);
+  const failedProfile = profilePaths[0];
+  assert.ok(failedProfile);
+  assert.equal((await stat(failedProfile)).isDirectory(), true);
+  await assert.rejects(apiFor(foreignEvent).close(failed.browserId), /another window/);
+  await assert.rejects(apiFor({} as IpcMainInvokeEvent).close(failed.browserId), /untrusted/);
+  assert.deepEqual(await api.pendingCleanup(), [failed.browserId]);
+  assert.deepEqual(await apiFor(foreignEvent).pendingCleanup(), []);
+  await assert.rejects(apiFor(foreignEvent).retryCleanup(failed.browserId), /another window/);
+  assert.equal(removals, 1);
+
+  resolver.associate(window, context);
+  await assert.rejects(api.openProjectReference(action), /stale/);
+  const nextOwner = await api.projectOwner();
+  const replacement = await api.openProjectReference({
+    ...action, expectedOwnerGeneration: nextOwner.ownerGeneration
+  });
+  assert.equal(replacement.kind, "ready");
+  assert.notEqual(replacement.browserId, failed.browserId);
+  await assert.rejects(api.retryCleanup(replacement.browserId), /not awaiting cleanup/);
+  assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "cleanup-pending" });
+  assert.equal((await stat(failedProfile)).isDirectory(), true);
+  assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "closed" });
+  assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "closed" });
+  assert.deepEqual(await api.pendingCleanup(), []);
+  assert.equal(removals, 3);
+  await assert.rejects(stat(failedProfile), { code: "ENOENT" });
+  assert.equal((await api.stateV3(replacement.browserId)).kind, "ready");
+  assert.equal(replacementHost.closed, false);
+  assert.deepEqual(await api.close(replacement.browserId), { kind: "closed" });
+  dispose();
+  await controller.dispose();
+});
+
+test("dispose retries a pending profile removal", async () => {
+  let attempts = 0;
+  const result = makeController({
+    removeProfile: async () => { if (++attempts === 1) throw new Error("locked"); }
+  });
+  const { browserId, window } = await openBrowser(result.controller);
+  assert.deepEqual(await result.controller.close(window, browserId), { kind: "cleanup-pending" });
+  await result.controller.dispose();
+  assert.equal(attempts, 2);
+});
+
+test("dispose waits for an in-flight close before returning", async () => {
+  let release!: () => void;
+  let started!: () => void;
+  const removalStarted = new Promise<void>((resolve) => { started = resolve; });
+  const removalGate = new Promise<void>((resolve) => { release = resolve; });
+  const result = makeController({
+    removeProfile: async () => { started(); await removalGate; }
+  });
+  const { browserId, window } = await openBrowser(result.controller);
+  const close = result.controller.close(window, browserId);
+  await removalStarted;
+  let disposed = false;
+  const dispose = result.controller.dispose().then(() => { disposed = true; });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(disposed, false);
+  release();
+  assert.deepEqual(await close, { kind: "closed" });
+  await dispose;
+  assert.equal(disposed, true);
+  assert.equal(result.removedProfiles.length, 1);
+});
+
+test("failed navigation hides the latest layout and restores it only after recovery", async () => {
+  const { controller, host } = makeController();
+  const { browserId, window } = await openBrowser(controller);
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 20, height: 10, sequence: 1, overlayEpoch: 0
+  });
+  assert.equal(host.visible, true);
+  host.loaded = false;
+  await controller.layout(window, browserId, {
+    x: 5, y: 6, width: 30, height: 20, sequence: 2, overlayEpoch: 0
+  });
+  const latestBounds = { ...host.bounds };
+  assert.equal(host.closed, false);
+  assert.equal(host.visible, false);
+  assert.equal(host.manualInputEnabled, false);
+  host.navigationCompleted?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(host.visible, false);
+  host.loaded = true;
+  host.navigationCompleted?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(host.visible, true);
+  assert.equal(host.manualInputEnabled, true);
+  assert.deepEqual(host.bounds, latestBounds);
+  host.loaded = false;
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 0, height: 0, sequence: 3, overlayEpoch: 0
+  });
+  host.loaded = true;
+  host.navigationCompleted?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(host.visible, false);
+  assert.equal(host.manualInputEnabled, false);
+  assert.deepEqual(await controller.close(window, browserId), { kind: "closed" });
+  host.navigationCompleted?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(host.visible, false);
+});
+
+test("navigation failure during native layout keeps the host hidden and recoverable", async () => {
+  for (const transition of ["bounds", "input", "visibility"] as const) {
+    const { controller, host } = makeController();
+    const { browserId, window } = await openBrowser(controller);
+    if (transition === "bounds") {
+      const original = host.setBounds.bind(host);
+      host.setBounds = (...args) => { host.loaded = false; return original(...args); };
+    } else if (transition === "input") {
+      host.manualInputEnabled = false;
+      const original = host.setManualInput.bind(host);
+      host.setManualInput = (value) => {
+        if (value) { host.loaded = false; return false; }
+        return original(value);
+      };
+    } else {
+      const original = host.setVisible.bind(host);
+      host.setVisible = (value) => {
+        if (value) host.loaded = false;
+        return original(value);
+      };
+    }
+    await controller.layout(window, browserId, {
+      x: 7, y: 8, width: 30, height: 20, sequence: 1, overlayEpoch: 0
+    });
+    assert.equal(host.closed, false, transition);
+    assert.equal(host.visible, false, transition);
+    assert.equal(host.manualInputEnabled, false, transition);
+    host.loaded = true;
+    if (transition === "bounds") delete (host as Partial<FakeHost>).setBounds;
+    if (transition === "input") delete (host as Partial<FakeHost>).setManualInput;
+    if (transition === "visibility") delete (host as Partial<FakeHost>).setVisible;
+    host.navigationCompleted?.();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(host.visible, true, transition);
+    assert.equal(host.manualInputEnabled, true, transition);
+    await controller.close(window, browserId);
+  }
+});
+
+test("navigation completion cannot restore a surface behind an overlay", async () => {
+  const { controller, host } = makeController();
+  const { browserId, window } = await openBrowser(controller);
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 20, height: 10, sequence: 1, overlayEpoch: 0
+  });
+  host.loaded = false;
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 20, height: 10, sequence: 2, overlayEpoch: 0
+  });
+  const hidden = await controller.hideForOverlay(window, browserId, 0);
+  assert.equal(hidden.kind, "ready");
+  host.loaded = true;
+  host.navigationCompleted?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(host.visible, false);
+  assert.equal(host.manualInputEnabled, false);
+  const released = await controller.releaseOverlay(window, browserId, 1);
+  assert.equal(released.overlayEpoch, 2);
+  host.navigationCompleted?.();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(host.visible, false);
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 20, height: 10, sequence: 3, overlayEpoch: 2
+  });
+  assert.equal(host.visible, true);
+  await controller.close(window, browserId);
 });
 
 test("owner changes discard pending capture bytes and invalidate the browser", async () => {
@@ -1655,6 +3000,31 @@ test("uncertain process exit keeps the owned profile and reports cleanup pending
   assert.equal(result.cleanupPendingCount, 1);
 });
 
+test("cleanup retries process exit confirmation without repeating the native close", async () => {
+  const host = new FakeHost();
+  host.processExited = false;
+  const result = makeController({ host });
+  const { browserId, window } = await openBrowser(result.controller);
+  assert.deepEqual(await result.controller.close(window, browserId), { kind: "cleanup-pending" });
+  assert.deepEqual(await result.controller.close(window, browserId), { kind: "cleanup-pending" });
+  assert.equal(result.removedProfiles.length, 0);
+  host.processExited = true;
+  assert.deepEqual(await result.controller.close(window, browserId), { kind: "closed" });
+  assert.equal(result.removedProfiles.length, 1);
+  assert.equal(host.nativeCalls.filter((call) => call === "close").length, 1);
+});
+
+test("dispose retries a previously unconfirmed process exit", async () => {
+  const host = new FakeHost();
+  host.processExited = false;
+  const result = makeController({ host });
+  const { browserId, window } = await openBrowser(result.controller);
+  assert.deepEqual(await result.controller.close(window, browserId), { kind: "cleanup-pending" });
+  host.processExited = true;
+  await result.controller.dispose();
+  assert.equal(result.removedProfiles.length, 1);
+});
+
 test("native process failure closes the browser and removes its owned profile", async () => {
   const result = makeController();
   const { browserId, window } = await openBrowser(result.controller, createWindow(6));
@@ -1701,6 +3071,21 @@ test("native diagnostics reach only the main-process observer", async () => {
   assert.match(harness, /rasterizationScaleHresult[\s\S]*controllerBoundsHresult/);
   assert.doesNotMatch(harness, /\.\.\.diagnostic(?!Report)/);
   await result.controller.close(window, browserId);
+});
+
+test("native process waits retain the original process object across exit and retry", async () => {
+  const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
+  const handle = await readFile("native/webview2-host/src/process-handle.h", "utf8");
+  assert.match(source, /TrackBrowserProcess\(webView_\.Get\(\)\)/);
+  assert.match(source, /TrackBrowserProcess\(lateView\.Get\(\)\)/);
+  assert.match(source, /browserProcess_\.open\(browserProcessId_\)/);
+  const wait = source.slice(source.indexOf("Napi::Value WaitForProcessExit"),
+    source.indexOf("HRESULT UpdateRasterizationScale"));
+  assert.match(wait, /browserProcess_\.duplicate\(\)/);
+  assert.doesNotMatch(wait, /OpenProcess\(/);
+  assert.match(handle, /OpenProcess\(SYNCHRONIZE, FALSE, processId\)/);
+  assert.match(handle, /DuplicateHandle\(GetCurrentProcess\(\), handle_/);
+  assert.match(handle, /if \(handle_\) CloseHandle\(handle_\)/);
 });
 
 test("native input-gate diagnostics report finite reasons without identifiers", async () => {
@@ -1881,21 +3266,24 @@ test("unavailable runtime paths do not create a profile or start a browser", asy
   assert.deepEqual(removedProfiles, []);
 });
 
-test("only bounded native policy and capture APIs exist in the add-on", async () => {
+test("native browsing accepts arbitrary author websites and keeps page reading unsupported", async () => {
   const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
   const topNavigation = source.match(/add_NavigationStarting\([\s\S]*?hasNavigationToken_/);
   const frameNavigation = source.match(/add_FrameNavigationStarting\([\s\S]*?hasFrameNavigationToken_/);
   assert.ok(topNavigation);
   assert.ok(frameNavigation);
-  assert.match(
-    topNavigation[0],
-    /const bool allow = SUCCEEDED\(uriResult\) && uri && loadPending_ && !initialNavigationSeen_ &&\s*\(wcscmp\(uri, L"about:blank"\) == 0 \|\|\s*\(UriScheme\(uri\) == "data" &&\s*DataMimePrefix\(uri\) == "text\/html"\)\);/
-  );
-  assert.equal((topNavigation[0].match(/initialNavigationSeen_ = true/g) ?? []).length, 1);
+  assert.match(topNavigation[0], /fixtureNavigation/);
+  assert.match(topNavigation[0], /const bool authorNavigation = authorReferenceEnabled_[\s\S]*IsHttpAuthorUri\(uri\)/);
+  assert.match(topNavigation[0], /initialNavigationSeen_ = true/);
   assert.match(topNavigation[0], /args->put_Cancel\(TRUE\)/);
+  assert.match(frameNavigation[0], /authorReferenceEnabled_ &&[\s\S]*IsHttpAuthorUri\(uri\)/);
   assert.match(frameNavigation[0], /args->put_Cancel\(TRUE\)/);
   assert.doesNotMatch(frameNavigation[0], /initialNavigationSeen_ = true/);
-  assert.doesNotMatch(source, /executeScript|callCdp|Navigate\s*\(/i);
+  assert.doesNotMatch(source, /executeScript|callCdp/i);
+  assert.match(source, /webView_->Navigate\(uri\.c_str\(\)\)/);
+  assert.doesNotMatch(source, /bing\.com|IsAllowedPublicWebUri|publicReferenceEnabled_/i);
+  assert.match(source, /settings->put_IsScriptEnabled\(\s*authorReferenceEnabled_ \? TRUE : FALSE\)/);
+  assert.match(source, /if \(authorReferenceEnabled_\) return S_OK/);
   assert.match(source, /AddWebResourceRequestedFilter/);
   assert.match(source, /add_NavigationStarting/);
   assert.match(source, /add_FrameNavigationStarting/);
@@ -1907,6 +3295,8 @@ test("only bounded native policy and capture APIs exist in the add-on", async ()
   assert.match(source, /COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL/);
   assert.match(source, /put_AllowSingleSignOnUsingOSPrimaryAccount\(FALSE\)/);
   assert.match(source, /kMaxCaptureBytes/);
+  assert.match(source, /capabilities\.Set\("viewportRevision", "unsupported"\)/);
+  assert.match(source, /capabilities\.Set\("textVisibility", "unsupported"\)/);
 });
 
 test("native host verifies its owned controller host and closed-gate readback", async () => {
@@ -1947,6 +3337,8 @@ test("native host verifies its owned controller host and closed-gate readback", 
     closedGate.indexOf("IsWindowEnabled(hostWindow_)"));
   assert.ok(closedGate.indexOf("IsWindowEnabled(hostWindow_)") <
     closedGate.indexOf("VerifyInputFocusAndCaptureOutsideHost"));
+  assert.match(closedGate, /attempt < 3 && !inputOutsideHost/);
+  assert.match(closedGate, /if \(!inputOutsideHost\) \{\s*return fail\("focus-capture"\)/);
   assert.match(source, /EnableWindow\(hostWindow_, TRUE\);[\s\S]*?if \(!IsWindowEnabled\(hostWindow_\)\)/);
   assert.match(source, /EnableWindow\(hostWindow_, FALSE\)/);
   assert.match(source, /state\.Set\("inputGateReady"/);
@@ -2025,9 +3417,11 @@ test("native init rejection and COM lifetime stay within safe callback and close
   assert.match(source, /WebView2 phase=.*? step=.*? hresult=/s);
   assert.match(
     source,
-    /if \(comInitialized_ && nativeCloseSucceeded_ &&\s*!initRefHeld_ && !loadRefHeld_ && !captureRefHeld_ &&\s*!fixtureIdentityRefHeld_\)/
+    /if \(comInitialized_ && nativeCloseSucceeded_ &&\s*!initRefHeld_ && !loadRefHeld_ && !captureRefHeld_ &&\s*!fixtureIdentityRefHeld_ && !popupRefHeld_\)/
   );
   assert.match(source, /nativeCloseSucceeded_ = succeeded;\s*MaybeUninitializeCom\(\);/);
+  assert.match(source, /args->put_Handled\(TRUE\);\s*if \(FAILED\(result\)\) \{\s*FailPopupHost\(\);/);
+  assert.match(source, /args->GetDeferral\(&deferral\);\s*if \(FAILED\(result\) \|\| !deferral\) \{\s*popupNotice_ = "failed";\s*NotifyPopup\(\);\s*return S_OK;/);
   assert.match(source, /DataMimePrefix\(uri\)/);
   assert.match(source, /get_WebErrorStatus/);
   assert.match(source, /get_StatusCode/);

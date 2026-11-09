@@ -1,5 +1,13 @@
 # Third-party notices
 
+## Microsoft Edge WebView2 SDK
+
+The Windows browser host uses the Microsoft Edge WebView2 SDK. The application
+distribution includes the SDK license and notices in
+`dist/licenses/webview2/LICENSE.txt` and `dist/licenses/webview2/NOTICE.txt`.
+The SDK package is available from
+[NuGet](https://www.nuget.org/packages/Microsoft.Web.WebView2/).
+
 ## External video decoders
 
 FFmpeg and FFprobe are separate, user-installed tools. Demo Creator does not

@@ -4,7 +4,7 @@
       "target_name": "webview2_host",
       "sources": ["src/addon.cc"],
       "include_dirs": [
-        "<(module_root_dir)/../../spikes/webview2-host/node_modules/node-addon-api",
+        "<!(node -p \"require('node-addon-api').include_dir\")",
         "<(module_root_dir)/../../spikes/webview2-host/third_party/Microsoft.Web.WebView2/build/native/include"
       ],
       "defines": [
