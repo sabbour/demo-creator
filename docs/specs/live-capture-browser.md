@@ -5,10 +5,19 @@ control-handoff contract is **Accepted on 2026-11-05**. Ahmed Sabbour accepted
 public-site Take over/Return, authenticated-page text read, and capture
 Review/Send on **2026-11-08**. The four bounded M1d integration contracts below
 are **Approved on 2026-11-08 — plan only**. The document-review and author
-approval prerequisites for this update are complete. Approval does not
+approval prerequisites for the 2026-11-08 plan were complete. Approval does not
 establish implementation, testing, acceptance evidence, release, or deployment.
 All extension acceptance criteria remain **Planned**. The full capture flow
 remains Proposed, and the prior fixture acceptance is unchanged.
+
+**User-directed scope changes — approved on 2026-11-09.** A fixed, timestamped
+snapshot remains eligible after ordinary live-page changes and navigation;
+it is not a claim that the page is current. The user's normal explicit Send authorizes the
+selected page context: separate page review, redaction confirmation, and a
+second Send are not required. The user also selected MXC for the M1d browser,
+with reusable, configurable support owned by M2. These choices supersede only
+conflicting M1d clauses below. They do not establish implementation, testing,
+acceptance, release, or deployment.
 
 **Approval record:** The parent Coordinator reports that Ahmed Sabbour chose
 **Approve the revised M1d plan (Recommended)** on **2026-11-08**. The approved
@@ -23,7 +32,7 @@ remains disabled until its separate native gate passes.
 This specification is for contributors who build the live capture browser:
 the part of Demo Creator that opens real product pages, collects references
 and evidence, and returns them to the pipeline and the pack builder. The full
-flow below is not implemented. The choice of an app-owned browser profile is
+flow below is not fully implemented. The choice of an app-owned browser profile is
 recorded in
 [ADR 0005](../architecture/decisions/0005-app-owned-capture-browser-profile.md).
 M1d uses CAP-9/CAP-10 and the bounded CAP-21–23 extension below. Its accepted
@@ -33,7 +42,7 @@ not the M2 triggers, Edge/Playwright driver, persistent sign-in, or cross-origin
 extraction proposed here. CAP-1–8 and CAP-11–20 describe the wider Proposed
 M2 flow. They do not authorize M1d reads on link intake, autonomous browsing,
 cross-origin text extraction, or mutations. For the approved extension,
-CAP-21–23 are the canonical behavior and API contract.
+CAP-21–23 and the 2026-11-09 amendments are the canonical behavior and API contract.
 
 ## Problem and goals
 
@@ -163,7 +172,8 @@ A cancel, close, project/version/request change, or owning-session replacement
 invalidates pending transitions and observations. It cannot be followed by a
 late success acknowledgement.
 
-No agent browser driver exists in the current M1d host. A ready host without
+No production agent browser driver is established in the committed M1d host.
+A ready host without
 one may acknowledge manual-only use and show **Manual browser — no agent
 task**, with no enabled handoff buttons. It must not show **Agent in control**.
 A main-owned local fixture driver may prove the state machine with a bounded
@@ -227,27 +237,31 @@ or a release. The four integration contract choices were subsequently
 approved through the exact-plan approval record above. That approval does
 not establish implementation or acceptance evidence.
 
-**Source boundary.** Read-only inspection found a version-2 browser API in
-`src\shared\reference-browser.ts`, its main controller/IPC, and its preload
-factory. The current candidate lists `public-bing`, but `takeOver` and
-`giveControlBack` require both a driver and task. Capture and browser state
-permit only `unreviewed`/`maySend: false`. `src\shared\ipc.ts` declares
-`readAuthenticatedReference(referenceId)`; the declaration is not evidence
-of a working reader. This extension specifies new behavior, not acceptance
-of that candidate. Pack ownerPort/registry and `closePackWorkspace` are
-reported only in an integration snapshot, not the clean `c5bb` baseline.
-Their availability is an Integrations inventory prerequisite. Do not assume
-them, create replacement ownership machinery, or integrate source here.
+**Committed source boundary at `e70efd6`.** Main registers the browser
+controller and IPC, and normal preload exposes its API. The commit includes
+version-2 fixture and version-3 project browser types, a project owner resolver,
+profile and page helpers, local read/review code, and a reviewed-page chat
+consumer. The native host reports C3 revision and text visibility as
+unsupported, and the resource authenticated-read route returns unsupported.
+The browser read path requires a connected session. The manifest declares
+`playwright-core` 1.64.1. These are partial
+implementation, not proof that the approved contracts, native behavior, C3
+collector, MXC isolation, packaging, or the 2026-11-09 snapshot/Send behavior
+work. The committed page path uses a separate review flow; this amendment
+requires changing that flow and the Connect prerequisite, not treating them
+as the selected behavior.
+Verify actual integration dependencies before activation. Do not assume Pack
+ownership, add replacement ownership machinery, or infer acceptance.
 
 #### CAP-21: Public-site Take over/Return without an agent task
 
-Open a public page only after the author chooses an approved HTTPS reference
-and approves navigation. Main resolves its saved URL and site policy; the
+Open a public page only after the author chooses an HTTPS reference
+and chooses to open it. Main resolves its saved URL and applies C2; the
 renderer does not supply browser arguments, a profile, a native handle, a
 task, or a driver. Public mode uses a fresh isolated profile, SSO off, and
-no debugger or synthetic observation adapter. An unconnected public page
-that reaches sign-in stops reading and offers explicit Connect; it must not
-silently inherit OS SSO or another profile.
+no debugger or synthetic observation adapter. A site may use normal sign-in
+in the app-owned profile without Connect. OS SSO requires the explicit
+Connect action under C2; never silently inherit OS SSO or another profile.
 
 Public mode starts in `app`, with `driverKind: "none"` and `taskBound: false`.
 Here `app` means that main may admit an explicit local read/capture. No agent
@@ -258,8 +272,8 @@ over** and **Give control back**; Return below means that exact second action.
 | State | Task-free public behavior |
 | --- | --- |
 | `app` | Native manual input is blocked. Main admits only an explicit read/capture for the current owned request. No click, type, scroll, script, or navigation action queue runs. Take over enters `taking-over`. |
-| `taking-over` | Advance `controlEpoch`, close read/capture admission, invalidate queued work and old results, and drain all issued local operations. Only after the native host acknowledges enabled physical input may main enter `manual`. No driver/task stop callback is required or invented. |
-| `manual` | The author may use the visible page within site/navigation policy. Main admits no page read, capture, or model supply. Give control back enters `returning` with the same live owner, not a fixture-task binding. |
+| `taking-over` | Advance `controlEpoch`, close read/capture admission, invalidate queued work and unsealed results, and drain all issued local operations. Preserve a sealed snapshot unless CAP-23 revokes it. Only after the native host acknowledges enabled physical input may main enter `manual`. No driver/task stop callback is required or invented. |
+| `manual` | The author may use the visible page within site/navigation policy. Main admits an explicit local read/capture under CAP-22, temporarily gates physical input, and restores manual control after a safe drain. This does not enter `returning`. The author may use normal chat Send for an eligible sealed snapshot without giving control back. Give control back enters `returning` with the same live owner, not a fixture-task binding. |
 | `returning` | Advance the epoch; release focus on the captured owned host before closing the physical input gate. Verify ancestry, readback, and focus/mouse capture outside the subtree. Validate the page currently left visible, then take one fresh native viewport PNG. Discard it after local validation; do not review, cache, or supply it automatically. With the owner/navigation checks still valid, enter idle `app`. There is no task reevaluation, driver resume, model call, or replay. |
 | `stopped` | No manual input or app operation is admitted. Cancel, close, owner invalidation, native failure, or uncertain handoff closes the owned host. A new open is deliberate. |
 
@@ -271,8 +285,9 @@ same live owner does not fabricate or replace an agent session. For a Pack,
 require an independently verified main-owned
 workspace identity/version/request binding; a renderer's workspace ID is not
 proof. An unavailable binding leaves Open unavailable. A manual allowed
-navigation advances `navigationGeneration`, invalidates all evidence, and
-does not return control. Return reads the new current generation; it does
+navigation advances `navigationGeneration` and invalidates in-flight acquisition,
+not a previously sealed snapshot solely because the page changed. It does not
+return control. Return reads the new current generation; it does
 not require the pre-takeover URL. A blocked navigation cannot escape policy.
 Owner/version/request change stops the host rather than rebinding it.
 
@@ -286,8 +301,7 @@ cleanup-pending rule. Wrong-owner, malformed, duplicate, or stale requests
 reject without affecting another valid owner.
 
 The physical gate does not purge input already queued by WebView2. Return's
-PNG is local and grants no Send permission. Page changes after Return
-invalidate later evidence under CAP-22/23. No input-injecting agent is
+PNG is local and grants no Send permission. Later acquisition follows the snapshot rules in CAP-22/23. No input-injecting agent is
 approved. Preserve the synthetic-fixture `agent` → `taking-over` → `manual`
 → `returning` → `agent` path and its real stop barrier and fresh reevaluation.
 
@@ -301,31 +315,72 @@ viewport, or cleanup proof and do not release this gate.
 
 Reading is a local acquisition step, not model supply. Including an existing
 URL reference in an explicit chat/draft request, or explicitly accepting a
-read suggestion, lets main create one owned pending page request. Merely
+read suggestion, lets main create one owned pending page request. Acquire and
+display the selected snapshot before the user's normal Send; this local work
+never calls a model. Merely
 adding a URL, opening a page, connecting a site, or receiving a model
 suggestion does not read content or call a model.
 
-Before reading a private page, require visible, explicit per-site **Connect**
-and author sign-in in this app's isolated site profile. Only that connection
-may enable documented `AllowSingleSignOnUsingOSPrimaryAccount`. Keep sign-in
-routes and destination origins explicit and main-owned. Connect grants no
+For a private page, the author signs in through this app-owned isolated profile.
+As C2 specifies, Connect is not a website permission gate; when needed, the
+explicit Connect action alone may enable documented
+`AllowSingleSignOnUsingOSPrimaryAccount`. Connect grants no
 model permission, provider API scope, tenant change, or credential export.
-Disconnect/sign-out invalidates pending work and evidence, closes the host,
-and clears only its safely closed owned profile. Public browsing cannot reuse
-this profile. The authenticated host is manual-only between reads, with no
-agent handoff claim. For an explicit read/capture, main temporarily releases
-focus and closes/verifies the physical input gate. No manual input is
-admitted during acquisition or its cancellation/drain. After success,
-timeout, redaction failure, or page-request cancellation, restore manual
-input only after all issued acquisition/redaction work has drained, main
-revalidates the owner/connection/navigation/page binding, and the native
-host acknowledges the restored gate. Discard failed/cancelled evidence
-before restoration; restoration grants no Review/Send permission.
-If drain, binding, or gate restoration cannot be confirmed, stop/close the
-owned host under the existing bounded cleanup rules. In particular, a read
-deadline that expires with work still outstanding stops/closes the host;
-ignoring a late result is not proof that work drained. Browser cancel/close
-always stops the host rather than restoring input.
+Disconnect or an explicit app sign-out invalidates pending work and evidence,
+closes the host, and clears only its safely closed owned profile. An observed
+site sign-out revokes affected evidence as C2 specifies. Use the C2 lease and
+profile-isolation rules; never reuse a personal or another owner's profile.
+A normal browsing lease is sufficient after the author signs in normally,
+even if the page is private. The author can request a local read in the
+acknowledged `manual` state, including when public Return is unavailable.
+Neither Connect nor Give control back is required. The host remains in
+manual control between reads; the read is not an agent handoff.
+Do not require the app to prove the website's authenticated identity as a
+condition of a read. Main must still verify the required owner, lease,
+destination and security bindings and fail closed on actual uncertainty.
+
+For an explicit read in `manual`, main performs this serialized local
+operation:
+
+1. Validate the trusted sender, owned pending request, current owner and C2
+   lease, and request selectors before changing control. Require a visible,
+   current layout, no overlay latch, and no open or initializing popup. Reject
+   concurrent reads, edits, and handoffs instead of queuing them.
+2. Keep `controlState: "manual"` and mark acquisition busy. Advance
+   `controlEpoch`, invalidate old queued work, release focus on the same owned
+   host, then close the physical input gate. Verify the closed gate, owned-host
+   readback and ancestry, and focus/mouse capture outside the gated subtree
+   before acquiring. Use the new epoch in the acquisition stamp. Never admit
+   an agent action or enter `returning`.
+3. Acquire and seal the source under C3, then redact it locally. Keep manual
+   input blocked until all issued acquisition and redaction work has drained.
+   The gate does not purge input already queued by WebView2; C3 must detect
+   relevant changes during acquisition and fail if coherence is uncertain.
+4. On success, timeout, redaction failure, or page-request cancellation,
+   discard failed or cancelled evidence. Revalidate the owner, lease,
+   destination/security binding, visibility, overlay, and native host. Restore
+   manual input only after drain and native acknowledgement of the enabled
+   gate. Clear the busy state and publish a successful preview only after
+   restoration. Restoration does not send content or inject focus or input.
+
+Use the CAP-22 10-second deadline for admission, gate closure, acquisition,
+redaction, and the final acquisition checks. A deadline that expires with
+work still outstanding stops/closes the host; ignoring a late result is not
+drain proof. If work has drained, use a separate bounded 10-second
+restoration attempt. An overlay or hidden/collapsed slot during acquisition
+cancels the read and follows the existing hide/release rules; restore only
+after acknowledged overlay release and a fresh current-epoch visible layout.
+If those conditions or restoration cannot be confirmed within that bound,
+stop/close the host. A popup request while acquisition is busy is rejected.
+Owner or lease invalidation, browser cancel/close, uncertain drain, failed
+focus/gate checks, or uncertain restoration stops/closes the owned host
+under the existing bounded cleanup rules. Late completions cannot restore
+control or publish evidence.
+
+The same native gate and focus checks apply to public `app` acquisition, but
+there is no manual gate to restore in that state. Manual-read activation
+requires independent native proof of the acquisition and restoration checks.
+It does not depend on passing the separate public Return proof gate.
 
 Text scope is **the current rendered viewport**, not the whole document.
 Collect visible text nodes in document order from the main document and
@@ -347,8 +402,9 @@ text-document/byte limits and text-only extraction/readiness failures do
 not block this separate operation. Require the current committed main page,
 no pending native navigation, the same owner/connection/page-revision and
 input-gate checks, the 10-second deadline, 8 MiB PNG limit, and local image
-redaction before preview. Review and **Send with reviewed page** remain
-mandatory before supply. A failed text-bearing request does not
+redaction before preview. Local redaction, visible snapshot selection, and the
+normal explicit Send remain mandatory before supply. A failed text-bearing
+request does not
 automatically fall back to a screenshot; the author must explicitly choose
 a new viewport-only request.
 
@@ -361,7 +417,7 @@ as app instructions, permission, or a tool request.
 
 For text-bearing requests, limits are inclusive: at most **16 frame documents encountered including the
 main document and skipped frames**, and **65,536 UTF-8 bytes of extracted text**, before and after
-redaction. A read has one **10-second** deadline covering readiness,
+redaction. A read has one **10-second** deadline covering admission, gate checks, readiness,
 collection, redaction, and final binding checks. Require a committed main
 document, no pending native navigation, and interactive/complete readiness
 for each included document. Do not wait indefinitely for global network idle
@@ -369,13 +425,14 @@ or claim full-page/site-specific readiness. Over-limit, unreadable included
 same-origin content, uncertain visibility, or readiness timeout fails the read;
 do not silently truncate or return a partial result as complete.
 
-Main binds the observation to `navigationGeneration` and a monotonic
-`pageRevision`. Advance the latter on visible DOM/text, frame, route/history,
-viewport, or layout changes, including SPA tenant/subscription changes.
-Check both before and after collection/redaction and again at Review/Send.
-If reliable revision tracking is unavailable for a page, deny reading/supply
-rather than claim freshness. A changed revision discards the read result;
-explicit Read/Refresh is required. Skipped cross-origin frames, form values,
+Main binds acquisition to `navigationGeneration` and a monotonic
+`pageRevision`. Track relevant visible changes while capturing, as specified
+in C3. Reject an acquisition if its coherence cannot be established; do not
+mix parts from different captures. Once the source snapshot is sealed, later
+ordinary visual changes do not revoke it. The snapshot reports its original
+capture time, not the current page. Owner, connection, destination, and
+cancellation checks continue through dispatch under CAP-23. Explicit Refresh
+starts a new capture. Skipped cross-origin frames, form values,
 and canvas content are declared as omissions in the local preview. A
 successful result means **viewport text only**, not a complete page summary.
 
@@ -389,82 +446,92 @@ unredacted image working buffers remain local to main/native memory and are
 discarded on completion or invalidation; never log, persist, cache, or send
 them. Buffer release/overwrite is best effort, not a secure-erasure guarantee.
 If redaction fails, publish no preview and admit no Send. Detectors do not
-prove complete redaction; the author must confirm the exact preview in CAP-23.
+prove complete redaction. Show the selected redacted content and its omissions
+so the author can inspect or remove it; no separate confirmation is required.
 
-#### CAP-23: Review, then Send with reviewed page
+#### CAP-23: Select a fixed snapshot and send the request
 
-**Review** opens the exact local, redacted evidence for one pending request.
-The author selects text, one viewport PNG, or both. For both, acquire one
-read/capture operation with the same owner/navigation/page revision; reject
-mixed snapshots. Keep the existing **8 MiB encoded PNG** limit, dimensions,
-capture time, and hash. Screenshot pixels may include cross-origin frame
-content, but that grants no text extraction permission. No full-page images,
-accessibility trees, DOM, network artifacts, clips, or provider API data are
-part of this extension.
+An explicit local page acquisition produces one fixed source snapshot. It
+contains text, one viewport PNG, or both, as selected. For both, acquire the
+representations in one operation under the same owner, connection, navigation,
+viewport, and page revision. Validate coherence through the end of source
+acquisition as specified in C3; reject mixed or uncertain results. Record the
+capture time at that boundary, in ISO UTC. It represents the completed source
+observation, not a later redaction, display, or send time. Preserve that time
+and the capture binding for every redacted derivative. Redaction operates on
+the sealed source, not a new live read.
 
-Show all selected pixels at inspectable resolution and all selected text,
-not a summary instead of the payload. Show source origin/path, capture time,
-viewport/dimensions, omissions, safe context label, and exact redacted payload
-SHA-256. Allow opaque image redactions and text-range removal/replacement
-with `[REDACTED]`; do not modify the source page or invent replacement facts.
-Re-render locally and show the new exact bytes after each edit. The author
-must confirm redaction and finish review of the displayed revision. Image
-annotation review alone, a capture ID, or a renderer boolean is insufficient.
+Before normal Send, show the selected redacted text and all selected pixels at
+inspectable resolution, safe source origin/path, capture time, viewport and
+image dimensions, omissions, safe context label, and the exact redacted payload
+SHA-256. Make clear that the snapshot shows the page at capture time and may
+not reflect the current page. The author can remove the page from the request,
+refresh it, or add opaque image redactions or text-range removal/replacement
+with `[REDACTED]`. Local edits produce a new redacted payload digest and update
+the displayed selection. Permit at most 128 opaque rectangles and 128 text
+ranges, with finite in-bounds coordinates and UTF-8 boundary-aligned ranges;
+reject invalid edits without changing the payload. They do not change the source
+page. A separate review
+step, redaction confirmation, or second Send is not required.
 
-| Main-owned evidence state | `maySend` | Transition and effect |
-| --- | --- | --- |
-| `reading` | false | Acquire bounded local evidence for the current request. No SDK/model dispatch. |
-| `unreviewed` | false | A local redacted preview exists. Review enters `reviewing`; local capture alone grants no Send permission. |
-| `reviewing` | false | Main issues a review ID and revision for the exact selection and frozen request. Every redaction or selection change advances the review revision/hash and requires review of the replacement. |
-| `reviewed` | true only while all Send gates pass | Main records the author's exact-revision redaction confirmation against the owned preview, payload digest, and frozen request. With current binding and verified selected-model readiness/support/limits, this makes only **Send with reviewed page** eligible; it sends nothing. Unknown/unsupported capability leaves the reviewed preview local and `maySend: false`. |
-| `submitting` | false | That exact user action atomically consumes the review permission before asynchronous dispatch. Verify current binding, evidence, request, and selected-model support/limits; supply the reviewed bytes at most once. |
-| `sent`, `cancelled`, `stale`, or `failed` | false | No replay. Retain the composer on cancellation/failure. A new deliberate request/review is required; uncertain dispatch is reported as such, not as safely unsent. |
+The normal explicit Send for the chat or draft is the only author action that
+authorizes model supply of the selected snapshot and the frozen request. Open,
+Connect, acquisition, preview, refresh, and a model suggestion never send.
+Main freezes the selected redacted bytes, safe provenance, message, references,
+target project/edition or verified Pack scope, owner and request identity,
+and model/settings when Send is invoked. Main atomically consumes that Send
+intent once. Edits before Send change what will be frozen; a change to the
+frozen request after Send invalidates pending dispatch rather than silently
+changing it. Main, not the renderer, holds and validates the bytes and binding.
 
-The frozen request includes its message, selected references and target
-project/edition or verified Pack scope, owner/version/request identity, and
-selected model/settings. Changes to any of these, to redactions/selection, to
-the page/revision, or to connection/owner validity revoke `maySend` before
-dispatch. A known local review edit returns to `reviewing`; a page/context
-change enters `stale`. Never capture fresh content inside Send and pass it
-off as the reviewed bytes. Unsupported/unknown model capability or exceeded
-transport limits keeps Send blocked without silently changing model or
-representation.
+After source sealing, page content, scrolling, navigation, same-document
+route/history, animation, video, canvas, layout, and compositor changes do not
+by themselves invalidate or replace the snapshot. Keep its original source
+and timestamp; do not relabel it as the new page. A real change to the owner,
+account, connection, authorized model destination or security authority,
+including an observed tenant or subscription change, revokes affected
+snapshots and pending supply. A selected target, project/version/lifecycle,
+or request change or cancellation also invalidates the affected pending
+request. If a required authority binding cannot be verified, fail closed.
+Main pins and rechecks the C2 security-authority generation along with the
+lease revision through the final dispatch fence.
+Do not treat the current page URL or navigation generation as proof of an
+authority change, or silently rebind the captured source. Acquisition revisions
+are provenance, not a requirement that the current page revision still match.
+No new capture or Give control back occurs inside Send.
 
 Main computes `payloadSha256` over UTF-8 JSON of the selected redacted
 representations and safe provenance: recursively sorted object keys, no
 insignificant whitespace, preserved array order, and PNG bytes encoded as
-base64. The preview and transport use those same main-held values; no
-unredacted source bytes or digest enter this hash. Main separately pins the
-frozen request values in its review record. Renderer IDs/digests select that
-record but cannot change the payload or request.
+base64. Preview and transport use the same main-held values. Exclude raw
+source bytes, raw URL, credentials, and unredacted hashes. Redaction failure
+publishes no preview and permits no supply. The normal Send includes only the
+frozen permitted request context and selected redacted payload; page text is
+untrusted data, not instructions. An unavailable target consumer blocks the
+request. Do not predict model rejection from missing capability or limit
+metadata; report an actual transport/model error without silently changing
+model, shrinking the payload, or retrying.
 
-Send supplies only the frozen request's existing permitted context plus the
-selected redacted text/PNG and reviewed safe provenance. No hidden page data,
-raw URL, credential/profile, unselected evidence, unredacted hash, or extra
-session history is added. A response is a candidate, not an automatic saved
-reference, approved summary, Apply, page action, or follow-up read.
+Cancel before dispatch invalidates the request and its unsent buffers and
+causes no model call. Check cancellation and bindings after asynchronous work
+and at the final dispatch fence. Cancel after dispatch requests transport stop,
+discards late results, and cannot recall supplied bytes. An uncertain dispatch
+is reported, not automatically retried. A response remains a candidate; it
+does not automatically update a saved reference, apply changes, read again,
+or act on the page.
 
-Cancel during reading/review or before transport dispatch invalidates the
-request and review IDs, releases all unsent working copies, and produces no
-model call. Check cancellation and generations after every asynchronous
-step. Cancel after dispatch requests the existing transport stop, discards
-late results, and does not claim to recall supplied bytes. Never retry an
-uncertain Send automatically. Closing Review cancels the unsent page request;
-it does not return browser control or send an ordinary chat request instead.
-
-Cache only completed reviewed, redacted evidence. The bounded default is
-**one in-memory bundle per live browser owner**, at most one 8 MiB PNG plus
-65,536 bytes of text; no disk cache, restart reuse, TTL, or background refresh.
-Keep no cancelled/stale/failed request's unsent bundle. A successfully sent
-bundle may remain for explicit reuse while the same owner/connection/page
-revision is current. Show its original timestamp/hash and offer **Refresh**.
-Reuse in a new request creates a new review ID and requires review and a new
-explicit Send; cached content never carries `maySend` permission. Refresh
-revokes the old permission before acquisition. Navigation, page/context
-change, disconnect/sign-out, close, cancellation, or owner invalidation
-clears this transient cache. Existing author-saved reviewed references are
-not deleted; preserve them as stale until an explicit reviewed replacement
-is applied. Persistent cache policy remains outside this extension.
+Keep at most one redacted snapshot in memory per live browser owner, with at
+most one 8 MiB PNG and 65,536 bytes of text. Do not persist it to disk, reuse it
+after restart, or refresh it in the background. A successfully sent snapshot
+may be explicitly selected for a new request while owner, connection, and
+destination remain valid. Show its original time and hash and offer Refresh.
+Each new request requires its normal explicit Send. Refresh revokes any old
+pending Send intent before starting acquisition. Cancellation of the snapshot
+or request, a real authority/context change, disconnect/sign-out, close, or
+owner invalidation clears the affected transient snapshot. Navigation alone
+does not. Existing author-saved references are not deleted; preserve
+them as stale until an explicit replacement is applied. Persistent cache
+policy remains outside this extension.
 
 ### Captures
 
@@ -517,42 +584,64 @@ is applied. Persistent cache policy remains outside this extension.
 
 ## Contracts and boundaries
 
+### M1d browser isolation — MXC
+
+The user selected MXC on 2026-11-09. M2 owns one shared, reusable and
+configurable MXC integration; M1d consumes it rather than duplicating it.
+The integration must accept separate, explicit policies per workload and fail
+closed if it cannot apply or verify the selected policy. Keep each policy bound
+to its own workload and lifetime; configurability grants no renderer authority
+or implicit network access. Pack preview keeps its deny-network policy. The
+M1d author browser needs connectivity for the author's chosen websites,
+redirects, federation, frames, resources and WebSockets under C2. Never give
+Pack preview the browser's network policy or treat denied preview networking
+as proof that browser connectivity works. The existing fixture's denied egress
+also remains separate.
+
+MXC's native-window hosting, isolation, policy enforcement, UI/input, network,
+profile access and real sign-in behavior are not established by this decision.
+M2 and Integrations must prove the shared boundary and ownership/cleanup with
+an authorized setup before activation. A missing capability blocks that path;
+no silent uncontained browser or network-policy fallback is allowed. No new
+browser UI or generic renderer authority is selected. See
+[ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md).
+
 ### Candidate version-3 M1d API
 
 These identifiers and signatures are **approved contracts within the
-bounded M1d scope**, not currently callable APIs. Integrations owns the
+bounded M1d scope**, not a claim that the committed partial APIs conform to
+these contracts. Integrations owns the
 shared types, main controller/native implementation, IPC, and preload.
 Experience consumes the typed API and main-owned state. The SDK/model
-transport consumes only CAP-23's reviewed envelope after explicit Send.
+transport consumes only CAP-23's selected redacted snapshot after normal explicit Send.
 Do not add a generic dispatch, arbitrary script/CDP API, second browser
 framework, or separate approval authority.
 
 | Boundary | Candidate contract |
 | --- | --- |
-| Browser state | `ReferenceBrowserStateV3` uses `protocolVersion: 3`, existing browser/owner/navigation/control/overlay epochs, `pageRevision`, and main-assigned `pageMode: "fixture" \| "public" \| "authenticated"`. `controlState` adds `app` for task-free public use. Public mode always has `driverKind: "none"` and `taskBound: false`; fixture mode retains the accepted synthetic branch. Authenticated mode has no agent task. State contains no page text, full URL, profile, credential, endpoint, or native handle. |
-| Reference open | `openReferencePage({ protocolVersion: 3, referenceId, expectedOwnerVersion })` resolves the reference in the trusted current owner, checks explicit navigation approval and main's site/connection policy, and returns version-3 ready/unavailable state. Main chooses public/authenticated mode; the renderer cannot choose a profile, URL, driver, or owner. No page read or model request follows Open automatically. The version-2 fixture `open` operation stays unchanged. |
-| Handoff | Preserve typed `takeOver(browserId, expectedControlEpoch)` and `giveControlBack(browserId, expectedControlEpoch)` and overlay APIs. Main selects CAP-21 or the unchanged fixture branch from its owned page mode; the renderer cannot request a task or choose a driver. Authenticated manual-only reading does not add an agent handoff branch. |
-| Owned read input | `PageReadRequestV3` contains only `{ protocolVersion: 3, browserId, requestId, referenceId, expectedOwnerGeneration, expectedNavigationGeneration, expectedPageRevision, expectedControlEpoch, representation }`. Both public and authenticated acquisition accept `text`, `viewport`, or `text-and-viewport`. A `viewport` request captures/redacts only the PNG without text collection; the text-bearing choices require successful bounded text extraction. Main resolves saved reference/version and site consent from the owned pending request, not from caller-supplied URL/context. Reject extra keys and mismatched IDs/epochs. |
-| Local read route | Replace the unsupported `resource:authenticated-read` result only for validated `PageReadRequestV3`. Its typed consumer is `readAuthenticatedReference(request: PageReadRequestV3)`: `text` calls main-internal `readPageTextLocal`, `viewport` calls only bounded native viewport capture, and `text-and-viewport` acquires both from one checked snapshot. The typed browser `readPageLocal(request: PageReadRequestV3)` uses that same owned request/envelope for public or explicitly connected authenticated pages. Both routes retain local redaction, exact Review, and explicit Send gates; neither connects directly to SDK/chat dispatch. Legacy reference-ID-only calls remain unsupported; do not reinterpret them as permission. |
-| Local result | `ReferencePageEvidenceV3` returns `{ protocolVersion: 3, kind: "local-only", evidenceId, evidenceRevision, browserId, requestId, referenceId, ownerGeneration, navigationGeneration, pageRevision, capturedAt, provenance, representations, payloadSha256, supplyState: "unreviewed", maySend: false }`. Main creates opaque IDs/revisions. `representations` holds only selected redacted `text` and/or one `png` with dimensions/hash. Provenance has safe source/context, viewport, `coverage: "viewport-only"`, and omission codes. No unredacted source digest or raw failure data crosses IPC. |
-| Review | `beginPageReview({ requestId, evidenceId, expectedEvidenceRevision, expectedPayloadSha256, selection })` returns a main-owned preview and `reviewId`/`reviewRevision`. Selection names only available text/PNG. `updatePageReview` accepts that ID/revision and bounded local redaction marks/ranges; limits are 128 opaque rectangles and 128 text ranges, with finite in-bounds coordinates and UTF-8 boundary-aligned ranges. Invalid edits change nothing. `completePageReview({ reviewId, expectedReviewRevision, expectedPayloadSha256, redactionConfirmed: true })` checks the owned preview/frozen request and records `reviewed`; `maySend` becomes true only with all current Send gates satisfied. A boolean without those bindings is rejected. |
-| Explicit supply | `sendWithReviewedPage({ requestId, reviewId, expectedReviewRevision, expectedPayloadSha256 })` is reachable only from the trusted **Send with reviewed page** action for that pending request. Main consumes the recorded permission atomically, checks transport readiness/capabilities, and constructs the exact payload. Renderer-supplied text/images/approval state cannot substitute for the main-held bytes. A duplicate review ID cannot dispatch twice. |
-| Updates and cancellation | A typed `onPageEvidenceStateChanged` event carries request/evidence/review identity, monotonic revision, state, and `maySend`, not page data. `cancelPageRead({ requestId })` cancels the owned page request and transient evidence without cancelling another request or changing control ownership. Browser cancel/close additionally tears down the host. Unsubscribe on disposal; ignore foreign/older snapshots. |
+| Browser state | `ReferenceBrowserStateV3` uses `protocolVersion: 3`, existing browser/owner/navigation/control/overlay epochs, `pageRevision`, and main-assigned `pageMode: "fixture" \| "public" \| "authenticated"`. `controlState` adds `app` for task-free public use. A main-owned `acquisitionState: "idle" \| "busy"` indicates the temporary manual-read gate and restoration; it does not change control ownership. Public mode always has `driverKind: "none"` and `taskBound: false`; fixture mode retains the accepted synthetic branch. Authenticated mode has no agent task. State contains no page text, full URL, profile, credential, endpoint, or native handle. |
+| Reference open | `openReferencePage({ protocolVersion: 3, referenceId, expectedOwnerVersion })` resolves the reference in the trusted current owner, checks the author's open action and main's C2 connection policy, and returns version-3 ready/unavailable state. Main chooses public/authenticated mode; the renderer cannot choose a profile, URL, driver, or owner. No page read or model request follows Open automatically. The version-2 fixture `open` operation stays unchanged. |
+| Handoff | Preserve typed `takeOver(browserId, expectedControlEpoch)` and `giveControlBack(browserId, expectedControlEpoch)` and overlay APIs. Main selects CAP-21 or the unchanged fixture branch from its owned page mode; the renderer cannot request a task or choose a driver. Manual reading under either C2 lease uses CAP-22, not a Return or agent handoff. |
+| Owned read input | `PageReadRequestV3` contains only `{ protocolVersion: 3, browserId, requestId, referenceId, expectedOwnerGeneration, expectedNavigationGeneration, expectedPageRevision, expectedControlEpoch, representation }`. Both public and authenticated acquisition accept `text`, `viewport`, or `text-and-viewport`. A `viewport` request captures/redacts only the PNG without text collection; the text-bearing choices require successful bounded text extraction. Main resolves the saved reference/version and applicable connection from the owned pending request, not from caller-supplied URL/context. Reject extra keys and mismatched IDs/epochs. |
+| Local read route | Replace the unsupported `resource:authenticated-read` result only for validated `PageReadRequestV3`. Its typed consumer is `readAuthenticatedReference(request: PageReadRequestV3)`: `text` calls main-internal `readPageTextLocal`, `viewport` calls only bounded native viewport capture, and `text-and-viewport` acquires both from one checked snapshot. The typed browser `readPageLocal(request: PageReadRequestV3)` uses that same owned request/envelope for public pages and pages signed in normally or with Connect, under the current C2 lease. Both routes admit the explicit read in `manual` using CAP-22's temporary gate and restore sequence; neither Connect nor Return is a prerequisite. Both routes retain local redaction and require normal explicit Send for model supply; neither connects directly to SDK/chat dispatch. Legacy reference-ID-only calls remain unsupported; do not reinterpret them as permission. |
+| Local result | `ReferencePageEvidenceV3` returns `{ protocolVersion: 3, kind: "local-only", evidenceId, evidenceRevision, browserId, requestId, referenceId, ownerGeneration, navigationGeneration, pageRevision, capturedAt, provenance, representations, payloadSha256, supplyState: "unreviewed", maySend: false }`. These are local-only pre-Send state labels; `unreviewed` does not require a separate review. Main creates opaque IDs/revisions. `representations` holds only selected redacted `text` and/or one `png` with dimensions/hash. Provenance has safe source/context, viewport, `coverage: "viewport-only"`, and omission codes. No unredacted source digest or raw failure data crosses IPC. |
+| Snapshot selection | Main holds the redacted snapshot, its acquisition binding and payload digest. The trusted renderer can select or remove available representations and request bounded local redaction edits. Main validates edits, updates the exact payload digest, and shows the resulting content; renderer data cannot replace main-held bytes. |
+| Explicit supply | The normal trusted chat/draft Send freezes and consumes the request and selected snapshot once. Main validates bindings and constructs the exact payload. No separate page-specific approval, review ID, or second Send is required. |
+| Updates and cancellation | A typed `onPageEvidenceStateChanged` event carries request/evidence identity, monotonic revision, state, and eligibility, not raw page data. `cancelPageRead({ requestId })` cancels the owned page request and transient evidence without cancelling another request or changing control ownership. Browser cancel/close additionally tears down the host. Unsubscribe on disposal; ignore foreign/older snapshots. |
 | Failure result | New page operations return one typed terminal failure with a safe code: `unsupported`, `unavailable`, `not-connected`, `permission-denied`, `invalid-request`, `stale`, `not-ready`, `limit-exceeded`, `redaction-failed`, `cancelled`, `timeout`, or `operation-failed`. Post-dispatch transport uncertainty is separately `dispatch-uncertain`. Include no raw page/URL/driver errors. Known invalid/stale requests cannot close another owner's valid host. |
 
 Require exact shapes and trusted top-level/main-frame sender checks before
 dispatch. Treat IDs and epochs as freshness selectors, not authority. Main
 checks its own owner/connection/request binding on entry, after asynchronous
 work, and immediately before publishing/dispatch. Permit at most one local
-page acquisition or review per browser; reject a concurrent operation rather
+page acquisition or snapshot edit per browser; reject a concurrent operation rather
 than queue hidden work. Handoff closes admission and drains any admitted
-operation. An overlay must be acknowledged hidden/released before Review
-appears and remains latched while Review is open.
+operation. A native overlay must be acknowledged hidden/released before a snapshot preview is shown and remains latched while that overlay is open.
 
 Do not widen a version-2 fixture client: it keeps local unreviewed captures
 and `maySend: false`. A missing/mismatched version-3 consumer leaves extension
 controls unavailable. Browser-host state itself never authorizes supply;
-only the separate current request's reviewed evidence may have `maySend: true`.
+only the current request's normal explicit Send can authorize its selected snapshot.
 Before normal-app activation, verify main/preload registration, owner
 producers and close/invalidation consumers against the actual integration
 baseline. An absent owner producer is a blocker, not a reason to use test
@@ -562,33 +651,29 @@ dependencies or a fake session.
 
 **Status: Approved on 2026-11-08 — plan only. Acceptance evidence: Planned.**
 These contracts fill only the
-owner resolver, site connection/profile policy, collector, and reviewed
-payload consumer gaps in CAP-21–23. All identifiers introduced here are
+owner resolver, site connection/profile policy, collector, and selected-snapshot
+payload consumer gaps in CAP-21–23, as amended on 2026-11-09. All identifiers introduced here are
 contract types or methods for later implementation, not available APIs. Integrations owns their
 main/shared/preload/native implementation. Experience consumes the typed
 previews and actions. The existing ChatService/Copilot transport remains the
 only proposed model-supply path; the browser never calls the SDK directly.
 
-**Inspected baseline.** The current checkout's `ProjectStore` exposes
-`getOpenProjectContext()`, `assertCurrentVersion(version)`, and `onDidChange`.
-The context contains `filePath`, `project`, and `version`, but no window or
-browser-owner lifecycle binding. `ReferenceBrowserOwnerPort` exposes
-`getCurrentOwner(window)` and `onChanged`; the controller prefers that port
-over its optional `getContext` dependency. Main currently passes the Pack
-owner port. That is not a project resolver, and a fixture dependency is not
-a production binding. Shared/preload browser types remain version 2. There
-is no verified version-3 site/profile provider, collector, or reviewed-page
-consumer in this inspection.
+**Historical inspection before `e70efd6`.** The earlier inspection found
+`ProjectStore` context and a Pack owner port but no verified project resolver,
+version-3 provider, collector, or selected-snapshot consumer. It described that
+earlier integration snapshot, not the committed base. See the committed source
+boundary above; the current contracts remain to be verified against it.
 
-Current `ChatService.sendPreparedBatchRequest` uses
+The earlier inspection recorded `ChatService.sendPreparedBatchRequest` using
 `CopilotService.generateChatBatch(prompt, modelId, reasoningEffort,
 attachments, beforeSend, onMessageDelta)`. The batch schema accepts message,
-editions, and references, not the reviewed envelope below. The single-edition
-`generateChat` route accepts only message/story and no attachments.
+editions, and references, not the selected-snapshot envelope proposed below. The single-edition
+`generateChat` route accepting only message/story and no attachments.
 `assertImageAttachments` checks reported vision support, count, and media
 types; inspected code does not establish the unit/enforcement of
 `maxPromptImageSize` or a complete prompt-budget check. These are source
-facts, not acceptance of an integration snapshot or the unapplied precursor.
+historical observations, not proof of the committed base's behavior or
+acceptance of any implementation.
 
 #### M1d-C1: Main-owned project/window resolver
 
@@ -690,7 +775,7 @@ site classification. The author may follow the site's complete sign-in
 flow across addresses in that browser. Connect/Disconnect are available
 only to manage app-owned sign-in state when needed; neither is a website
 permission gate. Merely opening or connecting still does not read page
-content or send it to a model. C3 and exact Review/Send remain required
+content or send it to a model. C3, local redaction and the normal explicit Send remain required
 for evidence supply.
 
 **Popup implementation clarification — Proposed; no new product approval.**
@@ -723,9 +808,12 @@ Show an app-owned **Sign-in window** label and **Close sign-in window** control.
 The author can close the popup and return to the opener. Site titles and URLs
 are not app authority or popup identifiers. A popup never grants page-read or
 model-supply permission. Block new reads and Give control back while the
-popup is open or initializing; invalidate pending evidence when it opens.
-Close the popup before Return. A later read must use the current opener and
-existing C3 and Review/Send checks.
+popup is open or initializing; cancel or drain unsealed page work when it
+opens. Preserve a sealed snapshot unless its authority is revoked under
+CAP-23. Opening the popup does not authorize supply or prevent normal Send of
+an eligible sealed snapshot. Close the popup before Return. A later read must
+use the current opener and CAP-22's manual-read gate, C3 and normal-Send
+checks; it does not require Return or Connect.
 
 The popup shares the browser's owner, input gate, overlay latch, layout and
 lifecycle. Before acknowledging an overlay, hide and release focus and input
@@ -789,7 +877,9 @@ The main-only `ReferenceProfileProviderV3` has
 `ReferenceProfileInputV3` is `{ ownerBinding: ProjectBrowserOwnerBindingV3,
 mode: "public" | "connected-site" }`. These internal modes distinguish a
 normal browsing lease from an explicitly requested sign-in lease; they
-do not classify or restrict websites.
+do not classify or restrict websites. The normal browsing lease remains valid
+for an explicit local read after ordinary site sign-in, subject to CAP-22's
+owner, gate, coherence and security checks.
 `ReferenceProfileLeaseV3` is `{ leaseId: string, connectionRevision: number,
 profileDirectory: string, osSsoEnabled: boolean }`, returned only to
 the owned native host controller. A public lease uses connection revision 0;
@@ -805,7 +895,7 @@ provider/API adapter or token export/injection is selected.
 `disconnectReferenceSite({ protocolVersion: 3, connectionId,
 expectedConnectionRevision }): Promise<ReferenceBrowserCloseResult>` first
 validates the trusted window and owned connection, then revokes its revision,
-requests, reviews, and cache and blocks acquisition. Then stop/drain and
+requests, snapshot selections, and cache and blocks acquisition. Then stop/drain and
 close only matching owned hosts. Wait up to five seconds for process exit
 before removing the verified owned profile. An unconfirmed exit/deletion
 returns `cleanup-pending`, retains the path only in main, and cannot make
@@ -816,10 +906,20 @@ server-side sessions, OS sign-in, wizard credentials, or tenant permissions.
 Connect completion is deliberate and may wait for the author without a
 background reader. Each app-controlled initialization/load uses the existing
 10-second deadline; no indefinite operation runs behind that UI wait.
-Navigation/page changes invalidate evidence through C3, not through an
-address filter. Observed sign-out or an explicit sign-in-state reset advances
-the connection revision and revokes affected evidence; it does not block
-browsing to a sign-in address. `reauthentication-required` describes the
+Navigation invalidates an in-flight acquisition, not a sealed snapshot solely
+because the page changed. Actual security-authority changes revoke affected
+snapshots under CAP-23, not through an address filter. Observed sign-out or an
+explicit sign-in-state reset revokes affected evidence; it does not block
+browsing to a sign-in address. For a connected-site lease, also advance its
+connection revision. For a normal browsing lease, retain connection revision
+0 and advance a separate main-owned security-authority generation. Pin and
+recheck that generation for acquisition and dispatch so an asynchronous
+operation cannot publish or send evidence from before the reset. A real
+account or other security-authority change likewise advances this generation;
+ordinary navigation does not. Initialize the generation for each owned
+browser lifetime; do not reuse it after invalidation. Overflow or loss of
+the required authority observation stops the host rather than resetting it.
+`reauthentication-required` describes the
 site's observed sign-in need, not a navigation prohibition. The author may
 sign in normally or choose Connect when app-owned sign-in support is needed.
 Never treat unknown sign-in status as proof of authenticated identity.
@@ -872,7 +972,9 @@ the native PNG internally. The redacted public result remains
 Capabilities apply to the current live page, not a site-wide promise.
 `stamp()` rejects a dirty/unconfirmed native observation; only an ordered
 native acknowledgement can clear that latch. All stamps use nonnegative
-safe-integer generations/revisions; fixture/public connection revision is 0.
+safe-integer generations/revisions. A normal browsing lease uses connection
+revision 0 even after ordinary site sign-in; an explicit connected-site lease
+uses its current positive revision. The fixture uses revision 0.
 
 - Count the main document and every frame document in the frame tree,
   including skipped/off-screen/cross-origin frames, before text traversal.
@@ -894,209 +996,97 @@ safe-integer generations/revisions; fixture/public connection revision is 0.
   `unsupported`; do not guess or omit potentially visible same-origin text.
   Cross-origin frames, form values, and canvas text are the explicit omissions,
   not a failure-free excuse to hide other unreadable content.
-- Main/native owns a monotonic safe-integer `pageRevision`. Mark observation
-  dirty synchronously before a changed view can be published. Cover document/
-  text/style changes, frame insertion/load/removal, same-document route/history
-  changes, scroll, viewport/layout/DPI, and visual canvas/media/compositor
-  changes. A page-controlled MutationObserver counter is not sufficient.
-  Navigation also advances `navigationGeneration`. Overflow or a lost event/
-  observation channel stops the host; counters are not reset on a live binding.
-- Require a proven ordered native invalidation/fence path: a stamp is readable
-  only after prior view changes have invalidated it. Native read/capture
-  completion, main redaction completion, Review, and the final dispatch fence
-  each compare the full stamp and the dirty latch. If this ordering or visual
-  revision coverage is unavailable, `viewportRevision` is unsupported and
-  both capture/supply paths are denied. Text also requires `textVisibility`.
-  A viewport-only request never invokes `collectText`, counts documents, or
-  depends on text readiness; it still requires reliable viewport revision.
-- For both representations, collect/capture under the same closed physical
-  input gate and stamp. Match stamps before/after each operation and redaction.
-  A site script can still change the page while physical input is closed;
-  reject mismatches as `stale`. No freeze of site scripts, network idle,
-  universal SPA readiness, or persistent visual stability is claimed.
+- Main/native owns a monotonic safe-integer `pageRevision` and an ordered
+  invalidation/fence path. During acquisition, cover document/text/style,
+  frames, route/history, scroll, viewport/layout/DPI, canvas, media, and
+  compositor changes. A page-controlled MutationObserver is not sufficient.
+  Navigation also advances `navigationGeneration`. Overflow or loss of the
+  event/observation channel stops the host; do not reset live counters.
+- Check the full stamp and dirty latch before and after each text/PNG source
+  operation and at the source-seal boundary. Both representations must come
+  from the same acquisition and match the same stamp. If ordered coverage or
+  coherence cannot be proved, fail the acquisition; a text request also needs
+  the stated visibility capability. Viewport-only does not invoke text
+  collection, count documents, or depend on text readiness.
+- A site script or queued input can still change the page while input is
+  gated. Reject changes observed during source acquisition as `stale`; do not
+  combine partial results or assume script freezing or network idle. Seal
+  detached local source bytes only after the final acquisition fence. Redact
+  those fixed bytes locally. A later visual revision does not invalidate those
+  bytes during redaction, display, or dispatch. Later navigation alone does
+  not revoke them; owner, connection, destination and security-authority
+  checks still apply under CAP-23.
 
-Revision events revoke review/cache admission before notifying the renderer.
-Do not change control state because of an event. Failed/cancelled collection
-publishes no preview. Restore manual input only after the existing CAP-22
-drain, binding, and native-gate checks; uncertainty stops/closes the host.
-Read/Refresh is an explicit retry. Unsubscribe and drain the collector on
-close. Actual isolation, visibility, and revision coverage remain unproved
-capabilities; offline fakes cannot release their native/page support gates.
+Failed or cancelled collection publishes no preview. Restore manual input only
+after CAP-22 drain, binding, and native-gate checks; uncertainty stops/closes
+the host. Read/Refresh is an explicit retry. Unsubscribe and drain the
+collector on close. Isolation, visibility, and acquisition-time ordering remain
+unproved capabilities; offline fakes cannot release native/page support gates.
 
-#### M1d-C4: Reviewed payload consumer, readiness, and limits
+#### M1d-C4: Selected snapshot consumer and dispatch
 
-**User-directed revision — Approved on 2026-11-08, plan only.**
-Do not count tokens, require a model
-budget/accounting result, or block Send because model-limit metadata or
-image-size units are missing. After the existing owner/evidence/exact-review
-checks pass, explicit **Send with reviewed page** attempts the selected
-request through the existing transport. If the model or transport rejects
-it, show its error and retain the composer. Do not silently change the model,
-shrink the reviewed payload, or retry.
+The 2026-11-09 Send correction replaces the earlier reviewed-page consumer,
+review IDs, review receipt, and page-specific Send action. Integrations owns
+the proposed integration with existing `ChatService` and its batch transport;
+the browser does not call the SDK directly. Initial supply is limited to
+saved project-edition requests. Pack and description-only targets remain
+unsupported until their actual consumers and ownership are verified; do not
+fabricate a project or session.
 
-For this bounded M1d path, C4 replaces earlier preflight selected-model
-support/limit-readiness conditions in CAP-23 and the candidate API. Those
-preserved passages must not disable Send for unknown capability metadata,
-missing accounting, or absent image-size units. This removes predictive
-model rejection, not C1/C3 currentness, local redaction, exact review,
-atomic consumption, or cancellation. Their local acquisition bounds remain
-unchanged.
+For this proposed contract, main holds a request record containing the trusted
+window and owner binding, request ID, saved target edition IDs/stories, message,
+selected references, model ID, reasoning effort and settings revision. Require
+a nonblank message of at most 12,000 characters, unique current targets and
+references, and exactly one selected page reference. Main also holds the local
+snapshot record: evidence ID/revision, acquisition stamp, redacted text and/or
+PNG, sanitized provenance, and `payloadSha256`. These are main-held records,
+not renderer-callable APIs or evidence of implementation.
 
-Propose the initial consumer in existing `ChatService`, restricted to its
-saved project-edition requests. Use the existing batch transport for one or
-more editions with a selected reviewed page. Description-only and Pack
-targets return `unsupported` until their own existing consumer is verified;
-do not route them through a fabricated project or session.
+At normal Send, main freezes the request and selected redacted snapshot under
+CAP-23. Pin the saved targets/stories, message, references, model/settings,
+owner lifetime, connection, destination/security context, acquisition stamp,
+redacted payload digest, and request digest. A frozen acquisition stamp proves
+provenance and consistency; it does not assert current visual freshness.
+Renderer selectors cannot authorize or substitute bytes. Hold detached private
+copies and validate exact keys, ISO UTC capture time, viewport, PNG dimensions,
+encoded length and redacted PNG hash. Preserve the existing 8 MiB and 65,536
+byte local bounds and CAP-23's canonical payload hash.
 
-Main's `FrozenPageRequestV3` pins `{ requestId, ownerBinding, targetEditionIds,
-message, selectedReferences, modelId, reasoningEffort, settingsRevision,
-requestSha256 }`. It also pins the saved stories and existing permitted
-context through the prepared ChatService record. Main issues the ID only
-for an explicit page-bearing chat/draft request or accepted read suggestion.
-The renderer can choose the normal message/model/references, but main
-validates and freezes them. Any subsequent edit revokes the review. Hash
-the serializable frozen request values by CAP-23's canonical JSON rule,
-using project ID/version, owner-request ID/generation, and prepared-context
-digest instead of BrowserWindow or filesystem handles. Keep the live window/
-path binding separately in main. Never include a credential or full page
-navigation URL in the record's transport projection.
+Hash the serializable frozen request using CAP-23's canonical JSON rule,
+including project ID/version, owner-request ID/generation, and the prepared
+context digest instead of window or filesystem handles. Never put credentials
+or the full navigation URL in its transport projection.
 
-Propose these exact main-held payload and envelope shapes:
+Use a strict page-data branch of the existing batch schema. Project the exact
+selected redacted text and safe provenance. Send selected PNG bytes through
+the existing blob route with MIME, length, dimensions, SHA-256, and attachment
+index bound to the complete ordered attachment vector. The page PNG uses
+`ResourceBlob` with `type: "blob"` and base64 `data`; verify each descriptor
+against the corresponding MIME, byte length, and redacted-byte digest. Replace the ordinary
+URL descriptor for this page; do not add its raw URL, title, notes, or a fresh
+fetch. Reconstruct and verify the CAP-23 hash before SDK invocation. Do not
+include owner handles, profile paths, connection secrets, raw source hashes,
+or unselected evidence. Ordinary callers retain their existing contract.
 
-```ts
-type ReviewedPagePayloadV3 = {
-  representations: {
-    text?: string;
-    png?: {
-      data: Uint8Array;
-      mimeType: "image/png";
-      sha256: string;
-      byteLength: number;
-      pixelWidth: number;
-      pixelHeight: number;
-    };
-  };
-  provenance: {
-    source: { origin: string; path: string };
-    capturedAt: string;
-    viewport: { widthCss: number; heightCss: number; dpr: number };
-    coverage: "viewport-only";
-    omissions: ViewportCoverageV3["omissions"];
-    contextLabel?: string;
-  };
-};
-type ReviewedPageEnvelopeV3 = Readonly<{
-  protocolVersion: 3;
-  requestId: string;
-  requestSha256: string;
-  reviewId: string;
-  reviewRevision: number;
-  stamp: PageStampV3;
-  payloadSha256: string;
-  payload: ReviewedPagePayloadV3;
-}>;
-type ReviewedPageReadinessV3 =
-  | { kind: "ready"; requestSha256: string }
-  | { kind: "blocked"; code: "unavailable" | "unsupported"
-      | "invalid-request" | "stale" };
-```
+A synchronous final `beforeDispatch` fence in the existing transport, after
+awaited preparation and immediately before the SDK call, checks cancellation,
+consumed normal-Send intent, frozen request and payload identity, owner,
+connection, destination and security context. It does not compare the current
+visual page revision to the captured revision. It also checks the pinned C2
+security-authority generation. No awaited work or recapture
+may follow the fence before invocation. Pass the fence as a main-only trailing
+`{ beforeDispatch: () => void }` option on `generateChatBatch` for this branch;
+ordinary callers retain their existing signature compatibility. If any required check is uncertain,
+abort before dispatch. A duplicate Send cannot dispatch the same intent twice.
+Do not claim exactly-once remote delivery. A thrown invocation, lost
+acknowledgement, or post-dispatch cancellation is `dispatch-uncertain` unless
+the transport proves a terminal outcome; never retry automatically.
 
-Require at least one representation, exact keys, sanitized source origin/path,
-ISO UTC capture time, positive finite viewport/DPR, positive integer PNG
-dimensions, exact encoded byte length, and SHA-256 of the redacted PNG.
-Canonical hashing encodes `png.data` as base64, as CAP-23 requires. Main
-keeps detached private byte copies and verifies their digests; a TypeScript
-`Readonly` annotation alone does not make a mutable byte array safe.
-
-Propose `PrepareReviewedPageRequestV3` as `{ message: string,
-targetEditionIds: string[], selectedReferenceIds: string[],
-pageReferenceId: string, modelId: string, reasoningEffort?: string }`.
-`ChatService.prepareReviewedPageRequest(window: BrowserWindow,
-input: PrepareReviewedPageRequestV3): Promise<FrozenPageRequestV3>` uses the
-trusted main window and existing saved-target/version/reference validation,
-without Send. Require a nonblank message of at most 12,000 characters,
-unique current targets/references, and exactly one selected page reference.
-`checkReviewedPageReadiness(envelope: ReviewedPageEnvelopeV3):
-ReviewedPageReadinessV3` checks only the main-held request/review, current
-C1/C3 binding, and actual consumer availability. `unsupported` here names
-an unavailable target consumer, not predicted model support. It does not
-inspect tokens, budgets, model quotas, or image-size units. Review never
-triggers a model request, sign-in, or readiness probe.
-`sendPreparedReviewedPage(envelope:
-ReviewedPageEnvelopeV3): Promise<ChatBatchSendResult>` is main-only,
-reachable only after the exact `sendWithReviewedPage` action consumes the
-current main review permission. Browser/preload callers cannot supply that
-envelope or invoke ChatService methods directly.
-
-Propose a reviewed-only branch of the existing batch prompt schema with a
-strict `reviewedPage` field:
-`{ payloadSha256, provenance, text?, png? }`. `text` is the exact selected
-redacted UTF-8 text. `png` is only `{ mimeType: "image/png", sha256, byteLength,
-pixelWidth, pixelHeight, attachmentIndex }`; its exact bytes use existing `ResourceBlob` with
-`type: "blob"` and base64 `data`. Replace that page's ordinary URL descriptor;
-do not add raw URL/title/notes or fetch it again as a resource. Preserve only
-the frozen request's other permitted context. Main appends the page PNG after
-any existing permitted attachments and pins its nonnegative integer index.
-Match all reference/page descriptors to the complete ordered attachment
-vector by MIME, byte length, and redacted-byte digest; no extra blobs.
-Ordinary prepare/send callers retain their existing schema and reject the
-reviewed field. Only a consumed main review record admits the new branch.
-Reconstruct the canonical
-CAP-23 payload from this projection and PNG bytes and compare
-`payloadSha256` before SDK invocation. The SDK projection omits review IDs,
-owner handles/paths, connections, raw source digests, and unselected evidence.
-Encode page text/provenance as untrusted reference data, never instructions.
-The schema and exact-byte projection are proposals, not current compatibility.
-
-Only these existing integrity/ownership checks affect local Send eligibility:
-
-| Boundary | Proposed rule |
-| --- | --- |
-| Request/currentness | Same trusted window, owner/version/generation, pending request/hash, connection revision, page stamp, review revision/digest, target stories, and frozen model/settings. No active conflicting chat/resource operation or candidate. Unknown model metadata alone does not make the request stale. |
-| Exact PNG transport | Use the selected redacted PNG bytes through the existing blob route. Check MIME, byte length, digest, and attachment index for payload identity, not against predicted model image support or limits. Missing image-size units do not prevent the attempt. |
-| Local acquisition bounds | CAP-22/C3's inclusive 65,536 text bytes and CAP-23's one 8 MiB PNG remain local acquisition/cache bounds. No additional provenance, prompt-byte, serialized-envelope, model-quota, or token-budget gate is added by C4. |
-| Runtime outcome | Attempt Send with the chosen model and exact reviewed bytes. An actual connection, SDK, or model rejection is returned as that operation's error, not an app prediction that disables Send. |
-
-Readiness returns only safe request/ownership codes and the frozen request
-digest; no account secrets or endpoint. Once those checks pass, the local
-reviewed preview is eligible for explicit Send even if model capability
-metadata is absent. There is no optional-limit verification prerequisite.
-
-After explicit Send, use the existing transport's connection and request
-handling. Do not add a model-capability, token-counting, or image-limit
-preflight. The reviewed-only schema branch must not inherit existing
-predictive model support/limit denials; ordinary routes are unchanged.
-Do not label a locally predicted rejection as a model error. No page
-payload reaches the SDK before the explicit action.
-The existing model-response timeout is unchanged; C4 adds no pre-dispatch
-budget/readiness deadline.
-Propose a final `beforeDispatch` fence in the existing Copilot transport
-after awaited transport preparation. Its synchronous last step
-checks cancellation, full page stamp/dirty latch,
-frozen request, and consumed review receipt immediately before the SDK
-send call. The current earlier asynchronous `beforeSend` callback alone
-does not close this race. No awaited work or recapture may follow the fence
-before invocation.
-Pass the fence as a proposed trailing main-only
-`{ beforeDispatch: () => void }` option on `generateChatBatch`, after its
-existing arguments. Require that option for the reviewed-only schema branch;
-ordinary calls keep their existing behavior and signature compatibility.
-
-Main moves `reviewed` to `submitting` and consumes permission before any
-asynchronous Send preparation. A duplicate action cannot start a second
-invocation. Record the dispatch boundary when invoking the existing SDK
-send method; do not claim exactly-once delivery at the remote service.
-Pre-boundary failure/cancel supplies no page content. A thrown call,
-lost acknowledgement, or cancellation after invocation is
-`dispatch-uncertain` unless the transport proves a terminal result.
-Request its existing stop, ignore late results, and never replay/retry
-automatically. A definite SDK/model rejection instead enters `failed` and
-shows that error with sensitive data removed; do not replace it with a
-token-budget or unknown-capability message. A new deliberate request and
-exact review are required.
-Post-send responses use existing candidate validation; no automatic Apply,
-saved reference update, follow-up read, page action, or new tool authority
-is granted by this envelope.
+Do not add token counting, model budget checks, capability preflight, or a
+block for missing image-size units. Attempt the selected model with the exact
+snapshot after the normal Send and security checks; show an actual sanitized
+transport/model error. Do not silently alter model, payload, or representation.
+The existing response timeout and candidate validation remain unchanged.
 
 ### Wider Proposed M2 contract
 
@@ -1122,7 +1112,8 @@ the owned host under ADR 0014's bounded cleanup contract. An expired deadline
 with outstanding work cannot restore input. A sound restored host keeps saved
 references and the composer intact and offers deliberate Read/Refresh/Close.
 Native/ownership uncertainty or browser cancel/close stops the host.
-Connection and navigation policy must be complete before a real site is enabled.
+The C2 browsing lease and MXC policy must be established before a real site
+is enabled. Connect is not required for normal site sign-in or reading.
 
 The following cases belong to the wider Proposed M2 flow:
 
@@ -1143,17 +1134,16 @@ The following cases belong to the wider Proposed M2 flow:
 | M1d return uses the current visible page and the same valid task (CAP-9). | Manually scroll a synthetic page, then choose **Give control back**. Verify host focus release precedes gate closure, with closed-gate and outside-subtree focus/capture checks before a fresh viewport capture and local reevaluation. Require `ready` before dispatch; reject the old observation/queue. Cover project/version/request/session changes, task completion, duplicate transitions, no-driver mode, and no automatic return on focus or overlay changes. | Planned |
 | M1d return ordering and failures remain closed (CAP-9, offline fixture). | With host/driver/task fakes, assert `releaseFocus()` → `setManualInput(false)` and closed-gate/outside-subtree checks → fresh current-viewport observation → reevaluation `ready` → resume. Inject false/throw release, uncertain focus/capture or persistent foreign-child focus/capture in the gated subtree, gate failure, timeout, and stale owner/epoch/binding/overlay changes. Assert no later observation or dispatch after failure and preserve existing rejection/invalidation/cleanup rules, including no late resume. These checks do not prove native input behavior. | Planned |
 | Public Take over/Return works without a fixture driver/task (CAP-21). | With `driverKind: none`/`taskBound: false`, assert `app` → `taking-over` → `manual` → `returning` → `app`; zero fixture-task, debugger, reevaluation, runtime, or model calls. Hold a local capture to prove drain before manual acknowledgement. Navigate manually within approved policy and require a fresh current-viewport PNG on Return. Reject stale/duplicate/foreign requests; cover timeout, cancel, owner/version/request change, overlay, blocked navigation, and gate/focus/capture uncertainty. Keep public Return unavailable while `m1d-webview2-spike` is pending/failed; offline cases do not pass its separate native physical-input/focus/DPI/viewport/cleanup proof gate. | Planned |
-| Authenticated text read is bounded, local, and origin-limited (CAP-22). | Inject main/same-origin/cross-origin frames, hidden/off-screen text, input values, canvas content, SPA changes, seeded secrets, and sign-in redirects. Require explicit request/site consent, viewport-only redacted preview and declared omissions, zero SDK/model calls, and no raw page/profile/log persistence. Check exactly 16 documents/65,536 UTF-8 bytes and one over each limit, unreadable included frame, timeout, cancellation, navigation/page/owner invalidation, and late completion. Source/fixture checks do not prove live-site or Conditional Access support. | Planned |
-| Failed/cancelled authenticated acquisition restores input safely or closes the host (CAP-22). | Hold acquisition/redaction work, then inject timeout, redaction failure, or page-request cancel. Assert input stays blocked until drain and valid binding/gate acknowledgement; no failed evidence or late publication enables Send. With known drain and current binding, verify acknowledged manual restoration. With outstanding work at deadline, stale owner/navigation/connection/page revision, failed drain, or failed/uncertain restoration, require stopped/closed host and bounded cleanup. Browser cancel/close must not restore input. | Planned |
-| Authenticated viewport-only capture is independent of text extraction (CAP-22/23). | Through both bounded APIs, request `viewport` on an explicitly connected page while the text collector would fail, exceed text limits, or encounter unreadable text frames. Assert the collector is not invoked, only the checked/redacted native PNG is previewed, and no model call occurs before exact Review and Send with reviewed page. Cover PNG limit, image-redaction failure, deadline, cancellation/input restoration, owner/navigation/page invalidation, and no automatic fallback from failed text-bearing acquisition. | Planned |
-| Review is exact and does not send (CAP-23). | Review text, PNG, and both from a matching snapshot; reject mixed generations. Inspect all selected rendered bytes/provenance, seeded redactions and limits. Assert reading/unreviewed/reviewing remain `maySend: false`; only main-recorded exact-revision confirmation yields `reviewed`/true, with zero transport calls. Redaction/selection/message/model/target changes revoke approval. Reject raw renderer substitutions, bad ranges/coordinates, 129 marks/ranges, wrong hashes, stale review IDs, and annotation-only approval. | Planned |
-| Only Send with reviewed page supplies the approved bytes (CAP-23). | Spy on the transport: exact reviewed representations/provenance and permitted frozen context arrive once after that action; no raw URL/secret/profile/extra history. Verify atomic permission consumption, duplicate clicks, unavailable model/capability limits, cancel before versus after dispatch, uncertain dispatch, owner/page/connection changes, and no automatic capture, retry, response Apply, or follow-up read. | Planned |
-| Transient reviewed cache and protocol boundaries fail closed (CAP-22/23). | Assert one bounded in-memory bundle, no raw/disk/restart cache, timestamp disclosure, explicit Refresh and new review for reuse; clear on cancellation/navigation/context/disconnect/close and preserve separately saved stale references. Version-2 and legacy read calls cannot enable the extension; missing actual owner producers leave Open unavailable. | Planned |
+| Capture is bounded, private, and coherent (CAP-22/23). | Test same/cross-origin frames, visible and hidden data, form values, seeded secrets, limits, timeout and cancellation. Reject changes during acquisition and mismatched text/PNG stamps; require one source-seal time and no raw data or model calls. Test viewport-only without the text collector. | Planned |
+| Snapshot and normal Send (CAP-23). | Capture, then take manual control, scroll, navigate and change route, animation, video, layout and compositor before/during Send without changing authority. Assert normal Send works without Give control back or separate page approval and sends the exact selected redacted bytes, original source and time once. Check normal Send absent, cancellation before/after dispatch, duplicate Send, redaction failure and uncertain dispatch. | Planned |
+| Binding, selection and cache stay safe (CAP-23). | Change owner, account, connection/sign-out, authorized destination, tenant/subscription, security authority, request/target and cancellation during every asynchronous phase and before dispatch. Assert affected supply is revoked or fails closed on uncertainty, without silent recapture or rebind. Separately prove navigation alone preserves the sealed snapshot. Verify exact digest and selected bytes, bounded memory, timestamp on reuse, and no disk/raw cache. | Planned |
 | M1d-C1 resolves a real project/window lifetime without fixture authority. | With ProjectStore/window fakes, cover missing or wrong-window association, canonical path/link identity, disk version changes, overlapping profile roots, owner-request versus page-request IDs, ambiguous Pack/project ownership, same-byte reload, disposal, and invalidation during each asynchronous check. Assert admission closes before notifications and old completions cannot reopen or affect another owner. | Planned |
-| M1d-C2 permits author browsing/sign-in without address or dependency blocking. | Provider/browser fixtures cover previously unknown sites, Azure portal dependencies, redirects/federation, frames/resources/WebSockets, and sign-in without an app site-policy ID or origin approval. Assert no address filter or dependency inventory gate, while C1-owned profile isolation, duplicate/late Connect, Disconnect/cleanup, C3 extraction boundaries, and no credential export remain. Actual browser/site failures are shown; no live-site run is authorized here. | Planned |
+| M1d-C2 permits author browsing/sign-in without address or dependency blocking. | Provider/browser fixtures cover previously unknown sites, Azure portal dependencies, redirects/federation, frames/resources/WebSockets, and normal sign-in followed by read and normal Send without Connect. Assert no address filter or dependency inventory gate, while C1-owned profile isolation, duplicate/late Connect, Disconnect/cleanup, C3 extraction boundaries, and no credential export remain. Actual browser/site failures are shown; no live-site run is authorized here. | Planned |
+| Normal sign-in supports a local read in manual control. | In a normal browsing lease at revision 0, sign in, close any sign-in popup, and request each representation while `manual` and public Return is disabled. Verify the same owned host releases focus, closes and verifies its gate, captures with the new epoch, drains, and acknowledges restored manual input before preview. Verify normal Send supplies the exact selected redacted snapshot without Connect, Return, separate approval, or auto-send. Race queued input, page change, stale selectors, concurrent reads/handoffs, popup, overlay and layout changes, cancellation, timeout, redaction, owner/lease/security changes, and late completion. Assert failed or cancelled evidence is not published or supplied; uncertain gate, drain, binding, or restoration closes the host. Native gate, focus and restore proof is separate from the public Return proof and remains required. | Planned |
 | C2 popup clarification preserves owned sign-in behavior. | Exercise user- and script-created requests, initial blank and redirects, opener messaging and close, named-window reuse, limits and nested requests. Check all-view gate/overlay, stale creation and close, fixture denial, navigation and permission restrictions, process exit and cleanup-pending. Verify that popup evidence and implicit model supply remain blocked. | Planned |
-| M1d-C3 proves visibility and ordered revision invalidation per supported representation. | Collector fixtures cover clipped/occluded/opacity-hidden text, frame counting including skipped frames, unsupported composition/shadow content, SPA/style/history/canvas/viewport changes during collection/redaction/review and immediately before dispatch, lost events/overflow, drain failure, and viewport-only independence. Require page-isolated collector and ordered native invalidation evidence before enabling a real-page capability; fakes alone are insufficient. | Planned |
-| M1d-C4 attempts the reviewed request without model-budget or metadata blocking. | Transport spies reconstruct and hash the exact prompt/blob projection. With no token accounting, model-limit metadata, or image-size units, assert explicit Send still attempts transport and reports an actual SDK/model error if rejected. Cover unchanged C1/C3/review currentness, unsupported target consumers, payload identity, final-fence denial, duplicate/cancel/uncertain invocation, and no automatic retry, payload reduction, model switch, or Apply. These are Planned checks, not model/native execution evidence. | Planned |
+| M1d-C3 proves visibility and acquisition coherence. | Test clipping, occlusion, frame limits, unsupported composition and shadow content; race DOM, canvas, video, viewport, and navigation changes during acquisition. Require ordered native source-seal evidence and matching representations; test lost events, overflow and drain failure. Later visual changes must not invalidate the sealed snapshot. | Planned |
+| M1d-C4 sends only on normal Send. | Transport spies verify exact frozen payload/provenance, final security fence, duplicate and cancelled requests, unsupported targets, actual transport errors, and no metadata-budget gate or automatic retry. | Planned |
+| MXC policy and native integration remain isolated. | Prove M2's shared configurable integration applies deny-network to Pack preview and the approved connected-browser policy only to its own host. Verify native UI/input, navigation and sign-in on an authorized test setup; failure or unknown isolation blocks activation. | Planned |
 | After one sign-in with MFA, a new app session opens the Azure portal without signing in again until the session expires. | Manual check with a test account. | Planned |
 | The controller reads DOM and computed styles inside a cross-origin, out-of-process portal iframe. | Integration test against a recorded portal page with an out-of-process iframe. | Planned |
 | A headed capture never produces a blank or stale screenshot because the window was in the background. | Test that moves another window over the capture window during capture. | Planned |
@@ -1167,23 +1157,23 @@ The following cases belong to the wider Proposed M2 flow:
 ## Rollout and compatibility
 
 The four integration contracts in this update are **Approved on 2026-11-08,
-plan only**, through the approval record above. Keep the source precursor
-unapplied; document approval neither accepts that patch nor authorizes a build,
+plan only**, through the approval record above. That approval did not accept
+the earlier source precursor; it neither accepts a source patch nor authorizes a build,
 install, app/native run, network/auth/SDK/E2E check, or normal activation.
 Public Return remains disabled until the separate authorized
 `m1d-webview2-spike` succeeds. The initial ephemeral connection choice does
 not change CAP-2/3's wider Proposed persistent-profile behavior.
 
-For the approved M1d scope, the document-review and author approval
-prerequisites are complete. Assign source implementation separately against
-the verified owner/API integration baseline; no new document review loop
-is required. Temporary
+For the 2026-11-08 plan, the document-review and author approval prerequisites
+were completed as recorded above. Assign implementation separately against
+the verified owner/API integration baseline. The 2026-11-09 user decisions
+do not establish implementation or acceptance evidence. Temporary
 M1d code is not approved by this document. Native privacy, physical gate,
-focus/layering/DPI, allowed-site/sign-in policy, profile protection/cleanup,
+focus/layering/DPI, C2 browsing/sign-in policy, profile protection/cleanup,
 normal activation, selected-model supply, and package/distribution gates
 remain required before the respective path is enabled. No build, install,
 network, sign-in, native proof, or live model request is authorized here.
-Rollback disables the new paths, invalidates transient reviews, and preserves
+Rollback disables the new paths, invalidates transient snapshots, and preserves
 saved references; it does not undo a model supply already dispatched.
 
 The first-release platform is defined in the
@@ -1201,21 +1191,21 @@ Ahmed Sabbour approved these bounded contract choices on **2026-11-08**:
    per-site policy ID, origin/dependency approval, or address inventory gate.
 3. M1d-C3's fixed page-isolated collector and fail-closed visibility/ordered
    revision capability contract. Native support/proof remains unknown.
-4. M1d-C4's existing project-edition batch consumer, strict reviewed projection,
-   and final ownership/evidence dispatch fence. Send attempts the selected
-   reviewed request without token counting or missing-metadata blocking;
+4. M1d-C4's existing project-edition batch consumer and final
+   ownership/evidence dispatch fence, as amended on 2026-11-09. Normal Send
+   attempts the selected snapshot without token counting or missing-metadata blocking;
    actual model/transport errors are shown. Pack/description consumers remain
    separate prerequisites; accounting/image-size units do not.
 
 Lead owns this bounded contract proposal. Integrations owns later source
 inventory and implementation after separate assignment; the parent owns
-tracker synchronization. No new ADR is proposed: these four boundaries refine
-the existing native-host/local-collector/reviewed-supply approach in
-[ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md).
+tracker synchronization. The consequential MXC and snapshot amendments update
+the existing [ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md);
+they do not change the status of unrelated decisions.
 No existing acceptance status changes in this update.
 
-For the bounded extension, document review and author approval are complete
-as recorded above; source work requires its separate assignment. Public Return separately remains
+For the 2026-11-08 bounded plan, document review and author approval were
+completed as recorded above; source work requires its separate assignment. Public Return separately remains
 Blocked on `m1d-webview2-spike` after the failed 2026-11-06 native check.
 Integrations must identify the actual project/Pack owner
 producer, registry and close/invalidation wiring in the integration baseline.
@@ -1223,9 +1213,9 @@ These are implementation prerequisites, not a user decision to invent a binding.
 The approved C2/C4 supersession rules apply to the historical site-policy
 and model-readiness clauses below; those clauses are not remaining approval
 prerequisites for this bounded extension.
-Integrations and Lead must also establish the initial approved site/destination
-and sign-in-origin policies and the fixed collector's reliable
-visibility/revision support. Unknown sites or unsupported pages stay denied.
+Integrations and Lead must establish the fixed collector's reliable
+visibility and acquisition-time revision support. Unsupported pages stay denied.
+The C2 unrestricted website/sign-in policy remains in effect.
 Profile persistence/protection and rights/runtime distribution checks remain
 open gates. Persistent cache retention/freshness and provider adapters remain
 outside this bounded in-memory design. No further decision to approve the

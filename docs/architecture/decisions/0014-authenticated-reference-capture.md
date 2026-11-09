@@ -14,9 +14,32 @@ This acceptance does not establish implementation.
 The native input-gate correction below is **Accepted on 2026-11-06** for the
 screenshot-only local fixture only, after explicit author approval. It
 replaces the queued-input rejection clause for that fixture with a physical
-input gate and a fresh local capture. It is not implemented or verified, and it
+input gate and a fresh local capture. At that decision it was not implemented
+or verified, and it
 does not approve input actions, a production driver, live sites, or
 normal-app activation.
+
+**2026-11-09 bounded user decisions.** For M1d, use a fixed timestamped
+snapshot after ordinary live-page changes and navigation, and use the user's normal explicit
+Send for selected page context without a separate page review, redaction
+confirmation, or second Send. Use MXC for the M1d browser through M2's shared,
+configurable integration. These decisions supersede conflicting M1d clauses
+below, not the fixture-only acceptance or the wider flow's Proposed status.
+Implementation of this amendment, native/UI/network/sign-in proof, and
+acceptance remain pending.
+
+**Committed source at `e70efd6`.** Main registers the browser controller and
+IPC, and normal preload exposes its API. The commit includes version-2 fixture
+and version-3 project browser types, a project owner resolver, profile and page
+helpers, local read/review code, and a reviewed-page chat consumer. The
+native host reports C3 revision and text visibility as unsupported; the
+resource authenticated-read route also returns unsupported. The browser read
+path requires a connected session. `playwright-core` 1.64.1 is declared in
+the manifest. This is partial
+implementation, not proof of C3, MXC, native operation, packaging, or the
+snapshot and normal-Send amendment. The committed Connect prerequisite and
+review flow are not the behavior selected for this amendment. Earlier baseline and assignment passages
+below are historical, not descriptions of the current commit.
 
 ## Context
 
@@ -41,9 +64,10 @@ way.
 
 An authenticated reference must capture only what the author can see and
 select. It must not capture cookies, tokens, browser storage, or hidden page
-state. The author must review and redact the capture before any model request.
-The result must keep evidence links and distinguish observed content from
-inference.
+state. Redact locally before any model request. The author can inspect and
+remove or edit selected redacted content; normal explicit Send authorizes its
+supply. The result must keep evidence links and distinguish observed content
+from inference.
 
 Decision drivers:
 
@@ -139,6 +163,64 @@ remains a possible complement for structured provider data. Neither fallback
 is part of this assignment. Keep the existing ADR 0005 Edge/Playwright proposal
 for M2 capture unchanged.
 
+### M1d amendment: MXC and fixed snapshot — user selected 2026-11-09
+
+The existing native WebView2 host remains the historical accepted fixture
+boundary. For the M1d author browser, the user selected MXC through a shared,
+configurable integration owned by M2. Integrations owns the browser consumer;
+it must not duplicate M2's implementation. This is a consequential isolation
+choice, not evidence that MXC can host or control the native child. Keep the
+fixture behavior and its acceptance status unchanged.
+
+The alternatives are retaining only the existing host boundary, or creating a
+separate M1d isolation implementation. The user selected reuse with explicit
+workload policies instead. This reduces duplicate integration work, but adds a
+shared dependency and requires proof of isolation and lifecycle behavior. Pack
+preview retains deny-network; the author browser requires the C2 connected
+website/sign-in policy. Apply and verify each policy independently. Never
+inherit the browser policy for Pack preview, silently relax either policy, or
+fall back to an uncontained browser. Unknown capability or failed policy
+verification blocks the affected path.
+
+The selected source snapshot is sealed at the end of one coherent acquisition,
+with its original UTC capture time and binding. Redaction uses those fixed
+bytes. Ordinary subsequent page animation, video, layout or compositor changes
+or navigation and route changes do not by themselves invalidate it or make
+it current. Keep the original source and time. A real owner, account,
+connection, authorized model destination or security-authority change can
+revoke it; cancellation and request changes invalidate affected pending work.
+Do not infer such a change from the live URL or navigation alone. The author
+may use normal Send for an eligible sealed snapshot while in manual control,
+without Give control back. The normal explicit Send supplies only the selected
+redacted snapshot and frozen request. No separate page-specific approval is required.
+The canonical details and Planned validation are in
+[CAP-22/23 and C3/C4](../../specs/live-capture-browser.md#cap-23-select-a-fixed-snapshot-and-send-the-request).
+
+The author can also request a local read while the normal browsing lease is
+in acknowledged manual control after site sign-in. Connect and Give control
+back are not prerequisites, even while public Return is unavailable. The
+explicit read temporarily releases focus and closes and verifies the owned
+native input gate, captures and redacts locally, drains issued work, then
+revalidates the binding and restores manual input before publishing a preview.
+It is not a handoff or a model Send. Popup, overlay, cancellation, timeout,
+stale ownership, and uncertain gate or drain follow CAP-22's bounded
+fail-closed rules. The gate does not purge already queued input; C3 must prove
+coherence during acquisition. A normal browsing lease uses revision 0; a
+separate main-owned security-authority generation fences sign-out and other
+real authority changes. Ordinary navigation alone does not revoke a sealed
+snapshot.
+
+The manual-read gate and restoration need their own native proof before
+activation. This proof is not the separate public Return proof and does not
+release or bypass it. The selected path is a proposal, not proof that the
+native host or MXC supports it.
+
+M2 and Integrations must establish the actual integration interface, native
+window and input handling, enforced per-workload network policies, profile
+lifetime, teardown, and real sign-in behavior. None is claimed to work here.
+Native/UI/network/sign-in proof and release gates remain pending; no browser
+redesign or UI authority is selected.
+
 ### Evidence and limits
 
 **Recovered spike evidence (2026-11-05).** The Integrations final response
@@ -176,17 +258,23 @@ the private-site probe.
 
 ### First implementation slice and boundary
 
+**Historical first-slice baseline and assignment.** The following contract
+records the original fixture-only scope. Its source and activation claims
+describe that earlier slice, not the committed `e70efd6` source described above.
+The fixture's security boundaries still apply to fixture operations.
+
 Implement one embedded fixture browser with local viewport capture. Keep it
 outside the normal app startup and canvas registry until the sequential
 renderer hookup and native acceptance below. This is the first browser
 component, not completion of `PIPE-RESOURCE-15`.
 
 The following version-1 contract was chosen for the first implementation.
-The shared API, main controller/IPC, and unexposed preload factory now exist in
+The shared API, main controller/IPC, and unexposed preload factory then existed in
 `src\shared\reference-browser.ts`, `src\main\reference-browser.ts`,
 `src\main\reference-browser-ipc.ts`, and `src\preload\reference-browser.ts`.
-Main startup does not register the component, and normal preload does not
-expose it. This source baseline does not establish full product acceptance.
+At that time main startup did not register the component, and normal preload
+did not expose it. This historical source baseline did not establish full
+product acceptance.
 
 | Boundary | Producer, consumer, and allowed data |
 | --- | --- |
@@ -274,12 +362,12 @@ ordering, and failure rules are
 This amendment accepts only the smallest local fixture route to prove that contract.
 It does not amend the accepted native-host decision or ADR 0005.
 
-**Source-verified baseline for the initial amendment.** The shared API has fixture `open`, `layout`,
+**Historical source-verified baseline for the initial amendment.** The shared API then had fixture `open`, `layout`,
 `focus`, `captureLocal`, `cancel`, `close`, `state`, and `onTabOut`. It has no
 agent driver, task/session control state, input gate, or handoff operations.
 The main controller's `hideForOverlay(window, browserId)` returns true only
 when both native hide and focus release succeed, but IPC/preload omit it.
-Current `layout` can show the child again; hide alone is not an overlay latch.
+At that time `layout` could show the child again; hide alone was not an overlay latch.
 The app's declared canvas types are only `project`, `references`, and
 `edition`. Do not label the existing fixture host as agent-controlled.
 
@@ -399,9 +487,10 @@ isolated user-data folder, and `chromium.connectOverCDP`. Playwright Electron
 automation does not control this native WebView2 child. At the dependency
 check for this delta, neither manifest nor lock declared Playwright, and
 workspace resolution failed for `playwright`, `playwright-core`, and
-`@playwright/test`. The approved pinned devDependency is still to be selected;
-this delta claims no implementation evidence and approves no managed-browser
-download.
+`@playwright/test`. That check and the unselected dependency reservation were
+historical. The committed `e70efd6` manifest declares `playwright-core`
+1.64.1; this alone proves neither fixture operation nor packaging and approves
+no managed-browser download.
 
 This is a narrow exception to the original no-CDP fixture policy, **only for
 the dedicated harness/main observation driver**. It is not a generic native
@@ -484,7 +573,7 @@ screenshots are captured natively. The inspection did not recover its native
 input calls. It does not establish whether that app gates user input. Demo
 Creator does not copy that design.
 
-The current add-on's `InputGateTreeUsesCurrentThread` requires every descendant
+At the correction's source inspection, the add-on's `InputGateTreeUsesCurrentThread` required every descendant
 to share the app thread/process. `WH_GETMESSAGE` is installed on that one
 thread. `VerifyQueuedInputGate` posts to the app-owned host, not a WebView2
 child. Those checks cannot establish coverage of the browser's queues.
@@ -571,9 +660,8 @@ after takeover. Experience's consumer contract is unchanged.
 A driver that can click, type, scroll, or navigate is outside this amendment.
 It needs a separate review, including how it validates its target at the time
 of each action. This amendment does not select that design.
-Source implementation waits for parent review of this amendment and a
-separate Integrations assignment. A native proof run needs separate
-authorization.
+At the time, source implementation waited for parent review and a separate
+Integrations assignment. A native proof run still needs separate authorization.
 
 | Correction proof | Required evidence | State |
 | --- | --- | --- |
@@ -590,18 +678,21 @@ permission expansion is approved.
 
 ### Gates outside this decision
 
-- **Before real-site connection:** complete navigation and redirect policy for
-  approved HTTPS sites and their explicit sign-in routes, per-site
-  Connect/Disconnect, isolated-profile protection and cleanup review, and the
-  native focus/layering/DPI cases above. Do not enable a login host, persist a
-  signed-in profile, or navigate to a private site merely because this slice
-  passed. The author performs any later sign-in. Cross-tenant Conditional
-  Access support is not established by the recovered report.
+- **Before real-site use:** apply the approved C2 browsing and sign-in policy,
+  isolated-profile protection and cleanup review, and the native
+  focus/layering/DPI cases above. C2 permits normal site sign-in and reading
+  without Connect; CAP-22 permits the local read in manual control without
+  Return. Prove its native gate, focus, drain and restoration checks separately
+  from the blocked public Return gate. Connect is only for app-owned sign-in
+  support when needed.
+  Do not persist a signed-in profile or enable a private-site path merely
+  because the fixture slice passed. The author performs sign-in. Cross-tenant
+  Conditional Access support is not established by the recovered report.
 - **Before page-content Send:** implement and verify the existing
   `PIPE-RESOURCE-15` request-bound capture, bounded readiness, same-origin
-  extraction, local redaction, exact-evidence review, cancellation, staleness,
-  and explicit **Send with reviewed page** gate. The host alone supplies none
-  of these approvals. Keep unimplemented page supply blocked.
+  extraction, local redaction, snapshot integrity, cancellation, binding
+  invalidation, and normal explicit Send. The host alone supplies none
+  of these guarantees. Keep unimplemented page supply blocked.
 - **Before distribution:** prove Windows native build and CI, supported
   architecture binaries and loader/`asarUnpack` layout, packaged app startup
   with and without the runtime, runtime availability/update behavior, and
@@ -623,7 +714,9 @@ synchronize that wording and the roadmap without changing acceptance states.
 ### Full reference capture flow — Proposed
 
 The following end-to-end requirements remain Proposed beyond the accepted
-host slice:
+host slice. For bounded M1d, C2 supersedes the older approved-site and
+per-site permission wording here; CAP-22/23 supersede conflicting capture and
+Send wording. The wider flow is not thereby approved.
 
 - Open only an author-supplied HTTPS URL on an approved site. Use an isolated
   app-owned user-data folder for each connected provider or site. Do not use
@@ -652,25 +745,25 @@ host slice:
   DOM or text.
 - Redact locally before any model request. Detect and mask values such as
   subscription IDs, keys, secrets in connection strings, and email
-  addresses. The author must review the capture and may add image marks,
-  including opaque redaction. A detector cannot prove that all secrets were
-  found. If the author cannot confirm the redaction, block the model request.
-- Send only the selected, reviewed screenshots and visible text or
-  accessibility data, with sensitive values removed, to the selected model
-  after the author confirms **Send with reviewed page**. Never send cookies,
-  tokens, browser storage, unreviewed capture, or raw tenant and subscription
-  IDs. Keep the signed-in page, unredacted working capture, and browser
-  profile on the device. Retain only the reviewed evidence and the
-  author-approved summary in the project.
+  addresses. Show the selected redacted content and allow the author to remove
+  it or add opaque image marks. A detector cannot prove that all secrets were
+  found; redaction failure blocks model supply.
+- Send only selected, locally redacted screenshots and visible text or
+  accessibility data with the author's normal explicit request Send. Never
+  send cookies, tokens, browser storage, raw captures, or raw tenant and
+  subscription IDs. Keep the signed-in page, unredacted working capture, and
+  browser profile on the device. Project retention and summary approval remain
+  separate from model submission.
 - Produce a structured page summary with the page type, key UI regions,
   visible controls and data, author-approved navigation path, tenant context
   label, and links to the screenshot or text evidence. Mark each claim as
   observed or inferred, as in video evidence. Do not claim hidden state or
   actions that the capture does not show.
 - Show the capture time and a content hash. A tenant, subscription, page, or
-  source change makes the summary stale. Refresh and re-analyze only after an
-  explicit author action; preserve the prior approved result until the author
-  applies its replacement.
+  source change can make a saved summary stale. This does not invalidate a
+  sealed M1d snapshot for ordinary subsequent visual changes. Refresh and
+  re-analyze only after an explicit author action; preserve the prior approved
+  result until the author applies its replacement.
 
 Use two stages for links. When the author adds a URL, fetch only anonymous
 metadata: kind, title, site, thumbnail, and allowlisted oEmbed fields such as
@@ -684,10 +777,9 @@ includes its URL reference in a chat or draft request, or explicitly accepts
 a model suggestion to read it. Capture before the model call. Show a
 request-scoped chat activity such as
 **Reading Azure portal page…** and allow **Cancel**. After local redaction,
-show the exact evidence and require the author's **Send with reviewed page**
-confirmation. Do not call the model if the author cancels or does not
-confirm. Cache only reviewed, redacted evidence with a timestamp and source
-hash. Show the timestamp when it is reused and offer explicit **Refresh**.
+show the selected redacted evidence and use the author's normal explicit Send.
+Do not call the model on capture or if the author cancels before dispatch.
+Cache only redacted evidence with a timestamp and source hash. Show the timestamp when it is reused and offer explicit **Refresh**.
 The cache freshness period remains open. A model suggestion cannot start a
 capture or follow-up request on its own.
 
@@ -708,7 +800,7 @@ cookies or tokens to a model.
 
 The [Resources specification](../../specs/demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed)
 owns the exact capture UI, data schema, per-site consent, failure behavior,
-redaction review, and acceptance criteria. The roadmap proposes a separate
+redaction controls, and acceptance criteria. The roadmap proposes a separate
 M1d authenticated-reference milestone after the C5 public-reference work and
 before M2. It shares safe page-readiness and redaction requirements with
 future M2 capture but does not replace ADR 0005.
