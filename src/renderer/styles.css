@@ -1137,6 +1137,39 @@ summary:focus-visible {
 .chat-diff-entry {
   padding: var(--size100) 0;
   border-top: 1px solid var(--colorNeutralStroke2);
+  scroll-margin-block: var(--size160);
+}
+
+.chat-diff-entry:focus-visible {
+  outline: 2px solid var(--colorBrandStroke1);
+  outline-offset: 2px;
+}
+
+.chat-diff-entry[data-review-current="true"] {
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground2);
+  padding-inline: var(--size100);
+}
+
+.chat-editor-added-cue {
+  margin-block: var(--size100);
+  border: 1px solid var(--colorBrandStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorBrandBackground2);
+  padding-inline: var(--size100);
+}
+
+.chat-editor-added-action {
+  margin-inline-start: var(--size200);
+  border-radius: var(--borderRadiusSmall);
+  background: var(--colorNeutralBackground2);
+  padding-inline: var(--size100);
+}
+
+.chat-diff-field {
+  display: grid;
+  gap: var(--size40);
+  margin-top: var(--size60);
 }
 
 .chat-diff-heading {

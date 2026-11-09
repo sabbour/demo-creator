@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { A2UIChatAction, A2UIChatSurface } from "./a2ui.js";
 import type { DemoProject, Story } from "./model.js";
-import { normalizeGeneratedStory, storySchema, validateStory } from "./validation.js";
+import { normalizeGeneratedStory, validateStory } from "./validation.js";
 
 export const chatRoles = ["user", "assistant"] as const;
 export const chatOutcomes = [
@@ -420,11 +420,15 @@ export function defaultChatUiState(projectId: string, projectVersion: string, in
 }
 
 export function buildStoryDiff(before: Story, after: Story): StoryDiffEntry[] {
-  const validBefore = storySchema.parse(before);
-  const validAfter = storySchema.parse(after);
+  const validBefore = validateStory(before);
+  const validAfter = validateStory(after);
   const changes: StoryDiffEntry[] = [];
   const beforeCues = new Map(validBefore.cues.map((cue, index) => [cue.id, { cue, index }]));
   const afterCues = new Map(validAfter.cues.map((cue, index) => [cue.id, { cue, index }]));
+  const actionChanges = diffActions(validBefore, validAfter);
+  const appendActionChanges = (cueId: string): void => {
+    changes.push(...(actionChanges.get(cueId) ?? []));
+  };
   const orderedCueIds = [
     ...validBefore.cues.map((cue) => cue.id),
     ...validAfter.cues.map((cue) => cue.id).filter((id) => !beforeCues.has(id))
@@ -444,6 +448,7 @@ export function buildStoryDiff(before: Story, after: Story): StoryDiffEntry[] {
         before: "",
         after: describeCue(next.cue)
       });
+      appendActionChanges(cueId);
       continue;
     }
     if (previous && !next) {
@@ -456,6 +461,7 @@ export function buildStoryDiff(before: Story, after: Story): StoryDiffEntry[] {
         before: describeCue(previous.cue),
         after: ""
       });
+      appendActionChanges(cueId);
       continue;
     }
     if (!previous || !next) {
@@ -496,46 +502,61 @@ export function buildStoryDiff(before: Story, after: Story): StoryDiffEntry[] {
         after: nextComponent === "null" ? "None" : nextComponent
       });
     }
-    diffActions(cueId, previous.cue.actions, next.cue.actions, changes);
+    appendActionChanges(cueId);
   }
   return changes;
 }
 
 function diffActions(
-  cueId: string,
-  before: Story["cues"][number]["actions"],
-  after: Story["cues"][number]["actions"],
-  changes: StoryDiffEntry[]
-): void {
-  const oldActions = new Map(before.map((action, index) => [action.id, { action, index }]));
-  const newActions = new Map(after.map((action, index) => [action.id, { action, index }]));
+  before: Story,
+  after: Story
+): Map<string, StoryDiffEntry[]> {
+  const oldActions = new Map<string, { action: Story["cues"][number]["actions"][number]; cueId: string; index: number }>();
+  const newActions = new Map<string, { action: Story["cues"][number]["actions"][number]; cueId: string; index: number }>();
+  const beforeCueIds = new Set(before.cues.map((cue) => cue.id));
+  const afterCueIds = new Set(after.cues.map((cue) => cue.id));
+  for (const cue of before.cues) {
+    cue.actions.forEach((action, index) => oldActions.set(action.id, { action, cueId: cue.id, index }));
+  }
+  for (const cue of after.cues) {
+    cue.actions.forEach((action, index) => newActions.set(action.id, { action, cueId: cue.id, index }));
+  }
+  const changes = new Map<string, StoryDiffEntry[]>();
+  const addChange = (change: StoryDiffEntry): void => {
+    const cueChanges = changes.get(change.cueId) ?? [];
+    cueChanges.push(change);
+    changes.set(change.cueId, cueChanges);
+  };
   const orderedIds = [
-    ...before.map((action) => action.id),
-    ...after.map((action) => action.id).filter((id) => !oldActions.has(id))
+    ...before.cues.flatMap((cue) => cue.actions.map((action) => action.id)),
+    ...after.cues.flatMap((cue) => cue.actions.map((action) => action.id)).filter((id) => !oldActions.has(id))
   ];
   for (const actionId of orderedIds) {
     const previous = oldActions.get(actionId);
     const next = newActions.get(actionId);
+    const cueId = previous?.cueId ?? next!.cueId;
     const label = `Action ${actionId} in cue ${cueId}`;
     if (!previous && next) {
-      changes.push({
+      if (!beforeCueIds.has(next.cueId)) continue;
+      addChange({
         id: `action:${actionId}:added`,
         kind: "added",
         subject: "action",
-        cueId,
+        cueId: next.cueId,
         actionId,
-        label,
+        label: `Action ${actionId} in cue ${next.cueId}`,
         before: "",
         after: describeAction(next.action)
       });
       continue;
     }
     if (previous && !next) {
-      changes.push({
+      if (!afterCueIds.has(previous.cueId)) continue;
+      addChange({
         id: `action:${actionId}:removed`,
         kind: "removed",
         subject: "action",
-        cueId,
+        cueId: previous.cueId,
         actionId,
         label,
         before: describeAction(previous.action),
@@ -546,22 +567,27 @@ function diffActions(
     if (!previous || !next) {
       continue;
     }
-    if (previous.index !== next.index) {
-      changes.push({
+    if (previous.cueId !== next.cueId || previous.index !== next.index) {
+      const movedAcrossCues = previous.cueId !== next.cueId;
+      addChange({
         id: `action:${actionId}:order`,
         kind: "moved",
         subject: "action",
-        cueId,
+        cueId: previous.cueId,
         actionId,
-        label: `${label} order`,
-        before: String(previous.index + 1),
-        after: String(next.index + 1)
+        label: `${label} ${movedAcrossCues ? "location" : "order"}`,
+        before: movedAcrossCues
+          ? `Cue ${previous.cueId}, action position ${previous.index + 1}`
+          : String(previous.index + 1),
+        after: movedAcrossCues
+          ? `Cue ${next.cueId}, action position ${next.index + 1}`
+          : String(next.index + 1)
       });
     }
     const oldAction = previous.action;
     const newAction = next.action;
     if (oldAction.kind !== newAction.kind) {
-      changes.push({
+      addChange({
         id: `action:${actionId}:kind`,
         kind: "changed",
         subject: "action",
@@ -573,7 +599,7 @@ function diffActions(
       });
     }
     if (oldAction.summary !== newAction.summary) {
-      changes.push({
+      addChange({
         id: `action:${actionId}:summary`,
         kind: "changed",
         subject: "action",
@@ -585,7 +611,7 @@ function diffActions(
       });
     }
     if (oldAction.target !== newAction.target) {
-      changes.push({
+      addChange({
         id: `action:${actionId}:target`,
         kind: "changed",
         subject: "action",
@@ -597,6 +623,7 @@ function diffActions(
       });
     }
   }
+  return changes;
 }
 
 function describeCue(cue: Story["cues"][number]): string {

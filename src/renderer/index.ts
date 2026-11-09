@@ -1226,7 +1226,7 @@ function run(action: () => void | Promise<void>): void {
       updateHeader();
     }
     setNotice(text, true);
-  });
+  }).finally(refreshEditorProposalDisplay);
 }
 
 function button(
@@ -1385,6 +1385,7 @@ function changed(edition?: Edition, resetReview = false): void {
   updateHeader();
   updateReviewBadge(resetReview);
   renderChatPanel();
+  refreshEditorProposalDisplay();
 }
 
 function updateReviewBadge(updateMenu = false): void {
@@ -1513,6 +1514,7 @@ function saveProject(): Promise<void> {
 }
 
 function receiveAutosaveState(state: AutosaveState): void {
+  const wasDirty = isDirty();
   projectAutosaveState = state;
   if (state.version) version = state.version;
   if (project && state.status === "saved" && !state.pending && autosaveQueued === 0 &&
@@ -1521,6 +1523,12 @@ function receiveAutosaveState(state: AutosaveState): void {
     savedFingerprint = lastQueuedFingerprint;
   }
   updateHeader();
+  refreshEditorProposalDisplay();
+  if (wasDirty && !isDirty()) {
+    const uiState = captureChatActionUiState();
+    renderChatPanel();
+    restoreChatActionUiState(uiState);
+  }
 }
 
 function queueProjectEdit(): void {
@@ -3296,15 +3304,69 @@ function renderChatHistory(): void {
     if (entry.text.endsWith(disclosure)) body.append(textElement("p", "Sent: project description only", "chat-card-context"));
     if (entry.outcome === "candidate" && chatCandidate &&
         entry.id === chatState?.messages.filter(message => message.outcome === "candidate").slice(-1)[0]?.id) {
-      const editionId = chatCandidate.editionId;
+      const candidate = chatCandidate;
+      const candidateId = candidate.candidateId;
+      const candidateProjectId = candidate.projectId;
+      const candidateVersion = candidate.projectVersion;
+      const editionId = candidate.editionId;
       body.classList.add("chat-proposal-summary");
-      body.prepend(textElement("p", `${chatCandidate.story.cues.length} cues · ${chatCandidate.diff.length} changes · ${project?.editions.find(edition => edition.id === editionId)?.name ?? "Edition"}`, "chat-card-context"));
+      body.prepend(textElement("p", `${candidate.story.cues.length} cues · ${candidate.diff.length} changes · ${project?.editions.find(edition => edition.id === editionId)?.name ?? "Edition"}`, "chat-card-context"));
+      const reviewDisabled = candidateProjectId !== project?.id ||
+        candidateVersion !== version ||
+        isDirty() ||
+        projectConflict ||
+        isWorkspaceBusy();
       const reviewChanges = button("Review changes", () => {
+        if (chatCandidate !== candidate ||
+            candidate.candidateId !== candidateId ||
+            candidate.projectId !== candidateProjectId ||
+            candidate.projectVersion !== candidateVersion ||
+            candidateProjectId !== project?.id ||
+            candidateVersion !== version ||
+            isDirty() ||
+            projectConflict ||
+            isWorkspaceBusy()) {
+          setNotice("This proposal is out of date or the project has unsaved changes. Save the project if needed, then refresh or discard the proposal in Chat before review.", true);
+          return;
+        }
+        const cursorOwner = candidate as ChatCandidate & {
+          rendererReviewCursor?: {
+            candidateId: string;
+            projectId: string;
+            editionId: string;
+            projectVersion: string;
+            changeId: string;
+          };
+        };
+        if (candidate.diff[0]) {
+          cursorOwner.rendererReviewCursor = {
+            candidateId,
+            projectId: candidateProjectId,
+            editionId,
+            projectVersion: candidateVersion,
+            changeId: candidate.diff[0].id
+          };
+        }
+        editionCanvasPanes.set(editionId, "editor");
         openCanvas("edition", editionId, undefined, undefined, "chat-review-changes");
-        selectEditionCanvasPane(editionId, "changes");
+      }, {
+        disabled: reviewDisabled
       });
       reviewChanges.id = "chat-review-changes";
       body.append(reviewChanges);
+      if (candidateProjectId === project?.id &&
+          (candidateVersion !== version || isDirty() || projectConflict)) {
+        body.append(button("Refresh comparison", () => refreshChatProposal(), {
+          disabled: isDirty() || projectConflict || isWorkspaceBusy()
+        }));
+      }
+      if (reviewDisabled) {
+        body.append(textElement(
+          "p",
+          "This proposal is out of date or the project has unsaved changes. Save the project if needed, then refresh or discard the proposal before review.",
+          "chat-card-context chat-proposal-stale"
+        ));
+      }
       if (chatCandidate.a2uiSurface) {
         try { body.append(renderA2UIChatSurface(chatCandidate.a2uiSurface)); }
         catch { body.append(textElement("p", "Interactive content is unavailable.", "chat-card-context")); }
@@ -3574,6 +3636,8 @@ function renderChatLiveCard(): void {
   chatLiveCard.hidden = false;
   if (chatBatchCandidate) {
     const candidate = chatBatchCandidate;
+    const batchIsStale = candidate.projectId === project?.id &&
+      (candidate.projectVersion !== version || isDirty() || projectConflict);
     const changedEditions = candidate.editions.filter((edition) => edition.diff.length > 0);
     chatLiveCard.append(
       textElement(
@@ -3586,6 +3650,13 @@ function renderChatLiveCard(): void {
         "chat-card-context"
       )
     );
+    if (batchIsStale) {
+      chatLiveCard.append(textElement(
+        "p",
+        "This batch is out of date or the project has unsaved changes. Save the project if needed, then refresh or discard the batch before review.",
+        "chat-card-context chat-proposal-stale"
+      ));
+    }
     if (!changedEditions.length) {
       chatLiveCard.append(textElement("p", "The batch does not change any stories.", "empty-inline"));
     }
@@ -3601,20 +3672,26 @@ function renderChatLiveCard(): void {
           "chat-card-context"
         ),
         button(`Review ${editionName} changes`, () => openBatchEditionReview(edition.editionId), {
-          className: "text-button"
+          className: "text-button",
+          disabled: batchIsStale || isWorkspaceBusy()
         })
       );
       chatLiveCard.append(item);
     }
     const actions = document.createElement("div");
     actions.className = "chat-card-actions";
+    if (batchIsStale) {
+      actions.append(button("Refresh comparison", () => refreshChatProposal(true), {
+        disabled: isDirty() || projectConflict || isWorkspaceBusy()
+      }));
+    }
     actions.append(button("Discard batch", discardChatBatchCandidate, {
       className: "button button-quiet",
       disabled: chatBusy
     }));
     actions.append(button("Apply changes", applyChatBatchProposal, {
       className: "button button-primary",
-      disabled: isDirty() || projectConflict || chatBusy || !changedEditions.length
+      disabled: batchIsStale || isDirty() || projectConflict || chatBusy || !changedEditions.length
     }));
     chatLiveCard.append(actions);
     return;
@@ -3736,6 +3813,74 @@ function renderA2UIChatSurface(surface: NonNullable<ChatCandidate["a2uiSurface"]
   return host;
 }
 
+function refreshEditorProposalDisplay(): void {
+  const proposal = chatCandidate;
+  const batchProposal = chatBatchCandidate;
+  const stale = Boolean(
+    (proposal &&
+      (proposal.projectId !== project?.id ||
+        proposal.projectVersion !== version ||
+        isDirty() ||
+        projectConflict)) ||
+    (batchProposal &&
+      (batchProposal.projectId !== project?.id ||
+        batchProposal.projectVersion !== version ||
+        isDirty() ||
+        projectConflict))
+  );
+  const staleMessage =
+    "This proposal is out of date or the project has unsaved changes. Save the project if needed, then refresh or discard the proposal in Chat before review.";
+  if (!stale) {
+    return;
+  }
+  for (const addition of Array.from(content.querySelectorAll<HTMLElement>(".chat-editor-addition"))) {
+    addition.remove();
+  }
+  const editorReview = content.querySelector<HTMLElement>(".edition-chat-diff");
+  if (editorReview) {
+    editorReview.replaceChildren(textElement("p", staleMessage, "section-description"));
+  }
+  const currentEditionId = view.kind === "edition" ? view.id : null;
+  const currentEditionHasProposal = currentEditionId !== null && (
+    Boolean(proposal && proposal.projectId === project?.id && proposal.editionId === currentEditionId) ||
+    Boolean(batchProposal && batchProposal.projectId === project?.id &&
+      batchProposal.editions.some((item) => item.editionId === currentEditionId))
+  );
+  const changesReview = currentEditionHasProposal
+    ? content.querySelector<HTMLElement>(".changes-review")
+    : null;
+  if (changesReview) {
+    changesReview.replaceChildren(textElement("p", staleMessage, "section-description"));
+  }
+  for (const entry of Array.from(content.querySelectorAll<HTMLElement>(".chat-diff-entry[data-candidate-id]"))) {
+    entry.tabIndex = -1;
+    entry.setAttribute("aria-disabled", "true");
+    for (const action of Array.from(entry.querySelectorAll<HTMLButtonElement>("button"))) {
+      action.disabled = true;
+    }
+  }
+  for (const control of Array.from(content.querySelectorAll<HTMLButtonElement>(
+    "#edition-chat-diff-previous, #edition-chat-diff-next, #chat-apply-candidate"
+  ))) {
+    control.disabled = true;
+  }
+  const historyReview = chatHistory.querySelector<HTMLButtonElement>("#chat-review-changes");
+  if (historyReview) {
+    historyReview.disabled = true;
+    historyReview.title = staleMessage;
+    const body = historyReview.parentElement;
+    if (body && !body.querySelector(".chat-proposal-stale")) {
+      body.append(textElement("p", staleMessage, "chat-card-context chat-proposal-stale"));
+    }
+  }
+  for (const review of Array.from(chatLiveCard.querySelectorAll<HTMLButtonElement>(".chat-batch-edition button"))) {
+    review.disabled = true;
+  }
+  for (const action of Array.from(chatHistory.querySelectorAll<HTMLButtonElement>(".a2ui-surface button"))) {
+    action.disabled = true;
+  }
+}
+
 function isA2UIChatSurfaceCurrent(
   surface: NonNullable<ChatCandidate["a2uiSurface"]>
 ): boolean {
@@ -3803,7 +3948,46 @@ function renderDiffEntry(
 ): HTMLElement {
   const article = document.createElement("article");
   article.className = `chat-diff-entry chat-diff-${change.kind}`;
+  article.id = `chat-change-${editionId}-${encodeURIComponent(change.id)}`;
+  article.tabIndex = 0;
   article.dataset.changeId = change.id;
+  article.dataset.editionId = editionId;
+  const edition = project?.editions.find((item) => item.id === editionId);
+  const currentCandidate = chatCandidate && chatCandidate.projectId === project?.id &&
+    chatCandidate.editionId === editionId
+    ? chatCandidate
+    : null;
+  const batchCandidate = chatBatchCandidate && chatBatchCandidate.projectId === project?.id
+    ? chatBatchCandidate.editions.find((item) => item.editionId === editionId) ?? null
+    : null;
+  const candidateBinding = currentCandidate
+    ? currentCandidate
+    : batchCandidate && chatBatchCandidate
+      ? chatBatchCandidate
+      : null;
+  const renderedBinding = candidateBinding ? {
+    candidateId: candidateBinding.candidateId,
+    projectId: candidateBinding.projectId,
+    projectVersion: candidateBinding.projectVersion,
+    editionId
+  } : null;
+  const isAppliedChange = !candidateBinding &&
+    chatAppliedChange &&
+    chatAppliedChange.projectId === project?.id &&
+    chatAppliedChange.editionId === editionId;
+  const sourceIsCurrent = !candidateBinding ||
+    (candidateBinding.projectId === project?.id &&
+      candidateBinding.projectVersion === version &&
+      !isDirty() &&
+      !projectConflict);
+  if (candidateBinding) {
+    article.dataset.candidateId = candidateBinding.candidateId;
+    article.dataset.projectId = candidateBinding.projectId;
+    article.dataset.sourceRevision = candidateBinding.projectVersion;
+  }
+  const beforeStory = candidateBinding ? edition?.story : undefined;
+  const afterStory = currentCandidate?.story ?? batchCandidate?.story ??
+    (isAppliedChange ? edition?.story : undefined);
   const label = document.createElement("div");
   label.className = "chat-diff-heading";
   const kindLabels = {
@@ -3820,68 +4004,423 @@ function renderDiffEntry(
   } as const;
   const kind = textElement("span", kindLabels[change.kind], `chat-diff-kind chat-diff-kind-${change.kind}`);
   kind.prepend(fluentIcon(kindIcons[change.kind]));
+  const changeLabel = change.id.endsWith(":component")
+    ? "Component reference changed (value hidden)"
+    : change.label;
   label.append(
-    textElement("strong", change.id.endsWith(":component") ? "Hidden data changed" : change.label),
+    textElement("strong", changeLabel),
     kind
   );
   article.append(label);
-  const values = document.createElement("div");
-  values.className = "chat-diff-values";
-  for (const [side, value] of [
-    ["before", change.before],
-    ["after", change.after]
-  ] as const) {
-    const absent = (change.kind === "added" && side === "before") ||
-      (change.kind === "removed" && side === "after");
+  const describeSide = (
+    story: Edition["story"] | undefined,
+    side: "before" | "after"
+  ): Array<[string, string]> => {
+    if (!story) {
+      const absent = (change.kind === "added" && side === "before") ||
+        (change.kind === "removed" && side === "after");
+      if (absent) {
+        return [["Value", "Not present"]];
+      }
+      const value = side === "before" ? change.before : change.after;
+      if (value === undefined) {
+        return [[side === "before" ? "Before" : afterLabel, "Story snapshot unavailable"]];
+      }
+      const displayValue = change.id.endsWith(":component")
+        ? value === "None" ? "No hidden data" : "Stored hidden data"
+        : value === "" ? "(empty)" : value;
+      return [[side === "before" ? "Before" : afterLabel, displayValue]];
+    }
+    const fields: Array<[string, string]> = [];
+    const addField = (name: string, value: string): void => {
+      fields.push([name, value === "" ? "(empty)" : value]);
+    };
+    if (change.subject === "cue") {
+      const location = editorDiffLocation(story, change);
+      if (!location) {
+        return [["Value", "Not present"]];
+      }
+      addField("Cue ID", location.cue.id);
+      addField("Cue order", `${location.cueIndex + 1} of ${story.cues.length}`);
+      addField("Narration", location.cue.narration);
+      location.cue.actions.forEach((action, index) => {
+        addField("Action order", `${index + 1} of ${location.cue.actions.length}`);
+        addField("Kind", action.kind);
+        addField("Summary", action.summary);
+        addField("Target", action.target === undefined ? "(not set)" : action.target);
+      });
+      return fields;
+    }
+    if (change.subject === "action" && change.actionId) {
+      const location = editorDiffLocation(story, change);
+      if (!location?.action || location.actionIndex === undefined) {
+        return [["Value", "Not present"]];
+      }
+      addField("Cue ID", location.cue.id);
+      addField("Cue order", `${location.cueIndex + 1} of ${story.cues.length}`);
+      addField("Action ID", change.actionId);
+      addField("Action order", `${location.actionIndex + 1} of ${location.cue.actions.length}`);
+      addField("Kind", location.action.kind);
+      addField("Summary", location.action.summary);
+      addField("Target", location.action.target === undefined ? "(not set)" : location.action.target);
+      return fields;
+    }
+    return [["Value", change.id.endsWith(":component") ? "Component reference value hidden" : "Story snapshot unavailable"]];
+  };
+  const renderSide = (
+    side: "before" | "after",
+    story: Edition["story"] | undefined
+  ): { block: HTMLElement; announcement: string } => {
     const block = document.createElement("div");
     block.className = `chat-diff-${side}`;
-    block.append(
-      textElement("strong", absent ? "Not present" : side === "before" ? "Before" : afterLabel,
-        "chat-diff-value-label"),
-      textElement("p", absent ? "Not present" : change.id.endsWith(":component")
-        ? value === "None" ? "No hidden data" : "Stored hidden data"
-        : value.replace(/^Component reference:.*$/gm, "").trim() || "(empty)", "chat-diff-value-text")
-    );
-    values.append(block);
-  }
+    const sideLabel = side === "before" ? "Before" : afterLabel;
+    block.append(textElement("strong", sideLabel, "chat-diff-value-label"));
+    const fields = describeSide(story, side);
+    for (const [fieldLabel, value] of fields) {
+      const row = document.createElement("div");
+      row.className = "chat-diff-field";
+      row.append(
+        textElement("strong", fieldLabel, "chat-diff-value-label"),
+        textElement("p", value, "chat-diff-value-text")
+      );
+      block.append(row);
+    }
+    return {
+      block,
+      announcement: `${sideLabel}: ${fields.map(([name, value]) => `${name}: ${value}`).join("; ")}`
+    };
+  };
+  const before = renderSide("before", beforeStory);
+  const after = renderSide("after", afterStory);
+  const values = document.createElement("div");
+  values.className = "chat-diff-values";
+  values.append(before.block, after.block);
   article.append(values);
+  const cursorOwner = currentCandidate
+    ? currentCandidate as ChatCandidate & {
+        rendererReviewCursor?: {
+          candidateId: string;
+          projectId: string;
+          editionId: string;
+          projectVersion: string;
+          changeId: string;
+        };
+      }
+    : batchCandidate && chatBatchCandidate
+      ? chatBatchCandidate as ChatBatchCandidate & {
+          rendererReviewCursor?: {
+            candidateId: string;
+            projectId: string;
+            editionId: string;
+            projectVersion: string;
+            changeId: string;
+          };
+        }
+      : null;
+  const cursor = cursorOwner?.rendererReviewCursor;
+  const currentChangeId = cursor && candidateBinding &&
+    cursor.candidateId === candidateBinding.candidateId &&
+    cursor.projectId === candidateBinding.projectId &&
+    cursor.editionId === editionId &&
+    cursor.projectVersion === candidateBinding.projectVersion
+    ? cursor.changeId
+    : undefined;
+  if (currentChangeId === change.id) {
+    article.dataset.reviewCurrent = "true";
+  }
+  article.setAttribute(
+    "aria-label",
+    `${changeLabel}. ${kindLabels[change.kind]}. ${before.announcement}. ${after.announcement}.`
+  );
+  article.tabIndex = sourceIsCurrent ? 0 : -1;
   if (includeOpenAction) {
-    const edition = project?.editions.find((item) => item.id === editionId);
     const cueExists = edition?.story.cues.some((cue) => cue.id === change.cueId) ?? false;
     const actionExists = edition?.story.cues
       .find((cue) => cue.id === change.cueId)
       ?.actions.some((action) => action.id === change.actionId) ?? false;
     const openId = `chat-open-diff-${change.id}`;
     const open = button("Open in editor", () => {
+      const currentBindingIsValid = !renderedBinding || (
+        project?.id === renderedBinding.projectId &&
+        version === renderedBinding.projectVersion &&
+        !isDirty() &&
+        !projectConflict &&
+        (currentCandidate
+          ? chatCandidate === currentCandidate &&
+            currentCandidate.candidateId === renderedBinding.candidateId &&
+            currentCandidate.projectVersion === renderedBinding.projectVersion
+          : Boolean(
+              batchCandidate &&
+              chatBatchCandidate?.candidateId === renderedBinding.candidateId &&
+              chatBatchCandidate.projectId === renderedBinding.projectId &&
+              chatBatchCandidate.projectVersion === renderedBinding.projectVersion &&
+              chatBatchCandidate.editions.find((item) => item.editionId === editionId) === batchCandidate
+            ))
+      );
+      if (!sourceIsCurrent || !currentBindingIsValid) {
+        setNotice("This proposal is out of date or the project has unsaved changes. Review it in Chat.", true);
+        return;
+      }
+      if ((currentCandidate && chatCandidate !== currentCandidate) ||
+          (batchCandidate &&
+            chatBatchCandidate?.editions.find((item) => item.editionId === editionId) !== batchCandidate)) {
+        setNotice("This proposal changed. Review the current proposal in Chat.", true);
+        return;
+      }
       if (cueExists) {
-          selectEditionCanvasPane(editionId, "editor");
-          selectCanvasItem(editionId, change.cueId, actionExists ? change.actionId : undefined);
-        } else {
-          openCanvas("edition", editionId);
-          const activeCanvasInstanceId = chatState?.activeCanvasInstanceId;
-          const canvas = chatState?.canvases.find((item) => item.instanceId === activeCanvasInstanceId);
-          if (canvas?.type === "edition" && canvas.editionId === editionId) {
-            delete canvas.selectedCueId;
-            delete canvas.selectedActionId;
-          }
-          selectEditionCanvasPane(editionId, "editor");
+        selectEditionCanvasPane(editionId, "editor");
+        selectCanvasItem(editionId, change.cueId, actionExists ? change.actionId : undefined);
+      } else {
+        openCanvas("edition", editionId);
+        const activeCanvasInstanceId = chatState?.activeCanvasInstanceId;
+        const canvas = chatState?.canvases.find((item) => item.instanceId === activeCanvasInstanceId);
+        if (canvas?.type === "edition" && canvas.editionId === editionId) {
+          delete canvas.selectedCueId;
+          delete canvas.selectedActionId;
         }
-      }, { className: "text-button", ariaLabel: `Open ${change.label} in the edition editor` });
+        selectEditionCanvasPane(editionId, "editor");
+      }
+    }, {
+      className: "text-button",
+      ariaLabel: `Open ${change.label} in the edition editor`,
+      disabled: !sourceIsCurrent
+    });
     open.id = openId;
     article.append(open);
   }
   return article;
 }
 
+function editorDiffLocation(
+  story: Edition["story"],
+  change: StoryDiffEntry
+): {
+  cue: Cue;
+  cueIndex: number;
+  action?: PlannedAction;
+  actionIndex?: number;
+} | undefined {
+  if (change.subject === "cue") {
+    const cueIndex = story.cues.findIndex((cue) => cue.id === change.cueId);
+    const cue = story.cues[cueIndex];
+    return cue ? { cue, cueIndex } : undefined;
+  }
+  if (change.subject !== "action" || !change.actionId) {
+    return undefined;
+  }
+  for (let cueIndex = 0; cueIndex < story.cues.length; cueIndex += 1) {
+    const cue = story.cues[cueIndex]!;
+    const actionIndex = cue.actions.findIndex((action) => action.id === change.actionId);
+    const action = cue.actions[actionIndex];
+    if (action) {
+      return { cue, cueIndex, action, actionIndex };
+    }
+  }
+  return undefined;
+}
+
+function renderEditorDiffEntry(
+  change: StoryDiffEntry,
+  editionId: string,
+  includeOpenAction = false,
+  afterLabel = "Proposed"
+): HTMLElement {
+  return renderDiffEntry(change, editionId, includeOpenAction, afterLabel);
+}
+
+function getAddedCueChangesBySavedPosition(
+  edition: Edition,
+  candidateStory: Edition["story"],
+  changes: StoryDiffEntry[]
+): Map<number, StoryDiffEntry[]> {
+  const savedCueIndices = new Map(edition.story.cues.map((cue, index) => [cue.id, index]));
+  const candidateCueIndices = new Map(candidateStory.cues.map((cue, index) => [cue.id, index]));
+  const positions = new Map<number, StoryDiffEntry[]>();
+  const additions = changes
+    .filter((change) => change.kind === "added" && change.subject === "cue")
+    .sort((left, right) =>
+      (candidateCueIndices.get(left.cueId) ?? Number.MAX_SAFE_INTEGER) -
+      (candidateCueIndices.get(right.cueId) ?? Number.MAX_SAFE_INTEGER)
+    );
+  for (const change of additions) {
+    const candidateIndex = candidateCueIndices.get(change.cueId);
+    if (candidateIndex === undefined) {
+      continue;
+    }
+    const priorSavedCue = candidateStory.cues
+      .slice(0, candidateIndex)
+      .reverse()
+      .find((cue) => savedCueIndices.has(cue.id));
+    const nextSavedCue = candidateStory.cues
+      .slice(candidateIndex + 1)
+      .find((cue) => savedCueIndices.has(cue.id));
+    const position = priorSavedCue
+      ? savedCueIndices.get(priorSavedCue.id)! + 1
+      : nextSavedCue
+        ? savedCueIndices.get(nextSavedCue.id)!
+        : edition.story.cues.length;
+    const group = positions.get(position) ?? [];
+    group.push(change);
+    positions.set(position, group);
+  }
+  return positions;
+}
+
+function renderEditorAddedCues(
+  edition: Edition,
+  changes: StoryDiffEntry[]
+): HTMLElement[] {
+  return changes.map((change) => {
+    const entry = renderEditorDiffEntry(change, edition.id);
+    entry.classList.add("chat-editor-addition", "chat-editor-added-cue");
+    entry.dataset.proposedCueId = change.cueId;
+    return entry;
+  });
+}
+
+function renderEditorStoryCues(edition: Edition): HTMLElement[] {
+  const currentCandidate = chatCandidate && chatCandidate.projectId === project?.id &&
+    chatCandidate.editionId === edition.id
+    ? chatCandidate
+    : null;
+  const currentBatchCandidate = chatBatchCandidate?.projectId === project?.id
+    ? chatBatchCandidate
+    : null;
+  const batchEdition = currentBatchCandidate?.editions.find((item) => item.editionId === edition.id);
+  const proposal = currentCandidate ?? (batchEdition && currentBatchCandidate ? {
+    projectId: currentBatchCandidate.projectId,
+    projectVersion: currentBatchCandidate.projectVersion,
+    story: batchEdition.story,
+    diff: batchEdition.diff
+  } : null);
+  const proposalIsCurrent = Boolean(
+    proposal &&
+    proposal.projectId === project?.id &&
+    proposal.projectVersion === version &&
+    !isDirty() &&
+    !projectConflict
+  );
+  const additionsByPosition = proposalIsCurrent && proposal
+    ? getAddedCueChangesBySavedPosition(edition, proposal.story, proposal.diff)
+    : new Map<number, StoryDiffEntry[]>();
+  const nodes: HTMLElement[] = [];
+  for (let position = 0; position <= edition.story.cues.length; position += 1) {
+    nodes.push(...renderEditorAddedCues(
+      edition,
+      additionsByPosition.get(position) ?? []
+    ));
+    if (position === edition.story.cues.length) {
+      continue;
+    }
+    nodes.push(cueInsertion(edition, position));
+    nodes.push(renderCue(edition, edition.story.cues[position]!, position));
+  }
+  return nodes;
+}
+
+function getAddedActionChangesBySavedPosition(
+  edition: Edition,
+  cue: Cue
+): Map<number, StoryDiffEntry[]> {
+  const currentCandidate = chatCandidate && chatCandidate.projectId === project?.id &&
+    chatCandidate.editionId === edition.id
+    ? chatCandidate
+    : null;
+  const currentBatchCandidate = chatBatchCandidate?.projectId === project?.id
+    ? chatBatchCandidate
+    : null;
+  const batchEdition = currentBatchCandidate?.editions.find((item) => item.editionId === edition.id);
+  const proposal = currentCandidate ?? (batchEdition && currentBatchCandidate ? {
+    projectId: currentBatchCandidate.projectId,
+    projectVersion: currentBatchCandidate.projectVersion,
+    story: batchEdition.story,
+    diff: batchEdition.diff
+  } : null);
+  if (!proposal ||
+      proposal.projectId !== project?.id ||
+      proposal.projectVersion !== version ||
+      isDirty() ||
+      projectConflict) {
+    return new Map();
+  }
+  const candidateCue = proposal.story.cues.find((item) => item.id === cue.id);
+  if (!candidateCue) {
+    return new Map();
+  }
+  const savedActionIndices = new Map(cue.actions.map((action, index) => [action.id, index]));
+  const candidateActionIndices = new Map(candidateCue.actions.map((action, index) => [action.id, index]));
+  const positions = new Map<number, StoryDiffEntry[]>();
+  const additions = proposal.diff
+    .filter((change) =>
+      change.kind === "added" &&
+      change.subject === "action" &&
+      change.cueId === cue.id &&
+      Boolean(change.actionId)
+    )
+    .sort((left, right) =>
+      (candidateActionIndices.get(left.actionId!) ?? Number.MAX_SAFE_INTEGER) -
+      (candidateActionIndices.get(right.actionId!) ?? Number.MAX_SAFE_INTEGER)
+    );
+  for (const change of additions) {
+    const candidateIndex = candidateActionIndices.get(change.actionId!);
+    if (candidateIndex === undefined) {
+      continue;
+    }
+    const priorSavedAction = candidateCue.actions
+      .slice(0, candidateIndex)
+      .reverse()
+      .find((action) => savedActionIndices.has(action.id));
+    const nextSavedAction = candidateCue.actions
+      .slice(candidateIndex + 1)
+      .find((action) => savedActionIndices.has(action.id));
+    const position = priorSavedAction
+      ? savedActionIndices.get(priorSavedAction.id)! + 1
+      : nextSavedAction
+        ? savedActionIndices.get(nextSavedAction.id)!
+        : cue.actions.length;
+    const group = positions.get(position) ?? [];
+    group.push(change);
+    positions.set(position, group);
+  }
+  return positions;
+}
+
+function renderEditorAddedActions(
+  edition: Edition,
+  changes: StoryDiffEntry[]
+): HTMLElement[] {
+  return changes.map((change) => {
+    const entry = renderEditorDiffEntry(change, edition.id);
+    entry.classList.add("chat-editor-addition", "chat-editor-added-action");
+    entry.dataset.proposedActionId = change.actionId ?? "";
+    return entry;
+  });
+}
+
 function renderEditionChatDiff(edition: Edition): HTMLElement {
-  const currentCandidate = chatCandidate;
-  const batchEdition = chatBatchCandidate?.editions.find((item) => item.editionId === edition.id);
-  const changes = currentCandidate?.editionId === edition.id
+  const currentCandidate = chatCandidate && chatCandidate.projectId === project?.id &&
+    chatCandidate.editionId === edition.id
+    ? chatCandidate
+    : null;
+  const currentBatchCandidate = chatBatchCandidate?.projectId === project?.id
+    ? chatBatchCandidate
+    : null;
+  const batchEdition = currentBatchCandidate?.editions.find((item) => item.editionId === edition.id);
+  const changes = currentCandidate
     ? currentCandidate.diff
     : batchEdition?.diff;
   if (!changes) {
     return document.createElement("div");
   }
+  const candidateIsCurrent = currentCandidate
+    ? currentCandidate.projectVersion === version && !isDirty() && !projectConflict
+    : Boolean(
+        currentBatchCandidate &&
+        batchEdition &&
+        currentBatchCandidate.projectVersion === version &&
+        !isDirty() &&
+        !projectConflict
+      );
   const section = makeSection(
     "Proposed changes",
     batchEdition
@@ -3889,31 +4428,76 @@ function renderEditionChatDiff(edition: Edition): HTMLElement {
       : "Review the story changes here. Apply or Discard from chat; Undo is available after Apply."
   );
   section.classList.add("edition-chat-diff");
+  if (!candidateIsCurrent) {
+    section.append(textElement(
+      "p",
+      "This proposal is out of date or the project has unsaved changes. Save the project if needed, then refresh or discard the proposal in Chat before review.",
+      "section-description"
+    ));
+    return section;
+  }
   if (changes.length === 0) {
     section.append(textElement("p", "The proposal does not change the story.", "empty-inline"));
     return section;
   }
-  chatEditorDiffIndex = Math.min(chatEditorDiffIndex, changes.length - 1);
-  const currentChange = changes[chatEditorDiffIndex];
+  const cursorOwner = currentCandidate
+    ? currentCandidate as ChatCandidate & {
+        rendererReviewCursor?: {
+          candidateId: string;
+          projectId: string;
+          editionId: string;
+          projectVersion: string;
+          changeId: string;
+        };
+      }
+    : currentBatchCandidate as ChatBatchCandidate & {
+        rendererReviewCursor?: {
+          candidateId: string;
+          projectId: string;
+          editionId: string;
+          projectVersion: string;
+          changeId: string;
+        };
+      };
+  const cursor = cursorOwner?.rendererReviewCursor;
+  const currentIndex = cursor &&
+    cursor.candidateId === (currentCandidate ?? currentBatchCandidate)?.candidateId &&
+    cursor.projectId === project?.id &&
+    cursor.editionId === edition.id &&
+    cursor.projectVersion === (currentCandidate ?? currentBatchCandidate)?.projectVersion
+    ? changes.findIndex((change) => change.id === cursor.changeId)
+    : -1;
+  const selectedIndex = currentIndex < 0 ? 0 : currentIndex;
+  const currentChange = changes[selectedIndex];
   if (!currentChange) {
     return section;
   }
+  const candidate = currentCandidate ?? currentBatchCandidate;
+  cursorOwner.rendererReviewCursor = {
+    candidateId: candidate!.candidateId,
+    projectId: candidate!.projectId,
+    editionId: edition.id,
+    projectVersion: candidate!.projectVersion,
+    changeId: currentChange.id
+  };
   const navigation = document.createElement("div");
   navigation.className = "edition-chat-diff-navigation";
-  const previous = button("Previous change", () => moveEditionChatDiff(edition.id, -1), {
+  const previous = button("Previous change", () =>
+    moveEditionChatDiff(edition.id, -1, candidate!.candidateId, candidate!.projectId, candidate!.projectVersion), {
     className: "button button-quiet",
-    disabled: isWorkspaceBusy() || changes.length < 2
+    disabled: isWorkspaceBusy() || !candidateIsCurrent || changes.length < 2
   });
   previous.id = "edition-chat-diff-previous";
   const position = textElement(
     "p",
-    `Change ${chatEditorDiffIndex + 1} of ${changes.length}`,
+    `Change ${selectedIndex + 1} of ${changes.length}`,
     "edition-chat-diff-position"
   );
   position.setAttribute("aria-live", "polite");
-  const next = button("Next change", () => moveEditionChatDiff(edition.id, 1), {
+  const next = button("Next change", () =>
+    moveEditionChatDiff(edition.id, 1, candidate!.candidateId, candidate!.projectId, candidate!.projectVersion), {
     className: "button button-quiet",
-    disabled: isWorkspaceBusy() || changes.length < 2
+    disabled: isWorkspaceBusy() || !candidateIsCurrent || changes.length < 2
   });
   next.id = "edition-chat-diff-next";
   navigation.append(previous, position, next);
@@ -3963,6 +4547,11 @@ function renderEditionChanges(edition: Edition): void {
     batchAppliedEdition?.changes ??
     [];
   const applied = Boolean(appliedChange || batchAppliedEdition);
+  const candidateIsCurrent = currentCandidate
+    ? currentCandidate.projectVersion === version && !isDirty() && !projectConflict
+    : batchCandidateEdition
+      ? chatBatchCandidate?.projectVersion === version && !isDirty() && !projectConflict
+      : true;
   const section = makeSection(
     applied ? "Applied changes" : "Proposed changes",
     applied
@@ -3991,6 +4580,30 @@ function renderEditionChanges(edition: Edition): void {
   status.setAttribute("aria-live", "polite");
   section.append(status);
 
+  if ((currentCandidate || batchCandidateEdition) && !candidateIsCurrent) {
+    section.replaceChildren(textElement(
+      "p",
+      "This proposal is out of date or the project has unsaved changes. Save the project if needed, then refresh or discard the proposal in Chat before review.",
+      "section-description"
+    ));
+    page.append(section);
+    if (currentCandidate) {
+      const actions = document.createElement("div");
+      actions.className = "changes-actions";
+      const discard = button("Discard", discardChatCandidate, {
+        className: "button button-quiet",
+        disabled: isWorkspaceBusy()
+      });
+      discard.id = "chat-discard-candidate";
+      actions.append(discard);
+      page.append(actions);
+    } else {
+      page.append(textElement("p", "Apply or discard the full batch from Chat.", "section-description"));
+    }
+    content.append(page);
+    return;
+  }
+
   if (!changes.length) {
     section.replaceChildren();
     section.append(emptyState("edit", "No story changes to review",
@@ -4017,6 +4630,81 @@ function renderEditionChanges(edition: Edition): void {
   const groups = document.createElement("div");
   groups.className = "changes-groups";
   section.append(groups);
+
+  const reviewCandidate = currentCandidate ?? (
+    batchCandidateEdition ? chatBatchCandidate : null
+  );
+  const cursorOwner = currentCandidate
+    ? currentCandidate as ChatCandidate & {
+        rendererReviewCursor?: {
+          candidateId: string;
+          projectId: string;
+          editionId: string;
+          projectVersion: string;
+          changeId: string;
+        };
+      }
+    : reviewCandidate as ChatBatchCandidate & {
+        rendererReviewCursor?: {
+          candidateId: string;
+          projectId: string;
+          editionId: string;
+          projectVersion: string;
+          changeId: string;
+        };
+      };
+  if (reviewCandidate && changes.length) {
+    const cursor = cursorOwner.rendererReviewCursor;
+    const cursorMatches = cursor?.candidateId === reviewCandidate.candidateId &&
+      cursor.projectId === reviewCandidate.projectId &&
+      cursor.editionId === edition.id &&
+      cursor.projectVersion === reviewCandidate.projectVersion;
+    const currentIndex = cursorMatches
+      ? changes.findIndex((change) => change.id === cursor.changeId)
+      : -1;
+    const currentChange = changes[currentIndex < 0 ? 0 : currentIndex]!;
+    cursorOwner.rendererReviewCursor = {
+      candidateId: reviewCandidate.candidateId,
+      projectId: reviewCandidate.projectId,
+      editionId: edition.id,
+      projectVersion: reviewCandidate.projectVersion,
+      changeId: currentChange.id
+    };
+    const navigation = document.createElement("div");
+    navigation.className = "edition-chat-diff-navigation";
+    const previous = button("Previous change", () =>
+      moveEditionChatDiff(
+        edition.id,
+        -1,
+        reviewCandidate.candidateId,
+        reviewCandidate.projectId,
+        reviewCandidate.projectVersion
+      ), {
+        className: "button button-quiet",
+        disabled: isWorkspaceBusy() || changes.length < 2
+      });
+    previous.id = "edition-chat-diff-previous";
+    const position = textElement(
+      "p",
+      `Change ${Math.max(0, currentIndex) + 1} of ${changes.length}`,
+      "edition-chat-diff-position"
+    );
+    position.setAttribute("aria-live", "polite");
+    const next = button("Next change", () =>
+      moveEditionChatDiff(
+        edition.id,
+        1,
+        reviewCandidate.candidateId,
+        reviewCandidate.projectId,
+        reviewCandidate.projectVersion
+      ), {
+        className: "button button-quiet",
+        disabled: isWorkspaceBusy() || changes.length < 2
+      });
+    next.id = "edition-chat-diff-next";
+    navigation.append(previous, position, next);
+    section.insertBefore(navigation, filter.parentElement ?? groups);
+  }
 
   function renderChangeGroups(): void {
     groups.replaceChildren();
@@ -4102,18 +4790,90 @@ function renderEditionChanges(edition: Edition): void {
   content.append(page);
 }
 
-function moveEditionChatDiff(editionId: string, direction: -1 | 1): void {
-  const changes = chatCandidate?.editionId === editionId
-    ? chatCandidate.diff
-    : chatBatchCandidate?.editions.find((edition) => edition.editionId === editionId)?.diff;
-  if (!changes || isWorkspaceBusy() || changes.length < 2) {
+function moveEditionChatDiff(
+  editionId: string,
+  direction: -1 | 1,
+  expectedCandidateId?: string,
+  expectedProjectId?: string,
+  expectedProjectVersion?: string
+): void {
+  const currentCandidate = chatCandidate && chatCandidate.projectId === project?.id &&
+    chatCandidate.editionId === editionId
+    ? chatCandidate
+    : null;
+  const currentBatchCandidate = chatBatchCandidate?.projectId === project?.id
+    ? chatBatchCandidate
+    : null;
+  const batchEdition = currentBatchCandidate?.editions.find((item) => item.editionId === editionId);
+  const candidate = currentCandidate ?? currentBatchCandidate;
+  const changes = currentCandidate?.diff ?? batchEdition?.diff;
+  if (!candidate || !changes) {
     return;
   }
-  chatEditorDiffIndex = (chatEditorDiffIndex + direction + changes.length) % changes.length;
+  const sourceIsCurrent = Boolean(
+    candidate.projectVersion === version &&
+    !isDirty() &&
+    !projectConflict &&
+    (!expectedCandidateId || candidate.candidateId === expectedCandidateId) &&
+    (!expectedProjectId || candidate.projectId === expectedProjectId) &&
+    (!expectedProjectVersion || candidate.projectVersion === expectedProjectVersion)
+  );
+  if (!sourceIsCurrent || isWorkspaceBusy() || changes.length < 2) {
+    if (!sourceIsCurrent) {
+      setNotice("This proposal is out of date or the project has unsaved changes. Review it in Chat.", true);
+    }
+    return;
+  }
+  const cursorOwner = currentCandidate
+    ? currentCandidate as ChatCandidate & {
+        rendererReviewCursor?: {
+          candidateId: string;
+          projectId: string;
+          editionId: string;
+          projectVersion: string;
+          changeId: string;
+        };
+      }
+    : currentBatchCandidate as ChatBatchCandidate & {
+        rendererReviewCursor?: {
+          candidateId: string;
+          projectId: string;
+          editionId: string;
+          projectVersion: string;
+          changeId: string;
+        };
+      };
+  const cursor = cursorOwner.rendererReviewCursor;
+  const cursorMatches = cursor?.candidateId === candidate.candidateId &&
+    cursor.projectId === candidate.projectId &&
+    cursor.editionId === editionId &&
+    cursor.projectVersion === candidate.projectVersion;
+  const currentIndex = cursorMatches
+    ? changes.findIndex((change) => change.id === cursor.changeId)
+    : -1;
+  const nextIndex = (Math.max(0, currentIndex) + direction + changes.length) % changes.length;
+  const nextChange = changes[nextIndex];
+  if (!nextChange) {
+    return;
+  }
+  cursorOwner.rendererReviewCursor = {
+    candidateId: candidate.candidateId,
+    projectId: candidate.projectId,
+    editionId,
+    projectVersion: candidate.projectVersion,
+    changeId: nextChange.id
+  };
+  const targetId = `chat-change-${editionId}-${encodeURIComponent(nextChange.id)}`;
+  if (view.kind === "edition" &&
+      view.id === editionId &&
+      (editionCanvasPanes.get(editionId) ?? "editor") === "changes" &&
+      !document.getElementById(targetId)) {
+    changesFilter = "";
+  }
   render();
-  document.getElementById(direction < 0
-    ? "edition-chat-diff-previous"
-    : "edition-chat-diff-next")?.focus();
+  const target = document.getElementById(targetId);
+  target?.scrollIntoView({ block: "nearest" });
+  target?.focus();
 }
 
 function chatOutcomeLabel(outcome: ChatHistoryEntry["outcome"]): string {
@@ -4830,54 +5590,331 @@ async function stopChatRequest(): Promise<void> {
   }
 }
 
-async function discardChatCandidate(): Promise<void> {
-  if (!chatCandidate || isWorkspaceBusy()) {
+type ChatActionUiState = {
+  projectId: string;
+  projectFilePath: string;
+  focusedElement: HTMLElement | null;
+  focusedElementId: string;
+  hadFocus: boolean;
+  focusOwnerKind: "action" | "cue" | "";
+  focusOwnerId: string;
+  focusTagName: string;
+  focusName: string;
+  focusAriaLabel: string;
+  focusTitle: string;
+  contentScrollTop: number;
+  chatHistoryScrollTop: number;
+  selectionStart: number | null;
+  selectionEnd: number | null;
+  selectionDirection: "forward" | "backward" | "none" | null;
+};
+
+function captureChatActionUiState(): ChatActionUiState {
+  const activeElement = document.activeElement as HTMLElement | null;
+  const selection = activeElement && "selectionStart" in activeElement
+    ? activeElement as HTMLInputElement | HTMLTextAreaElement
+    : null;
+  const focusOwner = activeElement?.closest<HTMLElement>("[data-action-id], [data-cue-id]") ?? null;
+  return {
+    projectId: project?.id ?? "",
+    projectFilePath: activeProjectFilePath ?? "",
+    focusedElement: activeElement,
+    focusedElementId: activeElement?.id ?? "",
+    hadFocus: Boolean(activeElement && activeElement !== document.body),
+    focusOwnerKind: focusOwner?.dataset.actionId ? "action" : focusOwner?.dataset.cueId ? "cue" : "",
+    focusOwnerId: focusOwner?.dataset.actionId ?? focusOwner?.dataset.cueId ?? "",
+    focusTagName: activeElement?.tagName ?? "",
+    focusName: activeElement?.getAttribute("name") ?? "",
+    focusAriaLabel: activeElement?.getAttribute("aria-label") ?? "",
+    focusTitle: activeElement?.getAttribute("title") ?? "",
+    contentScrollTop: content.scrollTop,
+    chatHistoryScrollTop: chatHistory.scrollTop,
+    selectionStart: selection?.selectionStart ?? null,
+    selectionEnd: selection?.selectionEnd ?? null,
+    selectionDirection: selection?.selectionDirection ?? null
+  };
+}
+
+function restoreChatActionUiState(state: ChatActionUiState): void {
+  if (!isChatActionOwnerCurrent(state.projectId, state.projectFilePath)) {
     return;
   }
+  content.scrollTop = state.contentScrollTop;
+  chatHistory.scrollTop = state.chatHistoryScrollTop;
+  if (!state.hadFocus) {
+    return;
+  }
+  let target = state.focusedElement?.isConnected ? state.focusedElement : null;
+  if (!target && state.focusedElementId) {
+    target = document.getElementById(state.focusedElementId);
+  }
+  if (!target && state.focusOwnerKind && state.focusOwnerId &&
+      (state.focusName || state.focusAriaLabel || state.focusTitle)) {
+    const ownerAttribute = state.focusOwnerKind === "action" ? "actionId" : "cueId";
+    const ownerSelector = state.focusOwnerKind === "action" ? "[data-action-id]" : "[data-cue-id]";
+    const owner = Array.from(content.querySelectorAll<HTMLElement>(ownerSelector))
+      .find((element) => element.dataset[ownerAttribute] === state.focusOwnerId);
+    if (owner) {
+      target = Array.from(owner.querySelectorAll<HTMLElement>("*")).find((element) =>
+        element.tagName === state.focusTagName &&
+        (element.getAttribute("name") ?? "") === state.focusName &&
+        (element.getAttribute("aria-label") ?? "") === state.focusAriaLabel &&
+        (element.getAttribute("title") ?? "") === state.focusTitle
+      ) ?? null;
+    }
+  }
+  target ??= chatMessageInput;
+  target.focus({ preventScroll: true });
+  if ((target !== chatMessageInput || state.focusedElementId === chatMessageInput.id) &&
+      state.selectionStart !== null && state.selectionEnd !== null &&
+      "setSelectionRange" in target) {
+    (target as HTMLInputElement | HTMLTextAreaElement).setSelectionRange(
+      state.selectionStart,
+      state.selectionEnd,
+      state.selectionDirection ?? undefined
+    );
+  }
+}
+
+function isChatActionOwnerCurrent(projectId: string, projectFilePath: string): boolean {
+  return Boolean(projectId && projectFilePath && project?.id === projectId &&
+    activeProjectFilePath &&
+    projectPathIdentity(activeProjectFilePath) === projectPathIdentity(projectFilePath));
+}
+
+function isChatCandidateContextCurrent(
+  candidate: ChatCandidate | ChatBatchCandidate,
+  current: ChatCandidate | ChatBatchCandidate | null,
+  projectId: string,
+  projectFilePath: string
+): boolean {
+  return current === candidate &&
+    candidate.candidateId.length > 0 &&
+    candidate.projectId === projectId &&
+    isChatActionOwnerCurrent(projectId, projectFilePath);
+}
+
+function isCurrentChatProposal(
+  candidate: ChatCandidate | ChatBatchCandidate,
+  current: ChatCandidate | ChatBatchCandidate | null,
+  projectId: string,
+  projectVersion: string,
+  projectFilePath: string
+): boolean {
+  return isChatCandidateContextCurrent(candidate, current, projectId, projectFilePath) &&
+    candidate.projectVersion === projectVersion &&
+    candidate.candidateId.length > 0 &&
+    candidate.applyApprovalId.length > 0 &&
+    version === projectVersion &&
+    !isDirty() &&
+    !projectConflict;
+}
+
+async function discardChatCandidate(): Promise<void> {
+  const candidate = chatCandidate;
+  const projectId = candidate?.projectId ?? "";
+  const projectFilePath = activeProjectFilePath ?? "";
+  if (!candidate || isWorkspaceBusy() ||
+      !isChatCandidateContextCurrent(candidate, chatCandidate, projectId, projectFilePath)) {
+    return;
+  }
+  const projectVersion = candidate.projectVersion;
+  const candidateId = candidate.candidateId;
+  const uiState = captureChatActionUiState();
   chatBusy = true;
   updateHeader();
   try {
-    await window.demoCreator.discardChatCandidate(chatCandidate.candidateId);
+    await window.demoCreator.discardChatCandidate(candidate.candidateId);
+    if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
+      return;
+    }
+    if (chatCandidate !== candidate ||
+        candidate.candidateId !== candidateId || candidate.projectId !== projectId) {
+      setNotice("The proposal was discarded, but the current project changed. Refresh Chat before continuing.", true);
+      return;
+    }
     chatCandidate = null;
     appendChatMessage("assistant", "Proposal discarded. The saved story was not changed.", "discarded");
+    if (version !== projectVersion || candidate.projectVersion !== projectVersion) {
+      setNotice("The proposal was discarded. The project changed while the request was in progress.", true);
+    }
   } finally {
     chatBusy = false;
     render();
+    restoreChatActionUiState(uiState);
   }
 }
 
 async function discardChatBatchCandidate(): Promise<void> {
   const candidate = chatBatchCandidate;
-  if (!candidate || isWorkspaceBusy()) {
+  const projectId = candidate?.projectId ?? "";
+  const projectFilePath = activeProjectFilePath ?? "";
+  if (!candidate || isWorkspaceBusy() ||
+      !isChatCandidateContextCurrent(candidate, chatBatchCandidate, projectId, projectFilePath)) {
     return;
   }
+  const projectVersion = candidate.projectVersion;
+  const candidateId = candidate.candidateId;
+  const uiState = captureChatActionUiState();
   chatBusy = true;
   updateHeader();
   try {
     await window.demoCreator.discardChatBatchCandidate(candidate.candidateId);
+    if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
+      return;
+    }
+    if (chatBatchCandidate !== candidate ||
+        candidate.candidateId !== candidateId || candidate.projectId !== projectId) {
+      setNotice("The batch was discarded, but the current project changed. Refresh Chat before continuing.", true);
+      return;
+    }
     chatBatchCandidate = null;
     chatBatchRequestDetails = null;
     appendChatMessage("assistant", "Batch proposal discarded. The saved project was not changed.", "discarded");
+    if (version !== projectVersion || candidate.projectVersion !== projectVersion) {
+      setNotice("The batch was discarded. The project changed while the request was in progress.", true);
+    }
   } finally {
     chatBusy = false;
     render();
+    restoreChatActionUiState(uiState);
   }
 }
 
-async function applyChatProposal(): Promise<void> {
-  const candidate = chatCandidate;
-  if (!candidate || isWorkspaceBusy() || isDirty() || projectConflict || !project) {
+async function refreshChatProposal(batch = false): Promise<void> {
+  const candidate = batch ? chatBatchCandidate : chatCandidate;
+  const projectId = candidate?.projectId ?? "";
+  const projectFilePath = activeProjectFilePath ?? "";
+  const currentCandidate = batch ? chatBatchCandidate : chatCandidate;
+  if (!candidate || isWorkspaceBusy() || isDirty() || projectConflict ||
+      !isChatCandidateContextCurrent(candidate, currentCandidate, projectId, projectFilePath)) {
     return;
   }
+  const candidateId = candidate.candidateId;
+  const uiState = captureChatActionUiState();
   chatBusy = true;
   updateHeader();
   renderChatPanel();
   try {
     await metadataSaveQueue;
+    if (isDirty() || projectConflict ||
+        !isChatCandidateContextCurrent(
+          candidate,
+          batch ? chatBatchCandidate : chatCandidate,
+          projectId,
+          projectFilePath
+        )) {
+      return;
+    }
+    const refreshed = batch
+      ? await window.demoCreator.refreshChatBatchCandidate(candidateId)
+      : await window.demoCreator.refreshChatCandidate(candidateId);
+    if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
+      return;
+    }
+    if ((batch ? chatBatchCandidate : chatCandidate) !== candidate ||
+        refreshed.candidateId !== candidateId ||
+        refreshed.projectId !== projectId) {
+      setNotice("The proposal changed while the comparison was refreshing. Review the current proposal in Chat.", true);
+      return;
+    }
+    if (refreshed.projectVersion !== version || isDirty() || projectConflict) {
+      setNotice("The project changed while the comparison was refreshing. Refresh the comparison again before review.", true);
+      return;
+    }
+    if (batch) {
+      chatBatchCandidate = refreshed as ChatBatchCandidate;
+    } else {
+      chatCandidate = refreshed as ChatCandidate;
+    }
+    setNotice("Comparison refreshed. Review it before applying changes.");
+  } catch (error) {
+    if (isChatActionOwnerCurrent(projectId, projectFilePath) &&
+        (batch ? chatBatchCandidate : chatCandidate) === candidate &&
+        candidate.candidateId === candidateId) {
+      if (isInvalidChatProposalRefreshError(error, batch)) {
+        if (batch) {
+          chatBatchCandidate = null;
+        } else {
+          chatCandidate = null;
+        }
+      }
+      setNotice(error instanceof Error
+        ? `The comparison could not be refreshed. ${error.message}`
+        : "The comparison could not be refreshed.", true);
+    }
+  } finally {
+    chatBusy = false;
+    render();
+    restoreChatActionUiState(uiState);
+  }
+}
+
+function isInvalidChatProposalRefreshError(error: unknown, batch: boolean): boolean {
+  if (!(error instanceof Error)) {
+    return false;
+  }
+  const invalidationMessages = batch
+    ? [
+        "This batch change proposal is no longer active.",
+        "This project changed outside Demo Creator. Reload it before you save.",
+        "A selected resource was removed.",
+        "Selected resource bytes changed. Send again with the current context.",
+        "This batch proposal is stale. Reload the project and prepare a new request.",
+        "A target edition changed. Prepare a new batch request.",
+        "The displayed batch proposal is invalid. Prepare a new consented request."
+      ]
+    : [
+        "This change proposal is no longer active.",
+        "This proposal is stale. Reload the project and prepare a new consented request.",
+        "The project or its description changed. Prepare a new description-only draft.",
+        "The selected story changed. Prepare a new consented request.",
+        "The displayed change proposal is invalid. Prepare a new consented request."
+      ];
+  return invalidationMessages.includes(error.message);
+}
+
+async function applyChatProposal(): Promise<void> {
+  const candidate = chatCandidate;
+  const projectId = candidate?.projectId ?? "";
+  const projectFilePath = activeProjectFilePath ?? "";
+  if (!candidate || isWorkspaceBusy() ||
+      !isCurrentChatProposal(candidate, chatCandidate, projectId, version, projectFilePath)) {
+    return;
+  }
+  const projectVersion = candidate.projectVersion;
+  const candidateId = candidate.candidateId;
+  const applyApprovalId = candidate.applyApprovalId;
+  const uiState = captureChatActionUiState();
+  chatBusy = true;
+  updateHeader();
+  renderChatPanel();
+  try {
+    await metadataSaveQueue;
+    if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
+      return;
+    }
+    if (!isCurrentChatProposal(candidate, chatCandidate, projectId, projectVersion, projectFilePath) ||
+        candidate.applyApprovalId !== applyApprovalId) {
+      setNotice("The proposal changed while Chat state was saving. Review the current proposal before applying it.", true);
+      return;
+    }
     const applied = await window.demoCreator.applyChatCandidate(
       candidate.candidateId,
-      candidate.applyApprovalId
+      applyApprovalId
     );
+    if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
+      return;
+    }
+    if (chatCandidate !== candidate ||
+        candidate.candidateId !== candidateId || candidate.projectId !== projectId ||
+        candidate.projectVersion !== projectVersion || candidate.applyApprovalId !== applyApprovalId ||
+        (version !== projectVersion && version !== applied.snapshot.version)) {
+      projectConflict = true;
+      updateHeader();
+      setNotice("The proposal was applied, but the project changed before the result could be shown. Refresh the project.", true);
+      return;
+    }
     chatAppliedChange = {
       projectId: candidate.projectId,
       editionId: candidate.editionId,
@@ -4895,32 +5932,76 @@ async function applyChatProposal(): Promise<void> {
     setNotice(applied.warnings.join(" ") || "Story changes applied and saved.");
     await persistChatState(true);
   } catch (error) {
+    if (!isCurrentChatProposal(candidate, chatCandidate, projectId, projectVersion, projectFilePath) ||
+        candidate.candidateId !== candidateId || candidate.applyApprovalId !== applyApprovalId) {
+      throw error;
+    }
     try {
-      chatCandidate = await window.demoCreator.refreshChatCandidate(candidate.candidateId);
+      const refreshed = await window.demoCreator.refreshChatCandidate(candidate.candidateId);
+      if (isChatActionOwnerCurrent(projectId, projectFilePath) && chatCandidate === candidate &&
+          refreshed.candidateId === candidateId &&
+          refreshed.projectId === projectId &&
+          refreshed.projectVersion === version &&
+          !isDirty() &&
+          !projectConflict) {
+        chatCandidate = refreshed;
+      }
     } catch {
-      chatCandidate = null;
+      if (isChatActionOwnerCurrent(projectId, projectFilePath) && chatCandidate === candidate &&
+          candidate.candidateId === candidateId && candidate.projectVersion === projectVersion &&
+          version === projectVersion) {
+        chatCandidate = null;
+      }
     }
     throw error;
   } finally {
     chatBusy = false;
     render();
+    restoreChatActionUiState(uiState);
   }
 }
 
 async function applyChatBatchProposal(): Promise<void> {
   const candidate = chatBatchCandidate;
-  if (!candidate || isWorkspaceBusy() || isDirty() || projectConflict || !project) {
+  const projectId = candidate?.projectId ?? "";
+  const projectFilePath = activeProjectFilePath ?? "";
+  if (!candidate || isWorkspaceBusy() ||
+      !isCurrentChatProposal(candidate, chatBatchCandidate, projectId, version, projectFilePath)) {
     return;
   }
+  const projectVersion = candidate.projectVersion;
+  const candidateId = candidate.candidateId;
+  const applyApprovalId = candidate.applyApprovalId;
+  const uiState = captureChatActionUiState();
   chatBusy = true;
   updateHeader();
   renderChatPanel();
   try {
     await metadataSaveQueue;
+    if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
+      return;
+    }
+    if (!isCurrentChatProposal(candidate, chatBatchCandidate, projectId, projectVersion, projectFilePath) ||
+        candidate.applyApprovalId !== applyApprovalId) {
+      setNotice("The batch changed while Chat state was saving. Review the current proposal before applying it.", true);
+      return;
+    }
     const applied = await window.demoCreator.applyChatBatchCandidate(
       candidate.candidateId,
-      candidate.applyApprovalId
+      applyApprovalId
     );
+    if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
+      return;
+    }
+    if (chatBatchCandidate !== candidate ||
+        candidate.candidateId !== candidateId || candidate.projectId !== projectId ||
+        candidate.projectVersion !== projectVersion || candidate.applyApprovalId !== applyApprovalId ||
+        (version !== projectVersion && version !== applied.snapshot.version)) {
+      projectConflict = true;
+      updateHeader();
+      setNotice("The batch was applied, but the project changed before the result could be shown. Refresh the project.", true);
+      return;
+    }
     chatBatchAppliedChange = {
       projectId: candidate.projectId,
       editions: candidate.editions.map((edition) => ({
@@ -4944,15 +6025,32 @@ async function applyChatBatchProposal(): Promise<void> {
     setNotice(applied.warnings.join(" ") || "The full batch was applied and saved.");
     await persistChatState(true);
   } catch (error) {
+    if (!isCurrentChatProposal(candidate, chatBatchCandidate, projectId, projectVersion, projectFilePath) ||
+        candidate.candidateId !== candidateId || candidate.applyApprovalId !== applyApprovalId) {
+      throw error;
+    }
     try {
-      chatBatchCandidate = await window.demoCreator.refreshChatBatchCandidate(candidate.candidateId);
+      const refreshed = await window.demoCreator.refreshChatBatchCandidate(candidate.candidateId);
+      if (isChatActionOwnerCurrent(projectId, projectFilePath) && chatBatchCandidate === candidate &&
+          refreshed.candidateId === candidateId &&
+          refreshed.projectId === projectId &&
+          refreshed.projectVersion === version &&
+          !isDirty() &&
+          !projectConflict) {
+        chatBatchCandidate = refreshed;
+      }
     } catch {
-      chatBatchCandidate = null;
+      if (isChatActionOwnerCurrent(projectId, projectFilePath) && chatBatchCandidate === candidate &&
+          candidate.candidateId === candidateId && candidate.projectVersion === projectVersion &&
+          version === projectVersion) {
+        chatBatchCandidate = null;
+      }
     }
     throw error;
   } finally {
     chatBusy = false;
     render();
+    restoreChatActionUiState(uiState);
   }
 }
 
@@ -4961,12 +6059,35 @@ async function undoChatChange(): Promise<void> {
     return;
   }
   const undoId = chatUndoId;
+  const projectId = project?.id;
+  const projectFilePath = activeProjectFilePath ?? "";
+  if (!projectId || !isChatActionOwnerCurrent(projectId, projectFilePath)) {
+    return;
+  }
+  const projectVersion = version;
+  const uiState = captureChatActionUiState();
   chatBusy = true;
   updateHeader();
   renderChatPanel();
   try {
     await metadataSaveQueue;
+    if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
+      return;
+    }
+    if (chatUndoId !== undoId || version !== projectVersion || isDirty() || projectConflict) {
+      setNotice("The project changed while Chat state was saving. Refresh before undoing this change.", true);
+      return;
+    }
     const result = await window.demoCreator.undoChatChange(undoId);
+    if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
+      return;
+    }
+    if ((version !== projectVersion && version !== result.snapshot.version) || chatUndoId !== undoId) {
+      projectConflict = true;
+      updateHeader();
+      setNotice("The change was undone, but the project changed before the result could be shown. Refresh the project.", true);
+      return;
+    }
     chatUndoId = null;
     chatAppliedChange = null;
     applySnapshot(result.snapshot);
@@ -4974,13 +6095,16 @@ async function undoChatChange(): Promise<void> {
     setNotice(result.warnings.join(" ") || "The last story change was undone and saved.");
     await persistChatState(true);
   } catch (error) {
-    if (error instanceof Error && error.message.includes("Undo is no longer available")) {
+    if (isChatActionOwnerCurrent(projectId, projectFilePath) &&
+        version === projectVersion && chatUndoId === undoId &&
+        error instanceof Error && error.message.includes("Undo is no longer available")) {
       chatUndoId = null;
     }
     throw error;
   } finally {
     chatBusy = false;
     render();
+    restoreChatActionUiState(uiState);
   }
 }
 
@@ -4989,12 +6113,35 @@ async function undoChatBatchChange(): Promise<void> {
     return;
   }
   const undoId = chatBatchUndoId;
+  const projectId = project?.id;
+  const projectFilePath = activeProjectFilePath ?? "";
+  if (!projectId || !isChatActionOwnerCurrent(projectId, projectFilePath)) {
+    return;
+  }
+  const projectVersion = version;
+  const uiState = captureChatActionUiState();
   chatBusy = true;
   updateHeader();
   renderChatPanel();
   try {
     await metadataSaveQueue;
+    if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
+      return;
+    }
+    if (chatBatchUndoId !== undoId || version !== projectVersion || isDirty() || projectConflict) {
+      setNotice("The project changed while Chat state was saving. Refresh before undoing this batch.", true);
+      return;
+    }
     const result = await window.demoCreator.undoChatBatchChange(undoId);
+    if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
+      return;
+    }
+    if ((version !== projectVersion && version !== result.snapshot.version) || chatBatchUndoId !== undoId) {
+      projectConflict = true;
+      updateHeader();
+      setNotice("The batch was undone, but the project changed before the result could be shown. Refresh the project.", true);
+      return;
+    }
     chatBatchUndoId = null;
     chatBatchAppliedChange = null;
     applySnapshot(result.snapshot);
@@ -5008,7 +6155,9 @@ async function undoChatBatchChange(): Promise<void> {
     setNotice(result.warnings.join(" ") || "The full batch was undone and saved.");
     await persistChatState(true);
   } catch (error) {
-    if (error instanceof Error && error.message.includes("Batch Undo is no longer available")) {
+    if (isChatActionOwnerCurrent(projectId, projectFilePath) &&
+        version === projectVersion && chatBatchUndoId === undoId &&
+        error instanceof Error && error.message.includes("Batch Undo is no longer available")) {
       chatBatchUndoId = null;
       chatBatchAppliedChange = null;
     }
@@ -5016,6 +6165,7 @@ async function undoChatBatchChange(): Promise<void> {
   } finally {
     chatBusy = false;
     render();
+    restoreChatActionUiState(uiState);
   }
 }
 
@@ -7166,14 +8316,13 @@ function renderEdition(edition: Edition): void {
   storySection.classList.add("edition-story-section");
   const cueList = document.createElement("div");
   cueList.className = "cue-list";
-  if (edition.story.cues.length === 0) {
+  const editorCues = renderEditorStoryCues(edition);
+  if (edition.story.cues.length === 0 && editorCues.length === 0) {
     cueList.append(emptyState("edit", "Start with one cue",
       "A cue pairs what the audience hears with the actions you plan to show. Add a cue below, or ask Chat to help draft the story."));
+  } else {
+    cueList.append(...editorCues);
   }
-  edition.story.cues.forEach((cue, index) => {
-    cueList.append(cueInsertion(edition, index));
-    cueList.append(renderCue(edition, cue, index));
-  });
   const cueActions = document.createElement("div");
   cueActions.className = "section-actions";
   cueActions.append(cueInsertion(edition, edition.story.cues.length));
@@ -7183,6 +8332,10 @@ function renderEdition(edition: Edition): void {
   page.append(storySection);
 
   page.append(referenceSection);
+  const proposalReview = renderEditionChatDiff(edition);
+  if (proposalReview.childElementCount) {
+    page.append(proposalReview);
+  }
   content.append(page);
   updateReviewCopyControls();
 }
@@ -7310,9 +8463,16 @@ function renderCue(edition: Edition, cue: Cue, index: number): HTMLElement {
   narration.id = `cue-narration-${cue.id}`;
   card.append(labelFor("Narration", narration));
 
-  cue.actions.forEach((action, actionIndex) => {
-    card.append(renderAction(edition, cue, action, actionIndex));
-  });
+  const actionAdditions = getAddedActionChangesBySavedPosition(edition, cue);
+  for (let position = 0; position <= cue.actions.length; position += 1) {
+    card.append(...renderEditorAddedActions(
+      edition,
+      actionAdditions.get(position) ?? []
+    ));
+    if (position < cue.actions.length) {
+      card.append(renderAction(edition, cue, cue.actions[position]!, position));
+    }
+  }
   card.append(actionInsertion(edition, cue, cue.actions.length));
   return card;
 }

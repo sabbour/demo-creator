@@ -49,8 +49,8 @@ interface PreparedBatchRequest extends ChatBatchRequestPreview {
 }
 
 interface CandidateRecord extends ChatCandidate {
+  sourceFilePath: string;
   descriptionOnly?: {
-    projectFilePath: string;
     description: string;
   };
   beforeStory: Story;
@@ -97,6 +97,22 @@ interface BatchUndoRecord {
     beforeReviewState: "draft" | "reviewed";
     appliedStory: Story;
   }>;
+}
+
+function preserveSavedCueComponentRefs(before: Story, after: Story): Story {
+  const savedCues = new Map(before.cues.map((cue) => [cue.id, cue]));
+  return {
+    cues: after.cues.map((cue) => {
+      const saved = savedCues.get(cue.id);
+      if (!saved) return cue;
+      if (saved.componentRef === undefined) {
+        const preserved = { ...cue };
+        delete preserved.componentRef;
+        return preserved;
+      }
+      return { ...cue, componentRef: structuredClone(saved.componentRef) };
+    })
+  };
 }
 
 export class ChatService {
@@ -465,11 +481,12 @@ export class ChatService {
           throw new Error(`The target edition "${editionId}" no longer exists.`);
         }
 
+        const preservedStory = preserveSavedCueComponentRefs(target.story, story);
         return {
           editionId,
           editionName: target.editionName,
-          story,
-          diff: buildStoryDiff(target.story, story)
+          story: preservedStory,
+          diff: buildStoryDiff(target.story, preservedStory)
         };
       });
       const before = request.editions.map((target) => {
@@ -497,7 +514,7 @@ export class ChatService {
         modelId: request.modelId,
         referenceIds: (request.references ?? []).map(({ referenceId }) => referenceId),
         referenceDigests: [...request.referenceDigests],
-        resultDigest: digest(result.editions),
+        resultDigest: digest(editions.map(({ editionId, story }) => ({ editionId, story }))),
         diffDigest: digest(editions.map(({ editionId, diff }) => ({ editionId, diff }))),
         before
       };
@@ -556,9 +573,9 @@ export class ChatService {
       const current = this.projectStore.getOpenProjectContext();
       await this.projectStore.assertCurrentVersion(request.projectVersion);
       if (
+        current.filePath !== request.sourceFilePath ||
         current.project.id !== request.projectId ||
         current.version !== request.projectVersion ||
-        (request.descriptionOnly && current.filePath !== request.sourceFilePath) ||
         !this.copilot.isModelAvailable(request.modelId)
       ) {
         throw new Error("The project, edition, model, or saved version changed. Review the request again.");
@@ -578,7 +595,10 @@ export class ChatService {
         this.canvasOwnerContext(request)
       );
       canvasOwnerCreated = !request.descriptionOnly;
-      const story = validateStory(generated.story);
+      const story = preserveSavedCueComponentRefs(
+        request.sourceStory,
+        validateStory(generated.story)
+      );
       let a2uiUnavailable = false;
       let a2uiSurface: ChatCandidate["a2uiSurface"];
       try {
@@ -597,9 +617,9 @@ export class ChatService {
       await this.projectStore.assertCurrentVersion(request.projectVersion);
       const after = this.projectStore.getOpenProjectContext();
       if (
+        after.filePath !== request.sourceFilePath ||
         after.project.id !== request.projectId ||
-        after.version !== request.projectVersion ||
-        (request.descriptionOnly && after.filePath !== request.sourceFilePath)
+        after.version !== request.projectVersion
       ) {
         throw new Error("The project changed while the proposal was being generated. Reload and prepare a new request.");
       }
@@ -619,6 +639,7 @@ export class ChatService {
         projectId: request.projectId,
         editionId: request.editionId,
         projectVersion: request.projectVersion,
+        sourceFilePath: request.sourceFilePath,
         story,
         diff,
         ...(a2uiSurface ? { a2uiSurface } : {}),
@@ -627,7 +648,7 @@ export class ChatService {
         beforeReviewState: afterEdition.reviewState,
         diffDigest: digest(diff),
         ...(request.descriptionOnly ? {
-          descriptionOnly: { projectFilePath: request.sourceFilePath, description: request.prompt }
+          descriptionOnly: { description: request.prompt }
         } : {})
       };
       this.candidate = record;
@@ -681,7 +702,8 @@ export class ChatService {
         try {
           const current = this.projectStore.getOpenProjectContext();
           const edition = current.project.editions.find((item) => item.id === request.editionId);
-          return current.project.id === request.projectId &&
+          return current.filePath === request.sourceFilePath &&
+            current.project.id === request.projectId &&
             current.version === request.projectVersion &&
             Boolean(edition && JSON.stringify(edition.story) === JSON.stringify(sourceStory));
         } catch {
@@ -732,18 +754,15 @@ export class ChatService {
     const candidate = this.requireCandidate(candidateId);
     const current = this.projectStore.getOpenProjectContext();
     await this.projectStore.assertCurrentVersion(current.version);
-    if (candidate.descriptionOnly && (
-      current.filePath !== candidate.descriptionOnly.projectFilePath ||
-      current.project.id !== candidate.projectId ||
-      current.project.description !== candidate.descriptionOnly.description
-    )) {
+    if (current.filePath !== candidate.sourceFilePath || current.project.id !== candidate.projectId) {
+      this.candidate = undefined;
+      throw new Error(candidate.descriptionOnly
+        ? "The project or its description changed. Prepare a new description-only draft."
+        : "This proposal is stale. Reload the project and prepare a new consented request.");
+    }
+    if (candidate.descriptionOnly && current.project.description !== candidate.descriptionOnly.description) {
       this.candidate = undefined;
       throw new Error("The project or its description changed. Prepare a new description-only draft.");
-    }
-    if (!candidate.descriptionOnly &&
-        (current.project.id !== candidate.projectId || current.version !== candidate.projectVersion)) {
-      this.candidate = undefined;
-      throw new Error("This proposal is stale. Reload the project and prepare a new consented request.");
     }
     const edition = current.project.editions.find((item) => item.id === candidate.editionId);
     if (!edition || (
@@ -761,7 +780,7 @@ export class ChatService {
       this.candidate = undefined;
       throw new Error("The displayed change proposal is invalid. Prepare a new consented request.");
     }
-    if (candidate.descriptionOnly && current.version !== candidate.projectVersion) {
+    if (current.version !== candidate.projectVersion) {
       candidate.beforeStory = structuredClone(edition.story);
       candidate.beforeReviewState = edition.reviewState;
       candidate.projectVersion = current.version;
@@ -858,17 +877,18 @@ export class ChatService {
     try {
       await this.projectStore.assertCurrentVersion(candidate.projectVersion);
     } catch {
-      this.candidate = undefined;
+      delete candidate.a2uiSurface;
       throw new Error("The project changed. Prepare a new proposal before using this action.");
     }
     const edition = context.project.editions.find((item) => item.id === candidate.editionId);
     if (
+      context.filePath !== candidate.sourceFilePath ||
       context.project.id !== candidate.projectId ||
       context.version !== candidate.projectVersion ||
       !edition ||
       JSON.stringify(edition.story) !== JSON.stringify(candidate.beforeStory)
     ) {
-      this.candidate = undefined;
+      delete candidate.a2uiSurface;
       throw new Error("The project changed. Prepare a new proposal before using this action.");
     }
     return {
@@ -912,13 +932,15 @@ export class ChatService {
     this.busy = true;
     try {
       const context = this.projectStore.getOpenProjectContext();
+      if (context.filePath !== candidate.sourceFilePath || context.project.id !== candidate.projectId) {
+        this.candidate = undefined;
+        throw new Error(candidate.descriptionOnly
+          ? "The project or its description changed. Prepare a new description-only draft."
+          : "The change proposal belongs to a different project file. Prepare a new request.");
+      }
       if (candidate.descriptionOnly) {
         await this.projectStore.assertCurrentVersion(context.version);
-        if (
-          context.filePath !== candidate.descriptionOnly.projectFilePath ||
-          context.project.id !== candidate.projectId ||
-          context.project.description !== candidate.descriptionOnly.description
-        ) {
+        if (context.project.description !== candidate.descriptionOnly.description) {
           this.candidate = undefined;
           throw new Error("The project or its description changed. Prepare a new description-only draft.");
         }
@@ -1180,7 +1202,7 @@ export class ChatService {
     }
     this.prepared = undefined;
     this.preparedBatch = undefined;
-    if (!this.candidate?.descriptionOnly) this.candidate = undefined;
+    if (this.candidate) delete this.candidate.a2uiSurface;
     this.batchCandidate = undefined;
     this.undo = undefined;
     this.batchUndo = undefined;

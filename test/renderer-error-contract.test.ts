@@ -274,6 +274,7 @@ test("Changes actions pass Apply and Discard promises to the existing run handle
     Error,
     projectConflict: false,
     updateHeader: () => { headerUpdates++; },
+    refreshEditorProposalDisplay: () => {},
     setNotice: (text: string, isError = false) => notices.push([text, isError])
   };
   const run = loadFunction(source, "run", context);

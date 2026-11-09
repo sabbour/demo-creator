@@ -9,9 +9,28 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { Listbox, Option } from "@fluentui/react-components";
 import { DocumentRegular, LinkRegular } from "@fluentui/react-icons";
 import * as ts from "typescript";
+import { buildStoryDiff } from "../src/shared/chat.js";
+import type { Story } from "../src/shared/model.js";
 
 type TestContext = Record<string, unknown>;
 type TestFunction = (...args: unknown[]) => unknown;
+type RendererDiffEntry = {
+  id: string;
+  kind: "added" | "changed" | "moved" | "removed";
+  label: string;
+  subject: "cue" | "action";
+  cueId: string;
+  actionId?: string;
+  before?: string;
+  after?: string;
+};
+type RendererReviewCursor = {
+  candidateId: string;
+  projectId: string;
+  editionId: string;
+  projectVersion: string;
+  changeId: string;
+};
 
 async function readSource(file: string): Promise<string> {
   const ref = process.env.RENDERER_UI_SOURCE_REF;
@@ -44,16 +63,25 @@ type RendererMockNode = {
   tag: string;
   className: string;
   title: string;
+  disabled: boolean;
+  tabIndex: number;
+  focused: boolean;
+  attributes: Record<string, string>;
+  scrollOptions?: { block: string };
   text?: string;
   dataset: Record<string, string>;
   children: RendererMockNode[];
   action?: () => void;
-  classList: { add(...names: string[]): void };
+  classList: {
+    add(...names: string[]): void;
+    toggle(name: string, force?: boolean): void;
+  };
   setAttribute(name: string, value: string): void;
   append(...items: RendererMockNode[]): void;
   prepend(...items: RendererMockNode[]): void;
   focus(): void;
-};
+  scrollIntoView(options: { block: string }): void;
+}
 
 function rendererMockNode(tag: string): RendererMockNode {
   return {
@@ -61,14 +89,188 @@ function rendererMockNode(tag: string): RendererMockNode {
     tag,
     className: "",
     title: "",
+    disabled: false,
+    tabIndex: -1,
+    focused: false,
+    attributes: {},
     dataset: {},
     children: [],
-    classList: { add: () => {} },
-    setAttribute: () => {},
+    classList: { add: () => {}, toggle: () => {} },
+    setAttribute(name, value) { this.attributes[name] = value; },
     append(...items) { this.children.push(...items); },
     prepend(...items) { this.children.unshift(...items); },
-    focus: () => {}
+    focus() { this.focused = true; },
+    scrollIntoView(options) { this.scrollOptions = options; }
   };
+}
+
+function rendererMockText(node: RendererMockNode): string {
+  return [node.text, ...node.children.map(rendererMockText)].filter(Boolean).join(" ");
+}
+
+function chat41Stories(): { before: Story; after: Story; changes: RendererDiffEntry[] } {
+  const before: Story = {
+    cues: [
+      {
+        id: "cue-a",
+        narration: "Before narration\nComponent reference: authored note",
+        componentRef: { packId: "hidden-before", packVersion: "1.0", componentId: "before" },
+        actions: [
+          { id: "action-a", kind: "click", summary: "Before summary", target: "None" },
+          { id: "action-b", kind: "scroll", summary: "Keep", target: "Viewport" },
+          { id: "action-removed", kind: "type", summary: "Remove this action", target: "Old target" }
+        ]
+      },
+      { id: "cue-b", narration: "Second cue", actions: [] }
+    ]
+  };
+  const after = structuredClone(before);
+  const firstCue = after.cues[0]!;
+  firstCue.narration = "After narration\nComponent reference: authored update";
+  firstCue.componentRef = { packId: "hidden-after", packVersion: "2.0", componentId: "after" };
+  firstCue.actions[0]!.summary = "None";
+  delete firstCue.actions[0]!.target;
+  firstCue.actions.splice(1, 1);
+  firstCue.actions.splice(1, 0, {
+    id: "action-new",
+    kind: "select",
+    summary: "Choose row",
+    target: "None"
+  });
+  firstCue.actions.splice(2, 1);
+  after.cues.splice(1, 0, {
+    id: "cue-new",
+    narration: "New cue",
+    componentRef: { packId: "hidden-added", packVersion: "1.0", componentId: "added" },
+    actions: [{ id: "action-new-cue", kind: "click", summary: "Open item", target: "Card" }]
+  });
+  const movedAction = structuredClone(before.cues[0]!.actions[1]!);
+  movedAction.kind = "select";
+  movedAction.summary = "Moved and edited";
+  movedAction.target = "New target";
+  after.cues[2]!.actions.unshift(movedAction);
+  return {
+    before,
+    after,
+    changes: buildStoryDiff(before, after)
+  };
+}
+
+function createChat41RendererContext(before: Story, after: Story, changes: RendererDiffEntry[]): {
+  candidate: {
+    candidateId: string;
+    projectId: string;
+    projectVersion: string;
+    editionId: string;
+    story: Story;
+    diff: RendererDiffEntry[];
+    rendererReviewCursor?: RendererReviewCursor;
+  };
+  edition: {
+    id: string;
+    name: string;
+    story: Story;
+    referenceIds: string[];
+    reviewState: "draft";
+  };
+  context: TestContext;
+  nodes: RendererMockNode[];
+  buttons: RendererMockNode[];
+  notices: string[];
+} {
+  const edition = {
+    id: "edition-1",
+    name: "Launch",
+    story: structuredClone(before),
+    referenceIds: [],
+    reviewState: "draft" as const
+  };
+  const project = { id: "project-1", editions: [edition] };
+  const candidate: {
+    candidateId: string;
+    projectId: string;
+    projectVersion: string;
+    editionId: string;
+    story: Story;
+    diff: RendererDiffEntry[];
+    rendererReviewCursor?: RendererReviewCursor;
+  } = {
+    candidateId: "candidate-1",
+    projectId: "project-1",
+    projectVersion: "revision-1",
+    editionId: "edition-1",
+    story: structuredClone(after),
+    diff: changes
+  };
+  const nodes: RendererMockNode[] = [];
+  const buttons: RendererMockNode[] = [];
+  const notices: string[] = [];
+  const context: TestContext = {
+    document: {
+      createElement: (tag: string) => {
+        const node = rendererMockNode(tag);
+        nodes.push(node);
+        return node;
+      },
+      getElementById: (id: string) => nodes.find((node) => node.id === id) ?? null
+    },
+    project,
+    chatCandidate: candidate,
+    chatBatchCandidate: null,
+    chatAppliedChange: null,
+    projectConflict: false,
+    version: "revision-1",
+    view: { kind: "project" },
+    isDirty: () => false,
+    isWorkspaceBusy: () => false,
+    textElement: (_tag: string, text: string, className = "") =>
+      Object.assign(rendererMockNode("text"), { text, className }),
+    fluentIcon: () => rendererMockNode("icon"),
+    button: (label: string, action: () => void) => {
+      const node = Object.assign(rendererMockNode("button"), { text: label, action });
+      buttons.push(node);
+      return node;
+    },
+    makeSection: (title: string, description: string) => {
+      const section = rendererMockNode("section");
+      section.append(
+        Object.assign(rendererMockNode("text"), { text: title }),
+        Object.assign(rendererMockNode("text"), { text: description })
+      );
+      return section;
+    },
+    cueInsertion: (_edition: unknown, index: number) => {
+      const node = rendererMockNode("cue-insertion");
+      node.dataset.savedPosition = String(index);
+      return node;
+    },
+    actionInsertion: (_edition: unknown, _cue: unknown, index: number) => {
+      const node = rendererMockNode("action-insertion");
+      node.dataset.savedPosition = String(index);
+      return node;
+    },
+    renderCue: (_edition: unknown, cue: { id: string }) => {
+      const node = rendererMockNode("saved-cue");
+      node.dataset.cueId = cue.id;
+      return node;
+    },
+    renderAction: (_edition: unknown, cue: { id: string }, action: { id: string }) => {
+      const node = rendererMockNode("saved-action");
+      node.dataset.cueId = cue.id;
+      node.dataset.actionId = action.id;
+      return node;
+    },
+    inputField: () => rendererMockNode("input"),
+    labelFor: (label: string) => Object.assign(rendererMockNode("label"), { text: label }),
+    selectCanvasItem: () => {},
+    moveCue: () => {},
+    removeCue: () => {},
+    changed: () => {},
+    chatState: null,
+    render: () => {},
+    setNotice: (message: string) => notices.push(message)
+  };
+  return { candidate, edition, context, nodes, buttons, notices };
 }
 
 test("mention suggestions use a direct Fluent listbox with named, typed options", async () => {
@@ -530,7 +732,13 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
         outcome: "sent"
       }]
     },
-    project: { editions: [] },
+    project: { id: "project-1", editions: [] },
+    chatCandidate: null,
+    chatBatchCandidate: null,
+    projectConflict: false,
+    version: "version-1",
+    isDirty: () => false,
+    isWorkspaceBusy: () => false,
     chatBusy: true,
     generating: false,
     chatRequestActive: true,
@@ -576,14 +784,237 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
   assert.equal(history.children.some((item) => item.className.includes("chat-progress")), false);
 });
 
+test("stale single and batch proposals expose a refresh action", async () => {
+  const source = await readSource("index.ts");
+  const buttons: RendererMockNode[] = [];
+  const history = {
+    scrollTop: 0,
+    scrollHeight: 100,
+    clientHeight: 100,
+    children: [] as RendererMockNode[],
+    replaceChildren() { this.children = []; },
+    append(item: RendererMockNode) { this.children.push(item); }
+  };
+  const liveCard = {
+    hidden: false,
+    children: [] as RendererMockNode[],
+    replaceChildren() { this.children = []; },
+    append(...items: RendererMockNode[]) { this.children.push(...items); }
+  };
+  const candidate = {
+    candidateId: "candidate-1",
+    projectId: "project-1",
+    projectVersion: "version-1",
+    editionId: "edition-1",
+    story: { cues: [] },
+    diff: [{ id: "change-1" }]
+  };
+  const refreshCalls: boolean[] = [];
+  const context: TestContext = {
+    document: { createElement: rendererMockNode },
+    chatHistory: history,
+    chatLiveCard: liveCard,
+    chatState: {
+      messages: [{
+        id: "candidate-message",
+        role: "assistant",
+        text: "Proposed changes",
+        createdAt: "2026-11-06T08:00:00.000Z",
+        outcome: "candidate"
+      }]
+    },
+    chatCandidate: candidate,
+    chatBatchCandidate: null,
+    chatAppliedChange: null,
+    chatStream: null,
+    chatFailure: null,
+    chatBusy: false,
+    generating: false,
+    chatRequestActive: false,
+    chatRequestDispatched: false,
+    project: {
+      id: "project-1",
+      editions: [{ id: "edition-1", name: "Launch" }]
+    },
+    projectConflict: false,
+    version: "version-2",
+    isDirty: () => false,
+    isWorkspaceBusy: () => false,
+    chatPendingLabel: () => null,
+    formatChatTime: () => "time",
+    renderChatMarkdown: () => rendererMockNode("markdown"),
+    textElement: (_tag: string, text: string, className = "") =>
+      Object.assign(rendererMockNode("text"), { text, className }),
+    button: (label: string, action: () => void, options?: { disabled?: boolean }) => {
+      const element = Object.assign(rendererMockNode("button"), {
+        text: label,
+        action,
+        disabled: options?.disabled ?? false
+      });
+      buttons.push(element);
+      return element;
+    },
+    getMentionDisplayLabel: () => null,
+    refreshChatProposal: (batch = false) => { refreshCalls.push(batch); },
+    openBatchEditionReview: () => {},
+    discardChatBatchCandidate: () => {},
+    applyChatBatchProposal: () => {},
+    run: () => {},
+    window: { demoCreator: { openExternalLink: () => {} } }
+  };
+  const renderHistory = loadFunction(source, "renderChatHistory", context);
+  renderHistory();
+  const refreshSingle = buttons.find((item) => item.text === "Refresh comparison");
+  assert.ok(refreshSingle);
+  assert.equal(refreshSingle.disabled, false);
+  refreshSingle.action?.();
+  assert.deepEqual(refreshCalls, [false]);
+
+  context.chatCandidate = null;
+  context.chatBatchCandidate = {
+    candidateId: "batch-1",
+    projectId: "project-1",
+    projectVersion: "version-1",
+    applyApprovalId: "approval-1",
+    editions: [{
+      editionId: "edition-1",
+      editionName: "Launch",
+      story: { cues: [] },
+      diff: [{ id: "change-1" }]
+    }]
+  };
+  const renderLiveCard = loadFunction(source, "renderChatLiveCard", context);
+  renderLiveCard();
+  const refreshBatch = buttons.filter((item) => item.text === "Refresh comparison").at(-1);
+  assert.ok(refreshBatch);
+  assert.equal(refreshBatch.disabled, false);
+  assert.equal(buttons.find((item) => item.text === "Apply changes")?.disabled, true);
+  refreshBatch.action?.();
+  assert.deepEqual(refreshCalls, [false, true]);
+});
+
+test("refreshing a stale proposal keeps the owning project and rotated approval", async () => {
+  const source = await readSource("index.ts");
+  const candidate = {
+    candidateId: "candidate-1",
+    applyApprovalId: "approval-old",
+    projectId: "project-1",
+    projectVersion: "version-1"
+  };
+  const notices: string[] = [];
+  const context: TestContext = {
+    project: { id: "project-1" },
+    version: "version-2",
+    activeProjectFilePath: "C:\\projects\\story",
+    projectConflict: false,
+    isDirty: () => false,
+    isWorkspaceBusy: () => false,
+    projectPathIdentity: (filePath: string) => filePath.toLowerCase(),
+    chatCandidate: candidate,
+    chatBatchCandidate: null,
+    chatBusy: false,
+    metadataSaveQueue: Promise.resolve(),
+    captureChatActionUiState: () => ({
+      projectId: "project-1",
+      projectFilePath: "C:\\projects\\story"
+    }),
+    restoreChatActionUiState: () => {},
+    updateHeader: () => {},
+    renderChatPanel: () => {},
+    render: () => {},
+    setNotice: (message: string) => notices.push(message),
+    window: {
+      demoCreator: {
+        refreshChatCandidate: async () => ({
+          ...candidate,
+          applyApprovalId: "approval-rotated",
+          projectVersion: "version-2"
+        })
+      }
+    }
+  };
+  loadFunction(source, "isChatActionOwnerCurrent", context);
+  loadFunction(source, "isChatCandidateContextCurrent", context);
+  const refresh = loadFunction(source, "refreshChatProposal", context);
+  await (refresh() as Promise<void>);
+  assert.equal((context.chatCandidate as { applyApprovalId: string }).applyApprovalId, "approval-rotated");
+  assert.ok(notices.some((message) => message.includes("Comparison refreshed")));
+
+  context.chatCandidate = null;
+  const batchCandidate = {
+    candidateId: "batch-1",
+    applyApprovalId: "batch-approval-old",
+    projectId: "project-1",
+    projectVersion: "version-1",
+    editions: []
+  };
+  context.chatBatchCandidate = batchCandidate;
+  context.window = {
+    demoCreator: {
+      refreshChatBatchCandidate: async () => ({
+        ...batchCandidate,
+        applyApprovalId: "batch-approval-rotated",
+        projectVersion: "version-2"
+      })
+    }
+  };
+  await (refresh(true) as Promise<void>);
+  assert.equal((context.chatBatchCandidate as { applyApprovalId: string }).applyApprovalId, "batch-approval-rotated");
+
+  const staleCandidate = {
+    candidateId: "candidate-2",
+    applyApprovalId: "approval-old-2",
+    projectId: "project-1",
+    projectVersion: "version-1"
+  };
+  context.chatBatchCandidate = null;
+  context.chatCandidate = staleCandidate;
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  let finishRefresh!: (value: unknown) => void;
+  context.window = {
+    demoCreator: {
+      refreshChatCandidate: () => {
+        markStarted();
+        return new Promise((resolve) => { finishRefresh = resolve; });
+      }
+    }
+  };
+  const refreshingOtherOwner = refresh() as Promise<void>;
+  await started;
+  context.activeProjectFilePath = "C:\\projects\\other-copy";
+  finishRefresh({
+    ...staleCandidate,
+    applyApprovalId: "approval-wrong-owner",
+    projectVersion: "version-2"
+  });
+  await refreshingOtherOwner;
+  assert.equal(context.chatCandidate, staleCandidate);
+});
+
 test("review and diff navigation keep Chat focus, select Editor, and fall back without changing the source", async () => {
   const source = await readSource("index.ts");
-  const cue = { id: "cue-1", actions: [{ id: "action-1" }] };
+  const cue: Story["cues"][number] = {
+    id: "cue-1",
+    narration: "Saved cue",
+    actions: [{ id: "action-1", kind: "click", summary: "Open", target: "Button" }]
+  };
   const project = {
     id: "project-1",
     editions: [{ id: "edition-1", name: "Launch", story: { cues: [cue] } }]
   };
-  const candidate = {
+  const candidate: {
+    candidateId: string;
+    projectId: string;
+    projectVersion: string;
+    editionId: string;
+    story: Story;
+    diff: Array<{ id: string }>;
+    rendererReviewCursor?: RendererReviewCursor;
+  } = {
+    candidateId: "candidate-1",
+    projectId: "project-1",
+    projectVersion: "version-1",
     editionId: "edition-1",
     story: structuredClone(project.editions[0]!.story),
     diff: [{ id: "change-1" }]
@@ -639,7 +1070,10 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
     chatRequestDispatched: false,
     chatStream: null,
     chatCandidate: candidate,
+    chatBatchCandidate: null,
+    chatAppliedChange: null,
     project,
+    projectConflict: false,
     version: "version-1",
     chatMessageInput,
     canvasOpeners,
@@ -650,6 +1084,7 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
     chatSelectedEditionId: "",
     view: { kind: "project" },
     isWorkspaceBusy: () => false,
+    isDirty: () => false,
     clearChatRequestDetails: () => {},
     newId: () => `canvas-${++canvasNumber}`,
     render: () => {},
@@ -696,7 +1131,14 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
   assert.equal(buttons.filter((button) => button.text === "Review changes").length, 1);
   review?.action?.();
   assert.equal(canvasOpeners.get("canvas-1"), "chat-review-changes");
-  assert.equal(editionCanvasPanes.get("edition-1"), "changes");
+  assert.equal(editionCanvasPanes.get("edition-1"), "editor");
+  assert.deepEqual(JSON.parse(JSON.stringify(candidate.rendererReviewCursor)), {
+    candidateId: "candidate-1",
+    projectId: "project-1",
+    editionId: "edition-1",
+    projectVersion: "version-1",
+    changeId: "change-1"
+  });
 
   const change = {
     id: "change-1",
@@ -751,9 +1193,720 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
   assert.equal(canvasOpeners.has("canvas-1"), false);
   review?.action?.();
   assert.equal(chatState.canvases.at(-1)?.editionId, "edition-1");
-  assert.equal(editionCanvasPanes.get("edition-1"), "changes");
+  assert.equal(editionCanvasPanes.get("edition-1"), "editor");
   assert.equal(canvasOpeners.get("canvas-2"), "chat-review-changes");
   assert.match(source, /setNotice\("Review the proposed changes in the edition's Changes view\. Apply or Discard from Chat\."\)/);
+});
+
+test("Editor preview keeps saved cues and actions and places proposal additions at saved positions", async () => {
+  const source = await readSource("index.ts");
+  const { before, after, changes } = chat41Stories();
+  const { candidate, edition, context } = createChat41RendererContext(before, after, changes);
+  loadFunction(source, "editorDiffLocation", context);
+  loadFunction(source, "renderDiffEntry", context);
+  loadFunction(source, "renderEditorDiffEntry", context);
+  loadFunction(source, "getAddedCueChangesBySavedPosition", context);
+  loadFunction(source, "renderEditorAddedCues", context);
+  const renderStoryCues = loadFunction(source, "renderEditorStoryCues", context);
+  const cueNodes = renderStoryCues(edition) as RendererMockNode[];
+
+  assert.deepEqual(Array.from(cueNodes, (node) =>
+    node.dataset.proposedCueId
+      ? `proposal:${node.dataset.proposedCueId}`
+      : node.tag === "cue-insertion"
+        ? `insert:${node.dataset.savedPosition}`
+        : node.tag === "saved-cue"
+          ? `saved:${node.dataset.cueId}`
+          : node.tag
+  ), [
+    "insert:0",
+    "saved:cue-a",
+    "proposal:cue-new",
+    "insert:1",
+    "saved:cue-b",
+  ]);
+
+  loadFunction(source, "getAddedActionChangesBySavedPosition", context);
+  loadFunction(source, "renderEditorAddedActions", context);
+  const renderCue = loadFunction(source, "renderCue", context);
+  const cueCard = renderCue(edition, edition.story.cues[0]!, 0) as RendererMockNode;
+  const actionRows = cueCard.children.filter((node) =>
+    node.dataset.actionId || node.dataset.proposedActionId
+  );
+  assert.deepEqual(actionRows.map((node) => node.dataset.actionId ?? node.dataset.proposedActionId), [
+    "action-a",
+    "action-new",
+    "action-b",
+    "action-removed"
+  ]);
+
+  assert.deepEqual(
+    new Set(changes.map((change) => change.kind)),
+    new Set(["added", "changed", "moved", "removed"])
+  );
+  const renderDiffEntry = loadFunction(source, "renderDiffEntry", context);
+  const renderChangeText = (id: string): string => {
+    const change = changes.find((item) => item.id === id);
+    assert.ok(change, `Expected diff entry ${id}.`);
+    return rendererMockText(renderDiffEntry(change, edition.id, false) as RendererMockNode);
+  };
+  assert.match(renderChangeText("cue:cue-a:narration"), /Before Cue ID cue-a/);
+  assert.match(renderChangeText("cue:cue-a:narration"), /Narration Before narration/);
+  assert.match(renderChangeText("cue:cue-a:narration"), /Proposed Cue ID cue-a/);
+  assert.match(renderChangeText("cue:cue-a:narration"), /Narration After narration/);
+  assert.match(renderChangeText("action:action-a:summary"), /Summary Before summary/);
+  assert.match(renderChangeText("action:action-a:summary"), /Summary None/);
+  assert.match(renderChangeText("action:action-a:target"), /Target None/);
+  assert.match(renderChangeText("action:action-a:target"), /Target \(not set\)/);
+  assert.match(renderChangeText("action:action-removed:removed"), /Remove this action/);
+  assert.match(renderChangeText("action:action-removed:removed"), /Not present/);
+
+  const movedAction = changes.find((change) => change.kind === "moved" && change.actionId === "action-b");
+  assert.ok(movedAction);
+  assert.equal(movedAction.cueId, "cue-a");
+  const renderedMove = renderDiffEntry(movedAction, edition.id, false) as RendererMockNode;
+  const moveText = rendererMockText(renderedMove);
+  assert.match(moveText, /Cue ID cue-a/);
+  assert.match(moveText, /Cue order 1 of 2/);
+  assert.match(moveText, /Action ID action-b/);
+  assert.match(moveText, /Action order 2 of 3/);
+  assert.match(moveText, /Cue ID cue-b/);
+  assert.match(moveText, /Cue order 3 of 3/);
+  assert.match(moveText, /Action order 1 of 1/);
+  assert.match(renderChangeText("action:action-b:kind"), /Kind scroll/);
+  assert.match(renderChangeText("action:action-b:kind"), /Kind select/);
+  assert.match(renderChangeText("action:action-b:summary"), /Summary Keep/);
+  assert.match(renderChangeText("action:action-b:summary"), /Summary Moved and edited/);
+  assert.match(renderChangeText("action:action-b:target"), /Target Viewport/);
+  assert.match(renderChangeText("action:action-b:target"), /Target New target/);
+  assert.equal(candidate.candidateId, renderedMove.dataset.candidateId);
+  assert.deepEqual(edition.story, before);
+
+  const emptyStory: Story = { cues: [] };
+  const proposedFirstCue: Story = {
+    cues: [{ id: "cue-first", narration: "Draft first cue", actions: [] }]
+  };
+  const emptyFixture = createChat41RendererContext(
+    emptyStory,
+    proposedFirstCue,
+    buildStoryDiff(emptyStory, proposedFirstCue)
+  );
+  loadFunction(source, "editorDiffLocation", emptyFixture.context);
+  loadFunction(source, "renderDiffEntry", emptyFixture.context);
+  loadFunction(source, "renderEditorDiffEntry", emptyFixture.context);
+  loadFunction(source, "getAddedCueChangesBySavedPosition", emptyFixture.context);
+  loadFunction(source, "renderEditorAddedCues", emptyFixture.context);
+  const renderEmptyStoryCues = loadFunction(source, "renderEditorStoryCues", emptyFixture.context);
+  const emptyPreview = renderEmptyStoryCues(emptyFixture.edition) as RendererMockNode[];
+  assert.deepEqual(Array.from(emptyPreview, (node) => node.dataset.proposedCueId), ["cue-first"]);
+  const renderEditionSource = findFunction(source, "renderEdition").getText();
+  assert.match(renderEditionSource, /const editorCues = renderEditorStoryCues\(edition\)/);
+  assert.match(renderEditionSource, /edition\.story\.cues\.length === 0 && editorCues\.length === 0/);
+
+  const appliedChange: RendererDiffEntry = {
+    id: "action:action-a:summary",
+    kind: "changed",
+    label: "Action summary",
+    subject: "action",
+    cueId: "cue-a",
+    actionId: "action-a",
+    before: "",
+    after: "None"
+  };
+  edition.story = structuredClone(after);
+  context.chatCandidate = null;
+  context.chatAppliedChange = {
+    projectId: "project-1",
+    editionId: edition.id,
+    changes: [appliedChange]
+  };
+  const renderedApplied = renderDiffEntry(appliedChange, edition.id, false, "Saved") as RendererMockNode;
+  const appliedText = rendererMockText(renderedApplied);
+  assert.match(appliedText, /Before \(empty\)/);
+  assert.match(appliedText, /Saved Cue ID cue-a/);
+  assert.match(appliedText, /Summary None/);
+  assert.doesNotMatch(appliedText, /Story snapshot unavailable/);
+
+  const componentChange: RendererDiffEntry = {
+    id: "cue:cue-a:component",
+    kind: "changed",
+    label: "Component reference changed",
+    subject: "cue",
+    cueId: "cue-a",
+    before: "Component reference: authored note",
+    after: "Component reference: authored update"
+  };
+  const renderedAuthoredText = renderDiffEntry(componentChange, edition.id, false, "Saved") as RendererMockNode;
+  const hiddenComponentText = rendererMockText(renderedAuthoredText);
+  assert.match(hiddenComponentText, /Stored hidden data/);
+  assert.doesNotMatch(hiddenComponentText, /hidden-before|hidden-after|componentId/);
+
+  context.chatAppliedChange = null;
+  context.chatBatchAppliedChange = {
+    projectId: "project-1",
+    editions: [{ editionId: edition.id, changes: [appliedChange] }]
+  };
+  assert.doesNotThrow(() => renderDiffEntry(appliedChange, edition.id, false, "Saved"));
+});
+
+test("Chat apply, discard, and undo ignore stale async contexts and retain UI state", async () => {
+  const source = await readSource("index.ts");
+  const replacementFocus = {
+    id: "",
+    isConnected: true,
+    tagName: "TEXTAREA",
+    focusCalls: 0,
+    range: [] as unknown[],
+    focus() { this.focusCalls++; },
+    getAttribute(name: string) { return name === "aria-label" ? "Action summary" : null; },
+    setSelectionRange(start: number, end: number, direction?: string) {
+      this.range = [start, end, direction];
+    }
+  };
+  const focusOwner = {
+    dataset: { actionId: "action-a" },
+    querySelectorAll: () => [replacementFocus]
+  };
+  const chatFallback = { focusCalls: 0, focus() { this.focusCalls++; } };
+  let focusedId = "";
+  const focused = {
+    id: focusedId,
+    isConnected: true,
+    tagName: "TEXTAREA",
+    selectionStart: 2,
+    selectionEnd: 5,
+    selectionDirection: "backward",
+    focusCalls: 0,
+    range: [] as unknown[],
+    focus() { this.focusCalls++; },
+    setSelectionRange(start: number, end: number, direction?: string) {
+      this.range = [start, end, direction];
+    },
+    getAttribute(name: string) { return name === "aria-label" ? "Action summary" : null; },
+    closest() { return focusOwner; }
+  };
+  const body = {};
+  const notices: string[] = [];
+  const context: TestContext = {
+    document: {
+      activeElement: focused,
+      body,
+      getElementById: (id: string) => id === focusedId ? focused : null
+    },
+    content: { scrollTop: 18, querySelectorAll: () => [] },
+    chatHistory: { scrollTop: 42 },
+    chatMessageInput: chatFallback,
+    activeProjectFilePath: "C:\\projects\\story",
+    navigator: { platform: "Win32" },
+    project: { id: "project-1" },
+    version: "version-1",
+    projectConflict: false,
+    isDirty: () => false,
+    isWorkspaceBusy: () => false,
+    updateHeader: () => {},
+    renderChatPanel: () => {},
+    render: () => {},
+    setNotice: (message: string) => notices.push(message),
+    notices,
+    chatBusy: false
+  };
+  loadFunction(source, "projectPathIdentity", context);
+  loadFunction(source, "isChatActionOwnerCurrent", context);
+  loadFunction(source, "isChatCandidateContextCurrent", context);
+  const capture = loadFunction(source, "captureChatActionUiState", context);
+  const restore = loadFunction(source, "restoreChatActionUiState", context);
+  const uiState = capture() as {
+    contentScrollTop: number;
+    chatHistoryScrollTop: number;
+    selectionStart: number;
+    selectionEnd: number;
+    selectionDirection: string;
+  };
+  assert.equal(uiState.contentScrollTop, 18);
+  assert.equal(uiState.chatHistoryScrollTop, 42);
+  assert.equal(uiState.selectionStart, 2);
+  assert.equal(uiState.selectionDirection, "backward");
+  context.content = { scrollTop: 0 };
+  context.chatHistory = { scrollTop: 0 };
+  restore(uiState);
+  assert.equal((context.content as { scrollTop: number }).scrollTop, 18);
+  assert.equal((context.chatHistory as { scrollTop: number }).scrollTop, 42);
+  assert.equal(focused.focusCalls, 1);
+  assert.deepEqual(focused.range, [2, 5, "backward"]);
+  focused.isConnected = false;
+  context.content = { scrollTop: 0, querySelectorAll: () => [focusOwner] };
+  restore(uiState);
+  assert.equal(replacementFocus.focusCalls, 1);
+  assert.deepEqual(replacementFocus.range, [2, 5, "backward"]);
+  context.content = { scrollTop: 0, querySelectorAll: () => [] };
+  restore(uiState);
+  assert.equal(chatFallback.focusCalls, 1);
+
+  const candidate = {
+    candidateId: "candidate-1",
+    applyApprovalId: "approval-1",
+    projectId: "project-1",
+    projectVersion: "version-1"
+  };
+  context.chatCandidate = candidate;
+  let finishMetadata!: () => void;
+  context.metadataSaveQueue = new Promise<void>((resolve) => { finishMetadata = resolve; });
+  let applyCalls = 0;
+  context.window = { demoCreator: { applyChatCandidate: () => { applyCalls++; } } };
+  loadFunction(source, "isCurrentChatProposal", context);
+  const apply = loadFunction(source, "applyChatProposal", context);
+  const applying = apply() as Promise<void>;
+  context.chatCandidate = { ...candidate, candidateId: "replacement" };
+  finishMetadata();
+  await applying;
+  assert.equal(applyCalls, 0);
+  assert.equal((context.chatCandidate as { candidateId: string }).candidateId, "replacement");
+  assert.ok((context.notices as string[]).some((message) => message.includes("proposal changed")));
+
+  context.chatCandidate = candidate;
+  context.version = "version-1";
+  context.projectConflict = false;
+  context.metadataSaveQueue = Promise.resolve();
+  let snapshotCalls = 0;
+  context.applySnapshot = () => { snapshotCalls++; };
+  context.content = { scrollTop: 0, querySelectorAll: () => [focusOwner] };
+  let markPathApplyStarted!: () => void;
+  const pathApplyStarted = new Promise<void>((resolve) => { markPathApplyStarted = resolve; });
+  let finishPathChangedApply!: (result: unknown) => void;
+  context.window = {
+    demoCreator: {
+      applyChatCandidate: () => {
+        markPathApplyStarted();
+        return new Promise((resolve) => { finishPathChangedApply = resolve; });
+      }
+    }
+  };
+  const applyingDifferentPath = apply() as Promise<void>;
+  await pathApplyStarted;
+  context.activeProjectFilePath = "C:\\projects\\other-copy";
+  finishPathChangedApply({
+    snapshot: { project: {}, version: "version-2" },
+    warnings: [],
+    undoId: "undo-path"
+  });
+  await applyingDifferentPath;
+  assert.equal(context.projectConflict, false);
+  assert.equal(snapshotCalls, 0);
+  assert.equal((context.content as { scrollTop: number }).scrollTop, 0);
+  context.activeProjectFilePath = "C:\\projects\\story";
+
+  context.chatCandidate = candidate;
+  context.version = "version-1";
+  context.projectConflict = false;
+  context.metadataSaveQueue = Promise.resolve();
+  let markApplyStarted!: () => void;
+  const applyStarted = new Promise<void>((resolve) => { markApplyStarted = resolve; });
+  let finishApply!: (result: unknown) => void;
+  context.window = {
+    demoCreator: {
+      applyChatCandidate: () => {
+        markApplyStarted();
+        return new Promise((resolve) => { finishApply = resolve; });
+      }
+    }
+  };
+  const applyingChangedProject = apply() as Promise<void>;
+  await applyStarted;
+  context.version = "unrelated-version";
+  finishApply({ snapshot: { project: {}, version: "version-2" }, warnings: [], undoId: "undo-1" });
+  await applyingChangedProject;
+  assert.equal(context.projectConflict, true);
+  assert.equal(snapshotCalls, 0);
+
+  let finishDiscard!: () => void;
+  context.version = "version-1";
+  context.projectConflict = false;
+  context.chatCandidate = {
+    candidateId: "stale-candidate",
+    projectId: "project-1",
+    projectVersion: "version-1"
+  };
+  context.version = "stale-version";
+  context.isDirty = () => true;
+  context.window = {
+    demoCreator: {
+      discardChatCandidate: () => new Promise<void>((resolve) => { finishDiscard = resolve; })
+    }
+  };
+  const discard = loadFunction(source, "discardChatCandidate", context);
+  const discarding = discard() as Promise<void>;
+  context.chatCandidate = { ...candidate, candidateId: "replacement-after-discard" };
+  finishDiscard();
+  await discarding;
+  assert.equal((context.chatCandidate as { candidateId: string }).candidateId, "replacement-after-discard");
+  assert.ok((context.notices as string[]).some((message) => message.includes("proposal was discarded")));
+  const staleDirtyCandidate = {
+    candidateId: "stale-dirty-candidate",
+    projectId: "project-1",
+    projectVersion: "older-version"
+  };
+  context.chatCandidate = staleDirtyCandidate;
+  context.window = { demoCreator: { discardChatCandidate: async () => {} } };
+  context.appendChatMessage = () => {};
+  await (discard() as Promise<void>);
+  assert.equal(context.chatCandidate, null);
+  context.isDirty = () => false;
+
+  let finishBatchDiscard!: () => void;
+  const batchCandidate = { ...candidate, candidateId: "batch-1" };
+  context.chatCandidate = null;
+  context.chatBatchCandidate = batchCandidate;
+  context.window = {
+    demoCreator: {
+      discardChatBatchCandidate: () => new Promise<void>((resolve) => { finishBatchDiscard = resolve; })
+    }
+  };
+  const discardBatch = loadFunction(source, "discardChatBatchCandidate", context);
+  const discardingBatch = discardBatch() as Promise<void>;
+  context.chatBatchCandidate = { ...batchCandidate, candidateId: "batch-replacement" };
+  finishBatchDiscard();
+  await discardingBatch;
+  assert.equal((context.chatBatchCandidate as { candidateId: string }).candidateId, "batch-replacement");
+
+  let finishBatchMetadata!: () => void;
+  context.chatBatchCandidate = batchCandidate;
+  context.version = "version-1";
+  context.projectConflict = false;
+  context.metadataSaveQueue = new Promise<void>((resolve) => { finishBatchMetadata = resolve; });
+  let applyBatchCalls = 0;
+  context.window = { demoCreator: { applyChatBatchCandidate: () => { applyBatchCalls++; } } };
+  const applyBatch = loadFunction(source, "applyChatBatchProposal", context);
+  const applyingBatch = applyBatch() as Promise<void>;
+  await Promise.resolve();
+  assert.equal(context.chatBusy, true);
+  assert.equal(applyBatchCalls, 0);
+  context.chatBatchCandidate = { ...batchCandidate, candidateId: "batch-replacement-after-wait" };
+  finishBatchMetadata();
+  await applyingBatch;
+  assert.equal(applyBatchCalls, 0);
+
+  let finishUndoMetadata!: () => void;
+  context.chatCandidate = null;
+  context.chatUndoId = "undo-1";
+  context.metadataSaveQueue = new Promise<void>((resolve) => { finishUndoMetadata = resolve; });
+  let undoCalls = 0;
+  context.window = { demoCreator: { undoChatChange: () => { undoCalls++; } } };
+  const undo = loadFunction(source, "undoChatChange", context);
+  const undoing = undo() as Promise<void>;
+  context.chatUndoId = "undo-replaced";
+  finishUndoMetadata();
+  await undoing;
+  assert.equal(undoCalls, 0);
+  assert.equal(context.chatUndoId, "undo-replaced");
+  assert.ok((context.notices as string[]).some((message) => message.includes("Refresh before undoing")));
+
+  context.projectConflict = false;
+  context.version = "version-1";
+  context.chatUndoId = "undo-after-ipc";
+  context.metadataSaveQueue = Promise.resolve();
+  let markUndoStarted!: () => void;
+  const undoStarted = new Promise<void>((resolve) => { markUndoStarted = resolve; });
+  let finishUndo!: (result: unknown) => void;
+  context.window = {
+    demoCreator: {
+      undoChatChange: () => {
+        markUndoStarted();
+        return new Promise((resolve) => { finishUndo = resolve; });
+      }
+    }
+  };
+  const undoChangedProject = undo() as Promise<void>;
+  await undoStarted;
+  context.version = "unrelated-version";
+  finishUndo({ snapshot: { project: {}, version: "version-2" }, warnings: [] });
+  await undoChangedProject;
+  assert.equal(context.projectConflict, true);
+  assert.equal(context.chatUndoId, "undo-after-ipc");
+
+  context.projectConflict = false;
+  context.version = "version-1";
+  let finishBatchUndoMetadata!: () => void;
+  context.chatBatchUndoId = "batch-undo-1";
+  context.metadataSaveQueue = new Promise<void>((resolve) => { finishBatchUndoMetadata = resolve; });
+  let undoBatchCalls = 0;
+  context.window = { demoCreator: { undoChatBatchChange: () => { undoBatchCalls++; } } };
+  const undoBatch = loadFunction(source, "undoChatBatchChange", context);
+  const undoingBatch = undoBatch() as Promise<void>;
+  context.chatBatchUndoId = "batch-undo-replaced";
+  finishBatchUndoMetadata();
+  await undoingBatch;
+  assert.equal(undoBatchCalls, 0);
+  assert.equal(context.chatBatchUndoId, "batch-undo-replaced");
+});
+
+test("own save notifications before IPC responses do not block Apply or Undo", async () => {
+  const source = await readSource("index.ts");
+  const createContext = () => {
+    const project = { id: "project-1", editions: [{ id: "edition-1", story: { cues: [] } }] };
+    const fingerprint = JSON.stringify(project);
+    const context: TestContext = {
+      project,
+      navigator: { platform: "Win32" },
+      structuredClone,
+      version: "version-1",
+      activeProjectFilePath: "C:\\projects\\story",
+      projectConflict: false,
+      projectAutosaveState: { status: "saved", pending: false, error: null, version: "version-1" },
+      savedProject: structuredClone(project),
+      savedFingerprint: fingerprint,
+      lastQueuedFingerprint: fingerprint,
+      autosaveQueued: 0,
+      chatCandidate: null,
+      chatBatchCandidate: null,
+      chatUndoId: null,
+      chatBatchUndoId: null,
+      chatBusy: false,
+      metadataSaveQueue: Promise.resolve(),
+      isDirty: () => false,
+      isWorkspaceBusy: () => false,
+      projectPathIdentity: (filePath: string) => filePath.toLowerCase(),
+      captureChatActionUiState: () => ({}),
+      restoreChatActionUiState: () => {},
+      updateHeader: () => {},
+      renderChatPanel: () => {},
+      render: () => {},
+      setNotice: () => {},
+      appendChatMessage: () => {},
+      persistChatState: async () => true,
+      editionCanvasPanes: new Map(),
+      openCanvas: () => {},
+      refreshEditorProposalDisplay: () => {},
+      applySnapshot: (snapshot: unknown) => {
+        const saved = snapshot as { project: typeof project; version: string };
+        context.project = saved.project;
+        context.version = saved.version;
+      }
+    };
+    for (const name of [
+      "projectPathIdentity",
+      "isChatActionOwnerCurrent",
+      "isChatCandidateContextCurrent",
+      "isCurrentChatProposal"
+    ]) {
+      loadFunction(source, name, context);
+    }
+    const receive = loadFunction(source, "receiveAutosaveState", context);
+    return {
+      context,
+      notify: () => receive({
+        status: "saved",
+        pending: false,
+        error: null,
+        version: "version-2"
+      })
+    };
+  };
+  const successfulResult = (project: unknown) => ({
+    snapshot: { project, version: "version-2" },
+    warnings: [],
+    undoId: "undo-1"
+  });
+  const appliedProject = {
+    id: "project-1",
+    editions: [{ id: "edition-1", story: { cues: [{ id: "applied-cue" }] } }]
+  };
+  const undoneProject = {
+    id: "project-1",
+    editions: [{ id: "edition-1", story: { cues: [] } }]
+  };
+
+  const singleApply = createContext();
+  const singleCandidate = {
+    candidateId: "candidate-1",
+    applyApprovalId: "approval-1",
+    projectId: "project-1",
+    editionId: "edition-1",
+    projectVersion: "version-1",
+    diff: []
+  };
+  singleApply.context.chatCandidate = singleCandidate;
+  singleApply.context.window = {
+    demoCreator: {
+      applyChatCandidate: async () => {
+        singleApply.notify();
+        return successfulResult(appliedProject);
+      }
+    }
+  };
+  await (loadFunction(source, "applyChatProposal", singleApply.context)() as Promise<void>);
+  assert.equal(singleApply.context.chatCandidate, null);
+  assert.equal(singleApply.context.chatUndoId, "undo-1");
+  assert.equal(singleApply.context.projectConflict, false);
+  assert.equal((singleApply.context.project as typeof appliedProject).editions[0]?.story.cues[0]?.id, "applied-cue");
+
+  const batchApply = createContext();
+  const batchCandidate = {
+    candidateId: "batch-1",
+    applyApprovalId: "batch-approval-1",
+    projectId: "project-1",
+    projectVersion: "version-1",
+    editions: [{ editionId: "edition-1", diff: [] }]
+  };
+  batchApply.context.chatBatchCandidate = batchCandidate;
+  batchApply.context.window = {
+    demoCreator: {
+      applyChatBatchCandidate: async () => {
+        batchApply.notify();
+        return successfulResult(appliedProject);
+      }
+    }
+  };
+  await (loadFunction(source, "applyChatBatchProposal", batchApply.context)() as Promise<void>);
+  assert.equal(batchApply.context.chatBatchCandidate, null);
+  assert.equal(batchApply.context.chatBatchUndoId, "undo-1");
+  assert.equal(batchApply.context.projectConflict, false);
+  assert.equal((batchApply.context.project as typeof appliedProject).editions[0]?.story.cues[0]?.id, "applied-cue");
+
+  const singleUndo = createContext();
+  singleUndo.context.project = appliedProject;
+  singleUndo.context.chatUndoId = "undo-1";
+  singleUndo.context.window = {
+    demoCreator: {
+      undoChatChange: async () => {
+        singleUndo.notify();
+        return successfulResult(undoneProject);
+      }
+    }
+  };
+  await (loadFunction(source, "undoChatChange", singleUndo.context)() as Promise<void>);
+  assert.equal(singleUndo.context.chatUndoId, null);
+  assert.equal(singleUndo.context.projectConflict, false);
+  assert.deepEqual((singleUndo.context.project as typeof undoneProject).editions[0]?.story.cues, []);
+
+  const batchUndo = createContext();
+  batchUndo.context.project = appliedProject;
+  batchUndo.context.chatBatchUndoId = "batch-undo-1";
+  batchUndo.context.window = {
+    demoCreator: {
+      undoChatBatchChange: async () => {
+        batchUndo.notify();
+        return successfulResult(undoneProject);
+      }
+    }
+  };
+  await (loadFunction(source, "undoChatBatchChange", batchUndo.context)() as Promise<void>);
+  assert.equal(batchUndo.context.chatBatchUndoId, null);
+  assert.equal(batchUndo.context.projectConflict, false);
+  assert.deepEqual((batchUndo.context.project as typeof undoneProject).editions[0]?.story.cues, []);
+});
+
+test("a successful autosave refreshes proposal controls without a full render or focus loss", async () => {
+  const source = await readSource("index.ts");
+  const project = { id: "project-1", name: "Edited" };
+  const context: TestContext = {
+    project,
+    structuredClone,
+    version: "version-1",
+    projectConflict: false,
+    projectAutosaveState: { status: "saving", pending: true, error: null, version: "version-1" },
+    savedFingerprint: JSON.stringify({ id: "project-1", name: "Saved" }),
+    lastQueuedFingerprint: JSON.stringify(project),
+    autosaveQueued: 0,
+    activeProjectFilePath: "C:\\projects\\story",
+    focused: true,
+    refreshDisabled: true,
+    panelRenders: 0,
+    fullRenders: 0,
+    isDirty: () => true,
+    updateHeader: () => {},
+    refreshEditorProposalDisplay: () => {},
+    captureChatActionUiState: () => ({ focused: context.focused }),
+    renderChatPanel: () => {
+      context.panelRenders = Number(context.panelRenders) + 1;
+      context.refreshDisabled = (context.isDirty as () => boolean)();
+      context.focused = false;
+    },
+    restoreChatActionUiState: (state: unknown) => {
+      context.focused = (state as { focused: boolean }).focused;
+    },
+    render: () => { context.fullRenders = Number(context.fullRenders) + 1; }
+  };
+  context.isDirty = loadFunction(source, "isDirty", context);
+  const receive = loadFunction(source, "receiveAutosaveState", context);
+  receive({
+    status: "saved",
+    pending: false,
+    error: null,
+    version: "version-2"
+  });
+  assert.equal((context.isDirty as () => boolean)(), false);
+  assert.equal(context.refreshDisabled, false);
+  assert.equal(context.panelRenders, 1);
+  assert.equal(context.fullRenders, 0);
+  assert.equal(context.focused, true);
+});
+
+test("refresh clears invalid or missing proposals but keeps retryable failures", async () => {
+  const source = await readSource("index.ts");
+  const refreshWithError = async (batch: boolean, message: string) => {
+    const candidate = {
+      candidateId: batch ? "batch-1" : "candidate-1",
+      projectId: "project-1",
+      projectVersion: "version-1",
+      ...(batch ? { editions: [] } : {})
+    };
+    const context: TestContext = {
+      project: { id: "project-1" },
+      navigator: { platform: "Win32" },
+      version: "version-1",
+      activeProjectFilePath: "C:\\projects\\story",
+      Error,
+      projectConflict: false,
+      chatBusy: false,
+      chatCandidate: batch ? null : candidate,
+      chatBatchCandidate: batch ? candidate : null,
+      isDirty: () => false,
+      isWorkspaceBusy: () => false,
+      metadataSaveQueue: Promise.resolve(),
+      captureChatActionUiState: () => ({}),
+      restoreChatActionUiState: () => {},
+      updateHeader: () => {},
+      renderChatPanel: () => {},
+      render: () => {},
+      setNotice: () => {},
+      window: {
+        demoCreator: {
+          refreshChatCandidate: async () => { throw new Error(message); },
+          refreshChatBatchCandidate: async () => { throw new Error(message); }
+        }
+      }
+    };
+    for (const name of ["projectPathIdentity", "isChatActionOwnerCurrent", "isChatCandidateContextCurrent"]) {
+      loadFunction(source, name, context);
+    }
+    loadFunction(source, "isInvalidChatProposalRefreshError", context);
+    const refresh = loadFunction(source, "refreshChatProposal", context);
+    await (refresh(batch) as Promise<void>);
+    return { context, candidate };
+  };
+
+  const singleStoryChanged = await refreshWithError(
+    false,
+    "The selected story changed. Prepare a new consented request."
+  );
+  assert.equal(singleStoryChanged.context.chatCandidate, null);
+
+  const batchSavedVersionChanged = await refreshWithError(
+    true,
+    "This project changed outside Demo Creator. Reload it before you save."
+  );
+  assert.equal(batchSavedVersionChanged.context.chatBatchCandidate, null);
+
+  const singleMissing = await refreshWithError(false, "This change proposal is no longer active.");
+  assert.equal(singleMissing.context.chatCandidate, null);
+  const batchMissing = await refreshWithError(true, "This batch change proposal is no longer active.");
+  assert.equal(batchMissing.context.chatBatchCandidate, null);
+
+  const retryable = await refreshWithError(
+    false,
+    "Wait for the current chat request or save to finish."
+  );
+  assert.equal(retryable.context.chatCandidate, retryable.candidate);
 });
 
 test("saved history keeps 16,000-character replies and the 12,000-character user limit", async () => {

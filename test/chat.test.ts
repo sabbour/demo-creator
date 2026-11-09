@@ -117,6 +117,72 @@ function addThirdEdition(project: ReturnType<ProjectStore["getSavedProject"]>): 
   });
 }
 
+test("buildStoryDiff matches a cross-cue action move and reports its field edits", () => {
+  const before: Story = {
+    cues: [
+      {
+        id: "cue-source",
+        narration: "Source.",
+        actions: [{ id: "action-1", kind: "click", summary: "Open", target: "#old" }]
+      },
+      { id: "cue-destination", narration: "Destination.", actions: [] }
+    ]
+  };
+  const after: Story = {
+    cues: [
+      { id: "cue-source", narration: "Source.", actions: [] },
+      {
+        id: "cue-destination",
+        narration: "Destination.",
+        actions: [{ id: "action-1", kind: "type", summary: "Enter text", target: "#new" }]
+      }
+    ]
+  };
+
+  assert.deepEqual(buildStoryDiff(before, after), [
+    {
+      id: "action:action-1:order",
+      kind: "moved",
+      subject: "action",
+      cueId: "cue-source",
+      actionId: "action-1",
+      label: "Action action-1 in cue cue-source location",
+      before: "Cue cue-source, action position 1",
+      after: "Cue cue-destination, action position 1"
+    },
+    {
+      id: "action:action-1:kind",
+      kind: "changed",
+      subject: "action",
+      cueId: "cue-source",
+      actionId: "action-1",
+      label: "Action action-1 in cue cue-source kind",
+      before: "click",
+      after: "type"
+    },
+    {
+      id: "action:action-1:summary",
+      kind: "changed",
+      subject: "action",
+      cueId: "cue-source",
+      actionId: "action-1",
+      label: "Action action-1 in cue cue-source summary",
+      before: "Open",
+      after: "Enter text"
+    },
+    {
+      id: "action:action-1:target",
+      kind: "changed",
+      subject: "action",
+      cueId: "cue-source",
+      actionId: "action-1",
+      label: "Action action-1 in cue cue-source target",
+      before: "#old",
+      after: "#new"
+    }
+  ]);
+});
+
 test("description-only draft uses the shared candidate Apply, Discard and guarded Undo pipeline", async () => {
   const setup = await setupProject();
   try {
@@ -305,29 +371,84 @@ test("description-only proposals reject a different project file or changed desc
   }
 });
 
-test("ordinary chat and batch proposals remain invalid after an app project save", async () => {
+test("ordinary candidates refresh after unrelated project saves while batch candidates stay stale", async () => {
   const setup = await setupProject();
   try {
     const initial = setup.store.getSavedProject();
     addSecondEdition(initial);
     await setup.store.save(initial, setup.version);
-    const chat = new ChatService(setup.store, fakeCopilot().copilot);
+    const copilot = fakeCopilot(async (prompt) => {
+      const story = structuredClone((JSON.parse(prompt) as { story: Story }).story);
+      story.cues[0]!.narration = "A revised introduction.";
+      return {
+        story,
+        a2uiMessages: [
+          {
+            version: "1.0",
+            createSurface: { surfaceId: "surface", catalogId: a2uiCatalogId }
+          },
+          {
+            version: "1.0",
+            updateComponents: {
+              surfaceId: "surface",
+              components: [
+                { id: "root", component: "Column", children: ["button"] },
+                {
+                  id: "button",
+                  component: "Button",
+                  child: "label",
+                  action: {
+                    functionCall: {
+                      "@call": "reviewStory",
+                      catalogId: a2uiCatalogId,
+                      args: {}
+                    }
+                  }
+                },
+                { id: "label", component: "Text", text: "Review in editor" }
+              ]
+            }
+          }
+        ]
+      };
+    });
+    const chat = new ChatService(setup.store, copilot.copilot);
     const preview = await chat.prepareRequest("Change the introduction.", "edition-1", "model-1");
     const ordinary = await chat.sendPreparedRequest(preview.consentId);
+    assert.ok(ordinary.a2uiSurface);
+
     const savedProject = setup.store.getSavedProject();
     savedProject.name = "Ordinary proposal source changed.";
     const saved = await setup.store.save(savedProject, ordinary.projectVersion);
     chat.invalidateForProjectWrite();
+    await assert.rejects(() => chat.authorizeA2UIAction(
+      ordinary.requestId,
+      ordinary.projectVersion,
+      "reviewStory"
+    ), /no longer available/);
+
+    const refreshed = await chat.refreshCandidate(ordinary.candidateId);
+    assert.equal(refreshed.candidateId, ordinary.candidateId);
+    assert.equal(refreshed.projectVersion, saved.version);
+    assert.notEqual(refreshed.applyApprovalId, ordinary.applyApprovalId);
+    assert.deepEqual(refreshed.story, ordinary.story);
+    assert.deepEqual(refreshed.diff, ordinary.diff);
+    assert.equal(refreshed.a2uiSurface, undefined);
     await assert.rejects(
-      () => chat.refreshCandidate(ordinary.candidateId),
-      /no longer active/
+      () => chat.applyCandidate(ordinary.candidateId, ordinary.applyApprovalId),
+      /approval is missing/
     );
+    const applied = await chat.applyCandidate(refreshed.candidateId, refreshed.applyApprovalId);
+    assert.equal(applied.snapshot.project.name, savedProject.name);
+    assert.deepEqual(applied.snapshot.project.editions[0]!.story, refreshed.story);
+    assert.deepEqual(applied.snapshot.project.editions[1], savedProject.editions[1]);
+    assert.equal(copilot.prompts.length, 1);
 
     const batchPreview = await chat.prepareBatchRequest(
       "Change both stories.",
       ["edition-1", "edition-2"],
       "model-1",
-      saved.version
+      applied.snapshot.version
     );
     const batch = await chat.sendPreparedBatchRequest(batchPreview.consentId);
     const changedAgain = setup.store.getSavedProject();
@@ -341,6 +462,71 @@ test("ordinary chat and batch proposals remain invalid after an app project save
     assert.equal(setup.store.getSavedProject().name, changedAgain.name);
   } finally {
     await setup.testDirectory.cleanup();
+  }
+});
+
+test("ordinary candidate refresh rejects a changed target story", async () => {
+  const setup = await setupProject();
+  try {
+    const copilot = fakeCopilot();
+    const chat = new ChatService(setup.store, copilot.copilot);
+    const preview = await chat.prepareRequest("Change the introduction.", "edition-1", "model-1");
+    const candidate = await chat.sendPreparedRequest(preview.consentId);
+    const changedProject = setup.store.getSavedProject();
+    changedProject.editions[0]!.story.cues[0]!.narration = "A manual story edit.";
+    const saved = await setup.store.save(changedProject, candidate.projectVersion);
+    chat.invalidateForProjectWrite();
+    const savedYaml = await readFile(setup.projectFile);
+
+    await assert.rejects(
+      () => chat.refreshCandidate(candidate.candidateId),
+      /selected story changed/
+    );
+    await assert.rejects(
+      () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+      /no longer active/
+    );
+    assert.deepEqual(await readFile(setup.projectFile), savedYaml);
+    assert.equal(setup.store.getOpenProjectContext().version, saved.version);
+    assert.equal(copilot.prompts.length, 1);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("ordinary candidates cannot refresh or apply on a same-ID project copy", async () => {
+  for (const operation of ["refresh", "apply"] as const) {
+    const setup = await setupProject();
+    try {
+      const chat = new ChatService(setup.store, fakeCopilot().copilot);
+      const preview = await chat.prepareRequest("Change the introduction.", "edition-1", "model-1");
+      const candidate = await chat.sendPreparedRequest(preview.consentId);
+      const originalYaml = await readFile(setup.projectFile);
+      const copiedDirectory = path.join(setup.testDirectory.path, "copied-project");
+      await mkdir(copiedDirectory);
+      const copiedFile = path.join(copiedDirectory, "demo.yaml");
+      await writeFile(copiedFile, originalYaml);
+      const copied = await setup.store.open(copiedFile);
+      assert.equal(copied.version, candidate.projectVersion);
+      assert.equal(setup.store.getOpenProjectContext().project.id, candidate.projectId);
+
+      if (operation === "refresh") {
+        await assert.rejects(
+          () => chat.refreshCandidate(candidate.candidateId),
+          /proposal is stale/
+        );
+      } else {
+        await assert.rejects(
+          () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+          /different project file/
+        );
+      }
+
+      assert.deepEqual(await readFile(copiedFile), originalYaml);
+      assert.deepEqual(await readFile(setup.projectFile), originalYaml);
+    } finally {
+      await setup.testDirectory.cleanup();
+    }
   }
 });
 
