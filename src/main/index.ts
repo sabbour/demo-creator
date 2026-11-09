@@ -561,6 +561,7 @@ function createWindow(): void {
       webSecurity: true
     }
   });
+  const windowContents = window.webContents;
   if (mainWindow && mainWindow !== window) {
     sdkCanvasNavigationBroker.cancelWindow(mainWindow.webContents);
   }
@@ -627,7 +628,7 @@ function createWindow(): void {
     }).catch((error: unknown) =>
       console.error("Local voice cleanup after window close failed:", error)
     );
-    sdkCanvasNavigationBroker.cancelWindow(window.webContents);
+    sdkCanvasNavigationBroker.cancelWindow(windowContents);
     closeRequested = false;
     allowCloseOnce = false;
     chat.clearTransient();
