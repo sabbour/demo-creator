@@ -199,7 +199,7 @@ test("mid-stream SDK errors and final validation errors never publish a candidat
 });
 
 test("stream timeout aborts, unsubscribes and returns a plain terminal error", async () => {
-  const context = await setup(25);
+  const context = await setup(1_000);
   try {
     const sending = context.chat.sendMessage("Simplify.", "edition-1", "gpt-6.1-sol");
     const rejected = assert.rejects(sending, /took too long/);
@@ -380,13 +380,18 @@ test("batch chat accepts a no-change reply without changing the saved project", 
 });
 
 test("the deadline includes session creation and disconnects a late-created session without sending", async () => {
-  const context = await setup(25);
+  const context = await setup(1_000);
   context.client.holdCreation = true;
   try {
     const sending = context.chat.sendMessage("Simplify.", "edition-1", "gpt-6.1-sol");
-    const rejected = assert.rejects(sending, /took too long/);
-    await context.client.creationStarted.promise;
-    await rejected;
+    await Promise.race([
+      context.client.creationStarted.promise,
+      sending.then(
+        () => { throw new Error("Chat send completed before session creation."); },
+        (error) => { throw error; }
+      )
+    ]);
+    await assert.rejects(sending, /took too long/);
     context.client.releaseCreation.resolve();
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(context.client.prompts, []);

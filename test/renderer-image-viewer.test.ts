@@ -845,6 +845,7 @@ test("Remove from Chat removes only matching image tokens and keeps other select
     { kind: "reference", referenceId: "image-1", label: "Screenshot", start: imageStart, end: imageStart + 11 },
     { kind: "reference", referenceId: "other-image", label: "Other", start: otherStart, end: otherStart + 6 }
   ];
+  ui.context.markComposerDraftChange = () => {};
   (ui.context.selectedResourceContent as Set<string>).add("image-1");
   (ui.context.selectedResourceContent as Set<string>).add("other-image");
   const remove = loadFunction(source, "removeReferenceFromChat", ui.context);

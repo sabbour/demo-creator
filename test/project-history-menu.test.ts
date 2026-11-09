@@ -83,6 +83,7 @@ test("project history updates do not replace an open menu", async () => {
     isDirty: () => false,
     isWorkspaceBusy: () => busy,
     updateFluentButton: () => {},
+    updateReviewCopyControls: () => {},
     descriptionDraftDisabledReason: () => undefined,
     lockWorkspace: () => {},
     run: (action: () => void) => action(),

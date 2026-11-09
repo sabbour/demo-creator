@@ -349,6 +349,10 @@ test("choosing a mention replaces the typed token with a removable stable-ID tag
     renderChatPanel: () => {},
     sendChatRequest: () => { throw new Error("Mention selection must not send."); }
   };
+  context.markComposerDraftChange = (_previous: string, next: string) => {
+    context.composerValueBeforeInput = next;
+  };
+  context.recordComposerSelection = () => {};
   const insert = loadFunction(source, "insertChatMention", context);
   insert("edition:edition-1");
 
@@ -384,6 +388,10 @@ test("removing a mention tag removes only its typed token and keeps the remainin
     renderChatPanel: () => {},
     sendChatRequest: () => { throw new Error("Removing a mention must not send."); }
   };
+  context.markComposerDraftChange = (_previous: string, next: string) => {
+    context.composerValueBeforeInput = next;
+  };
+  context.recordComposerSelection = () => {};
   const remove = loadFunction(source, "removeChatMention", context);
   remove(mention);
 
@@ -403,6 +411,9 @@ test("renamed mentions keep their stable ID and deleted mentions stay blocked", 
     composerValueBeforeInput: input.value,
     chatMentions: mentions,
     getMentionDisplayLabel: () => "Renamed"
+  };
+  renameContext.markComposerDraftChange = (_previous: string, next: string) => {
+    renameContext.composerValueBeforeInput = next;
   };
   loadFunction(source, "refreshChatMentions", renameContext)();
   assert.equal(input.value, "Use @Renamed now");
@@ -519,6 +530,7 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
         outcome: "sent"
       }]
     },
+    project: { editions: [] },
     chatBusy: true,
     generating: false,
     chatRequestActive: true,

@@ -1253,7 +1253,7 @@ test("readiness timeout ignores a late model catalog", async () => {
   const fake = new FakeClient();
   const modelsGate = deferred();
   fake.modelsGate = modelsGate.promise;
-  const service = new CopilotService(directory.path, () => fake, undefined, undefined, 10);
+  const service = new CopilotService(directory.path, () => fake, undefined, undefined, 1_000);
   try {
     const status = await service.check();
     assert.equal(status.state, "timeout");
@@ -1277,7 +1277,7 @@ test("a stalled runtime retirement blocks replacement startup after the deadline
   const service = new CopilotService(directory.path, () => {
     factoryCalls += 1;
     return fake;
-  }, undefined, undefined, 10);
+  }, undefined, undefined, 1_000);
   try {
     assert.equal((await service.check()).state, "no-models");
     fake.models = [modelInfo("model-live", "Live model")];
