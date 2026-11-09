@@ -27,7 +27,7 @@ the approved proposal specification SHA-256 is
 `ae819b39aac786437a2ec779d5e145ef2febc80580c7a5249d014d280376c003`.
 This record approves the exact plan, not the source precursor or an
 implementation candidate. Source work is assigned separately. Public Return
-remains disabled until its separate native gate passes.
+needs the correction and validation described in CAP-21.
 
 This specification is for contributors who build the live capture browser:
 the part of Demo Creator that opens real product pages, collects references
@@ -305,11 +305,12 @@ PNG is local and grants no Send permission. Later acquisition follows the snapsh
 approved. Preserve the synthetic-fixture `agent` → `taking-over` → `manual`
 → `returning` → `agent` path and its real stop barrier and fresh reevaluation.
 
-Public Return remains **Blocked** on `m1d-webview2-spike`: the native Return
-check failed on **2026-11-06**. Keep Return unavailable until that separate,
-authorized native proof gate passes. Document acceptance and offline
-implementation tests do not establish physical input, focus/capture, fresh
-viewport, or cleanup proof and do not release this gate.
+The `m1d-webview2-spike` native Return check failed on **2026-11-06**.
+Fix the failed Return behavior as part of implementation rather than making
+the fixture-only state the product design. Document approval and offline
+tests do not establish physical input, focus/capture, fresh viewport, or
+cleanup behavior. Validate those separately and report the evidence without
+adding an approval or staged activation gate.
 
 #### CAP-22: Request-scoped local authenticated-page text read
 
@@ -378,9 +379,9 @@ under the existing bounded cleanup rules. Late completions cannot restore
 control or publish evidence.
 
 The same native gate and focus checks apply to public `app` acquisition, but
-there is no manual gate to restore in that state. Manual-read activation
-requires independent native proof of the acquisition and restoration checks.
-It does not depend on passing the separate public Return proof gate.
+there is no manual gate to restore in that state. Validate the acquisition
+and restoration checks in the native host as well as in offline tests. This
+validation does not depend on public Return.
 
 Text scope is **the current rendered viewport**, not the whole document.
 Collect visible text nodes in document order from the main document and
@@ -407,6 +408,18 @@ normal explicit Send remain mandatory before supply. A failed text-bearing
 request does not
 automatically fall back to a screenshot; the author must explicitly choose
 a new viewport-only request.
+
+For real pages, `captureLocal` participates in that owned, pending page
+request. The existing host can produce raw PNG bytes, and the current
+version-2 IPC result exposes those bytes to the renderer; neither establishes
+real-page safety. Change the real-page path so main validates the request and
+acquisition stamp, keeps raw image buffers in main/native memory, redacts
+locally, and rechecks the owner, request, lease and acquisition before
+publishing only the redacted preview and safe metadata. Main retains the
+selected redacted bytes for normal Send. Failure, cancellation, stale binding,
+or a late result publishes nothing and discards working buffers. No
+user redaction confirmation or extra Send is required. Preserve the existing
+synthetic-fixture `captureLocal` result and behavior.
 
 Use one fixed main/native-owned collector, not renderer-authored JavaScript,
 arbitrary `executeScript`, CDP, or a page-to-app bridge. Approved real pages
@@ -729,8 +742,32 @@ interface ProjectReferenceOwnerResolverV3 {
    workspace; otherwise use its current project binding. Ambiguous or missing
    authority returns null; a stale Pack binding cannot fall back to the
    project's authority. Do not reinterpret Pack revision/generation as a
-   project version/path. Pack read/Send stays unavailable until its own
-   reference/request producer and consumer are verified.
+   project version/path. Use the Pack's own workspace and request path for
+   Pack-owned page context; do not route it through a project.
+
+**Standalone Pack owner detail — Proposed.** For a standalone Pack workspace,
+resolve the owner from the workspace lifecycle in main, even when no Demo
+project is open. Bind the trusted window
+to the canonical workspace identity and revision and to a main-issued owner
+request and generation. A renderer-provided workspace ID or expected revision
+is a selector or comparison, not proof of ownership. Recheck the binding after
+asynchronous work. Workspace replacement, revision change, close or reload,
+renderer or window loss, and owner-request replacement invalidate that
+lifetime; do not silently rebind old work. Pack references, page requests and
+receipts stay Pack-owned. Wrong-owner or late operations cannot affect another
+owner. The same browser controller and `captureLocal` path serve either owner;
+do not require a synthetic fixture or a Demo project for real use. Retain the
+fixture behavior and fixture tests unchanged. Update tests that assert product
+`captureLocal` always rejects so they match the real-page behavior.
+
+Apply C2's isolated, app-owned browsing lease and cleanup rules to the Pack
+owner as well as the project owner. Never copy or share another owner's or the
+author's personal profile, or export credentials. Sign-in remains an author
+action. Do not retain a profile across app sessions under this M1d contract.
+On account, connection, or other security-authority change, revoke affected
+evidence under C2 and CAP-23. Normal explicit Send authorizes the selected
+page context; Pack ownership adds no separate page approval or second Send.
+Isolation does not prove that page content is accurate or trustworthy.
 
 Main resolves the selected saved reference within that binding and stores
 its full HTTPS navigation URL only in main memory. A pending page request
@@ -874,8 +911,29 @@ The main-only `ReferenceProfileProviderV3` has
 `acquire(input: ReferenceProfileInputV3): Promise<ReferenceProfileLeaseV3>`,
 `isCurrent(leaseId: string, connectionRevision: number): boolean`, and
 `release(leaseId: string): Promise<ReferenceBrowserCloseResult>`.
-`ReferenceProfileInputV3` is `{ ownerBinding: ProjectBrowserOwnerBindingV3,
-mode: "public" | "connected-site" }`. These internal modes distinguish a
+`ReferenceProfileInputV3` is `{ ownerBinding: BrowserOwnerBindingV3,
+mode: "public" | "connected-site" }`, where the main-only owner union is:
+
+```ts
+type PackBrowserOwnerBindingV3 = Readonly<{
+  kind: "pack-workspace";
+  window: BrowserWindow;
+  workspaceId: string;
+  workspaceRevision: number;
+  ownerRequestId: string;
+  ownerGeneration: number;
+}>;
+type BrowserOwnerBindingV3 =
+  | ProjectBrowserOwnerBindingV3
+  | PackBrowserOwnerBindingV3;
+```
+
+Main derives the Pack binding from the trusted window and current workspace
+lifecycle; renderer selectors never create it. The provider rechecks the
+selected binding during acquisition and use under C1. Cleanup may release
+the invalidated owner's own verified lease after its host stops; a stale
+or foreign selector cannot acquire, reuse, or delete another owner's lease.
+These internal modes distinguish a
 normal browsing lease from an explicitly requested sign-in lease; they
 do not classify or restrict websites. The normal browsing lease remains valid
 for an explicit local read after ordinary site sign-in, subject to CAP-22's
@@ -1028,12 +1086,34 @@ unproved capabilities; offline fakes cannot release native/page support gates.
 The 2026-11-09 Send correction replaces the earlier reviewed-page consumer,
 review IDs, review receipt, and page-specific Send action. Integrations owns
 the proposed integration with existing `ChatService` and its batch transport;
-the browser does not call the SDK directly. Initial supply is limited to
-saved project-edition requests. Pack and description-only targets remain
-unsupported until their actual consumers and ownership are verified; do not
-fabricate a project or session.
+the browser does not call the SDK directly. The project path below applies
+to saved project-edition requests. Description-only targets remain
+unsupported; do not fabricate a project or session.
 
-For this proposed contract, main holds a request record containing the trusted
+For a standalone Pack, use the existing Pack Creator workspace request and
+model-generation path, not `ChatService` or a fabricated project. Its
+existing saved-reference capture and rights review are distinct from the
+transient selected page snapshot. Extend the Pack request preparation and
+model transport to carry that snapshot; the current Pack evidence pipeline
+does not yet implement this path. Normal Pack Send authorizes the selected
+page context without a separate page or redaction approval, rights-review
+receipt, or second Send. This does not change requirements for separately
+saved Pack references. Main freezes and hashes the Pack workspace identity,
+revision, owner request/generation, Pack request and model settings, and
+selected redacted snapshot and provenance. Recheck their current authority
+after async preparation and at a synchronous final dispatch fence. Apply
+CAP-23's cancellation, one-use intent, exact-byte, and uncertain-dispatch
+rules. The Pack model request receives only the selected redacted context;
+it treats page content as untrusted data. The existing Pack start advances the
+workspace revision before generation, which would invalidate this binding.
+For a page-bearing Send, reserve the operation, prepare and fence against the
+current revision, and invoke the model transport before that start advances
+the revision. Permit no awaited work between the fence and invocation.
+Advance the revision after invocation as part of the same start, without
+silently rebinding the old snapshot. A competing revision change cancels
+pre-dispatch work; duplicate starts cannot invoke twice.
+
+For the project path, main holds a request record containing the trusted
 window and owner binding, request ID, saved target edition IDs/stories, message,
 selected references, model ID, reasoning effort and settings revision. Require
 a nonblank message of at most 12,000 characters, unique current targets and
@@ -1130,19 +1210,21 @@ The following cases belong to the wider Proposed M2 flow:
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| M1d-C1 supports a standalone Pack owner without a Demo project. | Use offline window, workspace and profile fakes and local pages. Test separate Pack and project owners, ambiguous or stale bindings, workspace revision and lifetime changes during asynchronous operations, foreign selectors, profile path overlap, account/connection invalidation, and cleanup-pending. Assert renderer-supplied workspace IDs and revisions cannot establish ownership, and a replaced owner request invalidates late asynchronous results without rebinding. Verify that neither owner can read or delete the other's profile or evidence. Preserve existing fixture tests. | Planned |
+| The existing browser captures a real page for either owner. | Use local pages and host fakes to test `captureLocal`, owner and navigation changes, input and overlay races, viewport and size checks, failures and late results. Seed sensitive pixels and assert no raw PNG crosses IPC or reaches preview, logs, storage, or Send; only successfully redacted bytes and safe metadata are published. Verify redaction failure and stale or late results publish nothing, and normal Send needs no separate approval. Preserve fixture output. These tests do not prove native, package, live-site, or account behavior. | Planned |
 | M1d takeover admits manual input only after safe acknowledgement (CAP-9/CAP-10). | With the labelled synthetic driver, hold an in-flight local capture and queue another. Request takeover. Assert no new dispatch, no manual input before quiescence, and no late result, follow-up, or old-epoch action after acknowledgement. Inject timeout, cancellation, and native input-gate failure. | Planned |
 | M1d return uses the current visible page and the same valid task (CAP-9). | Manually scroll a synthetic page, then choose **Give control back**. Verify host focus release precedes gate closure, with closed-gate and outside-subtree focus/capture checks before a fresh viewport capture and local reevaluation. Require `ready` before dispatch; reject the old observation/queue. Cover project/version/request/session changes, task completion, duplicate transitions, no-driver mode, and no automatic return on focus or overlay changes. | Planned |
 | M1d return ordering and failures remain closed (CAP-9, offline fixture). | With host/driver/task fakes, assert `releaseFocus()` → `setManualInput(false)` and closed-gate/outside-subtree checks → fresh current-viewport observation → reevaluation `ready` → resume. Inject false/throw release, uncertain focus/capture or persistent foreign-child focus/capture in the gated subtree, gate failure, timeout, and stale owner/epoch/binding/overlay changes. Assert no later observation or dispatch after failure and preserve existing rejection/invalidation/cleanup rules, including no late resume. These checks do not prove native input behavior. | Planned |
-| Public Take over/Return works without a fixture driver/task (CAP-21). | With `driverKind: none`/`taskBound: false`, assert `app` → `taking-over` → `manual` → `returning` → `app`; zero fixture-task, debugger, reevaluation, runtime, or model calls. Hold a local capture to prove drain before manual acknowledgement. Navigate manually within approved policy and require a fresh current-viewport PNG on Return. Reject stale/duplicate/foreign requests; cover timeout, cancel, owner/version/request change, overlay, blocked navigation, and gate/focus/capture uncertainty. Keep public Return unavailable while `m1d-webview2-spike` is pending/failed; offline cases do not pass its separate native physical-input/focus/DPI/viewport/cleanup proof gate. | Planned |
+| Public Take over/Return works without a fixture driver/task (CAP-21). | With `driverKind: none`/`taskBound: false`, assert `app` → `taking-over` → `manual` → `returning` → `app`; zero fixture-task, debugger, reevaluation, runtime, or model calls. Hold a local capture to prove drain before manual acknowledgement. Navigate manually and require a fresh current-viewport PNG on Return. Reject stale/duplicate/foreign requests; cover timeout, cancel, owner/version/request change, overlay, and gate/focus/capture uncertainty. Fix the failed native Return case and validate physical input, focus, DPI, viewport and cleanup separately; offline cases do not prove those behaviors. | Planned |
 | Capture is bounded, private, and coherent (CAP-22/23). | Test same/cross-origin frames, visible and hidden data, form values, seeded secrets, limits, timeout and cancellation. Reject changes during acquisition and mismatched text/PNG stamps; require one source-seal time and no raw data or model calls. Test viewport-only without the text collector. | Planned |
 | Snapshot and normal Send (CAP-23). | Capture, then take manual control, scroll, navigate and change route, animation, video, layout and compositor before/during Send without changing authority. Assert normal Send works without Give control back or separate page approval and sends the exact selected redacted bytes, original source and time once. Check normal Send absent, cancellation before/after dispatch, duplicate Send, redaction failure and uncertain dispatch. | Planned |
 | Binding, selection and cache stay safe (CAP-23). | Change owner, account, connection/sign-out, authorized destination, tenant/subscription, security authority, request/target and cancellation during every asynchronous phase and before dispatch. Assert affected supply is revoked or fails closed on uncertainty, without silent recapture or rebind. Separately prove navigation alone preserves the sealed snapshot. Verify exact digest and selected bytes, bounded memory, timestamp on reuse, and no disk/raw cache. | Planned |
 | M1d-C1 resolves a real project/window lifetime without fixture authority. | With ProjectStore/window fakes, cover missing or wrong-window association, canonical path/link identity, disk version changes, overlapping profile roots, owner-request versus page-request IDs, ambiguous Pack/project ownership, same-byte reload, disposal, and invalidation during each asynchronous check. Assert admission closes before notifications and old completions cannot reopen or affect another owner. | Planned |
 | M1d-C2 permits author browsing/sign-in without address or dependency blocking. | Provider/browser fixtures cover previously unknown sites, Azure portal dependencies, redirects/federation, frames/resources/WebSockets, and normal sign-in followed by read and normal Send without Connect. Assert no address filter or dependency inventory gate, while C1-owned profile isolation, duplicate/late Connect, Disconnect/cleanup, C3 extraction boundaries, and no credential export remain. Actual browser/site failures are shown; no live-site run is authorized here. | Planned |
-| Normal sign-in supports a local read in manual control. | In a normal browsing lease at revision 0, sign in, close any sign-in popup, and request each representation while `manual` and public Return is disabled. Verify the same owned host releases focus, closes and verifies its gate, captures with the new epoch, drains, and acknowledges restored manual input before preview. Verify normal Send supplies the exact selected redacted snapshot without Connect, Return, separate approval, or auto-send. Race queued input, page change, stale selectors, concurrent reads/handoffs, popup, overlay and layout changes, cancellation, timeout, redaction, owner/lease/security changes, and late completion. Assert failed or cancelled evidence is not published or supplied; uncertain gate, drain, binding, or restoration closes the host. Native gate, focus and restore proof is separate from the public Return proof and remains required. | Planned |
+| Normal sign-in supports a local read in manual control. | In a normal browsing lease at revision 0, sign in, close any sign-in popup, and request each representation while `manual`, without using public Return. Verify the same owned host releases focus, closes and verifies its gate, captures with the new epoch, drains, and acknowledges restored manual input before preview. Verify normal Send supplies the exact selected redacted snapshot without Connect, Return, separate approval, or auto-send. Race queued input, page change, stale selectors, concurrent reads/handoffs, popup, overlay and layout changes, cancellation, timeout, redaction, owner/lease/security changes, and late completion. Assert failed or cancelled evidence is not published or supplied; uncertain gate, drain, binding, or restoration closes the host. Native gate, focus and restore proof is separate from the public Return proof and remains required. | Planned |
 | C2 popup clarification preserves owned sign-in behavior. | Exercise user- and script-created requests, initial blank and redirects, opener messaging and close, named-window reuse, limits and nested requests. Check all-view gate/overlay, stale creation and close, fixture denial, navigation and permission restrictions, process exit and cleanup-pending. Verify that popup evidence and implicit model supply remain blocked. | Planned |
 | M1d-C3 proves visibility and acquisition coherence. | Test clipping, occlusion, frame limits, unsupported composition and shadow content; race DOM, canvas, video, viewport, and navigation changes during acquisition. Require ordered native source-seal evidence and matching representations; test lost events, overflow and drain failure. Later visual changes must not invalidate the sealed snapshot. | Planned |
-| M1d-C4 sends only on normal Send. | Transport spies verify exact frozen payload/provenance, final security fence, duplicate and cancelled requests, unsupported targets, actual transport errors, and no metadata-budget gate or automatic retry. | Planned |
+| M1d-C4 sends only on normal Send. | Offline project and Pack transport spies verify exact selected redacted payload/provenance, matching owner and request, final security fence, duplicate and cancelled requests, unsupported targets, actual transport errors, and no page approval, metadata-budget gate or automatic retry. Assert Pack page context needs no saved-reference rights receipt and cannot reach a project or another Pack. Verify Pack start reserves and dispatches against the current revision before its own revision advance, while a competing revision change or cancellation prevents dispatch. | Planned |
 | MXC policy and native integration remain isolated. | Prove M2's shared configurable integration applies deny-network to Pack preview and the approved connected-browser policy only to its own host. Verify native UI/input, navigation and sign-in on an authorized test setup; failure or unknown isolation blocks activation. | Planned |
 | After one sign-in with MFA, a new app session opens the Azure portal without signing in again until the session expires. | Manual check with a test account. | Planned |
 | The controller reads DOM and computed styles inside a cross-origin, out-of-process portal iframe. | Integration test against a recorded portal page with an out-of-process iframe. | Planned |
@@ -1160,8 +1242,8 @@ The four integration contracts in this update are **Approved on 2026-11-08,
 plan only**, through the approval record above. That approval did not accept
 the earlier source precursor; it neither accepts a source patch nor authorizes a build,
 install, app/native run, network/auth/SDK/E2E check, or normal activation.
-Public Return remains disabled until the separate authorized
-`m1d-webview2-spike` succeeds. The initial ephemeral connection choice does
+Fix the previously failed native Return behavior and record its validation.
+The initial ephemeral connection choice does
 not change CAP-2/3's wider Proposed persistent-profile behavior.
 
 For the 2026-11-08 plan, the document-review and author approval prerequisites
@@ -1191,11 +1273,11 @@ Ahmed Sabbour approved these bounded contract choices on **2026-11-08**:
    per-site policy ID, origin/dependency approval, or address inventory gate.
 3. M1d-C3's fixed page-isolated collector and fail-closed visibility/ordered
    revision capability contract. Native support/proof remains unknown.
-4. M1d-C4's existing project-edition batch consumer and final
+4. M1d-C4's project-edition batch and Pack Creator model paths and final
    ownership/evidence dispatch fence, as amended on 2026-11-09. Normal Send
    attempts the selected snapshot without token counting or missing-metadata blocking;
-   actual model/transport errors are shown. Pack/description consumers remain
-   separate prerequisites; accounting/image-size units do not.
+   actual model/transport errors are shown. Description-only consumers remain
+   separate; accounting/image-size units do not.
 
 Lead owns this bounded contract proposal. Integrations owns later source
 inventory and implementation after separate assignment; the parent owns
@@ -1205,8 +1287,8 @@ they do not change the status of unrelated decisions.
 No existing acceptance status changes in this update.
 
 For the 2026-11-08 bounded plan, document review and author approval were
-completed as recorded above; source work requires its separate assignment. Public Return separately remains
-Blocked on `m1d-webview2-spike` after the failed 2026-11-06 native check.
+completed as recorded above; source work requires its separate assignment.
+The failed 2026-11-06 native Return check needs a fix and validation.
 Integrations must identify the actual project/Pack owner
 producer, registry and close/invalidation wiring in the integration baseline.
 These are implementation prerequisites, not a user decision to invent a binding.

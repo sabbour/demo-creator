@@ -28,6 +28,13 @@ below, not the fixture-only acceptance or the wider flow's Proposed status.
 Implementation of this amendment, native/UI/network/sign-in proof, and
 acceptance remain pending.
 
+**Public Return correction — user directed 2026-11-09.** Fix the failed
+native Return behavior rather than retaining a staged Return blocker. Keep
+the existing input-gate, focus, drain and ownership safety checks. Validate
+the correction; document approval and offline tests do not establish native
+acceptance. This direction does not change the fixture-only acceptance or
+approve unrelated decisions.
+
 **Committed source at `e70efd6`.** Main registers the browser controller and
 IPC, and normal preload exposes its API. The commit includes version-2 fixture
 and version-3 project browser types, a project owner resolver, profile and page
@@ -198,7 +205,7 @@ The canonical details and Planned validation are in
 
 The author can also request a local read while the normal browsing lease is
 in acknowledged manual control after site sign-in. Connect and Give control
-back are not prerequisites, even while public Return is unavailable. The
+back are not prerequisites. The
 explicit read temporarily releases focus and closes and verifies the owned
 native input gate, captures and redacts locally, drains issued work, then
 revalidates the binding and restores manual input before publishing a preview.
@@ -210,10 +217,9 @@ separate main-owned security-authority generation fences sign-out and other
 real authority changes. Ordinary navigation alone does not revoke a sealed
 snapshot.
 
-The manual-read gate and restoration need their own native proof before
-activation. This proof is not the separate public Return proof and does not
-release or bypass it. The selected path is a proposal, not proof that the
-native host or MXC supports it.
+Validate the manual-read gate and restoration independently from the Return
+correction. The selected path is a proposal, not proof that the native host
+or MXC supports it.
 
 M2 and Integrations must establish the actual integration interface, native
 window and input handling, enforced per-workload network policies, profile
@@ -682,9 +688,9 @@ permission expansion is approved.
   isolated-profile protection and cleanup review, and the native
   focus/layering/DPI cases above. C2 permits normal site sign-in and reading
   without Connect; CAP-22 permits the local read in manual control without
-  Return. Prove its native gate, focus, drain and restoration checks separately
-  from the blocked public Return gate. Connect is only for app-owned sign-in
-  support when needed.
+  Return. Validate its native gate, focus, drain and restoration checks
+  separately from the Return correction above. Connect is only for app-owned
+  sign-in support when needed.
   Do not persist a signed-in profile or enable a private-site path merely
   because the fixture slice passed. The author performs sign-in. Cross-tenant
   Conditional Access support is not established by the recovered report.
