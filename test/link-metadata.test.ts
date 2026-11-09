@@ -182,3 +182,57 @@ test("intake rejects a stale external save after fetch and cancellation instead 
     } finally { await directory.cleanup(); }
   }
 });
+
+for (const outcome of ["ready", "dns-timeout", "transport-timeout", "cancel", "clear"] as const) {
+  test(`intake excludes permission wait from the fetch budget: ${outcome}`, async (context) => {
+    const directory = await makeTestDirectory();
+    try {
+      const store = new ProjectStore(), created = await store.create(directory.path, sampleProject());
+      const settings = new ProjectSettingsStore(path.join(directory.path, "user-data"));
+      context.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+      let service!: ResourceService;
+      let requests = 0;
+      let lookups = 0;
+      const metadata = new LinkMetadataService(new SafeLinkFetcher(async (host) => {
+        lookups++;
+        if (outcome === "dns-timeout") {
+          context.mock.timers.tick(10_001);
+          return new Promise<never>(() => {});
+        }
+        return publicDns(host);
+      }, async ({ signal }) => {
+        requests++;
+        assert.equal(signal.aborted, false);
+        if (outcome === "transport-timeout") {
+          context.mock.timers.tick(10_001);
+          assert.equal(signal.aborted, true);
+          return new Promise<never>(() => {});
+        }
+        context.mock.timers.tick(100);
+        return reply("<title>Approved preview</title>");
+      }, async (_origin, signal) => {
+        context.mock.timers.tick(10_001);
+        assert.equal(signal.aborted, false, "Permission wait must not consume the network budget.");
+        if (outcome === "cancel") await service.cancel();
+        if (outcome === "clear") service.clear();
+      }));
+      service = new ResourceService(store, settings,
+        { abortCurrentRequest: async () => {} } as unknown as CopilotService, metadata);
+      const intake = service.acquire(created.snapshot.version,
+        [{ type: "url", value: "https://example.com/page" }]);
+      if (outcome === "cancel" || outcome === "clear") {
+        await assert.rejects(intake, /cancelled/);
+        assert.equal(lookups, 0);
+        assert.equal(requests, 0);
+      } else {
+        const batch = await intake;
+        const reference = batch.references[0]!;
+        assert.equal(reference.preview?.status, outcome === "ready" ? "ready" : "not-fetched");
+        if (outcome === "ready") assert.equal(reference.title, "Approved preview");
+        else assert.match(reference.preview!.notice!, /stopped or took too long/);
+        assert.equal(lookups, 1);
+        assert.equal(requests, outcome === "dns-timeout" ? 0 : 1);
+      }
+    } finally { context.mock.timers.reset(); await directory.cleanup(); }
+  });
+}

@@ -12,7 +12,6 @@ import { CopilotService, resourceMetadataInstructions, resourceMetadataSchema } 
 import type { ProjectStore } from "./project-store.js";
 import type { ProjectSettingsStore } from "./project-settings-store.js";
 import { LinkMetadataService } from "./link-metadata.js";
-import { linkFetchLimits } from "./safe-link-fetch.js";
 import { readAnnotatedImage } from "./image-annotations.js";
 
 export async function prepareResourceContent(
@@ -142,7 +141,6 @@ export class ResourceService {
           ? "Public links are checked for preview metadata without sign-in. No video or model upload is part of this check." : undefined;
         if (this.linkMetadata) {
           this.previewAbort = new AbortController();
-          const timer = setTimeout(() => this.previewAbort?.abort(), linkFetchLimits.milliseconds);
           try {
             for (const reference of references) {
               if (reference.kind !== "webPage") continue;
@@ -150,7 +148,7 @@ export class ResourceService {
                 { signal: this.previewAbort.signal });
               applyLinkPreview(reference, preview);
             }
-          } finally { clearTimeout(timer); this.previewAbort = undefined; }
+          } finally { this.previewAbort = undefined; }
         }
         if (generation !== this.generation) throw new Error("Resource intake was cancelled. Retained files were kept for recovery.");
         const content = await prepareResourceContent(context.filePath, references, "metadata",
