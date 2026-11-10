@@ -4140,6 +4140,11 @@ svg.empty-state-icon {
   margin-top: var(--size160);
 }
 
+#settings-local-voice details {
+  margin-top: var(--size120);
+  overflow-wrap: anywhere;
+}
+
 .settings-copilot-mark {
   position: relative;
   display: flex;

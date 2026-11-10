@@ -381,11 +381,23 @@ root.innerHTML = `
               </div>
               <button id="check-copilot-button" class="button button-quiet" type="button" hidden>Retry</button>
             </div>
-            <section id="settings-local-voice" class="settings-connection-row settings-copilot-card" aria-labelledby="settings-local-voice-title">
-              <div class="settings-connection-copy">
-                <h3 id="settings-local-voice-title" tabindex="-1">Voice input</h3>
-                <p id="settings-local-voice-status" class="settings-status" role="status" aria-live="polite">Not available yet.</p>
-              </div>
+            <section id="settings-local-voice" class="settings-results" aria-labelledby="settings-local-voice-title">
+              <h3 id="settings-local-voice-title" tabindex="-1">Voice input</h3>
+              <p id="settings-local-voice-status" class="settings-status" role="status" aria-live="polite">Checking voice input…</p>
+              <button id="settings-local-voice-download" class="button button-quiet" type="button" disabled title="Voice file download is not available">Download unavailable</button>
+              <details>
+                <summary>Voice setup details</summary>
+                <p id="settings-local-voice-engine"></p>
+                <p id="settings-local-voice-model"></p>
+                <p id="settings-local-voice-verification"></p>
+                <p id="settings-local-voice-policy"></p>
+                <p id="settings-local-voice-destination"></p>
+                <p id="settings-local-voice-disk"></p>
+                <h4>License and dependency notes</h4>
+                <ul id="settings-local-voice-licenses"></ul>
+                <h4>Checks still needed</h4>
+                <ul id="settings-local-voice-gates"></ul>
+              </details>
             </section>
           </section>
           <section id="settings-project-results" class="settings-results" aria-label="Project settings" hidden>
@@ -506,7 +518,16 @@ const settingsVideoCategory = mustGet<HTMLElement>("#settings-category-video");
 const settingsPermissionsCategory = mustGet<HTMLElement>("#settings-category-permissions");
 const localVoiceSettingsTitle = mustGet<HTMLElement>("#settings-local-voice-title");
 const voiceSettingsElements: VoiceSettingsElements = {
-  status: mustGet<HTMLElement>("#settings-local-voice-status")
+  status: mustGet<HTMLElement>("#settings-local-voice-status"),
+  engine: mustGet<HTMLElement>("#settings-local-voice-engine"),
+  model: mustGet<HTMLElement>("#settings-local-voice-model"),
+  verification: mustGet<HTMLElement>("#settings-local-voice-verification"),
+  policy: mustGet<HTMLElement>("#settings-local-voice-policy"),
+  destination: mustGet<HTMLElement>("#settings-local-voice-destination"),
+  disk: mustGet<HTMLElement>("#settings-local-voice-disk"),
+  licenseNotes: mustGet<HTMLElement>("#settings-local-voice-licenses"),
+  openGates: mustGet<HTMLElement>("#settings-local-voice-gates"),
+  downloadButton: mustGet<HTMLButtonElement>("#settings-local-voice-download")
 };
 const videoToolsPane = videoToolsSettings(window.demoCreator);
 settingsSearchNoResults.before(videoToolsPane.host);

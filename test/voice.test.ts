@@ -978,7 +978,7 @@ test("renderer keeps Send blocked until cancellation cleanup completes", async (
   assert.equal(capture.cancelled, 1);
 });
 
-test("voice setup stays closed until every gate is proven and Settings shows only its status", () => {
+test("voice setup shows its status and disclosed setup details without enabling a nonexistent download", () => {
   const status = getLocalVoiceSetupStatus();
   assert.equal(status.ready, false);
   assert.equal(status.downloadEnabled, false);
@@ -994,13 +994,49 @@ test("voice setup stays closed until every gate is proven and Settings shows onl
   assert.match(status.policy.destination, /App-owned user-data/);
   assert.equal(status.openGates.length, 5);
 
-  const elements = { status: { textContent: "" } as HTMLElement };
-  renderVoiceSetupStatus(status, elements);
-  assert.equal(elements.status.textContent, "Not available yet.");
-  renderVoiceSetupStatus({ ...status, ready: true }, elements);
-  assert.equal(elements.status.textContent, "Ready.");
-  renderVoiceSetupLoadError(elements);
-  assert.equal(elements.status.textContent, "Voice input status could not be loaded.");
+  const field = () => ({ textContent: "" }) as HTMLElement;
+  const list = () => ({
+    children: [] as Array<{ textContent: string }>,
+    replaceChildren(...children: Array<{ textContent: string }>) { this.children = children; }
+  });
+  const licenseNotes = list(), openGates = list();
+  const elements = {
+    status: field(), engine: field(), model: field(), verification: field(), policy: field(),
+    destination: field(), disk: field(),
+    licenseNotes: licenseNotes as unknown as HTMLElement, openGates: openGates as unknown as HTMLElement,
+    downloadButton: { disabled: false } as HTMLButtonElement
+  };
+  const previousDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", {
+    configurable: true, value: { createElement: () => ({ textContent: "" }) }
+  });
+  try {
+    renderVoiceSetupStatus(status, elements);
+    assert.equal(elements.status.textContent, "Not ready. Voice input is unavailable.");
+    assert.equal(elements.downloadButton.disabled, true);
+    assert.match(elements.engine.textContent!, new RegExp(status.candidate.engine.archiveSha256));
+    assert.match(elements.model.textContent!, new RegExp(status.candidate.model.sha256));
+    assert.equal(elements.verification.textContent, status.verificationNotice);
+    assert.match(elements.policy.textContent!, /Automatic Send is off/);
+    assert.match(elements.destination.textContent!, /not yet approved/);
+    assert.equal(elements.disk.textContent, status.policy.diskDisclosure);
+    assert.deepEqual(licenseNotes.children.map((item) => item.textContent), status.licenseNotes);
+    assert.deepEqual(openGates.children.map((item) => item.textContent), status.openGates);
+    renderVoiceSetupStatus({ ...status, ready: true, executionEnabled: false, downloadEnabled: true }, elements);
+    assert.equal(elements.status.textContent, "Not ready. Voice input is unavailable.");
+    assert.equal(elements.downloadButton.disabled, true);
+    renderVoiceSetupStatus({ ...status, ready: true, executionEnabled: true }, elements);
+    assert.equal(elements.status.textContent, "Ready.");
+    renderVoiceSetupLoadError(elements);
+    assert.equal(elements.status.textContent, "Voice input status could not be loaded.");
+    assert.equal(elements.downloadButton.disabled, true);
+    assert.equal(elements.engine.textContent, "");
+    assert.deepEqual(licenseNotes.children, []);
+    assert.deepEqual(openGates.children, []);
+  } finally {
+    if (previousDocument) Object.defineProperty(globalThis, "document", previousDocument);
+    else Reflect.deleteProperty(globalThis, "document");
+  }
 
   status.licenseNotes.push("test-only mutation");
   assert.equal(getLocalVoiceSetupStatus().licenseNotes.includes("test-only mutation"), false);
