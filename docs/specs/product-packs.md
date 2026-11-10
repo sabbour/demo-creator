@@ -690,6 +690,9 @@ reopenable outside the accepted library.
 7. Which authorized source-discovery provider and query disclosure can
    support automatic reference discovery without widening capture or Send
    permissions?
+8. Which Pack actions should keep fixed buttons, and which should use an A2UI
+   chat surface? The shared Chat and Canvas workspace remains the direction,
+   with a preference for A2UI; removing every fixed button is not a decision.
 
 Related decisions:
 [ADR 0003](../architecture/decisions/0003-deterministic-gates-are-authoritative.md)

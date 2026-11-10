@@ -52,6 +52,11 @@ The accepted CHAT-57 question surface may start a disclosed model request
 only when the author explicitly activates a host-bound answer control.
 Do not relabel existing native cards as A2UI.
 
+The shared Chat and Canvas workspace remains the direction, with a preference
+for A2UI chat surfaces. Which Pack actions should keep fixed buttons and which
+should use A2UI remains an open question; this decision does not remove every
+fixed button.
+
 This accepts a Pack-scoped extension to ADR 0008's later canvas/session
 design, not a change to its accepted M1b foundation. Preserve its one explicit
 Send per SDK owner, disclosure, stale-binding, and cleanup rules. Creation
