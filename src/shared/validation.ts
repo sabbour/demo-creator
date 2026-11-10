@@ -47,7 +47,8 @@ export const generatedStorySchema = storySchema.extend({
 export const generatedChatResponseSchema = z.object({
   message: z.string().max(16_000),
   story: generatedStorySchema,
-  a2uiMessages: z.array(z.string()).max(32)
+  // A refinement keeps the 32-message bound out of the model schema: some providers reject `maxItems`.
+  a2uiMessages: z.array(z.string()).refine((messages) => messages.length <= 32, "Return at most 32 A2UI messages.")
 }).strict();
 
 const generatedChatResponseEnvelopeSchema = z.object({

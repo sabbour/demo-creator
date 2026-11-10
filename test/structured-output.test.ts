@@ -3,6 +3,7 @@ import test from "node:test";
 import { generatedChatBatchResponseSchema, resourceMetadataSchema } from "../src/main/copilot.js";
 import { generatedChatResponseSchema, generatedStorySchema, normalizeGeneratedChatResponse } from "../src/shared/validation.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
+import { welcomeProjectSetupResponseSchema } from "../src/shared/welcome-chat.js";
 
 type JsonSchema = Record<string, unknown>;
 
@@ -55,6 +56,30 @@ test("every SDK response schema has typed nodes and closed objects with all prop
   const optionalObject = generatedStorySchema.toJSONSchema() as JsonSchema;
   optionalObject.required = [];
   assert.throws(() => assertStrictSchema(optionalObject), /must require every property/);
+});
+
+test("SDK response schemas omit keywords that model providers reject and keep app-side bounds", () => {
+  const rejected = ["maxItems", "minimum", "maximum", "oneOf", "$ref", "propertyNames"];
+  const findings: string[] = [];
+  const walk = (node: unknown, location: string): void => {
+    if (!node || typeof node !== "object") return;
+    for (const [key, value] of Object.entries(node)) {
+      const inProperties = location.endsWith(".properties");
+      if (!inProperties && rejected.includes(key)) findings.push(`${location}.${key}`);
+      if (!inProperties && key === "minItems" && typeof value === "number" && value > 1) findings.push(`${location}.minItems`);
+      if (!inProperties && key === "additionalProperties" && value !== false) findings.push(`${location}.additionalProperties`);
+      walk(value, `${location}.${key}`);
+    }
+  };
+  for (const [name, schema] of Object.entries({
+    generatedStorySchema, generatedChatResponseSchema, generatedChatBatchResponseSchema,
+    resourceMetadataSchema, welcomeProjectSetupResponseSchema
+  })) walk(schema.toJSONSchema(), name);
+  assert.deepEqual(findings, []);
+
+  const wire = { message: "A reply.", story: { cues: [] }, a2uiMessages: Array.from({ length: 32 }, () => "{}") };
+  assert.equal(generatedChatResponseSchema.safeParse(wire).success, true);
+  assert.equal(generatedChatResponseSchema.safeParse({ ...wire, a2uiMessages: [...wire.a2uiMessages, "{}"] }).success, false);
 });
 
 test("JSON-string A2UI transport is decoded and strictly checked without losing a valid story", () => {
