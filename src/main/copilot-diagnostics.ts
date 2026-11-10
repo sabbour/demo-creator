@@ -1,0 +1,146 @@
+import { execFile } from "node:child_process";
+import { constants } from "node:fs";
+import { chmod, lstat, mkdir, open } from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+const maximumBytes = 1_048_576;
+export const diagnosticLoggingNotices = {
+  failed: "Local diagnostic logging failed.",
+  pending: "Local diagnostic logging is still pending and may fail."
+} as const;
+
+export function reportDiagnosticLoggingFailure(dialog: {
+  showMessageBox(options: { type: "warning"; title: string; message: string; buttons: string[] }): Promise<unknown>;
+  showErrorBox(title: string, content: string): void;
+}): void {
+  const fallback = () => {
+    try { dialog.showErrorBox("Demo Creator", diagnosticLoggingNotices.failed); }
+    catch { console.error(diagnosticLoggingNotices.failed); }
+  };
+  try {
+    void dialog.showMessageBox({
+      type: "warning", title: "Demo Creator", message: diagnosticLoggingNotices.failed, buttons: ["OK"]
+    }).catch(fallback);
+  } catch {
+    fallback();
+  }
+}
+
+export class DiagnosticLoggingError extends Error {
+  constructor(message: string, readonly loggingStatus: keyof typeof diagnosticLoggingNotices, cause?: unknown) {
+    super(`${message} ${diagnosticLoggingNotices[loggingStatus]}`, { cause });
+  }
+}
+
+const allowedCodes = new Set([
+  "ECONNABORTED", "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH",
+  "ENETUNREACH", "ENOTFOUND", "EPIPE", "ETIMEDOUT"
+]);
+const allowedRpcCodes = new Set([-32700, -32600, -32601, -32602, -32603]);
+
+function ownValue(value: unknown, key: string): unknown {
+  if ((typeof value !== "object" || value === null) && typeof value !== "function") return undefined;
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    return descriptor && "value" in descriptor ? descriptor.value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function status(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599
+    ? value : undefined;
+}
+
+export function copilotDiagnostic(error: unknown, requestId: string, operation: "create-session" | "send") {
+  const code = ownValue(error, "code");
+  const response = ownValue(error, "response");
+  const httpStatus = status(ownValue(error, "status")) ?? status(ownValue(error, "statusCode")) ??
+    status(ownValue(response, "status"));
+  return {
+    timestamp: new Date().toISOString(),
+    event: "copilot-request-failed",
+    operation,
+    ...(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId)
+      ? { requestId } : {}),
+    ...(httpStatus === undefined ? {} : { httpStatus }),
+    ...(typeof code === "string" && allowedCodes.has(code) ? { code } : {}),
+    ...(typeof code === "number" && allowedRpcCodes.has(code) ? { rpcCode: code } : {})
+  };
+}
+
+async function restrictWindowsAccess(target: string, directory: boolean): Promise<void> {
+  const powershell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32",
+    "WindowsPowerShell", "v1.0", "powershell.exe");
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User",
+    "$security=if($env:DEMO_DIAGNOSTIC_DIRECTORY -eq '1') { New-Object System.Security.AccessControl.DirectorySecurity } else { New-Object System.Security.AccessControl.FileSecurity }",
+    "$security.SetAccessRuleProtection($true,$false)",
+    "$inheritance=if($env:DEMO_DIAGNOSTIC_DIRECTORY -eq '1') { [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' } else { [System.Security.AccessControl.InheritanceFlags]::None }",
+    "$rule=[System.Security.AccessControl.FileSystemAccessRule]::new($sid,[System.Security.AccessControl.FileSystemRights]::FullControl,$inheritance,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow)",
+    "$security.AddAccessRule($rule)",
+    "if($env:DEMO_DIAGNOSTIC_DIRECTORY -eq '1') { [System.IO.Directory]::SetAccessControl($env:DEMO_DIAGNOSTIC_PATH,$security) } else { [System.IO.File]::SetAccessControl($env:DEMO_DIAGNOSTIC_PATH,$security) }"
+  ].join("; ");
+  await execFileAsync(powershell, ["-NoProfile", "-NonInteractive", "-Command", script], {
+    windowsHide: true,
+    env: { ...process.env, DEMO_DIAGNOSTIC_PATH: target, DEMO_DIAGNOSTIC_DIRECTORY: directory ? "1" : "0" }
+  });
+}
+
+export class CopilotDiagnostics {
+  private readonly directory: string;
+  private readonly file: string;
+  private queue: Promise<void> = Promise.resolve();
+
+  constructor(userDataDirectory: string) {
+    this.directory = path.join(userDataDirectory, "diagnostics");
+    this.file = path.join(this.directory, "copilot.jsonl");
+  }
+
+  record(error: unknown, requestId: string, operation: "create-session" | "send"): Promise<void> {
+    const line = `${JSON.stringify(copilotDiagnostic(error, requestId, operation))}\n`;
+    const write = this.queue.then(() => this.write(line));
+    this.queue = write.catch(() => {});
+    return write;
+  }
+
+  private async write(line: string): Promise<void> {
+    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    const directoryInfo = await lstat(this.directory);
+    if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) throw new Error("Invalid diagnostics directory.");
+    if (process.platform === "win32") await restrictWindowsAccess(this.directory, true);
+    else await chmod(this.directory, 0o700);
+
+    try {
+      const info = await lstat(this.file);
+      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) throw new Error("Invalid diagnostics file.");
+      if (process.platform === "win32") await restrictWindowsAccess(this.file, false);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+
+    const handle = await open(this.file,
+      constants.O_CREAT | constants.O_RDWR | (constants.O_NOFOLLOW ?? 0), 0o600);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.nlink !== 1) throw new Error("Invalid diagnostics file.");
+      if (process.platform !== "win32") await handle.chmod(0o600);
+      const bytes = Buffer.from(line);
+      const position = info.size + bytes.length > maximumBytes ? 0 : info.size;
+      if (position === 0) await handle.truncate(0);
+      let written = 0;
+      while (written < bytes.length) {
+        const result = await handle.write(bytes, written, bytes.length - written, position + written);
+        if (result.bytesWritten === 0) throw new Error("Could not write diagnostics.");
+        written += result.bytesWritten;
+      }
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+}

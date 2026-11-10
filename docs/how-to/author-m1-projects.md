@@ -272,6 +272,15 @@ confirm dragging, Snap Layout hover, title-bar double-click, and **Alt+F4**.
   another model automatically, and the saved plan remains unchanged. Keep
   authoring manually or try again after the reported connection or model issue
   is resolved.
+- **Local diagnostics:** For a failed Copilot session creation or send, the app
+  writes a record to `diagnostics/copilot.jsonl` in its user data folder.
+  Records contain the time, operation, app-generated request ID, and supported
+  structured error codes and HTTP status values when available. They do not
+  contain the SDK error message, model, prompt, headers, or URLs. The file is
+  limited to 1 MiB; the app clears it before the next record would exceed that
+  limit. If a write fails, the app shows a fixed warning. A request error can
+  also report that the write failed or is still pending. Pack Creator keeps its
+  fixed request failure notice and shows the warning separately.
 - **A description-only draft is stale:** If you edit and save its story in
   Demo Creator, the first **Apply changes** refreshes the comparison and does
   not save the proposed story. Review the refreshed comparison and select

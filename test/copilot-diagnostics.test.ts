@@ -1,0 +1,112 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { link, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { CopilotDiagnostics, copilotDiagnostic, reportDiagnosticLoggingFailure } from "../src/main/copilot-diagnostics.js";
+import { makeTestDirectory } from "./helpers.js";
+
+test("diagnostic warning falls back to a fixed error box without showing dialog errors", async () => {
+  const calls: unknown[] = [];
+  let resolve!: () => void;
+  const shown = new Promise<void>(done => { resolve = done; });
+  reportDiagnosticLoggingFailure({
+    showMessageBox: async () => { throw new Error("private dialog failure"); },
+    showErrorBox: (title, content) => { calls.push([title, content]); resolve(); }
+  });
+  await shown;
+  assert.deepEqual(calls, [["Demo Creator", "Local diagnostic logging failed."]]);
+});
+
+test("SDK diagnostics allow only validated structured fields, never message or headers", async () => {
+  const directory = await makeTestDirectory();
+  const requestId = randomUUID();
+  const error = Object.assign(new Error(
+    "Prompt: private narrative Authorization: Bearer abc123 Cookie: session=private https://alice:pass@example.com/private?token=abc#secret"
+  ), {
+    code: "ECONNRESET",
+    status: 503,
+    model: "private-person@example.com",
+    requestId: "private-token",
+    headers: { Authorization: "Bearer abc123", Cookie: "session=private" },
+    response: { status: 401, headers: { "set-cookie": "private-cookie" } },
+    cause: { prompt: "private narrative", access_token: "private-token" }
+  });
+  try {
+    const logger = new CopilotDiagnostics(directory.path);
+    await logger.record(error, requestId, "send");
+    const file = path.join(directory.path, "diagnostics", "copilot.jsonl");
+    const content = await readFile(file, "utf8");
+    const record = JSON.parse(content);
+    assert.deepEqual(Object.keys(record).sort(), ["code", "event", "httpStatus", "operation", "requestId", "timestamp"]);
+    assert.equal(record.code, "ECONNRESET");
+    assert.equal(record.httpStatus, 503);
+    assert.equal(record.requestId, requestId);
+    assert.equal(record.operation, "send");
+    assert.doesNotMatch(content, /private|abc123|Bearer|Cookie|https:\/\/|alice|pass|model/i);
+    if (process.platform !== "win32") {
+      assert.equal((await stat(file)).mode & 0o777, 0o600);
+      assert.equal((await stat(path.dirname(file))).mode & 0o777, 0o700);
+    } else {
+      const executable = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32",
+        "WindowsPowerShell", "v1.0", "powershell.exe");
+      const script = [
+        "$ErrorActionPreference='Stop'",
+        "$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+        "$dir=[System.IO.Directory]::GetAccessControl($env:DC_TEST_DIR)",
+        "$file=[System.IO.File]::GetAccessControl($env:DC_TEST_FILE)",
+        "if (!$dir.AreAccessRulesProtected) { throw 'Directory ACL is inherited.' }",
+        "foreach($acl in @($dir,$file)) { $rules=$acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]); if ($rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $sid -or $rules[0].AccessControlType -ne 'Allow') { throw 'Unexpected ACL.' } }"
+      ].join("; ");
+      await promisify(execFile)(executable, ["-NoProfile", "-NonInteractive", "-Command", script], {
+        windowsHide: true,
+        env: { ...process.env, DC_TEST_DIR: path.dirname(file), DC_TEST_FILE: file }
+      });
+    }
+
+    await writeFile(file, "x".repeat(1_048_576));
+    await Promise.all([logger.record(error, requestId, "create-session"), logger.record(error, requestId, "send")]);
+    const lines = (await readFile(file, "utf8")).trim().split("\n");
+    assert.equal(lines.length, 2);
+    assert.equal(JSON.parse(lines[0]!).operation, "create-session");
+    assert.equal(JSON.parse(lines[1]!).operation, "send");
+  } finally {
+    await directory.cleanup();
+  }
+});
+
+test("invalid fields, accessors and hostile objects cannot inject diagnostic text", () => {
+  let getterCalled = false;
+  const error = {
+    code: "password",
+    status: "503",
+    statusCode: 600,
+    response: { status: 0 },
+    get message() { getterCalled = true; return "private prompt"; }
+  };
+  assert.deepEqual(Object.keys(copilotDiagnostic(error, "Bearer-secret", "send")).sort(),
+    ["event", "operation", "timestamp"]);
+  assert.equal(getterCalled, false);
+  const hostile = new Proxy({}, { getOwnPropertyDescriptor() { throw new Error("private secret"); } });
+  assert.doesNotThrow(() => copilotDiagnostic(hostile, randomUUID(), "send"));
+  const rpc = copilotDiagnostic({ code: -32603, response: { status: 429 } }, randomUUID(), "send");
+  assert.equal(rpc.rpcCode, -32603);
+  assert.equal(rpc.httpStatus, 429);
+});
+
+test("a hard-linked diagnostic file is rejected without changing its target", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    const target = path.join(directory.path, "unrelated.txt");
+    const diagnosticDirectory = path.join(directory.path, "diagnostics");
+    await mkdir(diagnosticDirectory);
+    await writeFile(target, "keep this file");
+    await link(target, path.join(diagnosticDirectory, "copilot.jsonl"));
+    await assert.rejects(() => new CopilotDiagnostics(directory.path).record({}, randomUUID(), "send"));
+    assert.equal(await readFile(target, "utf8"), "keep this file");
+  } finally {
+    await directory.cleanup();
+  }
+});

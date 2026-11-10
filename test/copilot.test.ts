@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdir, readdir } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import type {
@@ -38,6 +38,9 @@ import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import { copilotErrorMessage, copilotRequestFailedMessage, unsupportedModelMessage } from "../src/shared/copilot-errors.js";
 import { welcomeProjectSetupResponseSchema } from "../src/shared/welcome-chat.js";
 import { canonicalJson, sha256 } from "../src/main/reference-page.js";
+import { CopilotDiagnostics, reportDiagnosticLoggingFailure } from "../src/main/copilot-diagnostics.js";
+import { PackCreatorService } from "../src/main/pack-creator-service.js";
+import { evidenceBytes, makeBinding, makeReview, makeWorkspace } from "./pack-creator-fixtures.js";
 
 const generatedStory = {
   cues: [{
@@ -1816,6 +1819,232 @@ test("Auto-only inventory has no default, and SDK model failures expose only a p
     )), "Choose an edition.");
   } finally {
     await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("SDK failures write safe diagnostics and report logging failures", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    await service.check();
+    fake.generationError = Object.assign(new Error("prompt secret Authorization: Bearer token"), {
+      code: "ECONNRESET", statusCode: 503
+    });
+    await assert.rejects(() => service.generate("prompt secret", "model-live"), {
+      message: copilotRequestFailedMessage
+    });
+    const log = await readFile(path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8");
+    assert.equal(JSON.parse(log).code, "ECONNRESET");
+    assert.equal(JSON.parse(log).httpStatus, 503);
+    assert.doesNotMatch(log, /prompt|secret|Authorization|Bearer|token/);
+    fake.createSession = async () => {
+      throw Object.assign(new Error("private cookie and URL"), { response: { status: 429 }, code: -32603 });
+    };
+    await assert.rejects(() => service.generate("private prompt", "model-live"), {
+      message: copilotRequestFailedMessage
+    });
+    const records = (await readFile(path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8"))
+      .trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(records[1].operation, "create-session");
+    assert.equal(records[1].httpStatus, 429);
+    assert.equal(records[1].rpcCode, -32603);
+    assert.equal(copilotErrorMessage(new Error(
+      `${copilotRequestFailedMessage} Local diagnostic logging failed.`
+    )), `${copilotRequestFailedMessage} Local diagnostic logging failed.`);
+    const hostileError = new Error();
+    Object.defineProperty(hostileError, "message", { get() { throw new Error("private prompt"); } });
+    fake.createSession = async () => { throw hostileError; };
+    await assert.rejects(() => service.generate("private prompt", "model-live"), {
+      message: copilotRequestFailedMessage
+    });
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+
+  const blocked = await makeTestDirectory();
+  const blockedFake = new FakeClient();
+  const blockedService = new CopilotService(blocked.path, () => blockedFake);
+  try {
+    await writeFile(path.join(blocked.path, "diagnostics"), "not a directory");
+    await blockedService.check();
+    blockedFake.generationError = new Error("private prompt and token");
+    await assert.rejects(() => blockedService.generate("private prompt", "model-live"), {
+      message: `${copilotRequestFailedMessage} Local diagnostic logging failed.`
+    });
+  } finally {
+    await blockedService.stop();
+    await blocked.cleanup();
+  }
+});
+
+test("Pack request reports a real diagnostic write failure without exposing SDK text", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const copilot = new CopilotService(directory.path, () => fake);
+  const notices: unknown[] = [];
+  copilot.setDiagnosticLoggingFailureListener(() => reportDiagnosticLoggingFailure({
+    showMessageBox: async options => { notices.push(options); },
+    showErrorBox: () => assert.fail("Unexpected fallback")
+  }));
+  try {
+    await writeFile(path.join(directory.path, "diagnostics"), "not a directory");
+    await copilot.check();
+    fake.generationError = new Error("private prompt and token");
+    for (const cleanupFails of [false, true]) {
+      fake.disconnectError = cleanupFails ? new Error("Cleanup failed.") : undefined;
+      const snapshot = makeWorkspace();
+      const pack = new PackCreatorService(snapshot, {
+        model: {
+          isModelAvailable: () => true,
+          generatePackCandidate: (...args) => copilot.generatePackCandidate(...args)
+        },
+        evidenceReader: { read: async () => ({
+          bytes: evidenceBytes(), mimeType: "text/plain", licenseBytes: new TextEncoder().encode("Fixture license.")
+        }) },
+        store: { saveDraft: async () => {}, saveBrief: async () => {} }
+      });
+      const finished = deferred();
+      pack.onSnapshot((next) => { if (next.request?.status === "failed") finished.resolve(); });
+      pack.start({ binding: makeBinding(snapshot), review: makeReview(snapshot) });
+      await finished.promise;
+      const result = pack.currentSnapshot();
+      assert.equal(result.progress.at(-1)?.message,
+        "The Pack source request did not complete.");
+      assert.equal(result.findings.at(-1)?.message, result.progress.at(-1)?.message);
+      assert.doesNotMatch(JSON.stringify(result), /private prompt and token/);
+    }
+    assert.deepEqual(notices, Array.from({ length: 2 }, () => ({
+      type: "warning", title: "Demo Creator", message: "Local diagnostic logging failed.", buttons: ["OK"]
+    })));
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("deadline reports a pending diagnostic and a later write failure is safely observable", async (t) => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const copilot = new CopilotService(directory.path, () => fake, undefined, undefined, 500);
+  const gate = deferred();
+  const started = deferred();
+  const notified = deferred();
+  const notices: unknown[] = [];
+  copilot.setDiagnosticLoggingFailureListener(() => reportDiagnosticLoggingFailure({
+    showMessageBox: async options => { notices.push(options); notified.resolve(); },
+    showErrorBox: () => assert.fail("Unexpected fallback")
+  }));
+  const record = CopilotDiagnostics.prototype.record;
+  t.mock.method(CopilotDiagnostics.prototype, "record", async function (
+    this: CopilotDiagnostics, error: unknown, requestId: string, operation: "create-session" | "send"
+  ) {
+    started.resolve();
+    await gate.promise;
+    return record.call(this, error, requestId, operation);
+  });
+  const consoleError = t.mock.method(console, "error", () => {});
+  try {
+    await writeFile(path.join(directory.path, "diagnostics"), "not a directory");
+    await copilot.check();
+    fake.generationError = new Error("private prompt and token");
+    const snapshot = makeWorkspace();
+    let requestError: unknown;
+    const pack = new PackCreatorService(snapshot, {
+      model: {
+        isModelAvailable: () => true,
+        generatePackCandidate: async (...args) => {
+          try { return await copilot.generatePackCandidate(...args); }
+          catch (error) { requestError = error; throw error; }
+        }
+      },
+      evidenceReader: { read: async () => ({
+        bytes: evidenceBytes(), mimeType: "text/plain", licenseBytes: new TextEncoder().encode("Fixture license.")
+      }) },
+      store: { saveDraft: async () => {}, saveBrief: async () => {} }
+    });
+    const finished = deferred();
+    pack.onSnapshot((next) => { if (next.request?.status === "failed") finished.resolve(); });
+    pack.start({ binding: makeBinding(snapshot), review: makeReview(snapshot) });
+    await started.promise;
+    await finished.promise;
+    assert.equal((requestError as Error).message,
+      "Copilot took too long to respond. Try again. Local diagnostic logging is still pending and may fail.");
+    const result = pack.currentSnapshot();
+    assert.equal(result.progress.at(-1)?.message,
+      "The Pack source request did not complete.");
+    assert.equal(result.findings.at(-1)?.message, result.progress.at(-1)?.message);
+    assert.doesNotMatch(JSON.stringify(result), /private prompt and token/);
+    assert.equal(consoleError.mock.callCount(), 0);
+    gate.resolve();
+    await notified.promise;
+    assert.deepEqual(consoleError.mock.calls.map((call) => call.arguments), [["Local diagnostic logging failed."]]);
+    assert.deepEqual(notices, [{
+      type: "warning", title: "Demo Creator", message: "Local diagnostic logging failed.", buttons: ["OK"]
+    }]);
+  } finally {
+    gate.resolve();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("SDK rejection after the deadline reports a failed diagnostic write in the user warning", async (t) => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const copilot = new CopilotService(directory.path, () => fake, undefined, undefined, 500);
+  const gate = deferred();
+  const started = deferred();
+  const notified = deferred();
+  const notices: unknown[] = [];
+  fake.sendGate = gate.promise;
+  fake.sendStarted = () => started.resolve();
+  fake.generationError = new Error("private prompt and token");
+  copilot.setDiagnosticLoggingFailureListener(() => reportDiagnosticLoggingFailure({
+    showMessageBox: async options => { notices.push(options); notified.resolve(); },
+    showErrorBox: () => assert.fail("Unexpected fallback")
+  }));
+  const consoleError = t.mock.method(console, "error", () => {});
+  try {
+    await writeFile(path.join(directory.path, "diagnostics"), "not a directory");
+    await copilot.check();
+    const snapshot = makeWorkspace();
+    let requestError: unknown;
+    const pack = new PackCreatorService(snapshot, {
+      model: {
+        isModelAvailable: () => true,
+        generatePackCandidate: async (...args) => {
+          try { return await copilot.generatePackCandidate(...args); }
+          catch (error) { requestError = error; throw error; }
+        }
+      },
+      evidenceReader: { read: async () => ({
+        bytes: evidenceBytes(), mimeType: "text/plain", licenseBytes: new TextEncoder().encode("Fixture license.")
+      }) },
+      store: { saveDraft: async () => {}, saveBrief: async () => {} }
+    });
+    const finished = deferred();
+    pack.onSnapshot(next => { if (next.request?.status === "failed") finished.resolve(); });
+    pack.start({ binding: makeBinding(snapshot), review: makeReview(snapshot) });
+    await started.promise;
+    await finished.promise;
+    assert.equal((requestError as Error).message, "Copilot took too long to respond. Try again.");
+    const result = pack.currentSnapshot();
+    assert.equal(result.progress.at(-1)?.message, "The Pack source request did not complete.");
+    assert.equal(result.findings.at(-1)?.message, result.progress.at(-1)?.message);
+    assert.deepEqual(notices, []);
+    gate.resolve();
+    await notified.promise;
+    assert.deepEqual(notices, [{
+      type: "warning", title: "Demo Creator", message: "Local diagnostic logging failed.", buttons: ["OK"]
+    }]);
+    assert.deepEqual(consoleError.mock.calls.map(call => call.arguments), [["Local diagnostic logging failed."]]);
+    assert.doesNotMatch(JSON.stringify({ result, notices }), /private prompt|token/);
+  } finally {
+    gate.resolve();
+    await copilot.stop();
     await directory.cleanup();
   }
 });

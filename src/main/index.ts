@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { CopilotService } from "./copilot.js";
+import { reportDiagnosticLoggingFailure } from "./copilot-diagnostics.js";
 import { z } from "zod";
 import { ResourceService } from "./resource-service.js";
 import { LinkMetadataService } from "./link-metadata.js";
@@ -298,6 +299,11 @@ const copilot = new CopilotService(
   electronSmoke ? createElectronSmokeDraftClientFactory() : undefined,
   app.isPackaged ? process.resourcesPath : undefined
 );
+copilot.setDiagnosticLoggingFailureListener(() => reportDiagnosticLoggingFailure({
+  showMessageBox: options => mainWindow && !mainWindow.isDestroyed()
+    ? dialog.showMessageBox(mainWindow, options) : dialog.showMessageBox(options),
+  showErrorBox: (title, content) => dialog.showErrorBox(title, content)
+}));
 registerAppSettingsIpc(
   ipcMain, requireTrustedAppWindow, appSettingsStore,
   model => copilot.isModelAvailable(model),

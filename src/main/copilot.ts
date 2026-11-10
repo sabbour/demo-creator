@@ -40,7 +40,8 @@ import type { ResourceBlob } from "../shared/resources.js";
 import { docxMimeType, supportsNativeDocx } from "../shared/resources.js";
 import { packCandidateOutputSchemaV1 } from "../shared/packs.js";
 import { packCreatorInstructions } from "../shared/pack-creator-prompt.js";
-import { copilotErrorMessage, unsupportedModelMessage } from "../shared/copilot-errors.js";
+import { copilotErrorMessage, copilotRequestFailedMessage, unsupportedModelMessage } from "../shared/copilot-errors.js";
+import { CopilotDiagnostics, DiagnosticLoggingError, diagnosticLoggingNotices } from "./copilot-diagnostics.js";
 import { StructuredMessageStream } from "./structured-message-stream.js";
 import {
   SdkCanvasAdapter,
@@ -313,6 +314,8 @@ export function sessionOptions(
 }
 
 export class CopilotService {
+  private readonly diagnostics: CopilotDiagnostics;
+  private diagnosticLoggingFailureListener: (() => void) | undefined;
   private client: DraftClient | undefined;
   private runtime: RuntimePaths | undefined;
   private readyModels = new Set<string>();
@@ -400,7 +403,13 @@ export class CopilotService {
     private readonly packagedResourcesPath?: string,
     private readonly removeRuntimeRoot: typeof rm = rm,
     private readonly requestTimeoutMs = 120_000
-  ) {}
+  ) {
+    this.diagnostics = new CopilotDiagnostics(userDataDirectory);
+  }
+
+  setDiagnosticLoggingFailureListener(listener: () => void): void {
+    this.diagnosticLoggingFailureListener = listener;
+  }
 
   setSdkCanvasListeners(listeners: {
     navigation?: SdkCanvasNavigationListener;
@@ -1390,18 +1399,23 @@ export class CopilotService {
     let unsubscribe: (() => void) | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     let acceptingDeltas = true;
+    const logging = { pending: false };
     let canvasRegistration: EditionCanvasRegistration | undefined;
     let retainedCanvasOwner = false;
     try {
       const interrupted = new Promise<never>((_resolve, reject) => {
         this.rejectActiveRequest = () => {
           acceptingDeltas = false;
-          reject(new Error("The Copilot request was stopped."));
+          reject(logging.pending
+            ? new DiagnosticLoggingError("The Copilot request was stopped.", "pending")
+            : new Error("The Copilot request was stopped."));
         };
         deadline = setTimeout(() => {
           acceptingDeltas = false;
           canvasRegistration?.invalidate();
-          reject(new Error("Copilot took too long to respond. Try again."));
+          reject(logging.pending
+            ? new DiagnosticLoggingError("Copilot took too long to respond. Try again.", "pending")
+            : new Error("Copilot took too long to respond. Try again."));
           void Promise.resolve().then(() => session?.abort?.()).catch((error: unknown) =>
             console.error("Copilot timeout abort failed:", { requestId: runId, error })
           );
@@ -1419,7 +1433,7 @@ export class CopilotService {
         throw new Error("The Copilot working folder is not empty. No draft was sent.");
       }
       if (this.abortRequested) throw new Error("The Copilot request was stopped.");
-      const creating = this.sdkRequest(runId, () => client.createSession(
+      const creating = this.sdkRequest(runId, "create-session", logging, () => client.createSession(
         { ...sessionOptions(modelId, workDirectory, configDirectory, instructions, reasoningEffort),
           ...(canvasRegistration ? {
             canvases: [canvasRegistration.canvas],
@@ -1474,8 +1488,8 @@ export class CopilotService {
       }
       beforeDispatch?.();
       const result = await Promise.race([interrupted, attachments.length
-        ? this.sdkRequest(runId, () => session!.sendWithAttachments!(prompt, schema, attachments, this.requestTimeoutMs))
-        : this.sdkRequest(runId, () => session!.sendAndWait(prompt, schema, this.requestTimeoutMs))]);
+        ? this.sdkRequest(runId, "send", logging, () => session!.sendWithAttachments!(prompt, schema, attachments, this.requestTimeoutMs))
+        : this.sdkRequest(runId, "send", logging, () => session!.sendAndWait(prompt, schema, this.requestTimeoutMs))]);
       const normalized = normalize(result);
       if (canvasRegistration && this.canvasOwner?.registration === canvasRegistration) {
         retainedCanvasOwner = true;
@@ -1541,12 +1555,26 @@ export class CopilotService {
     await this.resetClient();
   }
 
-  private async sdkRequest<T>(requestId: string, operation: () => Promise<T>): Promise<T> {
+  private async sdkRequest<T>(
+    requestId: string, kind: "create-session" | "send", logging: { pending: boolean }, operation: () => Promise<T>
+  ): Promise<T> {
     try {
       return await operation();
     } catch (error) {
-      console.error("Copilot request failed:", { requestId, error });
-      throw new Error(copilotErrorMessage(error, true), { cause: error });
+      let message = copilotRequestFailedMessage;
+      try { message = copilotErrorMessage(error, true); } catch { /* The SDK error is untrusted. */ }
+      logging.pending = true;
+      try {
+        await this.diagnostics.record(error, requestId, kind);
+      } catch {
+        console.error(diagnosticLoggingNotices.failed);
+        try { this.diagnosticLoggingFailureListener?.(); }
+        catch { console.error(diagnosticLoggingNotices.failed); }
+        throw new DiagnosticLoggingError(message, "failed", error);
+      } finally {
+        logging.pending = false;
+      }
+      throw new Error(message, { cause: error });
     }
   }
 
