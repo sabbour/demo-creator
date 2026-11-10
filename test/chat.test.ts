@@ -117,6 +117,91 @@ function addThirdEdition(project: ReturnType<ProjectStore["getSavedProject"]>): 
   });
 }
 
+function makeChatService(...args: ConstructorParameters<typeof ChatService>): ChatService {
+  const [store, copilot, resourceBusy, onStream, authorizeProjectApply] = args;
+  return new ChatService(store, copilot, resourceBusy, onStream, authorizeProjectApply ?? (async () => {}));
+}
+
+test("single and batch Apply authorize exact project facts before saving", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    addSecondEdition(project);
+    const saved = await setup.store.save(project, setup.version);
+    const saveProject = setup.store.save.bind(setup.store);
+    let saveCalls = 0;
+    setup.store.save = async (value, expectedVersion) => {
+      saveCalls += 1;
+      return saveProject(value, expectedVersion);
+    };
+    const authorizations: Array<{ projectId: string; facts: object }> = [];
+    const chat = new ChatService(setup.store, fakeCopilot().copilot, undefined, undefined,
+      async (projectId, facts, stillCurrent) => {
+        assert.equal(stillCurrent(), true);
+        assert.equal(saveCalls, authorizations.length, "Authorization must finish before the project save.");
+        authorizations.push({ projectId, facts: structuredClone(facts) });
+      });
+
+    const preview = await chat.prepareRequest("Revise the opening.", "edition-1", "model-1");
+    const candidate = await chat.sendPreparedRequest(preview.consentId);
+    const applied = await chat.applyCandidate(candidate.candidateId);
+    assert.deepEqual(authorizations[0], {
+      projectId: project.id,
+      facts: {
+        kind: "project.apply",
+        format: "story-v1",
+        projectId: project.id,
+        targetIds: ["edition-1"],
+        currentTargetIds: ["edition-1", "edition-2"],
+        expectedRevision: saved.version,
+        currentRevision: saved.version,
+        proposalDigestValid: true
+      }
+    });
+    assert.equal(saveCalls, 1);
+
+    const batchPreview = await chat.prepareBatchRequest(
+      "Revise both editions.",
+      ["edition-1", "edition-2"],
+      "model-1",
+      applied.snapshot.version
+    );
+    const batchCandidate = await chat.sendPreparedBatchRequest(batchPreview.consentId);
+    await chat.applyBatchCandidate(batchCandidate.candidateId);
+    assert.deepEqual(authorizations[1], {
+      projectId: project.id,
+      facts: {
+        kind: "project.apply",
+        format: "story-v1",
+        projectId: project.id,
+        targetIds: ["edition-1", "edition-2"],
+        currentTargetIds: ["edition-1", "edition-2"],
+        expectedRevision: applied.snapshot.version,
+        currentRevision: applied.snapshot.version,
+        proposalDigestValid: true
+      }
+    });
+    assert.equal(saveCalls, 2);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("Apply fails closed when project authorization is not wired", async () => {
+  const setup = await setupProject();
+  try {
+    const chat = new ChatService(setup.store, fakeCopilot().copilot);
+    const preview = await chat.prepareRequest("Revise the opening.", "edition-1", "model-1");
+    const candidate = await chat.sendPreparedRequest(preview.consentId);
+    const beforeApply = await readFile(setup.projectFile);
+
+    await assert.rejects(chat.applyCandidate(candidate.candidateId), /authorization is unavailable/);
+    assert.deepEqual(await readFile(setup.projectFile), beforeApply);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
 test("buildStoryDiff matches a cross-cue action move and reports its field edits", () => {
   const before: Story = {
     cues: [
@@ -193,7 +278,7 @@ test("description-only draft uses the shared candidate Apply, Discard and guarde
     const saved = await setup.store.save(project, setup.version);
     const generated: Story = { cues: [{ id: "new-cue", narration: "A new plan.", actions: [] }] };
     const copilot = fakeCopilot(async () => generated);
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const edition = project.editions[0]!;
     const originalYaml = await readFile(setup.projectFile);
     const result = await chat.generateDescriptionDraft(edition.id, "model-1", saved.version);
@@ -206,8 +291,7 @@ test("description-only draft uses the shared candidate Apply, Discard and guarde
     assert.deepEqual(await readFile(setup.projectFile), originalYaml);
     assert.deepEqual(result.candidate.story, generated);
     assert.equal("descriptionOnly" in result.candidate, false);
-    await assert.rejects(() => chat.applyCandidate(result.candidate.candidateId, "forged"), /approval is missing/);
-    const applied = await chat.applyCandidate(result.candidate.candidateId, result.candidate.applyApprovalId);
+    const applied = await chat.applyCandidate(result.candidate.candidateId);
     assert.deepEqual(applied.snapshot.project.editions[0]!.story, generated);
     assert.deepEqual(applied.snapshot.project.editions[1], project.editions[1]);
     const undone = await chat.undoChange(applied.undoId);
@@ -215,7 +299,7 @@ test("description-only draft uses the shared candidate Apply, Discard and guarde
     assert.equal(undone.snapshot.project.editions[0]!.reviewState, "reviewed");
     const second = await chat.generateDescriptionDraft(edition.id, "model-1", undone.snapshot.version);
     chat.discardCandidate(second.candidate.candidateId);
-    await assert.rejects(() => chat.applyCandidate(second.candidate.candidateId, second.candidate.applyApprovalId), /no longer active/);
+    await assert.rejects(() => chat.applyCandidate(second.candidate.candidateId), /no longer active/);
     assert.deepEqual(setup.store.getSavedProject().editions[0]!.story, edition.story);
   } finally {
     await setup.testDirectory.cleanup();
@@ -270,7 +354,7 @@ test("description-only stale Apply refreshes the comparison before a second expl
         };
       }
     } as unknown as CopilotService;
-    const chat = new ChatService(setup.store, copilot);
+    const chat = makeChatService(setup.store, copilot);
     const result = await chat.generateDescriptionDraft("edition-1", "model-1", saved.version);
     const candidate = result.candidate;
     assert.ok(candidate.a2uiSurface);
@@ -284,14 +368,13 @@ test("description-only stale Apply refreshes the comparison before a second expl
     const beforeFirstApply = await readFile(setup.projectFile);
 
     await assert.rejects(
-      () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+      () => chat.applyCandidate(candidate.candidateId),
       /The plan changed since this comparison/
     );
     assert.deepEqual(await readFile(setup.projectFile), beforeFirstApply);
 
     const refreshed = await chat.refreshCandidate(candidate.candidateId);
     assert.equal(refreshed.projectVersion, manualSave.version);
-    assert.notEqual(refreshed.applyApprovalId, candidate.applyApprovalId);
     assert.deepEqual(refreshed.story, generated);
     assert.deepEqual(refreshed.diff, buildStoryDiff(manual.editions[0]!.story, generated));
     assert.equal(refreshed.a2uiSurface, undefined);
@@ -300,13 +383,9 @@ test("description-only stale Apply refreshes the comparison before a second expl
       () => chat.authorizeA2UIAction(candidate.requestId, candidate.projectVersion, "reviewStory"),
       /no longer available/
     );
-    await assert.rejects(
-      () => chat.applyCandidate(refreshed.candidateId, candidate.applyApprovalId),
-      /approval is missing/
-    );
     assert.deepEqual(prompts, [project.description]);
 
-    const applied = await chat.applyCandidate(refreshed.candidateId, refreshed.applyApprovalId);
+    const applied = await chat.applyCandidate(refreshed.candidateId);
     assert.equal(applied.snapshot.project.name, manual.name);
     assert.deepEqual(applied.snapshot.project.editions[0]!.story, generated);
     assert.equal(applied.snapshot.project.editions[0]!.reviewState, "draft");
@@ -330,7 +409,7 @@ test("description-only proposals reject a different project file or changed desc
       const fake = fakeCopilot(async () => ({
         cues: [{ id: "new-cue", narration: "Generated plan.", actions: [] }]
       }));
-      const chat = new ChatService(setup.store, fake.copilot);
+      const chat = makeChatService(setup.store, fake.copilot);
       const { candidate } = await chat.generateDescriptionDraft("edition-1", "model-1", saved.version);
       const originalYaml = await readFile(setup.projectFile);
 
@@ -343,7 +422,7 @@ test("description-only proposals reject a different project file or changed desc
         assert.equal(copied.version, candidate.projectVersion);
         assert.equal(setup.store.getOpenProjectContext().project.id, candidate.projectId);
         await assert.rejects(
-          () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+          () => chat.applyCandidate(candidate.candidateId),
           /project or its description changed/
         );
         assert.deepEqual(await readFile(copiedFile), originalYaml);
@@ -360,7 +439,7 @@ test("description-only proposals reject a different project file or changed desc
         );
         assert.deepEqual(await readFile(setup.projectFile), changedYaml);
         await assert.rejects(
-          () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+          () => chat.applyCandidate(candidate.candidateId),
           /no longer active/
         );
       }
@@ -412,7 +491,7 @@ test("ordinary candidates refresh after unrelated project saves while batch cand
         ]
       };
     });
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const preview = await chat.prepareRequest("Change the introduction.", "edition-1", "model-1");
     const ordinary = await chat.sendPreparedRequest(preview.consentId);
     assert.ok(ordinary.a2uiSurface);
@@ -430,15 +509,10 @@ test("ordinary candidates refresh after unrelated project saves while batch cand
     const refreshed = await chat.refreshCandidate(ordinary.candidateId);
     assert.equal(refreshed.candidateId, ordinary.candidateId);
     assert.equal(refreshed.projectVersion, saved.version);
-    assert.notEqual(refreshed.applyApprovalId, ordinary.applyApprovalId);
     assert.deepEqual(refreshed.story, ordinary.story);
     assert.deepEqual(refreshed.diff, ordinary.diff);
     assert.equal(refreshed.a2uiSurface, undefined);
-    await assert.rejects(
-      () => chat.applyCandidate(ordinary.candidateId, ordinary.applyApprovalId),
-      /approval is missing/
-    );
-    const applied = await chat.applyCandidate(refreshed.candidateId, refreshed.applyApprovalId);
+    const applied = await chat.applyCandidate(refreshed.candidateId);
     assert.equal(applied.snapshot.project.name, savedProject.name);
     assert.deepEqual(applied.snapshot.project.editions[0]!.story, refreshed.story);
     assert.deepEqual(applied.snapshot.project.editions[1], savedProject.editions[1]);
@@ -469,7 +543,7 @@ test("ordinary candidate refresh rejects a changed target story", async () => {
   const setup = await setupProject();
   try {
     const copilot = fakeCopilot();
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const preview = await chat.prepareRequest("Change the introduction.", "edition-1", "model-1");
     const candidate = await chat.sendPreparedRequest(preview.consentId);
     const changedProject = setup.store.getSavedProject();
@@ -483,7 +557,7 @@ test("ordinary candidate refresh rejects a changed target story", async () => {
       /selected story changed/
     );
     await assert.rejects(
-      () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+      () => chat.applyCandidate(candidate.candidateId),
       /no longer active/
     );
     assert.deepEqual(await readFile(setup.projectFile), savedYaml);
@@ -498,7 +572,7 @@ test("ordinary candidates cannot refresh or apply on a same-ID project copy", as
   for (const operation of ["refresh", "apply"] as const) {
     const setup = await setupProject();
     try {
-      const chat = new ChatService(setup.store, fakeCopilot().copilot);
+      const chat = makeChatService(setup.store, fakeCopilot().copilot);
       const preview = await chat.prepareRequest("Change the introduction.", "edition-1", "model-1");
       const candidate = await chat.sendPreparedRequest(preview.consentId);
       const originalYaml = await readFile(setup.projectFile);
@@ -517,7 +591,7 @@ test("ordinary candidates cannot refresh or apply on a same-ID project copy", as
         );
       } else {
         await assert.rejects(
-          () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+          () => chat.applyCandidate(candidate.candidateId),
           /different project file/
         );
       }
@@ -535,7 +609,7 @@ test("description draft blocks stale versions, wrong models and changed results"
   try {
     const generated: Story = { cues: [{ id: "new-cue", narration: "A new plan.", actions: [] }] };
     const copilot = fakeCopilot(async () => generated);
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const editionId = setup.store.getSavedProject().editions[0]!.id;
     await assert.rejects(() => chat.generateDescriptionDraft(editionId, "model-1", "0".repeat(64)), /project changed/);
     await assert.rejects(() => chat.generateDescriptionDraft(editionId, "auto", setup.version), /available model/);
@@ -565,7 +639,7 @@ test("chat sends only the consented message and selected edition story, then app
     addSecondEdition(project);
     const saved = await setup.store.save(project, setup.version);
     const copilot = fakeCopilot();
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const selected = setup.store.getSavedProject().editions[0]!;
     const originalYaml = await readFile(setup.projectFile);
     const message = "Make the opening cue simpler.";
@@ -583,19 +657,14 @@ test("chat sends only the consented message and selected edition story, then app
     assert.deepEqual(await readFile(setup.projectFile), originalYaml);
     assert.ok(candidate.diff.some((entry) => entry.cueId === "cue-1"));
 
-    await assert.rejects(
-      () => chat.applyCandidate(candidate.candidateId, "forged-approval"),
-      /apply approval is missing/
-    );
-    assert.deepEqual(await readFile(setup.projectFile), originalYaml);
-    const applied = await chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId);
+    const applied = await chat.applyCandidate(candidate.candidateId);
     const afterApply = parseProjectYaml(await readFile(setup.projectFile, "utf8"));
     assert.equal(afterApply.editions[0]?.story.cues[0]?.narration, "A revised introduction.");
     assert.equal(afterApply.editions[0]?.reviewState, "draft");
     assert.deepEqual(afterApply.editions[1], project.editions[1]);
     assert.equal(afterApply.name, project.name);
     await assert.rejects(
-      () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+      () => chat.applyCandidate(candidate.candidateId),
       /no longer active/
     );
 
@@ -637,7 +706,7 @@ test("batch chat applies A and B in one save, leaves C unchanged, and undoes the
     const originalProject = setup.store.getSavedProject();
     const originalYaml = await readFile(setup.projectFile);
     const copilot = fakeCopilot();
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const saveProject = setup.store.save.bind(setup.store);
     let saveCalls = 0;
     setup.store.save = async (value, expectedVersion) => {
@@ -677,14 +746,14 @@ test("batch chat applies A and B in one save, leaves C unchanged, and undoes the
 
     failRename = true;
     await assert.rejects(
-      () => chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId),
+      () => chat.applyBatchCandidate(candidate.candidateId),
       /Forced batch replacement failure/
     );
     assert.deepEqual(await readFile(setup.projectFile), originalYaml);
     assert.equal(saveCalls, 1);
 
     const refreshed = await chat.refreshBatchCandidate(candidate.candidateId);
-    const applied = await chat.applyBatchCandidate(refreshed.candidateId, refreshed.applyApprovalId);
+    const applied = await chat.applyBatchCandidate(refreshed.candidateId);
     assert.equal(saveCalls, 2);
     const afterApply = parseProjectYaml(await readFile(setup.projectFile, "utf8"));
     assert.equal(afterApply.editions[0]?.story.cues[0]?.narration, "Revised edition-1.");
@@ -696,7 +765,7 @@ test("batch chat applies A and B in one save, leaves C unchanged, and undoes the
     assert.equal(afterApply.editions[0]?.reviewState, "draft");
     assert.equal(afterApply.editions[1]?.reviewState, "draft");
     await assert.rejects(
-      () => chat.applyBatchCandidate(candidate.candidateId, refreshed.applyApprovalId),
+      () => chat.applyBatchCandidate(candidate.candidateId),
       /no longer active/
     );
     assert.equal(saveCalls, 2);
@@ -733,7 +802,7 @@ test("selected Reference context does not change batch targets or edition links"
     const saved = await setup.store.save(project, setup.version);
     const before = setup.store.getSavedProject();
     const copilot = fakeCopilot();
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const references = [{
       referenceId: "reference-1",
       representation: { type: "text" as const, content: "Saved reference notes." }
@@ -759,7 +828,7 @@ test("selected Reference context does not change batch targets or edition links"
     const candidate = await chat.sendPreparedBatchRequest(preview.consentId);
     assert.deepEqual(candidate.editions.map(({ editionId }) => editionId), ["edition-1", "edition-2"]);
     assert.equal(candidate.message, "Suggested story updates.");
-    const applied = await chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId);
+    const applied = await chat.applyBatchCandidate(candidate.candidateId);
     assert.deepEqual(applied.snapshot.project.references, before.references);
     assert.deepEqual(
       applied.snapshot.project.editions.map(({ referenceIds }) => referenceIds),
@@ -785,7 +854,7 @@ test("one target with a selected Reference uses one atomic batch Apply and Undo"
     const before = setup.store.getSavedProject();
     const originalYaml = await readFile(setup.projectFile);
     const copilot = fakeCopilot();
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const message = "Use the selected Reference for edition one.";
     const references = [{
       referenceId: "reference-1",
@@ -818,7 +887,7 @@ test("one target with a selected Reference uses one atomic batch Apply and Undo"
     assert.deepEqual(await readFile(setup.projectFile), originalYaml,
       "A one-target Reference response must not change the saved project before Apply.");
 
-    const applied = await chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId);
+    const applied = await chat.applyBatchCandidate(candidate.candidateId);
     assert.equal(saveCalls, 1, "One batch Apply must call ProjectStore.save once.");
     const expected = structuredClone(before);
     const target = expected.editions.find((edition) => edition.id === "edition-1");
@@ -851,7 +920,7 @@ test("batch requests reject malformed, duplicate, missing, and stale stable targ
     addSecondEdition(project);
     const saved = await setup.store.save(project, setup.version);
     const copilot = fakeCopilot();
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
 
     const changedDisclosure = setup.store.getSavedProject();
     changedDisclosure.name = "Changed after disclosure.";
@@ -910,7 +979,7 @@ test("batch Apply rejects a proposal after an external project write", async () 
     addSecondEdition(project);
     const saved = await setup.store.save(project, setup.version);
     const copilot = fakeCopilot();
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const preview = await chat.prepareBatchRequest(
       "Change both editions.",
       ["edition-1", "edition-2"],
@@ -925,14 +994,14 @@ test("batch Apply rejects a proposal after an external project write", async () 
     const externallySavedYaml = await readFile(setup.projectFile);
 
     await assert.rejects(
-      () => chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId),
+      () => chat.applyBatchCandidate(candidate.candidateId),
       (error: unknown) => error instanceof ExternalProjectEditError
     );
     assert.deepEqual(await readFile(setup.projectFile), externallySavedYaml,
       "A stale batch Apply must preserve the newer project revision.");
     assert.equal(copilot.prompts.length, 1);
     await assert.rejects(
-      () => chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId),
+      () => chat.applyBatchCandidate(candidate.candidateId),
       /no longer active/
     );
   } finally {
@@ -947,7 +1016,7 @@ test("batch Undo refuses to overwrite a later project write", async () => {
     addSecondEdition(project);
     const saved = await setup.store.save(project, setup.version);
     const copilot = fakeCopilot();
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const saveProject = setup.store.save.bind(setup.store);
     let saveCalls = 0;
     setup.store.save = async (value, expectedVersion) => {
@@ -961,7 +1030,7 @@ test("batch Undo refuses to overwrite a later project write", async () => {
       saved.version
     );
     const candidate = await chat.sendPreparedBatchRequest(preview.consentId);
-    const applied = await chat.applyBatchCandidate(candidate.candidateId, candidate.applyApprovalId);
+    const applied = await chat.applyBatchCandidate(candidate.candidateId);
 
     const externalEdit = setup.store.getSavedProject();
     externalEdit.name = "External edit after batch Apply.";
@@ -991,7 +1060,7 @@ test("batch preparation stays busy until its saved revision check finishes", asy
     addSecondEdition(project);
     const saved = await setup.store.save(project, setup.version);
     const copilot = fakeCopilot();
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const assertVersion = setup.store.assertCurrentVersion.bind(setup.store);
     let markStarted!: () => void;
     let release!: () => void;
@@ -1033,7 +1102,7 @@ test("batch results reject malformed, partial, duplicate, and extra editions as 
     const saved = await setup.store.save(project, setup.version);
     const originalYaml = await readFile(setup.projectFile);
     const copilot = fakeCopilot();
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const story = project.editions[0]!.story;
     const revised = structuredClone(story);
     revised.cues[0]!.narration = "A revised story.";
@@ -1104,7 +1173,7 @@ test("chat consent is one-use and rejects source changes before the SDK request"
   const setup = await setupProject();
   try {
     const copilot = fakeCopilot();
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const cancelled = await chat.prepareRequest("Make one change.", "edition-1", "model-1");
     chat.cancelPreparedRequest(cancelled.consentId);
     await assert.rejects(() => chat.sendPreparedRequest(cancelled.consentId), /approval is missing/);
@@ -1139,7 +1208,7 @@ test("chat rejects a changed on-disk source while a proposal is being generated"
       markStarted();
       return response;
     });
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const project = setup.store.getSavedProject();
     const preview = await chat.prepareRequest("Change the introduction.", "edition-1", "model-1");
     const sending = chat.sendPreparedRequest(preview.consentId);
@@ -1160,7 +1229,7 @@ test("chat rejects a changed on-disk source while a proposal is being generated"
 test("chat rejects a proposal when the source changes during review", async () => {
   const setup = await setupProject();
   try {
-    const chat = new ChatService(setup.store, fakeCopilot().copilot);
+    const chat = makeChatService(setup.store, fakeCopilot().copilot);
     const originalStory = setup.store.getSavedProject().editions[0]!.story;
     const preview = await chat.prepareRequest("Change the introduction.", "edition-1", "model-1");
     const candidate = await chat.sendPreparedRequest(preview.consentId);
@@ -1169,7 +1238,7 @@ test("chat rejects a proposal when the source changes during review", async () =
     await writeFile(setup.projectFile, stringifyProjectYaml(externalEdit), "utf8");
 
     await assert.rejects(
-      () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+      () => chat.applyCandidate(candidate.candidateId),
       (error: unknown) => error instanceof ExternalProjectEditError
     );
     const saved = parseProjectYaml(await readFile(setup.projectFile, "utf8"));
@@ -1193,7 +1262,7 @@ test("invalid generated stories cannot become candidates or change the saved pro
       },
       a2uiMessages: []
     }));
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const originalYaml = await readFile(setup.projectFile);
     const preview = await chat.prepareRequest("Add another cue.", "edition-1", "model-1");
     await assert.rejects(() => chat.sendPreparedRequest(preview.consentId), /duplicate/i);
@@ -1240,7 +1309,7 @@ test("A2UI actions require the current candidate, source revision, and declared 
         }
       ]
     }));
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const preview = await chat.prepareRequest("Review the current story.", "edition-1", "model-1");
     const candidate = await chat.sendPreparedRequest(preview.consentId);
     assert.ok(candidate.a2uiSurface);
@@ -1292,7 +1361,7 @@ test("invalid A2UI does not hide a valid story candidate", async () => {
         createSurface: { surfaceId: "surface" }
       }]
     }));
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const preview = await chat.prepareRequest("Change the opening.", "edition-1", "model-1");
     const candidate = await chat.sendPreparedRequest(preview.consentId);
 
@@ -1315,21 +1384,21 @@ test("failed YAML replacement keeps the candidate reviewable and preserves the s
   });
   try {
     const copilot = fakeCopilot();
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const before = await readFile(setup.projectFile);
     const preview = await chat.prepareRequest("Simplify the first cue.", "edition-1", "model-1");
     const candidate = await chat.sendPreparedRequest(preview.consentId);
 
     failRename = true;
     await assert.rejects(
-      () => chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId),
+      () => chat.applyCandidate(candidate.candidateId),
       /Forced project replacement failure/
     );
     assert.deepEqual(await readFile(setup.projectFile), before);
     assert.equal((await readdir(setup.projectDirectory)).some((name) => name.endsWith(".tmp")), false);
 
     const refreshed = await chat.refreshCandidate(candidate.candidateId);
-    const applied = await chat.applyCandidate(refreshed.candidateId, refreshed.applyApprovalId);
+    const applied = await chat.applyCandidate(refreshed.candidateId);
     assert.notEqual(applied.snapshot.version, setup.version);
     assert.equal(parseProjectYaml(await readFile(setup.projectFile, "utf8")).editions[0]?.story.cues[0]?.narration,
       "A revised introduction.");
@@ -1341,10 +1410,10 @@ test("failed YAML replacement keeps the candidate reviewable and preserves the s
 test("undo refuses to overwrite a later save", async () => {
   const setup = await setupProject();
   try {
-    const chat = new ChatService(setup.store, fakeCopilot().copilot);
+    const chat = makeChatService(setup.store, fakeCopilot().copilot);
     const preview = await chat.prepareRequest("Simplify the first cue.", "edition-1", "model-1");
     const candidate = await chat.sendPreparedRequest(preview.consentId);
-    const applied = await chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId);
+    const applied = await chat.applyCandidate(candidate.candidateId);
 
     const manualEdit = setup.store.getSavedProject();
     manualEdit.name = "Newer saved project";
@@ -1423,7 +1492,7 @@ test("chat metadata restores an assistant reply at the response limit", async ()
         })
       };
     });
-    const chat = new ChatService(setup.store, copilot.copilot);
+    const chat = makeChatService(setup.store, copilot.copilot);
     const candidate = await chat.sendBatchMessage(
       "Update both stories.", ["edition-1", "edition-2"], "model-1", saved.version
     );

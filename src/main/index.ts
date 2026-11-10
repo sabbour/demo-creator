@@ -8,7 +8,10 @@ import { ResourceService } from "./resource-service.js";
 import { LinkMetadataService } from "./link-metadata.js";
 import { SafeLinkFetcher } from "./safe-link-fetch.js";
 import { PermissionService } from "./permissions.js";
-import type { PermissionCapability } from "../shared/permissions.js";
+import type {
+  PermissionCapability,
+  PermissionRequest
+} from "../shared/permissions.js";
 import { permissionChannels } from "../shared/permissions-ipc.js";
 import { sandboxStatusChannels } from "../shared/sandbox-status.js";
 import { getSandboxStatus, onSandboxStatus } from "./sandbox-status.js";
@@ -174,11 +177,15 @@ const permissions = new PermissionService(app.getPath("userData"), async (reques
   const buttons = ["Deny", "Allow once", "Allow for this session",
     ...(request.workspace ? ["Allow for this workspace"] : []), "Always allow"];
   const available = request.workspace ? choices : choices.filter((choice) => choice !== "workspace");
+  const message = request.capability === "network.fetch" ? "Fetch public link metadata?"
+    : request.capability === "external.open" ? "Open a link in your browser?"
+      : request.capability === "clipboard.write" ? "Copy the review script?"
+        : "Apply the proposed project changes?";
+  const requirement = permissionRequirement(request.capability);
   const result = await dialog.showMessageBox(window, {
     type: "question", title: "Permission required",
-    message: request.capability === "network.fetch" ? "Fetch public link metadata?"
-      : request.capability === "external.open" ? "Open a link in your browser?" : "Copy the review script?",
-    detail: `Target: ${request.target}\nThis permission does not approve model requests or remove safety checks.`,
+    message,
+    detail: `Target: ${request.target}\n${requirement}`,
     buttons, defaultId: 0, cancelId: 0, noLink: true
   });
   return available[result.response] ?? "deny";
@@ -192,14 +199,42 @@ function permissionContext(): { workspace?: string; stillCurrent: () => boolean 
     generation === permissionGeneration && window === mainWindow && !!window &&
     !window.isDestroyed() && !window.webContents.isDestroyed() && !closing };
 }
-async function authorizePermission(capability: PermissionCapability, target: string, signal?: AbortSignal): Promise<void> {
+function permissionRequirement(capability: PermissionCapability): string {
+  switch (capability) {
+    case "network.fetch":
+      return "The link must still pass URL, public-address, redirect, and content checks.";
+    case "external.open":
+      return "The link must still use HTTP or HTTPS and must not contain sign-in details.";
+    case "clipboard.write":
+      return "The review script must still match the supported clipboard format.";
+    case "project.apply":
+      return "The proposal must still match the project format, target, and saved revision.";
+  }
+}
+async function authorizePermission(
+  request: PermissionRequest,
+  signal?: AbortSignal,
+  operationStillCurrent?: () => boolean
+): Promise<void> {
   const context = permissionContext();
-  await permissions.authorize(capability, target, context.workspace,
-    () => context.stillCurrent() && !signal?.aborted);
+  await permissions.authorize({
+    ...request,
+    ...(context.workspace ? { workspace: context.workspace } : {})
+  }, () => context.stillCurrent() && !signal?.aborted && (operationStillCurrent?.() ?? true));
 }
 async function openPermittedExternal(url: string): Promise<void> {
-  const target = new URL(url).origin;
-  await authorizePermission("external.open", target);
+  const parsed = new URL(url);
+  const target = parsed.origin;
+  await authorizePermission({
+    capability: "external.open",
+    target,
+    facts: {
+      kind: "external.open",
+      origin: target,
+      protocol: parsed.protocol === "https:" ? "https:" : "http:",
+      hasCredentials: Boolean(parsed.username || parsed.password)
+    }
+  });
   try { await shell.openExternal(url); }
   catch (error) {
     await permissions.recordOutcome("external.open", target, "failed");
@@ -256,7 +291,8 @@ const copilot = new CopilotService(
 );
 const resources = new ResourceService(projectStore, projectSettingsStore, copilot,
   electronSmoke ? undefined : new LinkMetadataService(new SafeLinkFetcher(
-    undefined, undefined, (origin, signal) => authorizePermission("network.fetch", origin, signal),
+    undefined, undefined, (origin, signal, facts) =>
+      authorizePermission({ capability: "network.fetch", target: origin, facts }, signal),
     (origin, outcome) => permissions.recordOutcome("network.fetch", origin, outcome))));
 const videoTools = new VideoToolsStore(app.getPath("userData"));
 const annotations = new ImageAnnotationService(projectStore);
@@ -277,9 +313,19 @@ registerVideoToolsIpc(
   },
   openPermittedExternal
 );
-const chat = new ChatService(projectStore, copilot, () => resources.isBusy, (event) => {
-  if (mainWindow && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send(chatStreamChannel, event);
-});
+const chat = new ChatService(
+  projectStore,
+  copilot,
+  () => resources.isBusy,
+  (event) => {
+    if (mainWindow && !mainWindow.webContents.isDestroyed()) mainWindow.webContents.send(chatStreamChannel, event);
+  },
+  (projectId, facts, stillCurrent) => authorizePermission({
+    capability: "project.apply",
+    target: projectId,
+    facts
+  }, undefined, stillCurrent)
+);
 function projectOperationBusy(): boolean { return chat.isBusy || resources.isBusy; }
 const autosave = new ProjectAutosave(projectStore, {
   beforeSave: async () => {
@@ -431,7 +477,15 @@ registerProjectAutosaveIpc(ipcMain, autosave, requireTrustedAppWindow, (state) =
   }
 });
 registerReviewScriptClipboardHandler(ipcMain, requireTrustedAppWindow, clipboard,
-  () => authorizePermission("clipboard.write", "review-script"),
+  () => authorizePermission({
+    capability: "clipboard.write",
+    target: "review-script",
+    facts: {
+      kind: "clipboard.write",
+      format: "review-script-v1",
+      mimeTypes: ["text/html", "text/plain"]
+    }
+  }),
   (outcome) => permissions.recordOutcome("clipboard.write", "review-script", outcome));
 ipcMain.handle(permissionChannels.list, (event) => {
   requireTrustedAppWindow(event);
@@ -1284,10 +1338,10 @@ ipcMain.handle("chat:candidate-discard", (event, candidateId: unknown) => {
   chat.discardCandidate(candidateId);
 });
 
-ipcMain.handle("chat:candidate-apply", async (event, candidateId: unknown, approvalId: unknown) => {
+ipcMain.handle("chat:candidate-apply", async (event, candidateId: unknown) => {
   requireTrustedAppWindow(event);
-  await beforeGuardedProjectWrite();
-  return chat.applyCandidate(candidateId, approvalId);
+  await waitForSmokeSave();
+  return chat.applyCandidate(candidateId);
 });
 
 ipcMain.handle("chat:undo", async (event, undoId: unknown) => {
@@ -1296,7 +1350,13 @@ ipcMain.handle("chat:undo", async (event, undoId: unknown) => {
   return chat.undoChange(undoId);
 });
 
-registerChatBatchIpcHandlers(ipcMain, chat, requireTrustedAppWindow, beforeGuardedProjectWrite);
+registerChatBatchIpcHandlers(
+  ipcMain,
+  chat,
+  requireTrustedAppWindow,
+  waitForSmokeSave,
+  beforeGuardedProjectWrite
+);
 
 if (hasSingleInstanceLock) {
   app.on("second-instance", () => {

@@ -15,6 +15,9 @@ type SdkNetworkEgress = NonNullable<SdkNetworkPolicy["egress"]>;
 type SdkNetworkIngress = NonNullable<SdkNetworkPolicy["ingress"]>;
 type SdkUiPolicy = NonNullable<ContainerRequest["ui"]>;
 
+const identitylessProxyProbeWarningPrefix = "failed to query identity-less loopback proxy support:";
+const permissiveLearningModeWarningPrefix = "*** SECURITY WARNING *** permissiveLearningMode";
+
 export interface MxcNetworkPolicyV1 extends Omit<SdkNetworkPolicy, "egress" | "ingress"> {
   egress: Omit<SdkNetworkEgress, "default"> & {
     default: NonNullable<SdkNetworkEgress["default"]>;
@@ -60,7 +63,6 @@ export type MxcProcessPolicyFactoryV1 = (
 ) => MxcProcessPolicyV1;
 
 export type MxcProcessFailureCodeV1 =
-  | "runtime-acceptance-pending"
   | "unsupported-platform"
   | "unsupported-runtime"
   | "invalid-policy"
@@ -111,7 +113,6 @@ interface MxcProcessRecordV1 {
 export interface MxcProcessIsolationOptionsV1 {
   getRuntimePaths(): MxcProcessRuntimePathsV1;
   createPolicy: MxcProcessPolicyFactoryV1;
-  runtimeAcceptance: "pending" | "accepted";
   platform?: NodeJS.Platform;
   nodeVersion?: string;
   loadSdk?: () => Promise<MxcSdkV1Port>;
@@ -261,12 +262,6 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
   }
 
   async launch(command: string, signal: AbortSignal): Promise<MxcProcessLeaseV1> {
-    if (this.options.runtimeAcceptance !== "accepted") {
-      throw new MxcProcessIsolationError(
-        "runtime-acceptance-pending",
-        "MXC process launch remains disabled until runtime acceptance is complete."
-      );
-    }
     if (this.platform !== "win32") {
       throw new MxcProcessIsolationError("unsupported-platform", "MXC processcontainer launch requires Windows.");
     }
@@ -323,19 +318,22 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
         throw new MxcProcessIsolationError("unsupported-platform", "The MXC SDK does not support this host.");
       }
       const probe = sdk.probe(request);
-      this.requireProbe(probe);
+      this.requireProbe(probe, request);
       if (signal.aborted) throw new MxcProcessIsolationError("cancelled", "The MXC process launch was cancelled.");
       const process = await sdk.spawn(request, { telemetry: { enabled: false } });
       record = { process, scratchDirectory, terminated: false };
       this.active = record;
-      if (process.warnings.length > 0) {
+      if (process.warnings.some((warning) => warning.startsWith(permissiveLearningModeWarningPrefix))) {
         if (!await this.terminateRecord(record)) {
           throw new MxcProcessIsolationError(
             "cleanup-unconfirmed",
-            "The MXC process that reported a warning did not confirm termination."
+            "The MXC process with weakened containment did not confirm termination."
           );
         }
-        throw new MxcProcessIsolationError("unsupported-capability", "The MXC process reported a launch warning.");
+        throw new MxcProcessIsolationError(
+          "unsupported-capability",
+          "The MXC process reported that deny-by-default is not enforced."
+        );
       }
       if (!Number.isSafeInteger(process.id) || process.id < 1) {
         if (!await this.terminateRecord(record)) {
@@ -459,14 +457,22 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
     });
   }
 
-  private requireProbe(probe: ProbeOutput): void {
-    if (probe.error || !probe.tier || probe.warnings.length > 0) {
-      throw new MxcProcessIsolationError("probe-failed", "The MXC policy probe failed or reported a tier warning.");
+  private requireProbe(probe: ProbeOutput, request: ContainerRequest): void {
+    if (probe.error || !probe.tier) {
+      throw new MxcProcessIsolationError("probe-failed", "The MXC policy probe failed.");
     }
     if (probe.tier === "appcontainer-dacl" || probe.needsDaclAugmentation) {
       throw new MxcProcessIsolationError(
         "unsupported-capability",
         "The MXC request requires DACL augmentation instead of a supported processcontainer tier."
+      );
+    }
+    if (requiresIdentitylessLoopbackProxy(request) &&
+        (!probe.probes.baseContainerSupportsIdentitylessLoopbackProxy ||
+         probe.warnings.some((warning) => warning.startsWith(identitylessProxyProbeWarningPrefix)))) {
+      throw new MxcProcessIsolationError(
+        "unsupported-capability",
+        "The MXC request requires identity-less loopback proxy support, which the probe did not establish."
       );
     }
   }
@@ -507,6 +513,18 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
 
 export interface MxcProcessIsolationPortV1 {
   launch(command: string, signal: AbortSignal): Promise<MxcProcessLeaseV1>;
+}
+
+function requiresIdentitylessLoopbackProxy(request: ContainerRequest): boolean {
+  const network = request.network;
+  const processContainer = request.containment?.type === "processcontainer"
+    ? request.containment.config
+    : undefined;
+  return network?.egress?.default === "deny" &&
+    network.ingress?.default === "allow" &&
+    network.ingress.hostLoopback === "allow" &&
+    network.runtimeConfig?.networkProxy !== undefined &&
+    processContainer?.network?.allowedProxyPeer === undefined;
 }
 
 function invalidPolicy(message: string): never {

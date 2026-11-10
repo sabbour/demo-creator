@@ -863,7 +863,7 @@ test("description draft reaches the fake SDK as description-only and returns a t
     const project = sampleProject();
     project.description = "Only this description is approved for the draft.";
     const created = await store.create(projectDirectory, project);
-    const chat = new ChatService(store, service);
+    const chat = new ChatService(store, service, undefined, undefined, async () => {});
     await service.check();
     const result = await chat.generateDescriptionDraft("edition-1", "model-live", created.snapshot.version);
     assert.equal(fake.prompt, project.description);
@@ -875,7 +875,7 @@ test("description draft reaches the fake SDK as description-only and returns a t
     assert.deepEqual(result.candidate.story, story);
     assert.equal(result.candidate.requestId, result.details.requestId);
     assert.deepEqual(store.getSavedProject().editions[0]!.story, project.editions[0]!.story);
-    const applied = await chat.applyCandidate(result.candidate.candidateId, result.candidate.applyApprovalId);
+    const applied = await chat.applyCandidate(result.candidate.candidateId);
     assert.deepEqual(applied.snapshot.project.editions[0]!.story, story);
     await chat.undoChange(applied.undoId);
     assert.deepEqual(store.getSavedProject().editions[0]!.story, project.editions[0]!.story);

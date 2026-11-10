@@ -7,8 +7,7 @@ import {
   type PrepareReviewedPageRequestV3,
   type PageReadRequestV3,
   type BeginPageReviewV3,
-  type UpdatePageReviewV3,
-  type CompletePageReviewV3
+  type UpdatePageReviewV3
 } from "../shared/reference-browser.js";
 import {
   ReferenceBrowserController,
@@ -92,8 +91,6 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
     options.controller.beginPageReview(window, requireBeginPageReview(args[0])));
   handle(referenceBrowserChannels.updatePageReview, 1, (window, args) =>
     options.controller.updatePageReview(window, requireUpdatePageReview(args[0])));
-  handle(referenceBrowserChannels.completePageReview, 1, (window, args) =>
-    options.controller.completePageReview(window, requireCompletePageReview(args[0])));
   handle(referenceBrowserChannels.sendWithReviewedPage, 1, (window, args) =>
     options.controller.sendWithReviewedPage(window, requireReviewedPageSend(args[0])));
   handle(referenceBrowserChannels.cancelPageRead, 1, (window, args) =>
@@ -220,17 +217,6 @@ function requireUpdatePageReview(value: unknown): UpdatePageReviewV3 {
     throw new Error("The page review update is invalid.");
   }
   return record as unknown as UpdatePageReviewV3;
-}
-
-function requireCompletePageReview(value: unknown): CompletePageReviewV3 {
-  const record = requireRecord(value, "expectedPayloadSha256,expectedReviewRevision,redactionConfirmed,reviewId");
-  if (typeof record.reviewId !== "string" ||
-      typeof record.expectedReviewRevision !== "number" ||
-      typeof record.expectedPayloadSha256 !== "string" ||
-      record.redactionConfirmed !== true) {
-    throw new Error("The page review confirmation is invalid.");
-  }
-  return record as unknown as CompletePageReviewV3;
 }
 
 function requireReviewedPageSend(value: unknown): {

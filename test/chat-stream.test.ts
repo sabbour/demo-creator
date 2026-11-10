@@ -104,7 +104,7 @@ async function setup(timeout = 120_000) {
   const copilot = new CopilotService(directory.path, () => client, undefined, undefined, timeout);
   await copilot.check();
   const events: ChatStreamEvent[] = [];
-  const chat = new ChatService(store, copilot, () => false, (event) => events.push(event));
+  const chat = new ChatService(store, copilot, () => false, (event) => events.push(event), async () => {});
   return { directory, store, client, copilot, events, chat, saved, project };
 }
 
@@ -368,8 +368,7 @@ test("batch chat accepts a no-change reply without changing the saved project", 
     assert.equal(context.client.prompts.length, 1);
     await assert.rejects(
       () => context.chat.applyBatchCandidate(
-        result.candidate.candidateId,
-        result.candidate.applyApprovalId
+        result.candidate.candidateId
       ),
       /batch proposal makes no story changes/
     );

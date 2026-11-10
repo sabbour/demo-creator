@@ -79,6 +79,7 @@ function makeDraftContext(
       chatUndoId: null,
       chatEditorDiffIndex: 0,
       chatStream: null,
+      applyChatProposal: async () => {},
       requestDraft: () => {},
       render: () => {}
     },
@@ -170,6 +171,8 @@ function makeChatRequestContext(
     ensureBatchEditionCanvases: () => {},
     openCanvas: () => {},
     markChatStreamIncomplete: () => {},
+    applyChatProposal: async () => {},
+    applyChatBatchProposal: async () => {},
     window: { demoCreator }
   };
   return {
@@ -557,6 +560,164 @@ test("no-change single and batch replies keep the exact response and clear the s
   assert.deepEqual((single.context.chatCandidate as { diff: unknown[] }).diff, []);
   assert.equal(single.input.value, "");
   assert.equal(single.notices.at(-1)?.[0], "No story changes. Discard the proposal to continue.");
+});
+
+test("single and batch proposals auto-apply after chat request state clears", async () => {
+  const source = await readRendererSource();
+  const calls: string[] = [];
+  const single = makeChatRequestContext(async () => ({
+    candidate: {
+      candidateId: "single-candidate",
+      projectId: "project-1",
+      projectVersion: "version-1",
+      editionId: "edition-1",
+      message: "Single proposal.",
+      story: { cues: [] },
+      diff: [{}]
+    },
+    details: { requestId: "single-request" }
+  }));
+  single.context.applyChatProposal = async () => {
+    assert.equal(single.context.chatBusy, false);
+    assert.equal(single.context.chatRequestActive, false);
+    calls.push("single");
+  };
+  loadFunction(source, "applyReturnedChatProposal", single.context);
+  await (loadFunction(source, "sendChatRequest", single.context)() as Promise<void>);
+
+  const batch = makeChatRequestContext(async () => {
+    throw new Error("The batch path must not use a single-edition request.");
+  }, {
+    selection: {
+      editionIds: ["edition-1"],
+      referenceContexts: [{ referenceId: "reference-1" }],
+      error: null
+    },
+    sendChatBatchRequest: async () => ({
+      candidate: {
+        candidateId: "batch-candidate",
+        projectId: "project-1",
+        projectVersion: "version-1",
+        message: "Batch proposal.",
+        editions: [{ editionId: "edition-1", editionName: "Launch", diff: [{}] }]
+      },
+      details: { requestId: "batch-request" }
+    })
+  });
+  batch.context.applyChatBatchProposal = async () => {
+    assert.equal(batch.context.chatBusy, false);
+    assert.equal(batch.context.chatRequestActive, false);
+    calls.push("batch");
+  };
+  loadFunction(source, "applyReturnedChatProposal", batch.context);
+  await (loadFunction(source, "sendChatRequest", batch.context)() as Promise<void>);
+
+  assert.deepEqual(calls, ["single", "batch"]);
+});
+
+test("description drafts auto-apply after generation state clears", async () => {
+  const source = await readRendererSource();
+  const draft = makeDraftContext(async () => ({
+    candidate: {
+      candidateId: "draft-candidate",
+      projectId: "project-1",
+      projectVersion: "version-1",
+      editionId: "edition-1",
+      message: "Draft proposal.",
+      story: { cues: [{}] },
+      diff: [{}]
+    },
+    details: { requestId: "draft-request" }
+  }));
+  let applyCalls = 0;
+  draft.context.applyChatProposal = async () => {
+    assert.equal(draft.context.generating, false);
+    assert.equal(draft.context.chatRequestActive, false);
+    applyCalls += 1;
+  };
+  loadFunction(source, "applyReturnedChatProposal", draft.context);
+  await (loadFunction(source, "generateDraft", draft.context)() as Promise<void>);
+
+  assert.equal(applyCalls, 1);
+});
+
+test("reviewed-page batch candidates auto-apply after send state clears", async () => {
+  const source = await readRendererSource();
+  let applyCalls = 0;
+  const context: TestContext = {
+    Error,
+    m1dPageReview: {
+      maySend: true,
+      requestId: "page-request",
+      reviewId: "review-1",
+      reviewRevision: "revision-1",
+      payloadSha256: "payload-digest"
+    },
+    m1dPageEvidence: { requestId: "page-request" },
+    m1dReferenceId: "",
+    m1dFrozenPageRequest: {
+      message: "Use the reviewed page.",
+      modelId: "model-1",
+      reasoningEffort: undefined,
+      targetEditionIds: ["edition-1"],
+      selectedReferenceIds: [],
+      projectVersion: "version-1"
+    },
+    m1dBrowserNotice: "",
+    chatMessageInput: { value: "Use the reviewed page." },
+    selectedModelId: "model-1",
+    selectedReasoningEffort: "",
+    getChatSelection: () => ({ editionIds: ["edition-1"], referenceContexts: [], error: null }),
+    chatRequestGeneration: 0,
+    chatRequestActive: false,
+    chatRequestDispatched: false,
+    chatBusy: false,
+    chatStream: null,
+    activeChatMessageId: "",
+    chatBatchCandidate: null,
+    chatBatchAppliedChange: null,
+    chatBatchUndoId: null,
+    chatBatchRequestDetails: null,
+    chatRequestDetails: null,
+    chatMentions: [],
+    chatModeSelect: { value: "interactive" },
+    version: "version-1",
+    runM1dBrowserOperation: async (action: () => Promise<void>) => action(),
+    clearChatRequestDetails: () => {},
+    updateHeader: () => {},
+    renderChatPanel: () => {},
+    render: () => {},
+    appendChatMessage: () => "user-message",
+    updateChatOutcome: () => {},
+    markComposerDraftChange: () => {},
+    persistChatState: async () => true,
+    beginChatStream: () => () => {},
+    applyChatBatchProposal: async () => {
+      assert.equal(context.chatBusy, false);
+      assert.equal(context.chatRequestActive, false);
+      applyCalls += 1;
+    },
+    window: {
+      demoCreator: {
+        referenceBrowser: {
+          sendWithReviewedPage: async () => ({
+            candidate: {
+              candidateId: "reviewed-page-candidate",
+              projectId: "project-1",
+              projectVersion: "version-1",
+              message: "Reviewed-page proposal.",
+              editions: [{ editionId: "edition-1", editionName: "Launch", diff: [{}] }]
+            },
+            details: { requestId: "reviewed-page-request" }
+          })
+        }
+      }
+    }
+  };
+  loadFunction(source, "applyReturnedChatProposal", context);
+  await (loadFunction(source, "sendM1dReviewedPage", context)() as Promise<void>);
+
+  assert.equal(applyCalls, 1);
 });
 
 test("pre-dispatch save failure keeps the draft and mention tags", async () => {

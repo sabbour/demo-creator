@@ -20,6 +20,47 @@ const paths: MxcProcessRuntimePathsV1 = {
   systemRoot: "C:\\Windows"
 };
 const scratchDirectory = "C:\\app-data\\tmp\\mxc-test-1";
+const probeFacts: ProbeOutput["probes"] = {
+  baseContainerApiPresent: true,
+  nativeCaptureAvailable: false,
+  guardedCaptureAvailable: false,
+  bfscfgPresent: false,
+  bfsCompiledIn: false,
+  baseContainerSupportsDenyPaths: true,
+  baseContainerSupportsEnumeratePaths: true,
+  baseContainerSupportsIngressHostLoopbackAllow: true,
+  baseContainerSupportsIdentitylessLoopbackProxy: true,
+  isolationSessionAvailable: false,
+  hyperlightAvailable: false,
+  uiCapabilities: {
+    canBlockClipboardRead: true,
+    canBlockClipboardWrite: true,
+    canBlockInputInjection: true,
+    canBlockInputMethodChanges: true,
+    canBlockExternalUiObjects: true,
+    canBlockGlobalUiNamespace: true,
+    canBlockDesktopSwitching: true,
+    canBlockLogoffOrShutdown: true,
+    canBlockSystemParameterChanges: true,
+    canBlockDisplaySettingsChanges: true
+  }
+};
+
+function probeOutput(
+  warnings: string[] = [],
+  overrides: Partial<ProbeOutput["probes"]> = {}
+): ProbeOutput {
+  return {
+    tier: "base-container",
+    needsDaclAugmentation: false,
+    warnings,
+    probes: {
+      ...probeFacts,
+      ...overrides,
+      uiCapabilities: { ...probeFacts.uiCapabilities, ...overrides.uiCapabilities }
+    }
+  };
+}
 
 test("MXC requests require explicit network, UI, filesystem, environment, and timeout policy", () => {
   const request = createMxcProcessRequestV1(
@@ -136,11 +177,7 @@ test("MXC runner passes the caller policy, rejects overlap, and owns cleanup", a
   let releaseScratch!: () => void;
   const scratchStarted = new Promise<void>((resolve) => { markScratchStarted = resolve; });
   const scratchGate = new Promise<void>((resolve) => { releaseScratch = resolve; });
-  const probe: ProbeOutput = {
-    tier: "base-container",
-    warnings: [],
-    probes: {} as ProbeOutput["probes"]
-  };
+  const probe = probeOutput();
   const sdk: MxcSdkV1Port = {
     getPlatformSupport: () => ({ isSupported: true }),
     probe: (request) => {
@@ -165,7 +202,6 @@ test("MXC runner passes the caller policy, rejects overlap, and owns cleanup", a
   const isolation = new MxcProcessIsolation({
     getRuntimePaths: () => paths,
     createPolicy: (context) => createPackPreviewMxcPolicyV1(context, 5000),
-    runtimeAcceptance: "accepted",
     platform: "win32",
     nodeVersion: "24.21.0",
     loadSdk: async () => sdk,
@@ -197,17 +233,13 @@ test("MXC runner passes the caller policy, rejects overlap, and owns cleanup", a
   assert.equal(scratchRemoved, true);
 });
 
-test("MXC runner cleans up terminal timeouts and permits a later launch", async () => {
+test("MXC runner allows process warnings, cleans up terminal timeouts, and permits a later launch", async () => {
   let spawnCount = 0;
   let disposed = 0;
   let scratchRemoved = 0;
   const sdk: MxcSdkV1Port = {
     getPlatformSupport: () => ({ isSupported: true }),
-    probe: () => ({
-      tier: "base-container",
-      warnings: [],
-      probes: {} as ProbeOutput["probes"]
-    }),
+    probe: () => probeOutput(),
     spawn: async () => {
       spawnCount += 1;
       return {
@@ -225,7 +257,6 @@ test("MXC runner cleans up terminal timeouts and permits a later launch", async 
   const isolation = new MxcProcessIsolation({
     getRuntimePaths: () => paths,
     createPolicy: (context) => createPackPreviewMxcPolicyV1(context, 5000),
-    runtimeAcceptance: "accepted",
     platform: "win32",
     nodeVersion: "24.21.0",
     loadSdk: async () => sdk,
@@ -233,30 +264,22 @@ test("MXC runner cleans up terminal timeouts and permits a later launch", async 
     removeScratchDirectory: async () => { scratchRemoved += 1; }
   });
 
-  await assert.rejects(
-    isolation.launch("warning-helper", new AbortController().signal),
-    (error: unknown) => error instanceof MxcProcessIsolationError && error.code === "unsupported-capability"
-  );
-  const lease = await isolation.launch("helper", new AbortController().signal);
+  const lease = await isolation.launch("warning-helper", new AbortController().signal);
   assert.deepEqual(await lease.wait(), { exitCode: 1, timedOut: true });
   assert.equal(await lease.terminateAndWait(), true);
   const nextLease = await isolation.launch("next-helper", new AbortController().signal);
   assert.equal(await nextLease.terminateAndWait(), true);
 
-  assert.equal(spawnCount, 3);
-  assert.equal(disposed, 3);
-  assert.equal(scratchRemoved, 3);
+  assert.equal(spawnCount, 2);
+  assert.equal(disposed, 2);
+  assert.equal(scratchRemoved, 2);
 });
 
 test("MXC runner keeps a terminal process fail-closed when scratch cleanup fails", async () => {
   let spawned = 0;
   const sdk: MxcSdkV1Port = {
     getPlatformSupport: () => ({ isSupported: true }),
-    probe: () => ({
-      tier: "base-container",
-      warnings: [],
-      probes: {} as ProbeOutput["probes"]
-    }),
+    probe: () => probeOutput(),
     spawn: async () => {
       spawned += 1;
       return {
@@ -274,7 +297,6 @@ test("MXC runner keeps a terminal process fail-closed when scratch cleanup fails
   const isolation = new MxcProcessIsolation({
     getRuntimePaths: () => paths,
     createPolicy: (context) => createPackPreviewMxcPolicyV1(context, 5000),
-    runtimeAcceptance: "accepted",
     platform: "win32",
     nodeVersion: "24.21.0",
     loadSdk: async () => sdk,
@@ -298,11 +320,7 @@ test("MXC runner keeps a process fail-closed when its wait rejects", async () =>
   let spawned = 0;
   const sdk: MxcSdkV1Port = {
     getPlatformSupport: () => ({ isSupported: true }),
-    probe: () => ({
-      tier: "base-container",
-      warnings: [],
-      probes: {} as ProbeOutput["probes"]
-    }),
+    probe: () => probeOutput(),
     spawn: async () => {
       spawned += 1;
       return {
@@ -320,7 +338,6 @@ test("MXC runner keeps a process fail-closed when its wait rejects", async () =>
   const isolation = new MxcProcessIsolation({
     getRuntimePaths: () => paths,
     createPolicy: (context) => createPackPreviewMxcPolicyV1(context, 5000),
-    runtimeAcceptance: "accepted",
     platform: "win32",
     nodeVersion: "24.21.0",
     loadSdk: async () => sdk,
@@ -337,44 +354,95 @@ test("MXC runner keeps a process fail-closed when its wait rejects", async () =>
   assert.equal(spawned, 1);
 });
 
-test("MXC runner does not launch before runtime acceptance", async () => {
-  const isolation = new MxcProcessIsolation({
-    getRuntimePaths: () => paths,
-    createPolicy: (context) => createPackPreviewMxcPolicyV1(context, 5000),
-    runtimeAcceptance: "pending",
-    platform: "win32",
-    nodeVersion: "24.21.0",
-    loadSdk: async () => {
-      throw new Error("The SDK must not load before runtime acceptance.");
-    },
-    makeScratchDirectory: async () => scratchDirectory,
-    removeScratchDirectory: async () => {}
-  });
-  await assert.rejects(
-    isolation.launch("helper", new AbortController().signal),
-    (error: unknown) => error instanceof MxcProcessIsolationError && error.code === "runtime-acceptance-pending"
-  );
+test("MXC runner rejects unsupported platforms and runtimes before loading the SDK", async () => {
+  for (const [platform, nodeVersion, code] of [
+    ["linux", "24.21.0", "unsupported-platform"],
+    ["win32", "24.20.9", "unsupported-runtime"]
+  ] as const) {
+    let loaded = false;
+    const isolation = new MxcProcessIsolation({
+      getRuntimePaths: () => paths,
+      createPolicy: (context) => createPackPreviewMxcPolicyV1(context, 5000),
+      platform,
+      nodeVersion,
+      loadSdk: async () => {
+        loaded = true;
+        throw new Error("The SDK must not load before runtime checks pass.");
+      },
+      makeScratchDirectory: async () => scratchDirectory,
+      removeScratchDirectory: async () => {}
+    });
+    await assert.rejects(
+      isolation.launch("helper", new AbortController().signal),
+      (error: unknown) => error instanceof MxcProcessIsolationError && error.code === code
+    );
+    assert.equal(loaded, false);
+  }
 });
 
-test("MXC runner rejects a warned probe before starting a process", async () => {
+test("MXC runner allows optional and unclassified warnings when required facts are intact", async () => {
   let spawned = false;
   let scratchRemoved = false;
   const sdk: MxcSdkV1Port = {
     getPlatformSupport: () => ({ isSupported: true }),
-    probe: () => ({
-      tier: "base-container",
-      warnings: ["degraded capability"],
-      probes: {} as ProbeOutput["probes"]
-    }),
+    probe: () => probeOutput([
+      "failed to query identity-less loopback proxy support: capability query failed",
+      "unclassified diagnostic"
+    ], { baseContainerSupportsIdentitylessLoopbackProxy: false }),
     spawn: async () => {
       spawned = true;
-      throw new Error("The probe should have blocked launch.");
+      return {
+        id: 43,
+        standardInput: null,
+        standardOutput: null,
+        standardError: null,
+        warnings: ["warning"],
+        kill: () => {},
+        wait: async () => ({ exitCode: 0, timedOut: false }),
+        dispose: () => {}
+      };
     }
   };
   const isolation = new MxcProcessIsolation({
     getRuntimePaths: () => paths,
     createPolicy: (context) => createPackPreviewMxcPolicyV1(context, 5000),
-    runtimeAcceptance: "accepted",
+    platform: "win32",
+    nodeVersion: "24.21.0",
+    loadSdk: async () => sdk,
+    makeScratchDirectory: async () => scratchDirectory,
+    removeScratchDirectory: async () => { scratchRemoved = true; }
+  });
+
+  const lease = await isolation.launch("helper", new AbortController().signal);
+  assert.equal(spawned, true);
+  assert.equal(scratchRemoved, false);
+  assert.equal(await lease.terminateAndWait(), true);
+  assert.equal(scratchRemoved, true);
+});
+
+test("MXC runner blocks an identity-less proxy request when its probe warning leaves support unknown", async () => {
+  let spawned = false;
+  let scratchRemoved = false;
+  const sdk: MxcSdkV1Port = {
+    getPlatformSupport: () => ({ isSupported: true }),
+    probe: () => probeOutput([
+      "failed to query identity-less loopback proxy support: capability query failed"
+    ], { baseContainerSupportsIdentitylessLoopbackProxy: false }),
+    spawn: async () => {
+      spawned = true;
+      throw new Error("The required proxy capability was not established.");
+    }
+  };
+  const isolation = new MxcProcessIsolation({
+    getRuntimePaths: () => paths,
+    createPolicy: (context) => ({
+      ...createPackPreviewMxcPolicyV1(context, 5000),
+      network: {
+        egress: { default: "deny" },
+        ingress: { default: "allow", hostLoopback: "allow" },
+        runtimeConfig: { networkProxy: "http://127.0.0.1:8080" }
+      }
+    }),
     platform: "win32",
     nodeVersion: "24.21.0",
     loadSdk: async () => sdk,
@@ -384,8 +452,101 @@ test("MXC runner rejects a warned probe before starting a process", async () => 
 
   await assert.rejects(
     isolation.launch("helper", new AbortController().signal),
-    (error: unknown) => error instanceof MxcProcessIsolationError && error.code === "probe-failed"
+    (error: unknown) => error instanceof MxcProcessIsolationError && error.code === "unsupported-capability"
   );
   assert.equal(spawned, false);
   assert.equal(scratchRemoved, true);
+});
+
+test("MXC runner terminates a process that reports permissive learning mode", async () => {
+  let killed = false;
+  let disposed = false;
+  let scratchRemoved = false;
+  const sdk: MxcSdkV1Port = {
+    getPlatformSupport: () => ({ isSupported: true }),
+    probe: () => probeOutput(),
+    spawn: async () => ({
+      id: 43,
+      standardInput: null,
+      standardOutput: null,
+      standardError: null,
+      warnings: [
+        "*** SECURITY WARNING *** permissiveLearningMode is ENABLED: every access check is logged AND ALLOWED (audit mode); the container is not enforcing deny-by-default."
+      ],
+      kill: () => { killed = true; },
+      wait: async () => ({ exitCode: 0, timedOut: false }),
+      dispose: () => { disposed = true; }
+    })
+  };
+  const isolation = new MxcProcessIsolation({
+    getRuntimePaths: () => paths,
+    createPolicy: (context) => createPackPreviewMxcPolicyV1(context, 5000),
+    platform: "win32",
+    nodeVersion: "24.21.0",
+    loadSdk: async () => sdk,
+    makeScratchDirectory: async () => scratchDirectory,
+    removeScratchDirectory: async () => { scratchRemoved = true; }
+  });
+
+  await assert.rejects(
+    isolation.launch("helper", new AbortController().signal),
+    (error: unknown) => error instanceof MxcProcessIsolationError && error.code === "unsupported-capability"
+  );
+  assert.equal(killed, true);
+  assert.equal(disposed, true);
+  assert.equal(scratchRemoved, true);
+});
+
+test("MXC runner blocks failed probes, missing tiers, and DACL augmentation", async () => {
+  const invalidProbes: Array<{ probe: ProbeOutput; code: string }> = [
+    {
+      probe: Object.assign(probeOutput(), { error: "Required probe failed." }),
+      code: "probe-failed"
+    },
+    {
+      probe: { warnings: [], probes: {} as ProbeOutput["probes"] } as ProbeOutput,
+      code: "probe-failed"
+    },
+    {
+      probe: {
+        tier: "appcontainer-dacl",
+        warnings: [],
+        probes: probeFacts
+      } as ProbeOutput,
+      code: "unsupported-capability"
+    },
+    {
+      probe: Object.assign(probeOutput(), { needsDaclAugmentation: true }),
+      code: "unsupported-capability"
+    }
+  ];
+
+  for (const { probe, code } of invalidProbes) {
+    let spawned = false;
+    let scratchRemoved = false;
+    const sdk: MxcSdkV1Port = {
+      getPlatformSupport: () => ({ isSupported: true }),
+      probe: () => probe,
+      spawn: async () => {
+        spawned = true;
+        throw new Error("A rejected probe must not start a process.");
+      }
+    };
+    const isolation = new MxcProcessIsolation({
+      getRuntimePaths: () => paths,
+      createPolicy: (context) => createPackPreviewMxcPolicyV1(context, 5000),
+      platform: "win32",
+      nodeVersion: "24.21.0",
+      loadSdk: async () => sdk,
+      makeScratchDirectory: async () => scratchDirectory,
+      removeScratchDirectory: async () => { scratchRemoved = true; }
+    });
+
+    await assert.rejects(
+      isolation.launch("helper", new AbortController().signal),
+      (error: unknown) => error instanceof MxcProcessIsolationError && error.code === code
+    );
+    assert.equal(spawned, false);
+    assert.equal(scratchRemoved, true);
+  }
 });

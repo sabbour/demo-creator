@@ -198,10 +198,10 @@ const api: DesktopApi = {
   discardChatCandidate: (candidateId) => ipcRenderer.invoke("chat:candidate-discard", candidateId),
   discardChatBatchCandidate: (candidateId) =>
     ipcRenderer.invoke(chatBatchIpcChannels.discard, candidateId),
-  applyChatCandidate: (candidateId, approvalId) =>
-    ipcRenderer.invoke("chat:candidate-apply", candidateId, approvalId),
-  applyChatBatchCandidate: (candidateId, approvalId) =>
-    ipcRenderer.invoke(chatBatchIpcChannels.apply, candidateId, approvalId),
+  applyChatCandidate: (candidateId) =>
+    ipcRenderer.invoke("chat:candidate-apply", candidateId),
+  applyChatBatchCandidate: (candidateId) =>
+    ipcRenderer.invoke(chatBatchIpcChannels.apply, candidateId),
   undoChatChange: (undoId) => ipcRenderer.invoke("chat:undo", undoId),
   undoChatBatchChange: (undoId) => ipcRenderer.invoke(chatBatchIpcChannels.undo, undoId),
   getWindowState: () => ipcRenderer.invoke("window:get-state"),

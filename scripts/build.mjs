@@ -18,9 +18,17 @@ const permissionsPolicy = await loadPolicy(await readFile(permissionsPolicyPath)
 const policyInput = {
   capability: "network.fetch",
   target: "https://policy-check.invalid",
+  facts: {
+    kind: "network.fetch",
+    origin: "https://policy-check.invalid",
+    protocol: "https:",
+    method: "GET",
+    hasCredentials: false,
+    httpAllowed: false
+  },
   grants: []
 };
-const denied = permissionsPolicy.evaluate(policyInput);
+const approval = permissionsPolicy.evaluate(policyInput)?.[0]?.result;
 const allowed = permissionsPolicy.evaluate({
   ...policyInput,
   grants: [{
@@ -28,8 +36,20 @@ const allowed = permissionsPolicy.evaluate({
     target: "https://policy-check.invalid",
     scope: "always"
   }]
-});
-if (denied?.[0]?.result !== false || allowed?.[0]?.result !== true) {
+})?.[0]?.result;
+const invalid = permissionsPolicy.evaluate({
+  ...policyInput,
+  facts: { ...policyInput.facts, hasCredentials: true },
+  grants: [{
+    capability: "network.fetch",
+    target: "https://policy-check.invalid",
+    scope: "always"
+  }]
+})?.[0]?.result;
+if (approval?.outcome !== "request-approval" ||
+    allowed?.outcome !== "allow" ||
+    invalid?.outcome !== "deny" ||
+    invalid?.reason !== "invalid-network-request") {
   throw new Error("The compiled OPA permissions policy failed its build check.");
 }
 await mkdir(resolve(output, "main"), { recursive: true });

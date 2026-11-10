@@ -37,7 +37,6 @@ import type {
   BeginPageReviewV3,
   PageReviewPreviewV3,
   UpdatePageReviewV3,
-  CompletePageReviewV3,
   PageStampV3,
   ReviewedPageEnvelopeV3,
   ReviewedPagePayloadV3
@@ -1433,9 +1432,8 @@ export class ReferenceBrowserController {
       evidenceId: evidence.evidence.evidenceId,
       payloadSha256: payloadDigest(payload),
       payload,
-      redactionConfirmed: false,
-      supplyState: "reviewing",
-      maySend: false
+      supplyState: "reviewed",
+      maySend: true
     };
     this.pageReviews.set(preview.reviewId, {
       session: evidence.session,
@@ -1446,7 +1444,7 @@ export class ReferenceBrowserController {
       sent: false
     });
     this.emitPageEvidence(evidence.session, input.requestId, evidence.evidence.evidenceId,
-      "reviewing", false, preview.reviewId, preview.reviewRevision);
+      "reviewed", true, preview.reviewId, preview.reviewRevision);
     return structuredClone(preview);
   }
 
@@ -1490,43 +1488,13 @@ export class ReferenceBrowserController {
       reviewRevision: record.preview.reviewRevision + 1,
       payload,
       payloadSha256: payloadDigest(payload),
-      redactionConfirmed: false,
-      supplyState: "reviewing",
-      maySend: false
-    };
-    record.preview = preview;
-    this.emitPageEvidence(record.session, preview.requestId, preview.evidenceId,
-      "reviewing", false, preview.reviewId, preview.reviewRevision);
-    return structuredClone(preview);
-  }
-
-  async completePageReview(window: ReferenceBrowserWindow, input: CompletePageReviewV3): Promise<PageReviewPreviewV3> {
-    const record = this.pageReviews.get(input.reviewId);
-    if (!record || record.session.window !== window || record.consumed ||
-        record.preview.reviewRevision !== input.expectedReviewRevision ||
-        record.preview.payloadSha256 !== input.expectedPayloadSha256 ||
-        input.redactionConfirmed !== true) {
-      throw new Error("Confirm the exact current page preview before Send.");
-    }
-    await this.assertCurrentPageEvidence(record.session, record.evidence);
-    if (record.preview.reviewRevision !== input.expectedReviewRevision ||
-        record.preview.payloadSha256 !== input.expectedPayloadSha256) {
-      throw new Error("The page review changed while the confirmation was checked.");
-    }
-    if (!this.options.assertReviewedPageReady) {
-      throw new Error("Reviewed-page Send is unavailable.");
-    }
-    await this.options.assertReviewedPageReady(record.request.requestId);
-    await this.assertCurrentPageEvidence(record.session, record.evidence);
-    record.preview = {
-      ...record.preview,
-      redactionConfirmed: true,
       supplyState: "reviewed",
       maySend: true
     };
-    this.emitPageEvidence(record.session, record.preview.requestId, record.preview.evidenceId,
-      "reviewed", true, record.preview.reviewId, record.preview.reviewRevision);
-    return structuredClone(record.preview);
+    record.preview = preview;
+    this.emitPageEvidence(record.session, preview.requestId, preview.evidenceId,
+      "reviewed", true, preview.reviewId, preview.reviewRevision);
+    return structuredClone(preview);
   }
 
   async sendWithReviewedPage(
@@ -1538,8 +1506,7 @@ export class ReferenceBrowserController {
         record.preview.requestId !== input.requestId ||
         record.preview.reviewRevision !== input.expectedReviewRevision ||
         record.preview.payloadSha256 !== input.expectedPayloadSha256 ||
-        record.preview.supplyState !== "reviewed" || !record.preview.redactionConfirmed ||
-        !record.preview.maySend) {
+        record.preview.supplyState !== "reviewed" || !record.preview.maySend) {
       throw new Error("The current reviewed page is not eligible for Send.");
     }
     record.consumed = true;
@@ -1591,7 +1558,6 @@ export class ReferenceBrowserController {
               record.preview.reviewRevision !== input.expectedReviewRevision ||
               record.preview.payloadSha256 !== input.expectedPayloadSha256 ||
               payloadDigest(record.preview.payload) !== input.expectedPayloadSha256 ||
-              !record.preview.redactionConfirmed ||
               !representationMatches ||
               !this.isCurrent(session) ||
               !reference || reference.pageMode !== "authenticated" ||

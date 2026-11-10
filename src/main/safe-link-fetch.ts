@@ -3,6 +3,7 @@ import { isIP, type LookupFunction } from "node:net";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isSignInRequiredUrl } from "./reference-links.js";
+import type { NetworkFetchPermissionFacts } from "../shared/permissions.js";
 
 export const linkFetchLimits = Object.freeze({
   milliseconds: 10_000, redirects: 5, htmlBytes: 1024 * 1024,
@@ -41,7 +42,11 @@ export class SafeLinkFetcher {
     private readonly resolve: (hostname: string) => Promise<Address[]> =
       (hostname) => lookup(hostname, { all: true, verbatim: true }),
     private readonly transport: LinkTransport = createPinnedLinkTransport(),
-    private readonly authorize: (origin: string, signal: AbortSignal) => Promise<void> = async () => {},
+    private readonly authorize: (
+      origin: string,
+      signal: AbortSignal,
+      facts: NetworkFetchPermissionFacts
+    ) => Promise<void> = async () => {},
     private readonly recordOutcome: (origin: string, outcome: "succeeded" | "failed") => Promise<void> = async () => {}
   ) {}
 
@@ -65,7 +70,14 @@ export class SafeLinkFetcher {
         controller.signal.throwIfAborted();
         if (isSignInRequiredUrl(url)) throw new SignInRequiredError();
         pauseTimer();
-        await this.authorize(url.origin, controller.signal);
+        await this.authorize(url.origin, controller.signal, {
+          kind: "network.fetch",
+          origin: url.origin,
+          protocol: url.protocol === "http:" ? "http:" : "https:",
+          method: "GET",
+          hasCredentials: Boolean(url.username || url.password),
+          httpAllowed: options.allowHttp === true
+        });
         authorizedOrigin = url.origin;
         controller.signal.throwIfAborted();
         started = Date.now();

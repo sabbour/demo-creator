@@ -8,22 +8,27 @@ import {
   permissionCapabilities,
   type PermissionCapability,
   type PermissionChoice,
+  type PermissionFacts,
   type PermissionGrant,
-  type PermissionGrantScope
+  type PermissionGrantScope,
+  type PermissionPolicyDecision,
+  type PermissionPolicyReason,
+  type PermissionRequest
 } from "../shared/permissions.js";
 
-type PermissionRequest = {
+type PermissionPromptRequest = {
   capability: PermissionCapability;
   target: string;
   workspace?: string;
 };
 
-type PermissionPrompt = (request: PermissionRequest) => Promise<PermissionChoice>;
+type PermissionPrompt = (request: PermissionPromptRequest) => Promise<PermissionChoice>;
 
 interface PolicyInput {
   capability: PermissionCapability;
   target: string;
   workspace?: string;
+  facts: PermissionFacts;
   grants: Array<{
     capability: PermissionCapability;
     target: string;
@@ -43,6 +48,7 @@ interface AuditRecord {
   capability: PermissionCapability;
   target: string;
   workspace?: string;
+  policyReason?: PermissionPolicyReason;
   decision?: PermissionChoice | "existing";
   scope?: PermissionGrantScope | "once";
   outcome?: "succeeded" | "failed";
@@ -116,12 +122,11 @@ export class PermissionService {
   }
 
   authorize(
-    capability: PermissionCapability,
-    target: string,
-    workspace?: string,
+    input: PermissionRequest,
     stillCurrent?: () => boolean
   ): Promise<void> {
     return this.serialize(async () => {
+      const { capability, target, workspace, facts } = input;
       const request = normalizeRequest(capability, target, workspace);
       let document = await this.readDocument();
       const auditWorkspace = request.workspaceHash
@@ -151,12 +156,13 @@ export class PermissionService {
       }
 
       const currentGrants = [...document.grants, ...this.sessionGrants];
-      let allowed: boolean;
+      let policyDecision: PermissionPolicyDecision;
       try {
-        allowed = await this.evaluatePolicy({
+        policyDecision = await this.evaluatePolicy({
           capability,
           target: request.target,
           ...(request.workspaceHash ? { workspace: request.workspaceHash } : {}),
+          facts,
           grants: currentGrants.map((grant) => policyGrant(grant))
         });
       } catch {
@@ -172,7 +178,7 @@ export class PermissionService {
         throw new Error("The permission policy could not be evaluated.");
       }
 
-      if (allowed) {
+      if (policyDecision.outcome === "allow") {
         document = await this.saveDocument({
           ...document,
           audit: appendAudit(document.audit, this.auditRecord({
@@ -180,6 +186,7 @@ export class PermissionService {
             capability,
             target: request.target,
             decision: "existing",
+            policyReason: policyDecision.reason,
             ...auditWorkspace
           }))
         });
@@ -196,6 +203,21 @@ export class PermissionService {
           throw new Error("The permission request is no longer current.");
         }
         return;
+      }
+
+      if (policyDecision.outcome === "deny") {
+        await this.saveDocument({
+          ...document,
+          audit: appendAudit(document.audit, this.auditRecord({
+            event: "decision",
+            capability,
+            target: request.target,
+            decision: "deny",
+            policyReason: policyDecision.reason,
+            ...auditWorkspace
+          }))
+        });
+        throw permissionDenial(policyDecision.reason);
       }
 
       let choice: PermissionChoice;
@@ -270,19 +292,18 @@ export class PermissionService {
         throw new Error("A permission grant could not be created.");
       }
 
+      let grantDecision: PermissionPolicyDecision;
       try {
-        const permitted = await this.evaluatePolicy({
+        grantDecision = await this.evaluatePolicy({
           capability,
           target: request.target,
           ...(request.workspaceHash ? { workspace: request.workspaceHash } : {}),
+          facts,
           grants: [
             ...currentGrants.map((currentGrant) => policyGrant(currentGrant)),
             policyGrant(grant, choice === "once")
           ]
         });
-        if (!permitted) {
-          throw new Error("The policy did not approve the requested grant.");
-        }
       } catch {
         await this.saveDocument({
           ...document,
@@ -300,6 +321,20 @@ export class PermissionService {
               target: request.target,
               ...auditWorkspace
             }))
+        });
+        throw new Error("The permission policy could not approve this grant.");
+      }
+      if (grantDecision.outcome !== "allow") {
+        await this.saveDocument({
+          ...document,
+          audit: appendAudit(document.audit, this.auditRecord({
+            event: "decision",
+            capability,
+            target: request.target,
+            decision: choice,
+            policyReason: grantDecision.reason,
+            ...auditWorkspace
+          }))
         });
         throw new Error("The permission policy could not approve this grant.");
       }
@@ -423,11 +458,12 @@ export class PermissionService {
     });
   }
 
-  private async evaluatePolicy(input: PolicyInput): Promise<boolean> {
+  private async evaluatePolicy(input: PolicyInput): Promise<PermissionPolicyDecision> {
     const evaluator = await this.getEvaluator();
     const result = await evaluator.evaluate(input);
     if (!Array.isArray(result) || result.length !== 1 || !isRecord(result[0]) ||
-        typeof result[0].result !== "boolean") {
+        !isRecord(result[0].result) ||
+        !isPermissionPolicyDecision(result[0].result)) {
       throw new Error("The permission policy returned an invalid result.");
     }
     return result[0].result;
@@ -560,6 +596,10 @@ function normalizeRequest(
     if (target !== "review-script") {
       throw new Error("The clipboard permission target is invalid.");
     }
+  } else if (capability === "project.apply") {
+    if (/[\u0000-\u001f\u007f]/.test(target)) {
+      throw new Error("The project permission target is invalid.");
+    }
   } else {
     let url: URL;
     try {
@@ -689,7 +729,7 @@ function parseAuditRecord(value: unknown): AuditRecord {
     throw new Error("The permission file has an invalid audit record.");
   }
   const required = ["at", "event", "capability", "target"];
-  const optional = ["workspace"];
+  const optional = ["workspace", "policyReason"];
   if (value.event === "decision") required.push("decision");
   if (value.event === "grant-created" || value.event === "grant-revoked") required.push("scope");
   if (value.event === "outcome") required.push("outcome");
@@ -707,6 +747,9 @@ function parseAuditRecord(value: unknown): AuditRecord {
       !(isPermissionChoice(value.decision) || value.decision === "existing")) {
     throw new Error("The permission file has an invalid decision.");
   }
+  if (value.policyReason !== undefined && !isPermissionPolicyReason(value.policyReason)) {
+    throw new Error("The permission file has an invalid policy reason.");
+  }
   if (value.scope !== undefined && value.scope !== "once" && !isScope(value.scope)) {
     throw new Error("The permission file has an invalid scope.");
   }
@@ -720,6 +763,45 @@ function parseAuditRecord(value: unknown): AuditRecord {
 function isCapability(value: unknown): value is PermissionCapability {
   return typeof value === "string" &&
     (permissionCapabilities as readonly string[]).includes(value);
+}
+
+function isPermissionPolicyDecision(value: unknown): value is PermissionPolicyDecision {
+  if (!isRecord(value)) return false;
+  return value.outcome === "allow" || value.outcome === "request-approval" || value.outcome === "deny"
+    ? isPermissionPolicyReason(value.reason)
+    : false;
+}
+
+function isPermissionPolicyReason(value: unknown): value is PermissionPolicyReason {
+  return value === "matching-grant" || value === "missing-grant" ||
+    value === "invalid-network-request" || value === "invalid-external-url" ||
+    value === "invalid-clipboard-payload" || value === "invalid-proposal-format" ||
+    value === "invalid-proposal-target" || value === "invalid-proposal-digest" ||
+    value === "stale-proposal" || value === "unsupported-capability";
+}
+
+function permissionDenial(reason: PermissionPolicyReason): Error {
+  switch (reason) {
+    case "invalid-network-request":
+      return new Error("The link request failed its required checks.");
+    case "invalid-external-url":
+      return new Error("The link does not meet the requirements for opening in a browser.");
+    case "invalid-clipboard-payload":
+      return new Error("The review script does not use a supported clipboard format.");
+    case "invalid-proposal-format":
+      return new Error("The proposal does not match the supported story format.");
+    case "invalid-proposal-target":
+      return new Error("The proposal target is not part of the current project.");
+    case "invalid-proposal-digest":
+      return new Error("The proposal changed after validation.");
+    case "stale-proposal":
+      return new Error("The project changed. Prepare and review a new proposal.");
+    case "unsupported-capability":
+      return new Error("The permission operation is not supported.");
+    case "matching-grant":
+    case "missing-grant":
+      return new Error("Permission was denied.");
+  }
 }
 
 function isScope(value: unknown): value is PermissionGrantScope {

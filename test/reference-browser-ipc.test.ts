@@ -319,7 +319,7 @@ test("preload exposes only typed operations through its factory", async () => {
 
   assert.deepEqual(Object.keys(api).sort(), [
     "beginPageReview", "cancel", "cancelPageRead", "captureLocal", "close", "closePopup",
-    "completePageReview", "completeSiteConnect", "connectSite", "disconnectSite",
+    "completeSiteConnect", "connectSite", "disconnectSite",
     "focus", "giveControlBack", "hideForOverlay", "layout", "navigateReference",
     "onPageEvidenceStateChanged", "onStateChanged", "onStateChangedV3", "onTabOut",
     "open", "openProjectReference", "pendingCleanup", "prepareReviewedPageRequest", "projectOwner",

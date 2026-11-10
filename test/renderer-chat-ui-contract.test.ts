@@ -875,7 +875,6 @@ test("stale single and batch proposals expose a refresh action", async () => {
     candidateId: "batch-1",
     projectId: "project-1",
     projectVersion: "version-1",
-    applyApprovalId: "approval-1",
     editions: [{
       editionId: "edition-1",
       editionName: "Launch",
@@ -893,11 +892,10 @@ test("stale single and batch proposals expose a refresh action", async () => {
   assert.deepEqual(refreshCalls, [false, true]);
 });
 
-test("refreshing a stale proposal keeps the owning project and rotated approval", async () => {
+test("refreshing a stale proposal keeps the owning project and updated revision", async () => {
   const source = await readSource("index.ts");
   const candidate = {
     candidateId: "candidate-1",
-    applyApprovalId: "approval-old",
     projectId: "project-1",
     projectVersion: "version-1"
   };
@@ -927,7 +925,6 @@ test("refreshing a stale proposal keeps the owning project and rotated approval"
       demoCreator: {
         refreshChatCandidate: async () => ({
           ...candidate,
-          applyApprovalId: "approval-rotated",
           projectVersion: "version-2"
         })
       }
@@ -937,13 +934,12 @@ test("refreshing a stale proposal keeps the owning project and rotated approval"
   loadFunction(source, "isChatCandidateContextCurrent", context);
   const refresh = loadFunction(source, "refreshChatProposal", context);
   await (refresh() as Promise<void>);
-  assert.equal((context.chatCandidate as { applyApprovalId: string }).applyApprovalId, "approval-rotated");
+  assert.equal((context.chatCandidate as { projectVersion: string }).projectVersion, "version-2");
   assert.ok(notices.some((message) => message.includes("Comparison refreshed")));
 
   context.chatCandidate = null;
   const batchCandidate = {
     candidateId: "batch-1",
-    applyApprovalId: "batch-approval-old",
     projectId: "project-1",
     projectVersion: "version-1",
     editions: []
@@ -953,17 +949,15 @@ test("refreshing a stale proposal keeps the owning project and rotated approval"
     demoCreator: {
       refreshChatBatchCandidate: async () => ({
         ...batchCandidate,
-        applyApprovalId: "batch-approval-rotated",
         projectVersion: "version-2"
       })
     }
   };
   await (refresh(true) as Promise<void>);
-  assert.equal((context.chatBatchCandidate as { applyApprovalId: string }).applyApprovalId, "batch-approval-rotated");
+  assert.equal((context.chatBatchCandidate as { projectVersion: string }).projectVersion, "version-2");
 
   const staleCandidate = {
     candidateId: "candidate-2",
-    applyApprovalId: "approval-old-2",
     projectId: "project-1",
     projectVersion: "version-1"
   };
@@ -985,7 +979,6 @@ test("refreshing a stale proposal keeps the owning project and rotated approval"
   context.activeProjectFilePath = "C:\\projects\\other-copy";
   finishRefresh({
     ...staleCandidate,
-    applyApprovalId: "approval-wrong-owner",
     projectVersion: "version-2"
   });
   await refreshingOtherOwner;
@@ -1195,7 +1188,7 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
   assert.equal(chatState.canvases.at(-1)?.editionId, "edition-1");
   assert.equal(editionCanvasPanes.get("edition-1"), "editor");
   assert.equal(canvasOpeners.get("canvas-2"), "chat-review-changes");
-  assert.match(source, /setNotice\("Review the proposed changes in the edition's Changes view\. Apply or Discard from Chat\."\)/);
+  assert.match(source, /setNotice\("The app is checking permission and the current revision before it applies the proposal\."\)/);
 });
 
 test("Editor preview keeps saved cues and actions and places proposal additions at saved positions", async () => {
@@ -1444,7 +1437,6 @@ test("Chat apply, discard, and undo ignore stale async contexts and retain UI st
 
   const candidate = {
     candidateId: "candidate-1",
-    applyApprovalId: "approval-1",
     projectId: "project-1",
     projectVersion: "version-1"
   };
@@ -1718,7 +1710,6 @@ test("own save notifications before IPC responses do not block Apply or Undo", a
   const singleApply = createContext();
   const singleCandidate = {
     candidateId: "candidate-1",
-    applyApprovalId: "approval-1",
     projectId: "project-1",
     editionId: "edition-1",
     projectVersion: "version-1",
@@ -1742,7 +1733,6 @@ test("own save notifications before IPC responses do not block Apply or Undo", a
   const batchApply = createContext();
   const batchCandidate = {
     candidateId: "batch-1",
-    applyApprovalId: "batch-approval-1",
     projectId: "project-1",
     projectVersion: "version-1",
     editions: [{ editionId: "edition-1", diff: [] }]

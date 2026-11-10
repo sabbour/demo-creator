@@ -37,13 +37,13 @@ test("guarded Apply and Undo use one physical revision and detect edits in an un
       getModelChoice: () => undefined,
       generateChat: async () => ({ story: revised, a2uiMessages: [] })
     } as unknown as CopilotService;
-    const chat = new ChatService(store, copilot);
+    const chat = new ChatService(store, copilot, undefined, undefined, async () => {});
     const prepare = async () => {
       const request = await chat.prepareRequest("Revise the opening.", "edition-1", "fixture-model");
       return chat.sendPreparedRequest(request.consentId);
     };
     const candidate = await prepare();
-    const applied = await chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId);
+    const applied = await chat.applyCandidate(candidate.candidateId);
     assert.equal(manifestWrites, 1);
     assert.deepEqual((await readProjectLayout(f.projectDirectory)).project.editions[0]!.story, revised);
     await chat.undoChange(applied.undoId);
@@ -55,13 +55,13 @@ test("guarded Apply and Undo use one physical revision and detect edits in an un
     const staleCandidate = await prepare();
     const external = Buffer.concat([originalUnselected, Buffer.from("\n# external unselected edition edit\n")]);
     await writeFile(unselected, external);
-    await assert.rejects(() => chat.applyCandidate(staleCandidate.candidateId, staleCandidate.applyApprovalId), ExternalProjectEditError);
+    await assert.rejects(() => chat.applyCandidate(staleCandidate.candidateId), ExternalProjectEditError);
     assert.equal(manifestWrites, 2);
     assert.deepEqual(await readFile(unselected), external);
     await store.reload();
     chat.clearTransient();
     const next = await prepare();
-    const nextApplied = await chat.applyCandidate(next.candidateId, next.applyApprovalId);
+    const nextApplied = await chat.applyCandidate(next.candidateId);
     const beforeUndo = await readFile(f.file);
     await writeFile(unselected, Buffer.concat([external, Buffer.from("\n# another edit\n")]));
     await assert.rejects(() => chat.undoChange(nextApplied.undoId), /Undo is no longer available because the saved project changed/);

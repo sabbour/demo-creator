@@ -270,8 +270,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   ): Promise<ChatA2UIActionAuthorization>;
   discardChatCandidate(candidateId: string): Promise<void>;
   discardChatBatchCandidate(candidateId: string): Promise<void>;
-  applyChatCandidate(candidateId: string, approvalId: string): Promise<ChatApplyResult>;
-  applyChatBatchCandidate(candidateId: string, approvalId: string): Promise<ChatApplyResult>;
+  applyChatCandidate(candidateId: string): Promise<ChatApplyResult>;
+  applyChatBatchCandidate(candidateId: string): Promise<ChatApplyResult>;
   undoChatChange(undoId: string): Promise<ChatUndoResult>;
   undoChatBatchChange(undoId: string): Promise<ChatUndoResult>;
   getWindowState(): Promise<WindowState>;

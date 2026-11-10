@@ -21,7 +21,6 @@ import {
   type BeginPageReviewV3,
   type PageReviewPreviewV3,
   type UpdatePageReviewV3,
-  type CompletePageReviewV3,
   type PageEvidenceStateChangedV3
 } from "../shared/reference-browser.js";
 
@@ -61,8 +60,6 @@ export function createReferenceBrowserApi(
       ipcRenderer.invoke(referenceBrowserChannels.beginPageReview, input) as Promise<PageReviewPreviewV3>,
     updatePageReview: (input: UpdatePageReviewV3) =>
       ipcRenderer.invoke(referenceBrowserChannels.updatePageReview, input) as Promise<PageReviewPreviewV3>,
-    completePageReview: (input: CompletePageReviewV3) =>
-      ipcRenderer.invoke(referenceBrowserChannels.completePageReview, input) as Promise<PageReviewPreviewV3>,
     sendWithReviewedPage: (input: {
       requestId: string;
       reviewId: string;

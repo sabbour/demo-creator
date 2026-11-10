@@ -11,11 +11,11 @@ export function permissionsSettings(api: DesktopApi): { host: HTMLElement; refre
   let busy = false;
   let error = "";
   const labels = { "network.fetch": "Fetch public metadata", "external.open": "Open browser links",
-    "clipboard.write": "Write to the clipboard" } as const;
+    "clipboard.write": "Write to the clipboard", "project.apply": "Apply generated changes" } as const;
   const scopes = { session: "This app session", workspace: "This workspace", always: "Always allow" } as const;
   function render(): void {
     host.replaceChildren(fluentText("h3", "Permissions"),
-      fluentText("p", "Manage access for public link previews, browser links, and review-script copying. Model Send consent, sign-in, safety checks, and sandbox requirements remain separate."));
+      fluentText("p", "Manage access for public link previews, browser links, review-script copying, and project changes. Project changes still require a valid format, target, and current revision."));
     host.setAttribute("aria-busy", String(busy));
     const status = fluentText("p", busy ? "Loading permissions..." : error ||
       (grants.length ? `${grants.length} active permissions.` : "No permissions are saved."));

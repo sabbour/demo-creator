@@ -21,7 +21,7 @@ test("MXC lifecycle reports launch, confirmed active, cleanup failure, and confi
   const unsubscribe = onSandboxStatus((status) => states.push(status));
   let cleanupFails = true;
   const runner = new MxcProcessIsolation({
-    platform: "win32", nodeVersion: "24.21.0", runtimeAcceptance: "accepted",
+    platform: "win32", nodeVersion: "24.21.0",
     getRuntimePaths: () => ({ appRuntimePaths: ["C:\\app"], executablePath: "C:\\node\\node.exe",
       tempDirectory: "C:\\tmp", systemRoot: "C:\\Windows" }),
     createPolicy: (context) => createPackPreviewMxcPolicyV1(context, 5000),

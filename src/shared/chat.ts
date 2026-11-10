@@ -74,7 +74,6 @@ export interface ChatSendResult {
 export interface ChatCandidate {
   message: string;
   candidateId: string;
-  applyApprovalId: string;
   requestId: string;
   projectId: string;
   editionId: string;
@@ -180,7 +179,6 @@ export interface ChatBatchCandidateEdition {
 export interface ChatBatchCandidate {
   message: string;
   candidateId: string;
-  applyApprovalId: string;
   requestId: string;
   projectId: string;
   projectVersion: string;

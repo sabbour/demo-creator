@@ -5612,6 +5612,7 @@ async function sendChatRequest(): Promise<void> {
   const generation = ++chatRequestGeneration;
   chatStream = null;
   let unsubscribeStream = (): void => {};
+  let applyReturnedProposal = false;
   chatFailure = null;
   chatRequestActive = true;
   chatRequestDispatched = false;
@@ -5701,15 +5702,14 @@ async function sendChatRequest(): Promise<void> {
     const hasStoryChanges = isBatch
       ? Boolean(chatBatchCandidate?.editions.some((edition) => edition.diff.length))
       : Boolean(chatCandidate?.diff.length);
-    if (isBatch) {
-      void persistChatState();
-    }
+    void persistChatState();
+    applyReturnedProposal = hasStoryChanges;
     if (!hasStoryChanges) {
       setNotice("No story changes. Discard the proposal to continue.");
     } else if (isBatch) {
-      setNotice("Review each target in its edition-owned Changes view. The current canvas stays open.");
+      setNotice("The app is checking permission and the current target revisions before it applies the batch.");
     } else {
-      setNotice("Review the proposed changes in the edition's Changes view. Apply or Discard from Chat.");
+      setNotice("The app is checking permission and the current revision before it applies the proposal.");
     }
   } catch (error) {
     if (generation === chatRequestGeneration) {
@@ -5734,6 +5734,9 @@ async function sendChatRequest(): Promise<void> {
       render();
       if (chatRequestDispatched) void refreshCopilotUsage(true);
     }
+  }
+  if (applyReturnedProposal) {
+    await applyReturnedChatProposal(generation, isBatch);
   }
 }
 
@@ -5881,7 +5884,6 @@ function isCurrentChatProposal(
   return isChatCandidateContextCurrent(candidate, current, projectId, projectFilePath) &&
     candidate.projectVersion === projectVersion &&
     candidate.candidateId.length > 0 &&
-    candidate.applyApprovalId.length > 0 &&
     version === projectVersion &&
     !isDirty() &&
     !projectConflict;
@@ -6051,6 +6053,29 @@ function isInvalidChatProposalRefreshError(error: unknown, batch: boolean): bool
   return invalidationMessages.includes(error.message);
 }
 
+async function applyReturnedChatProposal(generation: number, batch: boolean): Promise<void> {
+  if (generation !== chatRequestGeneration) {
+    return;
+  }
+  try {
+    if (batch) {
+      if (!chatBatchCandidate?.editions.some((edition) => edition.diff.length > 0)) {
+        return;
+      }
+      await applyChatBatchProposal();
+    } else {
+      if (!chatCandidate?.diff.length) {
+        return;
+      }
+      await applyChatProposal();
+    }
+  } catch (error) {
+    if (generation === chatRequestGeneration) {
+      setNotice(error instanceof Error ? error.message : String(error), true);
+    }
+  }
+}
+
 async function applyChatProposal(): Promise<void> {
   const candidate = chatCandidate;
   const projectId = candidate?.projectId ?? "";
@@ -6061,7 +6086,6 @@ async function applyChatProposal(): Promise<void> {
   }
   const projectVersion = candidate.projectVersion;
   const candidateId = candidate.candidateId;
-  const applyApprovalId = candidate.applyApprovalId;
   const uiState = captureChatActionUiState();
   chatBusy = true;
   updateHeader();
@@ -6071,21 +6095,19 @@ async function applyChatProposal(): Promise<void> {
     if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
       return;
     }
-    if (!isCurrentChatProposal(candidate, chatCandidate, projectId, projectVersion, projectFilePath) ||
-        candidate.applyApprovalId !== applyApprovalId) {
+    if (!isCurrentChatProposal(candidate, chatCandidate, projectId, projectVersion, projectFilePath)) {
       setNotice("The proposal changed while Chat state was saving. Review the current proposal before applying it.", true);
       return;
     }
     const applied = await window.demoCreator.applyChatCandidate(
-      candidate.candidateId,
-      applyApprovalId
+      candidate.candidateId
     );
     if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
       return;
     }
     if (chatCandidate !== candidate ||
         candidate.candidateId !== candidateId || candidate.projectId !== projectId ||
-        candidate.projectVersion !== projectVersion || candidate.applyApprovalId !== applyApprovalId ||
+        candidate.projectVersion !== projectVersion ||
         (version !== projectVersion && version !== applied.snapshot.version)) {
       projectConflict = true;
       updateHeader();
@@ -6110,7 +6132,7 @@ async function applyChatProposal(): Promise<void> {
     await persistChatState(true);
   } catch (error) {
     if (!isCurrentChatProposal(candidate, chatCandidate, projectId, projectVersion, projectFilePath) ||
-        candidate.candidateId !== candidateId || candidate.applyApprovalId !== applyApprovalId) {
+        candidate.candidateId !== candidateId) {
       throw error;
     }
     try {
@@ -6148,7 +6170,6 @@ async function applyChatBatchProposal(): Promise<void> {
   }
   const projectVersion = candidate.projectVersion;
   const candidateId = candidate.candidateId;
-  const applyApprovalId = candidate.applyApprovalId;
   const uiState = captureChatActionUiState();
   chatBusy = true;
   updateHeader();
@@ -6158,21 +6179,19 @@ async function applyChatBatchProposal(): Promise<void> {
     if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
       return;
     }
-    if (!isCurrentChatProposal(candidate, chatBatchCandidate, projectId, projectVersion, projectFilePath) ||
-        candidate.applyApprovalId !== applyApprovalId) {
+    if (!isCurrentChatProposal(candidate, chatBatchCandidate, projectId, projectVersion, projectFilePath)) {
       setNotice("The batch changed while Chat state was saving. Review the current proposal before applying it.", true);
       return;
     }
     const applied = await window.demoCreator.applyChatBatchCandidate(
-      candidate.candidateId,
-      applyApprovalId
+      candidate.candidateId
     );
     if (!isChatActionOwnerCurrent(projectId, projectFilePath)) {
       return;
     }
     if (chatBatchCandidate !== candidate ||
         candidate.candidateId !== candidateId || candidate.projectId !== projectId ||
-        candidate.projectVersion !== projectVersion || candidate.applyApprovalId !== applyApprovalId ||
+        candidate.projectVersion !== projectVersion ||
         (version !== projectVersion && version !== applied.snapshot.version)) {
       projectConflict = true;
       updateHeader();
@@ -6203,7 +6222,7 @@ async function applyChatBatchProposal(): Promise<void> {
     await persistChatState(true);
   } catch (error) {
     if (!isCurrentChatProposal(candidate, chatBatchCandidate, projectId, projectVersion, projectFilePath) ||
-        candidate.candidateId !== candidateId || candidate.applyApprovalId !== applyApprovalId) {
+        candidate.candidateId !== candidateId) {
       throw error;
     }
     try {
@@ -7809,10 +7828,6 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   toolbar.append(button("Review", () => { void beginM1dPageReview(); }, {
     disabled: !m1dPageEvidence || m1dBrowserOperationPending
   }));
-  toolbar.append(button("Confirm review", () => { void completeM1dPageReview(); }, {
-    disabled: !m1dPageReview || m1dPageReview.supplyState !== "reviewing" ||
-      m1dBrowserOperationPending
-  }));
   toolbar.append(button("Update redactions", () => { void updateM1dPageReview(); }, {
     disabled: !m1dPageReview || m1dBrowserOperationPending
   }));
@@ -7886,7 +7901,7 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
       previewImage.src = m1dReviewImageUrl.url;
       review.append(previewImage);
       review.append(textElement("p",
-        "The image can include pixels from cross-origin frames. Review every pixel before you confirm."));
+        "The image can include pixels from cross-origin frames. Review every pixel before Send."));
       const imageRanges = inputField(m1dReviewImageRedactionValue, (value) => {
         m1dReviewImageRedactionValue = value;
       }, { placeholder: "x,y,width,height PNG pixels; ..." });
@@ -8212,28 +8227,6 @@ async function beginM1dPageReview(): Promise<void> {
   });
 }
 
-async function completeM1dPageReview(): Promise<void> {
-  await runM1dBrowserOperation(async () => {
-    const review = m1dPageReview;
-    if (!review) throw new Error("There is no page review to confirm.");
-    m1dPageReview = await window.demoCreator.referenceBrowser.completePageReview({
-      reviewId: review.reviewId,
-      expectedReviewRevision: review.reviewRevision,
-      expectedPayloadSha256: review.payloadSha256,
-      redactionConfirmed: true
-    });
-    if (m1dReviewImageUrl &&
-        m1dReviewImageUrl.payloadSha256 !== m1dPageReview.payloadSha256) {
-      URL.revokeObjectURL(m1dReviewImageUrl.url);
-      m1dReviewImageUrl = null;
-    }
-    m1dBrowserNotice = m1dPageReview.maySend
-      ? "The exact reviewed page is ready for explicit Send."
-      : "The page remains local. Review did not enable Send.";
-    render();
-  });
-}
-
 async function sendM1dReviewedPage(): Promise<void> {
   await runM1dBrowserOperation(async () => {
     const review = m1dPageReview;
@@ -8274,6 +8267,7 @@ async function sendM1dReviewedPage(): Promise<void> {
       throw new Error("The request was not sent because chat state could not be saved.");
     }
     const unsubscribe = beginChatStream(frozen.targetEditionIds, generation);
+    let applyReturnedProposal = false;
     try {
       chatRequestDispatched = true;
       const result = await window.demoCreator.referenceBrowser.sendWithReviewedPage({
@@ -8294,8 +8288,9 @@ async function sendM1dReviewedPage(): Promise<void> {
       chatMessageInput.value = "";
       composerValueBeforeInput = "";
       chatMentions.splice(0);
-      m1dBrowserNotice = "The model returned a candidate. Review it before applying.";
+      m1dBrowserNotice = "The app is checking permission and the current target revisions before it applies the candidate.";
       void persistChatState();
+      applyReturnedProposal = result.candidate.editions.some((edition) => edition.diff.length > 0);
       renderChatPanel();
     } catch (error) {
       if (generation === chatRequestGeneration) {
@@ -8311,6 +8306,12 @@ async function sendM1dReviewedPage(): Promise<void> {
         chatRequestActive = false;
         activeChatMessageId = "";
         render();
+      }
+    }
+    if (applyReturnedProposal) {
+      await applyReturnedChatProposal(generation, true);
+      if (generation === chatRequestGeneration) {
+        m1dBrowserNotice = "Check Chat for the candidate's apply status.";
       }
     }
   });
@@ -9808,6 +9809,7 @@ async function generateDraft(): Promise<void> {
   const generation = ++chatRequestGeneration;
   chatStream = null;
   let unsubscribeStream = (): void => {};
+  let applyReturnedProposal = false;
   chatFailure = null;
   const messageId = appendChatMessage("user", `Draft the story for “${edition.name}” from the project description.\n\nSent: project description only`, "pending", undefined, false);
   activeChatMessageId = messageId ?? "";
@@ -9838,11 +9840,13 @@ async function generateDraft(): Promise<void> {
     chatUndoId = null;
     chatEditorDiffIndex = 0;
     chatStream = null;
+    void persistChatState();
+    applyReturnedProposal = result.candidate.diff.length > 0;
     const message = chatState?.messages.find(item => item.id === messageId);
     if (message) message.outcome = "sent";
     appendChatMessage("assistant", result.candidate.message ||
-      `Proposed ${result.candidate.story.cues.length} cues for “${edition.name}”. Review the changes before you apply them.`, "candidate");
-    setNotice("Draft ready. Compare it with the current plan before you accept it.");
+      `Proposed ${result.candidate.story.cues.length} cues for “${edition.name}”. The app is checking permission and the current revision before it applies the changes.`, "candidate");
+    setNotice("The app is checking permission and the current revision before it applies the draft.");
   } catch (error) {
     if (generation !== chatRequestGeneration) return;
     markChatStreamIncomplete();
@@ -9861,6 +9865,9 @@ async function generateDraft(): Promise<void> {
       updateHeader();
       render();
     }
+  }
+  if (applyReturnedProposal) {
+    await applyReturnedChatProposal(generation, false);
   }
 }
 

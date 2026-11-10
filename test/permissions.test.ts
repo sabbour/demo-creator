@@ -4,7 +4,11 @@ import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promise
 import path from "node:path";
 import test from "node:test";
 import { PermissionService } from "../src/main/permissions.js";
-import type { PermissionChoice } from "../src/shared/permissions.js";
+import type {
+  PermissionCapability,
+  PermissionChoice,
+  PermissionRequest
+} from "../src/shared/permissions.js";
 
 const target = "https://example.test";
 
@@ -21,6 +25,63 @@ function choose(choice: PermissionChoice) {
   return async () => choice;
 }
 
+function permissionRequest(
+  capability: PermissionCapability,
+  target: string,
+  workspace?: string
+): PermissionRequest {
+  const context = { target, ...(workspace !== undefined ? { workspace } : {}) };
+  if (capability === "network.fetch") {
+    const url = new URL(target);
+    return {
+      ...context,
+      capability,
+      facts: {
+        kind: capability,
+        origin: url.origin,
+        protocol: url.protocol === "http:" ? "http:" : "https:",
+        method: "GET",
+        hasCredentials: false,
+        httpAllowed: false
+      }
+    };
+  }
+  if (capability === "external.open") {
+    const url = new URL(target);
+    return {
+      ...context,
+      capability,
+      facts: {
+        kind: capability,
+        origin: url.origin,
+        protocol: url.protocol === "http:" ? "http:" : "https:",
+        hasCredentials: false
+      }
+    };
+  }
+  if (capability === "clipboard.write") {
+    return {
+      ...context,
+      capability,
+      facts: { kind: capability, format: "review-script-v1", mimeTypes: ["text/plain", "text/html"] }
+    };
+  }
+  return {
+    ...context,
+    capability,
+    facts: {
+      kind: capability,
+      format: "story-v1",
+      projectId: target,
+      targetIds: ["edition-1"],
+      currentTargetIds: ["edition-1"],
+      expectedRevision: "revision-1",
+      currentRevision: "revision-1",
+      proposalDigestValid: true
+    }
+  };
+}
+
 test("the compiled OPA policy matches the exact capability and origin", async () => {
   const data = await makeUserData();
   try {
@@ -30,13 +91,103 @@ test("the compiled OPA policy matches the exact capability and origin", async ()
       return prompts === 1 ? "session" : "deny";
     });
 
-    await service.authorize("network.fetch", target);
-    await service.authorize("network.fetch", target);
+    await service.authorize(permissionRequest("network.fetch", target));
+    await service.authorize(permissionRequest("network.fetch", target));
     assert.equal(prompts, 1);
-    await assert.rejects(service.authorize("network.fetch", "https://other.test"));
-    await assert.rejects(service.authorize("external.open", target));
+    await assert.rejects(service.authorize(permissionRequest("network.fetch", "https://other.test")));
+    await assert.rejects(service.authorize(permissionRequest("external.open", target)));
   } finally {
     await data.cleanup();
+  }
+});
+
+test("invalid network facts deny even when a matching grant exists", async () => {
+  const data = await makeUserData();
+  try {
+    let prompts = 0;
+    const service = new PermissionService(data.path, async () => {
+      prompts += 1;
+      return "always";
+    });
+    const request = permissionRequest("network.fetch", target);
+    await service.authorize(request);
+    if (request.capability !== "network.fetch") throw new Error("Expected network request facts.");
+    await assert.rejects(
+      service.authorize({
+        ...request,
+        facts: { ...request.facts, hasCredentials: true }
+      }),
+      /required checks/
+    );
+    assert.equal(prompts, 1, "Invalid facts must not open another permission prompt.");
+  } finally {
+    await data.cleanup();
+  }
+});
+
+test("stale project revisions deny even when a matching grant exists", async () => {
+  const data = await makeUserData();
+  try {
+    let prompts = 0;
+    const service = new PermissionService(data.path, async () => {
+      prompts += 1;
+      return "always";
+    });
+    const request = permissionRequest("project.apply", "project-1");
+    await service.authorize(request);
+    if (request.capability !== "project.apply") throw new Error("Expected project apply facts.");
+    await assert.rejects(
+      service.authorize({
+        ...request,
+        facts: { ...request.facts, currentRevision: "revision-2" }
+      }),
+      /project changed/
+    );
+    assert.equal(prompts, 1, "A stale project must not open another permission prompt.");
+  } finally {
+    await data.cleanup();
+  }
+});
+
+test("project apply keeps once, session, and workspace grant scopes", async () => {
+  for (const choice of ["once", "session", "workspace"] as const) {
+    const data = await makeUserData();
+    try {
+      let prompts = 0;
+      const workspace = path.join(data.path, "workspace");
+      const service = new PermissionService(data.path, async () => {
+        prompts += 1;
+        return prompts === 1 ? choice : "deny";
+      });
+      await service.authorize(permissionRequest("project.apply", "project-1", workspace));
+      if (choice === "once") {
+        await assert.rejects(
+          service.authorize(permissionRequest("project.apply", "project-1", workspace))
+        );
+        assert.equal(prompts, 2);
+      } else {
+        await service.authorize(permissionRequest("project.apply", "project-1", workspace));
+        assert.equal(prompts, 1);
+        if (choice === "session") {
+          await assert.rejects(
+            new PermissionService(data.path, choose("deny")).authorize(
+              permissionRequest("project.apply", "project-1", workspace)
+            )
+          );
+        } else {
+          await assert.rejects(
+            service.authorize(permissionRequest(
+              "project.apply",
+              "project-1",
+              path.join(data.path, "different-workspace")
+            ))
+          );
+          assert.equal(prompts, 2);
+        }
+      }
+    } finally {
+      await data.cleanup();
+    }
   }
 });
 
@@ -44,18 +195,18 @@ test("session and one-time grants do not survive a new service", async () => {
   const data = await makeUserData();
   try {
     const session = new PermissionService(data.path, choose("session"));
-    await session.authorize("network.fetch", target);
+    await session.authorize(permissionRequest("network.fetch", target));
     assert.equal((await session.list())[0]?.scope, "session");
     assert.equal((await new PermissionService(data.path, choose("deny")).list()).length, 0);
 
     let oncePrompts = 0;
     const once = new PermissionService(data.path, async () => { oncePrompts++; return "once"; });
-    await once.authorize("external.open", target);
-    await once.authorize("external.open", target);
+    await once.authorize(permissionRequest("external.open", target));
+    await once.authorize(permissionRequest("external.open", target));
     assert.equal(oncePrompts, 2);
     assert.equal((await once.list()).length, 0);
     await assert.rejects(
-      new PermissionService(data.path, choose("deny")).authorize("external.open", target)
+      new PermissionService(data.path, choose("deny")).authorize(permissionRequest("external.open", target))
     );
   } finally {
     await data.cleanup();
@@ -67,7 +218,7 @@ test("workspace grants store only a hash and apply only to the same workspace", 
   try {
     const workspace = path.join(data.path, "trusted-workspace");
     const service = new PermissionService(data.path, choose("workspace"));
-    await service.authorize("network.fetch", target, workspace);
+    await service.authorize(permissionRequest("network.fetch", target, workspace));
 
     const [grant] = await service.list();
     assert.equal(grant?.scope, "workspace");
@@ -76,12 +227,10 @@ test("workspace grants store only a hash and apply only to the same workspace", 
 
     await new PermissionService(data.path, async () => {
       throw new Error("A matching saved grant must not prompt.");
-    }).authorize("network.fetch", target, workspace);
+    }).authorize(permissionRequest("network.fetch", target, workspace));
     await assert.rejects(
       new PermissionService(data.path, choose("deny")).authorize(
-        "network.fetch",
-        target,
-        path.join(data.path, "different-workspace")
+        permissionRequest("network.fetch", target, path.join(data.path, "different-workspace"))
       )
     );
 
@@ -96,18 +245,18 @@ test("always grants reload, and revocation blocks the next authorization", async
   const data = await makeUserData();
   try {
     const service = new PermissionService(data.path, choose("always"));
-    await service.authorize("external.open", target);
+    await service.authorize(permissionRequest("external.open", target));
     const [grant] = await service.list();
     assert.ok(grant);
 
     const reloaded = new PermissionService(data.path, async () => {
       throw new Error("A matching saved grant must not prompt.");
     });
-    await reloaded.authorize("external.open", target);
+    await reloaded.authorize(permissionRequest("external.open", target));
     await reloaded.revoke(grant.id);
     assert.deepEqual(await reloaded.list(), []);
     await assert.rejects(
-      new PermissionService(data.path, choose("deny")).authorize("external.open", target)
+      new PermissionService(data.path, choose("deny")).authorize(permissionRequest("external.open", target))
     );
   } finally {
     await data.cleanup();
@@ -118,7 +267,7 @@ test("revocation waits for an authorization already in progress", async () => {
   const data = await makeUserData();
   try {
     const grantService = new PermissionService(data.path, choose("always"));
-    await grantService.authorize("external.open", target);
+    await grantService.authorize(permissionRequest("external.open", target));
     const [grant] = await grantService.list();
     assert.ok(grant);
 
@@ -135,11 +284,11 @@ test("revocation waits for an authorization already in progress", async () => {
         async evaluate() {
           markEvaluationStarted();
           await evaluationGate;
-          return [{ result: true }];
+          return [{ result: { outcome: "allow", reason: "matching-grant" } }];
         }
       }
     });
-    const authorization = service.authorize("external.open", target);
+    const authorization = service.authorize(permissionRequest("external.open", target));
     await evaluationStarted;
     let revoked = false;
     const revocation = service.revoke(grant.id).then(() => {
@@ -162,16 +311,16 @@ test("dismissal, denial, and stale approval do not create grants", async () => {
   const data = await makeUserData();
   try {
     const denied = new PermissionService(data.path, choose("deny"));
-    await assert.rejects(denied.authorize("network.fetch", target));
+    await assert.rejects(denied.authorize(permissionRequest("network.fetch", target)));
 
     const dismissed = new PermissionService(data.path, async () => {
       throw new Error("Dialog dismissed.");
     });
-    await assert.rejects(dismissed.authorize("network.fetch", target));
+    await assert.rejects(dismissed.authorize(permissionRequest("network.fetch", target)));
 
     const stale = new PermissionService(data.path, choose("always"));
     let currentChecks = 0;
-    await assert.rejects(stale.authorize("network.fetch", target, undefined, () => {
+    await assert.rejects(stale.authorize(permissionRequest("network.fetch", target), () => {
       currentChecks += 1;
       return currentChecks === 1;
     }));
@@ -242,7 +391,7 @@ test("a workspace change during grant preparation prevents the saved grant", asy
         renameSync: () => { commits++; }
       }
     });
-    await assert.rejects(service.authorize("network.fetch", target, undefined, () => current),
+    await assert.rejects(service.authorize(permissionRequest("network.fetch", target), () => current),
       /could not be saved/);
     assert.equal(commits, 0);
     assert.deepEqual(await service.list(), []);
@@ -260,7 +409,7 @@ test("a failed guarded grant commit provides no saved authority", async () => {
         renameSync: () => { throw new Error("Injected final commit failure."); }
       }
     });
-    await assert.rejects(service.authorize("network.fetch", target, undefined, () => true),
+    await assert.rejects(service.authorize(permissionRequest("network.fetch", target), () => true),
       /could not be saved/);
     assert.deepEqual(await service.list(), []);
     assert.deepEqual(await new PermissionService(data.path, choose("deny")).list(), []);
@@ -283,7 +432,7 @@ test("corrupt storage, evaluator errors, and failed saves fail closed", async ()
     }, {
       policyEvaluator: { evaluate: () => null }
     });
-    await assert.rejects(badPolicy.authorize("network.fetch", target));
+    await assert.rejects(badPolicy.authorize(permissionRequest("network.fetch", target)));
     assert.equal(prompts, 0);
 
     const documentPath = path.join(data.path, "permissions", "permissions.json");
@@ -293,7 +442,7 @@ test("corrupt storage, evaluator errors, and failed saves fail closed", async ()
       new PermissionService(data.path, async () => {
         prompts += 1;
         return "always";
-      }).authorize("network.fetch", target)
+      }).authorize(permissionRequest("network.fetch", target))
     );
     assert.equal(prompts, 0);
     assert.deepEqual(await readFile(documentPath), Buffer.from('{"schemaVersion":1,"grants":[]}'));
@@ -311,7 +460,7 @@ test("corrupt storage, evaluator errors, and failed saves fail closed", async ()
         }
       }
     });
-    await assert.rejects(failingSave.authorize("external.open", target));
+    await assert.rejects(failingSave.authorize(permissionRequest("external.open", target)));
     assert.equal((await failingSave.list()).length, 0);
     assert.deepEqual(
       (await readdir(path.join(data.path, "permissions"))).filter((name) => name.endsWith(".tmp")),
@@ -327,12 +476,12 @@ test("audit records are local, bounded, and contain sanitized operation data", a
   try {
     const workspace = path.join(data.path, "private-workspace");
     const service = new PermissionService(data.path, choose("always"));
-    await service.authorize("network.fetch", target, workspace);
+    await service.authorize(permissionRequest("network.fetch", target, workspace));
     await service.recordOutcome("network.fetch", target, "succeeded");
     await service.recordOutcome("clipboard.write", "review-script", "failed");
 
     await assert.rejects(
-      service.authorize("network.fetch", "https://example.test/?token=private")
+      service.authorize(permissionRequest("network.fetch", "https://example.test/?token=private"))
     );
 
     const contents = await readFile(path.join(data.path, "permissions", "permissions.json"), "utf8");

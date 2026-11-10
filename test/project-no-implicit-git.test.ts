@@ -120,10 +120,10 @@ test("autosave, guarded Apply, and Undo leave a synthetic project repository unb
       getModelChoice: () => undefined,
       generateChat: async () => ({ story: revisedStory, a2uiMessages: [] })
     } as unknown as CopilotService;
-    chat = new ChatService(store, copilot);
+    chat = new ChatService(store, copilot, undefined, undefined, async () => {});
     const request = await chat.prepareRequest("Revise the opening.", "edition-1", "fixture-model");
     const candidate = await chat.sendPreparedRequest(request.consentId);
-    const applied = await chat.applyCandidate(candidate.candidateId, candidate.applyApprovalId);
+    const applied = await chat.applyCandidate(candidate.candidateId);
     const appliedProject = (await readProjectLayout(projectDirectory)).project;
     assert.deepEqual(appliedProject.editions[0]!.story, revisedStory);
     assert.equal(appliedProject.editions[0]!.reviewState, "draft");

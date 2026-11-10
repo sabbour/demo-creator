@@ -1109,24 +1109,16 @@ test("authenticated page read, exact review, and reviewed Send use the project b
   });
   assert.ok(evidence.representations.png);
 
-  const preview = await controller.beginPageReview(window, {
+  const reviewed = await controller.beginPageReview(window, {
     requestId: frozen.requestId,
     evidenceId: evidence.evidenceId,
     expectedEvidenceRevision: evidence.evidenceRevision,
     expectedPayloadSha256: evidence.payloadSha256,
     selection: { text: true, png: true }
   });
-  assert.equal(preview.supplyState, "reviewing");
-  assert.equal(preview.maySend, false);
-  assert.equal(preview.payload.representations.text, evidence.representations.text);
-  const reviewed = await controller.completePageReview(window, {
-    reviewId: preview.reviewId,
-    expectedReviewRevision: preview.reviewRevision,
-    expectedPayloadSha256: preview.payloadSha256,
-    redactionConfirmed: true
-  });
   assert.equal(reviewed.supplyState, "reviewed");
   assert.equal(reviewed.maySend, true);
+  assert.equal(reviewed.payload.representations.text, evidence.representations.text);
 
   const sent = await controller.sendWithReviewedPage(window, {
     requestId: frozen.requestId,
@@ -1194,20 +1186,13 @@ test("the final reviewed-page fence denies stale dispatch before the transport c
   host = harness.host;
   const { controller, window, browserId, transport } = harness;
   const { frozen, evidence } = await prepareConnectedPage(harness);
-  const preview = await controller.beginPageReview(window, {
+  const reviewed = await controller.beginPageReview(window, {
     requestId: frozen.requestId,
     evidenceId: evidence.evidenceId,
     expectedEvidenceRevision: evidence.evidenceRevision,
     expectedPayloadSha256: evidence.payloadSha256,
     selection: { text: true, png: true }
   });
-  const reviewed = await controller.completePageReview(window, {
-    reviewId: preview.reviewId,
-    expectedReviewRevision: preview.reviewRevision,
-    expectedPayloadSha256: preview.payloadSha256,
-    redactionConfirmed: true
-  });
-
   await assert.rejects(
     controller.sendWithReviewedPage(window, {
       requestId: frozen.requestId,
@@ -1225,18 +1210,12 @@ test("owner invalidation closes reviewed-page admission before Send", async (t) 
   const harness = await makeM1dProjectHarness(t);
   const { controller, ownerResolver, window, browserId, transport } = harness;
   const { frozen, evidence } = await prepareConnectedPage(harness);
-  const preview = await controller.beginPageReview(window, {
+  const reviewed = await controller.beginPageReview(window, {
     requestId: frozen.requestId,
     evidenceId: evidence.evidenceId,
     expectedEvidenceRevision: evidence.evidenceRevision,
     expectedPayloadSha256: evidence.payloadSha256,
     selection: { text: true, png: true }
-  });
-  const reviewed = await controller.completePageReview(window, {
-    reviewId: preview.reviewId,
-    expectedReviewRevision: preview.reviewRevision,
-    expectedPayloadSha256: preview.payloadSha256,
-    redactionConfirmed: true
   });
   ownerResolver.invalidate(window);
 
@@ -1257,18 +1236,12 @@ test("actual reviewed-page transport errors reach the caller without an automati
   const harness = await makeM1dProjectHarness(t, { failTransport: failure });
   const { controller, window, browserId, transport } = harness;
   const { frozen, evidence } = await prepareConnectedPage(harness);
-  const preview = await controller.beginPageReview(window, {
+  const reviewed = await controller.beginPageReview(window, {
     requestId: frozen.requestId,
     evidenceId: evidence.evidenceId,
     expectedEvidenceRevision: evidence.evidenceRevision,
     expectedPayloadSha256: evidence.payloadSha256,
     selection: { text: true, png: true }
-  });
-  const reviewed = await controller.completePageReview(window, {
-    reviewId: preview.reviewId,
-    expectedReviewRevision: preview.reviewRevision,
-    expectedPayloadSha256: preview.payloadSha256,
-    redactionConfirmed: true
   });
   const send = {
     requestId: frozen.requestId,

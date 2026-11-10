@@ -1,6 +1,9 @@
 # ADR 0016: Evaluate portable permission policy locally
 
-**Status:** Proposed.
+**Status:** Accepted.
+
+The author approved this approach and its revised behavior on 2026-11-09.
+Approval does not establish implementation, testing, release, or deployment.
 
 ## Context
 
@@ -33,25 +36,39 @@ actual WebAssembly artifact before bundling the app. It copies that artifact
 beside the main bundle and includes the evaluator's Apache 2.0 license.
 This check does not establish packaged Windows runtime acceptance.
 
-Main supplies trusted capability, target, workspace, and grant facts. Main also
-owns the prompt and executes only the operation that was evaluated. Mandatory
-validation remains outside the overrideable grant mechanism.
+Main must supply trusted capability, target, workspace, grant, and named technical
+facts. Use the existing Rego engine to distinguish technical denial without a
+prompt, approval required when valid facts lack a matching grant, and allow
+when valid facts have a matching grant. Do not add another policy layer or
+engine, a generic `safetyPassed` flag, or a bypass.
+
+Main owns the prompt and executes only the operation that was evaluated.
+Scoped grants replace per-proposal Apply approval, not the specification's
+named technical checks. Exact-content Send remains a user action, without an extra
+page-preview/redaction confirmation.
+
+Replace manual `runtimeAcceptance` with actual platform/runtime checks. Apply
+the specification's named probe rules in the same policy: a warning alone is
+not a failure, while a genuine failed required runtime check blocks without a
+prompt. Keep the existing sandbox lifecycle indicator and offline Pack preview;
+this decision does not add a Pack preview runtime.
 
 The complete behavioral contract is in
-[Shared permissions](../../specs/scoped-permissions.md).
+[Shared permissions](../../specs/scoped-permissions.md), including the current
+source baseline and planned validation for these revisions.
 
 ### Policy artifact
 
 The source is `policy/permissions.rego`. The committed artifact is
 `src/main/permissions-policy.wasm`. Its SHA-256 is
-`4F0E34F5A897104D8F9B520D75D4DA683658FF1939BEBAC8E263F537B9A5EA1E`.
+`A89AE69FD6E7644551FC19C153CA2510E79B631582C95855F708B15E70FEC963`.
 
 To regenerate it, first obtain OPA 1.22.2 from the official release and verify
 its published checksum. With that executable at `.policy-build\opa.exe`, run
 these commands from the repository root:
 
 ```powershell
-.\.policy-build\opa.exe build -t wasm -e permissions/allow --output .\.policy-build\permissions.tar.gz policy\permissions.rego
+.\.policy-build\opa.exe build -t wasm -e permissions/decision --output .\.policy-build\permissions.tar.gz policy\permissions.rego
 tar -xzf .\.policy-build\permissions.tar.gz -C .\.policy-build
 Copy-Item .\.policy-build\policy.wasm src\main\permissions-policy.wasm
 ```

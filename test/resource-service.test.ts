@@ -327,7 +327,7 @@ test("native DOCX chat sends exact opaque blobs only on the verified available m
     assert.equal(sent.details.resourceInputs?.[0]?.sha256, createHash("sha256").update(bytes).digest("hex"));
     assert.deepEqual((await f.store.reload()).project.editions, project.editions);
     await writeFile(path.join(f.projectDirectory, ...document.uri.split("/")), "changed after response");
-    await assert.rejects(chat.applyBatchCandidate(sent.candidate.candidateId, sent.candidate.applyApprovalId),
+    await assert.rejects(chat.applyBatchCandidate(sent.candidate.candidateId),
       /retained document bytes changed/);
     assert.deepEqual(f.store.getOpenProjectContext().project.editions, project.editions);
     await f.copilot.stop();
@@ -442,7 +442,7 @@ test("image chat uses exact blobs, exposes their digest, and refuses changed byt
     assert.deepEqual(sent.details.attachments, f.calls[0]!.blobs);
     assert.deepEqual((await f.store.reload()).project.editions, project.editions);
     await writeFile(path.join(f.projectDirectory, ...batch.references[0]!.uri.split("/")), Buffer.concat([png, Buffer.from("changed")]));
-    await assert.rejects(chat.applyBatchCandidate(sent.candidate.candidateId, sent.candidate.applyApprovalId), /resource bytes changed/);
+    await assert.rejects(chat.applyBatchCandidate(sent.candidate.candidateId), /resource bytes changed/);
     assert.deepEqual((await f.store.reload()).project.editions, project.editions);
   } finally { await f.copilot.stop(); await f.directory.cleanup(); }
 });

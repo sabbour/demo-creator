@@ -17,6 +17,7 @@ import {
   validateReviewedPagePreparationPrompt,
   validateChatBatchResult
 } from "../shared/chat.js";
+import type { ProjectApplyPermissionFacts } from "../shared/permissions.js";
 import type { DemoProject, Story } from "../shared/model.js";
 import type { A2UIChatAction } from "../shared/a2ui.js";
 import { generatedChatResponseSchema, validateStory } from "../shared/validation.js";
@@ -152,7 +153,12 @@ export class ChatService {
     private readonly projectStore: ProjectStore,
     private readonly copilot: CopilotService,
     private readonly resourceBusy: () => boolean = () => false,
-    private readonly onStream: (event: ChatStreamEvent) => void = () => {}
+    private readonly onStream: (event: ChatStreamEvent) => void = () => {},
+    private readonly authorizeProjectApply?: (
+      projectId: string,
+      facts: ProjectApplyPermissionFacts,
+      stillCurrent: () => boolean
+    ) => Promise<void>
   ) {}
 
   get isBusy(): boolean {
@@ -725,7 +731,6 @@ export class ChatService {
       const record: BatchCandidateRecord = {
         message: result.message,
         candidateId: randomUUID(),
-        applyApprovalId: randomUUID(),
         requestId: request.requestId,
         projectId: request.projectId,
         projectVersion: request.projectVersion,
@@ -861,11 +866,9 @@ export class ChatService {
 
       const diff = buildStoryDiff(request.sourceStory, story);
       const candidateId = randomUUID();
-      const applyApprovalId = randomUUID();
       const record: CandidateRecord = {
         message: generated.message,
         candidateId,
-        applyApprovalId,
         requestId: request.requestId,
         projectId: request.projectId,
         editionId: request.editionId,
@@ -1019,7 +1022,6 @@ export class ChatService {
       candidate.diffDigest = digest(candidate.diff);
       delete candidate.a2uiSurface;
     }
-    candidate.applyApprovalId = randomUUID();
     return publicCandidate(candidate);
   }
 
@@ -1070,7 +1072,6 @@ export class ChatService {
       this.batchCandidate = undefined;
       throw new Error("The displayed batch proposal is invalid. Prepare a new consented request.");
     }
-    candidate.applyApprovalId = randomUUID();
     return publicBatchCandidate(candidate);
   }
 
@@ -1151,15 +1152,11 @@ export class ChatService {
     }
   }
 
-  async applyCandidate(candidateId: unknown, approvalId: unknown): Promise<ChatApplyResult> {
+  async applyCandidate(candidateId: unknown): Promise<ChatApplyResult> {
     if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current save to finish.");
     }
     const candidate = this.requireCandidate(candidateId);
-    if (!approvalId || approvalId !== candidate.applyApprovalId) {
-      throw new Error("This apply approval is missing or no longer active. Review the change proposal again.");
-    }
-    candidate.applyApprovalId = "";
     this.busy = true;
     try {
       const context = this.projectStore.getOpenProjectContext();
@@ -1207,6 +1204,27 @@ export class ChatService {
       }
       nextEdition.story = validateStory(candidate.story);
       nextEdition.reviewState = "draft";
+      if (!this.authorizeProjectApply) {
+        throw new Error("Project change authorization is unavailable.");
+      }
+      const facts: ProjectApplyPermissionFacts = {
+        kind: "project.apply",
+        format: "story-v1",
+        projectId: candidate.projectId,
+        targetIds: [candidate.editionId],
+        currentTargetIds: context.project.editions.map((item) => item.id),
+        expectedRevision: candidate.projectVersion,
+        currentRevision: context.version,
+        proposalDigestValid: true
+      };
+      await this.authorizeProjectApply(candidate.projectId, facts, () => {
+        const current = this.projectStore.getOpenProjectContext();
+        return this.candidate === candidate &&
+          current.filePath === candidate.sourceFilePath &&
+          current.project.id === candidate.projectId &&
+          current.version === candidate.projectVersion;
+      });
+      await this.projectStore.assertCurrentVersion(candidate.projectVersion);
       const result = await this.projectStore.save(next, candidate.projectVersion);
       this.candidate = undefined;
       this.batchUndo = undefined;
@@ -1225,24 +1243,17 @@ export class ChatService {
         undoId: this.undo.undoId
       };
     } catch (error) {
-      if (this.candidate === candidate && !candidate.applyApprovalId) {
-        candidate.applyApprovalId = randomUUID();
-      }
       throw error;
     } finally {
       this.busy = false;
     }
   }
 
-  async applyBatchCandidate(candidateId: unknown, approvalId: unknown): Promise<ChatApplyResult> {
+  async applyBatchCandidate(candidateId: unknown): Promise<ChatApplyResult> {
     if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current save to finish.");
     }
     const candidate = this.requireBatchCandidate(candidateId);
-    if (!approvalId || approvalId !== candidate.applyApprovalId) {
-      throw new Error("This apply approval is missing or no longer active. Review the change proposal again.");
-    }
-    candidate.applyApprovalId = "";
     this.busy = true;
     try {
       const context = this.projectStore.getOpenProjectContext();
@@ -1296,6 +1307,27 @@ export class ChatService {
         target.story = validateStory(edition.story);
         target.reviewState = "draft";
       }
+      if (!this.authorizeProjectApply) {
+        throw new Error("Project change authorization is unavailable.");
+      }
+      const facts: ProjectApplyPermissionFacts = {
+        kind: "project.apply",
+        format: "story-v1",
+        projectId: candidate.projectId,
+        targetIds: candidate.editions.map((edition) => edition.editionId),
+        currentTargetIds: context.project.editions.map((item) => item.id),
+        expectedRevision: candidate.projectVersion,
+        currentRevision: context.version,
+        proposalDigestValid: true
+      };
+      await this.authorizeProjectApply(candidate.projectId, facts, () => {
+        const current = this.projectStore.getOpenProjectContext();
+        return this.batchCandidate === candidate &&
+          current.filePath === candidate.projectFilePath &&
+          current.project.id === candidate.projectId &&
+          current.version === candidate.projectVersion;
+      });
+      await this.projectStore.assertCurrentVersion(candidate.projectVersion);
       const result = await this.projectStore.save(next, candidate.projectVersion);
       this.batchCandidate = undefined;
       this.undo = undefined;
@@ -1319,8 +1351,6 @@ export class ChatService {
     } catch (error) {
       if (error instanceof ExternalProjectEditError) {
         this.batchCandidate = undefined;
-      } else if (this.batchCandidate === candidate && !candidate.applyApprovalId) {
-        candidate.applyApprovalId = randomUUID();
       }
       throw error;
     } finally {
@@ -1497,7 +1527,6 @@ function publicCandidate(candidate: CandidateRecord): ChatCandidate {
   return {
     message: candidate.message,
     candidateId: candidate.candidateId,
-    applyApprovalId: candidate.applyApprovalId,
     requestId: candidate.requestId,
     projectId: candidate.projectId,
     editionId: candidate.editionId,
@@ -1513,7 +1542,6 @@ function publicBatchCandidate(candidate: BatchCandidateRecord): ChatBatchCandida
   return {
     message: candidate.message,
     candidateId: candidate.candidateId,
-    applyApprovalId: candidate.applyApprovalId,
     requestId: candidate.requestId,
     projectId: candidate.projectId,
     projectVersion: candidate.projectVersion,

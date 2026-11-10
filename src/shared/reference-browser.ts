@@ -27,7 +27,6 @@ export const referenceBrowserChannels = {
   readPageLocal: "reference-browser:read-page-local",
   beginPageReview: "reference-browser:begin-page-review",
   updatePageReview: "reference-browser:update-page-review",
-  completePageReview: "reference-browser:complete-page-review",
   sendWithReviewedPage: "reference-browser:send-with-reviewed-page",
   cancelPageRead: "reference-browser:cancel-page-read",
   pageEvidenceChanged: "reference-browser:page-evidence-changed"
@@ -305,7 +304,6 @@ export interface PageReviewPreviewV3 {
   evidenceId: string;
   payloadSha256: string;
   payload: ReviewedPagePayloadV3;
-  redactionConfirmed: boolean;
   supplyState: "reviewing" | "reviewed";
   maySend: boolean;
 }
@@ -315,13 +313,6 @@ export interface UpdatePageReviewV3 {
   expectedReviewRevision: number;
   textRanges?: Array<{ start: number; end: number }>;
   imageRedactions?: Array<{ x: number; y: number; width: number; height: number }>;
-}
-
-export interface CompletePageReviewV3 {
-  reviewId: string;
-  expectedReviewRevision: number;
-  expectedPayloadSha256: string;
-  redactionConfirmed: true;
 }
 
 export interface ReviewedPageEnvelopeV3 {
@@ -382,7 +373,6 @@ export interface ReferenceBrowserApi {
   readPageLocal(request: PageReadRequestV3): Promise<ReferencePageEvidenceV3>;
   beginPageReview(input: BeginPageReviewV3): Promise<PageReviewPreviewV3>;
   updatePageReview(input: UpdatePageReviewV3): Promise<PageReviewPreviewV3>;
-  completePageReview(input: CompletePageReviewV3): Promise<PageReviewPreviewV3>;
   sendWithReviewedPage(input: {
     requestId: string;
     reviewId: string;
