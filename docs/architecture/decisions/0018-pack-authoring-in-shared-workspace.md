@@ -57,11 +57,24 @@ The accepted CHAT-57 question surface may start a disclosed model request
 only when the author explicitly activates a host-bound answer control.
 Do not relabel existing native cards as A2UI.
 
-The shared chat controls and Canvas shell remain the direction, with separate
-Pack and Project chat surfaces and a preference for A2UI. Which Pack actions
-should keep fixed buttons and which
-should use A2UI remains an open question; this decision does not remove every
-fixed button.
+The author approved the Pack action placements. Keep New/Create, reference
+add/remove/open, and app-owned browser navigation, takeover, return, and close
+as fixed host controls. Use A2UI in Pack Chat for capture, rights, and evidence
+where supported, with fixed host fallback. Questions and refinement use Pack
+Chat/A2UI; Send, Stop, and attachments reuse fixed Chat controls.
+
+Keep target select/remove as fixed gallery/list controls with a revision-bound
+Chat chip. Put draft change acceptance or rejection on an inline Pack Chat
+card. Keep fixture, theme, and scale controls fixed in the gallery. Use
+contextual A2UI for validate/retry and a fixed **Review findings** control in
+the candidate header; library acceptance stays fixed in the candidate header.
+Save, discard, close, and delete remain fixed host controls. Required one-time
+confirmations are inline, never modal; destructive consent is never remembered.
+The host validates and authorizes A2UI actions. These placements do not merge
+Pack and Project conversations or weaken their Canvas, permission, and
+acceptance boundaries. Implementation and validation remain Planned; the
+[Pack specification](../../specs/product-packs.md#unified-pack-authoring-experience-proposed)
+defines the complete placement contract.
 
 This accepts a Pack-scoped extension to ADR 0008's later canvas/session
 design, not a change to its accepted M1b foundation. Preserve its one explicit

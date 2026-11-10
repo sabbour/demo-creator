@@ -305,6 +305,29 @@ App-owned approval surfaces, including those outside Pack Chat, follow the
 accepted [inline approval inventory](./scoped-permissions.md#intended-behavior-and-requirements);
 the inventory preserves distinct permissions, one-time decisions, and Send.
 
+**Approved action placements:** These placements are accepted; implementation
+and validation remain Planned.
+
+| Action | Placement |
+| --- | --- |
+| New Pack and Create Pack | Fixed host controls. Create starts the disclosed initial workflow. |
+| Add, remove, and open a reference | Fixed host controls. |
+| Browser navigation, takeover, return, and close | Fixed controls in the app-owned browser host. |
+| Capture, rights, and evidence review | A2UI in Pack Chat where supported, with fixed host controls as fallback. Existing evidence, capture, and permission gates still apply. |
+| Questions and refinement | Pack Chat and validated A2UI. An explicit answer or Send starts only the disclosed request. |
+| Send, Stop, and attachments | Reused fixed Chat controls. |
+| Select or remove a gallery target | Fixed gallery/list controls and a removable, revision-bound Chat context chip. |
+| Accept or reject a draft change | Inline Pack Chat card. This is separate from accepting a library version. |
+| Fixture, theme, and scale | Fixed gallery controls for local preview. |
+| Validate or retry | Contextual A2UI in Pack Chat; keep **Review findings** as a fixed candidate-header control. |
+| Accept a library version | Fixed candidate-header control, subject to existing validation and hash-bound acceptance. |
+| Save, discard, close, and delete | Fixed host controls. When a one-time confirmation is required, show it inline, never in a modal. Do not remember destructive consent or let a grant replace a fresh destructive decision. |
+
+The app host validates and authorizes every A2UI action. A2UI content alone
+cannot grant permission or approve a change; the host enforces the explicit
+author decision and required gates. Pack and Project remain separate
+conversations that reuse controls and each support Canvas and A2UI.
+
 1. **Start.** From the Pack library, choose **New Pack**. Enter a product
    name and a short description of the product surfaces. An optional example
    scenario helps discover useful controls; it does not limit the Pack to that
@@ -655,6 +678,7 @@ Minimum sequence:
 | The author can ask the real creator to build a selected Azure portal Pack. | Separately authorized native browser and real-model run, with author sign-in and selected private-site permissions. Inspect actual frame/DOM/style/icon/capture receipts, editable component/control behavior, strict saved package, validation findings, and local reopening without a Demo. Only current passing fidelity/rights checks plus hash-bound author acceptance can install the version. | Planned; no Azure capture or Pack produced by this specification update |
 | Create starts one visible agent workflow and produces a reusable draft without separate generation buttons. | Exercise two product briefs and two scenarios using controlled tools; verify real activity, required consent pauses, reusable controls, independent scenario fixtures, and no library acceptance before review. | Planned |
 | Normal-mode Pack refinements require inline acceptance without blocking draft iteration. | Create and preview an unaccepted draft automatically, then request and preview a refinement. Verify the saved current draft does not change until explicit inline acceptance, including with a remembered grant. Refine the unaccepted candidate again, then test stale owner/revision, late result, denial, and discard without overwriting the current draft. Confirm accepting a draft change does not accept or install a Pack library version. | Planned |
+| Pack actions appear in their approved surfaces. | Exercise each fixed control and contextual A2UI action in the placement table. Disable A2UI for capture, rights, and evidence and verify fixed host fallback retains the same authorization and evidence gates. Check the revision-bound target chip, inline draft decision, candidate-header findings and library acceptance, and separate Pack and Project conversations. Reject forged or stale A2UI actions. Verify destructive confirmations are inline, one-time, and never remembered. | Planned |
 | References and browser have clear, separate canvas paths. | Add a URL before and after creation; open it in the browser tab. Test tab switches, native viewport visibility, keyboard focus, takeover, resize, close, stale ownership and recovery. No URL alone counts as capture evidence. | Planned |
 | The gallery and Pack Chat support safe iteration. | Exercise live controls, a valid revision, a failed build, screenshot Redact and explicit Send, and a later chat change. Confirm the last valid candidate survives and no interaction grants evidence or rights. | Planned |
 | Failures and missing permissions preserve work. | Interrupt capture, model, build, preview and save; verify named recovery, no automatic consent replay, no unsafe preview fallback, and preserved drafts. | Planned |
@@ -695,11 +719,6 @@ reopenable outside the accepted library.
 7. Which authorized source-discovery provider and query disclosure can
    support automatic reference discovery without widening capture or Send
    permissions?
-8. Which Pack actions should keep fixed buttons, and which should use an A2UI
-   chat surface? Shared chat controls and the Canvas shell remain the
-   direction, with separate Pack and Project chat surfaces and a preference
-   for A2UI; removing every fixed button is not a decision.
-
 Related decisions:
 [ADR 0003](../architecture/decisions/0003-deterministic-gates-are-authoritative.md)
 and [ADR 0004](../architecture/decisions/0004-packs-built-from-live-product-captures.md).
