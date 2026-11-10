@@ -47,11 +47,12 @@ Scoped grants replace per-proposal Apply approval, not the specification's
 named technical checks. Exact-content Send remains a user action, without an extra
 page-preview/redaction confirmation.
 
-Replace manual `runtimeAcceptance` with actual platform/runtime checks. Apply
-the specification's named probe rules in the same policy: a warning alone is
-not a failure, while a genuine failed required runtime check blocks without a
-prompt. Keep the existing sandbox lifecycle indicator and offline Pack preview;
-this decision does not add a Pack preview runtime.
+Replace manual `runtimeAcceptance` with actual platform/runtime checks. The MXC
+runner applies the specification's named probe rules separately from the Rego
+grant decision: a warning alone is not a failure, while a genuine failed
+required runtime check blocks without a prompt. Keep the existing sandbox
+lifecycle indicator and offline Pack preview; this decision does not add a Pack
+preview runtime.
 
 The complete behavioral contract is in
 [Shared permissions](../../specs/scoped-permissions.md), including the current
