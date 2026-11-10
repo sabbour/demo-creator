@@ -24,6 +24,7 @@ class MockElement {
   open = false;
   textContent = "";
   value = "";
+  readOnly = false;
   parent: MockElement | null = null;
   onClick?: () => void;
 
@@ -105,6 +106,7 @@ function loadComponent(source: string, document: {
       button.textContent = label;
       button.id = String(options.id ?? "");
       button.disabled = Boolean(options.disabled);
+      button.setAttribute("data-appearance", String(options.appearance));
       button.onClick = options.onClick as () => void;
       return button;
     },
@@ -114,6 +116,7 @@ function loadComponent(source: string, document: {
       input.id = String(props.id ?? "");
       input.value = String(props.value ?? "");
       input.disabled = Boolean(props.disabled);
+      input.readOnly = Boolean(props.readOnly);
       if (typeof props["aria-describedby"] === "string") {
         input.setAttribute("aria-describedby", props["aria-describedby"]);
       }
@@ -173,7 +176,7 @@ function createDocument(): {
   return { document, elements };
 }
 
-test("video tools settings keeps setup actions visible and puts technical detail behind disclosure", async () => {
+test("video tools settings shows one status, two setup actions, and a help link without technical details", async () => {
   const source = await readFile(path.join(process.cwd(), "src", "renderer", "video-tools-settings.ts"), "utf8");
   const { document } = createDocument();
   const createSettings = loadComponent(source, document);
@@ -205,51 +208,30 @@ test("video tools settings keeps setup actions visible and puts technical detail
     })
   };
   const settings = createSettings(api) as { host: MockElement; refresh: () => Promise<void> };
-  assert.match(visibleText(settings.host), /Not checked\./);
+  assert.match(visibleText(settings.host), /Not set up\./);
   await settings.refresh();
   assert.equal(
     findElement(settings.host, (element) => element.id === "video-tools-status")?.textContent,
-    "Not set up — Choose FFmpeg and its adjacent FFprobe before local video extraction."
+    "Not set up."
   );
-  const setupDetails = findElement(settings.host, (element) => element.tagName === "details");
-  assert.ok(setupDetails);
-  assert.equal(setupDetails.open, false);
-  assert.equal(
-    setupDetails.children.find((child) => child.tagName === "summary")?.textContent,
-    "Setup, trust, and license details"
-  );
-  assert.match(visibleText(settings.host), /Choose ffmpeg\.exe on this PC/);
-  assert.doesNotMatch(visibleText(settings.host), /does not bundle, download, or install/);
-  assert.doesNotMatch(visibleText(settings.host), /publisher signature/);
-
-  const detailsText = allText(setupDetails);
-  for (const required of [
-    "does not bundle, download, or install",
-    "A hash is not a publisher signature",
-    "After you install Gyan.FFmpeg with WinGet",
-    "does not show progress",
-    "Some builds include GPL components",
-    "Ready means only the local decoder prerequisite is met"
-  ]) {
-    assert.ok(detailsText.includes(required), `Expected setup details to include: ${required}`);
-  }
+  assert.equal(findElement(settings.host, (element) => element.tagName === "details"), undefined);
+  assert.match(visibleText(settings.host), /Needs ffmpeg\.exe and ffprobe\.exe in the same folder\./);
+  assert.doesNotMatch(allText(settings.host), /SHA-256|GPL|WinGet|trust|license|Not checked/);
 
   const status = findElement(settings.host, (element) => element.id === "video-tools-status");
   assert.equal(status?.getAttribute("role"), "status");
   assert.equal(status?.getAttribute("aria-live"), "polite");
   const input = findElement(settings.host, (element) => element.id === "video-tools-path");
   assert.equal(input?.getAttribute("aria-describedby"), "video-tools-path-help");
-  for (const label of [
-    "Browse…", "Verify and save", "Detect existing", "Use automatic detection", "Check again",
-    "Clear selection", "Open download instructions"
-  ]) {
-    assert.ok(findElement(settings.host, (element) =>
-      element.tagName === "button" && element.textContent === label
-    ), `Expected the ${label} action to remain available.`);
-  }
+  assert.equal(input?.readOnly, true);
+  assert.deepEqual(settings.host.descendants().filter((element) => element.tagName === "button")
+    .map((element) => element.textContent), ["Browse…", "Find automatically"]);
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-browse")
+    ?.getAttribute("data-appearance"), "primary");
+  assert.ok(findElement(settings.host, (element) => element.tagName === "a" && element.textContent === "How to get FFmpeg"));
 });
 
-test("the download action keeps its guided-setup status and the video settings row uses Fluent VideoRegular", async () => {
+test("the help link opens the download guide and the video settings row uses Fluent VideoRegular", async () => {
   const componentSource = await readFile(path.join(process.cwd(), "src", "renderer", "video-tools-settings.ts"), "utf8");
   const rendererSource = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
   const fluentSource = await readFile(path.join(process.cwd(), "src", "renderer", "fluent.ts"), "utf8");
@@ -286,15 +268,16 @@ test("the download action keeps its guided-setup status and the video settings r
   };
   const settings = createSettings(api) as { host: MockElement };
   const guideButton = findElement(settings.host, (element) =>
-    element.tagName === "button" && element.textContent === "Open download instructions"
+    element.tagName === "a" && element.textContent === "How to get FFmpeg"
   );
-  assert.ok(guideButton?.onClick);
-  guideButton.onClick();
+  const guideClick = guideButton?.listeners.get("click");
+  assert.ok(guideClick);
+  guideClick({ preventDefault() {} });
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(guideCalls, 1);
   assert.equal(
     findElement(settings.host, (element) => element.id === "video-tools-status")?.textContent,
-    "Download setup — Instructions opened in your browser."
+    "Not set up."
   );
 
   assert.match(rendererSource, /id="settings-category-video-icon" class="nav-icon" aria-hidden="true"/);
@@ -318,7 +301,7 @@ test("the download action keeps its guided-setup status and the video settings r
   assert.match(markup, /aria-hidden="true"/);
 });
 
-test("automatic candidates require an explicit choice and Check again runs a fresh check", async () => {
+test("automatic candidates require an explicit choice and Find automatically runs again", async () => {
   const source = await readFile(path.join(process.cwd(), "src", "renderer", "video-tools-settings.ts"), "utf8");
   const { document } = createDocument();
   const createSettings = loadComponent(source, document);
@@ -381,19 +364,22 @@ test("automatic candidates require an explicit choice and Check again runs a fre
     button.onClick();
     await new Promise<void>((resolve) => setImmediate(resolve));
   };
-  await click("Use automatic detection");
+  await click("Find automatically");
   assert.equal(JSON.stringify(automaticChoices[0]), "{}");
   await click("Choose and verify");
   assert.equal(JSON.stringify(automaticChoices[1]), JSON.stringify({
     candidateId: candidate.candidateId, generation: 4
   }));
-  assert.match(allText(settings.host), /Selected FFmpeg: C:\\Local\\WinGet\\Packages\\ffmpeg\\bin\\ffmpeg\.exe/);
-  await click("Check again");
-  assert.equal(recheckCalls, 1);
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-path")?.value, candidate.configuredPath);
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-status")?.textContent, "Ready.");
+  await click("Find automatically");
+  assert.equal(automaticChoices.length, 3);
+  assert.equal(JSON.stringify(automaticChoices[2]), "{}");
+  assert.equal(recheckCalls, 0);
   assert.equal(statusCalls, 0);
 });
 
-test("Detect existing renders one manual choice and calls the manual selection API", async () => {
+test("Browse verifies and saves the selected file, cancellation keeps it, and Clear removes it", async () => {
   const source = await readFile(path.join(process.cwd(), "src", "renderer", "video-tools-settings.ts"), "utf8");
   const { document } = createDocument();
   const createSettings = loadComponent(source, document);
@@ -405,13 +391,13 @@ test("Detect existing renders one manual choice and calls the manual selection A
   };
   const discovery = { generation: 8, complete: true, candidates: [candidate], issues: [] };
   let selectedPaths: string[] = [];
-  let automaticCalls = 0;
+  let automaticCalls = 0, browseCalls = 0;
   const api = {
-    browseVideoTools: async () => null,
+    browseVideoTools: async () => ++browseCalls === 1 ? candidate.configuredPath : null,
     selectVideoTools: async (executable: string) => {
       selectedPaths.push(executable);
       return {
-        state: "ready", mode: "manual", configuredPath: executable, discoveredPath: executable,
+        state: executable ? "ready" : "not-set-up", mode: executable ? "manual" : null, configuredPath: executable || null, discoveredPath: executable || null,
         generation: 9, reason: "Pair verified.", files: [], candidates: [], issues: [], attemptPath: null
       };
     },
@@ -446,15 +432,54 @@ test("Detect existing renders one manual choice and calls the manual selection A
     button.onClick();
     await new Promise<void>((resolve) => setImmediate(resolve));
   };
-  await click("Detect existing");
-  const buttons = settings.host.descendants().filter((element) => element.tagName === "button");
-  assert.equal(buttons.filter((button) => button.textContent === "Use detected").length, 1);
-  assert.equal(buttons.filter((button) => button.textContent === "Choose and verify").length, 0);
-  assert.equal(buttons.filter((button) => button.textContent === "Replace selection and verify").length, 0);
-  assert.equal(settings.host.descendants().filter((element) =>
-    element.tagName === "p" && element.textContent === candidate.discoveredPath
-  ).length, 1);
-  await click("Use detected");
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-clear"), undefined);
+  await click("Browse…");
   assert.deepEqual(selectedPaths, [candidate.configuredPath]);
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-status")?.textContent, "Ready.");
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-path")?.value, candidate.configuredPath);
+  await click("Browse…");
+  assert.deepEqual(selectedPaths, [candidate.configuredPath]);
+  await click("Clear");
+  assert.deepEqual(selectedPaths, [candidate.configuredPath, ""]);
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-clear"), undefined);
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-path")?.value, "");
   assert.equal(automaticCalls, 0);
+});
+
+test("video setup keeps verification busy, reports failure simply, and does not render saved file details", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "video-tools-settings.ts"), "utf8");
+  const { document } = createDocument();
+  const createSettings = loadComponent(source, document);
+  let rejectVerification!: (reason: Error) => void;
+  const verification = new Promise<never>((_resolve, reject) => { rejectVerification = reject; });
+  let selectionCalls = 0;
+  const saved = {
+    state: "ready", mode: "manual", configuredPath: "C:\\Tools\\ffmpeg.exe",
+    discoveredPath: null, generation: 1, reason: "internal verification details",
+    files: [{ name: "ffmpeg.exe", version: "internal-build-version", sha256: "internal-hash", byteLength: 12345 }],
+    candidates: [], issues: [], attemptPath: null
+  };
+  const settings = createSettings({
+    getVideoToolsStatus: async () => saved,
+    browseVideoTools: async () => "C:\\Other\\ffmpeg.exe",
+    selectVideoTools: () => { selectionCalls++; return verification; }
+  }) as { host: MockElement; refresh: () => Promise<void> };
+  await settings.refresh();
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-status")?.textContent, "Ready.");
+  assert.doesNotMatch(allText(settings.host), /internal|12345|hash|license/i);
+  const browse = findElement(settings.host, (element) => element.id === "video-tools-browse");
+  assert.ok(browse?.onClick);
+  browse.onClick();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(settings.host.getAttribute("aria-busy"), "true");
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-status")?.textContent, "Checking…");
+  assert.ok(settings.host.descendants().filter((element) => element.tagName === "button").every((button) => button.disabled));
+  browse.onClick();
+  assert.equal(selectionCalls, 1);
+  rejectVerification(new Error("internal stack and provenance"));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(settings.host.getAttribute("aria-busy"), "false");
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-status")?.textContent,
+    "Could not verify video tools. Choose another file.");
+  assert.doesNotMatch(allText(settings.host), /internal|provenance/);
 });

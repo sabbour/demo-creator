@@ -34,7 +34,10 @@ import {
   type VoiceComposerPort,
   type VoiceComposerSnapshot
 } from "../src/renderer/voice-controller.js";
-import { formatVoiceSetupDisclosure } from "../src/renderer/voice-settings.js";
+import {
+  renderVoiceSetupLoadError,
+  renderVoiceSetupStatus
+} from "../src/renderer/voice-settings.js";
 import {
   BrowserVoiceCaptureProvider,
   encodePcm16,
@@ -975,7 +978,7 @@ test("renderer keeps Send blocked until cancellation cleanup completes", async (
   assert.equal(capture.cancelled, 1);
 });
 
-test("setup disclosure shows pinned sources and stays closed until every gate is proven", () => {
+test("voice setup stays closed until every gate is proven and Settings shows only its status", () => {
   const status = getLocalVoiceSetupStatus();
   assert.equal(status.ready, false);
   assert.equal(status.downloadEnabled, false);
@@ -991,12 +994,13 @@ test("setup disclosure shows pinned sources and stays closed until every gate is
   assert.match(status.policy.destination, /App-owned user-data/);
   assert.equal(status.openGates.length, 5);
 
-  const disclosure = formatVoiceSetupDisclosure(status);
-  assert.match(disclosure.engine, /declared license MIT/);
-  assert.match(disclosure.model, /multilingual/);
-  assert.match(disclosure.policy, /Detect the spoken language/);
-  assert.match(disclosure.policy, /2,147,483,648-byte committed-memory cap/);
-  assert.match(disclosure.disk, /Additional staging and installed disk requirements are not verified/);
+  const elements = { status: { textContent: "" } as HTMLElement };
+  renderVoiceSetupStatus(status, elements);
+  assert.equal(elements.status.textContent, "Not available yet.");
+  renderVoiceSetupStatus({ ...status, ready: true }, elements);
+  assert.equal(elements.status.textContent, "Ready.");
+  renderVoiceSetupLoadError(elements);
+  assert.equal(elements.status.textContent, "Voice input status could not be loaded.");
 
   status.licenseNotes.push("test-only mutation");
   assert.equal(getLocalVoiceSetupStatus().licenseNotes.includes("test-only mutation"), false);

@@ -746,6 +746,6 @@ test("long, short, and empty action fields stay authored and wrap at narrow widt
   assert.match(styles, /\.action-drop-after/);
   assert.match(styles, /@media \(hover: none\)[\s\S]*?\.edition-document \.action-row-control\.fui-Button/);
   assert.doesNotMatch(styles, /\.cue-card:hover[^}]*\.action-row-control/);
-  assert.match(styles, /@container edition \(inline-size < 460px\)[\s\S]*?\.action-fields\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.match(styles, /@container edition \(inline-size < 700px\)[\s\S]*?\.action-fields\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   assert.doesNotMatch(styles, /content:\s*"—"/);
 });

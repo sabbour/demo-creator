@@ -285,12 +285,12 @@ root.innerHTML = `
                   </div>
                   <div id="chat-settings-controls"></div>
                   <div class="copilot-usage-control">
-                    <button id="copilot-usage-button" class="button button-quiet" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="copilot-usage-popover">Copilot usage</button>
+                    <button id="copilot-usage-button" class="button button-quiet composer-text-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="copilot-usage-popover">Copilot usage</button>
                     <span id="copilot-usage-ring" class="copilot-usage-ring" role="img" aria-label="Copilot usage not checked" hidden></span>
                     <section id="copilot-usage-popover" class="copilot-usage-popover" role="dialog" aria-labelledby="copilot-usage-title" hidden>
                       <header class="copilot-usage-header">
                         <h2 id="copilot-usage-title">Copilot usage</h2>
-                        <button id="copilot-usage-close" class="button button-quiet" type="button">Close</button>
+                        <button id="copilot-usage-close" class="button button-quiet composer-text-trigger copilot-usage-close" type="button">Close</button>
                       </header>
                       <p id="copilot-usage-status" class="copilot-usage-status" role="status" aria-live="polite"></p>
                       <p id="copilot-usage-last-checked" class="copilot-usage-last-checked" hidden></p>
@@ -374,28 +374,11 @@ root.innerHTML = `
               </div>
               <button id="check-copilot-button" class="button button-quiet" type="button" hidden>Retry</button>
             </div>
-            <section id="settings-local-voice" class="settings-results" aria-label="Local voice input">
-              <h3 id="settings-local-voice-title" tabindex="-1">Local voice input</h3>
-              <p id="settings-local-voice-status" class="settings-status" role="status" aria-live="polite">
-                Local voice input is not ready. Downloads and execution are disabled.
-              </p>
-              <p id="settings-local-voice-engine"></p>
-              <p id="settings-local-voice-model"></p>
-              <p id="settings-local-voice-policy"></p>
-              <p id="settings-local-voice-destination"></p>
-              <p id="settings-local-voice-disk"></p>
-              <p id="settings-local-voice-verification"></p>
-              <details>
-                <summary>License and dependency notes</summary>
-                <ul id="settings-local-voice-licenses"></ul>
-              </details>
-              <details>
-                <summary>Checks still needed</summary>
-                <ul id="settings-local-voice-gates"></ul>
-              </details>
-              <button id="settings-local-voice-download" class="button button-quiet" type="button" disabled>
-                Download unavailable
-              </button>
+            <section id="settings-local-voice" class="settings-connection-row settings-copilot-card" aria-labelledby="settings-local-voice-title">
+              <div class="settings-connection-copy">
+                <h3 id="settings-local-voice-title" tabindex="-1">Voice input</h3>
+                <p id="settings-local-voice-status" class="settings-status" role="status" aria-live="polite">Not available yet.</p>
+              </div>
             </section>
           </section>
           <section id="settings-project-results" class="settings-results" aria-label="Project settings" hidden>
@@ -516,16 +499,7 @@ const settingsVideoCategory = mustGet<HTMLElement>("#settings-category-video");
 const settingsPermissionsCategory = mustGet<HTMLElement>("#settings-category-permissions");
 const localVoiceSettingsTitle = mustGet<HTMLElement>("#settings-local-voice-title");
 const voiceSettingsElements: VoiceSettingsElements = {
-  status: mustGet<HTMLElement>("#settings-local-voice-status"),
-  engine: mustGet<HTMLElement>("#settings-local-voice-engine"),
-  model: mustGet<HTMLElement>("#settings-local-voice-model"),
-  verification: mustGet<HTMLElement>("#settings-local-voice-verification"),
-  policy: mustGet<HTMLElement>("#settings-local-voice-policy"),
-  destination: mustGet<HTMLElement>("#settings-local-voice-destination"),
-  disk: mustGet<HTMLElement>("#settings-local-voice-disk"),
-  licenseNotes: mustGet<HTMLElement>("#settings-local-voice-licenses"),
-  openGates: mustGet<HTMLElement>("#settings-local-voice-gates"),
-  downloadButton: mustGet<HTMLButtonElement>("#settings-local-voice-download")
+  status: mustGet<HTMLElement>("#settings-local-voice-status")
 };
 const videoToolsPane = videoToolsSettings(window.demoCreator);
 settingsSearchNoResults.before(videoToolsPane.host);
@@ -7030,8 +7004,7 @@ function selectCopilotSettings(): void {
 
 async function refreshLocalVoiceSetupStatus(): Promise<VoiceSetupStatus | null> {
   const generation = ++voiceSetupStatusGeneration;
-  voiceSettingsElements.status.textContent = "Loading local voice setup details…";
-  voiceSettingsElements.downloadButton.disabled = true;
+  voiceSettingsElements.status.textContent = "Checking voice input…";
   try {
     const status = await window.demoCreator.getLocalVoiceSetupStatus();
     if (generation === voiceSetupStatusGeneration) {
@@ -9417,7 +9390,8 @@ function renderCue(edition: Edition, cue: Cue, index: number): HTMLElement {
   card.dataset.cueId = cue.id;
   const top = document.createElement("div");
   top.className = "cue-heading";
-  const title = textElement("h3", "", "cue-title");
+  const title = document.createElement("h3");
+  title.className = "cue-title";
   const selectCue = button(`Cue ${index + 1}`, () => selectCanvasItem(edition.id, cue.id), {
     className: "button cue-title-select",
     ariaLabel: `Select cue ${index + 1}`,
@@ -10139,7 +10113,10 @@ async function refreshCopilotUsage(refresh: boolean): Promise<void> {
   const requestGeneration = ++copilotUsageRequestGeneration;
   copilotUsageRefreshing = refresh;
   copilotUsageRefreshError = "";
-  if (refresh) renderCopilotUsage();
+  if (refresh) {
+    renderCopilotUsage();
+    repositionCopilotUsageIfOpen();
+  }
   try {
     const snapshot = await window.demoCreator.getCopilotUsage(refresh);
     if (requestGeneration !== copilotUsageRequestGeneration) return;
@@ -10158,6 +10135,7 @@ async function refreshCopilotUsage(refresh: boolean): Promise<void> {
     if (requestGeneration === copilotUsageRequestGeneration) {
       copilotUsageRefreshing = false;
       renderCopilotUsage();
+      repositionCopilotUsageIfOpen();
     }
   }
 }
@@ -10183,17 +10161,53 @@ function openCopilotUsage(): void {
   }
   copilotUsagePopover.hidden = false;
   copilotUsageButton.setAttribute("aria-expanded", "true");
-  copilotUsageCloseButton.focus();
   renderCopilotUsage();
+  positionCopilotUsagePopover();
+  copilotUsageCloseButton.focus();
   if (copilotUsage.checkedAt && Date.now() - Date.parse(copilotUsage.checkedAt) > 60_000) {
     void refreshCopilotUsage(true);
   }
+}
+
+function positionCopilotUsagePopover(): void {
+  const control = copilotUsagePopover.parentElement;
+  if (!control) return;
+
+  const panelBounds = chatPanel.getBoundingClientRect();
+  const buttonBounds = copilotUsageButton.getBoundingClientRect();
+  const controlBounds = control.getBoundingClientRect();
+  const gutter = Number.parseFloat(getComputedStyle(copilotUsagePopover).getPropertyValue("--size80")) || 8;
+  const leftEdge = Math.max(gutter, panelBounds.left + gutter);
+  const rightEdge = Math.min(window.innerWidth - gutter, panelBounds.right - gutter);
+  const topEdge = Math.max(gutter, panelBounds.top + gutter);
+  const bottomEdge = Math.min(window.innerHeight - gutter, panelBounds.bottom - gutter);
+  const maxPopoverHeight = Math.max(0, Math.min(560, window.innerHeight * 0.7, bottomEdge - topEdge));
+
+  copilotUsagePopover.style.maxWidth = `${Math.max(0, rightEdge - leftEdge)}px`;
+  copilotUsagePopover.style.maxHeight = `${maxPopoverHeight}px`;
+  const initialBounds = copilotUsagePopover.getBoundingClientRect();
+  const aboveSpace = Math.max(0, buttonBounds.top - gutter - topEdge);
+  const belowSpace = Math.max(0, bottomEdge - buttonBounds.bottom - gutter);
+  const opensAbove = initialBounds.height <= aboveSpace || aboveSpace >= belowSpace;
+
+  copilotUsagePopover.style.maxHeight = `${Math.min(maxPopoverHeight, opensAbove ? aboveSpace : belowSpace)}px`;
+  const popoverBounds = copilotUsagePopover.getBoundingClientRect();
+  const left = Math.max(leftEdge, Math.min(buttonBounds.right - popoverBounds.width, rightEdge - popoverBounds.width));
+  const top = opensAbove
+    ? Math.max(topEdge, buttonBounds.top - gutter - popoverBounds.height)
+    : Math.min(bottomEdge - popoverBounds.height, buttonBounds.bottom + gutter);
+  copilotUsagePopover.style.left = `${left - controlBounds.left}px`;
+  copilotUsagePopover.style.top = `${top - controlBounds.top}px`;
 }
 
 function closeCopilotUsage(): void {
   copilotUsagePopover.hidden = true;
   copilotUsageButton.setAttribute("aria-expanded", "false");
   copilotUsageButton.focus();
+}
+
+function repositionCopilotUsageIfOpen(): void {
+  if (!copilotUsagePopover.hidden) positionCopilotUsagePopover();
 }
 
 function handleCopilotUsageKeydown(event: KeyboardEvent): void {
@@ -10228,6 +10242,9 @@ copilotUsageRefreshButton.addEventListener("click", () => {
   void refreshCopilotUsage(true);
 });
 copilotUsagePopover.addEventListener("keydown", handleCopilotUsageKeydown);
+const copilotUsagePositionObserver = new ResizeObserver(repositionCopilotUsageIfOpen);
+copilotUsagePositionObserver.observe(chatPanel);
+window.addEventListener("resize", repositionCopilotUsageIfOpen);
 mustGet<HTMLButtonElement>("#chat-connection-status").addEventListener("click", () => {
   openSettings();
 });

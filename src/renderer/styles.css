@@ -1783,8 +1783,10 @@ summary:focus-visible {
 .copilot-usage-popover {
   position: absolute;
   z-index: 30;
-  right: 0;
-  bottom: calc(100% + var(--size80));
+  top: 0;
+  right: auto;
+  bottom: auto;
+  left: 0;
   width: min(360px, calc(100vw - var(--size240)));
   max-height: min(70vh, 560px);
   overflow: auto;
@@ -1809,8 +1811,17 @@ summary:focus-visible {
 }
 
 .copilot-usage-header h2 {
+  min-width: 0;
   margin: 0;
   font-size: var(--fontSizeBody);
+}
+
+.copilot-usage-header .copilot-usage-close {
+  flex: 0 0 auto;
+}
+
+.copilot-usage-popover #copilot-usage-refresh {
+  margin-top: var(--size120);
 }
 
 .copilot-usage-status,
@@ -1848,11 +1859,14 @@ summary:focus-visible {
   gap: var(--size20);
 }
 
-.composer-settings-controls .composer-text-trigger {
+.composer-settings-controls .composer-text-trigger,
+.chat-composer-toolbar .composer-text-trigger,
+.copilot-usage-header .composer-text-trigger {
   min-width: 0;
   min-height: var(--size280);
   padding: var(--size40) var(--size60);
   border: 0;
+  background: transparent;
   color: var(--colorNeutralForeground2);
   font-size: var(--fontSizeCaption);
   line-height: var(--lineHeightCaption);
@@ -1861,8 +1875,10 @@ summary:focus-visible {
 
 #chat-model-trigger {
   display: block;
+  min-width: 0;
+  flex: 1 1 0;
   overflow: hidden;
-  text-overflow: clip;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -3101,6 +3117,8 @@ svg.empty-state-icon {
 
 .edition-document {
   max-width: 760px;
+  width: 100%;
+  min-width: 0;
   container-type: inline-size;
   container-name: edition;
 }
@@ -3159,9 +3177,11 @@ svg.empty-state-icon {
 }
 
 .edition-document .cue-card {
-  padding: var(--size160) 0 var(--size240);
-  border: 0;
-  border-radius: 0;
+  min-width: 0;
+  padding: var(--size160);
+  border: 1px solid var(--line);
+  border-radius: var(--borderRadiusLarge);
+  background: var(--surface);
 }
 
 .edition-references {
@@ -3340,6 +3360,7 @@ svg.empty-state-icon {
   field-sizing: content;
   min-height: 44px;
   max-height: 360px;
+  max-width: 100%;
   line-height: 1.6;
 }
 
@@ -3425,22 +3446,23 @@ svg.empty-state-icon {
   position: relative;
 }
 
-.edition-document .cue-card {
-  padding: var(--size80) 0;
-}
-
 .edition-document .cue-heading {
-  margin-bottom: var(--size40);
+  margin-bottom: var(--size80);
 }
 
-.edition-document .cue-title.fui-Text {
+.edition-document .cue-title {
+  flex: 1;
   margin: 0;
   font-size: var(--fontSizeBase400);
   line-height: var(--lineHeightBase400);
   font-weight: var(--fontWeightSemibold);
+  text-align: left;
 }
 
 .edition-document .cue-title-select.fui-Button {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
   min-width: 0;
   padding: 0;
   border: 0;
@@ -3477,13 +3499,18 @@ svg.empty-state-icon {
   pointer-events: auto;
 }
 
+.edition-document .cue-card-selected {
+  border-color: var(--colorBrandBackground);
+  background: var(--colorBrandBackground2);
+}
+
 .edition-document .action-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) max-content;
   align-items: start;
   gap: var(--size80);
-  padding: var(--size40) 0;
-  border: 0;
+  padding: var(--size80) 0;
+  border-top: 1px solid var(--colorNeutralBackground2Hover);
 }
 
 .edition-document .action-row-controls {
@@ -3530,7 +3557,7 @@ svg.empty-state-icon {
 }
 
 .edition-document .action-fields {
-  grid-template-columns: minmax(100px, 0.65fr) minmax(0, 1fr) minmax(0, 1.8fr);
+  grid-template-columns: minmax(112px, 0.7fr) minmax(150px, 0.9fr) minmax(220px, 1.6fr);
   align-items: start;
   gap: var(--size80);
 }
@@ -3572,7 +3599,14 @@ svg.empty-state-icon {
 }
 
 .edition-document .action-fields textarea {
+  max-width: 100%;
   overflow-wrap: anywhere;
+}
+
+.edition-document .cue-list > .document-insertion-line,
+.edition-document .edition-story-section > .section-actions .document-insertion-line {
+  width: auto;
+  margin-inline: var(--size160);
 }
 
 .edition-document .action-insertion-line {
@@ -3663,6 +3697,9 @@ svg.empty-state-icon {
     text-align: left;
   }
 
+}
+
+@container edition (inline-size < 700px) {
   .edition-document .action-row {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -4086,6 +4123,21 @@ svg.empty-state-icon {
   border: 1px solid var(--colorNeutralStroke2);
   border-radius: var(--borderRadiusLarge);
   background: var(--colorNeutralBackground1);
+}
+
+.video-tools-help {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--size80);
+}
+
+#video-tools-settings > div {
+  min-width: 0;
+}
+
+#settings-local-voice {
+  margin-top: var(--size160);
 }
 
 .settings-copilot-mark {

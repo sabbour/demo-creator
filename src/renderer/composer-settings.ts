@@ -29,7 +29,8 @@ export function ComposerSettings({ state }: { state: ComposerSettingsState }): R
   const effortLabel = effort.charAt(0).toUpperCase() + effort.slice(1);
   const trigger = (id: string, label: string) => h(MenuTrigger, { disableButtonEnhancement: true },
     h(Button, { id, appearance: "transparent", size: "small", className: "composer-text-trigger",
-      disabled: state.disabled, "aria-label": id === "chat-mode-trigger" ? "Choose mode" : "Model settings" },
+      disabled: state.disabled, title: id === "chat-model-trigger" ? label : undefined,
+      "aria-label": id === "chat-mode-trigger" ? "Choose mode" : "Model settings" },
       h("span", { className: "composer-trigger-label" }, label)));
   const mode = menu({ positioning: { position: "above", align: "start" } },
     trigger("chat-mode-trigger", "Interactive"),

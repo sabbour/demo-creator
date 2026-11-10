@@ -14,13 +14,23 @@ type MockElement = {
   attributes: Map<string, string>;
   styleValues: Map<string, string>;
   focusCount: number;
+  parentElement: { getBoundingClientRect(): LayoutBounds } | null;
+  getBoundingClientRect(): LayoutBounds;
   classList: { toggle(name: string, force: boolean): void };
-  style: { setProperty(name: string, value: string): void };
+  style: {
+    left: string;
+    top: string;
+    maxWidth: string;
+    maxHeight: string;
+    setProperty(name: string, value: string): void;
+  };
   append(...items: MockElement[]): void;
   replaceChildren(...items: MockElement[]): void;
   setAttribute(name: string, value: string): void;
   focus(): void;
 };
+
+type LayoutBounds = { left: number; right: number; top: number; bottom: number; width: number; height: number };
 
 type TestContext = Record<string, unknown> & {
   copilotUsagePopover: MockElement;
@@ -40,8 +50,14 @@ function mockElement(textContent = ""): MockElement {
     attributes: new Map(),
     styleValues: new Map(),
     focusCount: 0,
+    parentElement: null,
+    getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 }),
     classList: { toggle() {} },
     style: {
+      left: "",
+      top: "",
+      maxWidth: "",
+      maxHeight: "",
       setProperty(name, value) {
         element.styleValues.set(name, value);
       }
@@ -235,12 +251,14 @@ test("usage popover returns focus and refreshes stale data on open", async () =>
   const closeButton = mockElement();
   const usage = { checkedAt: new Date(Date.now() - 61_000).toISOString() };
   let refreshes = 0;
+  let positions = 0;
   const context = {
     copilotUsagePopover: popover,
     copilotUsageButton: button,
     copilotUsageCloseButton: closeButton,
     copilotUsage: usage,
     renderCopilotUsage() {},
+    positionCopilotUsagePopover: () => { positions += 1; },
     refreshCopilotUsage: async (refresh: boolean) => {
       assert.equal(refresh, true);
       refreshes += 1;
@@ -256,6 +274,7 @@ test("usage popover returns focus and refreshes stale data on open", async () =>
   assert.equal(popover.hidden, false);
   assert.equal(button.attributes.get("aria-expanded"), "true");
   assert.equal(closeButton.focusCount, 1);
+  assert.equal(positions, 1);
   assert.equal(refreshes, 1);
 
   let prevented = false;
@@ -271,6 +290,45 @@ test("usage popover returns focus and refreshes stale data on open", async () =>
   assert.equal(refreshes, 1, "recent data must not trigger an automatic refresh");
   close();
   assert.equal(popover.hidden, true);
+});
+
+test("usage popover clamps to the chat panel and opens below when there is more room", async () => {
+  const source = await readRendererSource();
+  const panelBounds = { left: 20, right: 320, top: 20, bottom: 400, width: 300, height: 380 };
+  const controlBounds = { left: 260, right: 300, top: 30, bottom: 58, width: 40, height: 28 };
+  let buttonBounds = { left: 260, right: 300, top: 30, bottom: 58, width: 40, height: 28 };
+  const panel = mockElement();
+  panel.getBoundingClientRect = () => panelBounds;
+  const button = mockElement();
+  button.getBoundingClientRect = () => buttonBounds;
+  const popover = mockElement();
+  popover.parentElement = { getBoundingClientRect: () => controlBounds };
+  popover.getBoundingClientRect = () => ({
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 0,
+    width: Math.min(360, Number.parseFloat(popover.style.maxWidth) || 360),
+    height: Math.min(240, Number.parseFloat(popover.style.maxHeight) || 240)
+  });
+  const context = {
+    copilotUsagePopover: popover,
+    copilotUsageButton: button,
+    chatPanel: panel,
+    window: { innerWidth: 1000, innerHeight: 800 },
+    getComputedStyle: () => ({ getPropertyValue: () => "8px" })
+  } as unknown as TestContext;
+  const position = loadFunction(source, "positionCopilotUsagePopover", context);
+
+  position();
+
+  assert.equal(popover.style.maxWidth, "284px");
+  assert.equal(controlBounds.left + Number.parseFloat(popover.style.left), 28);
+  assert.equal(controlBounds.top + Number.parseFloat(popover.style.top), 66);
+
+  buttonBounds = { left: 260, right: 300, top: 340, bottom: 368, width: 40, height: 28 };
+  position();
+  assert.equal(controlBounds.top + Number.parseFloat(popover.style.top), 92);
 });
 
 test("usage refresh shows checking and ignores old responses, failures, and account epochs", async () => {
@@ -314,6 +372,7 @@ test("usage refresh shows checking and ignores old responses, failures, and acco
     copilotUsageLastChecked: mockElement(),
     copilotUsageRefreshButton: refreshButton,
     copilotUsageBuckets: buckets,
+    repositionCopilotUsageIfOpen() {},
     window: {
       demoCreator: {
         getCopilotUsage: () => requests.shift() ?? Promise.resolve({
