@@ -1,4 +1,4 @@
-# ADR 0018: Author Packs in the shared chat and canvas workspace
+# ADR 0018: Author Packs with shared chat controls and canvases
 
 **Status:** Accepted on 2026-11-10.
 
@@ -23,17 +23,22 @@ isolation remain separate boundaries.
 
 | Option | Benefits | Costs and limits |
 | --- | --- | --- |
-| Keep the separate Pack form and buttons | No new workspace integration | The author must coordinate steps and cannot follow agent work in the shared chat |
-| Add Pack ownership to shared chat and canvas | One familiar workflow; activity, browser and gallery have clear places | Requires scoped SDK sessions, validated canvas actions, lifecycle tests, and an isolated gallery |
+| Keep the separate Pack form and buttons | No new workspace integration | The author must coordinate steps and cannot follow agent work in Pack Chat |
+| Add Pack ownership to the shared chat controls and canvas shell | One familiar workflow; activity, browser and gallery have clear places | Requires scoped SDK sessions, validated canvas actions, lifecycle tests, and an isolated gallery |
 | Let generated Pack code control app chat or browser | Fewer boundaries to implement | Untrusted code could gain host authority; reject this option |
 
 ## Decision
 
-Use a Pack-owned workspace using the same app chat, canvas shell, and
-Fluent interaction vocabulary as project authoring. Main owns the Pack
+Use a Pack-owned workspace with its own chat surface and conversation. Pack
+and Project reuse chat components and controls, including the composer,
+messages, inline approvals, A2UI rendering, and Canvas actions, along with the
+canvas shell and Fluent interaction vocabulary. Each has separate session
+ownership, history, prompt, and tools; neither implicitly supplies its
+conversation or context to the other. Both can drive their authorized
+Canvases and render A2UI. Main owns the Pack
 identity, candidate revisions, task lifecycle, permissions, and persistence.
 A Pack creation run starts from the author's explicit Create action and uses
-a Pack-specific system prompt and bounded tools. The shared chat shows
+a Pack-specific system prompt and bounded tools. Pack Chat shows
 actual events from that run, not invented progress.
 
 Register Pack gallery, references, and browser canvas types through the
@@ -52,8 +57,9 @@ The accepted CHAT-57 question surface may start a disclosed model request
 only when the author explicitly activates a host-bound answer control.
 Do not relabel existing native cards as A2UI.
 
-The shared Chat and Canvas workspace remains the direction, with a preference
-for A2UI chat surfaces. Which Pack actions should keep fixed buttons and which
+The shared chat controls and Canvas shell remain the direction, with separate
+Pack and Project chat surfaces and a preference for A2UI. Which Pack actions
+should keep fixed buttons and which
 should use A2UI remains an open question; this decision does not remove every
 fixed button.
 

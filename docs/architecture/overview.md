@@ -412,7 +412,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0015](./decisions/0015-windows-video-tool-path-boundary.md) | Validate local video-tool paths and the fixed WinGet alias with an independent Windows-only Node-API helper | Proposed; native implementation, package checks and acceptance remain Planned |
 | [ADR 0016](./decisions/0016-local-portable-permission-policy.md) | Evaluate scoped permissions locally with portable OPA/Rego policy | Accepted, including inline approval and the Pack-preview-specific gate; implementation evidence is tracked in the shared-permissions specification |
 | [ADR 0017](./decisions/0017-isolated-pack-preview-helper.md) | Show an isolated interactive Pack gallery | Accepted; implementation and packaged native acceptance remain Planned |
-| [ADR 0018](./decisions/0018-pack-authoring-in-shared-workspace.md) | Author Packs in the shared chat and canvas workspace | Accepted; implementation and validation remain Planned |
+| [ADR 0018](./decisions/0018-pack-authoring-in-shared-workspace.md) | Author Packs with shared chat controls and canvases | Accepted; implementation and validation remain Planned |
 
 ## 10. Quality Requirements
 

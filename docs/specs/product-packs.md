@@ -293,6 +293,11 @@ Pack tied to one demo. The Pack author works in the same desktop workspace
 and visual language as project authoring. This accepted interaction is not
 evidence that the baseline implements it. See
 [ADR 0018](../architecture/decisions/0018-pack-authoring-in-shared-workspace.md).
+Pack and Project each have their own chat surface and conversation, with
+separate session ownership, history, prompt, and tools. They reuse chat
+components and controls: the composer, messages, inline approvals, A2UI
+rendering, and Canvas actions. Both can drive their authorized Canvases and
+render A2UI; neither implicitly sends the other's conversation or context.
 Pack Chat uses the same honest question and no-change presentation as Project
 Chat under [CHAT-57](./chat-and-agent-ui.md#three-panel-workspace-and-canvases).
 It does not present an unchanged Pack as a completed candidate.
@@ -321,8 +326,8 @@ the inventory preserves distinct permissions, one-time decisions, and Send.
    needed and explains how to continue. Create itself authorizes the disclosed
    initial request; no additional model-Send approval is required. It does
    not authorize later undisclosed Sends, accept a Pack, or install a Pack.
-3. **Follow.** Open the Pack gallery canvas as the main work area and the
-   same app chat alongside it. Show real, labelled activity as the agent
+3. **Follow.** Open the Pack gallery canvas as the main work area and Pack
+   Chat alongside it. Show real, labelled activity as the agent
    researches permitted references, plans components, generates a candidate,
    builds, and validates. Use a compact activity list in chat with the current
    step, actual completed steps, and **Stop**. Name a paused step **Needs
@@ -339,7 +344,7 @@ the inventory preserves distinct permissions, one-time decisions, and Send.
 4. **Inspect and refine.** The gallery groups reusable components and their
    declared controls. Authors can try local fixture states, switch supported
    themes and scale, and see the control result. These interactions do not
-   call the real product or change an accepted version. The shared chat
+   call the real product or change an accepted version. The Pack Chat
    composer lets the author request changes after generation; it preserves
    the app's attachment, keyboard, accessibility, disclosure and explicit
    Send behavior. An unaccepted Pack draft does not block a refinement Send;
@@ -450,7 +455,7 @@ ownership and handoff rules. Do not change those rules or infer the cause of
 the reported blank view. The browser and gallery are different surfaces with
 different network policies.
 
-At normal desktop widths, place the canvas and shared chat side by side. At
+At normal desktop widths, place the canvas and Pack Chat side by side. At
 narrow widths use the existing responsive canvas/chat arrangement, keeping
 the selected tab, current task, and unsent chat text. Use existing Fluent
 controls, visible keyboard focus, accessible names and live status messages.
@@ -651,7 +656,7 @@ Minimum sequence:
 | Create starts one visible agent workflow and produces a reusable draft without separate generation buttons. | Exercise two product briefs and two scenarios using controlled tools; verify real activity, required consent pauses, reusable controls, independent scenario fixtures, and no library acceptance before review. | Planned |
 | Normal-mode Pack refinements require inline acceptance without blocking draft iteration. | Create and preview an unaccepted draft automatically, then request and preview a refinement. Verify the saved current draft does not change until explicit inline acceptance, including with a remembered grant. Refine the unaccepted candidate again, then test stale owner/revision, late result, denial, and discard without overwriting the current draft. Confirm accepting a draft change does not accept or install a Pack library version. | Planned |
 | References and browser have clear, separate canvas paths. | Add a URL before and after creation; open it in the browser tab. Test tab switches, native viewport visibility, keyboard focus, takeover, resize, close, stale ownership and recovery. No URL alone counts as capture evidence. | Planned |
-| The gallery and shared chat support safe iteration. | Exercise live controls, a valid revision, a failed build, screenshot Redact and explicit Send, and a later chat change. Confirm the last valid candidate survives and no interaction grants evidence or rights. | Planned |
+| The gallery and Pack Chat support safe iteration. | Exercise live controls, a valid revision, a failed build, screenshot Redact and explicit Send, and a later chat change. Confirm the last valid candidate survives and no interaction grants evidence or rights. | Planned |
 | Failures and missing permissions preserve work. | Interrupt capture, model, build, preview and save; verify named recovery, no automatic consent replay, no unsafe preview fallback, and preserved drafts. | Planned |
 | The workspace makes task and candidate state clear. | Test save failure before creation, a review pause, a stopped run, and a failed newer build. Verify the author sees the correct next action, real activity only, the displayed preview revision, and the reason acceptance is blocked. | Planned |
 | Pack authoring is usable with a keyboard and at narrow widths. | Test canvas tabs, browser takeover, focus return, Stop, unsent chat, and gallery controls at 720 CSS pixels and 200% zoom. Confirm status updates do not steal focus or create a trap. | Planned |
@@ -691,8 +696,9 @@ reopenable outside the accepted library.
    support automatic reference discovery without widening capture or Send
    permissions?
 8. Which Pack actions should keep fixed buttons, and which should use an A2UI
-   chat surface? The shared Chat and Canvas workspace remains the direction,
-   with a preference for A2UI; removing every fixed button is not a decision.
+   chat surface? Shared chat controls and the Canvas shell remain the
+   direction, with separate Pack and Project chat surfaces and a preference
+   for A2UI; removing every fixed button is not a decision.
 
 Related decisions:
 [ADR 0003](../architecture/decisions/0003-deterministic-gates-are-authoritative.md)

@@ -18,8 +18,8 @@ account-only addition; secondary session statistics are not delivered by this
 proposal. Its acceptance criteria remain Planned.
 
 **Status of CHAT-57:** Accepted on 2026-11-10. Honest question and no-change
-results use the shared Chat experience. Implementation and validation remain
-Planned.
+results use the same presentation in the separate Pack and Project chat
+surfaces. Implementation and validation remain Planned.
 
 **Status of the CHAT-37 / PERM-9 approval amendment:** Accepted on 2026-11-10. Normal-mode
 changes require explicit per-change acceptance in an inline approval surface,
@@ -706,8 +706,12 @@ cannot route project creation through these edition-only contracts.
   story candidate remains reviewable if its optional A2UI surface fails
   validation.
 
-**Pack authoring extension — Accepted.** The Pack workspace uses this same
-chat, composer, and validated A2UI host, not a separate text box. A Pack
+**Pack authoring extension — Accepted.** Pack and Project each have their own
+chat surface and conversation, with separate session ownership, history,
+prompt, and tools. They reuse chat components and controls, including the
+composer, messages, inline approvals, A2UI rendering, and Canvas actions.
+Both can drive their authorized Canvases and render A2UI; neither implicitly
+sends the other's conversation or context. A Pack
 creation response may propose an A2UI surface that summarizes findings and
 offers **Open gallery**, **Open references**, or **Open browser**. These are
 host-owned navigation actions only: main resolves the current Pack and
@@ -3028,7 +3032,7 @@ authorized implementation/validation task; none occurs during this design.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | The task-default model is clear and controllable before Send or Create. | With injected inventories, exercise both tiers, pending and unavailable resolution, manual override and return to task default, stale task context, and an account change. Check the displayed model matches the request, the draft survives, and no second approval or hidden model request occurs. | Planned |
-| Pack chat, A2UI and canvases share the app workspace without sharing authority. | Fake SDK and protocol tests open the three Pack tabs from validated actions; reject foreign, stale and forged bindings, unavailable SDK, unauthorized Send or acceptance through A2UI, and all answer actions without explicit author activation. Confirm untrusted gallery code cannot invoke SDK canvas or host actions. | Planned |
+| Pack and Project use separate chat surfaces with shared controls and scoped Canvas authority. | Verify distinct conversations, session ownership, histories, prompts, and tools, without implicit cross-context transfer. Exercise the shared composer, messages, inline approvals, A2UI renderer, and Canvas actions in both surfaces. Fake SDK and protocol tests open the three Pack tabs from validated actions; reject foreign, stale and forged bindings, unavailable SDK, unauthorized Send or acceptance through A2UI, and all answer actions without explicit author activation. Confirm untrusted gallery code cannot invoke SDK canvas or host actions. | Planned |
 | Copilot checks automatically without a manual-first row (CHAT-36/44 readiness amendment). | With a deferred fake SDK, exercise startup and Copilot Settings entry together. Assert one owned check, a visible labelled Fluent spinner and polite status while pending, no manual-first Check button, and Ready only after authentication, model validation, and identity recheck. Reopen, search, select, and render Settings repeatedly; assert no extra settled checks or automatic failure retry. Explicit Retry starts one new attempt. | Planned |
 | The connection card uses only reported account evidence (CHAT-36/44 readiness amendment). | Supply host/login together, independently absent, empty, malformed, and containing markup or credential-bearing URLs. Assert safe text, no invented host or account, and valid readiness despite missing optional identity. Reject signed-out and non-user auth before model listing. Assert distinct no-model, runtime-unavailable, failure, and timeout states; no success badge for authentication alone and no avatar, display name, plan, credits, percentage, or reset fields. | Planned |
 | Readiness remains bound to its observed authentication and client (CHAT-36/44 readiness amendment). | Change stored-user authentication or reported host/login between auth and model completion, lose an optional known identity, reset the client, sign out, and supersede the attempt. Assert a final stored-user/identity recheck or equivalent proven generation, rejection of mismatched results, removal of current-safe old identity, and no relabelling of the old client's model cache. Resolve or reject old work afterward; it cannot change the replacement snapshot. | Planned |
