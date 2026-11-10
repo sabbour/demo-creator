@@ -4812,7 +4812,8 @@ function renderEditionChanges(edition: Edition): void {
   }, { placeholder: "Filter changes" });
   filter.id = "changes-filter";
   filter.setAttribute("aria-label", "Filter changes");
-  section.append(labelFor("Filter changes", filter));
+  const filterField = labelFor("Filter changes", filter);
+  section.append(filterField);
   const visibleCount = textElement("p", "", "changes-visible-count");
   visibleCount.setAttribute("role", "status");
   visibleCount.setAttribute("aria-live", "polite");
@@ -4893,7 +4894,7 @@ function renderEditionChanges(edition: Edition): void {
       });
     next.id = "edition-chat-diff-next";
     navigation.append(previous, position, next);
-    section.insertBefore(navigation, filter.parentElement ?? groups);
+    section.insertBefore(navigation, filterField);
   }
 
   function renderChangeGroups(): void {
