@@ -1880,6 +1880,143 @@ test("SDK failures write safe diagnostics and report logging failures", async ()
   }
 });
 
+test("stopping a Pack request aborts and disconnects its SDK owner even when abort fails", async (t) => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const copilot = new CopilotService(directory.path, () => fake);
+  const sendStarted = deferred();
+  const oldSend = deferred();
+  const finished = deferred();
+  const logged = deferred();
+  const logs: unknown[][] = [];
+  const sensitive = "private prompt token https://private.example/secret";
+  fake.sendGate = oldSend.promise;
+  fake.sendStarted = () => sendStarted.resolve();
+  fake.abortAction = async () => { throw new Error(sensitive); };
+  t.mock.method(console, "error", (...args: unknown[]) => { logs.push(args); logged.resolve(); });
+  try {
+    await copilot.check();
+    const snapshot = makeWorkspace();
+    const pack = new PackCreatorService(snapshot, {
+      model: {
+        isModelAvailable: () => true,
+        generatePackCandidate: async (...args) => {
+          try { return await copilot.generatePackCandidate(...args); }
+          finally { finished.resolve(); }
+        }
+      },
+      evidenceReader: { read: async () => ({
+        bytes: evidenceBytes(), mimeType: "text/plain", licenseBytes: new TextEncoder().encode("Fixture license.")
+      }) },
+      store: { saveDraft: async () => {}, saveBrief: async () => {} }
+    });
+    const snapshots: unknown[] = [];
+    pack.onSnapshot((next) => snapshots.push(next));
+    const id = pack.start({ binding: makeBinding(snapshot), review: makeReview(snapshot) });
+    await sendStarted.promise;
+    assert.equal(pack.cancel(id), true);
+    await finished.promise;
+    await logged.promise;
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0]?.[0], "Copilot cancellation failed:");
+    assert.deepEqual(Object.keys(logs[0]?.[1] as object), ["requestId"]);
+    assert.match((logs[0]?.[1] as { requestId: string }).requestId,
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.equal(logs[0]?.length, 2);
+    assert.match(JSON.stringify(snapshots), /"status":"cancelled"/);
+    assert.doesNotMatch(JSON.stringify(snapshots), /private prompt|token|private\.example|secret/);
+    assert.equal(fake.abortCount, 1);
+    assert.equal(fake.disconnectCount, 1);
+    assert.equal(pack.currentSnapshot().request?.status, "cancelled");
+
+    const nextStarted = deferred();
+    const nextSend = deferred();
+    fake.abortAction = undefined;
+    fake.sendGate = nextSend.promise;
+    fake.sendStarted = () => nextStarted.resolve();
+    const next = copilot.generate("A different project", "model-live");
+    await nextStarted.promise;
+    oldSend.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(fake.abortCount, 1);
+    assert.equal(pack.currentSnapshot().candidate, null);
+    assert.equal(pack.currentSnapshot().request?.status, "cancelled");
+    nextSend.resolve();
+    assert.deepEqual(await next, story);
+  } finally {
+    oldSend.resolve();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack cancellation before or during session creation never sends and cleans up a late owner", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const copilot = new CopilotService(directory.path, () => fake);
+  const started = deferred();
+  const gate = deferred();
+  const disconnected = deferred();
+  const createSession = fake.createSession.bind(fake);
+  fake.createSession = async (config) => {
+    const session = await createSession(config);
+    const disconnect = session.disconnect.bind(session);
+    session.disconnect = async () => { await disconnect(); disconnected.resolve(); };
+    started.resolve();
+    await gate.promise;
+    return session;
+  };
+  try {
+    await copilot.check();
+    const alreadyStopped = new AbortController();
+    alreadyStopped.abort();
+    await assert.rejects(copilot.generatePackCandidate("brief", "model-live", [], alreadyStopped.signal), /stopped/);
+    assert.equal(fake.createdSessions, 0);
+
+    const controller = new AbortController();
+    const pending = copilot.generatePackCandidate("brief", "model-live", [], controller.signal);
+    await started.promise;
+    controller.abort();
+    await assert.rejects(pending, /stopped/);
+    assert.equal(fake.sendCount, 0);
+    gate.resolve();
+    await disconnected.promise;
+    assert.equal(fake.disconnectCount, 1);
+    assert.equal(fake.sendCount, 0);
+  } finally {
+    gate.resolve();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("a retired Pack signal cannot stop a later Project request", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const copilot = new CopilotService(directory.path, () => fake);
+  const controller = new AbortController();
+  const nextStarted = deferred();
+  const nextSend = deferred();
+  try {
+    await copilot.check();
+    await assert.rejects(copilot.generatePackCandidate("brief", "model-live", [], controller.signal));
+    assert.equal(fake.disconnectCount, 1);
+    fake.sendGate = nextSend.promise;
+    fake.sendStarted = () => nextStarted.resolve();
+    const next = copilot.generate("A different project", "model-live");
+    await nextStarted.promise;
+    controller.abort();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(fake.abortCount, 0);
+    nextSend.resolve();
+    assert.deepEqual(await next, story);
+  } finally {
+    nextSend.resolve();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
 test("Pack request reports a real diagnostic write failure without exposing SDK text", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();

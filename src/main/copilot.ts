@@ -1384,6 +1384,7 @@ export class CopilotService {
           (this.readinessPromise || !this.readyModels.has(modelId)))) {
       throw new Error("Check Copilot and select a currently available model before you request a draft.");
     }
+    if (signal?.aborted) throw new Error("The Copilot request was stopped.");
     if (this.requestInFlight) throw new Error("Wait for the current Copilot request to finish.");
     this.requestInFlight = true;
     this.abortRequested = false;
@@ -1402,6 +1403,13 @@ export class CopilotService {
     const logging = { pending: false };
     let canvasRegistration: EditionCanvasRegistration | undefined;
     let retainedCanvasOwner = false;
+    const abort = () => {
+      this.abortRequested = true;
+      this.rejectActiveRequest?.();
+      void Promise.resolve().then(() => session?.abort?.()).catch(() =>
+        console.error("Copilot cancellation failed:", { requestId: runId })
+      );
+    };
     try {
       const interrupted = new Promise<never>((_resolve, reject) => {
         this.rejectActiveRequest = () => {
@@ -1421,6 +1429,8 @@ export class CopilotService {
           );
         }, this.requestTimeoutMs);
       });
+      signal?.addEventListener("abort", abort, { once: true });
+      if (signal?.aborted) abort();
       await Promise.race([this.retireCanvasOwner(), interrupted]);
       if (this.abortRequested) throw new Error("The Copilot request was stopped.");
       if (canvasOwnerContext) {
@@ -1502,6 +1512,7 @@ export class CopilotService {
     } finally {
       const cleanupErrors: unknown[] = [];
       acceptingDeltas = false;
+      signal?.removeEventListener("abort", abort);
       if (deadline) clearTimeout(deadline);
       this.rejectActiveRequest = undefined;
       try { unsubscribe?.(); } catch (error) { cleanupErrors.push(error); }
