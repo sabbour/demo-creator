@@ -1,13 +1,19 @@
 # ADR 0008: Steer demos through chat with A2UI surfaces and canvases
 
 **Status:** Accepted for the bounded M1b decision below, under the author's
-instruction to proceed with implementation. The wider A2UI, triage, job
-monitoring, and future-canvas proposal remains Proposed. The D1 detailed
+instruction to proceed with implementation. The wider triage, job
+monitoring, and future-canvas proposal remains Proposed. The bounded A2UI
+profile and CHAT-57 question amendment are Accepted, with implementation and
+validation Planned. The D1 detailed
 contract below is accepted for its bounded C1 scope; the wider user-directed
 chat revision remains Proposed. The chat specification retains the
 implemented baseline's evidence separately from planned revision checks.
 
 ## Context
+
+**Accepted Pack extension:** [ADR 0018](./0018-pack-authoring-in-shared-workspace.md)
+extends the shared chat and canvas approach to standalone Pack authoring.
+It does not change the accepted M1b foundation below.
 
 Authors want to steer a demo in their own words, such as "zoom sucks in stage
 mode", and have the agent act. The agent must also show more than text: a
@@ -91,6 +97,14 @@ successful project commit. Restored controls are inactive and YAML remains
 the authority. Detailed ordering and recovery are defined in the specification.
 
 ### User-directed chat revision — Proposed
+
+**Accepted CHAT-57 amendment:** For Project and Pack question-only results,
+use a bounded A2UI question
+surface in chat or Canvas, without a Story or Pack candidate. An explicit
+host-bound answer control starts a fresh, disclosed model request. It cannot
+apply or accept changes and does not add another Send approval. The
+[CHAT-57 contract](../../specs/chat-and-agent-ui.md#three-panel-workspace-and-canvases)
+defines stale bindings, response validation, and safe diagnostics.
 
 The author now requests one-step Send, Enter to send, Ctrl+Enter for a
 newline, editor-local structured diffs, a Copilot-style composer, local voice
@@ -218,12 +232,19 @@ Each edition entry contains only its stable ID and one valid generated Story.
 The result must contain each requested edition ID exactly once. Reject unknown,
 duplicate, missing, or deleted IDs and the entire result if any Story fails
 validation. The app builds
-one candidate batch and per-edition diffs; one explicit Apply constructs the
+one candidate batch and per-edition diffs; Apply under the accepted
+[PERM-9](../../specs/scoped-permissions.md#intended-behavior-and-requirements)
+grant rule constructs the
 complete next project from the saved source, changes only the target stories,
 sets their review state to `draft`, and calls `ProjectStore.save` once with
 the expected saved version. This uses the current single-file atomic save,
 not a loop of edition writes. A failed save changes no saved project data.
 Discard removes only the candidate.
+
+The accepted PERM-9 amendment requires explicit acceptance of the complete
+batch in normal mode, even with a remembered grant. Only future, explicitly
+enabled Autopilot may apply automatically. The current implementation remains
+the earlier baseline until the amendment is delivered.
 
 Keep one in-memory, single-use Undo containing the prior Story and review
 state for every target, project identity, and the exact committed version.
@@ -454,7 +475,8 @@ it never sends a transcript automatically.
 
 ### Wider proposal — Proposed
 
-The proposed wider direction is option 4. It is not accepted by the M1b
+The wider direction is option 4. The bounded A2UI profile is now accepted,
+but the wider direction was not accepted by the M1b
 decision. Chat is the primary way to steer. Microsoft-Decision-1
 triages each message, LLM agents act through the story model's typed edit
 operations, and each change is a diff with undo. In the conversation, the

@@ -396,13 +396,13 @@ store; the per-workspace settings file holds identifiers only. See
 | ADR | Decision | Status |
 | --- | --- | --- |
 | [ADR 0001](./decisions/0001-single-source-story-compiles-to-site-and-film.md) | Compile one story source to the interactive site and the film | Proposed |
-| [ADR 0002](./decisions/0002-llm-generation-with-decision-model-control.md) | Generate content with language models and make closed-ended calls with a decision model | Proposed |
+| [ADR 0002](./decisions/0002-llm-generation-with-decision-model-control.md) | Generate content with language models and make closed-ended calls with a decision model | Proposed; generation model routing amendment accepted |
 | [ADR 0003](./decisions/0003-deterministic-gates-are-authoritative.md) | Treat deterministic gates as authoritative | Proposed |
-| [ADR 0004](./decisions/0004-packs-built-from-live-product-captures.md) | Build product packs from live product captures | Proposed |
+| [ADR 0004](./decisions/0004-packs-built-from-live-product-captures.md) | Build product packs from live product captures | Proposed; ADR 0017 gallery preview amendment accepted |
 | [ADR 0005](./decisions/0005-app-owned-capture-browser-profile.md) | Capture live references with an app-owned browser profile | Proposed |
 | [ADR 0006](./decisions/0006-frame-driven-zoom-and-virtual-cursor.md) | Drive zoom and cursor motion from frames on a virtual clock | Proposed |
 | [ADR 0007](./decisions/0007-connections-wizard-and-least-privilege-identities.md) | Connect services through a wizard with least-privilege identities | Proposed |
-| [ADR 0008](./decisions/0008-chat-with-a2ui-surfaces-and-canvases.md) | Steer demos through chat with A2UI surfaces and canvases | Accepted for the bounded M1b baseline; the user-directed chat/Fluent revision and wider capabilities remain Proposed |
+| [ADR 0008](./decisions/0008-chat-with-a2ui-surfaces-and-canvases.md) | Steer demos through chat with A2UI surfaces and canvases | Accepted for bounded M1b and the question-only A2UI amendment; other chat/Fluent and wider capabilities remain Proposed |
 | [ADR 0009](./decisions/0009-m1-project-file-layout.md) | Store M1 projects in a local YAML file; replaces the unapproved JSON proposal | Accepted for M1 YAML storage; implementation and fixture tests are present; full UI acceptance remains open |
 | [ADR 0010](./decisions/0010-m1-electron-and-copilot-sdk.md) | Use Windows Electron/TypeScript/Node.js and the official Copilot SDK for description-only M1 drafting | Accepted for the explicit M1 desktop and generation choices; package and fake-SDK checks pass; live SDK and full UI acceptance remain open |
 | [ADR 0011](./decisions/0011-bounded-resource-context-and-enrichment.md) | Supply bounded resource representations with purpose-specific story consent and default-ON metadata enrichment | Accepted 2026-11-05 for the prior resource architecture and PIPE-RESOURCE-12; the two-stage reference, image-annotation, and authenticated-capture amendments remain Proposed |
@@ -410,7 +410,9 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0013](./decisions/0013-project-version-history-and-github-publishing.md) | Give each project explicit local Git history | Proposed; local checkpoints and GitHub publishing remain unimplemented and require separate approval |
 | [ADR 0014](./decisions/0014-authenticated-reference-capture.md) | Capture authenticated references through a WebView2 host in Electron | Accepted 2026-11-05 for the Windows native host boundary and fixture-only first implementation slice, using the documented SSO API for later connections; full authenticated capture remains Proposed; native acceptance, real-site/Send, and package/release gates remain open; Edge app mode remains a fallback proposal |
 | [ADR 0015](./decisions/0015-windows-video-tool-path-boundary.md) | Validate local video-tool paths and the fixed WinGet alias with an independent Windows-only Node-API helper | Proposed; native implementation, package checks and acceptance remain Planned |
-| [ADR 0016](./decisions/0016-local-portable-permission-policy.md) | Evaluate scoped permissions locally with portable OPA/Rego policy | Proposed; implementation evidence is tracked in the shared-permissions specification |
+| [ADR 0016](./decisions/0016-local-portable-permission-policy.md) | Evaluate scoped permissions locally with portable OPA/Rego policy | Accepted, including inline approval and the Pack-preview-specific gate; implementation evidence is tracked in the shared-permissions specification |
+| [ADR 0017](./decisions/0017-isolated-pack-preview-helper.md) | Show an isolated interactive Pack gallery | Accepted; implementation and packaged native acceptance remain Planned |
+| [ADR 0018](./decisions/0018-pack-authoring-in-shared-workspace.md) | Author Packs in the shared chat and canvas workspace | Accepted; implementation and validation remain Planned |
 
 ## 10. Quality Requirements
 

@@ -4,9 +4,15 @@
 
 The author confirmed the standalone LLM-powered creator and existing-browser
 reuse direction on `2026-11-06T13:47:03.227-08:00`. The detailed contract below
-remains Proposed. This record does not approve private Azure browsing, native
+remains Proposed. This record does not approve private Azure browsing, actual native
 execution, or all downstream production contracts; implementation and runtime
 acceptance remain Planned.
+
+**Accepted amendment:** [ADR 0017](./0017-isolated-pack-preview-helper.md)
+replaces this record's declarative-only bundle and preview approach with
+generated React/TSX executed in an isolated interactive gallery. The wider
+scope of this record remains Proposed; implementation and native acceptance
+remain Planned.
 
 ## Context
 
@@ -40,7 +46,8 @@ Decision drivers:
    person to compose each screen.
 4. **Packs built from live captures.** Capture live pages (DOM, computed
    styles, icons, and screenshots), harvest tokens and icons, have an LLM
-   generate components from the captures using only pack primitives, and grade
+   generate components from the captures using app-supported libraries and
+   Pack primitives, and grade
    the result with deterministic fidelity tests. A drift watch re-captures pages
    on a schedule. This needs a capture browser, a builder, and test
    infrastructure, and a person still reviews each component. Selected
@@ -80,15 +87,14 @@ cannot grant Send, browser, or library acceptance permission.
 
 The minimum proposed v1 bundle in
 [PACKFMT-11/12](../../specs/product-pack-format.md#structured-creation-and-minimum-v1-bundle-proposed)
-uses editable declarative components, typed fixtures/local controls, tokens,
-layouts, and packaged original assets through a fixed app-owned renderer.
-This narrows "generate components" to reusable interactive data, without
-running model-generated JavaScript or installing its dependencies. The cost
-is a bounded primitive/control catalog: unsupported surfaces need a deliberate
-catalog extension, not a static or unsafe fallback. This is a refinement of
-option 4, not a separate plugin or generated-code execution architecture.
-Keep drafts outside immutable accepted library versions and retain source,
-provenance, validation findings, and hash-bound review.
+proposes editable generated React/TSX components, typed fixtures/local
+controls, tokens, layouts, and packaged original assets. The proposed
+ADR 0017 approach runs the selected hash-bound build in an isolated gallery;
+intake does not execute it and preview does not install dependencies.
+Generated code is untrusted and the isolated boundary must pass native
+acceptance before the production gate changes. Keep drafts outside immutable
+accepted library versions and retain source, provenance, validation findings,
+and hash-bound review.
 
 Live capture retains ADR 0005's app-owned profile and explicit approval.
 Manual personal-browser profile copies in the reference work are not a product
@@ -134,3 +140,4 @@ owns purposeful selection, traceability, refresh and invalidation.
 - [ADR 0003: Treat deterministic gates as authoritative](./0003-deterministic-gates-are-authoritative.md)
 - [ADR 0005: Capture live references with an app-owned browser profile](./0005-app-owned-capture-browser-profile.md)
 - [ADR 0014: Authenticated reference capture](./0014-authenticated-reference-capture.md)
+- [ADR 0017: Show an isolated interactive Pack gallery](./0017-isolated-pack-preview-helper.md)

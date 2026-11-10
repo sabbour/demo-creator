@@ -1,0 +1,82 @@
+# ADR 0018: Author Packs in the shared chat and canvas workspace
+
+**Status:** Accepted on 2026-11-10.
+
+The author approved this direction on 2026-11-10. Implementation and
+validation remain Planned.
+
+## Context
+
+Pack creation currently has its own form and browser placement. The normal
+chat panel is hidden on the Pack screen. The author wants one guided flow:
+automatic Pack generation, visible agent work, a live interactive gallery,
+and familiar chat for later changes. A reusable Pack must serve more than one
+scenario. The reference browser must open in its own canvas tab.
+
+[ADR 0008](./0008-chat-with-a2ui-surfaces-and-canvases.md) accepts a bounded
+M1b foundation and proposes further SDK canvas and A2UI integration. It does
+not yet define a standalone Pack owner with these capabilities. Existing
+capture permissions, evidence review, rights checks, and Pack preview
+isolation remain separate boundaries.
+
+## Options considered
+
+| Option | Benefits | Costs and limits |
+| --- | --- | --- |
+| Keep the separate Pack form and buttons | No new workspace integration | The author must coordinate steps and cannot follow agent work in the shared chat |
+| Add Pack ownership to shared chat and canvas | One familiar workflow; activity, browser and gallery have clear places | Requires scoped SDK sessions, validated canvas actions, lifecycle tests, and an isolated gallery |
+| Let generated Pack code control app chat or browser | Fewer boundaries to implement | Untrusted code could gain host authority; reject this option |
+
+## Decision
+
+Use a Pack-owned workspace using the same app chat, canvas shell, and
+Fluent interaction vocabulary as project authoring. Main owns the Pack
+identity, candidate revisions, task lifecycle, permissions, and persistence.
+A Pack creation run starts from the author's explicit Create action and uses
+a Pack-specific system prompt and bounded tools. The shared chat shows
+actual events from that run, not invented progress.
+
+Register Pack gallery, references, and browser canvas types through the
+existing proposed SDK canvas integration where supported. The app owns the
+renderer, tab lifecycle, and action authorization. A browser tab hosts the
+existing app-owned capture browser; it is not the isolated gallery. The
+gallery executes generated code only within ADR 0017's accepted isolated
+helper. Canvas registration does not transfer SDK or app authority to that
+code.
+
+Use the bounded A2UI profile for validated, app-rendered interactive chat
+surfaces. Any Pack-specific component or action needs an explicit catalog
+extension and the same host validation and approval gates. A2UI is not an
+SDK canvas protocol and cannot grant capture, edit, or acceptance authority.
+The accepted CHAT-57 question surface may start a disclosed model request
+only when the author explicitly activates a host-bound answer control.
+Do not relabel existing native cards as A2UI.
+
+This accepts a Pack-scoped extension to ADR 0008's later canvas/session
+design, not a change to its accepted M1b foundation. Preserve its one explicit
+Send per SDK owner, disclosure, stale-binding, and cleanup rules. Creation
+may perform bounded tool exchanges within its disclosed request; later chat
+Sends use a new owner. Newly selected evidence follows existing review rules,
+and protected actions keep their own approvals. Normal Send authorizes its
+disclosed model request without a second approval. The
+[Pack specification](../../specs/product-packs.md#pack-creator-workflow-proposed)
+defines the interaction and failure states.
+
+## Consequences
+
+The author can follow one task without coordinating separate generation
+buttons. The app must distinguish authentic progress, local candidate
+changes, reviewed evidence, and accepted library versions. SDK canvas and
+A2UI support are dependencies, not proof of implementation.
+Native browser tab ownership and gallery embedding need platform tests.
+When the SDK, browser, model, or isolation is unavailable, the workspace
+must preserve work and explain the next permitted action; it must not use a
+less isolated fallback.
+
+## Related decisions
+
+- [ADR 0004: Build product packs from live product captures](./0004-packs-built-from-live-product-captures.md)
+- [ADR 0008: Steer demos through chat with A2UI surfaces and canvases](./0008-chat-with-a2ui-surfaces-and-canvases.md)
+- [ADR 0014: Authenticated reference capture](./0014-authenticated-reference-capture.md)
+- [ADR 0017: Show an isolated interactive Pack gallery](./0017-isolated-pack-preview-helper.md)
+- [Architecture overview](../overview.md)

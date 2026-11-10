@@ -47,6 +47,16 @@ Scoped grants replace per-proposal Apply approval, not the specification's
 named technical checks. Exact-content Send remains a user action, without an extra
 page-preview/redaction confirmation.
 
+**Accepted approval amendment:** Keep main as the authority for permission,
+owner, revision, and operation checks, but move app-owned approval prompts to
+inline workspace controls. In normal mode, a remembered grant does not
+replace explicit acceptance of each proposed change set. Only future
+explicitly enabled Autopilot may apply automatically. One-time destructive
+decisions remain separate and cannot be remembered as blanket authorization.
+The [surface inventory and validation plan](../../specs/scoped-permissions.md#intended-behavior-and-requirements)
+are accepted but not implemented. The current implementation remains the
+earlier baseline until delivery.
+
 Replace manual `runtimeAcceptance` with actual platform/runtime checks. The MXC
 runner applies the specification's named probe rules separately from the Rego
 grant decision: a warning alone is not a failure, while a genuine failed

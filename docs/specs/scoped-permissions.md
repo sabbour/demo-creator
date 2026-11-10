@@ -9,6 +9,12 @@ release or deployment. Implementation and validation evidence is recorded below.
 The evaluation approach is recorded in
 [ADR 0016](../architecture/decisions/0016-local-portable-permission-policy.md).
 
+**Status of the PERM-9 approval amendment:** Accepted on 2026-11-10.
+Per-change acceptance by default, inline approval, and remembered permission
+are not implemented. Their acceptance checks remain Planned. The current
+implementation still follows the earlier grant-based baseline below until the
+amendment is delivered.
+
 ## Problem and goals
 
 Existing restrictions are spread across use-case code. Pack preview denies
@@ -76,10 +82,75 @@ view, and local audit records. Network access is not the only permission type.
   action for the exact current payload. Remove the extra page-preview/redaction
   confirmation; keep preview and redaction tools available without requiring
   another confirmation before Send.
+
+  **Accepted amendment — per-change acceptance and inline approval:** In
+  normal mode the author explicitly accepts each complete proposed change set
+  before Apply, even when a matching permission is remembered. The app shows
+  the target and actual diff, then presents the approval inline in chat or an
+  app-owned card, not in a modal alert or dialog. The inline surface offers
+  **Remember** with the applicable PERM-3 scope choices. It can reuse a
+  matching grant without asking for permission again, but the author must
+  still accept each new change set. Acceptance and permission are separate:
+  the Send gesture grants neither.
+
+  Bind acceptance to the current owner, target, source revision, candidate
+  content, and displayed diff. Recheck those bindings, technical facts, and
+  permission before one atomic Apply. Discard, denial, dismissal, cancellation,
+  a stale binding, or a failed required grant record must not apply the change.
+  Remembering a permission does not approve later change sets or enable
+  Autopilot. A batch is one complete change set, not one approval per field.
+
+  Automatic Apply is only a future Proposed Autopilot behavior, after the
+  author explicitly enables that mode and a separately specified runner
+  exists. A matching grant and all technical checks remain required. Do not
+  ship an automatic fallback or infer Autopilot from a remembered permission.
+  Normal model Send still authorizes only its disclosed request, without an
+  extra model-Send approval.
+
+  **Accepted inline-surface migration:** Replace the app-owned approval
+  prompts in the inventory below with inline controls in the relevant chat,
+  card, or local workspace context. This is not a description of current UI.
+  Use the same accessible approval pattern and show **Remember**
+  with its scope when a matching remembered capability exists. For a one-time
+  destructive or data-loss decision, show **Remember** as unavailable and
+  explain why; do not invent a reusable permission or allow a remembered
+  grant to replace the explicit decision for that operation.
+
+  The inline host is app-owned. Bind each pending action to its owner, exact
+  operation and target, and current relevant state. Main retains the existing
+  validation and authorization boundary. Cancel, dismiss, close, owner change,
+  stale state, and replay cannot run the operation. Do not force navigation
+  into chat when the action belongs to a different workspace surface. Keep
+  focus, keyboard, screen-reader status, and a clear way to cancel.
+
+  | Current app-owned surface | Current behavior | Proposed inline behavior |
+  | --- | --- | --- |
+  | Shared permission prompt in `src/main/index.ts` for `network.fetch`, `external.open`, `clipboard.write`, and `project.apply` | Native modal with deny, once, session, workspace, and always choices | Present the exact capability, target, applicable scope choices, and **Remember** inline in the owning context. Keep project change acceptance separate from remembered permission. |
+  | Project proposal Apply/Discard in `src/renderer/index.ts` | Already inline; Apply may open the shared native permission modal | Keep the inline diff and actions; replace any required permission modal with the inline permission pattern and require per-change acceptance in normal mode. |
+  | Resource enrichment Send once in `src/main/index.ts` | Separate native Send once dialog | Show exact disclosed content and the existing explicit Send action inline. Do not add a second model-Send approval or let a remembered grant send. |
+  | Project deletion in `src/renderer/index.ts` and `src/main/project-lifecycle-ipc.ts` | App confirmation of a destructive operation | Confirm this specific deletion inline; retain all current main-owned checks. A remembered grant cannot authorize a later deletion. |
+  | Project migration and layout migration in `src/main/project-lifecycle-ipc.ts` and `src/renderer/index.ts` | App confirmation of a migration | Show the affected project and migration inline; require a fresh decision for the current operation and preserve the migration checks. |
+  | Edition removal in `src/renderer/index.ts` | App confirmation of a destructive operation | Confirm the named edition removal inline for that operation; do not reuse the decision. |
+  | Unsaved reload in `src/renderer/index.ts` | App confirmation before losing unsaved work | Show the pending loss inline and require a fresh reload decision. |
+  | Failed-save close in `src/main/index.ts` | Native warning offers **Retry**, **Quit without saving**, or **Cancel** after a failed save | Offer those same choices inline. Retry attempts the save; quitting explicitly discards unsaved work for this close; Cancel keeps the app and work open. A remembered grant cannot authorize quitting without saving. |
+  | Image markup discard in `src/renderer/image-markup.ts` | App confirmation before losing markup | Show the pending loss inline and require a fresh discard decision. |
+
+  The operating system's microphone permission prompt is not app-owned and
+  cannot be converted by the app. The exact current chat Send presentation
+  was not confirmed by the inventory; do not claim that it already uses an
+  inline surface. Preserve normal explicit Send and its disclosure without a
+  second approval.
 - **PERM-10 — Runtime facts:** Remove the manual `runtimeAcceptance` gate.
   Keep actual platform, Node.js stdio compatibility, SDK availability, request
   policy, probe, containment, process identity, and cleanup checks. Apply the
   probe rules below; a genuine failed runtime check blocks without a prompt.
+
+  **Accepted Pack-preview exception:** [ADR 0017](../architecture/decisions/0017-isolated-pack-preview-helper.md#packaged-native-acceptance-gate)
+  retains a production `runtimeAcceptance` block for the new
+  generated-code Pack gallery until packaged native acceptance passes and a
+  later gate change is reviewed. This exception is not implemented; it does
+  not change PERM-10 for other uses or replace the
+  required runtime checks.
 
 ## Contracts and boundaries
 
@@ -110,6 +181,8 @@ not replace authentication, trusted IPC, URL and public-address validation,
 pinned transport, payload limits, current-owner/revision checks, cancellation,
 replay protection, or atomic saves. Exact-content Send consent is a separate
 user action, not a grant or a technical fact that permission approval can supply.
+Under the accepted PERM-9 amendment, policy allow also does not replace the
+normal-mode per-change acceptance; the table remains the current baseline.
 
 ### Probe rules
 
@@ -217,6 +290,9 @@ release, or deployment.
 | Existing behavior stays valid behind the added permission gate. | Targeted caller tests, type checking, and app build. | Reported passing: the focused tests listed above, `npm run typecheck`, and `npm run build`, including Windows native builds and JavaScript bundles. The previous native build blocker no longer applies to this result. |
 | Technical denial, approval required, and allow are distinct outcomes. | Exercise missing, invalid, stale, and valid facts with and without matching grants; denial must not prompt or dispatch. | Passing in `test/permissions.test.ts` against the compiled OPA policy, including invalid network facts and stale project revisions denied without another prompt despite matching grants. |
 | Scoped grants replace per-proposal Apply approval, not validation. | Test matching and missing grants, invalid format, changed targets/revisions, cancellation, replay, and atomic-save failures for single and batch proposals. | Passing: permission and chat tests cover grants and main-process validation. Renderer tests verify automatic dispatch for single, batch, reviewed-page batch, and description-draft candidates. Existing Apply tests retain owner, dirty-state, revision, cancellation, and save checks. |
+| The accepted PERM-9 amendment requires inline, per-change acceptance by default. | With and without a matching grant, verify each single or batch change set remains pending until explicit inline acceptance. Exercise Remember scope, reuse and revocation without bypassing a later acceptance; deny, dismiss, cancel, stale owner/revision/diff, replay, failed grant recording, and atomic-save failure. Verify no modal approval, no extra Send approval, and no automatic Apply in normal mode. Autopilot stays disabled until separately delivered; a future explicitly enabled mode still enforces permissions and technical checks. | Planned |
+| App-owned approval surfaces use the appropriate inline context. | Exercise every inventory row, all four shared permission capabilities and each available Remember scope. Verify unavailable Remember for one-time destructive or data-loss actions, a fresh explicit decision each time, exact targets, retained main checks, dismissal and stale-owner safety, keyboard/focus access, and no app-owned approval modal. Confirm enrichment uses only its explicit disclosed Send, and the OS microphone prompt remains OS-owned. Inspect the current chat Send presentation before changing it; do not claim it was verified. | Planned |
+| Failed-save close remains safe in the inline approval surface. | Force a close save failure. Verify Retry saves before close, Quit without saving requires a fresh explicit choice and leaves the last saved project unchanged, and Cancel keeps the app and edits open. Verify no remembered permission chooses discard. | Planned |
 | Send needs no extra page-preview/redaction confirmation. | Test user-initiated Send of the exact current payload, with authentication, transport, revision, cancellation, and replay checks intact; a grant alone must not send. | Passing reference-browser and IPC fixture tests cover Send without the removed confirmation, exact payload transport, stale-dispatch and owner fences, and replay rejection. Live UI acceptance remains unverified. |
 | Actual runtime facts and named probe rules replace manual acceptance and blanket warning denial. | Test supported and unsupported hosts/runtimes, real probe failures, informational/optional/unclassified warnings, required capability failures, and unchanged sandbox lifecycle reporting. | Passing fixture tests cover optional identity-less proxy warnings, unknown warnings with required facts intact, denial when a requested proxy capability is not established, and termination for the known permissive-learning security warning. Probe errors, missing tiers, DACL augmentation, and sandbox status are also covered. Live native runtime behavior remains unverified. |
 

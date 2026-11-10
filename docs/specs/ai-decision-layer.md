@@ -71,6 +71,98 @@ Requirement IDs use the prefix `AI`.
   extracted JSON features, such as measured differences, element boxes, and
   cursor positions, as state.
 
+<a id="generation-model-default-proposed"></a>
+
+### Generation model default (Accepted)
+
+**Status of AI-22:** Accepted on 2026-11-10. Implementation and validation
+remain Planned; the wider AI specification remains Proposed.
+
+- **AI-22:** For generation tasks, including Pack creation, default to the
+  latest available OpenAI model suited to the task's complexity and required
+  capabilities. A small, bounded edit is a candidate for a simpler tier;
+  multi-surface planning or Pack generation needs a more capable tier.
+  Unknown complexity uses the higher tier rather than guessing that a task
+  is simple. The exact classification rules need review.
+- Classify locally from the task and selected-context metadata; do not read
+  unselected resources, make a hidden model request to choose a model, or
+  transmit extra content. Select only from
+  the authenticated Copilot account's enabled model inventory. The model
+  must support the request's required inputs and outputs. Use a trustworthy
+  source for OpenAI identity, recency, capabilities, and tier membership; do
+  not infer them from list order, an unverified label, or a guessed model name.
+  The ongoing inventory investigation must establish what metadata is actually
+  available. This proposal does not assert that any particular model is offered.
+- Show the resolved model, whether it is the task default or an author
+  selection, and applicable cost information when reported, before normal
+  Send or Create. The picker lets the author choose another available
+  compatible model or return to **Use task default**. This is app policy,
+  not the SDK `Auto` model. A valid explicit selection remains in effect
+  until the author changes it; task classification does not override it.
+  Preserve compatible saved selections, including a legacy selection whose
+  origin is unknown, until the author chooses the task default or another
+  model. A readiness check alone does not change the selection.
+- Recalculate a task default when the task or selected context changes.
+  While resolution is pending, show that state and do not send a request
+  with an undisclosed model. At Send or Create, bind the displayed model,
+  account, request and context to that request. Later edits or inventory
+  changes cannot change an in-flight request. Do not add a separate approval
+  after normal Send or Create.
+- Until task-to-tier rules and trusted identity, recency, capability, and tier
+  evidence are established for the current inventory, do not enable automatic
+  task-default selection. Explain which evidence or rule is missing rather
+  than guessing a tier or newest model. Allow an explicit choice from the account's
+  inventory only when its required request capabilities are established as
+  described below. An explicit choice does not assert recency or tier.
+- An enabled model listing establishes availability for the authenticated
+  account at that inventory check, not support for a particular request.
+  Recheck availability before Send. For each required input, output,
+  transport, and selected reasoning effort, use documented SDK capability
+  metadata for that model when the SDK actually reports it, or a separately
+  documented and verified app contract scoped to the model, SDK/runtime,
+  feature, and applicable limits. A generic model name, list position, or
+  prior success on a different request is not proof. For example, image
+  requests use the current SDK-reported vision support and the existing
+  format and limit checks; the native DOCX gate below uses the bounded
+  app-verified contract. Neither establishes general document or image
+  comprehension. Required structured-output and Pack tool contracts need
+  their own applicable evidence; availability alone does not establish them.
+- If required capability evidence is missing, malformed, does not cover the
+  request, or establishes that a capability is unsupported, do not call the
+  model compatible. Explain the specific missing or unsupported capability
+  and show any verifiably compatible choices. If evidence is insufficient to
+  verify any choice, say that compatibility cannot be verified; do not claim
+  that no model supports the capability. Keep Send unavailable and the
+  draft intact. Let the author refresh the account inventory, remove or change
+  the affected input or effort where allowed, or select a verified model.
+  An explicit choice that becomes unavailable is not silently replaced. Do
+  not silently switch provider, model, or account, or retry a failed request
+  on another model.
+- A selected native DOCX attachment must satisfy the existing model-specific
+  transport gate. At this baseline that gate allows only an available
+  `gpt-6.1-sol`; its evidence is bounded to the fixture described in
+  [PIPE-RESOURCE-10](./demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed).
+  An incompatible explicit selection is not silently replaced. Explain the
+  block and allow the author to remove the attachment or choose a compatible
+  model. Use only reported supported reasoning-effort values.
+- The task-to-tier rules, trusted metadata source, and the storage mechanics
+  for distinguishing task default from a saved selection need review after
+  the inventory investigation. Do not silently discard a saved legacy choice.
+  This preference does not replace Microsoft-Decision-1 for the closed-ended
+  decision catalog or alter its deterministic gates.
+
+At baseline `19da5c4`, the chat selection helper can fall back to the first
+listed model when the desired ID is missing. The saved preference stores a
+model ID and reasoning effort, not whether the choice was explicit. Neither
+fact establishes task-based routing or model recency.
+
+On 2026-11-10, the author supplied a live SDK inventory observation containing
+`gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-6-astra`,
+`gpt-5.6-sol`, `gpt-5.6-sol-fast` (internal only), `gpt-5.6-terra`,
+`gpt-5.6-luna`, and `gpt-5.3-codex`. That list is account- and time-specific;
+it has no release dates and does not establish newest models or relative
+performance. It is not a permanent allowlist or a tier mapping.
+
 ### Decision request contract
 
 - **AI-6:** Each decision sends a `state` and one or more typed questions to
@@ -207,6 +299,7 @@ table, "Inbox" means the decisions inbox in the authoring interface.
 | A deterministic gate failure overrides a "ready" release decision. | Unit test with a failing timing gate and a stubbed ready decision. | Planned |
 | Decision state contains no email address, tenant ID, subscription ID, key, or token. | Unit test that scans outgoing state against the redaction patterns. | Planned |
 | A preference rule applies only after author acceptance, and a disabled rule stops applying. | UI and gate test. | Planned |
+| Generation defaults to a suitable latest available OpenAI model by task complexity. | Inject account-bound inventories and trusted capability/recency metadata for simple, complex and unknown tasks. Check explicit and saved choices, pending and stale resolution, account changes, unavailable or disabled models, missing recency versus missing capability proof, malformed vision metadata, capability evidence scoped to another model/runtime or feature, no verifiable choice, unsupported reasoning effort, and native DOCX compatibility. Check the named reason and recovery actions; preserve the draft. Assert the displayed model matches the request and there is no hidden classification call, extra Send approval, silent substitution, or retry. | Planned |
 | A spoken or displayed price without a citation fails the citation gate. | Gate test with one uncited price. | Planned |
 | The Llama 3.3 70B and 8× H100 example claims return false with the provided evidence. | Evaluation test with the claims and evidence. | Planned |
 
@@ -221,8 +314,10 @@ thresholds used at the time.
 
 1. What are the `autoAct` and `ask` thresholds for each catalog entry? How many
    labeled examples does each entry need before auto-act is enabled?
-2. Which GitHub Copilot model, or which Microsoft Foundry LLM deployment,
-   generates narration, components, and explanations by default?
+2. Which task-to-tier rules and trusted identity, availability, capability,
+   and recency metadata make the proposed OpenAI default deterministic?
+   How should the app record task-default versus saved-choice state while
+   preserving existing preferences?
 3. Microsoft Learn recommends using `score` results for relative ordering and
    thresholds after validation, rather than as absolute ratings. Is a `score`
    question the right fit for fidelity grades (DEC-7), or should each category

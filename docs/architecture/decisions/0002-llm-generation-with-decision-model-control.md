@@ -60,6 +60,26 @@ thresholds are validated on labeled examples.
 Deterministic checks keep authority over measurable facts, as recorded in
 [ADR 0003](./0003-deterministic-gates-are-authoritative.md).
 
+### Generation model routing amendment — Accepted
+
+**Status of this amendment:** Accepted on 2026-11-10. Implementation and
+validation remain Planned. The wider ADR remains Proposed.
+
+For open-ended generation, use an app-owned task default that chooses an
+available OpenAI model by complexity and required capabilities. Resolve it
+locally against the authenticated account's inventory and trusted metadata;
+show the actual model before Send. Preserve an explicit author selection.
+The [AI-22 specification](../../specs/ai-decision-layer.md#generation-model-default-proposed)
+defines failure and request-binding behavior. A reported account-specific
+inventory is not a trustworthy recency or tier source.
+
+Keeping one fixed model would be simpler but would not adapt to task
+complexity or model availability. Delegating selection to SDK `Auto` would
+hide the intended policy and conflict with the current no-Auto boundary.
+The proposed local policy makes the choice visible and testable, but needs
+maintained, trustworthy capability and recency data. It does not change the
+decision-model role or deterministic gate precedence above.
+
 ## Consequences
 
 - Decisions are fast and cheap enough to run in loops, and every decision has a

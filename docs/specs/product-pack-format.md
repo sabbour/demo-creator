@@ -1,6 +1,10 @@
 # Specification: Validate and reuse versioned Product Pack artifacts
 
-**Status:** Proposed.
+**Status:** Proposed for the wider Pack format. PACKFMT-11/12 and the
+generated React/TSX interactive gallery in
+[ADR 0017](../architecture/decisions/0017-isolated-pack-preview-helper.md)
+were accepted on 2026-11-10. Implementation and native acceptance remain
+Planned.
 
 This specification is for Pack Creator, pipeline, and runtime contributors.
 It defines the missing Pack format and Demo compatibility prerequisite in
@@ -8,7 +12,7 @@ It defines the missing Pack format and Demo compatibility prerequisite in
 [Product Packs](./product-packs.md#pack-creator-workflow-proposed) owns creation
 and author review. This document owns the serialized artifact, validation,
 version compatibility, and later exchange rules. No implementation or
-acceptance is claimed.
+validation evidence is claimed for the accepted amendment.
 
 ## Problem and goals
 
@@ -124,7 +128,9 @@ proposals, not an implemented schema.
   Imported validation or foreign acceptance claims are evidence to review,
   not automatic local trust.
 
-### Structured creation and minimum v1 bundle (Proposed)
+<a id="structured-creation-and-minimum-v1-bundle-proposed"></a>
+
+### Structured creation and minimum v1 bundle (Accepted)
 
 - **PACKFMT-11:** Define one canonical strict `PackManifestV1` schema and
   validator for the logical records in PACKFMT-2, plus a strict
@@ -143,22 +149,29 @@ proposals, not an implemented schema.
   and SDK JSON share the same field definitions, not two competing Pack
   formats. Unknown fields/versions, broken IDs, missing required files, unsafe
   paths, and mismatched bytes fail closed.
-- **PACKFMT-12:** The proposed v1 bundle is editable declarative surface source,
-  rendered by a fixed app-owned primitive renderer, not generated executable
-  JavaScript/TypeScript, a screenshot hotspot, or an arbitrary HTML document.
-  Each node declares a unique ID, supported primitive, typed properties,
-  children, optional stable target, and explicit fixture/state bindings.
-  Properties use declared token, theme/layout, and packaged asset references;
-  they cannot embed scripts, event-handler text, remote URLs, or arbitrary CSS.
-  Isolated preview has no network, credential, filesystem, or trusted IPC
-  capability. It renders validated packaged assets through app-owned handles;
-  raw harvested content is never injected as executable HTML. Active or
-  externally loading assets are rejected before rendering.
-  The versioned primitive catalog and property schemas reject unknown nodes
-  and bindings. Implement only the primitives needed by the selected surfaces;
-  missing primitives produce an unsupported finding, not a hidden substitution.
-  Pack-owned shells and composite primitives are compositions of that catalog,
-  with harvested Pack tokens and original assets, not a generic look-alike UI.
+- **PACKFMT-12:** The proposed v1 bundle contains editable generated
+  React/TSX source, declared styles, fixtures, state, controls, tokens, themes,
+  layouts, and packaged assets. It is not a screenshot hotspot or an arbitrary HTML
+  document. Main builds the selected source with the pinned static-import
+  allowlist and transfers only the verified, hash-bound output and selected
+  assets to the proposed isolated gallery in
+  [ADR 0017](../architecture/decisions/0017-isolated-pack-preview-helper.md).
+  Generated code remains untrusted; a successful build or hash check is not
+  proof of safety. Intake does not execute source, and preview does not fetch
+  or install dependencies.
+  The proposed helper runs the selected build in a sandboxed,
+  context-isolated renderer without Node integration. The Pack policy denies
+  network egress, ingress, and host loopback. The renderer has no credential, host filesystem, or
+  trusted app IPC capability. It receives only selected preview data and
+  validated packaged assets through app-owned handles. Raw harvested content
+  is never injected as executable HTML; active or externally loading assets
+  are rejected. Main validates all typed control requests and alone owns
+  simulation state. Failed or unverifiable isolation blocks preview.
+  Preserve stable targets, declared fixture/state bindings, and versioned
+  app-supported primitives and controls. Unsupported primitives, bindings, or
+  profiles produce an unsupported finding, not a hidden substitution.
+  Pack-owned shells use harvested Pack tokens and original assets, not a
+  generic look-alike UI.
   Fixture/state/payload schemas use a bounded JSON Schema subset: typed objects
   with required fields and no unknown properties, arrays with explicit limits,
   strings, numbers, booleans, and enums. No executable expressions or remote
@@ -245,10 +258,11 @@ last valid edition and names the incompatible component/control/fixture.
 | A complete Pack artifact validates and resolves in two editions with different fixture values. | Emit a fixture Pack, validate every listed record/file, and compile both exact pins. Inspect state and asset hashes. | Planned |
 | Missing fields, unknown versions, unsafe local paths, broken links/targets, altered files, and stale acceptance are rejected. | Mutate each real emitted artifact in turn; assert the named failure, no outside-file read and unchanged installed version. | Planned |
 | A breaking control/state/target change requires a major version. | Contract comparison with the prior version, including a semantic transition change with unchanged field names. | Planned |
-| Intake and isolated preview perform no product-service call, credential access, or dependency installation. | Fixture bundle with a prohibited effect; assert rejection before execution and no external effect. | Planned |
+| Intake and isolated preview perform no product-service call, credential access, or dependency installation. | Verify intake does not execute source. Run adversarial generated-code fixtures in the isolated helper and assert denied external effects and no dependency installation. | Planned |
 | ZIP/Git exchange preserves valid bytes and rejects unsafe paths, links, collisions, and over-limit content. | Exchange fixtures through the real intake path; compare accepted files and confirm no outside write or overwrite. | Planned for Pack Exchange |
 | An explicit upgrade invalidates dependent compilation/gates without replacing old published artifacts. | Change one pin, inspect its dependency set, reject incompatibility, then accept a compatible version. | Planned |
-| Structured creation saves an editable canonical Pack candidate without a Demo project. | With an offline injected SDK response, emit the strict response, materialize receipt-owned assets, serialize safe YAML, validate all listed files/IDs/hashes, close and reopen locally, then change a fixture/control/source file and revalidate. Reject extra fields, generated executable code, invented receipts, unsafe paths, and stale acceptance. | Planned; offline implementation validation, not native/model/Azure acceptance |
+| Structured creation saves an editable canonical Pack candidate without a Demo project. | With an offline injected SDK response, emit the strict response, materialize receipt-owned assets, serialize safe YAML, validate all listed files/IDs/hashes, close and reopen locally, then change a fixture/control/source file and revalidate. Reject extra fields, unsupported source/imports, invented receipts, unsafe paths, and stale acceptance. | Planned; offline implementation validation, not native/model/Azure acceptance |
+| Generated Pack code runs only inside the verified preview boundary. | Run the packaged native acceptance tests in ADR 0017, including adversarial code, denial of network and host access, display ownership, bounded bridge and transport, stale bindings, and process-tree cleanup. | Planned |
 | Incomplete evidence and interrupted library installation cannot become acceptance. | Seed blocked/not-run fidelity and rights results; assert draft save is allowed but install is denied. Interrupt writes before the accepted record, alter a same-version file, and supply an old hash-bound approval; assert no accepted entry/overwrite and preserved prior version. | Planned |
 
 ## Rollout and compatibility
@@ -260,10 +274,11 @@ is authorized by this proposal.
 
 ## Open questions and decisions
 
-1. Lead: approve or revise the minimum standalone v1 manifest, data-only bundle,
+1. Lead: approve or revise the remaining minimum standalone v1 manifest,
    local control subset, and workspace/library boundary before dependent
-   implementation. The recommended bundle is PACKFMT-12: it gives editable,
-   fixture-driven components without installing or executing model code.
+   implementation. ADR 0017 accepts a generated React/TSX gallery with an
+   isolated helper; intake does not execute source and preview does not
+   install dependencies.
    Exact published-runtime compatibility is a separate downstream contract,
    not a blocker for unrelated standalone creation.
 2. Lead and Quality: set fidelity thresholds and archive size/count/expansion

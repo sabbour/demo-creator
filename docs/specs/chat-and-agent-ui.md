@@ -17,6 +17,15 @@ separate Proposed next-authoring-milestone item, not M1/M1b closeout work.
 account-only addition; secondary session statistics are not delivered by this
 proposal. Its acceptance criteria remain Planned.
 
+**Status of CHAT-57:** Accepted on 2026-11-10. Honest question and no-change
+results use the shared Chat experience. Implementation and validation remain
+Planned.
+
+**Status of the CHAT-37 / PERM-9 approval amendment:** Accepted on 2026-11-10. Normal-mode
+changes require explicit per-change acceptance in an inline approval surface,
+even with a remembered grant. The existing grant-based automatic Apply
+remains the current implementation until the amendment is delivered.
+
 **Status of the CHAT-36/44 readiness amendment:** Proposed. Automatic Settings
 checking and the connection card below extend the existing startup check.
 Their acceptance criteria remain Planned; this amendment does not change
@@ -156,8 +165,10 @@ Apply, clean-save requirements, exact payload binding, or SDK isolation.
   schema enter that request. Clicking **Generate draft** posts a visible chat
   message for the request with a separate disclosure line whose exact text is
   `project description only`, then starts one request immediately without a
-  confirmation dialog. Keep the result as a reviewable candidate; only
-  explicit **Apply** saves it, and **Discard** leaves saved data unchanged.
+  confirmation dialog. Keep actual changes reviewable. The accepted
+  [PERM-9](./scoped-permissions.md#intended-behavior-and-requirements)
+  permission rule governs Apply; **Discard** leaves a pending candidate
+  unapplied.
   M1b chat is a separate, explicitly consented request
   path. Its only variable model input is the JSON object
   `{ "message": authorMessage, "story": selectedEdition.story }`, serialized
@@ -186,9 +197,10 @@ Apply, clean-save requirements, exact payload binding, or SDK isolation.
   edition, changing model, cancelling, or reopening invalidates it. A retry
   requires fresh consent; there is no automatic resend.
 
-  Allow one outstanding chat request/candidate in the workspace. Discard it
-  before preparing another. Use the existing workspace-busy protection during
-  a send or save; reject duplicate sends and context changes while busy.
+  Allow one outstanding Project chat request or transient candidate. Resolve
+  the candidate before preparing another request. Use the existing
+  workspace-busy protection during a send or save; reject duplicate sends
+  and context changes while busy.
 
   The Proposed CHAT-55 Welcome flow is a separate, message-only exception to
   this edition/saved-project prerequisite. It does not change M1
@@ -263,21 +275,34 @@ Apply, clean-save requirements, exact payload binding, or SDK isolation.
   `componentRef` in the schema and stored data, and preserve its existing value
   exactly through unrelated edits and candidate Apply; do not create or remove
   it in M1.
-  Only **Apply changes** after author review can save the candidate;
-  **Discard** leaves the project unchanged. Sending consent does not grant
-  apply consent.
+  The accepted [PERM-9](./scoped-permissions.md#intended-behavior-and-requirements)
+  rule governs mutation. A matching scoped grant can authorize automatic
+  Apply without per-candidate review or another Apply click. Without a
+  matching grant, request the required permission. Keep the actual diff
+  reviewable when pending. Accepted CHAT-57 also keeps the actual diff
+  reviewable after Apply; do not claim the author reviewed it. **Discard**
+  leaves a pending candidate unapplied. Sending does not
+  itself grant mutation permission.
+
+  **Accepted approval amendment:** In normal mode, keep each change set
+  pending until the author explicitly accepts it using the inline chat/card
+  approval under PERM-9. Show the real diff and offer **Remember** for the
+  applicable permission scope. A remembered grant does not accept a later
+  change. Only a future, explicitly enabled Autopilot may automatically
+  Apply, subject to the same validation, permission, and save checks. It is
+  not implemented. A denied or dismissed approval leaves the source unchanged.
 
   Use one app-owned typed replacement operation with the request/candidate ID,
   prepared project ID, edition ID, expected saved project version, and
-  validated candidate. Bind the single-use apply approval to the candidate
-  content and displayed diff at that version. The
-  main process loads the saved source and constructs the replacement itself;
+  validated candidate. Main checks the scoped grant, candidate content,
+  target, and revision before mutation. The main process loads the saved
+  source and constructs the replacement itself;
   do not accept a model-supplied project document. Replace only that edition's
   story, set its `reviewState` to `draft`, and preserve all other fields and
   editions. Use the existing `ProjectStore.save` validation, serialized saves,
   on-disk version checks, and atomic replacement. Require a clean workspace
   at apply time. A newer manual edit or save makes the comparison stale;
-  require a fresh diff and explicit acceptance at the new revision. If the
+  require a fresh diff and permission evaluation at the new revision. If the
   selected story changed, generate a new candidate with fresh send consent.
 
   After successful save, update both editor and chat views and create one
@@ -380,7 +405,9 @@ it does not make A2UI itself a canvas-session protocol.
 
 ### Proposed chat revision
 
-All requirements in this section are **Proposed**. Their acceptance checks
+Requirements in this section are **Proposed**, except the accepted bounded
+A2UI profile, Pack extension, CHAT-57, model-default amendment, and PERM-9
+approval amendment identified below. Their acceptance checks
 are **Planned**. They take precedence over the baseline only for the behaviors
 they explicitly replace.
 
@@ -478,8 +505,9 @@ they explicitly replace.
   envelope, but remains description-only. The model receives only the
   project description, fixed draft instructions, and response schema in one
   call; it receives no selected resources, prior chat, or other project
-  context. The candidate remains unavailable until its complete Story passes
-  validation. A Markdown link opens only after an explicit click through the
+  context. Under the accepted CHAT-57 amendment, a question-only result has no
+  Story; a replacement candidate remains unavailable until its complete Story
+  passes validation. A Markdown link opens only after an explicit click through the
   trusted external-link action, and only for an HTTP(S) URL with no embedded
   credentials.
 
@@ -502,9 +530,11 @@ they explicitly replace.
   whitespace-only text, a missing model (or a missing edition for an edition
   request), unsupported selected context, recording/transcription, or an
   active request blocks Send with a specific
-  reason. Preserve the draft on preflight/send failure. Allow one outstanding
-  request or candidate, as before; review or discard the candidate before
-  sending another request.
+  reason. Preserve the draft on preflight/send failure. In Project Chat, allow
+  one outstanding request or transient candidate; resolve the candidate before
+  sending another request. Pack Chat can refine an unaccepted Pack draft as
+  specified in [Pack Creator](./product-packs.md#unified-pack-authoring-experience-proposed);
+  it still allows only one active request at a time.
 
   While a request runs, the circular Send control becomes **Stop response**.
   Stop requests SDK cancellation and marks the request abandoned immediately;
@@ -595,8 +625,12 @@ cannot route project creation through these edition-only contracts.
 
 #### Proposed edits in the editor
 
-- **CHAT-41:** On a valid response, open the selected edition's existing editor
-  in **Proposed changes** mode. Place the diff on the actual cue/action fields
+- **CHAT-41:** On a valid response with changes, open the selected edition's
+  existing editor in **Proposed changes** mode. Under the accepted approval
+  amendment, normal mode waits for explicit per-change acceptance. If a
+  future explicitly enabled Autopilot applies first, show the actual applied
+  diff and label it as applied instead. Place
+  the diff on the actual cue/action fields
   and ordering rows, not only in chat. Keep the saved source and unsaved author
   buffer separate from the candidate. Do not write proposed text into normal
   editable fields as if it were already saved. Chat may show a short summary,
@@ -613,8 +647,9 @@ cannot route project creation through these edition-only contracts.
 
   Cover narration, action kind/summary/target, additions, removals, and
   cue/action ordering. Show empty values explicitly. Use stable IDs, never row
-  position, to match source to candidate. Expose all changes before Apply,
-  including items outside the current selection. Changes that are both moved
+  position, to match source to candidate. Make all changes available for review
+  when pending and after Apply, including items outside the current selection.
+  Changes that are both moved
   and edited carry both labels. Use word/line highlights for text and
   field-level Before/After for structured values; raw YAML is not the primary
   authoring view. M1 must not display Pack component IDs, Pack fields, pickers,
@@ -629,9 +664,12 @@ cannot route project creation through these edition-only contracts.
   visible. This visual direction does not add Loop collaboration or sync.
 
   A sticky editor review bar identifies the edition, source revision, change
-  counts, and **Apply changes** / **Discard**. Apply accepts the whole change
-  set once through CHAT-37's guarded save path; no partial apply, automatic
-  apply, or weaker approval on an A2UI card. A no-change response has no
+  counts, and, for a pending candidate, **Apply changes** / **Discard**.
+  Under the accepted amendment, **Apply changes** opens or focuses the inline
+  chat/card approval; explicit acceptance there applies the whole change
+  set once through CHAT-37's guarded save path and PERM-9. Do not use a
+  modal approval. There is no partial apply
+  or weaker authorization on an A2UI card. A no-change response has no
   enabled Apply control. Discard removes only the candidate and review
   decorations, without changing source or manual edits. Successful Apply
   shows **Undo changes** in the editor using the existing one-step,
@@ -641,7 +679,8 @@ cannot route project creation through these edition-only contracts.
   candidate invalidates Apply. Never overwrite manual edits or silently
   rebase the comparison. Refresh the diff only after resolving dirty work;
   require a new Send if the source story changed. A safe refresh against an
-  unchanged story still requires a new Apply gesture. Preserve open canvas
+  unchanged story still requires a new per-change acceptance and current
+  permission evaluation. Preserve open canvas
   identity, scroll position, and selection by ID across review, Apply,
   Discard, and Undo. If the selected item is removed, select its nearest
   surviving parent and explain the change; Undo restores the prior selection
@@ -661,9 +700,33 @@ cannot route project creation through these edition-only contracts.
   validates them and the client renders only the trusted catalog. Use the
   app-owned renderer, not an SDK canvas renderer, plugin loader, webview, or
   general tool dispatcher. A2UI can guide the author to the editor review;
-  it cannot authorize Apply, Undo, a send, microphone access, or an external
-  effect. A valid story candidate remains reviewable if its optional A2UI
-  surface fails validation.
+  it cannot authorize Apply, Undo, microphone access, or an external effect.
+  The accepted CHAT-57 question-answer control is the narrow exception for
+  an explicit author-initiated model request, not an autonomous send. A valid
+  story candidate remains reviewable if its optional A2UI surface fails
+  validation.
+
+**Pack authoring extension — Accepted.** The Pack workspace uses this same
+chat, composer, and validated A2UI host, not a separate text box. A Pack
+creation response may propose an A2UI surface that summarizes findings and
+offers **Open gallery**, **Open references**, or **Open browser**. These are
+host-owned navigation actions only: main resolves the current Pack and
+validates the request, surface, revision, owner, and tab binding before
+opening a registered canvas. The current bounded profile does not yet
+declare these actions; a Pack-specific catalog extension and its schemas
+must be approved and tested before enabling them. Unknown, stale, malformed,
+or historical actions do nothing. Except for an explicit CHAT-57 question
+answer, no A2UI action starts a model request; no A2UI action grants capture,
+edit, rights, or acceptance. A broken surface cannot hide the candidate or chat.
+See [Pack Creator](./product-packs.md#unified-pack-authoring-experience-proposed)
+and [ADR 0018](../architecture/decisions/0018-pack-authoring-in-shared-workspace.md).
+The proposed default model selection for generation is in
+[AI-22](./ai-decision-layer.md#generation-model-default-proposed); it does not
+offer the SDK `Auto` model or replace an explicit valid author choice.
+The optional Pack component/control context chip follows the binding and
+stale-target behavior in
+[Pack Creator](./product-packs.md#unified-pack-authoring-experience-proposed).
+Normal Send sends the disclosed request without a second approval.
 
 #### Unified composer
 
@@ -698,9 +761,9 @@ cannot route project creation through these edition-only contracts.
 
   | Mode | Description in selector | Proposed boundary |
   | --- | --- | --- |
-  | Interactive | Propose story edits for you to review. | Default; one request produces at most one candidate; Apply remains explicit. |
+  | Interactive | Propose story edits for you to review. | Default; one request produces at most one candidate; explicit acceptance is required for each change set, even with remembered permission. |
   | Plan | Describe a plan without changing the story. | Disabled with **Not available: Plan mode does not produce a reviewable candidate** until its separate adapter is delivered; no Story, candidate, or Apply action. |
-  | Autopilot | Continue supported steps with less input. | Visible but disabled with **Not available: multi-step execution is not implemented** until a separately specified runner exists. It never means automatic Apply or external approval. |
+  | Autopilot | Continue supported steps with less input. | Proposed and disabled with **Not available: multi-step execution is not implemented** until a separately specified runner exists. Only explicit enablement may allow automatic Apply; permission and technical checks still apply. |
 
   Mode labels describe app policy, not an assertion that the installed SDK
   supplies those modes. Switching mode never sends, discards a candidate, or
@@ -713,6 +776,16 @@ cannot route project creation through these edition-only contracts.
   states. Never insert a fake model, fallback model, or invented capability.
   Expose the selected model, reasoning effort, and context-window capability
   together. Do not require opening global Settings for every send.
+
+  **Task-default amendment — Accepted.** Show the actual resolved model and
+  whether it is the task default or the author's explicit choice beside the
+  composer, including in Pack creation. Let the author choose a compatible
+  model in the existing picker or return to **Use task default**. While
+  resolution is pending or unavailable, explain the state and preserve the
+  draft. A normal Send or Create uses the displayed model without another
+  approval. The policy, account binding, failure behavior, and unresolved
+  migration are in [AI-22](./ai-decision-layer.md#generation-model-default-proposed).
+  This does not offer the SDK `Auto` model.
 
   Under the Proposed readiness amendment, show **Checking Copilot…** while
   the check runs; otherwise explain unavailable models and direct the author
@@ -1197,6 +1270,96 @@ cannot route project creation through these edition-only contracts.
   This Changes-view flow does not satisfy CHAT-41’s Planned inline field/order
   diffs or Next/Previous navigation.
 
+- **CHAT-57 — Question and no-change results (Accepted):** Use the same
+  result presentation in Project and Pack Chat. If a valid response proposes
+  no actual changes, show its assistant message, including any question, with
+  a **No changes proposed** status. A question-kind response also provides a
+  validated A2UI question and answer controls in chat or its registered Canvas.
+  The author's explicit answer control starts a new disclosed model request;
+  it does not create or accept a Story or Pack change. The composer remains
+  available for a typed reply. Do not show `0 cues · 0 changes`, present an
+  empty candidate as a completed draft, or offer **Review changes** when
+  there are no changes to review. Do not invent a
+  reason or suggest that the author supplied no description.
+
+  For **Generate draft**, keep the `project description only` disclosure.
+  The author can edit and save the project description before choosing
+  **Generate draft** again, or reply through normal Chat.
+  The accepted response contract below explicitly distinguishes a question-only
+  result from a complete replacement Story. An empty Story is not a
+  question-only marker: it can be a replacement that removes all cues.
+
+  Bind a question surface and its answer controls to the completed request,
+  current Project/edition or Pack owner, owner epoch, source revision,
+  question result, surface, and host-issued control identity, without
+  requiring an active proposal. The host retains the question binding after
+  the one-turn SDK owner closes; it does not retain or reuse that SDK session.
+  The author sees the answer and all included context before activating the
+  control. Main validates the binding and disclosed payload before dispatch,
+  consumes the control once, and starts a fresh request and SDK owner.
+  Stop, owner or revision change, supersession, close, reopen, duplicate
+  activation, or an invalid control makes the old action inert. Failed
+  preflight sends nothing and preserves the answer for a deliberate retry.
+  Do not silently include prior messages, selected evidence, or canvas state;
+  only context selected and disclosed under the normal request contract is
+  sent. The explicit answer is the Send gesture; do not add another
+  model-Send approval. A reply can produce a change proposal, but normal mode
+  still requires separate inline acceptance of that change set.
+
+  Record the accepted safe no-change diagnostic only after schema and privacy
+  review: exactly `timestamp` (app-generated ISO time), `event`
+  (`chat-no-change`), `requestId` (a validated app-issued UUIDv4), and
+  `outcome` (`question` or `unchanged`). Reject other fields.
+  Never record the question, answer, prompt, model output, secrets, or raw
+  error. This is not a request failure and is not implemented by the existing
+  failure-only diagnostic logger.
+
+  Offer **Use reply context** on a no-change result. On explicit selection,
+  insert the complete assistant message and the current saved project
+  description as separately labelled, editable text in the composer, without
+  overwriting existing text. Label the description as current; do not claim it
+  is the original request snapshot if it changed. The author can edit or
+  remove the inserted text and add an answer before normal Send. The included
+  text is part of `message` and is visible in Request details; no other chat
+  history is included. Bind a Project action to the result's project and
+  edition; if they are no longer current, explain the mismatch and insert
+  nothing.
+  If the text cannot fit the composer limit, explain that and insert nothing
+  rather than silently truncating or replacing the draft. In Pack Chat the
+  same action is bound to the result's Pack workspace and uses its current
+  saved Pack brief, not unselected references or evidence. Check that the same
+  Pack workspace is current before selection and again before insertion,
+  including after any asynchronous work. If the Pack was switched or the
+  workspace was replaced, explain the mismatch and insert nothing, even if
+  the author has switched back. Preserve the existing composer text. If no
+  saved description or brief exists, say so and insert only the assistant
+  message; the author can add context.
+
+  Neither the context action nor editing sends a request. A Chat reply uses
+  only the context disclosed for that request; it does not silently add the
+  earlier description. In Project Chat, a pending transient candidate blocks
+  another request under CHAT-40; preserve it and the composer text when a
+  Send is blocked. The author must resolve that candidate before sending.
+  This guard does not block refinement of an unaccepted Pack draft. A valid
+  no-change result creates no candidate and does not change the saved story
+  or review state.
+  It grants no permission and causes no mutation.
+
+  Determine whether review is available from the actual validated diff, not
+  the number of cues or the assistant's wording. A valid proposal that removes
+  all cues can still have changes. Keep its actual before/after diff available
+  for review, whether it is pending or already applied. Under the accepted
+  [PERM-9 amendment](./scoped-permissions.md#intended-behavior-and-requirements),
+  normal mode requires explicit acceptance even with a matching grant. Only
+  future explicitly enabled Autopilot may automatically Apply. Retain the
+  actual before/after diff after Apply, show the applied state, and preserve
+  the existing guarded Undo path and its availability checks. Do not claim
+  an automatically applied diff was reviewed or approved. If a
+  response has real changes and a question, show both and follow the same
+  permission and validation rules. Invalid or incomplete output follows the
+  existing failure handling; it is not a valid question-only response or
+  candidate.
+
 #### Cross-edition chat and canvas scope (Proposed)
 
 The cross-edition feature remains Proposed. Its bounded D1 technical
@@ -1392,8 +1555,11 @@ implementation checks remain Planned.
   Editor/Changes instance. Keep one outstanding request or candidate batch in
   the workspace.
 
-  One explicit **Apply changes** accepts the complete reviewed batch through
-  one main-owned project operation at the expected source revision. Require
+  The accepted PERM-9 amendment requires the author to accept the complete
+  batch inline in normal mode, even with a matching grant. Apply uses one
+  main-owned project operation at the expected source revision. Only a future
+  explicitly enabled Autopilot may automatically Apply; keep the per-edition
+  diffs reviewable after it and do not claim prior review. Require
   clean buffers and revalidate every target and Story. Construct the next
   project from the saved source; replace only the requested stories, set
   changed editions to `draft`, and preserve every other field and edition.
@@ -1549,6 +1715,18 @@ implementation, M1/M1b closeout, or M2. It adds no agent registry framework,
 autonomous scheduler, delivery dates, permissions, or new agent type.
 
 #### Canvas and owning-session integration (Proposed)
+
+**Pack scope — Proposed.** Extend the registered canvas and owner model to a
+standalone Pack workspace. Gallery, Pack references, and the reference
+browser have distinct instances and app-owned Pack bindings; an SDK instance
+ID is not a Pack ID. The existing app-owned browser appears in its own tab.
+The gallery is an isolated generated-code surface, not an SDK renderer or a
+trusted app renderer. Main checks canvas type, action, workspace, owner,
+request, revision, and epoch before and after asynchronous operations.
+Closing or switching a tab must hide the native child viewport and revoke
+stale input without cancelling or changing unrelated Pack work. SDK
+unavailability leaves local content accessible but makes SDK actions
+unavailable; it must not grant an unbound fallback.
 
 - **CHAT-50:** Use a real SDK owner for registered native canvases, with
   app-owned rendering and validated operations. The F1 design gate has a
@@ -2259,16 +2437,36 @@ Extend those boundaries for chat rather than changing the M1 generation input.
   must match one requested target exactly once, and each Story must pass the
   existing Story schema. The Markdown `message` also has a 16,000-character
   limit. Reject unrequested fields. The single-edition, no-resource prompt
-  stays exactly `{message, story}`. M1 **Generate draft** keeps its
-  description-only input and uses CHAT-40's response envelope and bounded
-  Markdown stream. The separate legacy Story-only generation API remains
-  unchanged.
+  stays exactly `{message, story}`. Under CHAT-57, M1 **Generate draft**
+  keeps its description-only input and bounded Markdown stream, but uses a
+  strict discriminated response instead: `{ "kind": "question", "message":
+  string, "a2uiMessages": string[] }` for a question with no Story, or
+  `{ "kind": "replacement", "message": string, "story": Story,
+  "a2uiMessages": string[] }` for a complete replacement. Require a nonempty
+  question message, reject mixed or unknown fields and invalid variants, and
+  apply the same message and A2UI limits and validation. The accepted question
+  variant is also available for single-edition, batch, and Pack requests,
+  with no `story`, `editions`, or Pack candidate in that variant. Existing
+  complete replacement shapes and their input boundaries remain unchanged.
+  A question variant requires one valid bounded question surface with a
+  nonempty question and 1–8 distinct static answer controls. Each control
+  carries 1–500 characters of visible answer text. Malformed, empty, mixed,
+  or unknown variants cannot create a Story, Pack candidate, or send.
+  If the interactive surface cannot be validated, show the question as inert
+  text with the normal composer; do not manufacture answer controls.
+  Compare a validated
+  replacement against the saved Story bound to the request locally; the
+  saved Story is not sent to the model. A replacement with no diff is a
+  no-change result, and an empty replacement that removes existing cues is a
+  real diff. A question-only result never becomes a candidate or mutation.
+  The separate legacy Story-only generation API remains unchanged.
 
   Use a bounded incremental root-message JSON parser to display only the
   Markdown `message` field. Never display raw JSON, partial Story data, or
   partial A2UI data. The final strict response is authoritative. A malformed,
   incomplete, or oversized response produces no candidate or surface. Create
-  a candidate only after full Story validation. Activate an A2UI surface only
+  a replacement candidate only after full Story validation and a real diff.
+  Activate an A2UI surface only
   after decoding and validating every message. For Markdown links, invoke the
   trusted external-link action only after an explicit click, and only for an
   HTTP(S) URL with no embedded credentials.
@@ -2633,7 +2831,10 @@ owning session and domain context; never replay user actions, mutations,
 requests, or approvals. These methods are a verified SDK surface, not proof
 that Demo Creator has implemented canvas routing.
 
-### Bounded A2UI 1.0 profile — Proposed
+### Bounded A2UI 1.0 profile — Accepted
+
+The bounded profile and CHAT-57 answer extension were accepted on 2026-11-10.
+Implementation and validation remain Planned.
 
 The upstream A2UI 1.0 schemas, catalog, and fixtures are vendored at the
 immutable commit in CHAT-7. The source manifest records SHA-256 digests.
@@ -2646,16 +2847,21 @@ Main decodes and validates the complete array before accepting at most one
 surface per response. It supports
 `createSurface`, `updateComponents`, `updateDataModel`, and `deleteSurface`.
 The full protocol defines other message types, but this profile rejects them.
-The renderer does not send A2UI actions back to the model.
+The renderer does not send raw A2UI actions to the model. The accepted
+CHAT-57 answer control is a host-validated explicit user Send, not a raw
+protocol action or a general action channel.
 
 Main validates the full batch before it attaches a host-owned surface to the
-candidate. The host projection contains the active request ID, saved project
+candidate. A question-kind result instead has its own app-held question
+binding and requires no candidate. The host projection contains the active request ID, saved project
 version, a host-generated surface ID, the fixed `root` component ID, and the
 validated catalog components. These fields are not model authority. The
-surface remains active only while its candidate, request, project, and saved
-version remain current. Stop, discard, Apply, source invalidation, or project
-switch removes its actions. Reopen restores inert text history, not live
-protocol messages or bindings.
+surface remains active only while its relevant candidate or question binding,
+request, owner, and saved version remain current. Stop, discard, Apply,
+source invalidation, or project switch removes affected actions. A completed
+question's app-held binding can survive its SDK owner's cleanup, subject to
+CHAT-57. Reopen restores inert text history, not live protocol messages or
+bindings.
 
 | Wire message | Accepted shape and lifecycle |
 | --- | --- |
@@ -2675,7 +2881,7 @@ to depth 8. The app accepts one surface only.
 | `Text` | Only static `text`, at most 4,000 characters, and the `caption` or `body` variant. No data paths, interpreted markup, automatic links, or template binding. | Escaped Fluent Text |
 | `Column` | Only an explicit child list with 1–16 IDs and optional alignment. | Host-owned vertical layout using Fluent tokens |
 | `Row` | Same explicit child-list shape as Column. | Responsive host-owned horizontal layout using Fluent tokens |
-| `Button` | Only a Text child and a local `functionCall` to `reviewStory` or `openCurrentEditor`, with empty arguments and the app catalog ID. | Fluent Button with matching visible and accessible names |
+| `Button` | Only a Text child and a local `functionCall` to `reviewStory`, `openCurrentEditor`, or the question-only `answerQuestion`, with empty arguments and the app catalog ID. | Fluent Button with matching visible and accessible names |
 
 IDs are 1–64 ASCII letters, digits, underscores, or hyphens. The tree has one
 `root`, maximum depth 8, no cycles, dangling references, shared children, or
@@ -2692,11 +2898,13 @@ Only these actions are enabled:
 | --- | --- |
 | `reviewStory` | Exact Button label **Review in editor**. Main checks the active candidate, request, saved revision, and current Button binding. Opens the selected edition editor; it does not Apply. |
 | `openCurrentEditor` | Exact Button label **Open edition editor**. Main checks the active candidate, request, saved revision, and current Button binding. Opens the existing edition canvas at its retained selection; it does not read or write project content. |
+| `answerQuestion` | Only on a validated question surface. The host binds each displayed answer to its own button and exact text; no model-supplied target or renderer-supplied arbitrary payload is authority. A trusted explicit activation sends that answer through CHAT-57's disclosed, owner-bound new-request path, without requiring a proposal. |
 
-An accessible Button activation asks main to authorize one of these local
-navigation actions. Main resolves the project and edition from current app
-state, never from model-supplied parameters. A2UI 1.0 renderer-to-agent
-`action` messages and remote function calls are not sent. Forged, stale,
+An accessible Button activation asks main to authorize the declared action.
+Main resolves the Project/edition or Pack owner from current app state, never
+from model-supplied parameters. The question answer is passed as a normal
+disclosed model message, not as an A2UI renderer-to-agent `action` message.
+Remote function calls are not sent. Forged, stale,
 deleted, historical, unknown, or invalid bindings dispatch nothing.
 Apply/Discard/Undo remain trusted editor controls. Do not register the wider
 CHAT-13 function list.
@@ -2819,6 +3027,8 @@ authorized implementation/validation task; none occurs during this design.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| The task-default model is clear and controllable before Send or Create. | With injected inventories, exercise both tiers, pending and unavailable resolution, manual override and return to task default, stale task context, and an account change. Check the displayed model matches the request, the draft survives, and no second approval or hidden model request occurs. | Planned |
+| Pack chat, A2UI and canvases share the app workspace without sharing authority. | Fake SDK and protocol tests open the three Pack tabs from validated actions; reject foreign, stale and forged bindings, unavailable SDK, unauthorized Send or acceptance through A2UI, and all answer actions without explicit author activation. Confirm untrusted gallery code cannot invoke SDK canvas or host actions. | Planned |
 | Copilot checks automatically without a manual-first row (CHAT-36/44 readiness amendment). | With a deferred fake SDK, exercise startup and Copilot Settings entry together. Assert one owned check, a visible labelled Fluent spinner and polite status while pending, no manual-first Check button, and Ready only after authentication, model validation, and identity recheck. Reopen, search, select, and render Settings repeatedly; assert no extra settled checks or automatic failure retry. Explicit Retry starts one new attempt. | Planned |
 | The connection card uses only reported account evidence (CHAT-36/44 readiness amendment). | Supply host/login together, independently absent, empty, malformed, and containing markup or credential-bearing URLs. Assert safe text, no invented host or account, and valid readiness despite missing optional identity. Reject signed-out and non-user auth before model listing. Assert distinct no-model, runtime-unavailable, failure, and timeout states; no success badge for authentication alone and no avatar, display name, plan, credits, percentage, or reset fields. | Planned |
 | Readiness remains bound to its observed authentication and client (CHAT-36/44 readiness amendment). | Change stored-user authentication or reported host/login between auth and model completion, lose an optional known identity, reset the client, sign out, and supersede the attempt. Assert a final stored-user/identity recheck or equivalent proven generation, rejection of mismatched results, removal of current-safe old identity, and no relabelling of the old client's model cache. Resolve or reject old work afterward; it cannot change the replacement snapshot. | Planned |
@@ -2844,7 +3054,7 @@ authorized implementation/validation task; none occurs during this design.
 | Normal edition Chat resumes without bootstrap leakage (CHAT-55). | After creation, explicitly send an edition request. Assert its existing exact payload, fresh request/session ownership, unchanged Apply/Undo guards, and no Welcome history or automatic Story generation. | Planned |
 | Welcome persistence restores text, not authority (CHAT-55). | Save/reload Welcome metadata, corrupt it, and interrupt a request. Assert bounded inert history, retained draft where saved, inactive controls, no SDK bootstrap, no project adoption, and no automatic resend. Fail metadata saving before Send and during close; assert zero dispatch, retained text, and the pending-metadata close guard. | Planned |
 | Send is one deliberate action with exact, disclosed context (CHAT-40). | Fake SDK: Enter and Send each dispatch once with exact no-resource `{message, story}`, displayed instructions/schema/model/effort, and no ambient data. Opening Request details never gates Send. For selected resources, compare prompt and attachment bytes/digests with the disclosed snapshot. For the bounded page flow, local capture and text redaction precede normal Send; the PNG is sent as captured unless the author explicitly makes a manual redaction edit. No separate page approval is required. M1 Generate draft stays description-only. | Planned |
-| M1 Generate draft posts its disclosure and runs without a confirmation dialog (CHAT-35). | In Electron with a fake SDK, click **Generate draft** and verify one visible chat message with a separate `project description only` disclosure line, one request, and no modal. Check the request includes only `project.description`; confirm the candidate remains separate until explicit **Apply** or **Discard**. | Planned |
+| M1 Generate draft posts its disclosure and runs without a confirmation dialog (CHAT-35, PERM-9). | In Electron with a fake SDK, click **Generate draft** and verify one visible chat message with a separate `project description only` disclosure line, one request, and no modal. Check the request includes only `project.description`; exercise matching and missing grants and confirm the candidate follows PERM-9, validation, and save guards. | Planned |
 | Description-only draft streams only its bounded Markdown field (CHAT-35, 40). | With a deferred fake SDK response, click **Generate draft**. Confirm that the request remains description-only and that only matching root `message` deltas appear as Markdown. Invalid or canceled results show no candidate; no Story or A2UI data appears in the stream. Verify that the separate legacy Story-only generation API remains unchanged. | Planned |
 | Interactive streaming shows only bounded Markdown and never previews unvalidated output (CHAT-40). | Exercise single-edition, multi-edition, and one-target Reference/resource requests with deferred final responses; assert incremental `message` deltas appear before final completion. Feed valid, split, malformed, oversized, truncated, and reordered root-message deltas plus tool, subagent, and reasoning events. Confirm only the matching root `message` field appears as Markdown; no raw JSON, Story, or A2UI data appears. Confirm no candidate becomes active before the final response schema and Story validation pass. Validate A2UI messages separately: suppress invalid surfaces without rejecting a valid Story. Verify the 16,000-character message limit and exact single-edition and batch response shapes. | Planned |
 | Current requests show pending feedback and retain completed replies (CHAT-33, 39–40, 54). | With a deferred fake SDK in Electron, send each supported request shape. Before any delta, assert a visible pending indicator. Complete, error, and Stop; assert the indicator ends, any remaining partial text is labelled incomplete, late events are ignored, and the next request has no earlier partial text. Complete a batch, reopen, and verify the sent user message and full validated assistant Markdown remain visible, including a response at the message length limit, not only a fixed summary. Assert restored transcript never enters a model request. | Planned |
@@ -2875,6 +3085,10 @@ authorized implementation/validation task; none occurs during this design.
 | All three panels collapse, reopen, and resize without losing work (CHAT-47). | In Electron, collapse and reopen Projects, canvas workspace, and Chat. Resize each splitter by pointer and keyboard; check bounds, accessible values, minimum sizes, focus, recoverability, and no overflow at 640/720/800/1280 CSS pixels and 200% zoom. Confirm editor and composer state remains intact. | Planned |
 | The tabbed canvas host preserves editor state and exposes only delivered types (CHAT-48). | Switch between Editor and Changes while unsaved edits and selections exist. Confirm Activity is marked Proposed until implemented; Preview and Renders do not appear as inactive controls. | Planned |
 | Changes shows real Demo Creator diffs and safe actions (CHAT-49). | Use a real candidate with added, changed, removed, and moved story items. Verify filtering, hierarchy, counts, before/proposed and before/saved labels, changed-item navigation, and guarded Apply/Discard/Undo. Follow **Review changes** in Chat to the affected edition's Changes view, then **Open in editor** to its Editor view. Verify saved-item or surviving-parent selection, preserved candidate/unsaved work/source, and focus return to the live Chat review control after closing the edition. Do not count this navigation check as evidence for CHAT-41's Planned inline diffs or Next/Previous navigation. For the proposed project-history extension, verify named local checkpoints, committed-versus-working-tree state, compare, and restore through the guarded project-store path; confirm no arbitrary file staging or history rewrite appears. | Planned |
+| Question and no-change responses are honest and actionable across Project and Pack Chat (CHAT-57). | For description-only generation, test the question variant without a Story, a replacement identical to the saved Story, and an empty replacement that removes every cue. Reject mixed, malformed, and incomplete variants; verify the saved Story is not sent. Show no review action for a question or no-op. For deletion with and without a matching grant, verify the actual pending diff is reviewable and no Apply occurs before explicit inline acceptance. Verify Remember does not accept a later change, denial causes no mutation, and stale revision, cancellation, and guarded Undo remain safe. Autopilot remains disabled until separately delivered; test that only its future explicit enablement can permit automatic Apply and does not imply review. With a pending Project candidate, block a new request and preserve it and unsent text; resolve it before a later Send. With an unaccepted Pack draft, send a refinement after the prior request ends and check owner, revision, and acceptance safeguards. Use **Use reply context**, edit the inserted text, and Send; compare the exact `{message, story}` input with the visible message and verify no other history or undisclosed context. Change or remove the saved description, switch project or edition, exceed the composer limit, and test existing unsent text. Exercise the action for a Pack brief without evidence; switch Packs before and during delayed insertion, including switching back, and verify no stale content is inserted. Confirm context insertion causes no request or mutation, and no extra Send approval occurs. Check keyboard access and screen-reader status without moving focus. | Planned |
+| Question-only A2UI answers are explicit, scoped, and safe (CHAT-57). | Exercise Project draft, single and batch Chat, and Pack question variants with no Story, editions, or Pack candidate. Validate question/answer controls and reject mixed, malformed, oversized, empty, unsupported, or executable content; show no `0 cues · 0 changes` or review action. Activate a valid answer without a candidate and assert one disclosed request with a fresh owner, exact answer, no extra Send approval, and no implicit history or evidence. Reject forged, stale, switched-owner, changed-revision, stopped, superseded, reopened, and replayed controls; preserve the answer on preflight failure. Verify a resulting proposal still needs separate inline acceptance. | Planned |
+| Normal-mode changes require inline acceptance even with remembered permission (CHAT-37 / PERM-9). | Test single and batch changes with no grant and with a matching remembered grant; require a fresh inline acceptance for each change set. Check Remember scope, denial, stale and replayed approvals, cancellation, and guarded Undo. Verify Autopilot is disabled until delivered and that only its future explicit enablement can permit automatic Apply under the same permission and validation checks. | Planned |
+| No-change diagnostics contain only approved safe facts (CHAT-57). | After event schema and privacy approval, test question and unchanged results with synthetic prompt, answer, and secret canaries. Assert only the fixed event, validated request ID, timestamp, and fixed outcome are recorded; reject extra fields and malformed IDs. Confirm no request failure is claimed and no prompt, answer, model output, or secret reaches diagnostics. | Planned |
 | Navigation respects project and edition ownership (CHAT-53). | Open project details and References, then switch edition-owned Editor/Changes tabs and restore old metadata. Confirm no peer project/reference/edition-navigation canvas tabs, no transferred canvas identity, and preserved edits/selection/scroll. | Planned |
 | Chat mentions preserve explicit targets and bounded context (CHAT-54). | Fake SDK plus Electron: Type `@` and confirm that the small scrollable suggestion list appears directly, without a dropdown or select control. Use enough items to verify scrolling. Select an item by pointer and keyboard; confirm that its removable mention tag appears, its readable label is inserted at the caret, and focus returns to the composer. Use the accessible picker and keyboard; insert and remove edition and Reference mentions at the caret; verify literal and pasted `@` text stays plain until selection. Test duplicate names, rename, delete, stale IDs, and project changes. Confirm edition mentions resolve by ID as update targets; selected References are context only, show exact included content in optional Request details, and never broaden to linked or unselected content. Unsupported or unavailable Reference content blocks Send instead of being omitted. Selection never sends or applies. | Planned |
 | Selected image References show real thumbnails before Send (CHAT-54). | Offline renderer and recording-model fixtures: retain a synthetic clipboard PNG, select it through a mention and Add to Chat, and assert that the rendered image source matches the trusted preview result. Verify one tile per ID, readable duplicate-name context, uncropped fitting, wrapping, concise scope, loading/error states, and no document/video preview generation. With Copilot unavailable or an incompatible-image model selected, assert that the local image still appears, existing Send capability checks remain unchanged, and selection/preview causes zero model requests. | Planned |
@@ -2929,7 +3143,7 @@ initial helper failure and the completed verification results.
 | M1b approval controls cannot authorize an absent, rejected, inactive, or changed request. | Stub the SDK send and local apply boundaries; test no request, rejection, consumed/reopened requests, changed details, and a valid current approval. Confirm each valid approval runs only its displayed operation, once, with no external action binding. | Partial: `npm test` verifies that missing, canceled, or stale consent cannot send and a consumed apply approval cannot apply twice. The Electron smoke verifies that canceling the preview sends nothing and that a fresh review is needed to send. Reopen and changed-detail approval cases remain untested. |
 | M1b sends only the exact consented message and selected saved story; M1 generation stays description-only (CHAT-35). | Seed distinct values in project/edition metadata, other editions, references, paths, media, chat history and canvas state. Inspect both request paths with a fake SDK. Assert byte-for-byte equality with each reviewed prompt and no hidden context; cancel and alter bound details before send and verify no request. Literal text intentionally present in the previewed story is not expanded or fetched. | Partial: `npm test` and the Electron smoke use a fake SDK to compare the preview with the exact `{message, story}` prompt; tests also verify cancel and stale-source rejection before send. Existing M1 tests keep Generate draft description-only. The live M1b run compared the actual SDK prompt byte-for-byte with the reviewed synthetic `{message, story}` payload and checked the displayed instructions and response schema against the SDK call. Cancel sent nothing. The full seeded data matrix remains untested. |
 | M1b preserves stored sign-in, live-model selection and fresh-session isolation (CHAT-36). | Reuse the M1 SDK configuration checks for chat; verify a fresh session per send, no tools/discovery/history, disconnect/cleanup, and no provider/model/auth fallback on failure. Verify startup readiness, the checking/ready/issue indicators, and Settings retry without sending project content. Separately verify one consented synthetic live request; fixture results do not prove live isolation. | Partial: `npm test` (`test/copilot.test.ts`) checks stored-user auth, the selected model, no tools/discovery/session history, distinct session folders for two requests, and cleanup. `npm run smoke:electron` uses a fake SDK to check startup failure, Settings retry, ready and issue badges, accessible status labels, and a later renderer startup check; the fake sends no project content. The live M1b run verified stored-user authentication, selection of `gpt-6.1-sol`, and one actual SDK response. It checked empty isolated working/configuration folders and disabled tools, MCP, discovery, hooks, skills, session storage, and extensions. The session disconnected, its folders were removed, and runtime shutdown completed after saved-state verification. No failure fallback was exercised by this live request. |
-| A reviewed replacement applies once to only the selected edition and can be undone safely (CHAT-37). | Accept a story and confirm the other project fields are unchanged and the edition becomes Draft. Undo and compare the prior story/review state. Test duplicate apply, manual edits before apply/undo, changed disk version, invalid output and save failure; confirm no newer or partial work is overwritten. | Verified by `npm test` (`test/chat.test.ts`) and `npm run smoke:electron`: tests cover reviewed-to-Draft apply, restoring the prior story/review state, stale source during review, duplicate apply, intervening save before undo, invalid output, and failed YAML replacement. Smoke checks the shared editor and other-edition preservation. The real live response changed only the requested narration to `Welcome to the synthetic garden.` and action summary to `Open the garden overview`. The UI showed both before/after differences and left source unchanged until Apply. Apply updated the shared editor and selected edition, set Draft, and preserved all other fields and editions. Undo restored the complete original project and Reviewed state; invalid and reused undo IDs were rejected without changing source. |
+| Historical: a reviewed replacement applies once to only the selected edition and can be undone safely (CHAT-37). | Accept a story and confirm the other project fields are unchanged and the edition becomes Draft. Undo and compare the prior story/review state. Test duplicate apply, manual edits before apply/undo, changed disk version, invalid output and save failure; confirm no newer or partial work is overwritten. | Historical evidence for the tested version, not the accepted inline/Remember amendment: verified by `npm test` (`test/chat.test.ts`) and `npm run smoke:electron`: tests cover reviewed-to-Draft apply, restoring the prior story/review state, stale source during review, duplicate apply, intervening save before undo, invalid output, and failed YAML replacement. Smoke checks the shared editor and other-edition preservation. The real live response changed only the requested narration to `Welcome to the synthetic garden.` and action summary to `Open the garden overview`. The UI showed both before/after differences and left source unchanged until Apply. Apply updated the shared editor and selected edition, set Draft, and preserved all other fields and editions. Undo restored the complete original project and Reviewed state; invalid and reused undo IDs were rejected without changing source. |
 | M1b native cards and canvas actions are closed and inert outside their allowlist (CHAT-38). | Test unknown card kinds, script text, forged/duplicate approval IDs, invalid target IDs and external-operation bindings. Verify safe text fallback, no dispatch, and deep links to the same persistent M1 editor instances. | Verified by `npm test` (`test/chat.test.ts`, `test/copilot.test.ts`) and `npm run smoke:electron`: unknown stored card kinds are rejected, invalid canvas targets recover to a safe editor, forged and reused approvals cannot apply, script-like text renders inertly, and the SDK session exposes no tools or MCP servers. The smoke checks a deep link to the same editor. The live M1b run opened the affected cue from the proposal and verified inactive historical cards with no Apply, Undo, or send control after restoration. |
 | Metadata failures and interrupted saves never undo or falsely repeat a source commit (CHAT-39). | Fail YAML replacement, then fail metadata replacement after a successful YAML save. Confirm distinct outcomes and metadata-only retry. Test close while metadata is pending; verify Cancel keeps the app open and Reload recovers metadata without overwriting externally changed YAML. Restart between writes and with corrupt metadata; verify current YAML wins, historical controls stay inactive, and no SDK call or source write is replayed. | Partial: unit tests cover failed YAML replacement, metadata replacement recovery, interrupted requests, and stale project versions. The Electron smoke injects metadata failure after YAML commit, verifies a metadata-only retry does not resave source or send another request, and checks external YAML edit → metadata save failure → close Cancel → Reload recovery. The live M1b run verified saved chat/canvas metadata after Apply and Undo, then restored it after a full process restart and renderer reload without replaying a request or changing source. It also checked that metadata contained no consent, candidate, apply-approval, or undo IDs. A process restart between writes and corrupt-metadata recovery remain untested. |
 | Invalid A2UI 1.0 content cannot render or dispatch an action (CHAT-7–13, 42). | Feed an unknown component, invalid property, or executable-looking value through the pinned schema and app catalog. Assert an inert app-owned notice, no raw-payload logging, and no action; a valid Story remains reviewable. | Planned |
