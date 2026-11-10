@@ -49,6 +49,7 @@ test("project history updates do not replace an open menu", async () => {
   };
   const retryButton = { hidden: false };
   const openProjectButton = {};
+  const newPackButton = { hidden: false };
   const historyCalls: string[] = [];
   const menus: MenuHost[] = [];
   let busy = false;
@@ -66,6 +67,8 @@ test("project history updates do not replace an open menu", async () => {
     projectAutosaveState: state,
     projectHistoryMenu: null,
     projectConflict: false,
+    packScreen: false,
+    packBusy: false,
     checkingCopilot: false,
     autosaveQueued: 0,
     projectLabel: { textContent: "" },
@@ -78,6 +81,7 @@ test("project history updates do not replace an open menu", async () => {
       if (selector === "#project-history-menu") return menuContainer;
       if (selector === "#retry-project-save") return retryButton;
       if (selector === "#open-project-button") return openProjectButton;
+      if (selector === "#new-pack-button") return newPackButton;
       throw new Error(`Unexpected selector ${selector}.`);
     },
     isDirty: () => false,

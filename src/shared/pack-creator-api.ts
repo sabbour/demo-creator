@@ -1,0 +1,151 @@
+import { z } from "zod";
+import {
+  packBriefSchemaV1,
+  packSendReviewSchemaV1,
+  packWorkspaceBindingSchemaV1,
+} from "./pack-creator.js";
+import {
+  packEvidenceProvenanceSchemaV1,
+  packEvidenceReceiptSchemaV1,
+  packHashSchema,
+  packIdSchema,
+  packLimitsV1,
+  packLibraryRecordSchemaV1,
+  packTextSchema,
+  packVersionSchema,
+  type PackEvidenceReceiptV1,
+} from "./packs.js";
+
+export const packEvidenceSuitabilitySchemaV1 = z.strictObject({
+  establishes: z.array(packTextSchema).max(8),
+  limitations: z.array(packTextSchema).max(8),
+});
+export type PackEvidenceSuitabilityV1 = z.infer<typeof packEvidenceSuitabilitySchemaV1>;
+
+export const packEvidenceReviewItemSchemaV1 = z.strictObject({
+  receipt: packEvidenceReceiptSchemaV1,
+  selected: z.boolean(),
+  modelEligible: z.boolean(),
+  blockers: z.array(packTextSchema).max(8),
+  suitability: packEvidenceSuitabilitySchemaV1,
+});
+export type PackEvidenceReviewItemV1 = z.infer<typeof packEvidenceReviewItemSchemaV1>;
+
+export const packEvidenceDisclosureSchemaV1 = z.strictObject({
+  evidenceId: packIdSchema,
+  representation: packEvidenceReceiptSchemaV1.shape.representation,
+  includedForSend: z.boolean(),
+  sentAs: z.enum(["user-message", "attachment", "not-sent"]),
+  attachmentName: z.string().max(256).nullable(),
+  modelEligible: z.boolean(),
+  blockers: z.array(packTextSchema).max(8),
+  mimeType: z.string().min(1).max(128),
+  byteCount: z.number().int().nonnegative().max(32 * 1024 * 1024),
+  sha256: packHashSchema,
+  contentBase64: z.string().max(44_739_244),
+  suitability: packEvidenceSuitabilitySchemaV1,
+});
+export type PackEvidenceDisclosureV1 = z.infer<typeof packEvidenceDisclosureSchemaV1>;
+
+export const packSendDisclosureSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  binding: packWorkspaceBindingSchemaV1,
+  briefHash: packHashSchema,
+  modelId: packIdSchema,
+  selectedEvidenceIds: z.array(packIdSchema).max(128),
+  instructions: z.string().min(1).max(4096),
+  responseSchema: z.record(z.string(), z.unknown()),
+  prompt: z.string().max(8 * 1024 * 1024),
+  evidence: z.array(packEvidenceDisclosureSchemaV1).max(128),
+  approval: packSendReviewSchemaV1,
+  canSend: z.boolean(),
+  blockers: z.array(packTextSchema).max(128),
+});
+export type PackSendDisclosureV1 = z.infer<typeof packSendDisclosureSchemaV1>;
+
+export const packWorkspaceListItemSchemaV1 = z.strictObject({
+  workspaceId: packIdSchema,
+  revision: z.number().int().nonnegative(),
+  brief: packBriefSchemaV1,
+  candidate: z.strictObject({
+    candidateId: packIdSchema,
+    revision: z.number().int().nonnegative(),
+    contentHash: packHashSchema,
+    name: packTextSchema,
+    version: packVersionSchema,
+  }).nullable(),
+});
+export type PackWorkspaceListItemV1 = z.infer<typeof packWorkspaceListItemSchemaV1>;
+
+export const packLibraryAcceptancePreviewSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  binding: packWorkspaceBindingSchemaV1,
+  candidate: z.strictObject({
+    candidateId: packIdSchema,
+    revision: z.number().int().nonnegative(),
+    contentHash: packHashSchema,
+  }).nullable(),
+  packageContentHash: packHashSchema.nullable(),
+  canAccept: z.boolean(),
+  blockers: z.array(packTextSchema).max(16),
+});
+export type PackLibraryAcceptancePreviewV1 = z.infer<typeof packLibraryAcceptancePreviewSchemaV1>;
+
+export const acceptedPackBrowserItemSchemaV1 = z.strictObject({
+  record: packLibraryRecordSchemaV1,
+  name: packTextSchema,
+  product: z.strictObject({
+    productId: packIdSchema,
+    name: packTextSchema,
+  }),
+  components: z.array(z.strictObject({
+    componentId: packIdSchema,
+    name: packTextSchema,
+  })).min(1).max(64),
+});
+export type AcceptedPackBrowserItemV1 = z.infer<typeof acceptedPackBrowserItemSchemaV1>;
+
+export const packEvidenceSelectionSchemaV1 = z.strictObject({
+  binding: packWorkspaceBindingSchemaV1,
+  evidenceIds: z.array(packIdSchema).max(128),
+}).refine((value) => new Set(value.evidenceIds).size === value.evidenceIds.length, {
+  message: "Evidence IDs must be unique.",
+  path: ["evidenceIds"],
+});
+export type PackEvidenceSelectionV1 = z.infer<typeof packEvidenceSelectionSchemaV1>;
+
+export const packBrowserCapturePreviewSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  binding: packWorkspaceBindingSchemaV1,
+  captureId: packIdSchema,
+  sha256: packHashSchema,
+  capturedAt: z.iso.datetime({ offset: true }),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  provenance: packEvidenceProvenanceSchemaV1,
+  bytes: z.custom<Uint8Array>((value) =>
+    value instanceof Uint8Array && value.byteLength > 0 && value.byteLength <= 8 * 1024 * 1024,
+  ),
+});
+export type PackBrowserCapturePreviewV1 = z.infer<typeof packBrowserCapturePreviewSchemaV1>;
+
+export const packBrowserCaptureRequestSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  binding: packWorkspaceBindingSchemaV1,
+  browserId: z.string().uuid(),
+});
+export type PackBrowserCaptureRequestV1 = z.infer<typeof packBrowserCaptureRequestSchemaV1>;
+
+export const packBrowserEvidenceRightsReviewSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  binding: packWorkspaceBindingSchemaV1,
+  captureId: packIdSchema,
+  sha256: packHashSchema,
+  rights: z.strictObject({
+    licenseText: z.string().min(1).max(packLimitsV1.textBytes),
+    restrictions: z.array(packTextSchema).min(1).max(32),
+    attribution: packTextSchema,
+    allowModelContext: z.boolean(),
+  }),
+});
+export type PackBrowserEvidenceRightsReviewV1 = z.infer<typeof packBrowserEvidenceRightsReviewSchemaV1>;

@@ -37,6 +37,17 @@ export type ReferenceBrowserFixtureId = typeof referenceBrowserFixtureIds[number
 export const referenceBrowserSourceIds = referenceBrowserFixtureIds;
 export type ReferenceBrowserSourceId = ReferenceBrowserFixtureId;
 
+export function isAllowedPublicReferenceUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password &&
+      (!url.port || url.port === "443") &&
+      (url.hostname === "bing.com" || url.hostname.endsWith(".bing.com"));
+  } catch {
+    return false;
+  }
+}
+
 export interface ReferenceBrowserLayout {
   x: number;
   y: number;
@@ -48,6 +59,9 @@ export interface ReferenceBrowserLayout {
 
 export interface ReferenceBrowserCapture {
   kind: "local-only";
+  origin?:
+    | { kind: "synthetic-fixture"; fixtureId: "synthetic-reference" }
+    | { kind: "public-web"; url: string };
   captureId: string;
   browserId: string;
   png: Uint8Array;

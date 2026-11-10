@@ -1,5 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, screen, shell } from "electron";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { CopilotService } from "./copilot.js";
@@ -24,6 +25,11 @@ import {
 } from "./reference-browser.js";
 import { registerReferenceBrowserIpc } from "./reference-browser-ipc.js";
 import { ProjectReferenceOwnerResolverV3 } from "./project-reference-owner.js";
+import { PackCreatorBrowserOwnerRegistry } from "./pack-creator-owner.js";
+import { PackCreatorWorkspaceService } from "./pack-creator-workspace.js";
+import { PackCreatorEvidenceStore } from "./pack-creator-evidence.js";
+import { PackStore } from "./pack-store.js";
+import { registerPackWorkspaceIpc } from "./pack-workspace-ipc.js";
 import { configureAuthorVideoTools } from "./video-context.js";
 import { VideoToolsStore } from "./video-tools-store.js";
 import { registerVideoToolsIpc } from "./video-tools-ipc.js";
@@ -357,6 +363,19 @@ const chatMetadata = new ChatMetadataStore(app.getPath("userData"), async (sourc
 const welcomeChatStore = new WelcomeChatStore(app.getPath("userData"));
 let mainWindow: BrowserWindow | null = null;
 const projectReferenceOwners = new ProjectReferenceOwnerResolverV3(projectStore);
+const packOwners = new PackCreatorBrowserOwnerRegistry();
+const packStore = new PackStore(app.getPath("userData"));
+const packWorkspaces = new PackCreatorWorkspaceService({
+  store: packStore,
+  model: copilot,
+  createEvidenceStore: () => new PackCreatorEvidenceStore(),
+  browserOwners: packOwners,
+  workspaceOwnerDirectory: (workspaceId) => {
+    const directory = packStore.workspaceDirectory(workspaceId);
+    return existsSync(directory) ? directory : app.getPath("userData");
+  },
+  onSnapshot: () => undefined
+});
 const referenceBrowser = new ReferenceBrowserController({
   tempDirectory: app.getPath("temp"),
   fixtures: new Map([[
@@ -364,6 +383,8 @@ const referenceBrowser = new ReferenceBrowserController({
     "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\"><main>Local reference fixture</main>"
   ]]),
   projectOwnerResolver: projectReferenceOwners,
+  packOwners,
+  openPackReference: (binding, referenceId) => packWorkspaces.resolveReference(binding, referenceId),
   openProjectReference: (referenceId) => projectStore.openReference(referenceId),
   prepareReviewedPageRequest: (input, owner) => chat.prepareReviewedPageRequest(input, owner),
   assertReviewedPageReady: (requestId) => chat.assertReviewedPageReady(requestId),
@@ -375,6 +396,12 @@ registerReferenceBrowserIpc({
   ipcMain,
   controller: referenceBrowser,
   requireTrustedWindow: requireTrustedAppWindow
+});
+registerPackWorkspaceIpc({
+  ipcMain,
+  requireTrustedWindow: requireTrustedAppWindow,
+  workspaces: packWorkspaces,
+  browser: referenceBrowser
 });
 const voiceOwnerIds = new WeakMap<BrowserWindow, string>();
 function voiceOwnerForWindow(window: BrowserWindow): string {

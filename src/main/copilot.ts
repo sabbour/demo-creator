@@ -38,6 +38,8 @@ import type {
 } from "../shared/ipc.js";
 import type { ResourceBlob } from "../shared/resources.js";
 import { docxMimeType, supportsNativeDocx } from "../shared/resources.js";
+import { packCandidateOutputSchemaV1 } from "../shared/packs.js";
+import { packCreatorInstructions } from "../shared/pack-creator-prompt.js";
 import { copilotErrorMessage, unsupportedModelMessage } from "../shared/copilot-errors.js";
 import { StructuredMessageStream } from "./structured-message-stream.js";
 import {
@@ -1287,6 +1289,20 @@ export class CopilotService {
         }
         return result.resources;
       }, undefined, attachments, beforeSend);
+  }
+
+  async generatePackCandidate(
+    prompt: string,
+    modelId: string,
+    attachments: ResourceBlob[],
+    signal: AbortSignal
+  ): Promise<unknown> {
+    this.assertImageAttachments(modelId, attachments);
+    return this.generateWithSchema(
+      prompt, modelId, packCreatorInstructions, packCandidateOutputSchemaV1,
+      (value) => packCandidateOutputSchemaV1.parse(value),
+      undefined, attachments, undefined, undefined, undefined, false, signal
+    );
   }
 
   isReasoningEffortAvailable(modelId: string, effort: string): boolean {

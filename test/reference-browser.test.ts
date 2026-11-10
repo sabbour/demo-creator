@@ -4,10 +4,15 @@ import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { deflateSync, inflateSync } from "node:zlib";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { ChatService } from "../src/main/chat-service.js";
+import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
+import { PackCreatorWorkspaceService } from "../src/main/pack-creator-workspace.js";
+import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
+import type { PackStore } from "../src/main/pack-store.js";
+import { makeBinding, makeBrief } from "./pack-creator-fixtures.js";
 import { ProjectReferenceOwnerResolverV3 } from "../src/main/project-reference-owner.js";
 import { registerReferenceBrowserIpc } from "../src/main/reference-browser-ipc.js";
 import { createReferenceBrowserApi } from "../src/preload/reference-browser.js";
@@ -583,10 +588,289 @@ function createWindow(id = 1): ReferenceBrowserWindow {
     getNativeWindowHandle: () => Buffer.alloc(8),
     getContentSize: () => [100, 80] as [number, number],
     isDestroyed: () => false,
-    webContents: { isDestroyed: () => false, send: () => undefined }
+    webContents: Object.assign(new EventEmitter(), { isDestroyed: () => false, send: () => undefined })
   });
   return window as unknown as ReferenceBrowserWindow;
 }
+
+test("Pack workspace ownership is main-bound, revisioned, and exclusive", () => {
+  const registry = new PackCreatorBrowserOwnerRegistry();
+  const first = createWindow(8011);
+  const foreign = createWindow(8012);
+  const binding = registry.bind(first, "workspace-local", 1);
+  assert.equal(binding.kind, "pack-workspace");
+  assert.equal("projectFilePath" in binding, false);
+  assert.equal(registry.bind(first, "workspace-local", 1), binding);
+  assert.throws(() => registry.bind(foreign, "workspace-local", 1), /already open/);
+  assert.throws(() => registry.bind(first, "workspace-local", 0), /stale/);
+  const updated = registry.bind(first, "workspace-local", 2);
+  assert.notEqual(updated.ownerRequestId, binding.ownerRequestId);
+  assert.ok(updated.ownerGeneration > binding.ownerGeneration);
+  assert.throws(() => registry.assertCurrent(binding), /changed/);
+  registry.clear(first);
+  assert.equal(registry.getBinding(first), null);
+  const rebound = registry.bind(foreign, "workspace-local", 2);
+  assert.equal(rebound.window, foreign);
+  assert.throws(() => registry.assertCurrent(updated), /changed/);
+});
+
+test("the workspace service owns the browser and revision changes close its profile", async (t) => {
+  await mkdir(tempRoot, { recursive: true });
+  const root = await mkdtemp(path.join(tempRoot, "pack-workspace-owner-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspaceDirectory = path.join(root, "workspace");
+  await mkdir(workspaceDirectory);
+  const window = createWindow(8010);
+  const owners = new PackCreatorBrowserOwnerRegistry();
+  const workspaces = new PackCreatorWorkspaceService({
+    store: {} as PackStore,
+    model: {
+      isModelAvailable: () => false,
+      generatePackCandidate: async () => { throw new Error("No model request is expected."); }
+    },
+    createEvidenceStore: () => new PackCreatorEvidenceStore(),
+    browserOwners: owners,
+    workspaceOwnerDirectory: await realpath(workspaceDirectory),
+    onSnapshot: () => undefined
+  });
+  const created = workspaces.create(window, makeBrief());
+  const binding = owners.getBinding(window)!;
+  assert.equal(binding.workspaceId, created.workspaceId);
+  assert.equal(binding.canonicalWorkspaceDirectory, await realpath(workspaceDirectory));
+  const host = new FakeHost();
+  let profile = "";
+  const controller = new ReferenceBrowserController({
+    tempDirectory: root,
+    fixtures: new Map([["synthetic-reference", fixture]]),
+    packOwners: owners,
+    openPackReference: async (actual) => {
+      assert.equal(actual, binding);
+      return "http://127.0.0.1:4242/local";
+    },
+    getScaleFactor: () => 1,
+    createProfile: async (parent, prefix) => {
+      profile = await mkdtemp(path.join(parent, prefix));
+      return profile;
+    },
+    removeProfile: (directory) => rm(directory, { recursive: true, force: true }),
+    loadNativeAddon: () => ({
+      runtimeVersion: () => "local-fixture",
+      WebView2Host: class { constructor() { return host; } } as unknown as new () => FakeHost
+    })
+  });
+  t.after(() => controller.dispose());
+  const opened = await controller.openPackReference(window, {
+    referenceId: "source-1",
+    expectedRevision: binding.revision,
+    expectedOwnerGeneration: binding.ownerGeneration
+  });
+  assert.equal(opened.kind, "ready");
+  assert.equal(host.referenceUrl, "http://127.0.0.1:4242/local");
+  await workspaces.command(window, {
+    schemaVersion: 1,
+    kind: "update-brief",
+    binding: makeBinding(created),
+    brief: { ...makeBrief(), request: "Changed request." }
+  });
+  assert.throws(() => owners.assertCurrent(binding), /owner changed/i);
+  assert.deepEqual(await controller.close(window, opened.browserId), { kind: "closed" });
+  assert.equal(host.closed, true);
+  await assert.rejects(() => stat(profile), { code: "ENOENT" });
+  workspaces.close(window);
+});
+
+test("Pack owner expires on renderer reload or loss without reviving old work", () => {
+  const registry = new PackCreatorBrowserOwnerRegistry();
+  const window = createWindow(8013);
+  const contents = window.webContents as unknown as EventEmitter;
+  const first = registry.bind(window, "workspace-lifecycle", 1);
+  contents.emit("did-start-navigation", {}, "", true, true);
+  assert.equal(registry.getBinding(window), first);
+  contents.emit("did-start-navigation", {}, "", false, true);
+  assert.equal(registry.getBinding(window), null);
+  const next = registry.bind(window, "workspace-lifecycle", 1);
+  assert.ok(next.ownerGeneration > first.ownerGeneration);
+  assert.throws(() => registry.assertCurrent(first), /changed/);
+  contents.emit("render-process-gone");
+  assert.equal(registry.getBinding(window), null);
+  assert.throws(() => registry.assertCurrent(next), /changed/);
+});
+
+test("closing a Pack owner uses retained webContents after window destruction", () => {
+  const registry = new PackCreatorBrowserOwnerRegistry();
+  const window = createWindow(8014);
+  const contents = window.webContents;
+  let destroyed = false;
+  Object.defineProperty(window, "isDestroyed", { value: () => destroyed });
+  Object.defineProperty(window, "webContents", {
+    get: () => {
+      if (destroyed) throw new Error("Object has been destroyed");
+      return contents;
+    }
+  });
+  registry.bind(window, "workspace-closed", 1);
+  destroyed = true;
+  assert.doesNotThrow(() => (window as unknown as EventEmitter).emit("closed"));
+  const next = createWindow(8015);
+  assert.equal(registry.bind(next, "workspace-closed", 1).window, next);
+});
+
+async function makePackBrowserHarness(
+  t: { after(callback: () => void | Promise<void>): void },
+  resolveReference?: () => Promise<string>,
+  profileInsideWorkspace = false
+) {
+  await mkdir(tempRoot, { recursive: true });
+  const root = await mkdtemp(path.join(tempRoot, "pack-browser-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "workspace");
+  await mkdir(workspace);
+  await writeFile(path.join(workspace, "brief.txt"), "Pack workspace fixture");
+  const window = createWindow(8021);
+  const owners = new PackCreatorBrowserOwnerRegistry();
+  const binding = owners.bind(window, "workspace-real", 1, await realpath(workspace));
+  const host = new FakeHost();
+  let profile = "";
+  const controller = new ReferenceBrowserController({
+    tempDirectory: root,
+    fixtures: new Map([["synthetic-reference", fixture]]),
+    packOwners: owners,
+    openPackReference: async (actual, referenceId) => {
+      assert.equal(actual, binding);
+      assert.equal(referenceId, "source-1");
+      return resolveReference ? resolveReference() : "https://author.example.test/";
+    },
+    getScaleFactor: () => 1,
+    createProfile: async (parent, prefix) => {
+      profile = await mkdtemp(path.join(profileInsideWorkspace ? workspace : parent, prefix));
+      return profile;
+    },
+    removeProfile: (directory) => rm(directory, { recursive: true, force: true }),
+    loadNativeAddon: () => ({
+      runtimeVersion: () => "local-fixture",
+      WebView2Host: class { constructor() { return host; } } as unknown as new () => FakeHost
+    })
+  });
+  t.after(() => controller.dispose());
+  const action = {
+    referenceId: "source-1",
+    expectedRevision: binding.revision,
+    expectedOwnerGeneration: binding.ownerGeneration
+  };
+  return { root, workspace, window, owners, binding, host, controller, action, get profile() { return profile; } };
+}
+
+test("Pack reference uses its own owner, browser controls, and isolated profile", async (t) => {
+  const h = await makePackBrowserHarness(t);
+  const opened = await h.controller.openPackReference(h.window, h.action);
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  assert.equal(h.host.referenceUrl, "https://author.example.test/");
+  assert.ok(h.profile.startsWith(h.root + path.sep));
+  assert.notEqual(h.profile, h.root);
+  await assert.rejects(() => h.controller.navigateReference(createWindow(8022), opened.browserId,
+    "https://foreign.example.test/"), /not available/);
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 40, height: 40, sequence: 1, overlayEpoch: 0
+  });
+  assert.equal(opened.controlState, "manual");
+  await h.controller.navigateReference(h.window, opened.browserId, "https://next.example.test/");
+  assert.equal(h.host.referenceUrl, "https://next.example.test/");
+  const returned = await h.controller.giveControlBack(h.window, opened.browserId, opened.controlEpoch);
+  assert.equal(returned.controlState, "agent");
+  assert.deepEqual(await h.controller.close(h.window, opened.browserId), { kind: "closed" });
+  await assert.rejects(() => stat(h.profile), { code: "ENOENT" });
+});
+
+test("a late Pack reference cannot open after its owner changes", async (t) => {
+  let release!: (url: string) => void;
+  const source = new Promise<string>((resolve) => { release = resolve; });
+  const h = await makePackBrowserHarness(t, () => source);
+  const opening = h.controller.openPackReference(h.window, h.action);
+  h.owners.bind(h.window, h.binding.workspaceId, h.binding.revision + 1, h.binding.canonicalWorkspaceDirectory);
+  release("https://author.example.test/");
+  await assert.rejects(opening, /owner changed/);
+  assert.equal(h.host.ready, false);
+  assert.equal(h.profile, "");
+  await assert.rejects(() => h.controller.openPackReference(h.window, h.action), /owner changed/);
+});
+
+test("foreign windows and stale Pack selectors cannot establish an owner", async (t) => {
+  const h = await makePackBrowserHarness(t);
+  await assert.rejects(() => h.controller.openPackReference(createWindow(8031), h.action), /owner changed/);
+  await assert.rejects(() => h.controller.openPackReference(h.window, {
+    ...h.action, expectedOwnerGeneration: h.action.expectedOwnerGeneration + 1
+  }), /owner changed/);
+  assert.equal(h.profile, "");
+  assert.equal(h.host.ready, false);
+});
+
+test("a Pack revision change while native initialization is pending cannot publish a browser", async (t) => {
+  const h = await makePackBrowserHarness(t);
+  let release!: () => void;
+  let started!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const began = new Promise<void>((resolve) => { started = resolve; });
+  const originalInit = h.host.init.bind(h.host);
+  h.host.init = async () => {
+    started();
+    await pending;
+    return originalInit();
+  };
+  const opening = h.controller.openPackReference(h.window, h.action);
+  await began;
+  h.owners.bind(h.window, h.binding.workspaceId, h.binding.revision + 1, h.binding.canonicalWorkspaceDirectory);
+  release();
+  await assert.rejects(opening, /owner changed/);
+  assert.equal(h.host.closed, true);
+  await assert.rejects(() => stat(h.profile), { code: "ENOENT" });
+});
+
+test("Pack profile cannot overlap its canonical workspace", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, true);
+  const result = await h.controller.openPackReference(h.window, h.action);
+  assert.equal(result.kind, "cleanup-pending");
+  assert.equal(h.host.ready, false);
+  assert.equal(await readFile(path.join(h.workspace, "brief.txt"), "utf8"), "Pack workspace fixture");
+  assert.ok((await stat(h.profile)).isDirectory());
+});
+
+test("changing a Pack revision invalidates its browser and cleans its profile", async (t) => {
+  const h = await makePackBrowserHarness(t);
+  const opened = await h.controller.openPackReference(h.window, h.action);
+  assert.equal(opened.kind, "ready");
+  h.owners.bind(h.window, h.binding.workspaceId, h.binding.revision + 1, h.binding.canonicalWorkspaceDirectory);
+  await assert.rejects(() => h.controller.navigateReference(h.window, opened.browserId,
+    "https://example.test/"), /not available|owner changed/);
+  assert.deepEqual(await h.controller.close(h.window, opened.browserId), { kind: "closed" });
+  await assert.rejects(() => stat(h.profile), { code: "ENOENT" });
+  assert.equal(await readFile(path.join(h.workspace, "brief.txt"), "utf8"), "Pack workspace fixture");
+});
+
+test("replacing a Pack workspace directory invalidates the owner", async (t) => {
+  const h = await makePackBrowserHarness(t);
+  const opened = await h.controller.openPackReference(h.window, h.action);
+  assert.equal(opened.kind, "ready");
+  await rename(h.workspace, `${h.workspace}-original`);
+  await mkdir(h.workspace);
+  assert.equal(h.owners.getBinding(h.window), null);
+  await assert.rejects(() => h.controller.navigateReference(h.window, opened.browserId,
+    "https://example.test/"), /not available|owner changed/);
+  assert.deepEqual(await h.controller.close(h.window, opened.browserId), { kind: "closed" });
+  assert.equal(await readFile(path.join(`${h.workspace}-original`, "brief.txt"), "utf8"), "Pack workspace fixture");
+});
+
+test("Pack profile remains until the owned browser exit is confirmed", async (t) => {
+  const h = await makePackBrowserHarness(t);
+  const opened = await h.controller.openPackReference(h.window, h.action);
+  assert.equal(opened.kind, "ready");
+  h.host.processExited = false;
+  assert.deepEqual(await h.controller.close(h.window, opened.browserId), { kind: "cleanup-pending" });
+  assert.ok((await stat(h.profile)).isDirectory());
+  h.host.processExited = true;
+  assert.deepEqual(await h.controller.retryCleanup(h.window, opened.browserId), { kind: "closed" });
+  await assert.rejects(() => stat(h.profile), { code: "ENOENT" });
+});
 
 function makeController(options: {
   host?: FakeHost;

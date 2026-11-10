@@ -20,6 +20,10 @@ import {
 import { renderChatMarkdown } from "./chat-markdown.js";
 import { imageMarkupEditor } from "./image-markup.js";
 import { reviewAndPersistImageMarkup } from "./image-markup-workflow.js";
+import { packRuntimeProfileV1 } from "../shared/packs.js";
+import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
+import type { PackWorkspaceListItemV1 } from "../shared/pack-creator-api.js";
+import type { PackWorkspaceOwner } from "../shared/pack-workspace-ipc.js";
 import type { StagedImageAnnotations } from "../shared/image-annotations.js";
 import type { AutosaveState } from "../shared/autosave.js";
 import {
@@ -179,6 +183,7 @@ root.innerHTML = `
             <button id="retry-browser-cleanup" class="button button-quiet" type="button" hidden>Retry browser cleanup</button>
           </div>
           <div class="workspace-command-actions" role="group" aria-label="Workspace controls">
+            <button id="new-pack-button" class="button button-quiet" type="button">New Pack</button>
             <button id="open-project-button" class="button" type="button" aria-label="Open project" title="Open project">Open</button>
             <button id="reload-project-button" class="button button-quiet icon-button hidden" type="button" aria-label="Reload project" title="Reload project">Reload</button>
             <span id="project-history-menu"></span>
@@ -649,6 +654,15 @@ let m1dReviewImageRedactionValue = "";
 let m1dBrowserNotice = "";
 let m1dBrowserOperationPending = false;
 let m1dLayoutSequence = 0;
+let packScreen = false;
+let packBusy = false;
+let packOperation: Promise<void> | null = null;
+let packNotice = "";
+let packSnapshot: PackWorkspaceSnapshotV1 | null = null;
+let packOwner: PackWorkspaceOwner | null = null;
+let savedPacks: PackWorkspaceListItemV1[] = [];
+let packReferences: Array<{ referenceId: string; url: string }> = [];
+const packDraft = { product: "", surface: "", request: "", address: "" };
 let view: View = { kind: "project" };
 const unavailableProjects = new Set<string>();
 
@@ -1325,6 +1339,9 @@ function updateHeader(): void {
     updateFluentButton(newProjectButton, { disabled: workspaceBusy });
   }
   updateFluentButton(mustGet<HTMLButtonElement>("#open-project-button"), { disabled: workspaceBusy });
+  const newPackButton = mustGet<HTMLButtonElement>("#new-pack-button");
+  newPackButton.hidden = packScreen;
+  updateFluentButton(newPackButton, { disabled: workspaceBusy || packBusy });
   updateFluentButton(reloadButton, { disabled: workspaceBusy });
   updateFluentButton(checkCopilotButton, { disabled: checkingCopilot });
   for (const action of Array.from(document.querySelectorAll<HTMLButtonElement>("button.description-draft-action"))) {
@@ -1769,16 +1786,16 @@ function syncPanelLayout(): void {
   workspaceBody.style.setProperty("--chat-height", `${Math.min(chatPanelHeight, chatMax)}px`);
   workspace.classList.toggle("projects-collapsed", projectsPanelCollapsed);
   workspaceBody.classList.toggle("canvas-collapsed", canvasPanelCollapsed);
-  workspaceBody.classList.toggle("chat-collapsed", chatPanelCollapsed);
+  workspaceBody.classList.toggle("chat-collapsed", chatPanelCollapsed || packScreen);
 
   sidebar.hidden = projectsPanelCollapsed;
   projectsSplitter.hidden = projectsPanelCollapsed;
   canvasHost.hidden = canvasPanelCollapsed;
-  chatSplitter.hidden = canvasPanelCollapsed || chatPanelCollapsed;
-  chatPanel.hidden = chatPanelCollapsed;
+  chatSplitter.hidden = canvasPanelCollapsed || chatPanelCollapsed || packScreen;
+  chatPanel.hidden = chatPanelCollapsed || packScreen;
   mustGet<HTMLElement>("#projects-rail").hidden = !projectsPanelCollapsed;
   mustGet<HTMLElement>("#canvas-rail").hidden = !canvasPanelCollapsed;
-  mustGet<HTMLElement>("#chat-rail").hidden = !chatPanelCollapsed;
+  mustGet<HTMLElement>("#chat-rail").hidden = !chatPanelCollapsed || packScreen;
   for (const panel of ["canvas", "chat"] as const) {
     const maximized = maximizedPanel === panel;
     const control = mustGet<HTMLButtonElement>(`#maximize-${panel}`);
@@ -1804,7 +1821,7 @@ function syncPanelLayout(): void {
 
   mustGet<HTMLButtonElement>("#show-projects").hidden = !projectsPanelCollapsed;
   mustGet<HTMLButtonElement>("#show-canvas").hidden = !canvasPanelCollapsed;
-  mustGet<HTMLButtonElement>("#show-chat").hidden = !chatPanelCollapsed;
+  mustGet<HTMLButtonElement>("#show-chat").hidden = !chatPanelCollapsed || packScreen;
   mustGet<HTMLButtonElement>("#collapse-canvas").hidden = canvasPanelCollapsed;
   mustGet<HTMLButtonElement>("#collapse-chat").hidden = chatPanelCollapsed;
   mustGet<HTMLButtonElement>("#collapse-canvas").setAttribute("aria-expanded", String(!canvasPanelCollapsed));
@@ -2027,7 +2044,7 @@ function renderCanvasHost(): void {
     }
   }
   canvasTabs.hidden = !ownsActiveCanvas;
-  const title = !project ? "Welcome" : selectedEdition
+  const title = packScreen ? "Pack workspace" : !project ? "Welcome" : selectedEdition
     ? getMentionDisplayLabel("edition", selectedEdition.id) ?? selectedEdition.name
     : active ? canvasLabel(active) : "No editor open";
   canvasTitle.textContent = active && sdkCanvasAvailability.get(active.instanceId)?.status === "unavailable"
@@ -7350,8 +7367,251 @@ function renderSidebar(): void {
   renderSettingsFooter();
 }
 
+async function openPackWorkspace(): Promise<void> {
+  if (isWorkspaceBusy() || packScreen || packBusy) return;
+  if (!(await flushBeforeProjectSwitch())) return;
+  await m1dBrowserOpening;
+  if (m1dReferenceBrowserState) {
+    await closeM1dReferenceBrowser();
+    if (m1dReferenceBrowserState) throw new Error("Close the browser before opening the Pack workspace.");
+  }
+  if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
+  packScreen = true;
+  await runPackOperation(async () => {
+    savedPacks = await window.demoCreator.packWorkspace.list();
+  });
+}
+
+async function runPackOperation(action: () => Promise<void>): Promise<void> {
+  if (packBusy) return;
+  packBusy = true;
+  packNotice = "";
+  render();
+  const operation = (async () => {
+    try {
+      await action();
+    } catch (error) {
+      packNotice = error instanceof Error ? error.message : "The Pack workspace could not complete the action.";
+    } finally {
+      packBusy = false;
+      render();
+    }
+  })();
+  packOperation = operation;
+  try { await operation; } finally {
+    if (packOperation === operation) packOperation = null;
+  }
+}
+
+async function closePackWorkspace(): Promise<void> {
+  await m1dBrowserOpening;
+  if (m1dReferenceBrowserState) {
+    await closeM1dReferenceBrowser();
+    if (m1dReferenceBrowserState) throw new Error("Close the browser before leaving the Pack workspace.");
+  }
+  await window.demoCreator.packWorkspace.close();
+  packSnapshot = null;
+  packOwner = null;
+  packReferences = [];
+  packScreen = false;
+}
+
+async function openPackReference(referenceId: string): Promise<void> {
+  if (m1dReferenceBrowserState || m1dBrowserOpening || m1dBrowserCleanup.size ||
+      m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError || m1dDialogs.busy) {
+    throw new Error("Close the browser and finish any pending cleanup before opening another.");
+  }
+  let finishOpening!: () => void;
+  m1dBrowserOpening = new Promise<void>((resolve) => { finishOpening = resolve; });
+  let openedId: string | null = null;
+  try {
+    if (!packOwner || !packSnapshot || packOwner.workspaceId !== packSnapshot.workspaceId) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    const state = await window.demoCreator.packWorkspace.openReference(referenceId, packOwner);
+    openedId = state.browserId;
+    m1dBrowserCleanup.remember(state.browserId);
+    updateM1dCleanupButton();
+    if (state.kind === "cleanup-pending") {
+      throw new Error("The browser could not open. Browser cleanup is still pending.");
+    }
+    m1dReferenceBrowserState = state;
+    const current = await window.demoCreator.referenceBrowser.stateV3(state.browserId);
+    if (current.kind !== "ready" || current.ownerGeneration !== state.ownerGeneration ||
+        !packScreen || !packSnapshot || m1dReferenceBrowserState?.browserId !== state.browserId) {
+      throw new Error("The Pack workspace changed while the browser was opening.");
+    }
+    m1dReferenceBrowserState = current;
+    m1dBrowserCleanup.activate(state.browserId);
+    m1dAddressValue = "";
+    m1dBrowserNotice = navigationNotice(current) ?? "Browser opened.";
+  } catch (error) {
+    if (openedId && m1dReferenceBrowserState?.browserId === openedId) {
+      m1dReferenceBrowserState = null;
+      try {
+        m1dBrowserCleanup.complete(openedId, await window.demoCreator.referenceBrowser.close(openedId));
+      } catch {
+        m1dOpeningClosePending.add(openedId);
+      }
+    }
+    throw error;
+  } finally {
+    finishOpening();
+    m1dBrowserOpening = null;
+    updateM1dCleanupButton();
+  }
+}
+
+async function showPackWorkspace(snapshot: PackWorkspaceSnapshotV1): Promise<void> {
+  try {
+    const owner = await window.demoCreator.packWorkspace.owner();
+    if (owner.workspaceId !== snapshot.workspaceId || owner.revision !== snapshot.revision) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    const references = await window.demoCreator.packWorkspace.references(owner);
+    packOwner = owner;
+    packSnapshot = snapshot;
+    packReferences = references;
+  } catch (error) {
+    await window.demoCreator.packWorkspace.close();
+    throw error;
+  }
+}
+
+function renderPackBrowser(): HTMLElement {
+  const state = m1dReferenceBrowserState!;
+  const panel = document.createElement("section");
+  panel.className = "reference-browser-panel";
+  panel.setAttribute("aria-label", "Pack reference browser");
+  panel.append(textElement("h2", "App browser"));
+  const status = textElement("p", m1dBrowserNotice, "reference-browser-status");
+  status.id = "m1d-reference-browser-status";
+  status.setAttribute("role", "status");
+  panel.append(status);
+  const toolbar = document.createElement("div");
+  toolbar.className = "reference-browser-toolbar";
+  const address = inputField(m1dAddressValue, (value) => { m1dAddressValue = value; }, {
+    placeholder: "https://example.com"
+  });
+  address.setAttribute("aria-label", "Website address");
+  const go = button("Go", () => navigateM1dReferenceBrowser(address.value), {
+    disabled: state.kind !== "ready" || m1dBrowserOperationPending
+  });
+  go.id = "pack-browser-go";
+  const takeOver = button("Take over", () => handoffM1dBrowser(true), {
+    disabled: state.kind !== "ready" || state.controlState !== "app" ||
+      !state.visible || state.overlayHidden || m1dBrowserOperationPending
+  });
+  takeOver.id = "pack-browser-take-over";
+  const giveBack = button("Give control back", () => handoffM1dBrowser(false), {
+    disabled: state.kind !== "ready" || state.controlState !== "manual" ||
+      !state.visible || state.overlayHidden || m1dBrowserOperationPending
+  });
+  giveBack.id = "pack-browser-give-back";
+  toolbar.append(address, go, takeOver, giveBack);
+  if (state.popupStatus && state.popupStatus !== "none") {
+    const closePopup = button("Close sign-in window", () => closeM1dPopup(state.browserId, state.popupGeneration), {
+      disabled: m1dBrowserOperationPending || !state.popupGeneration
+    });
+    closePopup.id = "pack-browser-close-popup";
+    toolbar.append(closePopup);
+  }
+  const close = button("Close browser", closeM1dReferenceBrowser, { disabled: m1dBrowserOperationPending });
+  close.id = "pack-browser-close";
+  toolbar.append(close);
+  panel.append(toolbar);
+  const viewport = document.createElement("div");
+  viewport.id = "m1d-reference-browser-viewport";
+  viewport.className = "reference-browser-viewport";
+  viewport.setAttribute("role", "region");
+  viewport.setAttribute("aria-label", "Website viewport");
+  viewport.style.minHeight = "480px";
+  panel.append(viewport);
+  return panel;
+}
+
+function renderPackWorkspace(): void {
+  const page = document.createElement("div");
+  page.className = "page";
+  page.append(textElement("h1", "Pack workspace"));
+  page.append(button("Back", () => runPackOperation(closePackWorkspace), { disabled: packBusy }));
+  if (packNotice) {
+    const notice = textElement("p", packNotice);
+    notice.setAttribute("role", "status");
+    page.append(notice);
+  }
+  if (!packSnapshot) {
+    const section = makeSection("Create a Pack workspace");
+    const product = inputField(packDraft.product, (value) => { packDraft.product = value; });
+    const surface = inputField(packDraft.surface, (value) => { packDraft.surface = value; });
+    const request = inputField(packDraft.request, (value) => { packDraft.request = value; }, { multiline: true });
+    section.append(labelFor("Product name", product), labelFor("Surface description", surface),
+      labelFor("What do you want to create?", request));
+    section.append(button("Create workspace", () => runPackOperation(async () => {
+      const snapshot = await window.demoCreator.packWorkspace.create({
+        schemaVersion: 1,
+        request: packDraft.request.trim(),
+        product: { productId: "product-main", name: packDraft.product.trim() },
+        surfaces: [{ surfaceId: "surface-main", description: packDraft.surface.trim() }],
+        tasks: [], sourceIds: [],
+        requestedCompatibility: {
+          runtime: packRuntimeProfileV1,
+          renderProfiles: [{ profileId: "desktop-light", width: 1280, height: 800, dpr: 1, uiScale: 100, theme: "light" }]
+        }
+      });
+      await showPackWorkspace(snapshot);
+    }), { className: "button button-primary", disabled: packBusy }));
+    page.append(section);
+    const saved = makeSection("Saved Pack workspaces");
+    if (!savedPacks.length) saved.append(textElement("p", "No saved Pack workspaces."));
+    for (const item of savedPacks) {
+      saved.append(button(item.brief.product.name, () => runPackOperation(async () => {
+        const snapshot = await window.demoCreator.packWorkspace.load(item.workspaceId);
+        if (!snapshot) throw new Error("The saved Pack workspace was not found.");
+        await showPackWorkspace(snapshot);
+      }), { disabled: packBusy }));
+    }
+    page.append(saved);
+  } else {
+    page.append(textElement("h2", packSnapshot.brief.product.name));
+    page.append(textElement("p", packSnapshot.brief.surfaces[0]?.description ?? ""));
+    const references = makeSection("References");
+    const address = inputField(packDraft.address, (value) => { packDraft.address = value; }, {
+      placeholder: "https://example.com"
+    });
+    references.append(labelFor("Website address", address));
+    references.append(button("Add reference", () => runPackOperation(async () => {
+      if (!packOwner) throw new Error("The Pack workspace owner changed.");
+      await window.demoCreator.packWorkspace.addReference(packDraft.address.trim(), packOwner);
+      packDraft.address = "";
+      packReferences = await window.demoCreator.packWorkspace.references(packOwner);
+    }), { disabled: packBusy }));
+    if (!packReferences.length) references.append(textElement("p", "No references yet."));
+    for (const item of packReferences) {
+      const row = document.createElement("div");
+      row.className = "reference-row";
+      row.append(textElement("span", item.url), button("Open in browser", () =>
+        runPackOperation(() => openPackReference(item.referenceId)), { disabled: packBusy }));
+      references.append(row);
+    }
+    page.append(references);
+    if (m1dReferenceBrowserState) page.append(renderPackBrowser());
+  }
+  if (m1dBrowserCleanup.size || m1dBrowserCleanupRestoreError) {
+    const retry = button("Retry browser cleanup", () =>
+      mustGet<HTMLButtonElement>("#retry-browser-cleanup").click(), { disabled: m1dBrowserCleanupRestoring });
+    retry.id = "pack-retry-browser-cleanup";
+    page.append(retry);
+  }
+  content.append(page);
+}
+
 function renderContent(): void {
   content.replaceChildren();
+  if (packScreen) {
+    renderPackWorkspace();
+    return;
+  }
   if (chatState && !chatState.activeCanvasInstanceId) {
     const empty = emptyState("document", "Choose what to work on",
       "Open an edition, project details, or references from Projects. Your chat stays here.");
@@ -7375,6 +7635,7 @@ function renderContent(): void {
     actions.className = "welcome-actions";
     actions.append(button("Create a project", openNewProject, { className: "button button-primary" }));
     actions.append(button("Open a project", openProject, { className: "button button-quiet" }));
+    actions.append(button("Open Pack workspace", openPackWorkspace, { className: "button button-quiet" }));
     welcome.append(actions);
     content.append(welcome);
     return;
@@ -7923,6 +8184,20 @@ function updateM1dReferenceBrowserPanel(): void {
               : "The page stays local until you read, review, and choose Send."
         : "No page content is shared.");
   }
+  if (packScreen && m1dReferenceBrowserState) {
+    const state = m1dReferenceBrowserState;
+    const available = state.kind === "ready" && state.visible && !state.overlayHidden;
+    for (const [id, disabled] of [
+      ["pack-browser-go", state.kind !== "ready" || m1dBrowserOperationPending],
+      ["pack-browser-take-over", !available || state.controlState !== "app" || m1dBrowserOperationPending],
+      ["pack-browser-give-back", !available || state.controlState !== "manual" || m1dBrowserOperationPending],
+      ["pack-browser-close-popup", m1dBrowserOperationPending || !state.popupGeneration],
+      ["pack-browser-close", m1dBrowserOperationPending]
+    ] as const) {
+      const control = document.querySelector<HTMLButtonElement>(`#${id}`);
+      if (control) updateFluentButton(control, { disabled });
+    }
+  }
 }
 
 async function layoutM1dReferenceBrowser(): Promise<void> {
@@ -8336,8 +8611,9 @@ async function closeM1dReferenceBrowser(): Promise<void> {
 }
 
 function updateM1dCleanupButton(): void {
-  const control = document.querySelector<HTMLButtonElement>("#retry-browser-cleanup");
-  if (control) {
+  for (const selector of ["#retry-browser-cleanup", "#pack-retry-browser-cleanup"]) {
+    const control = document.querySelector<HTMLButtonElement>(selector);
+    if (!control) continue;
     control.hidden = m1dBrowserCleanup.size === 0 && !m1dBrowserCleanupRestoreError;
     control.disabled = m1dBrowserOpening !== null || m1dBrowserCleanupRestoring;
   }
@@ -9970,7 +10246,14 @@ async function withProjectTransition(action: () => Promise<void>): Promise<void>
   if (projectTransitioning) throw new Error("Wait for the project transition to finish.");
   projectTransitioning = true;
   lockWorkspace();
-  try { await action(); }
+  try {
+    await packOperation;
+    if (packScreen) {
+      packBusy = true;
+      try { await closePackWorkspace(); } finally { packBusy = false; }
+    }
+    await action();
+  }
   finally {
     projectTransitioning = false;
     updateHeader();
@@ -10233,6 +10516,7 @@ root.addEventListener("click", (event) => {
 });
 
 mustGet<HTMLButtonElement>("#open-project-button").addEventListener("click", () => run(openProject));
+mustGet<HTMLButtonElement>("#new-pack-button").addEventListener("click", () => run(openPackWorkspace));
 mustGet<HTMLButtonElement>("#reload-project-button").addEventListener("click", () => run(reloadProject));
 mustGet<HTMLButtonElement>("#retry-project-save").addEventListener("click", () => run(async () => { await saveProject(); render(); }));
 checkCopilotButton.addEventListener("click", () => run(retryCopilotCheck));

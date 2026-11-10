@@ -35,6 +35,16 @@ async function invokeCopilot(channel: string, ...args: unknown[]) {
 }
 
 const api: DesktopApi = {
+  packWorkspace: {
+    create: (brief) => ipcRenderer.invoke("pack-workspace:create", brief),
+    list: () => ipcRenderer.invoke("pack-workspace:list"),
+    load: (workspaceId) => ipcRenderer.invoke("pack-workspace:load", workspaceId),
+    close: () => ipcRenderer.invoke("pack-workspace:close"),
+    references: (owner) => ipcRenderer.invoke("pack-workspace:references", owner),
+    addReference: (address, owner) => ipcRenderer.invoke("pack-workspace:add-reference", address, owner),
+    owner: () => ipcRenderer.invoke("pack-workspace:owner"),
+    openReference: (referenceId, owner) => ipcRenderer.invoke("pack-workspace:open-reference", referenceId, owner)
+  },
   referenceBrowser: createReferenceBrowserApi(ipcRenderer),
   getPermissionGrants: () => ipcRenderer.invoke(permissionChannels.list),
   revokePermissionGrant: (id) => ipcRenderer.invoke(permissionChannels.revoke, id),

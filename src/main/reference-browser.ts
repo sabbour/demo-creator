@@ -7,6 +7,10 @@ import type {
   ProjectBrowserOwnerBindingV3,
   ProjectReferenceOwnerResolverV3
 } from "./project-reference-owner.js";
+import type {
+  PackBrowserOwnerBinding,
+  PackCreatorBrowserOwnerRegistry
+} from "./pack-creator-owner.js";
 import type { ChatBatchSendResult } from "../shared/chat.js";
 import { ReferenceProfileProviderV3, type ReferenceProfileLeaseV3 } from "./reference-profile.js";
 import {
@@ -66,9 +70,12 @@ export interface ReferenceBrowserOwnerPort {
   onChanged(listener: (window: ReferenceBrowserWindow) => void): () => void;
 }
 
-interface CanonicalOwner extends ReferenceBrowserProjectOwner {
-  projectFilePath: string;
-}
+type CanonicalOwner = ReferenceBrowserProjectOwner | {
+  kind: "pack-workspace";
+  workspaceId: string;
+  revision: number;
+  requestId: string;
+};
 
 function fixtureTaskIdentity(
   task: ReferenceBrowserFixtureTaskBinding
@@ -248,10 +255,11 @@ export interface ReferenceBrowserFixtureTaskBinding {
 
 interface BrowserSession {
   browserId: string;
-  sourceKind: "fixture" | "project";
+  sourceKind: "fixture" | "project" | "pack";
   window: ReferenceBrowserWindow;
   owner: CanonicalOwner;
   projectOwnerBinding?: ProjectBrowserOwnerBindingV3;
+  packOwnerBinding?: PackBrowserOwnerBinding;
   projectReference?: {
     referenceId: string;
     pageMode: "public" | "authenticated";
@@ -313,6 +321,8 @@ export interface ReferenceBrowserControllerOptions {
   getContext?(window: ReferenceBrowserWindow): ReferenceBrowserContext | null;
   projectOwnerResolver?: ProjectReferenceOwnerResolverV3;
   openProjectReference?(referenceId: string): Promise<string>;
+  packOwners?: PackCreatorBrowserOwnerRegistry;
+  openPackReference?(binding: PackBrowserOwnerBinding, referenceId: string): Promise<string>;
   prepareReviewedPageRequest?(
     input: PrepareReviewedPageRequestV3,
     owner: { ownerRequestId: string; ownerGeneration: number; projectVersion: string }
@@ -367,6 +377,12 @@ export class ReferenceBrowserController {
     url: string;
     session: BrowserSession | undefined;
   }>();
+  private readonly pendingPackOpens = new WeakMap<ReferenceBrowserWindow, {
+    input: { referenceId: string };
+    binding: PackBrowserOwnerBinding;
+    url: string;
+    session: BrowserSession | undefined;
+  }>();
   private readonly ownerSubscriptions: Array<() => void> = [];
   private readonly profileProvider: ReferenceProfileProviderV3;
   private readonly pageRequests = new Map<string, {
@@ -401,6 +417,14 @@ export class ReferenceBrowserController {
       }
     });
     if (removeProjectOwnerListener) this.ownerSubscriptions.push(removeProjectOwnerListener);
+    const removePackOwnerListener = options.packOwners?.onChanged((window) => {
+      const browserId = this.windows.get(window.id);
+      const session = browserId ? this.sessions.get(browserId) : undefined;
+      if (session?.window === window && session.packOwnerBinding) {
+        void this.closeSession(session, "context-changed");
+      }
+    });
+    if (removePackOwnerListener) this.ownerSubscriptions.push(removePackOwnerListener);
   }
 
   async dispose(): Promise<void> {
@@ -446,9 +470,11 @@ export class ReferenceBrowserController {
     sourceId: ReferenceBrowserSourceId
   ): Promise<ReferenceBrowserOpenResult> {
     const projectOpen = this.pendingProjectOpens.get(window);
+    const packOpen = this.pendingPackOpens.get(window);
+    const referenceOpen = projectOpen ?? packOpen;
     const html = this.options.fixtures.get(sourceId);
-    if (!projectOpen && !html) throw new Error("This browser fixture is not registered.");
-    const fixtureDebugging = projectOpen ? null : validateFixtureDebugging(this.options.fixtureDebugging);
+    if (!referenceOpen && !html) throw new Error("This browser fixture is not registered.");
+    const fixtureDebugging = referenceOpen ? null : validateFixtureDebugging(this.options.fixtureDebugging);
     if (fixtureDebugging &&
         (!this.options.fixtureTask || !this.options.createFixtureObservationDriver)) {
       return { kind: "unavailable", reason: "observation-driver-unavailable" };
@@ -467,7 +493,12 @@ export class ReferenceBrowserController {
           projectVersion: projectOpen.binding.projectVersion,
           requestId: projectOpen.binding.ownerRequestId
         })
-      : this.currentOwner(window);
+      : packOpen ? {
+          kind: "pack-workspace" as const,
+          workspaceId: packOpen.binding.workspaceId,
+          revision: packOpen.binding.revision,
+          requestId: packOpen.binding.ownerRequestId
+        } : this.currentOwner(window);
     if (!owner) throw new Error("Open a project before opening the fixture browser.");
     const currentBrowserId = this.windows.get(window.id);
     if (currentBrowserId) {
@@ -493,13 +524,14 @@ export class ReferenceBrowserController {
     const browserId = randomUUID();
     const session: BrowserSession = {
       browserId,
-      sourceKind: projectOpen ? "project" : "fixture",
+      sourceKind: projectOpen ? "project" : packOpen ? "pack" : "fixture",
       window,
       owner,
-      ...(projectOpen ? {
-        projectOwnerBinding: projectOpen.binding,
+      ...(referenceOpen ? {
+        ...(projectOpen ? { projectOwnerBinding: projectOpen.binding } : {}),
+        ...(packOpen ? { packOwnerBinding: packOpen.binding } : {}),
         projectReference: {
-          referenceId: projectOpen.input.referenceId,
+          referenceId: referenceOpen.input.referenceId,
           pageMode: "public" as const,
           connection: null,
           connectionRevision: 0,
@@ -512,7 +544,7 @@ export class ReferenceBrowserController {
           activePageReadRequestId: null
         }
       } : {}),
-      ownerGeneration: projectOpen?.binding.ownerGeneration ?? ++this.generation,
+      ownerGeneration: referenceOpen?.binding.ownerGeneration ?? ++this.generation,
       navigationGeneration: 1,
       host: null,
       profilePath: null,
@@ -552,7 +584,7 @@ export class ReferenceBrowserController {
         void this.closeSession(session);
       }
     };
-    if (projectOpen) projectOpen.session = session;
+    if (referenceOpen) referenceOpen.session = session;
     this.sessions.set(browserId, session);
     this.windows.set(window.id, browserId);
     window.once("closed", session.onWindowClosed);
@@ -562,17 +594,18 @@ export class ReferenceBrowserController {
     try {
       const tempRoot = path.resolve(this.options.tempDirectory);
       const profileAllocation = (async () => {
-        const canonicalTempRoot = projectOpen ? await realpath(tempRoot) : tempRoot;
+        const canonicalTempRoot = referenceOpen ? await realpath(tempRoot) : tempRoot;
         const allocatedPath = await (this.options.createProfile ?? createProfile)(
           tempRoot,
           "demo-creator-reference-browser-"
         );
         session.profileAllocationUncertain = true;
-        const profilePath = projectOpen ? await realpath(allocatedPath) : allocatedPath;
+        const profilePath = referenceOpen ? await realpath(allocatedPath) : allocatedPath;
         const projectDirectory = projectOpen
           ? projectOpen.binding.canonicalProjectDirectory
+          : packOpen ? packOpen.binding.canonicalWorkspaceDirectory
           : owner.kind === "project" ? path.dirname(owner.projectFilePath) : null;
-        const profileDirectoryInfo = projectOpen ? await lstat(profilePath) : null;
+        const profileDirectoryInfo = referenceOpen ? await lstat(profilePath) : null;
         if (!isPathInside(canonicalTempRoot, profilePath) ||
             (projectDirectory && pathsOverlap(projectDirectory, profilePath)) ||
             (profileDirectoryInfo && (!profileDirectoryInfo.isDirectory() ||
@@ -582,7 +615,7 @@ export class ReferenceBrowserController {
         }
         session.profilePath = profilePath;
         session.profileAllocationUncertain = false;
-        if (projectOpen) await this.assertProjectBindingCurrent(session);
+        if (referenceOpen) await this.assertProjectBindingCurrent(session);
       })();
       session.profileAllocation = profileAllocation;
       await profileAllocation;
@@ -597,7 +630,7 @@ export class ReferenceBrowserController {
       }
       const nativeOptions = {
         ...(fixtureDebugging ? { fixtureDebugging } : {}),
-        ...(projectOpen ? { authorReference: true } : {}),
+        ...(referenceOpen ? { authorReference: true } : {}),
       };
       session.host = Object.keys(nativeOptions).length > 0
         ? new addon.WebView2Host(parentHandle, profilePath, nativeOptions)
@@ -615,7 +648,7 @@ export class ReferenceBrowserController {
         });
       });
       session.host.onPopupAdmission?.((phase) => {
-        const valid = session.sourceKind === "project" && this.isCurrent(session) &&
+        const valid = session.sourceKind !== "fixture" && this.isCurrent(session) &&
           session.controlState === "manual" && session.visible &&
           !session.overlayLatchHeld && !session.overlayHidden && !session.overlayTransition &&
           !session.projectReference?.activePageReadRequestId;
@@ -664,7 +697,7 @@ export class ReferenceBrowserController {
           this.emitState(session);
         });
       });
-      if (projectOpen && !session.host.onNavigationCompleted) {
+      if (referenceOpen && !session.host.onNavigationCompleted) {
         throw new Error("The native browser navigation state is unavailable.");
       }
       session.host.onNavigationCompleted?.(() => {
@@ -701,25 +734,25 @@ export class ReferenceBrowserController {
       openStep = "init";
       await withDeadline(session.host.init(), operationDeadlineMs, "Browser initialization timed out.");
       this.assertCurrent(session);
-      if (projectOpen) await this.assertProjectBindingCurrent(session);
+      if (referenceOpen) await this.assertProjectBindingCurrent(session);
       assertNativeReady(session.host.state());
 
       openStep = "load";
-      if (projectOpen && !session.host.loadReferenceUrl) {
+      if (referenceOpen && !session.host.loadReferenceUrl) {
         throw new Error("The native browser does not support saved author references.");
       }
       await withDeadline(
-        projectOpen
-          ? session.host.loadReferenceUrl!(projectOpen.url)
+        referenceOpen
+          ? session.host.loadReferenceUrl!(referenceOpen.url)
           : session.host.loadFixture(html!),
         operationDeadlineMs,
-        projectOpen ? "The saved reference did not load in time."
+        referenceOpen ? "The saved reference did not load in time."
           : "Fixture loading timed out."
       );
       this.assertCurrent(session);
-      if (projectOpen) await this.assertProjectBindingCurrent(session);
+      if (referenceOpen) await this.assertProjectBindingCurrent(session);
       assertNativeReady(session.host.state());
-      if (projectOpen &&
+      if (referenceOpen &&
           this.pageCollectorCapabilities(session.host).viewportRevision === "supported" &&
           session.host.initializePageTracker) {
         await withDeadline(session.host.initializePageTracker(), operationDeadlineMs,
@@ -803,9 +836,9 @@ export class ReferenceBrowserController {
       }
 
       this.assertCurrent(session);
-      if (projectOpen) await this.assertProjectBindingCurrent(session);
+      if (referenceOpen) await this.assertProjectBindingCurrent(session);
       openStep = "ready";
-      if (projectOpen) this.startPageRevisionPolling(session);
+      if (referenceOpen) this.startPageRevisionPolling(session);
       this.emitState(session);
       return {
         kind: "ready",
@@ -818,7 +851,7 @@ export class ReferenceBrowserController {
       this.reportDiagnostic({ phase: "open", step: openStep, hresult: null });
       const closeResult = await this.closeSession(session,
         stillCurrent ? "operation-failed" : this.bindingFailureReason(session) ?? "operation-failed");
-      if (projectOpen && closeResult.kind !== "cleanup-pending") {
+      if (referenceOpen && closeResult.kind !== "cleanup-pending") {
         throw error instanceof Error ? error : new Error(String(error));
       }
       if (closeResult.kind === "cleanup-pending") {
@@ -864,6 +897,9 @@ export class ReferenceBrowserController {
     if (resolver.getBinding(window) !== binding) {
       throw new Error("The project browser owner changed.");
     }
+    if (this.pendingProjectOpens.has(window) || this.pendingPackOpens.has(window)) {
+      throw new Error("A browser is already opening in this window.");
+    }
     const projectOpen = { input, binding, url: url.toString(), session: undefined as BrowserSession | undefined };
     this.pendingProjectOpens.set(window, projectOpen);
     let result: ReferenceBrowserOpenResult;
@@ -907,6 +943,74 @@ export class ReferenceBrowserController {
     return {
       projectVersion: resolution.binding.projectVersion,
       ownerGeneration: resolution.binding.ownerGeneration
+    };
+  }
+
+  async openPackReference(
+    window: ReferenceBrowserWindow,
+    input: { referenceId: string; expectedRevision: number; expectedOwnerGeneration: number }
+  ): Promise<import("../shared/reference-browser.js").ProjectReferenceOpenResultV3> {
+    const registry = this.options.packOwners;
+    const openReference = this.options.openPackReference;
+    if (!registry || !openReference) throw new Error("Pack reference browsing is unavailable.");
+    if (!input || typeof input.referenceId !== "string" ||
+        !/^[a-zA-Z][a-zA-Z0-9._-]{0,127}$/u.test(input.referenceId) ||
+        !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0 ||
+        !Number.isSafeInteger(input.expectedOwnerGeneration) || input.expectedOwnerGeneration < 1) {
+      throw new Error("The Pack reference request is invalid.");
+    }
+    const binding = registry.getBinding(window);
+    if (!binding || binding.revision !== input.expectedRevision ||
+        binding.ownerGeneration !== input.expectedOwnerGeneration) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    const value = await openReference(binding, input.referenceId);
+    registry.assertCurrent(binding);
+    let url: URL;
+    try { url = new URL(value); } catch { throw new Error("The Pack reference address is invalid."); }
+    if ((url.protocol !== "http:" && url.protocol !== "https:") ||
+        !url.hostname || url.username || url.password) {
+      throw new Error("Open an HTTP or HTTPS reference without embedded credentials.");
+    }
+    if (this.pendingProjectOpens.has(window) || this.pendingPackOpens.has(window)) {
+      throw new Error("A browser is already opening in this window.");
+    }
+    const pending = { input, binding, url: url.toString(), session: undefined as BrowserSession | undefined };
+    this.pendingPackOpens.set(window, pending);
+    let result: ReferenceBrowserOpenResult;
+    try {
+      result = await this.open(window, "synthetic-reference");
+    } finally {
+      if (this.pendingPackOpens.get(window) === pending) this.pendingPackOpens.delete(window);
+    }
+    if (result.kind !== "ready") {
+      if (result.cleanupBrowserId) return { kind: "cleanup-pending", browserId: result.cleanupBrowserId };
+      throw new Error(`The Pack reference browser is unavailable: ${result.reason}.`);
+    }
+    const session = pending.session!;
+    try {
+      this.assertCurrent(session);
+      registry.assertCurrent(binding);
+      return this.toStateV3(session);
+    } catch (error) {
+      const closed = await this.closeSession(session, "context-changed");
+      if (closed.kind === "cleanup-pending") return { kind: "cleanup-pending", browserId: session.browserId };
+      throw error;
+    }
+  }
+
+  async packOwner(window: ReferenceBrowserWindow): Promise<{
+    workspaceId: string;
+    revision: number;
+    ownerGeneration: number;
+  }> {
+    const binding = this.options.packOwners?.getBinding(window);
+    if (!binding) throw new Error("The Pack workspace owner is unavailable.");
+    this.options.packOwners!.assertCurrent(binding);
+    return {
+      workspaceId: binding.workspaceId,
+      revision: binding.revision,
+      ownerGeneration: binding.ownerGeneration
     };
   }
 
@@ -2429,7 +2533,7 @@ export class ReferenceBrowserController {
     browserId: string
   ): BrowserSession {
     const session = this.sessions.get(browserId);
-    if (!session || session.window !== window || !session.projectOwnerBinding ||
+    if (!session || session.window !== window || (!session.projectOwnerBinding && !session.packOwnerBinding) ||
         !session.projectReference || session.closed) {
       throw new Error("The saved-reference browser is not available to this window.");
     }
@@ -2459,6 +2563,14 @@ export class ReferenceBrowserController {
   }
 
   private async assertProjectBindingCurrent(session: BrowserSession): Promise<void> {
+    if (session.packOwnerBinding) {
+      this.assertCurrent(session);
+      const registry = this.options.packOwners;
+      if (!registry) throw new Error("The Pack workspace owner is unavailable.");
+      registry.assertCurrent(session.packOwnerBinding);
+      this.assertCurrent(session);
+      return;
+    }
     const binding = session.projectOwnerBinding;
     const resolver = this.options.projectOwnerResolver;
     if (!binding || !resolver) throw new Error("The project browser owner is unavailable.");
@@ -2723,10 +2835,20 @@ export class ReferenceBrowserController {
   ): "context-changed" | "task-ended" | null {
     if (session.closed || this.sessions.get(session.browserId) !== session) return "context-changed";
     try {
-      const currentOwner = session.projectOwnerBinding
-        ? canonicalOwner(this.options.projectOwnerResolver?.getCurrentOwner(session.window) ?? null)
-        : this.currentOwner(session.window);
+      const packBinding = session.packOwnerBinding
+        ? this.options.packOwners?.getBinding(session.window) : null;
+      const currentOwner: CanonicalOwner | null = session.packOwnerBinding
+        ? packBinding ? {
+            kind: "pack-workspace",
+            workspaceId: packBinding.workspaceId,
+            revision: packBinding.revision,
+            requestId: packBinding.ownerRequestId
+          } : null
+        : session.projectOwnerBinding
+          ? canonicalOwner(this.options.projectOwnerResolver?.getCurrentOwner(session.window) ?? null)
+          : this.currentOwner(session.window);
       if (!sameOwner(session.owner, currentOwner) ||
+          (session.packOwnerBinding && packBinding !== session.packOwnerBinding) ||
           (session.projectOwnerBinding &&
             this.options.projectOwnerResolver?.getBinding(session.window) !== session.projectOwnerBinding)) {
         return "context-changed";
@@ -3274,11 +3396,16 @@ function canonicalOwner(
 }
 
 function sameOwner(left: CanonicalOwner, right: CanonicalOwner | null): boolean {
-  return Boolean(right &&
-    left.kind === right.kind &&
-    left.projectFilePath === right.projectFilePath &&
-    left.projectVersion === right.projectVersion &&
-    left.requestId === right.requestId);
+  if (!right || left.kind !== right.kind) return false;
+  if (left.kind === "pack-workspace" && right.kind === "pack-workspace") {
+    return left.workspaceId === right.workspaceId && left.revision === right.revision &&
+      left.requestId === right.requestId;
+  }
+  if (left.kind === "project" && right.kind === "project") {
+    return left.projectFilePath === right.projectFilePath &&
+      left.projectVersion === right.projectVersion && left.requestId === right.requestId;
+  }
+  return false;
 }
 
 function isPathInside(parent: string, candidate: string): boolean {

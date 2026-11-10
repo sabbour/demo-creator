@@ -1,0 +1,303 @@
+import { z } from "zod";
+import { isAllowedPublicReferenceUrl } from "./reference-browser.js";
+
+export const packLimitsV1 = Object.freeze({
+  sourceFiles: 64,
+  sourceBytes: 8 * 1024 * 1024,
+  outputBytes: 32 * 1024 * 1024,
+  buildDeadlineMs: 30_000,
+  previewDeadlineMs: 10_000,
+  textBytes: 1024 * 1024,
+  files: 512,
+  diagnostics: 128,
+  jsonDepth: 12,
+  jsonNodes: 4096,
+});
+
+export const packIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z][A-Za-z0-9._-]*$/);
+export const packTextSchema = z.string().min(1).max(4096).refine((s) => s.trim().length > 0);
+export const packHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
+export const packRevisionSchema = z.number().int().nonnegative();
+export const packVersionSchema = z.string().max(128).regex(
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/,
+);
+
+export function isSafePackPath(path: string): boolean {
+  if (path.length === 0 || path.length > 240 || path.includes("\\")) return false;
+  return path.split("/").every((part) =>
+    part.length > 0 && part !== "." && part !== ".." &&
+    !/[<>:"|?*\u0000-\u001f\u007f]/.test(part) && !/[ .]$/.test(part) &&
+    !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part),
+  );
+}
+
+// Serialized package paths use "/" on every host; they are not host paths.
+export const packPathSchema = z.string().min(1).max(240).refine(isSafePackPath, "Unsafe Pack path.");
+export const packTimeSchema = z.iso.datetime({ offset: true });
+
+export type PackJsonValue = null | boolean | number | string | PackJsonValue[] | { [key: string]: PackJsonValue };
+export const packJsonValueSchema: z.ZodType<PackJsonValue> = z.lazy(() => z.union([
+  z.null(), z.boolean(), z.number().finite(), z.string().max(65_536),
+  z.array(packJsonValueSchema).max(256),
+  z.record(packIdSchema, packJsonValueSchema),
+]));
+
+export type PackLocalSchemaV1 =
+  | { type: "object"; properties: Record<string, PackLocalSchemaV1>; required: string[]; additionalProperties: false }
+  | { type: "array"; items: PackLocalSchemaV1; minItems: number; maxItems: number }
+  | { type: "string"; minLength: number; maxLength: number; enum?: string[] | undefined }
+  | { type: "number" | "integer"; minimum: number; maximum: number; enum?: number[] | undefined }
+  | { type: "boolean"; enum?: boolean[] | undefined };
+
+export const packLocalSchemaV1: z.ZodType<PackLocalSchemaV1> = z.lazy(() => z.union([
+  z.strictObject({
+    type: z.literal("object"), properties: z.record(packIdSchema, packLocalSchemaV1),
+    required: z.array(packIdSchema).max(128), additionalProperties: z.literal(false),
+  }),
+  z.strictObject({
+    type: z.literal("array"), items: packLocalSchemaV1,
+    minItems: z.number().int().nonnegative().max(256), maxItems: z.number().int().nonnegative().max(256),
+  }),
+  z.strictObject({
+    type: z.literal("string"), minLength: z.number().int().nonnegative().max(65_536),
+    maxLength: z.number().int().nonnegative().max(65_536), enum: z.array(z.string().max(65_536)).min(1).max(128).optional(),
+  }),
+  z.strictObject({
+    type: z.enum(["number", "integer"]), minimum: z.number().finite(), maximum: z.number().finite(),
+    enum: z.array(z.number().finite()).min(1).max(128).optional(),
+  }),
+  z.strictObject({ type: z.literal("boolean"), enum: z.array(z.boolean()).min(1).max(2).optional() }),
+]));
+
+export const packRuntimePinsV1 = Object.freeze({
+  react: "19.3.1", reactDom: "19.3.1", fluent: "9.75.1", esbuild: "0.28.2", controlApi: 1,
+} as const);
+export const packStaticImportsV1 = Object.freeze([
+  "react", "react/jsx-runtime", "react/jsx-dev-runtime", "@fluentui/react-components",
+  "@demo-creator/pack-runtime", "@demo-creator/pack-primitives",
+] as const);
+export const packRuntimeProfileSchemaV1 = z.strictObject({
+  sourceFormat: z.literal("react-tsx-css-v1"),
+  runtime: z.literal("pack-react-v1"),
+  buildProfile: z.literal("browser-esm-v1"),
+  importProfile: z.literal("pack-static-imports-v1"),
+  react: z.literal(packRuntimePinsV1.react),
+  reactDom: z.literal(packRuntimePinsV1.reactDom),
+  fluent: z.literal(packRuntimePinsV1.fluent),
+  esbuild: z.literal(packRuntimePinsV1.esbuild),
+  controlApi: z.literal(1),
+});
+export type PackRuntimeProfileV1 = z.infer<typeof packRuntimeProfileSchemaV1>;
+export const packRuntimeProfileV1: PackRuntimeProfileV1 = Object.freeze(packRuntimeProfileSchemaV1.parse({
+  sourceFormat: "react-tsx-css-v1", runtime: "pack-react-v1", buildProfile: "browser-esm-v1",
+  importProfile: "pack-static-imports-v1", ...packRuntimePinsV1,
+}));
+
+export const packRenderProfileSchemaV1 = z.strictObject({
+  profileId: packIdSchema,
+  width: z.number().int().min(320).max(7680), height: z.number().int().min(200).max(4320),
+  dpr: z.number().min(1).max(4), uiScale: z.union([z.literal(100), z.literal(125)]),
+  theme: z.enum(["light", "dark"]),
+});
+export const packCompatibilitySchemaV1 = z.strictObject({
+  runtime: packRuntimeProfileSchemaV1,
+  renderProfiles: z.array(packRenderProfileSchemaV1).min(1).max(32),
+});
+export const packIdentitySchemaV1 = z.strictObject({
+  packId: packIdSchema, version: packVersionSchema, name: packTextSchema,
+  product: z.strictObject({ productId: packIdSchema, name: packTextSchema }),
+});
+export const packFindingSchemaV1 = z.strictObject({
+  code: z.enum([
+    "required-evidence", "rights-unresolved", "unsupported-control", "unsupported-import",
+    "unsupported-runtime", "schema-failure", "model-failure", "build-failure", "denied-permission",
+    "stale-identity", "browser-unavailable", "driver-unavailable", "isolation-unavailable",
+    "preview-timeout", "preview-crash", "limit-reached", "persistence-failure", "fidelity-unverified",
+  ]),
+  severity: z.enum(["info", "warning", "error"]), message: packTextSchema,
+  componentId: packIdSchema.nullable(), path: packPathSchema.nullable(),
+});
+export type PackFindingV1 = z.infer<typeof packFindingSchemaV1>;
+
+export const packControlSchemaV1 = z.strictObject({
+  controlId: packIdSchema, targetId: packIdSchema,
+  operation: z.enum(["click", "type", "select", "scroll", "hover", "hold", "zoom"]),
+  payloadSchema: packLocalSchemaV1,
+  preconditions: z.array(z.strictObject({ field: packIdSchema, equals: packJsonValueSchema })).max(64),
+  assignments: z.array(z.strictObject({
+    field: packIdSchema,
+    from: z.discriminatedUnion("kind", [
+      z.strictObject({ kind: z.literal("literal"), value: packJsonValueSchema }),
+      z.strictObject({ kind: z.literal("payload"), field: packIdSchema }),
+    ]),
+  })).min(1).max(64),
+  visibleResult: z.strictObject({ description: packTextSchema, stateFields: z.array(packIdSchema).min(1).max(64) }),
+  semanticTags: z.array(packIdSchema).max(32),
+});
+export type PackControlV1 = z.infer<typeof packControlSchemaV1>;
+export const packComponentSchemaV1 = z.strictObject({
+  componentId: packIdSchema, name: packTextSchema,
+  sourceEntry: packPathSchema, stylePaths: z.array(packPathSchema).max(64),
+  fixtureSchema: packLocalSchemaV1, stateSchema: packLocalSchemaV1,
+  initialState: packJsonValueSchema,
+  testFixtures: z.array(z.strictObject({
+    fixtureId: packIdSchema, purpose: z.literal("test-data"), values: packJsonValueSchema,
+  })).max(32),
+  controls: z.array(packControlSchemaV1).max(128),
+  targets: z.array(packIdSchema).min(1).max(256),
+  supportedStates: z.array(z.strictObject({ stateId: packIdSchema, values: packJsonValueSchema })).min(1).max(64),
+  dependencies: z.strictObject({
+    shells: z.array(packIdSchema).max(32),
+    tokens: z.array(packPathSchema).max(32), themes: z.array(packPathSchema).max(32), layouts: z.array(packPathSchema).max(32),
+  }),
+  evidenceIds: z.array(packIdSchema).max(128), assetIds: z.array(packIdSchema).max(128),
+});
+export type PackComponentV1 = z.infer<typeof packComponentSchemaV1>;
+export const packAuthorableFileRoleSchemaV1 = z.enum(["source", "style", "tokens", "theme", "layout", "test-fixture"]);
+export const packSourceFileSchemaV1 = z.strictObject({
+  path: packPathSchema, role: packAuthorableFileRoleSchemaV1,
+  content: z.string().max(packLimitsV1.textBytes),
+});
+export const packCandidateOutputSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  identity: packIdentitySchemaV1, compatibility: packCompatibilitySchemaV1,
+  components: z.array(packComponentSchemaV1).min(1).max(64),
+  files: z.array(packSourceFileSchemaV1).min(1).max(packLimitsV1.sourceFiles),
+  selectedEvidenceIds: z.array(packIdSchema).max(128),
+  selectedAssetIds: z.array(packIdSchema).max(128),
+  findings: z.array(packFindingSchemaV1).max(packLimitsV1.diagnostics),
+});
+export type PackCandidateOutputV1 = z.infer<typeof packCandidateOutputSchemaV1>;
+
+export const packFileSchemaV1 = z.strictObject({
+  path: packPathSchema,
+  role: z.enum(["source", "style", "tokens", "theme", "layout", "test-fixture", "built-js", "built-css",
+    "source-map", "font", "icon-original", "icon-transformed", "capture", "test-evidence", "license"]),
+  mime: z.enum(["text/typescript", "text/css", "application/json", "text/javascript",
+    "image/png", "image/jpeg", "image/webp", "image/svg+xml", "font/woff2", "text/plain"]),
+  byteCount: z.number().int().nonnegative().max(32 * 1024 * 1024), sha256: packHashSchema,
+});
+export type PackFileV1 = z.infer<typeof packFileSchemaV1>;
+export const packBuildBindingSchemaV1 = z.strictObject({
+  candidateId: packIdSchema, candidateRevision: packRevisionSchema, candidateHash: packHashSchema,
+  sourceHash: packHashSchema, styleHash: packHashSchema, assetHash: packHashSchema,
+  runtimeManifestHash: packHashSchema,
+});
+export const packDiagnosticSchemaV1 = z.strictObject({
+  severity: z.enum(["info", "warning", "error"]), message: packTextSchema,
+  path: packPathSchema.nullable(), line: z.number().int().positive().nullable(),
+  column: z.number().int().nonnegative().nullable(),
+});
+const buildFields = {
+  schemaVersion: z.literal(1), binding: packBuildBindingSchemaV1,
+  runtime: packRuntimeProfileSchemaV1,
+  options: z.strictObject({
+    platform: z.literal("browser"), format: z.literal("esm"), target: z.literal("chrome132"),
+    jsx: z.literal("automatic"), production: z.literal(true), splitting: z.literal(false),
+  }),
+  diagnostics: z.array(packDiagnosticSchemaV1).max(packLimitsV1.diagnostics),
+};
+export const packBuildResultSchemaV1 = z.discriminatedUnion("status", [
+  z.strictObject({
+    ...buildFields, status: z.literal("succeeded"), outputs: z.array(packFileSchemaV1).min(1).max(128),
+    buildHash: packHashSchema,
+  }),
+  z.strictObject({
+    ...buildFields, status: z.enum(["not-run", "blocked", "failed", "cancelled", "timed-out"]),
+    outputs: z.array(packFileSchemaV1).max(0), reason: packTextSchema,
+  }),
+]);
+export type PackBuildResultV1 = z.infer<typeof packBuildResultSchemaV1>;
+
+export const packRightsSchemaV1 = z.discriminatedUnion("status", [
+  z.strictObject({
+    status: z.literal("reviewed"), licensePath: packPathSchema, restrictions: z.array(packTextSchema).min(1).max(32),
+    attribution: packTextSchema, sourceRevisionHash: packHashSchema.nullable(),
+  }),
+  z.strictObject({ status: z.literal("unresolved"), reason: packTextSchema }),
+]);
+const packBrowserEvidenceProvenanceBaseV1 = {
+  workspaceId: packIdSchema,
+  workspaceRevision: packRevisionSchema,
+  workspaceGeneration: packRevisionSchema,
+  browserId: z.string().uuid(),
+  browserOwnerGeneration: packRevisionSchema,
+  navigationGeneration: packRevisionSchema,
+};
+export const packEvidenceProvenanceSchemaV1 = z.discriminatedUnion("kind", [
+  z.strictObject({
+    ...packBrowserEvidenceProvenanceBaseV1,
+    kind: z.literal("synthetic-browser-fixture"),
+    fixtureId: packIdSchema,
+  }),
+  z.strictObject({
+    ...packBrowserEvidenceProvenanceBaseV1,
+    kind: z.literal("public-web"),
+    url: z.string().url().refine(isAllowedPublicReferenceUrl, "The public capture URL is not allowed."),
+  }),
+]);
+export const packEvidenceReceiptSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1), evidenceId: packIdSchema, sourceId: packIdSchema, assetId: packIdSchema.nullable(),
+  representation: z.enum(["screenshot", "dom", "styles", "icon", "font", "source", "document"]),
+  filePath: packPathSchema, byteCount: z.number().int().nonnegative().max(32 * 1024 * 1024),
+  sha256: packHashSchema, sourceRevision: packRevisionSchema, captureRevision: packRevisionSchema,
+  locator: z.strictObject({ kind: z.enum(["opaque", "public-url"]), value: packTextSchema }),
+  capturedAt: packTimeSchema, productBuild: packTextSchema,
+  renderProfile: packRenderProfileSchemaV1.nullable(),
+  redaction: z.enum(["reviewed", "not-required"]), review: z.enum(["pending", "reviewed", "rejected"]),
+  rights: packRightsSchemaV1, supplyPurposes: z.array(z.enum(["local-review", "model-context", "pack-asset"])).min(1).max(3),
+  provenance: packEvidenceProvenanceSchemaV1.optional(),
+});
+export type PackEvidenceReceiptV1 = z.infer<typeof packEvidenceReceiptSchemaV1>;
+export const packValidationChecksV1 = ["schema", "build", "controls", "evidence", "rights", "fidelity", "isolation"] as const;
+export const packValidationRecordSchemaV1 = z.strictObject({
+  validationId: packIdSchema, check: z.enum(packValidationChecksV1),
+  testId: packIdSchema, testVersion: packVersionSchema,
+  status: z.enum(["passing", "failing", "blocked", "not-run"]),
+  inputHashes: z.strictObject({
+    source: packHashSchema, controls: packHashSchema, references: packHashSchema,
+    profile: packHashSchema, runtime: packHashSchema,
+  }),
+  evidencePaths: z.array(packPathSchema).max(128),
+  scope: z.enum(["offline", "native", "product-capture"]),
+  fidelityThreshold: z.number().min(0).max(1).nullable(),
+  reason: packTextSchema.nullable(), decisionRecordId: packIdSchema.nullable(),
+});
+export type PackValidationRecordV1 = z.infer<typeof packValidationRecordSchemaV1>;
+const manifestFields = {
+  schemaVersion: z.literal(1), identity: packIdentitySchemaV1, compatibility: packCompatibilitySchemaV1,
+  runtimeManifestHash: packHashSchema,
+  productBuild: z.discriminatedUnion("status", [
+    z.strictObject({ status: z.literal("captured"), value: packTextSchema }),
+    z.strictObject({ status: z.literal("missing"), reason: packTextSchema }),
+  ]),
+  components: z.array(packComponentSchemaV1.extend({
+    builtEntry: packPathSchema.nullable(), sourceHash: packHashSchema, buildHash: packHashSchema.nullable(),
+  })).min(1).max(64),
+  files: z.array(packFileSchemaV1).min(1).max(packLimitsV1.files),
+  references: z.array(packEvidenceReceiptSchemaV1).max(128),
+  assets: z.array(z.strictObject({ assetId: packIdSchema, filePath: packPathSchema, evidenceId: packIdSchema })).max(128),
+  rights: packRightsSchemaV1,
+  validation: z.array(packValidationRecordSchemaV1).min(1).max(128),
+  build: packBuildResultSchemaV1,
+};
+export const packManifestSchemaV1 = z.discriminatedUnion("status", [
+  z.strictObject({ ...manifestFields, status: z.literal("draft"), blockedReasons: z.array(packTextSchema).min(1).max(128) }),
+  z.strictObject({ ...manifestFields, status: z.literal("executable-candidate"), blockedReasons: z.array(packTextSchema).max(0) }),
+]);
+export type PackManifestV1 = z.infer<typeof packManifestSchemaV1>;
+export const packLibraryRecordSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1), status: z.literal("accepted"),
+  packId: packIdSchema, version: packVersionSchema, contentHash: packHashSchema,
+  packageLocator: packIdSchema,
+  acceptance: z.strictObject({
+    actor: z.literal("local-author"), authorId: packIdSchema, acceptedAt: packTimeSchema, contentHash: packHashSchema,
+  }),
+  inspectedValidationHashes: z.array(z.strictObject({ validationId: packIdSchema, sha256: packHashSchema })).min(1).max(128),
+});
+export type PackLibraryRecordV1 = z.infer<typeof packLibraryRecordSchemaV1>;
+
+// The SDK shape is derived from the same authorable definitions as the manifest.
+export const packCandidateOutputJsonSchemaV1 = z.toJSONSchema(packCandidateOutputSchemaV1, {
+  target: "draft-7", unrepresentable: "any",
+});

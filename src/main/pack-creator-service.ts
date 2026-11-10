@@ -1,0 +1,1451 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  packBriefSchemaV1,
+  type PackBriefV1,
+  type PackSendReviewV1,
+  type PackWorkspaceBindingV1,
+  type PackWorkspaceSnapshotV1,
+} from "../shared/pack-creator.js";
+import {
+  packFindingSchemaV1,
+  packLimitsV1,
+  packEvidenceReceiptSchemaV1,
+  packRuntimeProfileV1,
+  type PackComponentV1,
+  type PackCandidateOutputV1,
+  type PackEvidenceReceiptV1,
+  type PackFileV1,
+  type PackFindingV1,
+  type PackManifestV1,
+  type PackLibraryRecordV1,
+} from "../shared/packs.js";
+import {
+  packLibraryAcceptancePreviewSchemaV1,
+  type PackLibraryAcceptancePreviewV1,
+} from "../shared/pack-creator-api.js";
+import {
+  applyPackLocalControl,
+  computePackCandidateHash,
+  stringifyPackManifestYaml,
+  validatePackCandidateOutput,
+  validatePackPreviewCommand,
+  validatePackPreviewEvent,
+  validatePackManifest,
+  validatePackPackageBytes,
+  validatePackSendReview,
+  validatePackWorkspaceSnapshot,
+  type PackCandidateSelectionV1,
+  type PackSha256V1,
+} from "../shared/pack-validation.js";
+import {
+  packPreviewEventSchemaV1,
+  packPreviewBindingSchemaV1,
+  packSurfaceSnapshotSchemaV1,
+  packPreviewStateSchemaV1,
+  type PackPreviewBindingV1,
+  type PackPreviewEventV1,
+  type PackSurfaceSnapshotV1,
+} from "../shared/pack-runtime.js";
+import {
+  packBriefHash,
+  preparePackCreatorModelContext,
+  type PackCreatorEvidenceReader,
+  type PreparedPackEvidenceV1,
+} from "./pack-creator-tools.js";
+import {
+  type PackDraftPackageV1,
+  type PackStore,
+  type PackStoreExpectedV1,
+} from "./pack-store.js";
+import type { PackBuildService } from "./pack-build-service.js";
+import type { PackLibraryStore } from "./pack-library-store.js";
+import type { ResourceBlob } from "../shared/resources.js";
+import {
+  PackPreviewIsolationError,
+  type PackPreviewAssetV1,
+  type PackPreviewHost,
+  type PackPreviewHostHandle,
+  type PackPreviewHostOpenV1,
+  type PackPreviewResourceV1,
+} from "./pack-preview-host.js";
+
+export interface PackCreatorModel {
+  isModelAvailable(modelId: string): boolean;
+  generatePackCandidate(
+    prompt: string,
+    modelId: string,
+    attachments: ResourceBlob[],
+    signal: AbortSignal,
+  ): Promise<unknown>;
+}
+
+export interface PackCreatorStartV1 {
+  binding: PackWorkspaceBindingV1;
+  review: PackSendReviewV1;
+}
+
+export interface PackCreatorServiceDependencies {
+  model: PackCreatorModel;
+  evidenceReader: PackCreatorEvidenceReader;
+  store: Pick<PackStore, "saveDraft" | "saveBrief">;
+  builder?: Pick<PackBuildService, "build">;
+  library?: Pick<PackLibraryStore, "accept">;
+  previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
+  sha256?: PackSha256V1;
+}
+
+export class PackCreatorError extends Error {
+  override name = "PackCreatorError";
+  constructor(public readonly code: PackFindingV1["code"], message: string) {
+    super(message);
+  }
+}
+
+interface ActiveRequest {
+  requestId: string;
+  workspaceRevision: number;
+  controller: AbortController;
+  review: PackSendReviewV1;
+}
+
+interface ActiveBuild {
+  controller: AbortController;
+  workspaceId: string;
+  workspaceRevision: number;
+  candidateId: string;
+  candidateRevision: number;
+  candidateHash: string;
+}
+
+interface ActiveAcceptance {
+  controller: AbortController;
+  workspaceId: string;
+  workspaceRevision: number;
+  candidateId: string;
+  candidateRevision: number;
+  candidateHash: string;
+}
+
+interface ActivePreview {
+  binding: PackPreviewBindingV1;
+  component: PackComponentV1;
+  snapshot: PackSurfaceSnapshotV1;
+  effectiveMode?: "sandboxed" | "non-sandboxed";
+  preferenceRevision?: number;
+  handle?: PackPreviewHostHandle;
+}
+
+function previewMode(active: ActivePreview): {
+  effectiveMode?: "sandboxed" | "non-sandboxed";
+  preferenceRevision?: number;
+} {
+  return active.effectiveMode && active.preferenceRevision !== undefined
+    ? { effectiveMode: active.effectiveMode, preferenceRevision: active.preferenceRevision }
+    : {};
+}
+
+function hash(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function hashJson(value: unknown, sha256: PackSha256V1): string {
+  return sha256(new TextEncoder().encode(JSON.stringify(value)));
+}
+
+function makeId(prefix: string): string {
+  return `${prefix}-${randomUUID()}`;
+}
+
+function same(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function finding(
+  code: PackFindingV1["code"],
+  message: string,
+  severity: PackFindingV1["severity"] = "error",
+): PackFindingV1 {
+  return packFindingSchemaV1.parse({ code, severity, message, componentId: null, path: null });
+}
+
+function candidateSelection(
+  review: PackSendReviewV1,
+  receipts: readonly PackEvidenceReceiptV1[],
+): PackCandidateSelectionV1 {
+  const selectedIds = new Set(review.evidence.map((item) => item.evidenceId));
+  const selected = receipts.filter((receipt) => selectedIds.has(receipt.evidenceId));
+  return {
+    evidenceIds: selected.map((receipt) => receipt.evidenceId),
+    assetIds: selected.filter((receipt) => receipt.assetId !== null &&
+      receipt.supplyPurposes.includes("pack-asset")).map((receipt) => receipt.assetId!),
+  };
+}
+
+function mimeForRole(role: PackCandidateOutputV1["files"][number]["role"]): PackFileV1["mime"] {
+  if (role === "source") return "text/typescript";
+  if (role === "style") return "text/css";
+  return "application/json";
+}
+
+function evidenceFile(
+  receipt: PackEvidenceReceiptV1,
+  mimeType: string,
+  sha256: PackSha256V1,
+): {
+  path: string;
+  role: PackFileV1["role"];
+  mime: PackFileV1["mime"];
+} {
+  const ext = mimeType === "text/plain" ? "txt"
+    : mimeType === "application/json" ? "json"
+    : mimeType === "image/png" ? "png"
+    : mimeType === "image/jpeg" ? "jpg"
+    : mimeType === "image/webp" ? "webp"
+    : null;
+  if (!ext) throw new PackCreatorError("required-evidence", "Selected Pack evidence has an unsupported file type.");
+  const role: PackFileV1["role"] = receipt.representation === "icon"
+    && ext !== "jpg" ? "icon-original"
+    : "capture";
+  return {
+    path: `evidence/${sha256(new TextEncoder().encode(receipt.evidenceId))}.${ext}`,
+    role,
+    mime: mimeType as PackFileV1["mime"],
+  };
+}
+
+function fileRecord(path: string, role: PackFileV1["role"], mime: PackFileV1["mime"], bytes: Uint8Array, sha256: PackSha256V1): PackFileV1 {
+  return { path, role, mime, byteCount: bytes.byteLength, sha256: sha256(bytes) };
+}
+
+function buildDraftPackage(
+  output: PackCandidateOutputV1,
+  candidateId: string,
+  candidateRevision: number,
+  evidence: ReadonlyMap<string, PreparedPackEvidenceV1>,
+  sha256: PackSha256V1,
+): PackDraftPackageV1 {
+  const files: Array<{ path: string; bytes: Uint8Array }> = [];
+  const inventory: PackFileV1[] = [];
+  for (const source of output.files) {
+    const bytes = new TextEncoder().encode(source.content);
+    files.push({ path: source.path, bytes });
+    inventory.push(fileRecord(source.path, source.role, mimeForRole(source.role), bytes, sha256));
+  }
+
+  const references: PackEvidenceReceiptV1[] = [];
+  const assets: PackManifestV1["assets"] = [];
+  const evidenceFilePaths = new Map<string, string>();
+  for (const evidenceId of output.selectedEvidenceIds) {
+    const prepared = evidence.get(evidenceId);
+    if (!prepared) throw new PackCreatorError("required-evidence", "The candidate references evidence that was not selected for this request.");
+    const entry = evidenceFile(prepared.receipt, prepared.mimeType, sha256);
+    const bytes = prepared.bytes;
+    const record = fileRecord(entry.path, entry.role, entry.mime, bytes, sha256);
+    files.push({ path: entry.path, bytes });
+    inventory.push(record);
+    const receipt = { ...prepared.receipt, filePath: entry.path };
+    if (receipt.rights.status === "reviewed") {
+      const licenseBytes = prepared.licenseBytes;
+      if (!licenseBytes?.byteLength) {
+        throw new PackCreatorError("required-evidence", "A reviewed evidence license is not available.");
+      }
+      const licensePath = `licenses/${sha256(new TextEncoder().encode(receipt.evidenceId))}.txt`;
+      const licenseRecord = fileRecord(licensePath, "license", "text/plain", licenseBytes, sha256);
+      files.push({ path: licensePath, bytes: licenseBytes });
+      inventory.push(licenseRecord);
+      receipt.rights = { ...receipt.rights, licensePath };
+    }
+    references.push(receipt);
+    evidenceFilePaths.set(evidenceId, entry.path);
+  }
+  for (const assetId of output.selectedAssetIds) {
+    const receipt = references.find((item) => item.assetId === assetId);
+    if (!receipt) throw new PackCreatorError("required-evidence", "The candidate references an asset that was not selected for this request.");
+    assets.push({ assetId, filePath: evidenceFilePaths.get(receipt.evidenceId)!, evidenceId: receipt.evidenceId });
+  }
+
+  if (files.length > packLimitsV1.files) throw new PackCreatorError("limit-reached", "The Pack file-count limit was reached.");
+  const inventoryByPath = new Map(inventory.map((file) => [file.path, file]));
+  const sourceHashes = output.components.map((component) => {
+    const source = inventoryByPath.get(component.sourceEntry);
+    if (!source) throw new PackCreatorError("schema-failure", "A component source file is missing.");
+    return [component.componentId, source.sha256];
+  });
+  const sourceHash = hashJson(sourceHashes, sha256);
+  const styleHash = hashJson(inventory.filter((file) => file.role === "style")
+    .map(({ path, byteCount, sha256: fileHash }) => [path, byteCount, fileHash]), sha256);
+  const assetHash = hashJson(assets.map((asset) => [
+    asset.assetId, asset.filePath, inventoryByPath.get(asset.filePath)?.sha256,
+  ]), sha256);
+  const runtimeManifestHash = hashJson(packRuntimeProfileV1, sha256);
+  const candidateHash = computePackCandidateHash(output, sha256);
+  const binding = {
+    candidateId,
+    candidateRevision,
+    candidateHash,
+    sourceHash,
+    styleHash,
+    assetHash,
+    runtimeManifestHash,
+  };
+  const controlsHash = hashJson(output.components.map((component) => [component.componentId, component.controls]), sha256);
+  const referencesHash = hashJson(references, sha256);
+  const profileHash = hashJson(output.compatibility, sha256);
+  const inputHashes = {
+    source: sourceHash,
+    controls: controlsHash,
+    references: referencesHash,
+    profile: profileHash,
+    runtime: runtimeManifestHash,
+  };
+  const validation = [
+    { check: "schema", status: "passing", reason: null },
+    { check: "build", status: "not-run", reason: "A Pack build has not run." },
+    { check: "controls", status: "not-run", reason: "Runtime controls have not been tested." },
+    { check: "evidence", status: "blocked", reason: "Product evidence has not been validated." },
+    { check: "rights", status: "blocked", reason: "Pack redistribution rights have not been reviewed." },
+    { check: "fidelity", status: "blocked", reason: "No fidelity threshold or product capture is available." },
+    { check: "isolation", status: "blocked", reason: "The isolated Pack runtime has not been tested." },
+  ].map((check) => ({
+    validationId: `validation-${check.check}`,
+    check: check.check,
+    testId: "pack-creator-v1",
+    testVersion: "1.0.0",
+    status: check.status,
+    inputHashes,
+    evidencePaths: [],
+    scope: "offline",
+    fidelityThreshold: null,
+    reason: check.reason,
+    decisionRecordId: null,
+  })) as PackManifestV1["validation"];
+  const manifest: PackManifestV1 = validatePackManifest({
+    schemaVersion: 1,
+    status: "draft",
+    identity: output.identity,
+    compatibility: output.compatibility,
+    runtimeManifestHash,
+    productBuild: { status: "missing", reason: "No product capture was performed." },
+    components: output.components.map((component) => ({
+      ...component,
+      builtEntry: null,
+      sourceHash: inventoryByPath.get(component.sourceEntry)!.sha256,
+      buildHash: null,
+    })),
+    files: inventory,
+    references,
+    assets,
+    rights: { status: "unresolved", reason: "Pack-level redistribution rights are not yet reviewed." },
+    validation,
+    build: {
+      schemaVersion: 1,
+      status: "not-run",
+      binding,
+      runtime: packRuntimeProfileV1,
+      options: {
+        platform: "browser",
+        format: "esm",
+        target: "chrome132",
+        jsx: "automatic",
+        production: true,
+        splitting: false,
+      },
+      diagnostics: [],
+      outputs: [],
+      reason: "A Pack build has not run.",
+    },
+    blockedReasons: validation.filter((record) => record.status !== "passing").map((record) => record.reason!),
+  });
+  const manifestYaml = stringifyPackManifestYaml(manifest);
+  validatePackPackageBytes(
+    new TextEncoder().encode(manifestYaml),
+    files.map((file) => ({ ...file, kind: "file" as const })),
+    sha256,
+  );
+  return { manifest, manifestYaml, files };
+}
+
+export class PackCreatorService {
+  private snapshot: PackWorkspaceSnapshotV1;
+  private draftPackage: PackDraftPackageV1 | null;
+  private evidenceMaterials = new Map<string, PreparedPackEvidenceV1>();
+  private activeRequest: ActiveRequest | undefined;
+  private activeBuild: ActiveBuild | undefined;
+  private activeAcceptance: ActiveAcceptance | undefined;
+  private activePreview: ActivePreview | undefined;
+  private persisted: PackStoreExpectedV1;
+  private readonly sha256: PackSha256V1;
+  private readonly snapshotListeners = new Set<(snapshot: PackWorkspaceSnapshotV1) => void>();
+
+  constructor(
+    initialSnapshot: PackWorkspaceSnapshotV1,
+    private readonly dependencies: PackCreatorServiceDependencies,
+    initialDraftPackage: PackDraftPackageV1 | null = null,
+  ) {
+    this.sha256 = dependencies.sha256 ?? hash;
+    this.snapshot = validatePackWorkspaceSnapshot(initialSnapshot, this.sha256);
+    this.draftPackage = initialDraftPackage;
+    this.persisted = {
+      workspaceRevision: this.snapshot.revision,
+      candidateId: this.snapshot.candidate?.candidateId ?? null,
+      candidateRevision: this.snapshot.candidate?.revision ?? null,
+      candidateHash: this.snapshot.candidate?.contentHash ?? null,
+    };
+    if (!!this.snapshot.candidate !== !!initialDraftPackage) {
+      throw new Error("A saved Pack candidate needs its materialized package.");
+    }
+    if (initialDraftPackage) this.evidenceMaterials = this.packageEvidence(initialDraftPackage);
+  }
+
+  currentSnapshot(): PackWorkspaceSnapshotV1 {
+    return structuredClone(this.snapshot);
+  }
+
+  onSnapshot(listener: (snapshot: PackWorkspaceSnapshotV1) => void): () => void {
+    this.snapshotListeners.add(listener);
+    return () => this.snapshotListeners.delete(listener);
+  }
+
+  start(input: PackCreatorStartV1): string {
+    this.assertNoOperation("Wait for the current Pack operation before starting another request.");
+    const binding = this.currentBinding();
+    if (!same(input.binding, binding)) throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before sending.");
+    if (this.activeRequest) throw new PackCreatorError("stale-identity", "A Pack request is already running.");
+    if (!same(input.review.binding, binding)) throw new PackCreatorError("stale-identity", "The Pack Send review is stale.");
+    if (input.review.modelId.length === 0 || input.review.briefHash !== packBriefHash(this.snapshot.brief)) {
+      throw new PackCreatorError("stale-identity", "The Pack Send review does not match the current brief.");
+    }
+    if (!this.dependencies.model.isModelAvailable(input.review.modelId)) {
+      throw new PackCreatorError("model-failure", "Check Copilot and select a current model before creating a Pack.");
+    }
+    validatePackSendReview(input.review, this.snapshot.selectedEvidence);
+    const requestId = makeId("request");
+    const controller = new AbortController();
+    const workspaceRevision = this.snapshot.revision + 1;
+    const active: ActiveRequest = {
+      requestId,
+      workspaceRevision,
+      controller,
+      review: structuredClone(input.review),
+    };
+    this.activeRequest = active;
+    this.setSnapshot({
+      ...this.snapshot,
+      revision: workspaceRevision,
+      request: {
+        requestId,
+        sessionId: null,
+        modelId: input.review.modelId,
+        status: "generating",
+      },
+      plan: null,
+      progress: [{
+        sequence: 0,
+        requestId,
+        stepId: null,
+        status: "started",
+        message: "Creating the Pack source candidate.",
+      }],
+      preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
+      browser: null,
+    });
+    void this.generate(requestId, active);
+    return requestId;
+  }
+
+  cancel(requestId: string): boolean {
+    const active = this.activeRequest;
+    if (!active || active.requestId !== requestId || this.snapshot.request?.requestId !== requestId) return false;
+    active.controller.abort();
+    this.activeRequest = undefined;
+    this.setSnapshot({
+      ...this.snapshot,
+      revision: this.snapshot.revision + 1,
+      request: { ...this.snapshot.request!, status: "cancelled" },
+      progress: [{
+        sequence: 0,
+        requestId,
+        stepId: null,
+        status: "started",
+        message: "Creating the Pack source candidate.",
+      }, {
+        sequence: 1,
+        requestId,
+        stepId: null,
+        status: "cancelled",
+        message: "Pack source generation was cancelled.",
+      }],
+    });
+    return true;
+  }
+
+  updateBrief(briefValue: PackBriefV1, binding: PackWorkspaceBindingV1): PackWorkspaceSnapshotV1 {
+    this.assertNoOperation("Wait for the current Pack operation before editing the brief.");
+    if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for the current Pack request before editing the brief.");
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before editing the brief.");
+    }
+    if (this.snapshot.candidate) {
+      throw new PackCreatorError("stale-identity", "Create a new Pack workspace to change the brief after candidate generation.");
+    }
+    const brief = packBriefSchemaV1.parse(briefValue);
+    if (this.snapshot.selectedEvidence.some((receipt) => !brief.sourceIds.includes(receipt.sourceId))) {
+      throw new PackCreatorError("stale-identity", "Remove evidence from sources outside the updated brief first.");
+    }
+    this.setSnapshot({
+      ...this.snapshot,
+      revision: this.snapshot.revision + 1,
+      request: null,
+      brief,
+      plan: null,
+      progress: [],
+      build: null,
+      preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
+      findings: [],
+      browser: null,
+    });
+    return this.currentSnapshot();
+  }
+
+  async saveDraft(binding: PackWorkspaceBindingV1): Promise<void> {
+    this.assertNoOperation("Wait for the current Pack operation before saving.");
+    if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for the current Pack request before saving.");
+    if (!same(binding, this.currentBinding())) throw new PackCreatorError("stale-identity", "The Pack candidate changed. Reload before saving.");
+    const savedSnapshot = this.snapshot;
+    const savedPackage = this.draftPackage;
+    const savedCandidate = savedSnapshot.candidate;
+    if (!savedCandidate || !savedPackage) {
+      throw new PackCreatorError("persistence-failure", "There is no materialized Pack candidate to save.");
+    }
+    const expected = this.persisted;
+    await this.dependencies.store.saveDraft(savedSnapshot, savedPackage, expected);
+    this.persisted = {
+      workspaceRevision: savedSnapshot.revision,
+      candidateId: savedCandidate.candidateId,
+      candidateRevision: savedCandidate.revision,
+      candidateHash: savedCandidate.contentHash,
+    };
+  }
+
+  async saveBrief(binding: PackWorkspaceBindingV1): Promise<void> {
+    this.assertNoOperation("Wait for the current Pack operation before saving the brief.");
+    if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for Pack source generation before saving the brief.");
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before saving the brief.");
+    }
+    if (this.snapshot.candidate || this.snapshot.selectedEvidence.length > 0) {
+      throw new PackCreatorError("persistence-failure", "Brief-only save is available before evidence selection or candidate generation.");
+    }
+    const savedSnapshot = this.snapshot;
+    const expected = this.persisted;
+    await this.dependencies.store.saveBrief(savedSnapshot, expected);
+    this.persisted = {
+      workspaceRevision: savedSnapshot.revision,
+      candidateId: null,
+      candidateRevision: null,
+      candidateHash: null,
+    };
+  }
+
+  selectEvidence(
+    receiptsValue: readonly PackEvidenceReceiptV1[],
+    binding: PackWorkspaceBindingV1,
+  ): PackWorkspaceSnapshotV1 {
+    this.assertNoOperation("Wait for the current Pack operation before selecting evidence.");
+    if (this.activeRequest || this.snapshot.candidate) {
+      throw new PackCreatorError("stale-identity", "Evidence can only change before candidate generation.");
+    }
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before selecting evidence.");
+    }
+    const receipts = receiptsValue.map((receipt) => packEvidenceReceiptSchemaV1.parse(receipt));
+    const ids = receipts.map((receipt) => receipt.evidenceId);
+    if (new Set(ids).size !== ids.length ||
+        receipts.some((receipt) => !this.snapshot.brief.sourceIds.includes(receipt.sourceId))) {
+      throw new PackCreatorError("required-evidence", "Selected Pack evidence must be unique and belong to the current brief.");
+    }
+    this.setSnapshot({
+      ...this.snapshot,
+      revision: this.snapshot.revision + 1,
+      selectedEvidence: receipts,
+      request: null,
+      plan: null,
+      progress: [],
+      build: null,
+      preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
+      findings: [],
+      browser: null,
+    });
+    return this.currentSnapshot();
+  }
+
+  replaceCandidate(
+    value: unknown,
+    binding: PackWorkspaceBindingV1,
+  ): PackWorkspaceSnapshotV1 {
+    this.assertNoOperation("Wait for the current Pack operation before editing.");
+    if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for the current Pack request before editing.");
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack candidate changed. Reload before editing.");
+    }
+    if (!this.snapshot.candidate) {
+      throw new PackCreatorError("required-evidence", "The saved Pack candidate evidence is not available for editing.");
+    }
+    const availableEvidence = [...this.evidenceMaterials.keys()];
+    const availableAssets = [...this.evidenceMaterials.values()]
+      .filter((item) => item.receipt.assetId !== null && item.receipt.supplyPurposes.includes("pack-asset"))
+      .map((item) => item.receipt.assetId!);
+    const output = validatePackCandidateOutput(value, {
+      evidenceIds: availableEvidence,
+      assetIds: availableAssets,
+    });
+    if (output.findings.some((item) => item.severity === "error")) {
+      throw new PackCreatorError("model-failure", "A candidate with blocking findings cannot be saved.");
+    }
+    if (!same(output.identity.product, this.snapshot.brief.product) ||
+        !same(output.compatibility, this.snapshot.brief.requestedCompatibility)) {
+      throw new PackCreatorError("schema-failure", "The candidate changed the selected product or compatibility.");
+    }
+    const candidateId = this.snapshot.candidate.candidateId;
+    const candidateRevision = this.snapshot.candidate.revision + 1;
+    const contentHash = computePackCandidateHash(output, this.sha256);
+    const draftPackage = buildDraftPackage(
+      output,
+      candidateId,
+      candidateRevision,
+      this.evidenceMaterials,
+      this.sha256,
+    );
+    this.draftPackage = draftPackage;
+    this.setSnapshot({
+      ...this.snapshot,
+      revision: this.snapshot.revision + 1,
+      candidate: { candidateId, revision: candidateRevision, contentHash, output },
+      build: null,
+      preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
+      findings: output.findings,
+    });
+    return this.currentSnapshot();
+  }
+
+  async build(binding: PackWorkspaceBindingV1): Promise<PackWorkspaceSnapshotV1> {
+    this.assertNoOperation("Wait for the current Pack operation before building.");
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack candidate changed. Reload before building.");
+    }
+    if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for Pack source generation before building.");
+    if (this.activeBuild) throw new PackCreatorError("stale-identity", "A Pack build is already running.");
+    const candidate = this.snapshot.candidate;
+    const draftPackage = this.draftPackage;
+    if (!candidate || !draftPackage) {
+      throw new PackCreatorError("build-failure", "A materialized Pack candidate is required before build.");
+    }
+    if (!this.dependencies.builder) {
+      throw new PackCreatorError("build-failure", "The Pack compiler is not available in this app build.");
+    }
+    const active: ActiveBuild = {
+      controller: new AbortController(),
+      workspaceId: this.snapshot.workspaceId,
+      workspaceRevision: this.snapshot.revision,
+      candidateId: candidate.candidateId,
+      candidateRevision: candidate.revision,
+      candidateHash: candidate.contentHash,
+    };
+    this.activeBuild = active;
+    try {
+      const outcome = await this.dependencies.builder.build(
+        this.currentSnapshot(),
+        draftPackage,
+        active.controller.signal,
+      );
+      if (!this.isCurrentBuild(active) &&
+          (this.activeBuild !== active || !active.controller.signal.aborted || outcome.result.status !== "cancelled" ||
+            !this.isCurrentBuildOwner(active))) {
+        return this.currentSnapshot();
+      }
+      this.draftPackage = outcome.draftPackage;
+      const priorFindings = this.snapshot.findings.filter((item) => item.code !== "build-failure");
+      this.setSnapshot({
+        ...this.snapshot,
+        revision: this.snapshot.revision + 1,
+        build: outcome.result,
+        preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
+        findings: outcome.result.status === "succeeded"
+          ? priorFindings
+          : [...priorFindings, finding("build-failure", outcome.result.reason)].slice(-packLimitsV1.diagnostics),
+      });
+      return this.currentSnapshot();
+    } finally {
+      if (this.activeBuild === active) this.activeBuild = undefined;
+    }
+  }
+
+  cancelBuild(): void {
+    const active = this.activeBuild;
+    if (!active) return;
+    this.activeBuild = undefined;
+    active.controller.abort();
+  }
+
+  cancelBuildForBinding(binding: PackWorkspaceBindingV1): void {
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack build changed before cancellation.");
+    }
+    const active = this.activeBuild;
+    if (!active) return;
+    if (!this.isCurrentBuildOwner(active)) {
+      throw new PackCreatorError("stale-identity", "The Pack build belongs to an older candidate.");
+    }
+    active.controller.abort();
+  }
+
+  libraryAcceptanceData(binding: PackWorkspaceBindingV1): PackLibraryAcceptancePreviewV1 {
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack candidate changed before acceptance review.");
+    }
+    const candidate = this.snapshot.candidate;
+    const blockers: string[] = [];
+    let packageContentHash: string | null = null;
+    if (!candidate || !this.draftPackage) {
+      blockers.push("A materialized Pack candidate is required.");
+    } else {
+      try {
+        packageContentHash = validatePackPackageBytes(
+          new TextEncoder().encode(this.draftPackage.manifestYaml),
+          this.draftPackage.files.map((file) => ({ ...file, kind: "file" as const })),
+          this.sha256,
+        ).contentHash;
+      } catch {
+        blockers.push("The materialized Pack package did not pass byte validation.");
+      }
+      if (this.persisted.workspaceRevision !== this.snapshot.revision ||
+          this.persisted.candidateId !== candidate.candidateId ||
+          this.persisted.candidateRevision !== candidate.revision ||
+          this.persisted.candidateHash !== candidate.contentHash) {
+        blockers.push("Save the current Pack draft before library acceptance.");
+      }
+      if (this.snapshot.build?.status !== "succeeded" ||
+          this.draftPackage.manifest.build.status !== "succeeded") {
+        blockers.push("A successful Pack build is required.");
+      }
+      if (this.draftPackage.manifest.status !== "executable-candidate") {
+        blockers.push("Pack validation and acceptance gates are incomplete.");
+      }
+      if (this.draftPackage.manifest.validation.some((record) => record.status !== "passing")) {
+        blockers.push("All Pack validation gates must pass.");
+      }
+    }
+    if (!this.dependencies.library) blockers.push("The local Pack library is unavailable.");
+    return packLibraryAcceptancePreviewSchemaV1.parse({
+      schemaVersion: 1,
+      binding,
+      candidate: candidate ? {
+        candidateId: candidate.candidateId,
+        revision: candidate.revision,
+        contentHash: candidate.contentHash,
+      } : null,
+      packageContentHash,
+      canAccept: blockers.length === 0 && packageContentHash !== null,
+      blockers,
+    });
+  }
+
+  async acceptLibrary(
+    binding: PackWorkspaceBindingV1,
+    expectedContentHash: string,
+  ): Promise<PackLibraryRecordV1> {
+    this.assertNoOperation("Wait for the current Pack operation before accepting a library version.");
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack candidate changed. Reload before acceptance.");
+    }
+    if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for Pack source generation before acceptance.");
+    const candidate = this.snapshot.candidate;
+    const draftPackage = this.draftPackage;
+    if (!candidate || !draftPackage) {
+      throw new PackCreatorError("required-evidence", "A materialized Pack candidate is required before acceptance.");
+    }
+    if (!this.dependencies.library) {
+      throw new PackCreatorError("persistence-failure", "The local Pack library is not available in this app build.");
+    }
+    if (this.persisted.workspaceRevision !== this.snapshot.revision ||
+        this.persisted.candidateId !== candidate.candidateId ||
+        this.persisted.candidateRevision !== candidate.revision ||
+        this.persisted.candidateHash !== candidate.contentHash) {
+      throw new PackCreatorError("persistence-failure", "Save the current Pack draft before library acceptance.");
+    }
+    if (this.snapshot.build?.status !== "succeeded" ||
+        draftPackage.manifest.build.status !== "succeeded") {
+      throw new PackCreatorError("build-failure", "A successful Pack build is required before library acceptance.");
+    }
+    const incomplete = draftPackage.manifest.validation.find((record) => record.status !== "passing");
+    if (draftPackage.manifest.status !== "executable-candidate" || incomplete) {
+      const code: PackFindingV1["code"] = incomplete?.check === "rights" ? "rights-unresolved"
+        : incomplete?.check === "isolation" ? "isolation-unavailable"
+        : incomplete?.check === "fidelity" ? "fidelity-unverified"
+        : incomplete?.check === "build" ? "build-failure"
+        : "required-evidence";
+      throw new PackCreatorError(code, `Pack library acceptance is blocked by the ${incomplete?.check ?? "candidate"} gate.`);
+    }
+
+    const active: ActiveAcceptance = {
+      controller: new AbortController(),
+      workspaceId: this.snapshot.workspaceId,
+      workspaceRevision: this.snapshot.revision,
+      candidateId: candidate.candidateId,
+      candidateRevision: candidate.revision,
+      candidateHash: candidate.contentHash,
+    };
+    this.activeAcceptance = active;
+    try {
+      const record = await this.dependencies.library.accept(
+        draftPackage,
+        expectedContentHash,
+        "local-author",
+        new Date().toISOString(),
+        active.controller.signal,
+      );
+      if (!this.isCurrentAcceptance(active)) {
+        throw new PackCreatorError("stale-identity", "The Pack workspace changed before library acceptance completed.");
+      }
+      return record;
+    } finally {
+      if (this.activeAcceptance === active) this.activeAcceptance = undefined;
+    }
+  }
+
+  async requestPreview(
+    binding: PackWorkspaceBindingV1,
+    componentId: string,
+    profileId: string,
+  ): Promise<PackWorkspaceSnapshotV1> {
+    this.assertNoOperation("Wait for the current Pack operation before opening preview.");
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack candidate changed. Reload before preview.");
+    }
+    if (this.activeRequest) {
+      throw new PackCreatorError("stale-identity", "Wait for Pack source generation before preview.");
+    }
+    if (this.activePreview) {
+      throw new PackCreatorError("stale-identity", "Close the current Pack preview before opening another.");
+    }
+    const candidate = this.snapshot.candidate;
+    const draftPackage = this.draftPackage;
+    if (!candidate || !draftPackage) {
+      throw new PackCreatorError("required-evidence", "A materialized Pack candidate is required before preview.");
+    }
+    const component = candidate.output.components.find((item) => item.componentId === componentId);
+    const profile = candidate.output.compatibility.renderProfiles.find((item) => item.profileId === profileId);
+    if (!component || !profile) {
+      throw new PackCreatorError("schema-failure", "The selected Pack component or render profile does not exist.");
+    }
+    const build = this.snapshot.build;
+    if (build?.status !== "succeeded") {
+      return this.setPreviewTerminal(
+        "blocked",
+        finding("build-failure", "Build this Pack before preview. No Pack code was run.", "error"),
+        null,
+        componentId,
+      );
+    }
+    const requestId = this.snapshot.request?.requestId;
+    if (!requestId) {
+      throw new PackCreatorError("stale-identity", "The Pack request changed before preview.");
+    }
+    const revision = this.snapshot.revision + 1;
+    const previewBinding = packPreviewBindingSchemaV1.parse({
+      workspaceId: this.snapshot.workspaceId,
+      workspaceRevision: revision,
+      requestId,
+      candidateId: candidate.candidateId,
+      candidateRevision: candidate.revision,
+      candidateHash: candidate.contentHash,
+      buildHash: build.buildHash,
+      epoch: revision,
+    });
+
+    if (!this.dependencies.previewHost) {
+      return this.setPreviewTerminal(
+        "blocked",
+        finding("isolation-unavailable", "The isolated Pack runtime is not available. No Pack code was run.", "error"),
+        previewBinding,
+        componentId,
+      );
+    }
+
+    let input: PackPreviewHostOpenV1;
+    try {
+      input = this.createPreviewInput(previewBinding, component, profile, build, draftPackage);
+    } catch (error) {
+      const code: PackFindingV1["code"] = error instanceof PackCreatorError
+        ? error.code
+        : error instanceof Error && error.name === "PackContractError"
+          ? "schema-failure"
+          : "build-failure";
+      const message = error instanceof PackCreatorError
+        ? error.message
+        : code === "schema-failure"
+          ? "The local Pack preview data does not match the candidate schema."
+          : "The built Pack resources do not match the saved candidate.";
+      return this.setPreviewTerminal(
+        "blocked",
+        finding(code, message, "error"),
+        previewBinding,
+        componentId,
+      );
+    }
+
+    const active: ActivePreview = {
+      binding: previewBinding,
+      component,
+      snapshot: input.snapshot,
+    };
+    this.activePreview = active;
+    this.setSnapshot({
+      ...this.snapshot,
+      revision,
+      preview: packPreviewStateSchemaV1.parse({
+        schemaVersion: 1,
+        status: "initializing",
+        binding: previewBinding,
+        findings: [],
+      }),
+    });
+    try {
+      const handle = await this.dependencies.previewHost.open(input);
+      if (this.activePreview !== active || !this.isCurrentPreviewBinding(previewBinding)) {
+        await handle.close();
+        return this.currentSnapshot();
+      }
+      active.handle = handle;
+      if (!same(active.snapshot, input.snapshot)) {
+        handle.send({
+          schemaVersion: 1,
+          binding: active.binding,
+          kind: "render",
+          snapshot: active.snapshot,
+        });
+      }
+      return this.currentSnapshot();
+    } catch (error) {
+      if (this.activePreview !== active) return this.currentSnapshot();
+      const code: PackFindingV1["code"] = error instanceof PackPreviewIsolationError
+        ? "isolation-unavailable"
+        : error instanceof PackCreatorError ? error.code : "build-failure";
+      const candidateMayHaveRun = error instanceof PackPreviewIsolationError &&
+        error.candidateMayHaveRun;
+      const message = error instanceof PackPreviewIsolationError
+        ? candidateMayHaveRun
+          ? "The isolated preview stopped after the component load request. Pack code may have run."
+          : "The isolated preview stopped before the component load request."
+        : "The Pack preview did not start. The component did not receive a load request.";
+      return this.finishPreview(
+        active,
+        candidateMayHaveRun ? "failed" : "blocked",
+        finding(code, message, "error"),
+      );
+    }
+  }
+
+  async closePreview(binding: PackWorkspaceBindingV1): Promise<PackWorkspaceSnapshotV1> {
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack workspace changed before preview close.");
+    }
+    const active = this.activePreview;
+    if (!active) return this.currentSnapshot();
+    if (active.handle) await active.handle.close();
+    else await this.dependencies.previewHost?.closeBinding(active.binding);
+    if (this.activePreview !== active) return this.currentSnapshot();
+    return this.finishPreview(
+      active,
+      "closed",
+      finding("stale-identity", "The Pack preview was closed.", "info"),
+    );
+  }
+
+  isCurrentPreviewBinding(binding: PackPreviewBindingV1): boolean {
+    const active = this.activePreview;
+    const candidate = this.snapshot.candidate;
+    const preview = this.snapshot.preview;
+    return !!active &&
+      !!candidate &&
+      same(active.binding, binding) &&
+      (preview.status === "initializing" || preview.status === "ready") &&
+      same(preview.binding, binding) &&
+      this.snapshot.workspaceId === binding.workspaceId &&
+      this.snapshot.request?.requestId === binding.requestId &&
+      candidate?.candidateId === binding.candidateId &&
+      candidate.revision === binding.candidateRevision &&
+      candidate.contentHash === binding.candidateHash &&
+      this.snapshot.build?.status === "succeeded" &&
+      this.snapshot.build.buildHash === binding.buildHash;
+  }
+
+  handlePreviewLease(
+    binding: PackPreviewBindingV1,
+    effectiveMode: "sandboxed" | "non-sandboxed",
+    preferenceRevision: number,
+  ): void {
+    const active = this.activePreview;
+    if (!active || !same(active.binding, binding) || !this.isCurrentPreviewBinding(binding)) return;
+    active.effectiveMode = effectiveMode;
+    active.preferenceRevision = preferenceRevision;
+    const preview = this.snapshot.preview;
+    if (preview.status === "initializing" || preview.status === "ready") {
+      this.setSnapshot({
+        ...this.snapshot,
+        preview: packPreviewStateSchemaV1.parse({
+          ...preview,
+          effectiveMode,
+          preferenceRevision,
+        }),
+      });
+    }
+  }
+
+  handlePreviewEvent(value: unknown): void {
+    const raw = packPreviewEventSchemaV1.parse(value);
+    const active = this.activePreview;
+    if (!active || !this.isCurrentPreviewBinding(raw.binding)) return;
+    const event = validatePackPreviewEvent(raw, active.binding, active.component) as PackPreviewEventV1;
+    if (event.kind === "ready") {
+      this.setSnapshot({
+        ...this.snapshot,
+        preview: packPreviewStateSchemaV1.parse({
+          schemaVersion: 1,
+          status: "ready",
+          binding: active.binding,
+          findings: [],
+          ...previewMode(active),
+        }),
+      });
+    } else if (event.kind === "control-request") {
+      try {
+        active.snapshot = {
+          ...active.snapshot,
+          ...applyPackLocalControl(active.component, active.snapshot, event.request),
+        };
+        active.handle?.send({
+          schemaVersion: 1,
+          binding: active.binding,
+          kind: "render",
+          snapshot: active.snapshot,
+        });
+      } catch {
+        active.handle?.send({
+          schemaVersion: 1,
+          binding: active.binding,
+          kind: "render",
+          snapshot: active.snapshot,
+        });
+      }
+    } else if (event.kind === "state") {
+      active.handle?.send({
+        schemaVersion: 1,
+        binding: active.binding,
+        kind: "render",
+        snapshot: active.snapshot,
+      });
+    } else if (event.kind === "findings") {
+      const hasErrors = event.findings.some((item) => item.severity === "error");
+      this.setSnapshot({
+        ...this.snapshot,
+        preview: packPreviewStateSchemaV1.parse(hasErrors
+          ? {
+            schemaVersion: 1,
+            status: "failed",
+            binding: active.binding,
+            ...previewMode(active),
+            findings: event.findings.length > 0
+              ? event.findings
+              : [finding("preview-crash", "The Pack preview reported a runtime error.")],
+          }
+          : {
+            schemaVersion: 1,
+            status: "ready",
+            binding: active.binding,
+            ...previewMode(active),
+            findings: event.findings,
+          }),
+      });
+      if (hasErrors) {
+        this.activePreview = undefined;
+        void this.dependencies.previewHost?.closeBinding(active.binding, "policy");
+      }
+    } else if (event.kind === "closed") {
+      this.finishPreview(
+        active,
+        event.reason?.severity === "error" ? "failed" : "closed",
+        event.reason ?? finding("stale-identity", "The Pack preview was closed.", "info"),
+      );
+    }
+  }
+
+  handlePreviewClosed(
+    binding: PackPreviewBindingV1,
+    reason: "stale" | "timeout" | "crash" | "policy" | "closed",
+  ): void {
+    const active = this.activePreview;
+    if (!active || !same(active.binding, binding)) return;
+    const code: PackFindingV1["code"] = reason === "stale" ? "stale-identity"
+      : reason === "timeout" ? "preview-timeout"
+      : reason === "crash" ? "preview-crash"
+      : reason === "policy" ? "denied-permission"
+      : "stale-identity";
+    this.finishPreview(
+      active,
+      reason === "closed" ? "closed" : "failed",
+      finding(code, reason === "closed" ? "The Pack preview was closed." : "The Pack preview stopped unexpectedly.",
+        reason === "closed" ? "info" : "error"),
+    );
+  }
+
+  async closePreviewForWorkspace(): Promise<void> {
+    const active = this.activePreview;
+    if (!active) return;
+    this.activePreview = undefined;
+    if (active.handle) await active.handle.close();
+    else await this.dependencies.previewHost?.closeBinding(active.binding);
+  }
+
+  private createPreviewInput(
+    binding: PackPreviewBindingV1,
+    component: PackComponentV1,
+    profile: PackCandidateOutputV1["compatibility"]["renderProfiles"][number],
+    build: Extract<PackWorkspaceSnapshotV1["build"], { status: "succeeded" }>,
+    draftPackage: PackDraftPackageV1,
+  ): PackPreviewHostOpenV1 {
+    const packageFiles = draftPackage.files.map((file) => ({ ...file, kind: "file" as const }));
+    const inspected = validatePackPackageBytes(
+      new TextEncoder().encode(draftPackage.manifestYaml),
+      packageFiles,
+      this.sha256,
+    );
+    if (JSON.stringify(inspected.manifest) !== JSON.stringify(draftPackage.manifest) ||
+        draftPackage.manifest.build.status !== "succeeded" ||
+        draftPackage.manifest.build.buildHash !== build.buildHash ||
+        build.binding.candidateId !== this.snapshot.candidate?.candidateId ||
+        build.binding.candidateRevision !== this.snapshot.candidate?.revision ||
+        build.binding.candidateHash !== this.snapshot.candidate?.contentHash) {
+      throw new PackCreatorError("build-failure", "The saved Pack build does not match the current candidate.");
+    }
+
+    const packageFilesByPath = new Map(draftPackage.files.map((file) => [file.path, file]));
+    const recordsByPath = new Map(draftPackage.manifest.files.map((record) => [record.path, record]));
+    const componentPrefix = `build/${component.componentId}.`;
+    const selectedOutputs = build.outputs.filter((output) =>
+      output.path === `build/${component.componentId}.js` || output.path.startsWith(componentPrefix));
+    const resources: PackPreviewResourceV1[] = selectedOutputs.map((output) => {
+      const file = packageFilesByPath.get(output.path);
+      const record = recordsByPath.get(output.path);
+      if (!file || !record ||
+          record.role !== output.role ||
+          record.mime !== output.mime ||
+          record.byteCount !== output.byteCount ||
+          record.sha256 !== output.sha256 ||
+          file.bytes.byteLength !== output.byteCount ||
+          this.sha256(file.bytes) !== output.sha256) {
+        throw new PackCreatorError("build-failure", "A Pack preview build file failed its hash check.");
+      }
+      return {
+        path: output.path,
+        mimeType: output.mime,
+        sha256: output.sha256,
+        bytes: new Uint8Array(file.bytes),
+      };
+    });
+
+    const manifestAssets = new Map(draftPackage.manifest.assets.map((asset) => [asset.assetId, asset]));
+    const receipts = new Map(draftPackage.manifest.references.map((receipt) => [receipt.evidenceId, receipt]));
+    const assets: PackPreviewAssetV1[] = [];
+    const surfaceAssets: PackSurfaceSnapshotV1["assets"] = [];
+    for (const assetId of component.assetIds) {
+      const asset = manifestAssets.get(assetId);
+      const receipt = asset ? receipts.get(asset.evidenceId) : undefined;
+      const file = asset ? packageFilesByPath.get(asset.filePath) : undefined;
+      const record = asset ? recordsByPath.get(asset.filePath) : undefined;
+      if (!asset || !receipt || !file || !record ||
+          receipt.assetId !== assetId ||
+          receipt.review !== "reviewed" ||
+          receipt.rights.status !== "reviewed" ||
+          !receipt.supplyPurposes.includes("pack-asset") ||
+          file.bytes.byteLength !== record.byteCount ||
+          this.sha256(file.bytes) !== record.sha256) {
+        throw new PackCreatorError("rights-unresolved", "A Pack preview asset is missing reviewed rights or a valid hash.");
+      }
+      const handle = makeId("asset-handle");
+      assets.push({
+        assetId,
+        handle,
+        mimeType: record.mime,
+        sha256: record.sha256,
+        bytes: new Uint8Array(file.bytes),
+      });
+      surfaceAssets.push({ assetId, handle, sha256: record.sha256 });
+    }
+
+    const surface = packSurfaceSnapshotSchemaV1.parse({
+      schemaVersion: 1,
+      componentId: component.componentId,
+      fixture: component.testFixtures[0]?.values ?? {},
+      state: component.initialState,
+      assets: surfaceAssets,
+    });
+    validatePackPreviewCommand({
+      schemaVersion: 1,
+      binding,
+      kind: "render",
+      snapshot: surface,
+    }, binding, component);
+    return {
+      binding,
+      component,
+      profile,
+      build,
+      entryPath: `build/${component.componentId}.js`,
+      snapshot: surface,
+      resources,
+      assets,
+    };
+  }
+
+  private setPreviewTerminal(
+    status: "blocked" | "failed" | "closed",
+    issue: PackFindingV1,
+    binding: PackPreviewBindingV1 | null,
+    componentId: string,
+  ): PackWorkspaceSnapshotV1 {
+    const diagnostic = packFindingSchemaV1.parse({ ...issue, componentId, path: null });
+    this.setSnapshot({
+      ...this.snapshot,
+      revision: this.snapshot.revision + 1,
+      preview: packPreviewStateSchemaV1.parse({
+        schemaVersion: 1,
+        status,
+        binding,
+        findings: [diagnostic],
+      }),
+      findings: [...this.snapshot.findings, diagnostic].slice(-packLimitsV1.diagnostics),
+    });
+    return this.currentSnapshot();
+  }
+
+  private finishPreview(
+    active: ActivePreview,
+    status: "blocked" | "failed" | "closed",
+    issue: PackFindingV1,
+  ): PackWorkspaceSnapshotV1 {
+    if (this.activePreview !== active) return this.currentSnapshot();
+    this.activePreview = undefined;
+    const diagnostic = packFindingSchemaV1.parse({
+      ...issue,
+      componentId: issue.componentId ?? active.component.componentId,
+    });
+    this.setSnapshot({
+      ...this.snapshot,
+      preview: packPreviewStateSchemaV1.parse({
+        schemaVersion: 1,
+        status,
+        binding: active.binding,
+        ...previewMode(active),
+        findings: [diagnostic],
+      }),
+      findings: [...this.snapshot.findings, diagnostic].slice(-packLimitsV1.diagnostics),
+    });
+    return this.currentSnapshot();
+  }
+
+  cancelLibraryAcceptance(): void {
+    const active = this.activeAcceptance;
+    if (!active) return;
+    this.activeAcceptance = undefined;
+    active.controller.abort();
+  }
+
+  private assertNoOperation(message: string): void {
+    if (this.activeBuild || this.activeAcceptance) throw new PackCreatorError("stale-identity", message);
+  }
+
+  private isCurrentBuild(active: ActiveBuild): boolean {
+    return !active.controller.signal.aborted && this.isCurrentBuildOwner(active);
+  }
+
+  private isCurrentBuildOwner(active: ActiveBuild): boolean {
+    const candidate = this.snapshot.candidate;
+    return this.activeBuild === active &&
+      this.snapshot.workspaceId === active.workspaceId &&
+      this.snapshot.revision === active.workspaceRevision &&
+      candidate?.candidateId === active.candidateId &&
+      candidate.revision === active.candidateRevision &&
+      candidate.contentHash === active.candidateHash;
+  }
+
+  private isCurrentAcceptance(active: ActiveAcceptance): boolean {
+    const candidate = this.snapshot.candidate;
+    return !active.controller.signal.aborted &&
+      this.activeAcceptance === active &&
+      this.snapshot.workspaceId === active.workspaceId &&
+      this.snapshot.revision === active.workspaceRevision &&
+      candidate?.candidateId === active.candidateId &&
+      candidate.revision === active.candidateRevision &&
+      candidate.contentHash === active.candidateHash;
+  }
+
+  private async generate(requestId: string, active: ActiveRequest): Promise<void> {
+    let modelCalled = false;
+    try {
+      const context = await preparePackCreatorModelContext(
+        this.snapshot.brief,
+        active.review,
+        active.review.binding,
+        this.snapshot.selectedEvidence,
+        this.dependencies.evidenceReader,
+        active.controller.signal,
+      );
+      if (!this.isCurrent(active)) return;
+      modelCalled = true;
+      const raw = await this.dependencies.model.generatePackCandidate(
+        context.prompt,
+        active.review.modelId,
+        context.attachments,
+        active.controller.signal,
+      );
+      if (!this.isCurrent(active)) return;
+      const output = validatePackCandidateOutput(raw, candidateSelection(active.review, this.snapshot.selectedEvidence));
+      if (output.findings.some((item) => item.severity === "error")) {
+        throw new PackCreatorError("model-failure", "The model returned a candidate with blocking findings.");
+      }
+      if (!same(output.identity.product, this.snapshot.brief.product) ||
+          !same(output.compatibility, this.snapshot.brief.requestedCompatibility)) {
+        throw new PackCreatorError("schema-failure", "The candidate changed the selected product or compatibility.");
+      }
+      const candidateId = this.snapshot.candidate?.candidateId ?? makeId("candidate");
+      const candidateRevision = (this.snapshot.candidate?.revision ?? -1) + 1;
+      const contentHash = computePackCandidateHash(output, this.sha256);
+      const draftPackage = buildDraftPackage(
+        output,
+        candidateId,
+        candidateRevision,
+        context.evidence,
+        this.sha256,
+      );
+      if (!this.isCurrent(active)) return;
+      const completed = validatePackWorkspaceSnapshot({
+        ...this.snapshot,
+        revision: this.snapshot.revision + 1,
+        request: { ...this.snapshot.request!, status: "completed" },
+        progress: [{
+          sequence: 0,
+          requestId,
+          stepId: null,
+          status: "started",
+          message: "Creating the Pack source candidate.",
+        }, {
+          sequence: 1,
+          requestId,
+          stepId: null,
+          status: "completed",
+          message: "An editable Pack source candidate is ready to review.",
+        }],
+        candidate: { candidateId, revision: candidateRevision, contentHash, output },
+        build: null,
+        preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
+        findings: output.findings,
+      }, this.sha256);
+      this.draftPackage = draftPackage;
+      this.evidenceMaterials = context.evidence;
+      this.setSnapshot(completed);
+      if (this.activeRequest === active) this.activeRequest = undefined;
+    } catch (error) {
+      if (!this.isCurrent(active)) return;
+      const code: PackFindingV1["code"] = error instanceof PackCreatorError ? error.code
+        : error instanceof Error && error.name === "PackContractError" ? "schema-failure"
+        : modelCalled ? "model-failure" : "required-evidence";
+      const message = code === "schema-failure"
+        ? "The model output did not match the Pack candidate contract."
+        : code === "required-evidence"
+        ? "Selected evidence was not available for this Pack request."
+        : code === "limit-reached"
+        ? "The Pack candidate exceeded a configured limit."
+        : "The Pack source request did not complete.";
+      this.setSnapshot({
+        ...this.snapshot,
+        revision: this.snapshot.revision + 1,
+        request: { ...this.snapshot.request!, status: "failed" },
+        progress: [{
+          sequence: 0,
+          requestId,
+          stepId: null,
+          status: "started",
+          message: "Creating the Pack source candidate.",
+        }, {
+          sequence: 1,
+          requestId,
+          stepId: null,
+          status: "failed",
+          message,
+        }],
+        findings: [...this.snapshot.findings, finding(code, message)].slice(-packLimitsV1.diagnostics),
+      });
+      if (this.activeRequest === active) this.activeRequest = undefined;
+    }
+  }
+
+  private isCurrent(active: ActiveRequest): boolean {
+    return !active.controller.signal.aborted &&
+      this.activeRequest === active &&
+      this.snapshot.request?.requestId === active.requestId &&
+      this.snapshot.revision === active.workspaceRevision &&
+      this.snapshot.request.status === "generating";
+  }
+
+  private currentBinding(): PackWorkspaceBindingV1 {
+    return {
+      workspaceId: this.snapshot.workspaceId,
+      expectedWorkspaceRevision: this.snapshot.revision,
+      requestId: this.snapshot.request?.requestId ?? null,
+      candidateId: this.snapshot.candidate?.candidateId ?? null,
+      expectedCandidateRevision: this.snapshot.candidate?.revision ?? null,
+      candidateHash: this.snapshot.candidate?.contentHash ?? null,
+      browserEpoch: null,
+    };
+  }
+
+  private setSnapshot(value: unknown): void {
+    this.snapshot = validatePackWorkspaceSnapshot(value, this.sha256);
+    const active = this.activePreview;
+    if (active && !this.isCurrentPreviewBinding(active.binding)) {
+      this.activePreview = undefined;
+      if (active.handle) void active.handle.close();
+      else void this.dependencies.previewHost?.closeBinding(active.binding, "stale");
+    }
+    for (const listener of this.snapshotListeners) {
+      try {
+        listener(this.currentSnapshot());
+      } catch (error) {
+        console.error("Pack workspace snapshot listener failed:", error);
+      }
+    }
+  }
+
+  private packageEvidence(draftPackage: PackDraftPackageV1): Map<string, PreparedPackEvidenceV1> {
+    const files = new Map(draftPackage.files.map((file) => [file.path, file.bytes]));
+    const inventory = new Map(draftPackage.manifest.files.map((file) => [file.path, file]));
+    return new Map(draftPackage.manifest.references.map((receipt) => {
+      const bytes = files.get(receipt.filePath);
+      const record = inventory.get(receipt.filePath);
+      if (!bytes || !record) throw new Error("The saved Pack evidence file is missing.");
+      const licenseBytes = receipt.rights.status === "reviewed"
+        ? files.get(receipt.rights.licensePath)
+        : undefined;
+      if (receipt.rights.status === "reviewed" && !licenseBytes) {
+        throw new Error("The saved Pack evidence license is missing.");
+      }
+      return [receipt.evidenceId, {
+        receipt,
+        bytes,
+        mimeType: record.mime,
+        ...(licenseBytes ? { licenseBytes } : {}),
+      }];
+    }));
+  }
+}

@@ -166,6 +166,7 @@ export interface WindowState {
 }
 
 export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, VoiceDictationApi {
+  packWorkspace: import("./pack-workspace-ipc.js").PackWorkspaceApi;
   referenceBrowser: ReferenceBrowserApi;
   getPermissionGrants(): Promise<PermissionGrant[]>;
   revokePermissionGrant(id: string): Promise<void>;
