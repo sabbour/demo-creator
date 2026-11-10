@@ -1145,6 +1145,13 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     }
   }
 
+  bool ShowHostWindow() {
+    if (!SetWindowPos(hostWindow_, HWND_TOP, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) return false;
+    ShowWindow(hostWindow_, SW_SHOWNA);
+    return true;
+  }
+
   bool CompletePopupDeferral() {
     if (!popupDeferral_) return true;
     const HRESULT result = popupDeferral_->Complete();
@@ -1227,10 +1234,9 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     if (!popupCancelled_ && !closed_ && !processFailed_ && !popupUncertain_ &&
         PopupAdmitted("ready")) {
       popupNotice_ = "failed";
-      if (!SetNativeManualInput(true) || FAILED(controller_->put_IsVisible(TRUE))) {
+      if (!SetNativeManualInput(true) || FAILED(controller_->put_IsVisible(TRUE)) ||
+          !ShowHostWindow()) {
         FailPopupHost();
-      } else {
-        ShowWindow(hostWindow_, SW_SHOWNA);
       }
     }
     FinishPopupCreation();
@@ -1281,8 +1287,8 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
         processFailed_ || !PopupAdmitted("ready"))) result = E_ABORT;
     if (SUCCEEDED(result) && !SetNativeManualInput(true)) result = E_FAIL;
     if (SUCCEEDED(result)) result = popupController_->put_IsVisible(TRUE);
+    if (SUCCEEDED(result) && !ShowHostWindow()) result = E_FAIL;
     if (SUCCEEDED(result)) {
-      ShowWindow(hostWindow_, SW_SHOWNA);
       FinishPopupCreation();
     } else {
       PopupCreationFailed(nullptr);
@@ -1568,8 +1574,8 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     width_ = values[2];
     height_ = values[3];
     if (!hostWindow_ || !IsWindow(hostWindow_) ||
-        !SetWindowPos(hostWindow_, nullptr, x_, y_, width_, height_,
-                      SWP_NOZORDER | SWP_NOACTIVATE)) {
+        !SetWindowPos(hostWindow_, HWND_TOP, x_, y_, width_, height_,
+                      SWP_NOACTIVATE | (IsWindowVisible(hostWindow_) ? 0 : SWP_NOZORDER))) {
       return Napi::Boolean::New(env, false);
     }
     if (controller_) {
@@ -1612,7 +1618,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
         FAILED(popupController_->put_IsVisible(visible ? TRUE : FALSE))) {
       return Napi::Boolean::New(env, false);
     }
-    if (visible && !popupPending_) ShowWindow(hostWindow_, SW_SHOWNA);
+    if (visible && !popupPending_ && !ShowHostWindow()) return Napi::Boolean::New(env, false);
     return Napi::Boolean::New(env, true);
   }
 
