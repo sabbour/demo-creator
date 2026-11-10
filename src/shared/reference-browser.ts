@@ -6,6 +6,7 @@ export const referenceBrowserChannels = {
   cancel: "reference-browser:cancel",
   close: "reference-browser:close",
   pendingCleanup: "reference-browser:pending-cleanup",
+  canShowOverlay: "reference-browser:can-show-overlay",
   retryCleanup: "reference-browser:retry-cleanup",
   state: "reference-browser:state",
   stateV3: "reference-browser:state-v3",
@@ -400,6 +401,7 @@ export interface ReferenceBrowserApi {
   cancel(browserId: string): Promise<ReferenceBrowserCloseResult>;
   close(browserId: string): Promise<ReferenceBrowserCloseResult>;
   pendingCleanup(): Promise<string[]>;
+  canShowOverlay(browserId: string | null): Promise<boolean>;
   retryCleanup(browserId: string): Promise<ReferenceBrowserCloseResult>;
   state(browserId: string): Promise<ReferenceBrowserState>;
   stateV3(browserId: string): Promise<ReferenceBrowserStateV3>;

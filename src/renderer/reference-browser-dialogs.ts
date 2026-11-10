@@ -21,7 +21,7 @@ export class ReferenceBrowserDialogs<T> {
     return this.active.size > 0 || this.held !== null;
   }
 
-  guard(dialog: GuardedDialog): void {
+  guard(dialog: GuardedDialog, onShowFailure?: () => void): void {
     const show = dialog.showModal.bind(dialog);
     const close = dialog.close.bind(dialog);
     const remove = dialog.remove.bind(dialog);
@@ -42,6 +42,7 @@ export class ReferenceBrowserDialogs<T> {
       }, () => {
         this.active.delete(dialog);
         this.scheduleRelease();
+        onShowFailure?.();
       });
     };
     Object.defineProperties(dialog, {

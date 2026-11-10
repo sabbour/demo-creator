@@ -318,7 +318,7 @@ test("preload exposes only typed operations through its factory", async () => {
   const api = createReferenceBrowserApi(ipcRenderer);
 
   assert.deepEqual(Object.keys(api).sort(), [
-    "beginPageReview", "cancel", "cancelPageRead", "captureLocal", "close", "closePopup",
+    "beginPageReview", "canShowOverlay", "cancel", "cancelPageRead", "captureLocal", "close", "closePopup",
     "completeSiteConnect", "connectSite", "disconnectSite",
     "focus", "giveControlBack", "hideForOverlay", "layout", "navigateReference",
     "onPageEvidenceStateChanged", "onStateChanged", "onStateChangedV3", "onTabOut",
@@ -331,9 +331,11 @@ test("preload exposes only typed operations through its factory", async () => {
   await api.closePopup("browser-id", "123");
   assert.deepEqual(calls[1], [referenceBrowserChannels.closePopup, "browser-id", "123"]);
   await api.pendingCleanup();
+  await api.canShowOverlay(null);
   await api.retryCleanup("browser-id");
   assert.deepEqual(calls.slice(2), [
     [referenceBrowserChannels.pendingCleanup],
+    [referenceBrowserChannels.canShowOverlay, null],
     [referenceBrowserChannels.retryCleanup, "browser-id"]
   ]);
   const unsubscribe = api.onTabOut(() => undefined);

@@ -115,7 +115,7 @@ test("open retains cleanup when the owner changes before the open completes", as
     m1dBrowserCleanupRestoring: false, m1dBrowserCleanupRestoreError: false,
     m1dOpeningClosePending: new Set<string>(),
     m1dBrowserCleanup: cleanup, m1dDialogs: { busy: false },
-    m1dBrowserNotice: "", resourceNotice: "", view: { kind: "references" },
+    m1dBrowserNotice: "", resourceNotice: "", packScreen: false, view: { kind: "references" },
     m1dReferenceOwnerVersion: null, m1dReferenceId: null, m1dAddressValue: "",
     updateM1dCleanupButton: () => {}, updateM1dReferenceBrowserPanel: () => {},
     clearM1dPageData: () => {}, render: () => {}, requestAnimationFrame: () => {},
@@ -175,7 +175,7 @@ test("failed open exposes retry until cleanup is confirmed without reviving a st
       m1dBrowserCleanupRestoring: false, m1dBrowserCleanupRestoreError: false,
       m1dOpeningClosePending: new Set<string>(),
       m1dBrowserCleanup: cleanup, m1dDialogs: { busy: false },
-      m1dBrowserNotice: "", resourceNotice: "", view: { kind: "references" },
+      m1dBrowserNotice: "", resourceNotice: "", packScreen: false, view: { kind: "references" },
       document: { querySelector: () => button },
       mustGet: () => button,
       updateM1dReferenceBrowserPanel: () => {}, clearM1dPageData: () => {},
@@ -305,7 +305,7 @@ test("unacknowledged close of a stale opening can be retried", async () => {
     m1dReferenceBrowserState: null, m1dBrowserOperationPending: false, m1dBrowserOpening: null,
     m1dBrowserCleanup: cleanup, m1dOpeningClosePending: pendingClose,
     m1dBrowserCleanupRestoring: false, m1dBrowserCleanupRestoreError: false,
-    m1dDialogs: { busy: false }, m1dBrowserNotice: "", resourceNotice: "",
+    m1dDialogs: { busy: false }, m1dBrowserNotice: "", resourceNotice: "", packScreen: false,
     view: { kind: "references" }, document: { querySelector: () => button },
     mustGet: () => button, setNotice: () => {}, clearM1dPageData: () => {},
     updateM1dReferenceBrowserPanel: () => {}, render: () => {},
@@ -398,7 +398,7 @@ test("late connect replies cannot revive a stopped or replaced browser", async (
       m1dReferenceBrowserState: {
         kind: "ready", browserId: "old", ownerGeneration: 1, connection
       },
-      m1dReferenceId: "reference", m1dReferenceOwnerVersion: "v1", m1dBrowserNotice: "",
+      m1dReferenceId: "reference", version: "v1", m1dBrowserNotice: "",
       runM1dBrowserOperation: async (action: () => Promise<void>) => action(),
       render: () => {},
       window: { demoCreator: { referenceBrowser: {

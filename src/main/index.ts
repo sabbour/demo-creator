@@ -483,10 +483,10 @@ copilot.setSdkCanvasListeners({
 projectStore.onDidChange((change) => {
   permissionGeneration += 1;
   if (mainWindow && !mainWindow.isDestroyed()) {
-    projectReferenceOwners.associate(
-      mainWindow as ReferenceBrowserWindow,
-      change.kind === "closed" ? null : change.context
-    );
+    const window = mainWindow as ReferenceBrowserWindow;
+    if (change.kind !== "saved" || !referenceBrowser.projectSaved(window, change.context)) {
+      projectReferenceOwners.associate(window, change.kind === "closed" ? null : change.context);
+    }
   }
   if (change.kind === "saved" || change.kind === "opened" || change.kind === "closed") {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1156,13 +1156,17 @@ ipcMain.handle("reference:import", async (_event, kind: unknown) => {
 });
 
 ipcMain.handle("resource:acquire", async (event, expectedVersion: unknown, transfer: unknown, source: unknown) => {
-  requireTrustedAppWindow(event);
+  const window = requireTrustedAppWindow(event);
   if (projectOperationBusy()) throw new Error("Wait for the current project operation to finish.");
   const version = requiredString(expectedVersion, "Project version");
   const initial = projectStore.getOpenProjectContext();
   await projectStore.assertCurrentVersion(version);
   let inputs: ResourceIntakeInput[];
-  if (source === "files") {
+  if (source === "browser") {
+    const { browserId } = z.object({ browserId: z.string().min(1) }).strict().parse(transfer);
+    const capture = await referenceBrowser.captureLocal(window as ReferenceBrowserWindow, browserId);
+    inputs = [{ type: "image", bytes: Buffer.from(capture.png) }];
+  } else if (source === "files") {
     const result = await showOpenDialog({ title: "Add resource files", properties: ["openFile", "multiSelections"],
       filters: [{ name: "Supported resources", extensions: ["png", "jpg", "jpeg", "webp", "svg", "mp4", "webm", "md", "markdown", "txt", "docx"] }] });
     inputs = result.canceled ? [] : result.filePaths.map((filePath) => ({ type: "file", path: filePath }));

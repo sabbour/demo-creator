@@ -55,6 +55,8 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
     options.controller.close(window, requireBrowserId(args[0])));
   handle(referenceBrowserChannels.pendingCleanup, 0, (window) =>
     options.controller.listPendingCleanup(window));
+  handle(referenceBrowserChannels.canShowOverlay, 1, (window, args) =>
+    options.controller.canShowOverlay(window, args[0] === null ? null : requireBrowserId(args[0])));
   handle(referenceBrowserChannels.retryCleanup, 1, (window, args) =>
     options.controller.retryCleanup(window, requireBrowserId(args[0])));
   handle(referenceBrowserChannels.state, 1, (window, args) =>

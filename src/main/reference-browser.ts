@@ -7,6 +7,7 @@ import type {
   ProjectBrowserOwnerBindingV3,
   ProjectReferenceOwnerResolverV3
 } from "./project-reference-owner.js";
+import type { OpenProjectContext } from "./project-store.js";
 import type {
   PackBrowserOwnerBinding,
   PackCreatorBrowserOwnerRegistry
@@ -262,6 +263,7 @@ interface BrowserSession {
   packOwnerBinding?: PackBrowserOwnerBinding;
   projectReference?: {
     referenceId: string;
+    sourceUrl?: string;
     pageMode: "public" | "authenticated";
     connection: ReferenceSiteConnectionV3 | null;
     connectionRevision: number;
@@ -437,6 +439,31 @@ export class ReferenceBrowserController {
     this.tabOutListeners.clear();
   }
 
+  projectSaved(window: ReferenceBrowserWindow, context: OpenProjectContext): boolean {
+    const browserId = this.windows.get(window.id);
+    const session = browserId ? this.sessions.get(browserId) : undefined;
+    const binding = session?.projectOwnerBinding;
+    const source = session?.projectReference;
+    if (!session || session.window !== window || session.closed || !binding || !source?.sourceUrl ||
+        source.pageRevision >= Number.MAX_SAFE_INTEGER) return false;
+    const reference = context.project.references.find((item) => item.id === source.referenceId);
+    try {
+      if (!reference || (reference.kind !== "webPage" && reference.kind !== "figma") ||
+          new URL(reference.uri).toString() !== source.sourceUrl) return false;
+    } catch {
+      return false;
+    }
+    const next = this.options.projectOwnerResolver?.refreshSaved(binding, context);
+    if (!next) return false;
+    session.projectOwnerBinding = next;
+    session.owner = canonicalOwner(next)!;
+    session.generation++;
+    source.pageRevision++;
+    this.invalidatePageEvidence(session);
+    this.emitState(session);
+    return true;
+  }
+
   onTabOut(
     listener: (window: ReferenceBrowserWindow, event: ReferenceBrowserTabOut) => void
   ): () => void {
@@ -532,6 +559,7 @@ export class ReferenceBrowserController {
         ...(packOpen ? { packOwnerBinding: packOpen.binding } : {}),
         projectReference: {
           referenceId: referenceOpen.input.referenceId,
+          ...(projectOpen ? { sourceUrl: projectOpen.url } : {}),
           pageMode: "public" as const,
           connection: null,
           connectionRevision: 0,
@@ -1260,7 +1288,8 @@ export class ReferenceBrowserController {
     if (!frozen) throw new Error("Reviewed-page chat preparation is unavailable.");
     await this.assertConnectedPageSession(session);
     await this.syncPageRevision(session);
-    if (frozen.ownerGeneration !== session.ownerGeneration ||
+    if (session.projectOwnerBinding !== binding ||
+        frozen.ownerGeneration !== session.ownerGeneration ||
         frozen.projectVersion !== binding.projectVersion ||
         frozen.ownerRequestId !== binding.ownerRequestId ||
         frozen.pageReferenceId !== session.projectReference.referenceId ||
@@ -1916,15 +1945,19 @@ export class ReferenceBrowserController {
   ): Promise<ReferenceBrowserCapture> {
     const session = this.requireSession(window, browserId);
     this.assertCurrent(session);
-    if (session.sourceKind !== "fixture") {
-      throw new Error("Local capture is available only for fixture browsers.");
+    if (session.sourceKind === "pack") {
+      throw new Error("Pack browser screenshots are not available.");
     }
     if (session.overlayLatchHeld || session.overlayHidden ||
         !session.visible || session.bounds.width < 1 || session.bounds.height < 1) {
-      throw new Error("Show the fixture browser before capturing it.");
+      throw new Error(session.sourceKind === "fixture"
+        ? "Show the fixture browser before capturing it."
+        : "Show the browser before capturing it.");
     }
     if (session.controlState !== "agent" && session.controlState !== "manual") {
-      throw new Error("The fixture browser capture is not available during handoff.");
+      throw new Error(session.sourceKind === "fixture"
+        ? "The fixture browser capture is not available during handoff."
+        : "The browser capture is not available during handoff.");
     }
     const generation = session.generation;
     const controlEpoch = session.controlEpoch;
@@ -1946,7 +1979,8 @@ export class ReferenceBrowserController {
       generation,
       controlEpoch,
       overlayEpoch,
-      driver !== null
+      driver !== null,
+      session.sourceKind === "project"
     );
     session.pendingCaptures.add(operation);
     try {
@@ -2087,6 +2121,16 @@ export class ReferenceBrowserController {
     return [...this.pendingProfileCleanup.values()]
       .filter((session) => session.window === window && session.closed)
       .map((session) => session.browserId);
+  }
+
+  canShowOverlay(window: ReferenceBrowserWindow, browserId: string | null): boolean {
+    return [...this.sessions.values()].every((session) =>
+      session.window !== window || session.browserId === browserId ||
+      (session.overlayHidden && !session.overlayTransition)
+    ) && [...this.pendingProfileCleanup.values()].every((session) =>
+      session.window !== window || !session.host ||
+      session.hostCloseAcknowledged
+    );
   }
 
   async retryCleanup(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCloseResult> {

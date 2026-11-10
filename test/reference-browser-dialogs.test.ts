@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
+import { runInNewContext } from "node:vm";
+import * as ts from "typescript";
 import { ReferenceBrowserDialogs, type GuardedDialog } from "../src/renderer/reference-browser-dialogs.js";
 
 function dialog() {
@@ -108,8 +110,42 @@ test("all application dialog constructors use the browser handoff", async () => 
   assert.match(source, /hideForOverlay\(/);
   assert.match(source, /releaseOverlay\(/);
   assert.match(source, /settingsDialog, newProjectDialog, projectDeleteDialog, defaultEditionDeleteDialog,\s*migrationCompleteDialog, previewDialog/);
-  assert.equal((source.match(/m1dDialogs\.guard\(/g) ?? []).length, 3);
-  assert.match(source, /Finish browser cleanup before opening a dialog/);
+  assert.equal((source.match(/m1dDialogs\.guard\(/g) ?? []).length, 4);
+  assert.match(source, /referenceBrowser\.canShowOverlay\(/);
   const fluent = await readFile("src/renderer/fluent.ts", "utf8");
   assert.match(fluent, /if \(surface === element\) \{\s*setPortalVisibility\(open\);\s*return;/);
+});
+
+test("an opening waits unless its stopped browser is safe and only cleanup remains", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const start = source.indexOf("const m1dDialogs = new ReferenceBrowserDialogs<");
+  const end = source.indexOf("\nfor (const dialog of [", start);
+  assert.ok(start >= 0 && end > start);
+  const code = ts.transpileModule(source.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText;
+  for (const [pending, safe, shouldWait] of [
+    [[], true, true], [["browser"], false, true], [["browser"], true, false]
+  ] as const) {
+    let finish!: () => void;
+    const opening = new Promise<void>(resolve => { finish = resolve; });
+    let options!: { waitForOpening(): Promise<void> };
+    class CaptureOptions {
+      constructor(value: typeof options) { options = value; }
+    }
+    runInNewContext(code, {
+      ReferenceBrowserDialogs: CaptureOptions,
+      m1dBrowserOpening: opening,
+      window: { demoCreator: { referenceBrowser: {
+        pendingCleanup: async () => pending,
+        canShowOverlay: async () => safe
+      } } }
+    });
+    let done = false;
+    const waiting = options.waitForOpening().then(() => { done = true; });
+    await tick();
+    assert.equal(done, !shouldWait);
+    finish();
+    await waiting;
+  }
 });

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import { lstat, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import type { BrowserWindow } from "electron";
@@ -78,6 +79,34 @@ export class ProjectReferenceOwnerResolverV3 implements ReferenceBrowserOwnerPor
       });
     }
     this.publish(window);
+  }
+
+  refreshSaved(
+    binding: ProjectBrowserOwnerBindingV3,
+    context: OpenProjectContext
+  ): ProjectBrowserOwnerBindingV3 | null {
+    const association = this.associations.get(binding.window);
+    if (!association || !this.isCurrent(binding) ||
+        context.project.id !== binding.projectId ||
+        normalizePath(context.filePath) !== normalizePath(binding.projectFilePath)) return null;
+    try {
+      const identity = readProjectIdentitySync(context.filePath);
+      if (identity.projectFilePath !== binding.projectFilePath ||
+          identity.projectDirectory !== binding.canonicalProjectDirectory ||
+          identity.directoryDevice !== binding.directoryDevice ||
+          identity.directoryInode !== binding.directoryInode) return null;
+      const next = {
+        ...binding,
+        projectVersion: context.version,
+        fileDevice: identity.device,
+        fileInode: identity.inode
+      };
+      this.associations.set(binding.window, { ...association, projectVersion: context.version });
+      this.bindings.set(binding.window, next);
+      return next;
+    } catch {
+      return null;
+    }
   }
 
   invalidate(window: ReferenceBrowserWindow): void {
@@ -320,6 +349,39 @@ async function readProjectIdentity(filePath: string): Promise<ProjectFileIdentit
     throw new Error("The project file resolves through a link.");
   }
   const identity = await stat(canonicalFile);
+  return {
+    projectFilePath: canonicalFile,
+    projectDirectory,
+    device: identity.dev,
+    inode: identity.ino,
+    directoryDevice: directoryInfo.dev,
+    directoryInode: directoryInfo.ino
+  };
+}
+
+function readProjectIdentitySync(filePath: string): ProjectFileIdentityV3 {
+  const expected = path.resolve(filePath);
+  if (path.basename(expected).toLowerCase() !== "demo.yaml") {
+    throw new Error("The project file identity is invalid.");
+  }
+  const projectDirectory = realpathSync(path.dirname(expected));
+  const directoryInfo = lstatSync(projectDirectory);
+  if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) {
+    throw new Error("The project directory identity is invalid.");
+  }
+  const canonicalFile = path.join(projectDirectory, path.basename(expected));
+  if (normalizePath(expected) !== normalizePath(canonicalFile)) {
+    throw new Error("The project file resolves through a link.");
+  }
+  const fileInfo = lstatSync(canonicalFile);
+  if (!fileInfo.isFile() || fileInfo.isSymbolicLink()) {
+    throw new Error("The project file is not a regular file.");
+  }
+  const resolvedFile = realpathSync(canonicalFile);
+  if (normalizePath(resolvedFile) !== normalizePath(canonicalFile)) {
+    throw new Error("The project file resolves through a link.");
+  }
+  const identity = statSync(canonicalFile);
   return {
     projectFilePath: canonicalFile,
     projectDirectory,

@@ -8,6 +8,7 @@ import * as ts from "typescript";
 import type { ImageAnnotationMark, ImageAnnotationSnapshot, StagedImageAnnotations } from "../src/shared/image-annotations.js";
 import type { ImageAnnotationBinding } from "../src/shared/reference-preview.js";
 import { ImageMarkupWorkflow, reviewAndPersistImageMarkup } from "../src/renderer/image-markup-workflow.js";
+import { ReferenceBrowserDialogs } from "../src/renderer/reference-browser-dialogs.js";
 
 const hash = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const projectVersion = hash(Buffer.from("project-version"));
@@ -583,6 +584,7 @@ test("the viewer starts in Select mode and stages a completed pointer gesture, n
 
 class MockNode {
   className = "";
+  style: Record<string, string> = {};
   title = "";
   textContent = "";
   type = "";
@@ -768,6 +770,190 @@ function makeRendererContext(reference = makeReference()) {
   };
   return { context, project, opens, previewCalls, get renderCount() { return renderCount; } };
 }
+
+test("captured screenshot is saved and selected without enrichment or Send", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const reference = makeReference("captured");
+  const calls: unknown[] = [];
+  const project = { references: [] as Array<typeof reference> };
+  const selected = new Set<string>();
+  const context: TestContext = {
+    project,
+    activeProjectFilePath: "C:\\project\\demo.json",
+    version: projectVersion,
+    resourcePolicy: {},
+    projectConflict: false,
+    resourceBusy: false,
+    resourceBatch: null,
+    resourceNotice: "",
+    resourceTargetState: "idle",
+    resourceDetails: null,
+    selectedResourceContent: selected,
+    structuredClone,
+    isWorkspaceBusy: () => false,
+    render: () => {},
+    lockWorkspace: () => {},
+    changed: () => {},
+    flushProjectEdits: async () => {},
+    flushChatMetadataBeforeProjectSwitch: async () => {},
+    enrichResourceBatch: () => { throw new Error("Capture must not send image content."); },
+    setNotice: () => {},
+    window: {
+      demoCreator: {
+        acquireResources: async (...args: unknown[]) => {
+          calls.push(args);
+          return { references: [reference], failures: [], notice: "" };
+        }
+      }
+    }
+  };
+  await loadFunction(source, "acquireResources", context)({ browserId: "browser-1" }, "browser");
+  assert.deepEqual(calls, [[projectVersion, { browserId: "browser-1" }, "browser"]]);
+  assert.deepEqual(project.references, [reference]);
+  assert.deepEqual([...selected], [reference.id]);
+  assert.equal(context.resourceBatch, null);
+});
+
+test("a failed browser capture refreshes the toolbar for retry and close", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  let panel!: MockNode;
+  let attempts = 0;
+  let closes = 0;
+  const context: TestContext = {
+    project: { references: [] },
+    activeProjectFilePath: "C:\\project\\demo.yaml",
+    version: projectVersion,
+    resourcePolicy: {},
+    projectConflict: false,
+    resourceBusy: false,
+    resourceBatch: null,
+    resourceNotice: "",
+    resourceTargetState: "idle",
+    resourceDetails: null,
+    selectedResourceContent: new Set<string>(),
+    m1dReferenceBrowserState: {
+      kind: "ready", browserId: "browser-1", visible: true, overlayHidden: false,
+      controlState: "app", collectorCapabilities: { viewportRevision: "unsupported" }
+    },
+    m1dBrowserOperationPending: false,
+    m1dBrowserNotice: "",
+    m1dAddressValue: "",
+    m1dPageRepresentation: "text",
+    m1dPageEvidence: null,
+    m1dPageReview: null,
+    m1dFrozenPageRequest: null,
+    packScreen: false,
+    structuredClone,
+    Error,
+    document: { createElement: (tag: string) => new MockNode(tag) },
+    textElement: (tag: string, text: string) => {
+      const node = new MockNode(tag);
+      node.textContent = text;
+      return node;
+    },
+    inputField: () => new MockNode("input"),
+    button: (label: string, action: () => void, options?: { disabled?: boolean }) => {
+      const node = new MockNode("button");
+      node.textContent = label;
+      node.disabled = options?.disabled ?? false;
+      node.action = action;
+      return node;
+    },
+    isWorkspaceBusy: () => context.resourceBusy,
+    updateM1dReferenceBrowserPanel: () => {},
+    lockWorkspace: () => {},
+    changed: () => {},
+    flushProjectEdits: async () => {},
+    flushChatMetadataBeforeProjectSwitch: async () => {},
+    setNotice: () => {},
+    closeM1dReferenceBrowser: () => { closes++; },
+    window: { demoCreator: { acquireResources: async () => {
+      attempts++;
+      if (attempts === 1) throw new Error("Capture failed");
+      return { references: [makeReference("retry")], failures: [], notice: "" };
+    } } }
+  };
+  const createPanel = loadFunction(source, "createM1dReferenceBrowserPanel", context);
+  context.render = () => { panel = createPanel() as MockNode; };
+  context.acquireResources = loadFunction(source, "acquireResources", context);
+  context.runM1dBrowserOperation = loadFunction(source, "runM1dBrowserOperation", context);
+  (context.render as () => void)();
+  const control = (label: string) => {
+    const node = findNode(panel, item => item.tagName === "button" && item.textContent === label);
+    assert.ok(node, `Missing ${label}`);
+    return node;
+  };
+
+  for (const label of ["Read visible page", "Review", "Update redactions", "Cancel page request", "Send with reviewed page"]) {
+    assert.equal(findNode(panel, item => item.tagName === "button" && item.textContent === label), undefined);
+  }
+  assert.equal(findNode(panel, item => item.tagName === "select"), undefined);
+  control("Capture screenshot").click();
+  await waitFor(() => attempts === 1 && context.m1dBrowserOperationPending === false, "Capture did not fail.");
+  assert.equal(context.m1dBrowserNotice, "Capture failed");
+  assert.equal(control("Capture screenshot").disabled, false);
+  assert.equal(control("Close browser").disabled, false);
+  control("Capture screenshot").click();
+  await waitFor(() => attempts === 2 && context.m1dBrowserOperationPending === false, "Retry did not finish.");
+  assert.equal(control("Close browser").disabled, false);
+  control("Close browser").click();
+  assert.equal(closes, 1);
+});
+
+test("the image editor waits for browser hide and restores it on close or hide failure", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  for (const fail of [false, true]) {
+    const gate = deferred<void>();
+    const calls: string[] = [];
+    let closeEditor = () => {};
+    const reference = makeReference("captured");
+    const manager = new ReferenceBrowserDialogs({
+      waitForOpening: async () => {},
+      hide: async () => { calls.push("hide"); await gate.promise; if (fail) throw new Error("hide failed"); return "browser"; },
+      release: async () => { calls.push("release"); },
+      onError: () => { calls.push("error"); }
+    });
+    const context: TestContext = {
+      project: { id: "project", references: [reference] },
+      activeProjectFilePath: "C:\\project\\demo.yaml",
+      version: projectVersion,
+      imageMarkupOpen: false,
+      imageMarkupViewerInstance: 0,
+      projectConflict: false,
+      isWorkspaceBusy: () => false,
+      updateHeader: () => {},
+      renderChatPanel: () => {},
+      render: () => {},
+      flushProjectEdits: async () => {},
+      m1dDialogs: manager,
+      document: { body: { append: () => { calls.push("append"); } }, querySelectorAll: () => [] },
+      imageMarkupEditor: (props: { close: () => void }) => {
+        calls.push("editor");
+        closeEditor = props.close;
+        return { remove: () => { calls.push("remove"); } };
+      },
+      window: { demoCreator: { getImageAnnotations: async () => snapshot({ referenceId: reference.id }) } },
+      setNotice: () => {}
+    };
+    const trigger = { isConnected: true, focus: () => {} };
+    await loadFunction(source, "showImageMarkup", context)(reference, trigger, "library");
+    await waitFor(() => calls.includes("hide"), "Browser hide did not start.");
+    assert.deepEqual(calls, ["hide"], "The editor must not mount before browser hide completes.");
+    gate.resolve();
+    if (fail) {
+      await waitFor(() => calls.includes("error"), "Hide failure was not reported.");
+      assert.equal(context.imageMarkupOpen, false);
+      assert.deepEqual(calls, ["hide", "error"]);
+    } else {
+      await waitFor(() => calls.includes("append"), "Editor did not open.");
+      assert.deepEqual(calls, ["hide", "editor", "append"]);
+      closeEditor();
+      await waitFor(() => calls.includes("release"), "Browser was not restored.");
+      assert.equal(context.imageMarkupOpen, false);
+      assert.deepEqual(calls, ["hide", "editor", "append", "remove", "release"]);
+    }
+  }
+});
 
 test("library and composer image buttons open the same viewer without Send or model changes", async () => {
   const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");

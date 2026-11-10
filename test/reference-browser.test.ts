@@ -26,7 +26,10 @@ import {
   type ReferenceBrowserFixtureTaskBinding,
   type ReferenceBrowserWindow
 } from "../src/main/reference-browser.js";
-import type { OpenProjectContext, ProjectStore } from "../src/main/project-store.js";
+import { ProjectStore, type OpenProjectContext } from "../src/main/project-store.js";
+import { ResourceService } from "../src/main/resource-service.js";
+import type { ProjectSettingsStore } from "../src/main/project-settings-store.js";
+import { makeTestDirectory, sampleProject } from "./helpers.js";
 import type { IpcMainInvokeEvent, IpcRenderer } from "electron";
 import type { ChatBatchSendResult } from "../src/shared/chat.js";
 import type {
@@ -773,6 +776,9 @@ test("Pack reference uses its own owner, browser controls, and isolated profile"
   await h.controller.layout(h.window, opened.browserId, {
     x: 0, y: 0, width: 40, height: 40, sequence: 1, overlayEpoch: 0
   });
+  await assert.rejects(h.controller.captureLocal(h.window, opened.browserId),
+    /Pack browser screenshots are not available/);
+  assert.equal(h.host.nativeCalls.includes("captureLocal"), false);
   assert.equal(opened.controlState, "manual");
   await h.controller.navigateReference(h.window, opened.browserId, "https://next.example.test/");
   assert.equal(h.host.referenceUrl, "https://next.example.test/");
@@ -1096,6 +1102,109 @@ async function makeM1dProjectHarness(
     }
   };
 }
+
+test("saving a captured resource keeps the project browser and its profile usable", async (t) => {
+  const directory = await makeTestDirectory();
+  const projectDirectory = path.join(directory.path, "project");
+  const profilePath = path.join(directory.path, "profile");
+  await mkdir(projectDirectory);
+  const store = new ProjectStore();
+  const project = sampleProject();
+  project.references.push({ id: "site", kind: "webPage", uri: "https://fixture.invalid/site" });
+  const created = await store.create(projectDirectory, project);
+  const window = createWindow(5001);
+  const resolver = new ProjectReferenceOwnerResolverV3(store);
+  resolver.associate(window, store.getOpenProjectContext());
+  const host = new FakeHost();
+  host.collectorSupported = true;
+  host.captureBytes = makeValidPng();
+  const cancelled: string[] = [];
+  const controller = new ReferenceBrowserController({
+    tempDirectory: directory.path,
+    fixtures: new Map(),
+    projectOwnerResolver: resolver,
+    openProjectReference: (id) => store.openReference(id),
+    prepareReviewedPageRequest: async (input, owner) => ({
+      requestId: "00000000-0000-4000-8000-000000000001", requestSha256: "b".repeat(64),
+      projectId: project.id, projectVersion: owner.projectVersion,
+      ownerRequestId: owner.ownerRequestId, ownerGeneration: owner.ownerGeneration,
+      pageReferenceId: input.pageReferenceId, message: input.message,
+      selectedReferenceIds: input.selectedReferenceIds, targetEditionIds: input.targetEditionIds,
+      modelId: input.modelId, settingsRevision: 1, preparedContextDigest: "c".repeat(64)
+    }),
+    cancelReviewedPageRequest: (id) => { cancelled.push(id); },
+    getScaleFactor: () => 1,
+    createProfile: async () => { await mkdir(profilePath); return profilePath; },
+    removeProfile: async () => {},
+    loadNativeAddon: () => ({
+      runtimeVersion: () => "offline-fixture",
+      WebView2Host: class { constructor() { return host; } } as unknown as new () => FakeHost
+    })
+  });
+  t.after(async () => { await controller.dispose(); await directory.cleanup(); });
+  store.onDidChange((change) => {
+    if (change.kind !== "saved" || !controller.projectSaved(window, change.context)) {
+      resolver.associate(window, change.kind === "closed" ? null : change.context);
+    }
+  });
+  const owner = await controller.projectOwner(window);
+  const opened = await controller.openProjectReference(window, {
+    protocolVersion: 3, referenceId: "site",
+    expectedOwnerVersion: owner.projectVersion, expectedOwnerGeneration: owner.ownerGeneration
+  });
+  assert.equal(opened.kind, "ready");
+  await controller.layout(window, opened.browserId, {
+    x: 0, y: 0, width: 1, height: 1, sequence: 1, overlayEpoch: 0
+  });
+  const connecting = await controller.connectSite(window, {
+    protocolVersion: 3, referenceId: "site",
+    expectedOwnerVersion: owner.projectVersion, expectedOwnerGeneration: owner.ownerGeneration
+  });
+  await controller.completeSiteConnect(window, {
+    protocolVersion: 3, connectionId: connecting.connectionId,
+    expectedConnectionRevision: connecting.connectionRevision
+  });
+  const frozen = await controller.prepareReviewedPageRequest(window, {
+    message: "Review this page", targetEditionIds: ["edition-1"],
+    selectedReferenceIds: ["site"], pageReferenceId: "site", modelId: "offline"
+  });
+  const before = await controller.stateV3(window, opened.browserId);
+  const readRequest = {
+    protocolVersion: 3 as const, browserId: opened.browserId, requestId: frozen.requestId,
+    referenceId: "site", expectedOwnerGeneration: before.ownerGeneration,
+    expectedNavigationGeneration: before.navigationGeneration,
+    expectedPageRevision: before.pageRevision, expectedControlEpoch: before.controlEpoch,
+    representation: "text" as const
+  };
+  await controller.readPageLocal(window, readRequest);
+  const oldBinding = resolver.getBinding(window);
+  assert.ok(oldBinding);
+  const shot = await controller.captureLocal(window, opened.browserId);
+  const original = Buffer.from(shot.png);
+  const resources = new ResourceService(
+    store, {} as ProjectSettingsStore, {} as CopilotService
+  );
+  const batch = await resources.acquire(created.snapshot.version, [{ type: "image", bytes: original }]);
+  assert.equal(batch.failures.length, 0);
+  assert.equal(batch.references.length, 1);
+  project.references.push(...batch.references);
+  const saved = await store.save(project, created.snapshot.version);
+  const newOwner = await controller.projectOwner(window);
+  assert.equal(newOwner.projectVersion, saved.version);
+  await assert.rejects(resolver.assertCurrent(oldBinding), /stale/);
+  assert.deepEqual(cancelled, [frozen.requestId]);
+  await assert.rejects(controller.readPageLocal(window, readRequest), /Prepare a current chat request/);
+  assert.equal((await stat(profilePath)).isDirectory(), true);
+  assert.equal(host.closed, false);
+  assert.equal((await controller.stateV3(window, opened.browserId)).kind, "ready");
+  await controller.navigateReference(window, opened.browserId, "https://fixture.invalid/next");
+  assert.deepEqual(await readFile(path.join(projectDirectory, batch.references[0]!.uri)), original);
+  assert.deepEqual(Buffer.from((await controller.captureLocal(window, opened.browserId)).png), original);
+
+  project.references[0]!.uri = "https://fixture.invalid/replaced";
+  await store.save(project, saved.version);
+  await assert.rejects(controller.stateV3(window, opened.browserId), /not available/);
+});
 
 async function prepareConnectedPage(
   harness: Awaited<ReturnType<typeof makeM1dProjectHarness>>,
@@ -1467,16 +1576,47 @@ test("browser close waits for pending popup creation before closing its host", a
   assert.equal(host.closed, true);
 });
 
-test("legacy capture rejects project browsers without requesting pixels", async (t) => {
+test("project browser capture uses pixels without collecting page text or sending", async (t) => {
   for (const collectorSupported of [false, true]) {
-    const { controller, window, browserId, host } = await makeM1dProjectHarness(t, {
+    const { controller, window, browserId, host, transport } = await makeM1dProjectHarness(t, {
       collectorSupported
     });
+    host.captureBytes = makePng(100, 80);
     host.nativeCalls.length = 0;
-    await assert.rejects(controller.captureLocal(window, browserId), /only for fixture browsers/);
-    assert.equal(host.nativeCalls.includes("captureLocal"), false);
+    const capture = await controller.captureLocal(window, browserId);
+    assert.deepEqual(capture.png, host.captureBytes);
+    assert.equal(host.nativeCalls.includes("captureLocal"), true);
     assert.equal(host.nativeCalls.includes("readVisiblePage"), false);
+    assert.equal(transport.calls, 0);
+    const state = await controller.stateV3(window, browserId);
+    host.captureBytes = makePng(100, 80);
+    const app = await controller.giveControlBack(window, browserId, state.controlEpoch);
+    host.captureBytes = makePng(100, 80);
+    const appCapture = await controller.captureLocal(window, browserId);
+    assert.deepEqual(appCapture.png, makePng(100, 80));
+    await controller.takeOver(window, browserId, app.controlEpoch);
+    await controller.navigateReference(window, browserId, "https://example.test/next");
+    assert.deepEqual(capture.png, makePng(100, 80));
   }
+});
+
+test("project screenshot normalizes a one-pixel display-scale excess", async (t) => {
+  const normalized = makePng(200, 120);
+  const { controller, window, browserId, host } = await makeM1dProjectHarness(t, {
+    scaleFactor: 1.5,
+    createCaptureImage: () => makeCaptureImage({
+      sourceSize: { width: 201, height: 120 },
+      croppedSize: { width: 200, height: 120 },
+      output: normalized
+    })
+  });
+  window.getContentSize = () => [200, 80];
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 200 / 1.5, height: 80, sequence: 2, overlayEpoch: 0
+  });
+  host.captureBytes = makePng(201, 120);
+  const capture = await controller.captureLocal(window, browserId);
+  assert.deepEqual(capture.png, makePng(200, 120));
 });
 
 test("project navigation completion reports failures and allows recovery", async (t) => {
@@ -2634,7 +2774,10 @@ test("failed profile removal can be retried after confirmed exit", async () => {
   });
 
   const { browserId, window } = await openBrowser(result.controller);
+  assert.equal(result.controller.canShowOverlay(window, null), false);
+  assert.equal(result.controller.canShowOverlay(window, browserId), true);
   assert.deepEqual(await result.controller.close(window, browserId), { kind: "cleanup-pending" });
+  assert.equal(result.controller.canShowOverlay(window, null), true);
   await assert.rejects(result.controller.close(createWindow(99), browserId), /another window/);
   assert.deepEqual(await result.controller.close(window, browserId), { kind: "closed" });
   assert.equal(attempts, 2);
@@ -2665,6 +2808,7 @@ test("same-window reload can recover an in-flight failed open without controllin
   await removing;
   const ids = result.controller.listPendingCleanup(window);
   assert.equal(ids.length, 1);
+  assert.equal(result.controller.canShowOverlay(window, null), true);
   assert.deepEqual(result.controller.listPendingCleanup(foreign), []);
   await assert.rejects(result.controller.retryCleanup(foreign, ids[0]!), /another window/);
   await assert.rejects(result.controller.focus(window, ids[0]!));
@@ -3577,8 +3721,47 @@ test("uncertain process exit keeps the owned profile and reports cleanup pending
   const { browserId, window } = await openBrowser(result.controller, createWindow(5));
 
   assert.deepEqual(await result.controller.close(window, browserId), { kind: "cleanup-pending" });
+  assert.equal(result.controller.canShowOverlay(window, null), true);
   assert.equal(result.removedProfiles.length, 0);
   assert.equal(result.cleanupPendingCount, 1);
+});
+
+test("confirmed native close permits the editor while process exit is pending", async () => {
+  const host = new FakeHost();
+  let resolveExit!: (exited: boolean) => void;
+  let startedExit!: () => void;
+  const exitStarted = new Promise<void>((resolve) => { startedExit = resolve; });
+  const exit = new Promise<boolean>((resolve) => { resolveExit = resolve; });
+  host.waitForProcessExit = async () => { startedExit(); return exit; };
+  const result = makeController({ host });
+  const { browserId, window } = await openBrowser(result.controller);
+  const closing = result.controller.close(window, browserId);
+  assert.equal(result.controller.canShowOverlay(window, null), false);
+  await exitStarted;
+  assert.equal(host.closed, true);
+  assert.equal(result.controller.canShowOverlay(window, null), true);
+  assert.deepEqual(result.controller.listPendingCleanup(window), [browserId]);
+  assert.equal(result.removedProfiles.length, 0);
+  resolveExit(false);
+  assert.deepEqual(await closing, { kind: "cleanup-pending" });
+  assert.equal(result.controller.canShowOverlay(window, null), true);
+  assert.equal(result.removedProfiles.length, 0);
+  host.waitForProcessExit = async () => true;
+  assert.deepEqual(await result.controller.retryCleanup(window, browserId), { kind: "closed" });
+  assert.equal(result.removedProfiles.length, 1);
+  assert.deepEqual(result.controller.listPendingCleanup(window), []);
+});
+
+test("unconfirmed native close blocks the editor and retains the profile", async () => {
+  const host = new FakeHost();
+  host.close = () => false;
+  const result = makeController({ host });
+  const { browserId, window } = await openBrowser(result.controller);
+  assert.deepEqual(await result.controller.close(window, browserId), { kind: "cleanup-pending" });
+  assert.equal(host.closed, false);
+  assert.equal(result.controller.canShowOverlay(window, null), false);
+  assert.deepEqual(result.controller.listPendingCleanup(window), [browserId]);
+  assert.equal(result.removedProfiles.length, 0);
 });
 
 test("cleanup retries process exit confirmation without repeating the native close", async () => {

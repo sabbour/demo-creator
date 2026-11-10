@@ -81,6 +81,8 @@ export function createReferenceBrowserApi(
       ipcRenderer.invoke(referenceBrowserChannels.close, browserId) as Promise<ReferenceBrowserCloseResult>,
     pendingCleanup: () =>
       ipcRenderer.invoke(referenceBrowserChannels.pendingCleanup) as Promise<string[]>,
+    canShowOverlay: (browserId: string | null) =>
+      ipcRenderer.invoke(referenceBrowserChannels.canShowOverlay, browserId) as Promise<boolean>,
     retryCleanup: (browserId: string) =>
       ipcRenderer.invoke(referenceBrowserChannels.retryCleanup, browserId) as Promise<ReferenceBrowserCloseResult>,
     state: (browserId: string) =>

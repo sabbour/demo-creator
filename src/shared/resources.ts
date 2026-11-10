@@ -53,6 +53,7 @@ export interface ResourceTransfer {
   paths?: string[];
   text?: string;
   uriList?: boolean;
+  browserId?: string;
 }
 
 export function applyResourceMetadata(

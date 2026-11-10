@@ -202,7 +202,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   useAutomaticVideoTools(choice: AutomaticVideoToolsChoice): Promise<VideoToolsStatus>;
   browseVideoTools(): Promise<string | null>;
   openVideoToolsDownloadGuide(): Promise<VideoToolsStatus>;
-  acquireResources(expectedVersion: string, transfer?: ResourceTransfer, source?: "files" | "paste"): Promise<ResourceBatch>;
+  acquireResources(expectedVersion: string, transfer?: ResourceTransfer, source?: "files" | "paste" | "browser"): Promise<ResourceBatch>;
   droppedFilePaths(files: File[]): string[];
   enrichResources(batchId: string, modelId: string, expectedVersion: string, retry?: boolean): Promise<ResourceEnrichment>;
   cancelResourceEnrichment(): Promise<void>;

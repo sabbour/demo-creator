@@ -641,7 +641,6 @@ const m1dOpeningClosePending = new Set<string>();
 let m1dBrowserCleanupRestoring = true;
 let m1dBrowserCleanupRestoreError = false;
 let m1dBrowserOpening: Promise<void> | null = null;
-let m1dReferenceOwnerVersion: string | null = null;
 let m1dReferenceId: string | null = null;
 let m1dAddressValue = "";
 let m1dPageEvidence: ReferencePageEvidenceV3 | null = null;
@@ -671,13 +670,24 @@ const unavailableProjects = new Set<string>();
 const m1dDialogs = new ReferenceBrowserDialogs<{
   browserId: string; ownerGeneration: number; overlayEpoch: number;
 }>({
-  waitForOpening: async () => { await m1dBrowserOpening; },
-  hide: async () => {
-    if (m1dBrowserCleanup.size || m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError) {
-      throw new Error("Finish browser cleanup before opening a dialog.");
+  waitForOpening: async () => {
+    const opening = m1dBrowserOpening;
+    if (!opening) return;
+    const pending = await window.demoCreator.referenceBrowser.pendingCleanup();
+    if (!pending.length || !await window.demoCreator.referenceBrowser.canShowOverlay(null)) {
+      await opening;
     }
+  },
+  hide: async () => {
     const state = m1dReferenceBrowserState;
-    if (!state || state.kind !== "ready" || state.overlayHidden) return null;
+    if (!await window.demoCreator.referenceBrowser.canShowOverlay(
+      state?.kind === "ready" && !state.overlayHidden ? state.browserId : null
+    )) {
+      throw new Error("The browser could not be hidden for the dialog.");
+    }
+    if (!state || state.kind !== "ready" || state.overlayHidden) {
+      return null;
+    }
     const hidden = await window.demoCreator.referenceBrowser.hideForOverlay(
       state.browserId, state.overlayEpoch
     );
@@ -742,6 +752,8 @@ window.demoCreator.referenceBrowser.onStateChangedV3((state) => {
     state.connection?.connectionRevision !== previous.connection?.connectionRevision;
   const popupChanged = state.popupStatus !== previous.popupStatus ||
     state.popupGeneration !== previous.popupGeneration;
+  const visibilityChanged = state.kind === "ready" && previous.kind === "ready" &&
+    (state.visible !== previous.visible || state.overlayHidden !== previous.overlayHidden);
   m1dReferenceBrowserState = state;
   if (state.kind === "stopped" || pageChanged ||
       (popupChanged && state.popupStatus && state.popupStatus !== "none")) {
@@ -760,7 +772,7 @@ window.demoCreator.referenceBrowser.onStateChangedV3((state) => {
   } else if (state.popupNotice === "failed") {
     m1dBrowserNotice = "The sign-in window could not open or load. Try again.";
   }
-  if (state.kind === "stopped" || pageChanged || popupChanged) render();
+  if (state.kind === "stopped" || pageChanged || popupChanged || (!packScreen && visibilityChanged)) render();
   else updateM1dReferenceBrowserPanel();
 });
 window.demoCreator.referenceBrowser.onPageEvidenceStateChanged((event) => {
@@ -1405,6 +1417,7 @@ function button(
     className?: string;
     disabled?: boolean;
     ariaLabel?: string;
+    title?: string;
     iconName?: FluentIconName;
     appearance?: "primary" | "secondary" | "subtle" | "transparent";
     type?: "button" | "submit";
@@ -1429,7 +1442,8 @@ function button(
     ...(options.ariaLabel ? {
       "aria-label": options.ariaLabel,
       ...(!className.includes("nav-item") && !className.includes("settings-project-row") ? { title: options.ariaLabel } : {})
-    } : {})
+    } : {}),
+    ...(options.title ? { title: options.title } : {})
   }, options.iconName);
   element.addEventListener("click", () => run(action));
   return element;
@@ -7949,7 +7963,6 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     }
     m1dBrowserCleanup.activate(state.browserId);
     updateM1dCleanupButton();
-    m1dReferenceOwnerVersion = owner.projectVersion;
     m1dReferenceId = referenceId;
     m1dAddressValue = "";
     clearM1dPageData();
@@ -7974,7 +7987,8 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     finishOpening();
     m1dBrowserOpening = null;
     updateM1dCleanupButton();
-    updateM1dReferenceBrowserPanel();
+    if (packScreen) updateM1dReferenceBrowserPanel();
+    else if (view.kind === "references") render();
   }
 }
 
@@ -8030,63 +8044,11 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
       disabled: state.kind !== "ready" || m1dBrowserOperationPending
     }));
   }
-  const representation = document.createElement("select");
-  representation.setAttribute("aria-label", "Page content to read");
-  for (const [value, label] of [
-    ["text", "Visible text"],
-    ["viewport", "Viewport image"],
-    ["text-and-viewport", "Visible text and viewport image"]
-  ] as const) {
-    const option = document.createElement("option");
-    option.value = value;
-    option.textContent = label;
-    representation.append(option);
-  }
-  representation.value = m1dPageRepresentation;
-  representation.addEventListener("change", () => {
-    if (representation.value === "text" || representation.value === "viewport" ||
-        representation.value === "text-and-viewport") {
-      m1dPageRepresentation = representation.value;
-    }
-  });
-  toolbar.append(representation);
-  toolbar.append(button("Read visible page", () => { void readM1dPage(); }, {
-    disabled: state.kind !== "ready" || m1dBrowserOperationPending ||
-      (state.popupStatus !== undefined && state.popupStatus !== "none") ||
-      state.connection?.state !== "connected" ||
-      state.collectorCapabilities.viewportRevision !== "supported" ||
-      (m1dPageRepresentation !== "viewport" &&
-        state.collectorCapabilities.textVisibility !== "supported")
-  }));
-  if (m1dPageEvidence && !m1dPageReview) {
-    const textSelection = document.createElement("label");
-    const textCheckbox = document.createElement("input");
-    textCheckbox.type = "checkbox";
-    textCheckbox.checked = m1dReviewTextSelected;
-    textCheckbox.disabled = m1dPageEvidence.representations.text === undefined;
-    textCheckbox.addEventListener("change", () => { m1dReviewTextSelected = textCheckbox.checked; });
-    textSelection.append(textCheckbox, document.createTextNode(" Include visible text"));
-    toolbar.append(textSelection);
-    const imageSelection = document.createElement("label");
-    const imageCheckbox = document.createElement("input");
-    imageCheckbox.type = "checkbox";
-    imageCheckbox.checked = m1dReviewImageSelected;
-    imageCheckbox.disabled = !m1dPageEvidence.representations.png;
-    imageCheckbox.addEventListener("change", () => { m1dReviewImageSelected = imageCheckbox.checked; });
-    imageSelection.append(imageCheckbox, document.createTextNode(" Include viewport image"));
-    toolbar.append(imageSelection);
-  }
-  toolbar.append(button("Review", () => { void beginM1dPageReview(); }, {
-    disabled: !m1dPageEvidence || m1dBrowserOperationPending
-  }));
-  toolbar.append(button("Update redactions", () => { void updateM1dPageReview(); }, {
-    disabled: !m1dPageReview || m1dBrowserOperationPending
-  }));
-  toolbar.append(button("Cancel page request", () => { void cancelM1dPageRequest(); }, {
-    disabled: !m1dFrozenPageRequest && !m1dPageEvidence && !m1dPageReview
-  }));
-  toolbar.append(button("Send with reviewed page", () => { void sendM1dReviewedPage(); }, {
-    disabled: !m1dPageReview?.maySend || m1dBrowserOperationPending
+  toolbar.append(button("Capture screenshot", () => {
+    void runM1dBrowserOperation(() => acquireResources({ browserId: state.browserId }, "browser"));
+  }, {
+    disabled: state.kind !== "ready" || !state.visible || state.overlayHidden ||
+      m1dBrowserOperationPending || isWorkspaceBusy()
   }));
   toolbar.append(button("Close browser", () => { void closeM1dReferenceBrowser(); }, {
     disabled: m1dBrowserOperationPending
@@ -8112,55 +8074,6 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   viewport.style.position = "relative";
   panel.append(viewport);
 
-  if (m1dPageReview) {
-    const review = document.createElement("div");
-    review.className = "reference-browser-review";
-    review.append(textElement("h3", "Exact page review"));
-    review.append(textElement("p",
-      `Source: ${m1dPageReview.payload.provenance.source.origin}${m1dPageReview.payload.provenance.source.path}`));
-    review.append(textElement("p", `Captured: ${m1dPageReview.payload.provenance.capturedAt}`));
-    review.append(textElement("p",
-      `Viewport: ${m1dPageReview.payload.provenance.viewport.widthCss} × ${m1dPageReview.payload.provenance.viewport.heightCss} CSS pixels at ${m1dPageReview.payload.provenance.viewport.dpr}×`));
-    review.append(textElement("p",
-      `Omissions: ${m1dPageReview.payload.provenance.omissions.join(", ") || "none"}`));
-    review.append(textElement("p", `Payload SHA-256: ${m1dPageReview.payloadSha256}`));
-    if (m1dPageReview.payload.representations.text) {
-      const textPreview = document.createElement("pre");
-      textPreview.textContent = m1dPageReview.payload.representations.text;
-      review.append(textPreview);
-      const textRanges = inputField(m1dTextRangesValue, (value) => {
-        m1dTextRangesValue = value;
-      }, { placeholder: "start-end; ..." });
-      textRanges.setAttribute("aria-label", "Text character ranges to replace with redaction");
-      review.append(textRanges);
-    }
-    if (m1dPageReview.payload.representations.png) {
-      const png = m1dPageReview.payload.representations.png;
-      const previewImage = document.createElement("img");
-      previewImage.alt = "Exact redacted page image for review";
-      previewImage.width = png.pixelWidth;
-      previewImage.height = png.pixelHeight;
-      if (m1dReviewImageUrl?.payloadSha256 !== m1dPageReview.payloadSha256) {
-        if (m1dReviewImageUrl) URL.revokeObjectURL(m1dReviewImageUrl.url);
-        m1dReviewImageUrl = {
-          payloadSha256: m1dPageReview.payloadSha256,
-          url: URL.createObjectURL(new Blob([Uint8Array.from(png.data).buffer], {
-            type: "image/png"
-          }))
-        };
-      }
-      previewImage.src = m1dReviewImageUrl.url;
-      review.append(previewImage);
-      review.append(textElement("p",
-        "The image can include pixels from cross-origin frames. Review every pixel before Send."));
-      const imageRanges = inputField(m1dReviewImageRedactionValue, (value) => {
-        m1dReviewImageRedactionValue = value;
-      }, { placeholder: "x,y,width,height PNG pixels; ..." });
-      imageRanges.setAttribute("aria-label", "Opaque image redaction rectangles in PNG pixels");
-      review.append(imageRanges);
-    }
-    panel.append(review);
-  }
   updateM1dReferenceBrowserPanel();
   return panel;
 }
@@ -8185,12 +8098,8 @@ function updateM1dReferenceBrowserPanel(): void {
     status.textContent = m1dBrowserNotice || (state?.kind === "stopped"
       ? "The reference browser stopped."
       : state
-          ? state.collectorCapabilities.viewportRevision !== "supported"
-            ? "Browsing and sign-in are available, but this host cannot safely read or supply page content."
-            : state.connection?.state === "connected"
-              ? "Connected. Sign-in completion is author-confirmed, not verified by the app."
-              : "The page stays local until you read, review, and choose Send."
-        : "No page content is shared.");
+          ? packScreen ? "The browser is open." : "Screenshots stay local until you choose Send."
+          : "No page content is shared.");
   }
   if (packScreen && m1dReferenceBrowserState) {
     const state = m1dReferenceBrowserState;
@@ -8250,7 +8159,8 @@ async function runM1dBrowserOperation(action: () => Promise<void>): Promise<void
     m1dBrowserNotice = error instanceof Error ? error.message : String(error);
   } finally {
     m1dBrowserOperationPending = false;
-    updateM1dReferenceBrowserPanel();
+    if (packScreen) updateM1dReferenceBrowserPanel();
+    else render();
   }
 }
 
@@ -8296,13 +8206,13 @@ async function navigateM1dReferenceBrowser(value: string): Promise<void> {
 async function connectM1dSite(): Promise<void> {
   await runM1dBrowserOperation(async () => {
     const state = m1dReferenceBrowserState;
-    if (!state || state.kind !== "ready" || !m1dReferenceId || !m1dReferenceOwnerVersion) {
+    if (!state || state.kind !== "ready" || !m1dReferenceId || !version) {
       throw new Error("The saved-reference browser is not available.");
     }
     const connection = await window.demoCreator.referenceBrowser.connectSite({
       protocolVersion: 3,
       referenceId: m1dReferenceId,
-      expectedOwnerVersion: m1dReferenceOwnerVersion,
+      expectedOwnerVersion: version,
       expectedOwnerGeneration: state.ownerGeneration
     });
     const current = m1dReferenceBrowserState;
@@ -8740,9 +8650,9 @@ function referenceRow(reference: DemoReference): HTMLElement {
       void openM1dReferenceBrowser(reference.id);
     }, {
       disabled: !unchanged || isWorkspaceBusy() || projectConflict ||
-        Boolean(m1dReferenceBrowserState && m1dReferenceBrowserState.kind === "ready")
+        Boolean(m1dReferenceBrowserState && m1dReferenceBrowserState.kind === "ready"),
+      title: "Open this saved link in the app-owned browser."
     });
-    appBrowserButton.title = "Open this saved link in the app-owned browser.";
     actions.append(appBrowserButton);
   } else if (reference.kind !== "document" && !isImage) {
     actions.append(button("Preview", () => showPreview(reference), {
@@ -9002,7 +8912,7 @@ async function showImageMarkup(
   updateHeader();
   renderChatPanel();
   let shown = false;
-  let host: HTMLElement;
+  let host: HTMLElement | undefined;
   const restoreFocus = (): void => {
     const replacement = origin === "composer"
       ? Array.from(chatImageTiles.querySelectorAll<HTMLButtonElement>(".chat-image-open"))
@@ -9055,7 +8965,14 @@ async function showImageMarkup(
       }
     };
     const stagedRevisions = new WeakMap<StagedImageAnnotations, number>();
-    host = imageMarkupEditor({
+    const closeEditor = (): void => {
+      imageMarkupOpen = false;
+      imageMarkupViewerInstance++;
+      host?.remove();
+      render();
+      restoreFocus();
+    };
+    const createEditor = () => imageMarkupEditor({
       snapshot,
       title: sourceReference.title?.trim() || "Image",
       draftChanged: revision => { latestDraftRevision = revision; },
@@ -9140,15 +9057,19 @@ async function showImageMarkup(
           assertCurrent(revision);
         }
       },
-      close: () => {
-        imageMarkupOpen = false;
-        imageMarkupViewerInstance++;
-        host.remove();
-        render();
-        restoreFocus();
-      }
+      close: () => editorDialog.close()
     });
-    document.body.append(host);
+    const editorDialog = {
+      showModal: () => {
+        host = createEditor();
+        document.body.append(host);
+      },
+      close: closeEditor,
+      remove: closeEditor,
+      addEventListener: () => {}
+    };
+    m1dDialogs.guard(editorDialog, closeEditor);
+    editorDialog.showModal();
     shown = true;
   } catch (error) {
     if (imageMarkupViewerInstance === instance) {
@@ -9282,7 +9203,7 @@ function removeReference(referenceId: string): void {
 }
 
 async function acquireResources(
-  transfer?: ResourceTransfer, source?: "files" | "paste", initialMetadata?: Pick<DemoReference, "title" | "notes">
+  transfer?: ResourceTransfer, source?: "files" | "paste" | "browser", initialMetadata?: Pick<DemoReference, "title" | "notes">
 ): Promise<void> {
   if (!project || !activeProjectFilePath || isWorkspaceBusy() || projectConflict || !resourcePolicy) {
     throw new Error("Open a project and wait for its sending policy and current operations. Resolve any external edit conflict before importing.");
@@ -9301,11 +9222,19 @@ async function acquireResources(
       if (initialMetadata.notes) references[0].notes = initialMetadata.notes;
     }
     project.references.push(...references);
-    resourceBatch = batch;
+    resourceBatch = source === "browser" ? null : batch;
     resourceTargetState = batch.references.length === 0 && batch.failures.length > 0 ? "unsupported" : "idle";
     resourceDetails = null;
     resourceNotice = [`${batch.references.length} added.`, batch.notice, batch.failures.map((item) => `${item.displayName ?? `Item ${item.inputIndex + 1}`}: ${item.message}`).join(" ")].filter(Boolean).join(" ");
-    if (batch.references.length) { changed(); await flushProjectEdits(); resourceBatch = batch; }
+    if (batch.references.length) {
+      changed();
+      await flushProjectEdits();
+      if (source === "browser") {
+        for (const reference of batch.references) selectedResourceContent.add(reference.id);
+      } else {
+        resourceBatch = batch;
+      }
+    }
   } catch (error) {
     resourceTargetState = "error";
     resourceNotice = error instanceof Error ? error.message : String(error);
