@@ -86,10 +86,32 @@ export function redactPng(
   input: Uint8Array,
   redactions: Array<{ x: number; y: number; width: number; height: number }>
 ): { data: Uint8Array; width: number; height: number } {
+  const result = processPng(input, redactions);
+  if (!result.data) throw new Error("The page image could not be redacted.");
+  return { ...result, data: result.data };
+}
+
+export function validatePagePng(input: Uint8Array): { width: number; height: number } {
+  return processPng(input, null);
+}
+
+function processPng(
+  input: Uint8Array,
+  redactions: Array<{ x: number; y: number; width: number; height: number }> | null
+): { data?: Uint8Array; width: number; height: number } {
   if (input.byteLength > maximumPngBytes || input.byteLength < 33) {
     throw new Error("The page image exceeds the 8 MiB limit or is invalid.");
   }
   const bytes = Buffer.from(input);
+  let compressedInput: Buffer | undefined;
+  let inflated: Buffer | undefined;
+  let pixels: Buffer | undefined;
+  let scanlines: Buffer | undefined;
+  let compressedOutput: Buffer | undefined;
+  let imageChunk: Buffer | undefined;
+  let output: Buffer | undefined;
+  let succeeded = false;
+  try {
   if (!bytes.subarray(0, 8).equals(pngSignature)) throw new Error("The page image is not a PNG.");
   let width = 0;
   let height = 0;
@@ -115,7 +137,7 @@ export function redactPng(
       colorType = data[9]!;
       interlace = data[12]!;
     } else if (type === "IDAT") {
-      idat.push(Buffer.from(data));
+      idat.push(data);
     } else if (type === "IEND") {
       ended = true;
       break;
@@ -128,9 +150,10 @@ export function redactPng(
   }
   const rowBytes = width * 4;
   const expectedLength = height * (rowBytes + 1);
-  const inflated = inflateSync(Buffer.concat(idat), { maxOutputLength: expectedLength });
+  compressedInput = Buffer.concat(idat);
+  inflated = inflateSync(compressedInput, { maxOutputLength: expectedLength });
   if (inflated.length !== expectedLength) throw new Error("The page image data is invalid.");
-  const pixels = Buffer.alloc(height * rowBytes);
+  pixels = Buffer.alloc(height * rowBytes);
   for (let y = 0; y < height; y++) {
     const filter = inflated[y * (rowBytes + 1)]!;
     const sourceStart = y * (rowBytes + 1) + 1;
@@ -150,6 +173,10 @@ export function redactPng(
       pixels[rowStart + x] = (raw + predictor) & 0xff;
     }
   }
+  if (redactions === null) {
+    succeeded = true;
+    return { width, height };
+  }
   for (const rect of redactions) {
     if (redactions.length > 128 ||
         Object.keys(rect).sort().join(",") !== "height,width,x,y" ||
@@ -168,7 +195,7 @@ export function redactPng(
       }
     }
   }
-  const scanlines = Buffer.alloc(expectedLength);
+  scanlines = Buffer.alloc(expectedLength);
   for (let y = 0; y < height; y++) {
     const destination = y * (rowBytes + 1);
     scanlines[destination] = 0;
@@ -179,17 +206,27 @@ export function redactPng(
   ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8;
   ihdr[9] = 6;
-  const output = Buffer.concat([
+  compressedOutput = deflateSync(scanlines);
+  imageChunk = pngChunk("IDAT", compressedOutput);
+  output = Buffer.concat([
     pngSignature,
     pngChunk("IHDR", ihdr),
-    pngChunk("IDAT", deflateSync(scanlines)),
+    imageChunk,
     pngChunk("IEND", Buffer.alloc(0))
   ]);
-  inflated.fill(0);
-  pixels.fill(0);
-  scanlines.fill(0);
   if (output.byteLength > maximumPngBytes) throw new Error("The redacted page image exceeds the 8 MiB limit.");
+  succeeded = true;
   return { data: output, width, height };
+  } finally {
+    bytes.fill(0);
+    compressedInput?.fill(0);
+    inflated?.fill(0);
+    pixels?.fill(0);
+    scanlines?.fill(0);
+    compressedOutput?.fill(0);
+    imageChunk?.fill(0);
+    if (!succeeded) output?.fill(0);
+  }
 }
 
 function pngChunk(type: string, data: Buffer): Buffer {

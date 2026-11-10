@@ -30,6 +30,14 @@ acceptance or the wider flow's Proposed status.
 Implementation of this amendment, native/UI/network/sign-in proof, and
 acceptance remain pending.
 
+**Captured-image scope change — user directed 2026-11-09.** Do not
+automatically redact screenshots or captured PNGs. Show the captured PNG in
+preview and send it as captured on normal Send unless the author explicitly
+makes a manual redaction edit. Keep text exclusions, local text redaction,
+and the manual **Redact** mark. The PNG can contain sensitive visible content;
+text redaction does not remove that content from pixels. No additional
+approval or confirmation is required.
+
 **Public Return correction — user directed 2026-11-09.** Fix the failed
 native Return behavior rather than retaining a staged Return blocker. Keep
 the existing input-gate, focus, drain and ownership safety checks. Validate
@@ -76,8 +84,8 @@ way.
 
 An authenticated reference must capture only what the author can see and
 select. It must not capture cookies, tokens, browser storage, or hidden page
-state. Redact locally before any model request. The author can inspect and
-remove or edit selected redacted content; normal explicit Send authorizes its
+state. Redact selected text locally before any model request. The author can
+inspect and remove or edit selected content; normal explicit Send authorizes its
 supply. The result must keep evidence links and distinguish observed content
 from inference.
 
@@ -198,8 +206,8 @@ The selected source snapshot is sealed at the end of a sampled acquisition,
 with its original UTC observation interval and binding. `capturedAt` is the
 completion time of the second observation; safe provenance separately records
 the first observation time as the interval start. Matching
-samples do not prove no transient change or atomic page/screenshot coherence. Redaction uses those fixed
-bytes. Ordinary subsequent page animation, video, layout or compositor changes
+samples do not prove no transient change or atomic page/screenshot coherence.
+Text redaction and manual edits use those fixed bytes. Ordinary subsequent page animation, video, layout or compositor changes
 or navigation and route changes do not by themselves invalidate it or make
 it current. Keep the original source and time. A real owner, account,
 connection, authorized model destination or security-authority change can
@@ -207,7 +215,7 @@ revoke it; cancellation and request changes invalidate affected pending work.
 Do not infer such a change from the live URL or navigation alone. The author
 may use normal Send for an eligible sealed snapshot while in manual control,
 without Give control back. The normal explicit Send supplies only the selected
-redacted snapshot and frozen request. No separate page-specific approval is required.
+snapshot and frozen request. No separate page-specific approval is required.
 The canonical details and Planned validation are in
 [CAP-22/23 and C3/C4](../../specs/live-capture-browser.md#cap-23-select-a-fixed-snapshot-and-send-the-request).
 
@@ -215,7 +223,7 @@ The author can also request a local read while the normal browsing lease is
 in acknowledged manual control after site sign-in. Connect and Give control
 back are not prerequisites. The
 explicit read temporarily releases focus and closes and verifies the owned
-native input gate, captures and redacts locally, drains issued work, then
+native input gate, captures and redacts selected text locally, drains issued work, then
 revalidates the binding and restores manual input before publishing a preview.
 It is not a handoff or a model Send. Popup, overlay, cancellation, timeout,
 stale ownership, and uncertain gate or drain follow CAP-22's bounded
@@ -234,8 +242,9 @@ visible-text samples. Compare their respective hashes with bounded retry on
 mismatch. The API is not exposed to the renderer and does not permit arbitrary
 scripts or protocol commands. The collector bounds traversal and its success
 result; native `CapturePreview` writes each PNG to a size-limited stream.
-Raw working data and comparison hashes stay transient in main/native memory;
-never expose, retain, log, or send them.
+Raw text, unselected image samples and comparison hashes stay transient in
+main/native memory; never expose, retain, log, or send them. The selected PNG
+may cross IPC for preview and be sent under CAP-23; do not log or persist it.
 
 The local DOMSnapshot fixture contained hidden text and form values. A size
 check after receiving its complete CDP JSON cannot bound the initial
@@ -243,7 +252,7 @@ allocation, so C3 does not require that full snapshot. The fixed collector
 bounds its own result, but WebView2's CDP call does not provide a
 host-enforced pre-materialization response limit. The app-owned bounds do not
 bound browser-internal DOM, rendering, encoding, or transport allocations.
-Keep all existing visible-text exclusions, local redaction,
+Keep all existing visible-text exclusions, local text redaction,
 owner, security and profile boundaries. A local fixture observed the isolated
 world working despite a page override, and a canvas change missed between equal
 samples. Neither observation establishes product acceptance or atomicity.
@@ -741,7 +750,7 @@ permission expansion is approved.
   Conditional Access support is not established by the recovered report.
 - **Before page-content Send:** implement and verify the existing
   `PIPE-RESOURCE-15` request-bound capture, bounded readiness, same-origin
-  extraction, local redaction, snapshot integrity, cancellation, binding
+  extraction, local text redaction, snapshot integrity, cancellation, binding
   invalidation, and normal explicit Send. The host alone supplies none
   of these guarantees. Keep unimplemented page supply blocked.
 - **Before distribution:** prove Windows native build and CI, supported
@@ -794,15 +803,18 @@ Send wording. The wider flow is not thereby approved.
   same-origin frames only. Cross-origin frame content may appear in a
   screenshot, but do not bypass the browser's origin boundary to extract its
   DOM or text.
-- Redact locally before any model request. Detect and mask values such as
+- Redact selected text locally before any model request. Detect and mask values such as
   subscription IDs, keys, secrets in connection strings, and email
-  addresses. Show the selected redacted content and allow the author to remove
-  it or add opaque image marks. A detector cannot prove that all secrets were
-  found; redaction failure blocks model supply.
-- Send only selected, locally redacted screenshots and visible text or
-  accessibility data with the author's normal explicit request Send. Never
-  send cookies, tokens, browser storage, raw captures, or raw tenant and
-  subscription IDs. Keep the signed-in page, unredacted working capture, and
+  addresses. Show the selected content and allow the author to remove it or
+  add opaque image marks. A detector cannot prove that all secrets were found
+  in text or remove sensitive content from pixels; text-redaction failure
+  blocks model supply.
+- Send only selected screenshots and locally redacted visible text or
+  accessibility data with the author's normal explicit request Send. Send
+  screenshots as captured unless the author explicitly makes a manual
+  redaction edit. Do not collect or send cookies, tokens, or browser storage.
+  Do not send raw tenant and subscription IDs in text. Captured pixels can contain
+  sensitive content. Keep the signed-in page, unselected working capture, and
   browser profile on the device. Project retention and summary approval remain
   separate from model submission.
 - Produce a structured page summary with the page type, key UI regions,
@@ -827,10 +839,10 @@ At request time, read a public or authenticated page only when the author
 includes its URL reference in a chat or draft request, or explicitly accepts
 a model suggestion to read it. Capture before the model call. Show a
 request-scoped chat activity such as
-**Reading Azure portal page…** and allow **Cancel**. After local redaction,
-show the selected redacted evidence and use the author's normal explicit Send.
+**Reading Azure portal page…** and allow **Cancel**. After local text redaction,
+show the selected evidence and use the author's normal explicit Send.
 Do not call the model on capture or if the author cancels before dispatch.
-Cache only redacted evidence with a timestamp and source hash. Show the timestamp when it is reused and offer explicit **Refresh**.
+Cache only evidence with redacted text, a timestamp and source hash. Show the timestamp when it is reused and offer explicit **Refresh**.
 The cache freshness period remains open. A model suggestion cannot start a
 capture or follow-up request on its own.
 

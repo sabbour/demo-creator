@@ -7766,6 +7766,15 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   });
   toolbar.append(addressForm);
 
+  toolbar.append(button("Take over", () => { void handoffM1dBrowser(true); }, {
+    disabled: state.kind !== "ready" || state.controlState !== "app" ||
+      !state.visible || state.overlayHidden || m1dBrowserOperationPending
+  }));
+  toolbar.append(button("Give control back", () => { void handoffM1dBrowser(false); }, {
+    disabled: state.kind !== "ready" || state.controlState !== "manual" ||
+      !state.visible || state.overlayHidden || m1dBrowserOperationPending
+  }));
+
   if (state.connection?.state === "connecting") {
     toolbar.append(button("I finished signing in", () => {
       void completeM1dSiteConnect();
@@ -7987,6 +7996,22 @@ async function runM1dBrowserOperation(action: () => Promise<void>): Promise<void
     m1dBrowserOperationPending = false;
     updateM1dReferenceBrowserPanel();
   }
+}
+
+async function handoffM1dBrowser(takeOver: boolean): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    const state = m1dReferenceBrowserState;
+    if (!state || state.kind !== "ready") throw new Error("The browser is not available.");
+    if (takeOver) {
+      await window.demoCreator.referenceBrowser.takeOver(state.browserId, state.controlEpoch);
+    } else {
+      await window.demoCreator.referenceBrowser.giveControlBack(state.browserId, state.controlEpoch);
+    }
+    if (m1dReferenceBrowserState?.browserId === state.browserId) {
+      m1dReferenceBrowserState = await window.demoCreator.referenceBrowser.stateV3(state.browserId);
+    }
+    render();
+  });
 }
 
 async function navigateM1dReferenceBrowser(value: string): Promise<void> {

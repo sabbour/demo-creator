@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import { deflateSync } from "node:zlib";
+import { deflateSync, inflateSync } from "node:zlib";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -30,7 +30,7 @@ import type {
   ReviewedPageEnvelopeV3,
   ReviewedPagePayloadV3
 } from "../src/shared/reference-browser.js";
-import { canonicalJson, sha256 } from "../src/main/reference-page.js";
+import { canonicalJson, redactPng, sha256, validatePagePng } from "../src/main/reference-page.js";
 
 const tempRoot = path.resolve("test/fixtures/reference-browser");
 const fixture = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\">";
@@ -492,6 +492,60 @@ function makeValidPng(): Uint8Array {
   return Uint8Array.from(Buffer.concat(chunks));
 }
 
+test("page PNG validation preserves bytes and rejects corruption", () => {
+  const png = makeValidPng();
+  const before = Uint8Array.from(png);
+  assert.deepEqual(validatePagePng(png), { width: 1, height: 1 });
+  assert.deepEqual(png, before);
+  png[png.length - 1] = png[png.length - 1]! ^ 1;
+  assert.throws(() => validatePagePng(png), /integrity check/);
+});
+
+test("page image redaction clears working pixels on success and invalid edits", () => {
+  for (const invalid of [false, true]) {
+    const input = makeValidPng();
+    const originalInput = Uint8Array.from(input);
+    const originalAlloc = Buffer.alloc;
+    const allocations: Buffer[] = [];
+    let output: Uint8Array | undefined;
+    let failure: unknown;
+    try {
+      Buffer.alloc = ((size: number, ...args: unknown[]) => {
+        const buffer = Reflect.apply(originalAlloc, Buffer, [size, ...args]) as Buffer;
+        if (size === 4 || size === 5) allocations.push(buffer);
+        return buffer;
+      }) as typeof Buffer.alloc;
+      try {
+        output = redactPng(input, [{
+          x: invalid ? 1 : 0, y: 0, width: 1, height: 1
+        }]).data;
+      } catch (error) {
+        failure = error;
+      }
+    } finally {
+      Buffer.alloc = originalAlloc;
+    }
+    assert.deepEqual(input, originalInput);
+    assert.ok(allocations.some((buffer) => buffer.length === 4));
+    assert.ok(allocations.every((buffer) => buffer.every((byte) => byte === 0)));
+    if (invalid) {
+      assert.match(String(failure), /outside the page image/);
+      assert.equal(output, undefined);
+    } else {
+      assert.equal(failure, undefined);
+      assert.ok(output && output.some((byte) => byte !== 0));
+      const png = Buffer.from(output);
+      let offset = 8;
+      while (png.toString("ascii", offset + 4, offset + 8) !== "IDAT") {
+        offset += png.readUInt32BE(offset) + 12;
+      }
+      const length = png.readUInt32BE(offset);
+      assert.deepEqual(inflateSync(png.subarray(offset + 8, offset + 8 + length)),
+        Buffer.from([0, 0, 0, 0, 255]));
+    }
+  }
+});
+
 function makeCaptureImage(options: {
   sourceSize: { width: number; height: number };
   croppedSize: { width: number; height: number };
@@ -610,6 +664,8 @@ async function makeM1dProjectHarness(
     beforeDispatch?: () => void;
     collectorSupported?: boolean;
     beforeOwnerCheck?: () => Promise<void>;
+    createCaptureImage?: (png: Uint8Array) => TestCaptureImage;
+    scaleFactor?: number;
   } = {}
 ) {
   await mkdir(tempRoot, { recursive: true });
@@ -693,6 +749,7 @@ async function makeM1dProjectHarness(
     }
   } as unknown as CopilotService;
   const chat = new ChatService(projectStore as unknown as ProjectStore, copilot);
+  let profilePath = "";
   const controller = new ReferenceBrowserController({
     tempDirectory: root,
     fixtures: new Map(),
@@ -707,9 +764,12 @@ async function makeM1dProjectHarness(
     assertReviewedPageReady: (requestId) => chat.assertReviewedPageReady(requestId),
     sendReviewedPage: (envelope, fence) => chat.sendReviewedPage(envelope, fence),
     cancelReviewedPageRequest: (requestId) => chat.cancelReviewedPageRequest(requestId),
-    getScaleFactor: () => 1,
-    createProfile: async (profileRoot, prefix) =>
-      mkdtemp(path.join(profileRoot, prefix)),
+    getScaleFactor: () => options.scaleFactor ?? 1,
+    ...(options.createCaptureImage ? { createCaptureImage: options.createCaptureImage } : {}),
+    createProfile: async (profileRoot, prefix) => {
+      profilePath = await mkdtemp(path.join(profileRoot, prefix));
+      return profilePath;
+    },
     removeProfile: async (profilePath) =>
       rm(profilePath, { recursive: true, force: true }),
     loadNativeAddon: () => ({
@@ -743,6 +803,7 @@ async function makeM1dProjectHarness(
     version,
     savedUrl,
     context,
+    get profilePath() { return profilePath; },
     transport: {
       get calls() { return transportCalls; },
       get prompt() { return transportedPrompt; },
@@ -797,6 +858,233 @@ async function prepareConnectedPage(
   });
   return { connecting, connected, frozen, evidence };
 }
+
+test("project takeover and Return use the owned page without a fixture task", async (t) => {
+  const { controller, window, browserId, host, transport } = await makeM1dProjectHarness(t);
+  host.captureBytes = makePng(100, 80);
+  const manual = await controller.stateV3(window, browserId);
+  assert.equal(manual.controlState, "manual");
+  assert.equal(host.manualInputEnabled, true);
+  host.nativeCalls.length = 0;
+  await controller.giveControlBack(window, browserId, manual.controlEpoch);
+  const returned = await controller.stateV3(window, browserId);
+  assert.equal(returned.controlState, "app");
+  assert.equal(host.manualInputEnabled, false);
+  assert.ok(host.nativeCalls.indexOf("releaseFocus") < host.nativeCalls.indexOf("setManualInput(false)"));
+  assert.ok(host.nativeCalls.indexOf("setManualInput(false)") < host.nativeCalls.indexOf("captureLocal"));
+  await controller.takeOver(window, browserId, returned.controlEpoch);
+  assert.equal((await controller.stateV3(window, browserId)).controlState, "manual");
+  assert.equal(host.manualInputEnabled, true);
+  assert.equal(transport.calls, 0);
+});
+
+for (const handoff of ["takeover", "return"] as const) {
+  test(`project ${handoff} stays open when an overlay supersedes its owner check`, async (t) => {
+    let blockOwner = false;
+    let signalOwner!: () => void;
+    let releaseOwner!: () => void;
+    const ownerStarted = new Promise<void>((resolve) => { signalOwner = resolve; });
+    const ownerGate = new Promise<void>((resolve) => { releaseOwner = resolve; });
+    const harness = await makeM1dProjectHarness(t, {
+      beforeOwnerCheck: async () => {
+        if (blockOwner) {
+          signalOwner();
+          await ownerGate;
+        }
+      }
+    });
+    const { controller, window, browserId, host } = harness;
+    host.captureBytes = makePng(100, 80);
+    if (handoff === "takeover") {
+      const manual = await controller.stateV3(window, browserId);
+      await controller.giveControlBack(window, browserId, manual.controlEpoch);
+    }
+    const before = await controller.stateV3(window, browserId);
+    blockOwner = true;
+    const pending = handoff === "takeover"
+      ? controller.takeOver(window, browserId, before.controlEpoch)
+      : controller.giveControlBack(window, browserId, before.controlEpoch);
+    await ownerStarted;
+    const hidden = await controller.hideForOverlay(window, browserId, 0);
+    releaseOwner();
+    const result = await pending;
+    assert.equal(hidden.kind, "ready");
+    assert.equal(result.kind, "ready");
+    if (hidden.kind !== "ready" || result.kind !== "ready") throw new Error("Browser closed.");
+    assert.equal(hidden.overlayHidden, true);
+    assert.equal(result.overlayHidden, true);
+    assert.equal(result.controlState, handoff === "takeover" ? "agent" : "manual");
+    assert.equal(host.visible, false);
+    assert.equal(host.manualInputEnabled, false);
+    assert.equal(host.closed, false);
+    assert.equal((await stat(harness.profilePath)).isDirectory(), true);
+  });
+}
+
+test("project Return keeps the hidden browser when an overlay interrupts viewport capture", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, host, transport } = harness;
+  const manual = await controller.stateV3(window, browserId);
+  const pixels = makePng(100, 80);
+  const states: unknown[] = [];
+  controller.onStateChanged((_window, state) => states.push(structuredClone(state)));
+  controller.onStateChangedV3((_window, state) => states.push(structuredClone(state)));
+  let captureStarted!: () => void;
+  let resolveCapture!: (bytes: Uint8Array) => void;
+  const started = new Promise<void>((resolve) => { captureStarted = resolve; });
+  host.captureLocal = () => {
+    captureStarted();
+    return new Promise<Uint8Array>((resolve) => { resolveCapture = resolve; });
+  };
+  const returning = controller.giveControlBack(window, browserId, manual.controlEpoch);
+  await started;
+  const hidden = await controller.hideForOverlay(window, browserId, manual.overlayEpoch);
+  assert.equal(hidden.kind, "ready");
+  assert.equal(host.visible, false);
+  resolveCapture(pixels);
+  const result = await returning;
+  assert.equal(result.kind, "ready");
+  if (result.kind !== "ready") throw new Error("Browser closed.");
+  assert.equal(result.overlayHidden, true);
+  assert.equal(result.controlState, "manual");
+  assert.equal(host.visible, false);
+  assert.equal(host.manualInputEnabled, false);
+  assert.equal(host.closed, false);
+  assert.equal((await stat(harness.profilePath)).isDirectory(), true);
+  assert.ok(pixels.every((byte) => byte === 0));
+  assert.ok(states.length > 0);
+  assert.doesNotMatch(JSON.stringify({ result, states }), /"png"|"captureId"/);
+  assert.equal(transport.calls, 0);
+});
+
+test("project Return closes on viewport capture failure even when an overlay opens", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, host } = harness;
+  const manual = await controller.stateV3(window, browserId);
+  let captureStarted!: () => void;
+  let rejectCapture!: (error: Error) => void;
+  const started = new Promise<void>((resolve) => { captureStarted = resolve; });
+  host.captureLocal = () => {
+    captureStarted();
+    return new Promise<Uint8Array>((_resolve, reject) => { rejectCapture = reject; });
+  };
+  const returning = controller.giveControlBack(window, browserId, manual.controlEpoch);
+  await started;
+  const hidden = await controller.hideForOverlay(window, browserId, manual.overlayEpoch);
+  assert.equal(hidden.kind, "ready");
+  rejectCapture(new Error("Capture failed."));
+  const result = await returning;
+  assert.equal(result.kind, "stopped");
+  assert.equal(host.closed, true);
+  await assert.rejects(stat(harness.profilePath), { code: "ENOENT" });
+});
+
+test("project Return stops on input-gate failure without capturing", async (t) => {
+  const { controller, window, browserId, host } = await makeM1dProjectHarness(t);
+  const manual = await controller.stateV3(window, browserId);
+  host.nativeCalls.length = 0;
+  host.setManualInput = () => false;
+  const stopped = await controller.giveControlBack(window, browserId, manual.controlEpoch);
+  assert.equal(stopped.kind, "stopped");
+  assert.equal(host.nativeCalls.includes("captureLocal"), false);
+  assert.equal(host.closed, true);
+});
+
+test("project Return rejects a different window without changing the owner", async (t) => {
+  const { controller, window, browserId, host } = await makeM1dProjectHarness(t);
+  const manual = await controller.stateV3(window, browserId);
+  host.nativeCalls.length = 0;
+  await assert.rejects(controller.giveControlBack(createWindow(999), browserId, manual.controlEpoch));
+  assert.equal(host.nativeCalls.includes("setManualInput(false)"), false);
+  assert.equal(host.manualInputEnabled, true);
+  assert.equal((await controller.stateV3(window, browserId)).controlState, "manual");
+});
+
+test("project Return stops if the gate readback remains enabled", async (t) => {
+  const { controller, window, browserId, host } = await makeM1dProjectHarness(t);
+  const manual = await controller.stateV3(window, browserId);
+  host.setManualInput = () => true;
+  host.nativeCalls.length = 0;
+  const result = await controller.giveControlBack(window, browserId, manual.controlEpoch);
+  assert.equal(result.kind, "stopped");
+  assert.equal(host.nativeCalls.includes("captureLocal"), false);
+  assert.equal(host.closed, true);
+});
+
+test("project Return uses one deadline through its owner and viewport checks", async (t) => {
+  let time = 0;
+  let advance = false;
+  const { controller, window, browserId, host } = await makeM1dProjectHarness(t, {
+    beforeOwnerCheck: async () => { if (advance) time += 6_000; }
+  });
+  const manual = await controller.stateV3(window, browserId);
+  host.captureBytes = makePng(100, 80);
+  t.mock.method(performance, "now", () => time);
+  advance = true;
+  const result = await controller.giveControlBack(window, browserId, manual.controlEpoch);
+  assert.equal(result.kind, "stopped");
+  assert.equal(host.closed, true);
+});
+
+test("project Return clears its fresh local viewport and rejects a navigation race", async (t) => {
+  const { controller, window, browserId, host } = await makeM1dProjectHarness(t);
+  const manual = await controller.stateV3(window, browserId);
+  const pixels = makePng(100, 80);
+  host.captureLocal = async () => {
+    host.navigationGeneration++;
+    return pixels;
+  };
+  const stopped = await controller.giveControlBack(window, browserId, manual.controlEpoch);
+  assert.equal(stopped.kind, "stopped");
+  assert.ok(pixels.every((byte) => byte === 0));
+  assert.equal(host.closed, true);
+});
+
+test("project Return normalizes the observed one-axis 150 percent viewport excess", async (t) => {
+  let cropCalled = false;
+  const normalized = makePng(200, 120);
+  const { controller, window, browserId, host } = await makeM1dProjectHarness(t, {
+    scaleFactor: 1.5,
+    createCaptureImage: () => makeCaptureImage({
+      sourceSize: { width: 201, height: 120 },
+      croppedSize: { width: 200, height: 120 },
+      output: normalized,
+      onCrop: () => { cropCalled = true; }
+    })
+  });
+  window.getContentSize = () => [200, 80];
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 200 / 1.5, height: 80, sequence: 2, overlayEpoch: 0
+  });
+  const manual = await controller.stateV3(window, browserId);
+  host.captureBytes = makePng(201, 120);
+  const result = await controller.giveControlBack(window, browserId, manual.controlEpoch);
+  assert.equal(result.kind, "ready");
+  assert.equal(cropCalled, true);
+  assert.ok(normalized.every((byte) => byte === 0));
+  assert.equal((await controller.stateV3(window, browserId)).controlState, "app");
+});
+
+test("project Return normalizes the native 225 percent viewport dimensions", async (t) => {
+  const normalized = makePng(200, 120);
+  const { controller, window, browserId, host } = await makeM1dProjectHarness(t, {
+    scaleFactor: 2.25,
+    createCaptureImage: () => makeCaptureImage({
+      sourceSize: { width: 201, height: 122 },
+      croppedSize: { width: 200, height: 120 },
+      output: normalized
+    })
+  });
+  window.getContentSize = () => [200, 80];
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 200 / 2.25, height: 120 / 2.25, sequence: 2, overlayEpoch: 0
+  });
+  const manual = await controller.stateV3(window, browserId);
+  host.captureBytes = makePng(201, 122);
+  const result = await controller.giveControlBack(window, browserId, manual.controlEpoch);
+  assert.equal(result.kind, "ready");
+  assert.ok(normalized.every((byte) => byte === 0));
+});
 
 test("popup creation waits for a current project version", async (t) => {
   let blocked = false;
@@ -1099,6 +1387,7 @@ test("unsupported native collector denies page reads before capture or text acce
 test("authenticated page read, exact review, and reviewed Send use the project batch transport", async (t) => {
   const harness = await makeM1dProjectHarness(t);
   const { controller, window, browserId, transport } = harness;
+  const expectedPng = Uint8Array.from(harness.host.captureBytes!);
   const { frozen, evidence } = await prepareConnectedPage(harness);
   assert.equal(evidence.supplyState, "unreviewed");
   assert.equal(evidence.maySend, false);
@@ -1119,6 +1408,7 @@ test("authenticated page read, exact review, and reviewed Send use the project b
   assert.equal(reviewed.supplyState, "reviewed");
   assert.equal(reviewed.maySend, true);
   assert.equal(reviewed.payload.representations.text, evidence.representations.text);
+  assert.deepEqual(reviewed.payload.representations.png!.data, expectedPng);
 
   const sent = await controller.sendWithReviewedPage(window, {
     requestId: frozen.requestId,
@@ -1146,6 +1436,7 @@ test("authenticated page read, exact review, and reviewed Send use the project b
       transport.attachments[0]!.data.endsWith("=") ? 1 : 0));
   assert.equal(sha256(Buffer.from(transport.attachments[0]!.data, "base64")),
     prompt.reviewedPage.png.sha256);
+  assert.deepEqual(Uint8Array.from(Buffer.from(transport.attachments[0]!.data, "base64")), expectedPng);
   assert.deepEqual(prompt.references, []);
   assert.deepEqual(prompt.reviewedPage.provenance.source, {
     origin: "https://login.other-company.example",
@@ -1165,14 +1456,46 @@ test("authenticated page read, exact review, and reviewed Send use the project b
   await controller.close(window, browserId);
 });
 
+test("manual image marks change the preview and the bytes sent", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, transport } = harness;
+  const original = Uint8Array.from(harness.host.captureBytes!);
+  const { frozen, evidence } = await prepareConnectedPage(harness, "viewport");
+  const preview = await controller.beginPageReview(window, {
+    requestId: frozen.requestId,
+    evidenceId: evidence.evidenceId,
+    expectedEvidenceRevision: evidence.evidenceRevision,
+    expectedPayloadSha256: evidence.payloadSha256,
+    selection: { text: false, png: true }
+  });
+  assert.deepEqual(preview.payload.representations.png!.data, original);
+  const marked = await controller.updatePageReview(window, {
+    reviewId: preview.reviewId,
+    expectedReviewRevision: preview.reviewRevision,
+    imageRedactions: [{ x: 0, y: 0, width: 1, height: 1 }]
+  });
+  assert.notDeepEqual(marked.payload.representations.png!.data, original);
+  await controller.sendWithReviewedPage(window, {
+    requestId: frozen.requestId,
+    reviewId: marked.reviewId,
+    expectedReviewRevision: marked.reviewRevision,
+    expectedPayloadSha256: marked.payloadSha256
+  });
+  assert.deepEqual(Uint8Array.from(Buffer.from(transport.attachments[0]!.data, "base64")),
+    marked.payload.representations.png!.data);
+  await controller.close(window, browserId);
+});
+
 test("viewport-only reads do not call the text collector or require frame counts", async (t) => {
   const harness = await makeM1dProjectHarness(t);
   harness.host.viewportOnlyMetadata = true;
   const { controller, window, browserId } = harness;
+  const expectedPng = Uint8Array.from(harness.host.captureBytes!);
   const { evidence } = await prepareConnectedPage(harness, "viewport");
 
   assert.equal(evidence.representations.text, undefined);
   assert.ok(evidence.representations.png);
+  assert.deepEqual(evidence.representations.png.data, expectedPng);
   assert.equal(harness.host.nativeCalls.includes("readVisiblePage"), false);
   assert.equal(harness.host.nativeCalls.includes("readPageInfo"), true);
   await controller.close(window, browserId);
@@ -1282,16 +1605,17 @@ test("Connect allows author-selected cross-origin navigation and Disconnect clos
   assert.equal(host.closed, true);
 });
 
-test("Public Return remains disabled without calling the native host", async (t) => {
+test("Public Return rejects a stale request without changing native input", async (t) => {
   const harness = await makeM1dProjectHarness(t);
   const { controller, host, window, browserId } = harness;
-  const callsBefore = [...host.nativeCalls];
+  const state = await controller.stateV3(window, browserId);
+  const callsBefore = host.nativeCalls.length;
 
   await assert.rejects(
-    controller.giveControlBack(window, browserId, 0),
-    /Public Return is disabled until the separate WebView2 spike passes/
+    controller.giveControlBack(window, browserId, state.controlEpoch + 1),
+    /handoff request is stale or unavailable/
   );
-  assert.deepEqual(host.nativeCalls, callsBefore);
+  assert.deepEqual(host.nativeCalls.slice(callsBefore).filter((call) => call !== "state"), []);
   await controller.close(window, browserId);
 });
 
@@ -3049,9 +3373,18 @@ test("native diagnostics reach only the main-process observer", async () => {
 test("native process waits retain the original process object across exit and retry", async () => {
   const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
   const handle = await readFile("native/webview2-host/src/process-handle.h", "utf8");
+  const signal = await readFile("native/webview2-host/src/browser-exit-signal.h", "utf8");
   assert.match(source, /TrackBrowserProcess\(webView_\.Get\(\)\)/);
   assert.match(source, /TrackBrowserProcess\(lateView\.Get\(\)\)/);
   assert.match(source, /browserProcess_\.open\(browserProcessId_\)/);
+  assert.match(source, /add_BrowserProcessExited/);
+  assert.match(source, /environment_ = environment;[\s\S]*?TrackBrowserEnvironment\(\);[\s\S]*?CreateCoreWebView2Controller\(/);
+  assert.match(source, /signal->Record\(exitedPid\)/);
+  assert.match(signal, /if \(pid == browserProcessId\) SetEvent\(event\)/);
+  assert.match(signal, /earlyExitedPids\.push_back\(pid\)/);
+  assert.match(signal, /std::find\(earlyExitedPids\.begin\(\), earlyExitedPids\.end\(\), pid\)/);
+  assert.match(source, /browserExitSignal_->Bind\(browserProcessId_\)/);
+  assert.match(source, /WaitForMultipleObjects\(2, handles, TRUE, timeout_\)/);
   const wait = source.slice(source.indexOf("Napi::Value WaitForProcessExit"),
     source.indexOf("HRESULT UpdateRasterizationScale"));
   assert.match(wait, /browserProcess_\.duplicate\(\)/);
@@ -3059,6 +3392,15 @@ test("native process waits retain the original process object across exit and re
   assert.match(handle, /OpenProcess\(SYNCHRONIZE, FALSE, processId\)/);
   assert.match(handle, /DuplicateHandle\(GetCurrentProcess\(\), handle_/);
   assert.match(handle, /if \(handle_\) CloseHandle\(handle_\)/);
+});
+
+test("native capture clears the source stream before releasing it", async () => {
+  const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
+  const capture = source.slice(source.indexOf("Napi::Value CaptureLocal"),
+    source.indexOf("Napi::Value ReportCaptureViewportMismatch"));
+  assert.match(capture, /if \(!bytes \|\| !IsPng[\s\S]*?SecureZeroMemory\(bytes, length\);[\s\S]*?GlobalUnlock\(memory\);/);
+  assert.match(capture, /std::vector<uint8_t> resultBytes\(bytes, bytes \+ length\);[\s\S]*?SecureZeroMemory\(bytes, length\);[\s\S]*?GlobalUnlock\(memory\);/);
+  assert.match(source, /~CaptureCompletionWorker\(\)[\s\S]*?SecureZeroMemory\(bytes_\.data\(\), bytes_\.size\(\)\)/);
 });
 
 test("native input-gate diagnostics report finite reasons without identifiers", async () => {
@@ -3108,7 +3450,7 @@ test("native capture failure reports its HRESULT before rejecting the capture", 
     /capture failed/
   );
   const diagnosticCall = source.indexOf(
-    'EmitDiagnostic("capture", "capture-preview", captureResult);'
+    'EmitDiagnostic("capture", "capture-preview", diagnostic);'
   );
   const rejectionCall = source.indexOf(
     'Reject(pending, "The local browser capture failed.");'
@@ -3385,7 +3727,8 @@ test("native fixture harness verifies pixels and reports awaited close with expl
 
 test("native init rejection and COM lifetime stay within safe callback and close boundaries", async () => {
   const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
-  assert.equal((source.match(/RejectNative\(initPending_/g) ?? []).length, 6);
+  assert.equal((source.match(/RejectNative\(initPending_/g) ?? []).length, 7);
+  assert.match(source, /RejectNative\(initPending_, "init", "track-browser-environment", exitResult\)/);
   assert.match(source, /void RejectInJs\([\s\S]*?InJs\(pending->deferred\.Env\(\)/);
   assert.match(source, /WebView2 phase=.*? step=.*? hresult=/s);
   assert.match(

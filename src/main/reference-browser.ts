@@ -16,6 +16,7 @@ import {
   safePageSource,
   sanitizePageText,
   sha256,
+  validatePagePng,
   type VisiblePageRead
 } from "./reference-page.js";
 import type {
@@ -1227,7 +1228,6 @@ export class ReferenceBrowserController {
     let gateClosed = false;
     let rawText = "";
     let screenshot: Uint8Array | undefined;
-    let redactedScreenshot: Uint8Array | undefined;
     let viewport: VisiblePageRead["viewport"];
     let omissions: VisiblePageRead["omissions"] = [];
     session.projectReference!.activePageReadRequestId = request.requestId;
@@ -1280,11 +1280,10 @@ export class ReferenceBrowserController {
         const dimensions = readPngDimensions(screenshot);
         const source = this.options.createCaptureImage?.(screenshot);
         if (source && source.isEmpty()) throw new Error("The page image is invalid.");
-        const redacted = redactPng(screenshot, []);
-        if (redacted.width !== dimensions.width || redacted.height !== dimensions.height) {
+        const validated = validatePagePng(screenshot);
+        if (validated.width !== dimensions.width || validated.height !== dimensions.height) {
           throw new Error("The page image changed while it was captured.");
         }
-        redactedScreenshot = redacted.data;
       }
       const afterRevision = await readHostPageRevision(host);
       if (afterRevision !== beforeRevision || observation.pageRevision !== beforeRevision) {
@@ -1325,13 +1324,13 @@ export class ReferenceBrowserController {
       if (request.representation !== "viewport") {
         representations.text = sanitizePageText(rawText);
       }
-      if (screenshot && redactedScreenshot) {
-        const dimensions = readPngDimensions(redactedScreenshot);
+      if (screenshot) {
+        const dimensions = readPngDimensions(screenshot);
         representations.png = {
-          data: Uint8Array.from(redactedScreenshot),
+          data: Uint8Array.from(screenshot),
           mimeType: "image/png",
-          sha256: sha256(redactedScreenshot),
-          byteLength: redactedScreenshot.byteLength,
+          sha256: sha256(screenshot),
+          byteLength: screenshot.byteLength,
           pixelWidth: dimensions.width,
           pixelHeight: dimensions.height
         };
@@ -1394,7 +1393,6 @@ export class ReferenceBrowserController {
       }
       rawText = "";
       screenshot?.fill(0);
-      if (redactedScreenshot && redactedScreenshot !== screenshot) redactedScreenshot.fill(0);
     }
   }
 
@@ -1472,16 +1470,18 @@ export class ReferenceBrowserController {
     if (input.imageRedactions !== undefined) {
       const png = payload.representations.png;
       if (!png) throw new Error("This review has no image to redact.");
-      const redacted = redactPng(png.data, input.imageRedactions);
-      png.data.fill(0);
-      payload.representations.png = {
-        ...png,
-        data: redacted.data,
-        byteLength: redacted.data.byteLength,
-        pixelWidth: redacted.width,
-        pixelHeight: redacted.height,
-        sha256: sha256(redacted.data)
-      };
+      if (input.imageRedactions.length > 0) {
+        const redacted = redactPng(png.data, input.imageRedactions);
+        png.data.fill(0);
+        payload.representations.png = {
+          ...png,
+          data: redacted.data,
+          byteLength: redacted.data.byteLength,
+          pixelWidth: redacted.width,
+          pixelHeight: redacted.height,
+          sha256: sha256(redacted.data)
+        };
+      }
     }
     const preview: PageReviewPreviewV3 = {
       ...record.preview,
@@ -1858,7 +1858,8 @@ export class ReferenceBrowserController {
     generation: number,
     controlEpoch: number,
     overlayEpoch: number,
-    fromDriver: boolean
+    fromDriver: boolean,
+    allowSingleAxisExcess = false
   ): Promise<ReferenceBrowserCapture> {
     const host = requireHost(session);
     pending.then((bytes) => {
@@ -1884,9 +1885,10 @@ export class ReferenceBrowserController {
           Number.isFinite(scaleFactor) &&
           scaleFactor >= 0.5 &&
           scaleFactor <= 4 &&
-          // Only the observed two-axis rounding case is accepted.
-          dimensions.width > session.bounds.width &&
-          dimensions.height > session.bounds.height &&
+          dimensions.width >= session.bounds.width &&
+          dimensions.height >= session.bounds.height &&
+          (allowSingleAxisExcess ||
+            (dimensions.width > session.bounds.width && dimensions.height > session.bounds.height)) &&
           dimensions.width <= Math.ceil(Math.ceil(session.bounds.width / scaleFactor) * scaleFactor) &&
           dimensions.height <= Math.ceil(Math.ceil(session.bounds.height / scaleFactor) * scaleFactor);
         if (!canCropQuantizationExcess) {
@@ -2014,9 +2016,7 @@ export class ReferenceBrowserController {
     expectedControlEpoch: number
   ): Promise<ReferenceBrowserState> {
     const session = this.requireSession(window, browserId);
-    if (session.projectReference) {
-      throw new Error("Agent control is not available for the app-owned project browser.");
-    }
+    if (session.projectReference) return this.takeOverProject(session, expectedControlEpoch);
     this.assertCurrent(session);
     if (!Number.isSafeInteger(expectedControlEpoch) ||
         expectedControlEpoch !== session.controlEpoch ||
@@ -2064,9 +2064,7 @@ export class ReferenceBrowserController {
     expectedControlEpoch: number
   ): Promise<ReferenceBrowserState> {
     const session = this.requireSession(window, browserId);
-    if (session.projectReference) {
-      throw new Error("Public Return is disabled until the separate WebView2 spike passes.");
-    }
+    if (session.projectReference) return this.returnProject(session, expectedControlEpoch);
     this.assertCurrent(session);
     if (!Number.isSafeInteger(expectedControlEpoch) ||
         expectedControlEpoch !== session.controlEpoch ||
@@ -2133,6 +2131,121 @@ export class ReferenceBrowserController {
       return this.terminalState(session);
     } finally {
       observation?.fill(0);
+    }
+  }
+
+  private async takeOverProject(
+    session: BrowserSession,
+    expectedControlEpoch: number
+  ): Promise<ReferenceBrowserState> {
+    this.assertCurrent(session);
+    if (!Number.isSafeInteger(expectedControlEpoch) ||
+        expectedControlEpoch !== session.controlEpoch ||
+        session.controlEpoch >= Number.MAX_SAFE_INTEGER ||
+        session.controlState !== "agent" || !session.visible ||
+        session.overlayLatchHeld || session.overlayHidden || session.overlayTransition ||
+        session.projectReference!.activePageReadRequestId !== null) {
+      throw new Error("The browser handoff request is stale or unavailable.");
+    }
+    const deadline = performance.now() + operationDeadlineMs;
+    const generation = session.generation;
+    const overlayEpoch = session.overlayEpoch;
+    const epoch = ++session.controlEpoch;
+    session.controlState = "taking-over";
+    this.emitState(session);
+    try {
+      await handoffWait(deadline, () => this.drainPendingCaptures(session));
+      await handoffWait(deadline, () => this.assertProjectBindingCurrent(session));
+      this.assertTransitionCurrent(session, generation, epoch, "taking-over", overlayEpoch);
+      const host = requireHost(session);
+      if (!host.setManualInput(true) || !host.state().inputGateReady ||
+          !host.state().manualInputEnabled) {
+        throw new Error("The native browser input gate could not be opened.");
+      }
+      this.assertTransitionCurrent(session, generation, epoch, "taking-over", overlayEpoch);
+      if (performance.now() >= deadline) throw new DeadlineError("The browser handoff timed out.");
+      session.controlState = "manual";
+      this.emitState(session);
+      return this.toState(session);
+    } catch (error) {
+      if (error instanceof OverlayTransitionSupersededError) return this.toState(session);
+      await this.closeSession(session, "operation-failed");
+      return this.terminalState(session);
+    }
+  }
+
+  private async returnProject(
+    session: BrowserSession,
+    expectedControlEpoch: number
+  ): Promise<ReferenceBrowserState> {
+    this.assertCurrent(session);
+    if (!Number.isSafeInteger(expectedControlEpoch) ||
+        expectedControlEpoch !== session.controlEpoch ||
+        session.controlEpoch >= Number.MAX_SAFE_INTEGER ||
+        session.controlState !== "manual" || !session.visible ||
+        session.bounds.width < 1 || session.bounds.height < 1 ||
+        session.overlayLatchHeld || session.overlayHidden || session.overlayTransition ||
+        session.projectReference!.activePageReadRequestId !== null) {
+      throw new Error("The browser handoff request is stale or unavailable.");
+    }
+    const deadline = performance.now() + operationDeadlineMs;
+    const generation = session.generation;
+    const overlayEpoch = session.overlayEpoch;
+    const epoch = ++session.controlEpoch;
+    session.controlState = "returning";
+    this.emitState(session);
+    let capture: ReferenceBrowserCapture | undefined;
+    let active = true;
+    try {
+      const host = requireHost(session);
+      if (!host.releaseFocus() || !host.setManualInput(false) ||
+          !host.state().inputGateReady || host.state().manualInputEnabled) {
+        throw new Error("The native browser input gate could not be closed.");
+      }
+      await handoffWait(deadline, () => this.drainPendingCaptures(session));
+      await handoffWait(deadline, () => this.assertProjectBindingCurrent(session));
+      this.assertTransitionCurrent(session, generation, epoch, "returning", overlayEpoch);
+      const before = host.state();
+      if (!before.ready || !before.loaded || before.processFailed || before.navigationPending ||
+          (before.popupStatus && before.popupStatus !== "none") ||
+          !Number.isSafeInteger(before.navigationGeneration) || before.navigationGeneration! < 1) {
+        throw new Error("The current page is unavailable.");
+      }
+      capture = await handoffWait(deadline, () => {
+        const pending = this.captureToResult(
+          session, host.captureLocal(), generation, epoch, overlayEpoch, false, true
+        ).catch((error) => {
+          if (error instanceof CaptureCancelledError) {
+            this.assertTransitionCurrent(session, generation, epoch, "returning", overlayEpoch);
+          }
+          throw error;
+        });
+        void pending.then((result) => {
+          if (!active) result.png.fill(0);
+        }, () => undefined);
+        return pending;
+      });
+      await handoffWait(deadline, () => this.assertProjectBindingCurrent(session));
+      this.assertTransitionCurrent(session, generation, epoch, "returning", overlayEpoch);
+      const after = host.state();
+      if (!after.ready || !after.loaded || after.processFailed || after.navigationPending ||
+          (after.popupStatus && after.popupStatus !== "none") ||
+          after.navigationGeneration !== before.navigationGeneration ||
+          !after.inputGateReady || after.manualInputEnabled) {
+        throw new Error("The current page changed during handoff.");
+      }
+      if (performance.now() >= deadline) throw new DeadlineError("The browser handoff timed out.");
+      session.controlState = "agent";
+      this.emitState(session);
+      return this.toState(session);
+    } catch (error) {
+      active = false;
+      if (error instanceof OverlayTransitionSupersededError) return this.toState(session);
+      await this.closeSession(session, "operation-failed");
+      return this.terminalState(session);
+    } finally {
+      active = false;
+      capture?.png.fill(0);
     }
   }
 
@@ -2248,7 +2361,7 @@ export class ReferenceBrowserController {
     if (!this.isCaptureCurrent(session, generation, controlEpoch, overlayEpoch)) {
       const failure = this.bindingFailureReason(session);
       if (failure) void this.closeSession(session, failure);
-      throw new Error("The browser operation was cancelled.");
+      throw new CaptureCancelledError("The browser operation was cancelled.");
     }
     assertNativeReady(requireHost(session).state());
   }
@@ -2540,7 +2653,7 @@ export class ReferenceBrowserController {
     const reference = session.projectReference;
     if (!reference) throw new Error("The saved-reference browser is unavailable.");
     let controlState: ReferenceBrowserStateV3["controlState"] = "app";
-    if (session.controlState === "taking-over" || session.controlState === "returning" ||
+    if (session.controlState === "manual" || session.controlState === "taking-over" || session.controlState === "returning" ||
         session.controlState === "stopped") {
       controlState = session.controlState;
     }
@@ -2852,7 +2965,7 @@ export class ReferenceBrowserController {
       session.hostProcessExited = processExited;
     }
 
-    const listenerReleased = !this.options.fixtureDebugging || !host ||
+    const listenerReleased = session.sourceKind !== "fixture" || !this.options.fixtureDebugging || !host ||
       safeFixtureDebugListenerStatus(host) === "absent";
     if (session.profilePath && processExited && closeAcknowledged &&
         driverClosed && listenerReleased) {
@@ -3129,7 +3242,7 @@ function validatePageReadRequest(value: PageReadRequestV3): void {
 }
 
 function removeProfile(profilePath: string): Promise<void> {
-  return rm(profilePath, { recursive: true, force: false });
+  return rm(profilePath, { recursive: true, force: false, maxRetries: 2, retryDelay: 200 });
 }
 
 function loadNativeAddon(): NativeAddon {
@@ -3358,6 +3471,12 @@ function assertNativeReady(state: NativeState): void {
   }
 }
 
+function handoffWait<T>(deadline: number, operation: () => Promise<T>): Promise<T> {
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) throw new DeadlineError("The browser handoff timed out.");
+  return withDeadline(operation(), remaining, "The browser handoff timed out.");
+}
+
 function withDeadline<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new DeadlineError(message)), timeoutMs);
@@ -3383,3 +3502,4 @@ function isDeadlineError(error: unknown): boolean {
 class FixtureDriverUnavailableError extends Error {}
 
 class OverlayTransitionSupersededError extends Error {}
+class CaptureCancelledError extends Error {}

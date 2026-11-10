@@ -9,12 +9,15 @@
 #include <cmath>
 #include <algorithm>
 #include <cwchar>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
+#include "bounded-capture-stream.h"
+#include "browser-exit-signal.h"
 #include "process-handle.h"
 
 using Microsoft::WRL::Callback;
@@ -411,15 +414,18 @@ bool IsPng(const uint8_t* data, size_t length, uint32_t* width, uint32_t* height
 
 class ProcessWaitWorker final : public Napi::AsyncWorker {
  public:
-  ProcessWaitWorker(Napi::Env env, HANDLE process, DWORD timeout, PendingPtr pending)
-      : Napi::AsyncWorker(env), process_(process), timeout_(timeout), pending_(std::move(pending)) {}
+  ProcessWaitWorker(Napi::Env env, HANDLE process, HANDLE browserExited, DWORD timeout, PendingPtr pending)
+      : Napi::AsyncWorker(env), process_(process), browserExited_(browserExited),
+        timeout_(timeout), pending_(std::move(pending)) {}
 
   ~ProcessWaitWorker() override {
     if (process_) CloseHandle(process_);
+    if (browserExited_) CloseHandle(browserExited_);
   }
 
   void Execute() override {
-    exited_ = WaitForSingleObject(process_, timeout_) == WAIT_OBJECT_0;
+    HANDLE handles[] = {process_, browserExited_};
+    exited_ = WaitForMultipleObjects(2, handles, TRUE, timeout_) == WAIT_OBJECT_0;
   }
 
   void OnOK() override {
@@ -432,9 +438,27 @@ class ProcessWaitWorker final : public Napi::AsyncWorker {
 
  private:
   HANDLE process_ = nullptr;
+  HANDLE browserExited_ = nullptr;
   DWORD timeout_ = 0;
   bool exited_ = false;
   PendingPtr pending_;
+};
+
+class CaptureCompletionWorker final : public Napi::AsyncWorker {
+ public:
+  CaptureCompletionWorker(Napi::Env env, std::vector<uint8_t> bytes,
+                          std::function<void(const std::vector<uint8_t>&, bool)> finish)
+      : Napi::AsyncWorker(env), bytes_(std::move(bytes)), finish_(std::move(finish)) {}
+  ~CaptureCompletionWorker() override {
+    if (!bytes_.empty()) SecureZeroMemory(bytes_.data(), bytes_.size());
+  }
+  void Execute() override {}
+  void OnOK() override { InJs(Env(), [&] { finish_(bytes_, true); }); }
+  void OnError(const Napi::Error&) override { InJs(Env(), [&] { finish_(bytes_, false); }); }
+
+ private:
+  std::vector<uint8_t> bytes_;
+  std::function<void(const std::vector<uint8_t>&, bool)> finish_;
 };
 
 }  // namespace
@@ -729,6 +753,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
                 return S_OK;
               }
               environment_ = environment;
+              const HRESULT exitResult = TrackBrowserEnvironment();
+              if (FAILED(exitResult)) {
+                RejectNative(initPending_, "init", "track-browser-environment", exitResult);
+                FinishInitRef();
+                return S_OK;
+              }
               const HRESULT createResult = environment_->CreateCoreWebView2Controller(
                   hostWindow_,
                   Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
@@ -1768,7 +1798,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       return env.Undefined();
     }
     ComPtr<IStream> stream;
-    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) {
+    if (FAILED(BoundedCaptureStream::Create(kMaxCaptureBytes, &stream))) {
       Napi::Error::New(env, "The local capture buffer could not be created.")
           .ThrowAsJavaScriptException();
       return env.Undefined();
@@ -1787,23 +1817,18 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
                 return S_OK;
               }
               if (closed_ || processFailed_ || FAILED(captureResult)) {
-                if (FAILED(captureResult)) {
-                  EmitDiagnostic("capture", "capture-preview", captureResult);
-                }
-                InJs(env, [&] { Reject(pending, "The local browser capture failed."); });
-                capturePending_.reset();
-                FinishCaptureRef();
+                QueueCaptureCompletion(env, pending, {}, "The local browser capture failed.",
+                                       FAILED(captureResult) ? std::optional<HRESULT>(captureResult) : std::nullopt);
                 return S_OK;
               }
               STATSTG stat{};
               HGLOBAL memory = nullptr;
-              if (FAILED(stream->Stat(&stat, STATFLAG_NONAME)) ||
+              if (static_cast<BoundedCaptureStream*>(stream.Get())->Exceeded() ||
+                  FAILED(stream->Stat(&stat, STATFLAG_NONAME)) ||
                   stat.cbSize.QuadPart <= 0 ||
                   stat.cbSize.QuadPart > static_cast<ULONGLONG>(kMaxCaptureBytes) ||
-                  FAILED(GetHGlobalFromStream(stream.Get(), &memory))) {
-                InJs(env, [&] { Reject(pending, "The browser capture exceeds the 8 MiB limit."); });
-                capturePending_.reset();
-                FinishCaptureRef();
+                  FAILED(static_cast<BoundedCaptureStream*>(stream.Get())->GetMemory(&memory))) {
+                QueueCaptureCompletion(env, pending, {}, "The browser capture exceeds the 8 MiB limit.", std::nullopt);
                 return S_OK;
               }
               const size_t length = static_cast<size_t>(stat.cbSize.QuadPart);
@@ -1811,19 +1836,17 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
               uint32_t width = 0;
               uint32_t height = 0;
               if (!bytes || !IsPng(bytes, length, &width, &height)) {
-                if (bytes) GlobalUnlock(memory);
-                InJs(env, [&] { Reject(pending, "The browser returned an invalid PNG."); });
-                capturePending_.reset();
-                FinishCaptureRef();
+                if (bytes) {
+                  SecureZeroMemory(bytes, length);
+                  GlobalUnlock(memory);
+                }
+                QueueCaptureCompletion(env, pending, {}, "The browser returned an invalid PNG.", std::nullopt);
                 return S_OK;
               }
-              InJs(env, [&] {
-                auto resultBuffer = Napi::Buffer<uint8_t>::Copy(env, bytes, length);
-                Resolve(pending, resultBuffer);
-              });
+              std::vector<uint8_t> resultBytes(bytes, bytes + length);
+              SecureZeroMemory(bytes, length);
               GlobalUnlock(memory);
-              capturePending_.reset();
-              FinishCaptureRef();
+              QueueCaptureCompletion(env, pending, std::move(resultBytes), nullptr, std::nullopt);
               return S_OK;
             }).Get());
     if (FAILED(result)) {
@@ -1834,6 +1857,26 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       return promise;
     }
     return promise;
+  }
+
+  void QueueCaptureCompletion(Napi::Env env, PendingPtr pending, std::vector<uint8_t> bytes,
+                              const char* error, std::optional<HRESULT> diagnostic) {
+      Napi::HandleScope scope(env);
+      auto* worker = new CaptureCompletionWorker(env, std::move(bytes),
+          [this, env, pending, error, diagnostic](const std::vector<uint8_t>& result, bool workerSucceeded) {
+            if (diagnostic) EmitDiagnostic("capture", "capture-preview", diagnostic);
+            const bool current = capturePending_ == pending && !closed_ && !processFailed_;
+            if (capturePending_ == pending) capturePending_.reset();
+            FinishCaptureRef();
+            if (!current || !workerSucceeded) {
+              Reject(pending, "The local browser capture failed.");
+            } else if (error) {
+              Reject(pending, error);
+            } else {
+              Resolve(pending, Napi::Buffer<uint8_t>::Copy(env, result.data(), result.size()));
+            }
+          });
+      worker->Queue();
   }
 
   Napi::Value ReportCaptureViewportMismatch(const Napi::CallbackInfo& info) {
@@ -2046,10 +2089,29 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     return Napi::Boolean::New(info.Env(), CloseNative());
   }
 
+  HRESULT TrackBrowserEnvironment() {
+    if (!environment_) return E_FAIL;
+    HRESULT result = environment_.As(&exitEnvironment_);
+    if (FAILED(result)) return result;
+    auto signal = std::make_shared<BrowserExitSignal>();
+    signal->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!signal->event) return HRESULT_FROM_WIN32(GetLastError());
+    result = exitEnvironment_->add_BrowserProcessExited(
+        Callback<ICoreWebView2BrowserProcessExitedEventHandler>(
+            [signal](ICoreWebView2Environment*, ICoreWebView2BrowserProcessExitedEventArgs* args) -> HRESULT {
+              UINT32 exitedPid = 0;
+              if (args && SUCCEEDED(args->get_BrowserProcessId(&exitedPid))) signal->Record(exitedPid);
+              return S_OK;
+            }).Get(), &browserExitedToken_);
+    if (FAILED(result)) return result;
+    browserExitSignal_ = std::move(signal);
+    return S_OK;
+  }
+
   HRESULT TrackBrowserProcess(ICoreWebView2* view) {
     HRESULT result = view->get_BrowserProcessId(&browserProcessId_);
     if (FAILED(result)) return result;
-    if (browserProcessId_ == 0) return E_FAIL;
+    if (!browserExitSignal_ || !browserExitSignal_->Bind(browserProcessId_)) return E_FAIL;
     if (!browserProcess_.open(browserProcessId_)) {
       const DWORD error = GetLastError();
       return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
@@ -2072,8 +2134,15 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     if (!process) {
       return Napi::Boolean::New(env, false);
     }
+    HANDLE browserExited = nullptr;
+    if (!browserExitSignal_ || !DuplicateHandle(
+        GetCurrentProcess(), browserExitSignal_->event, GetCurrentProcess(),
+        &browserExited, SYNCHRONIZE, FALSE, 0)) {
+      CloseHandle(process);
+      return Napi::Boolean::New(env, false);
+    }
     auto pending = std::make_shared<Pending>(env);
-    auto* worker = new ProcessWaitWorker(env, process, static_cast<DWORD>(limit), pending);
+    auto* worker = new ProcessWaitWorker(env, process, browserExited, static_cast<DWORD>(limit), pending);
     worker->Queue();
     return pending->deferred.Promise();
   }
@@ -2209,6 +2278,9 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   HWND hostWindow_ = nullptr;
   std::wstring userDataFolder_;
   ComPtr<ICoreWebView2Environment> environment_;
+  ComPtr<ICoreWebView2Environment5> exitEnvironment_;
+  std::shared_ptr<BrowserExitSignal> browserExitSignal_;
+  EventRegistrationToken browserExitedToken_{};
   ComPtr<ICoreWebView2WebResourceResponse> blockedResponse_;
   ComPtr<ICoreWebView2Controller> controller_;
   ComPtr<ICoreWebView2> webView_;

@@ -409,25 +409,27 @@ they explicitly replace.
   evidence artifact before the author can select its evidence for a story
   request. **Send** does not start video extraction or an Azure Speech call.
   Do not attach history, canvas state, unselected resources, unselected
-  fetched metadata, unselected or unreviewed page content, paths, or ambient runtime
+  fetched metadata, unselected page content, paths, or ambient runtime
   context.
   Inspect details must describe the payload actually sent, not a reconstruction
   from later edits.
 
-  If a request explicitly includes a URL reference, the first **Send** starts
-  local page capture or presents current reviewed evidence for public and
-  authenticated pages. Show a request-scoped activity such as
-  **Reading Azure portal page…** and a
-  **Cancel** action. Do not call the model yet. After the author reviews the
-  exact redacted capture, require **Send with reviewed page** to dispatch the
-  model request. Cancel stops capture, deletes unredacted temporary data, and
-  sends nothing. Show the capture timestamp when reusing reviewed cached
-  evidence, and offer **Refresh** when it is stale.
+  For the bounded M1d flow, the [live capture contract](./live-capture-browser.md#cap-23-select-a-fixed-snapshot-and-send-the-request)
+  defines page snapshot selection and Send.
+  Normal Send supplies the PNG as captured unless the author explicitly makes
+  a manual redaction edit. Text exclusions and text redaction remain.
+
+  For a selected public or authenticated page snapshot, normal **Send**
+  dispatches the selected evidence without a separate approval. Show a
+  request-scoped activity such as **Reading Azure portal page…** and a
+  **Cancel** action during local capture. Cancel before dispatch discards
+  unsent temporary data. Show the capture timestamp when reusing a snapshot,
+  and offer **Refresh**. The selected PNG can contain sensitive pixels.
 
   If a model response asks to read another URL reference, show a suggestion.
   Do not start a browser capture or follow-up request from the model response
-  alone. The author must choose the reference, review its capture, and confirm
-  the follow-up Send.
+  alone. The author must choose the reference and use normal Send for the
+  follow-up request.
 
   Interactive edition chat uses one SDK model call with bounded response streaming.
   This applies to single-edition requests and every CHAT-54 batch, including
@@ -481,15 +483,14 @@ they explicitly replace.
   trusted external-link action, and only for an HTTP(S) URL with no embedded
   credentials.
 
-  A Send gesture authorizes only one request. For edition requests without URL
-  references, main prepares an immutable snapshot and
+  A Send gesture authorizes only one request. For edition requests, main
+  prepares an immutable snapshot and
   dispatches it within the same operation, after checking the
   model/settings, canonical project path/ID, edition, clean saved revision,
   and any selected resource bytes. The renderer cannot grant a reusable
   consent ID or change a prepared payload. A stale snapshot sends nothing:
   show the changed context and require another deliberate Send. Do not add a
-  confirmation dialog to a normal valid send. Page-capture review is
-  the only extra preflight. Keep Save or Cancel for dirty
+  confirmation dialog to a normal valid send. Keep Save or Cancel for dirty
   project edits; after Save, return to the composer without sending
   automatically. Cancel preserves the message and edits.
 
@@ -1327,8 +1328,10 @@ implementation checks remain Planned.
     validated bytes sent as a matching SDK blob attachment.
   - `{ "type": "pageEvidence", "capturedAt": "...", "tenantLabel": "...",
     "visibleText": "...", "accessibilityText": "...", "screenshots": [] }`
-    for reviewed, redacted screenshot attachments under `PIPE-RESOURCE-15`.
-    It never includes browser state or raw tenant/subscription IDs.
+    for selected page evidence under `PIPE-RESOURCE-15`. The PNG is as
+    captured unless the author applies a manual Redact mark. It never includes
+    browser state or raw tenant/subscription IDs as text; pixels can contain
+    sensitive data.
 
   Never put a file path in the model payload. Bind each attachment digest and
   Reference ID in the main-process request snapshot.
@@ -2840,13 +2843,13 @@ authorized implementation/validation task; none occurs during this design.
 | Post-commit warnings cannot replay creation (CHAT-55). | Fail catalog, ownership, and chat-metadata writes independently after source commit. Assert one valid project, the correct active snapshot, accurate warnings, Delete disabled on ownership failure, and metadata-only retry. | Planned |
 | Normal edition Chat resumes without bootstrap leakage (CHAT-55). | After creation, explicitly send an edition request. Assert its existing exact payload, fresh request/session ownership, unchanged Apply/Undo guards, and no Welcome history or automatic Story generation. | Planned |
 | Welcome persistence restores text, not authority (CHAT-55). | Save/reload Welcome metadata, corrupt it, and interrupt a request. Assert bounded inert history, retained draft where saved, inactive controls, no SDK bootstrap, no project adoption, and no automatic resend. Fail metadata saving before Send and during close; assert zero dispatch, retained text, and the pending-metadata close guard. | Planned |
-| Send is one deliberate action with exact, disclosed context (CHAT-40). | Fake SDK: Enter and Send each dispatch once with exact no-resource `{message, story}`, displayed instructions/schema/model/effort, and no ambient data. Opening Request details never gates Send. For selected resources, compare prompt and attachment bytes/digests with the disclosed snapshot. URL references must finish local capture and redaction review before a separate **Send with reviewed page**. M1 Generate draft stays description-only. | Planned |
+| Send is one deliberate action with exact, disclosed context (CHAT-40). | Fake SDK: Enter and Send each dispatch once with exact no-resource `{message, story}`, displayed instructions/schema/model/effort, and no ambient data. Opening Request details never gates Send. For selected resources, compare prompt and attachment bytes/digests with the disclosed snapshot. For the bounded page flow, local capture and text redaction precede normal Send; the PNG is sent as captured unless the author explicitly makes a manual redaction edit. No separate page approval is required. M1 Generate draft stays description-only. | Planned |
 | M1 Generate draft posts its disclosure and runs without a confirmation dialog (CHAT-35). | In Electron with a fake SDK, click **Generate draft** and verify one visible chat message with a separate `project description only` disclosure line, one request, and no modal. Check the request includes only `project.description`; confirm the candidate remains separate until explicit **Apply** or **Discard**. | Planned |
 | Description-only draft streams only its bounded Markdown field (CHAT-35, 40). | With a deferred fake SDK response, click **Generate draft**. Confirm that the request remains description-only and that only matching root `message` deltas appear as Markdown. Invalid or canceled results show no candidate; no Story or A2UI data appears in the stream. Verify that the separate legacy Story-only generation API remains unchanged. | Planned |
 | Interactive streaming shows only bounded Markdown and never previews unvalidated output (CHAT-40). | Exercise single-edition, multi-edition, and one-target Reference/resource requests with deferred final responses; assert incremental `message` deltas appear before final completion. Feed valid, split, malformed, oversized, truncated, and reordered root-message deltas plus tool, subagent, and reasoning events. Confirm only the matching root `message` field appears as Markdown; no raw JSON, Story, or A2UI data appears. Confirm no candidate becomes active before the final response schema and Story validation pass. Validate A2UI messages separately: suppress invalid surfaces without rejecting a valid Story. Verify the 16,000-character message limit and exact single-edition and batch response shapes. | Planned |
 | Current requests show pending feedback and retain completed replies (CHAT-33, 39–40, 54). | With a deferred fake SDK in Electron, send each supported request shape. Before any delta, assert a visible pending indicator. Complete, error, and Stop; assert the indicator ends, any remaining partial text is labelled incomplete, late events are ignored, and the next request has no earlier partial text. Complete a batch, reopen, and verify the sent user message and full validated assistant Markdown remain visible, including a response at the message length limit, not only a fixed summary. Assert restored transcript never enters a model request. | Planned |
 | Current-request activity reports only observed safe facts (CHAT-40). | Supply app facts and public SDK events bound to one explicit Send; verify distinct provenance and request scope. With no safe SDK events, show only known app facts. With tools unconfigured, show no tool activity. Do not invent model progress. Verify that hidden reasoning, raw tool arguments/results, prompts, reference content, paths, and sensitive diagnostics do not appear. Confirm no Activity canvas, retained session, tool framework, or agent runtime is enabled. | Planned |
-| URL references are read before Send and need author review (CHAT-40, PIPE-RESOURCE-15). | Use a fake WebView2 reader and fake model. Confirm the first Send shows **Reading Azure portal page…** or a public-page status, emits no model call, and can be canceled. Verify local redaction, exact capture review, explicit **Send with reviewed page**, timestamped cache reuse, stale refresh, and no automatic capture when the model suggests another reference. | Planned |
+| URL references are read before normal Send (CHAT-40, PIPE-RESOURCE-15). | Use a fake WebView2 reader and fake model. Confirm a selected read shows **Reading Azure portal page…** or a public-page status, emits no model call, and can be canceled. Verify local text redaction, preview and normal Send of the PNG as captured unless the author explicitly makes a manual redaction edit, timestamped cache reuse, stale refresh, and no automatic capture when the model suggests another reference. No separate page approval is required. | Planned |
 | Stream events remain bound to one request and stop safely (CHAT-40). | Test event sequence starting at 1, project/version/edition binding, unsubscribe, Stop, the 120-second deadline, stale project changes, duplicate terminal events, and late deltas after every terminal state. Confirm no late candidate, surface, or source write. | Planned |
 | Markdown links require a safe explicit action (CHAT-40). | Render Markdown with HTTP(S), credential-bearing, non-HTTP(S), malformed, and plain-text URLs. Confirm only an explicit click on a valid HTTP(S) URL without credentials invokes the trusted external-link action. | Planned |
 | Composer keyboard and request failures preserve work (CHAT-40). | Test IME active/end events, key code 229, repeated Enter, Ctrl+Enter/Shift+Enter, popup Enter, empty input, dirty-save Cancel/Save, changed model/revision/resource bytes, missing readiness, duplicate send, and retry. Assert no unintended send, no silent save, and preserved text. | Planned |
