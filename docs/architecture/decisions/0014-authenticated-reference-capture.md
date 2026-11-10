@@ -23,8 +23,10 @@ normal-app activation.
 snapshot after ordinary live-page changes and navigation, and use the user's normal explicit
 Send for selected page context without a separate page review, redaction
 confirmation, or second Send. Use MXC for the M1d browser through M2's shared,
-configurable integration. These decisions supersede conflicting M1d clauses
-below, not the fixture-only acceptance or the wider flow's Proposed status.
+configurable integration. The user also selected the bounded internal CDP
+collector, sampled acquisition and process-exit cleanup described below.
+These decisions supersede conflicting M1d clauses below, not the fixture-only
+acceptance or the wider flow's Proposed status.
 Implementation of this amendment, native/UI/network/sign-in proof, and
 acceptance remain pending.
 
@@ -35,7 +37,7 @@ the correction; document approval and offline tests do not establish native
 acceptance. This direction does not change the fixture-only acceptance or
 approve unrelated decisions.
 
-**Committed source at `e70efd6`.** Main registers the browser controller and
+**Historical source at `e70efd6`.** Main registers the browser controller and
 IPC, and normal preload exposes its API. The commit includes version-2 fixture
 and version-3 project browser types, a project owner resolver, profile and page
 helpers, local read/review code, and a reviewed-page chat consumer. The
@@ -44,8 +46,11 @@ resource authenticated-read route also returns unsupported. The browser read
 path requires a connected session. `playwright-core` 1.64.1 is declared in
 the manifest. This is partial
 implementation, not proof of C3, MXC, native operation, packaging, or the
-snapshot and normal-Send amendment. The committed Connect prerequisite and
-review flow are not the behavior selected for this amendment. Earlier baseline and assignment passages
+snapshot and normal-Send amendment. That historical Connect prerequisite and review flow are not the behavior
+selected for this amendment. The current main base removes the extra
+page-preview/redaction confirmation; its evidence and scoped-grant rules are
+in [Scoped permissions](../../specs/scoped-permissions.md). That evidence does
+not prove this capture contract. Earlier baseline and assignment passages
 below are historical, not descriptions of the current commit.
 
 ## Context
@@ -189,8 +194,11 @@ inherit the browser policy for Pack preview, silently relax either policy, or
 fall back to an uncontained browser. Unknown capability or failed policy
 verification blocks the affected path.
 
-The selected source snapshot is sealed at the end of one coherent acquisition,
-with its original UTC capture time and binding. Redaction uses those fixed
+The selected source snapshot is sealed at the end of a sampled acquisition,
+with its original UTC observation interval and binding. `capturedAt` is the
+completion time of the second observation; safe provenance separately records
+the first observation time as the interval start. Matching
+samples do not prove no transient change or atomic page/screenshot coherence. Redaction uses those fixed
 bytes. Ordinary subsequent page animation, video, layout or compositor changes
 or navigation and route changes do not by themselves invalidate it or make
 it current. Keep the original source and time. A real owner, account,
@@ -211,11 +219,48 @@ native input gate, captures and redacts locally, drains issued work, then
 revalidates the binding and restores manual input before publishing a preview.
 It is not a handoff or a model Send. Popup, overlay, cancellation, timeout,
 stale ownership, and uncertain gate or drain follow CAP-22's bounded
-fail-closed rules. The gate does not purge already queued input; C3 must prove
-coherence during acquisition. A normal browsing lease uses revision 0; a
+fail-closed rules. The gate does not purge already queued input; C3 detects sampled mismatches
+but cannot prove continuous or atomic coherence. A normal browsing lease uses
+revision 0; a
 separate main-owned security-authority generation fences sign-out and other
 real authority changes. Ordinary navigation alone does not revoke a sealed
 snapshot.
+
+For M1d author pages, main/native may use fixed internal
+`CallDevToolsProtocolMethod` calls: `Page.createIsolatedWorld` per included
+same-origin frame and `Runtime.evaluate` with `executionContextId`. C3 uses
+two native viewport PNG samples and, for text-bearing requests, two bounded
+visible-text samples. Compare their respective hashes with bounded retry on
+mismatch. The API is not exposed to the renderer and does not permit arbitrary
+scripts or protocol commands. The collector bounds traversal and its success
+result; native `CapturePreview` writes each PNG to a size-limited stream.
+Raw working data and comparison hashes stay transient in main/native memory;
+never expose, retain, log, or send them.
+
+The local DOMSnapshot fixture contained hidden text and form values. A size
+check after receiving its complete CDP JSON cannot bound the initial
+allocation, so C3 does not require that full snapshot. The fixed collector
+bounds its own result, but WebView2's CDP call does not provide a
+host-enforced pre-materialization response limit. The app-owned bounds do not
+bound browser-internal DOM, rendering, encoding, or transport allocations.
+Keep all existing visible-text exclusions, local redaction,
+owner, security and profile boundaries. A local fixture observed the isolated
+world working despite a page override, and a canvas change missed between equal
+samples. Neither observation establishes product acceptance or atomicity.
+
+For M1d profile cleanup, subscribe to the owned environment's
+`BrowserProcessExited` when the environment is created, before creating
+controllers that can start its browser process. Retain the matching owned
+exit event through teardown, even if it arrives earlier. Close the popup and
+browser controllers and, if exit has not already been observed, wait up to
+five seconds for the matching exit. Then verify no browser process
+using that profile is alive and use a short bounded retry for profile deletion.
+Never delete while a browser process is alive or exit is uncertain. Uncertain
+subscription, missing or mismatched exit, or failed deletion returns
+`cleanup-pending`. A local MXC fixture observed matching exit followed by
+cleanup; missing exit returned cleanup-pending. This is not product proof.
+The canonical details and Planned validation are in
+[C2 and C3](../../specs/live-capture-browser.md#m1d-c3-fixed-collector-and-sampled-acquisition).
 
 Validate the manual-read gate and restoration independently from the Return
 correction. The selected path is a proposal, not proof that the native host
