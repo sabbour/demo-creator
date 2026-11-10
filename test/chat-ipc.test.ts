@@ -46,8 +46,8 @@ function createBatchIpcHarness(failSave = false) {
     discardBatchCandidate: (candidateId: unknown) => {
       events.push(["discard", candidateId]);
     },
-    applyBatchCandidate: async (candidateId: unknown, approvalId: unknown) => {
-      events.push(["apply", candidateId, approvalId]);
+    applyBatchCandidate: async (candidateId: unknown) => {
+      events.push(["apply", candidateId]);
       return { kind: "applied" };
     },
     undoBatchChange: async (undoId: unknown) => {
@@ -79,7 +79,7 @@ test("batch chat IPC rejects untrusted callers before service or save operations
     [chatBatchIpcChannels.send, ["Edit the selected editions", ["a", "b"], "model", "revision"]],
     [chatBatchIpcChannels.refresh, ["candidate"]],
     [chatBatchIpcChannels.discard, ["candidate"]],
-    [chatBatchIpcChannels.apply, ["candidate", "approval"]],
+    [chatBatchIpcChannels.apply, ["candidate"]],
     [chatBatchIpcChannels.undo, ["undo"]]
   ]);
 
@@ -116,7 +116,7 @@ test("batch chat IPC forwards all arguments and waits before Apply and Undo", as
   );
   assert.deepEqual(await invoke(chatBatchIpcChannels.refresh, "candidate"), { id: "candidate" });
   await invoke(chatBatchIpcChannels.discard, "candidate");
-  assert.deepEqual(await invoke(chatBatchIpcChannels.apply, "candidate", "approval"), { kind: "applied" });
+  assert.deepEqual(await invoke(chatBatchIpcChannels.apply, "candidate"), { kind: "applied" });
   assert.deepEqual(await invoke(chatBatchIpcChannels.undo, "undo"), { kind: "undone" });
 
   assert.deepEqual(events, [
@@ -125,7 +125,7 @@ test("batch chat IPC forwards all arguments and waits before Apply and Undo", as
     ["refresh", "candidate"],
     ["discard", "candidate"],
     ["save"],
-    ["apply", "candidate", "approval"],
+    ["apply", "candidate"],
     ["save"],
     ["undo", "undo"]
   ]);
@@ -135,7 +135,7 @@ test("batch Apply and Undo stop when the save guard fails", async () => {
   const { handlers, events, trustedEvent } = createBatchIpcHarness(true);
 
   for (const [channel, args] of [
-    [chatBatchIpcChannels.apply, ["candidate", "approval"]],
+    [chatBatchIpcChannels.apply, ["candidate"]],
     [chatBatchIpcChannels.undo, ["undo"]]
   ] as const) {
     const handler = handlers.get(channel);
