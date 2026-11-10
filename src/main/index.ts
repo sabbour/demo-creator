@@ -60,6 +60,8 @@ import { flushAutosaveBeforeClose, registerProjectAutosaveIpc } from "./project-
 import { autosaveIpcChannels } from "../shared/autosave.js";
 import { ProjectLifecycleStore } from "./project-lifecycle-store.js";
 import { ProjectSettingsStore } from "./project-settings-store.js";
+import { AppSettingsStore } from "./app-settings-store.js";
+import { registerAppSettingsIpc } from "./app-settings-ipc.js";
 import {
   createProjectWithLifecycle,
   registerProjectLifecycleIpcHandlers,
@@ -294,6 +296,12 @@ const copilot = new CopilotService(
   app.getPath("userData"),
   electronSmoke ? createElectronSmokeDraftClientFactory() : undefined,
   app.isPackaged ? process.resourcesPath : undefined
+);
+const appSettingsStore = new AppSettingsStore(app.getPath("userData"));
+registerAppSettingsIpc(
+  ipcMain, requireTrustedAppWindow, appSettingsStore,
+  model => copilot.isModelAvailable(model),
+  (model, effort) => copilot.isReasoningEffortAvailable(model, effort)
 );
 const resources = new ResourceService(projectStore, projectSettingsStore, copilot,
   electronSmoke ? undefined : new LinkMetadataService(new SafeLinkFetcher(
@@ -538,6 +546,7 @@ async function beforeGuardedProjectWrite(): Promise<void> {
 }
 
 async function flushForClose(window: BrowserWindow | null): Promise<boolean> {
+  await appSettingsStore.flush();
   return flushAutosaveBeforeClose(autosave, async (reason) => {
     const options: Electron.MessageBoxOptions = {
       type: "warning",

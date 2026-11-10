@@ -1,4 +1,6 @@
 import { resetReviewState } from "../shared/drafts.js";
+import { restoreChatModelSelection } from "./chat-model-selection.js";
+import type { ChatModelPreference } from "../shared/app-settings.js";
 import { visibleBrowserBounds } from "./reference-browser-layout.js";
 import { ReferenceBrowserCleanup } from "./reference-browser-cleanup.js";
 import { ReferenceBrowserDialogs } from "./reference-browser-dialogs.js";
@@ -810,6 +812,12 @@ let copilotUsageRefreshError = "";
 let modelChoices: ModelChoice[] = [];
 let selectedModelId = "";
 let selectedReasoningEffort = "";
+let savedChatModelPreference: ChatModelPreference | null = null;
+let chatModelPreferenceLoadPromise: Promise<void> | undefined;
+let chatModelSelectionExplicit = false;
+let chatModelSelectionRestored = false;
+let chatModelSaveGeneration = 0;
+let chatModelSavePromise: Promise<boolean> | undefined;
 let projectConflict = false;
 let generating = false;
 let saving = false;
@@ -10050,6 +10058,17 @@ async function handleWindowCloseRequest(): Promise<void> {
       await window.demoCreator.resolveWindowClose(false);
       return;
     }
+    while (chatModelSavePromise) {
+      const pending = chatModelSavePromise;
+      const saved = await pending;
+      if (chatModelSavePromise === pending) {
+        chatModelSavePromise = undefined;
+        if (!saved) {
+          await window.demoCreator.resolveWindowClose(false);
+          return;
+        }
+      }
+    }
     await window.demoCreator.resolveWindowClose(true);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -10057,6 +10076,12 @@ async function handleWindowCloseRequest(): Promise<void> {
     await window.demoCreator.resolveWindowClose(false);
   } finally {
     closeRequestActive = false;
+    const pending = chatModelSavePromise;
+    if (pending) {
+      void pending.then(() => {
+        if (!closeRequestActive && chatModelSavePromise === pending) chatModelSavePromise = undefined;
+      });
+    }
   }
 }
 
@@ -10334,16 +10359,29 @@ async function reloadProject(): Promise<void> {
 }
 
 async function checkCopilot(): Promise<void> {
+  await ensureChatModelPreferenceLoaded();
   return updateCopilotStatus(false);
 }
 
 async function retryCopilotCheck(): Promise<void> {
+  await ensureChatModelPreferenceLoaded();
   return updateCopilotStatus(true);
 }
 
+async function ensureChatModelPreferenceLoaded(): Promise<void> {
+  chatModelPreferenceLoadPromise ??= (async () => {
+    try {
+      const result = await window.demoCreator.getChatModelPreference();
+      savedChatModelPreference = result.preference;
+      if (result.storageError) setNotice(result.storageError, true);
+    } catch {
+      setNotice("Demo Creator could not read app-settings.json. Saved settings are not available, and setting changes cannot be saved.", true);
+    }
+  })();
+  await chatModelPreferenceLoadPromise;
+}
+
 async function updateCopilotStatus(explicitRetry: boolean): Promise<void> {
-  const previousModelId = selectedModelId;
-  const previousReasoningEffort = selectedReasoningEffort;
   const requestActive = chatRequestActive || generating || resourceEnriching;
   const showSpinner = !requestActive &&
     (explicitRetry || checkingCopilot || copilotStatusMessage === "Copilot has not been checked.");
@@ -10365,12 +10403,12 @@ async function updateCopilotStatus(explicitRetry: boolean): Promise<void> {
     modelChoices = result.models.filter(model => model.id.toLowerCase() !== "auto");
     copilotAccountIdentity = result.account;
     if (result.ready) {
-      selectedModelId = previousModelId;
-      selectedReasoningEffort = previousReasoningEffort;
-      if (!modelChoices.some((choice) => choice.id === selectedModelId)) {
-        selectedModelId = modelChoices[0]?.id ?? "";
-        selectedReasoningEffort = "";
-      }
+      const selected = restoreChatModelSelection(modelChoices, {
+        modelId: selectedModelId, reasoningEffort: selectedReasoningEffort
+      }, savedChatModelPreference, chatModelSelectionExplicit || chatModelSelectionRestored);
+      selectedModelId = selected.modelId;
+      selectedReasoningEffort = selected.reasoningEffort;
+      chatModelSelectionRestored = true;
     }
     copilotStatusMessage = result.message;
     copilotStatusIsError = !result.ready;
@@ -10812,17 +10850,42 @@ function selectComposerEffort(value: string): void {
   chatEffortSelect.value = value;
   chatEffortSelect.dispatchEvent(new Event("change"));
 }
+async function saveChatModelPreference(): Promise<boolean> {
+  const generation = ++chatModelSaveGeneration;
+  const preference = { modelId: selectedModelId, reasoningEffort: selectedReasoningEffort };
+  try {
+    await window.demoCreator.setChatModelPreference(preference.modelId, preference.reasoningEffort);
+    if (generation === chatModelSaveGeneration) savedChatModelPreference = preference;
+    return true;
+  } catch {
+    if (generation === chatModelSaveGeneration) {
+      setNotice("Your model choice applies now, but Demo Creator could not save it.", true);
+    }
+    return false;
+  }
+}
+function queueChatModelPreferenceSave(): void {
+  const pending = saveChatModelPreference();
+  chatModelSavePromise = pending;
+  void pending.then(() => {
+    if (!closeRequestActive && chatModelSavePromise === pending) chatModelSavePromise = undefined;
+  });
+}
 chatModelSelect.addEventListener("change", () => {
   selectedModelId = chatModelSelect.value;
   selectedReasoningEffort = "";
+  chatModelSelectionExplicit = true;
   renderChatPanel();
+  queueChatModelPreferenceSave();
 });
 chatModeSelect.addEventListener("change", () => {
   renderChatPanel();
 });
 chatEffortSelect.addEventListener("change", () => {
   selectedReasoningEffort = chatEffortSelect.value;
+  chatModelSelectionExplicit = true;
   renderChatPanel();
+  queueChatModelPreferenceSave();
 });
 mustGet<HTMLButtonElement>("#chat-references-action").addEventListener("click", () => {
   chatContextMenu.hidden = true;

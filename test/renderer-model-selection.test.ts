@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
+import { restoreChatModelSelection } from "../src/renderer/chat-model-selection.js";
 
 type TestContext = Record<string, unknown>;
 type TestFunction = (...args: unknown[]) => unknown;
@@ -45,6 +46,7 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
 }
 
 function loadCopilotCheck(source: string, context: TestContext): TestFunction {
+  context.ensureChatModelPreferenceLoaded = loadFunction(source, "ensureChatModelPreferenceLoaded", context);
   context.updateCopilotStatus = loadFunction(source, "updateCopilotStatus", context);
   return loadFunction(source, "checkCopilot", context);
 }
@@ -69,6 +71,12 @@ function makeCheckContext(
     ] satisfies ModelChoice[],
     selectedModelId: "model-2",
     selectedReasoningEffort: "high",
+    savedChatModelPreference: null,
+    chatModelPreferenceLoadPromise: undefined,
+    chatModelSelectionExplicit: false,
+    chatModelSelectionRestored: false,
+    restoreChatModelSelection,
+    setNotice: () => {},
     copilotStatus: {
       textContent: "",
       classList: { remove: () => {}, toggle: () => {} }
@@ -85,10 +93,224 @@ function makeCheckContext(
       }
     },
     updateHeader: () => {},
-    window: { demoCreator: { checkCopilot } }
+    window: { demoCreator: {
+      checkCopilot,
+      getChatModelPreference: async () => ({ preference: null, storageError: null })
+    } }
   };
   return context;
 }
+
+test("startup reads the saved choice before checking and never saves a fallback", async () => {
+  const source = await readRendererSource();
+  const models: ModelChoice[] = [
+    { id: "model-1", name: "First", supportsReasoningEffort: false, supportedReasoningEfforts: [] },
+    { id: "model-2", name: "Second", supportsReasoningEffort: true, supportedReasoningEfforts: ["high"] }
+  ];
+  let release!: () => void;
+  const load = new Promise<void>(resolve => { release = resolve; });
+  let checks = 0;
+  const context = makeCheckContext(async () => {
+    checks++;
+    return { ready: true, message: "Ready.", models };
+  });
+  context.selectedModelId = "";
+  context.selectedReasoningEffort = "";
+  context.window = { demoCreator: {
+    getChatModelPreference: async () => {
+      await load;
+      return { preference: { modelId: "model-2", reasoningEffort: "high" }, storageError: null };
+    },
+    checkCopilot: async () => { checks++; return { ready: true, message: "Ready.", models }; },
+    setChatModelPreference: () => assert.fail("A check must not save a choice.")
+  } };
+  const checking = loadCopilotCheck(source, context)();
+  await Promise.resolve();
+  assert.equal(checks, 0);
+  release();
+  await checking;
+  assert.equal(context.selectedModelId, "model-2");
+  assert.equal(context.selectedReasoningEffort, "high");
+});
+
+test("an unavailable saved model falls back and a later check keeps the current choice", async () => {
+  const source = await readRendererSource();
+  let models: ModelChoice[] = [
+    { id: "model-1", name: "First", supportsReasoningEffort: false, supportedReasoningEfforts: [] }
+  ];
+  const context = makeCheckContext(async () => ({ ready: true, message: "Ready.", models }));
+  context.selectedModelId = "";
+  context.selectedReasoningEffort = "";
+  (context.window as { demoCreator: Record<string, unknown> }).demoCreator.getChatModelPreference =
+    async () => ({ preference: { modelId: "model-2", reasoningEffort: "high" }, storageError: null });
+  const check = loadCopilotCheck(source, context);
+  await check();
+  assert.equal(context.selectedModelId, "model-1");
+  models = [...models, { id: "model-2", name: "Second", supportsReasoningEffort: true, supportedReasoningEfforts: ["high"] }];
+  await check();
+  assert.equal(context.selectedModelId, "model-1");
+});
+
+test("a choice made while a Copilot check is pending takes priority over saved settings", async () => {
+  const source = await readRendererSource();
+  let release!: (result: { ready: boolean; message: string; models: ModelChoice[] }) => void;
+  const context = makeCheckContext(() => new Promise(resolve => { release = resolve; }));
+  (context.window as { demoCreator: Record<string, unknown> }).demoCreator.getChatModelPreference =
+    async () => ({ preference: { modelId: "model-1", reasoningEffort: "" }, storageError: null });
+  const checking = loadCopilotCheck(source, context)();
+  while (!release) await new Promise(resolve => setImmediate(resolve));
+  context.selectedModelId = "model-2";
+  context.selectedReasoningEffort = "high";
+  context.chatModelSelectionExplicit = true;
+  release({ ready: true, message: "Ready.", models: context.modelChoices as ModelChoice[] });
+  await checking;
+  assert.equal(context.selectedModelId, "model-2");
+  assert.equal(context.selectedReasoningEffort, "high");
+});
+
+test("model and effort change handlers save the actual choice and report failures", async () => {
+  const source = await readRendererSource();
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const calls: unknown[][] = [];
+  const notices: unknown[][] = [];
+  const context: TestContext = {
+    selectedModelId: "",
+    selectedReasoningEffort: "high",
+    savedChatModelPreference: null,
+    chatModelSelectionExplicit: false,
+    chatModelSaveGeneration: 0,
+    chatModelSavePromise: undefined,
+    closeRequestActive: false,
+    chatModelSelect: { value: "model-2" },
+    chatEffortSelect: { value: "high" },
+    renderChatPanel: () => {},
+    setNotice: (...args: unknown[]) => notices.push(args),
+    window: { demoCreator: { setChatModelPreference: async (...args: unknown[]) => { calls.push(args); } } }
+  };
+  context.saveChatModelPreference = loadFunction(source, "saveChatModelPreference", context);
+  context.queueChatModelPreferenceSave = loadFunction(source, "queueChatModelPreferenceSave", context);
+  for (const selector of ["chatModelSelect", "chatEffortSelect"]) {
+    const statement = file.statements.find(item =>
+      ts.isExpressionStatement(item) && item.getText().startsWith(`${selector}.addEventListener("change",`));
+    assert.ok(statement, `Missing ${selector} change handler`);
+    const handler = statement.getText().replace(`${selector}.addEventListener("change",`, "globalThis.handler =").replace(/\);\s*$/, ";");
+    runInNewContext(ts.transpileModule(handler, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
+    (context.handler as () => void)();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.deepEqual(calls, [["model-2", ""], ["model-2", "high"]]);
+  assert.equal(context.chatModelSelectionExplicit, true);
+  (context.window as { demoCreator: Record<string, unknown> }).demoCreator.setChatModelPreference =
+    async () => { throw new Error("failed"); };
+  (context.handler as () => void)();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(notices, [["Your model choice applies now, but Demo Creator could not save it.", true]]);
+});
+
+test("window close waits for the latest model save and stays open when that save fails", async () => {
+  const source = await readRendererSource();
+  for (const fail of [false, true]) {
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const decisions: boolean[] = [];
+    const notices: unknown[][] = [];
+    const context: TestContext = {
+      Error, closeRequestActive: false, chatBusy: false, welcomeRequestActive: false,
+      welcomeStopping: false, generating: false, imageMarkupOpen: false, activeSave: null,
+      metadataSaveQueue: Promise.resolve(), isDirty: () => false, autosaveQueue: Promise.resolve(),
+      project: {}, metadataNeedsRetry: false, chatModelSavePromise: undefined,
+      chatModelSaveGeneration: 0, selectedModelId: "model", selectedReasoningEffort: "high",
+      savedChatModelPreference: null, setNotice: (...args: unknown[]) => notices.push(args),
+      window: { demoCreator: {
+        setChatModelPreference: async () => { await gate; if (fail) throw new Error("failed"); },
+        resolveWindowClose: async (allow: boolean) => { decisions.push(allow); }
+      } }
+    };
+    context.saveChatModelPreference = loadFunction(source, "saveChatModelPreference", context);
+    const queue = loadFunction(source, "queueChatModelPreferenceSave", context);
+    const close = loadFunction(source, "handleWindowCloseRequest", context);
+    queue();
+    const closing = close();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(decisions, [], "Close must wait while the settings write is pending.");
+    finish();
+    await closing;
+    assert.deepEqual(decisions, [!fail]);
+    if (fail) assert.deepEqual(notices, [["Your model choice applies now, but Demo Creator could not save it.", true]]);
+  }
+});
+
+test("window close also waits for a newer choice made during an earlier save", async () => {
+  const source = await readRendererSource();
+  const releases: Array<() => void> = [];
+  const decisions: boolean[] = [];
+  const context: TestContext = {
+    Error, closeRequestActive: false, chatBusy: false, welcomeRequestActive: false,
+    welcomeStopping: false, generating: false, imageMarkupOpen: false, activeSave: null,
+    metadataSaveQueue: Promise.resolve(), isDirty: () => false, autosaveQueue: Promise.resolve(),
+    project: {}, metadataNeedsRetry: false, chatModelSavePromise: undefined,
+    chatModelSaveGeneration: 0, selectedModelId: "model", selectedReasoningEffort: "",
+    savedChatModelPreference: null, setNotice: () => {},
+    window: { demoCreator: {
+      setChatModelPreference: () => new Promise<void>(resolve => releases.push(resolve)),
+      resolveWindowClose: async (allow: boolean) => { decisions.push(allow); }
+    } }
+  };
+  context.saveChatModelPreference = loadFunction(source, "saveChatModelPreference", context);
+  const queue = loadFunction(source, "queueChatModelPreferenceSave", context);
+  const close = loadFunction(source, "handleWindowCloseRequest", context);
+  queue();
+  const closing = close();
+  await new Promise(resolve => setImmediate(resolve));
+  context.selectedReasoningEffort = "high";
+  queue();
+  releases[0]!();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(decisions, []);
+  releases[1]!();
+  await closing;
+  assert.deepEqual(decisions, [true]);
+  assert.equal((context.savedChatModelPreference as { reasoningEffort: string }).reasoningEffort, "high");
+});
+
+test("window close keeps the latest model save result while metadata is pending", async () => {
+  const source = await readRendererSource();
+  for (const results of [[false], [false, true], [true, false]]) {
+    let releaseMetadata!: () => void;
+    const metadataSaveQueue = new Promise<void>(resolve => { releaseMetadata = resolve; });
+    const releases: Array<() => void> = [];
+    const decisions: boolean[] = [];
+    let saveIndex = 0;
+    const context: TestContext = {
+      Error, closeRequestActive: false, chatBusy: false, welcomeRequestActive: false,
+      welcomeStopping: false, generating: false, imageMarkupOpen: false, activeSave: null,
+      metadataSaveQueue, isDirty: () => false, autosaveQueue: Promise.resolve(),
+      project: {}, metadataNeedsRetry: false, chatModelSavePromise: undefined,
+      chatModelSaveGeneration: 0, selectedModelId: "model", selectedReasoningEffort: "",
+      savedChatModelPreference: null, setNotice: () => {},
+      window: { demoCreator: {
+        setChatModelPreference: () => {
+          const succeeds = results[saveIndex++];
+          return new Promise<void>((resolve, reject) => releases.push(() =>
+            succeeds ? resolve() : reject(new Error("failed"))));
+        },
+        resolveWindowClose: async (allow: boolean) => { decisions.push(allow); }
+      } }
+    };
+    context.saveChatModelPreference = loadFunction(source, "saveChatModelPreference", context);
+    const queue = loadFunction(source, "queueChatModelPreferenceSave", context);
+    const close = loadFunction(source, "handleWindowCloseRequest", context);
+    queue();
+    const closing = close();
+    if (results.length > 1) queue();
+    for (const release of releases) release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(decisions, [], "Close must wait for metadata.");
+    releaseMetadata();
+    await closing;
+    assert.deepEqual(decisions, [results[results.length - 1]], `Save outcomes: ${results}`);
+  }
+});
 
 function makeSendContext(modelId: string, effort: string, calls: unknown[][]): TestContext {
   const edition = { id: "edition-1", name: "Launch" };

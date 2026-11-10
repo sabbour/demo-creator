@@ -17,6 +17,7 @@ import type { ResourceBatch, ResourceEnrichment, ResourceTransfer } from "./reso
 import type { AutomaticVideoToolsChoice, VideoToolsDiscovery, VideoToolsStatus } from "./video-tools.js";
 import type { PermissionGrant } from "./permissions.js";
 import type { SandboxStatus } from "./sandbox-status.js";
+import type { ChatModelPreferenceResult } from "./app-settings.js";
 import type { ChatStreamEvent } from "./chat-stream.js";
 import type {
   SdkCanvasNavigationHandler,
@@ -241,6 +242,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   previewReference(referenceId: string): Promise<{ mimeType: string; dataUrl: string }>;
   openReference(referenceId: string): Promise<void>;
   checkCopilot(): Promise<CopilotStatus>;
+  getChatModelPreference(): Promise<ChatModelPreferenceResult>;
+  setChatModelPreference(modelId: string, reasoningEffort: string): Promise<void>;
   retryCopilotCheck(): Promise<CopilotStatus>;
   getCopilotUsage(refresh: boolean): Promise<CopilotUsageSnapshot>;
   generateDraft(modelId: string): Promise<Story>;

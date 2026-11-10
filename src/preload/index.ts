@@ -11,6 +11,7 @@ import { videoToolsChannels } from "../shared/video-tools.js";
 import { permissionChannels } from "../shared/permissions-ipc.js";
 import { sandboxStatusChannels, type SandboxStatus } from "../shared/sandbox-status.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
+import { appSettingsChannels, chatModelPreferenceResultSchema } from "../shared/app-settings.js";
 import { chatStreamChannel, type ChatStreamEvent } from "../shared/chat-stream.js";
 import { resourcePreviewChannels } from "../shared/reference-preview.js";
 import { createReferenceBrowserApi } from "./reference-browser.js";
@@ -35,6 +36,11 @@ async function invokeCopilot(channel: string, ...args: unknown[]) {
 }
 
 const api: DesktopApi = {
+  getChatModelPreference: async () => chatModelPreferenceResultSchema.parse(
+    await ipcRenderer.invoke(appSettingsChannels.getChatModel)
+  ),
+  setChatModelPreference: (modelId, reasoningEffort) =>
+    ipcRenderer.invoke(appSettingsChannels.setChatModel, modelId, reasoningEffort),
   packWorkspace: {
     create: (brief) => ipcRenderer.invoke("pack-workspace:create", brief),
     list: () => ipcRenderer.invoke("pack-workspace:list"),
