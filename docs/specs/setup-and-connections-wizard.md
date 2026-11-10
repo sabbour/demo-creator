@@ -224,7 +224,8 @@ pair-wide or native boundary. No new test pass is claimed here.
   then Ready, Not found, Incomplete discovery, a candidate choice, or a
   specific failed check. Opening Settings is not this choice.
 
-  Proposed local `video-tools.json` schema version 2 adds an explicit `mode`
+  Video-tool schema version 2 in the `videoTools` section of
+  `app-settings.json` has an explicit `mode`
   (`manual` or `automatic`) and `discoveredPath` to the existing
   `configuredPath` and `files` fields. A pin consists of the canonical actual
   `configuredPath` to FFmpeg, its regular adjacent FFprobe, and both files'
@@ -232,13 +233,17 @@ pair-wide or native boundary. No new test pass is claimed here.
   records the discovery entry, including an alias when used; it is never
   execution authority. In manual mode it equals `configuredPath`.
 
-  - Read valid schema version 1 as manual mode with its existing path and
-    exact pair identities unchanged. Do not rewrite it on load, search or
-    recheck. Write version 2 only on an explicit successful save or mode
-    change; do not reapprove changed bytes during migration.
+  - Import a valid legacy `video-tools.json` once when app settings upgrade.
+    Keep the legacy file unchanged. Read video-tool schema version 1 as manual
+    mode with its path and pair identities unchanged. Write video-tool schema
+    version 2 only on an explicit successful save or mode change; do not
+    reapprove changed bytes during migration.
   - No settings, or **Clear selection**, means unconfigured, not automatic.
-    Invalid or unsupported settings fail closed without discovery execution,
-    migration or silent reset. Version 2 requires a valid explicit mode.
+    Invalid or unsupported settings fail closed without discovery execution
+    or silent reset. The app records an invalid marker for malformed legacy
+    settings and leaves the legacy file unchanged. A newer legacy format or
+    read error blocks the upgrade so that the app can retry later. Version 2
+    requires a valid explicit mode.
     Recover invalid settings with explicit Clear or manual Save; automatic
     actions and recheck must not treat invalid settings as absent.
   - With no prior selection, **Use automatic detection** saves automatic

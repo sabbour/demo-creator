@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
 import { restoreChatModelSelection } from "../src/renderer/chat-model-selection.js";
+import { AppSettingsStore } from "../src/main/app-settings-store.js";
+import { makeTestDirectory } from "./helpers.js";
 
 type TestContext = Record<string, unknown>;
 type TestFunction = (...args: unknown[]) => unknown;
@@ -131,6 +135,122 @@ test("startup reads the saved choice before checking and never saves a fallback"
   await checking;
   assert.equal(context.selectedModelId, "model-2");
   assert.equal(context.selectedReasoningEffort, "high");
+});
+
+test("startup displays a nonfatal migration warning without hiding the saved model", async () => {
+  const source = await readRendererSource();
+  const notices: unknown[][] = [];
+  const context = makeCheckContext(async () => ({
+    ready: true, message: "Ready.",
+    models: [{ id: "model-2", name: "Second", supportsReasoningEffort: true, supportedReasoningEfforts: ["high"] }]
+  }));
+  context.selectedModelId = "";
+  context.selectedReasoningEffort = "";
+  context.setNotice = (...args: unknown[]) => notices.push(args);
+  (context.window as { demoCreator: Record<string, unknown> }).demoCreator.getChatModelPreference =
+    async () => ({
+      preference: { modelId: "model-2", reasoningEffort: "high" },
+      storageError: null,
+      migrationWarning: "Imported settings are not yet saved."
+    });
+  await loadCopilotCheck(source, context)();
+  assert.equal(context.selectedModelId, "model-2");
+  assert.deepEqual(notices, [["Imported settings are not yet saved."]]);
+});
+
+for (const failure of ["storage-error", "rejection"] as const) {
+  for (const explicit of [false, true]) {
+    test(`Copilot retry restores a saved choice after ${failure} unless the user chose one (${explicit})`, async () => {
+      const source = await readRendererSource();
+      const models: ModelChoice[] = [
+        { id: "model-1", name: "First", supportsReasoningEffort: false, supportedReasoningEfforts: [] },
+        { id: "model-2", name: "Second", supportsReasoningEffort: true, supportedReasoningEfforts: ["high"] }
+      ];
+      const context = makeCheckContext(async () => ({ ready: true, message: "Ready.", models }));
+      context.selectedModelId = "";
+      context.selectedReasoningEffort = "";
+      let reads = 0;
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const notices: unknown[][] = [];
+      context.setNotice = (...args: unknown[]) => notices.push(args);
+      context.window = { demoCreator: {
+        getChatModelPreference: async () => {
+          reads++;
+          if (reads === 1) {
+            if (failure === "rejection") throw new Error("Read failed");
+            return { preference: null, storageError: "Read failed" };
+          }
+          await gate;
+          return { preference: { modelId: "model-2", reasoningEffort: "high" }, storageError: null };
+        },
+        checkCopilot: async () => ({ ready: true, message: "Ready.", models }),
+        retryCopilotCheck: async () => ({ ready: true, message: "Ready.", models }),
+        setChatModelPreference: () => assert.fail("A check must not save a fallback.")
+      } };
+      await loadCopilotCheck(source, context)();
+      assert.equal(context.selectedModelId, "model-1");
+      assert.equal(context.chatModelSelectionRestored, false);
+      assert.equal(notices.length, 1);
+      const retry = loadFunction(source, "retryCopilotCheck", context)();
+      await Promise.resolve();
+      assert.equal(reads, 2);
+      if (explicit) {
+        context.selectedModelId = "model-1";
+        context.selectedReasoningEffort = "";
+        context.chatModelSelectionExplicit = true;
+      }
+      release();
+      await retry;
+      assert.equal(context.selectedModelId, explicit ? "model-1" : "model-2");
+      assert.equal(context.selectedReasoningEffort, explicit ? "" : "high");
+      assert.equal(context.chatModelSelectionRestored, true);
+    });
+  }
+}
+
+test("Copilot retry reads the saved model after a transient app-settings I/O failure", async t => {
+  const directory = await makeTestDirectory();
+  const originalReadFile = fs.promises.readFile;
+  try {
+    const user = path.join(directory.path, "user");
+    const settingsPath = path.join(user, "app-settings.json");
+    const original = JSON.stringify({ schemaVersion: 2, copilot: { modelId: "model-2", reasoningEffort: "high" } });
+    await mkdir(user, { recursive: true });
+    await writeFile(settingsPath, original);
+    let fail = true;
+    t.mock.method(fs.promises, "readFile", (async (...args: Parameters<typeof originalReadFile>) => {
+      if (fail && args[0] === settingsPath) throw Object.assign(new Error("Read failed"), { code: "EIO" });
+      return originalReadFile(...args);
+    }) as typeof originalReadFile);
+    syncBuiltinESMExports();
+    const settings = new AppSettingsStore(user);
+    const models: ModelChoice[] = [
+      { id: "model-1", name: "First", supportsReasoningEffort: false, supportedReasoningEfforts: [] },
+      { id: "model-2", name: "Second", supportsReasoningEffort: true, supportedReasoningEfforts: ["high"] }
+    ];
+    const check = async () => ({ ready: true, message: "Ready.", models });
+    const context = makeCheckContext(check);
+    context.selectedModelId = "";
+    context.selectedReasoningEffort = "";
+    context.window = { demoCreator: {
+      getChatModelPreference: () => settings.getChatModelPreference(),
+      checkCopilot: check, retryCopilotCheck: check,
+      setChatModelPreference: () => assert.fail("A check must not save a fallback.")
+    } };
+    const source = await readRendererSource();
+    await loadCopilotCheck(source, context)();
+    assert.equal(context.selectedModelId, "model-1");
+    fail = false;
+    await loadFunction(source, "retryCopilotCheck", context)();
+    assert.equal(context.selectedModelId, "model-2");
+    assert.equal(context.selectedReasoningEffort, "high");
+    assert.equal(await readFile(settingsPath, "utf8"), original);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await directory.cleanup();
+  }
 });
 
 test("an unavailable saved model falls back and a later check keeps the current choice", async () => {

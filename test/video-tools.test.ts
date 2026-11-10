@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -110,7 +112,7 @@ test("a failed automatic save retains the manual pin and a successful recheck re
   const pathHelper = makeVideoToolPathHelper({ localAppDataPath, packageBuilds });
   const store = new VideoToolsStore(f.profile, f.runner, pathHelper);
   const originalPath = process.env.PATH;
-  const settingsPath = path.join(f.profile, "video-tools.json");
+  const settingsPath = path.join(f.profile, "app-settings.json");
   const backupPath = path.join(f.profile, "saved-manual.json");
   try {
     process.env.PATH = "";
@@ -158,12 +160,16 @@ test("schema 1 settings are read without a write until the user checks them", as
       schemaVersion: 1, configuredPath: selected.configuredPath, files: selected.files
     }, null, 4) + "\n";
     const settingsPath = path.join(f.profile, "video-tools.json");
+    await rm(path.join(f.profile, "app-settings.json"));
     await writeFile(settingsPath, raw);
     f.calls.length = 0;
     const reopened = new VideoToolsStore(f.profile, f.runner, f.pathHelper);
     assert.equal((await reopened.status()).state, "needs-check");
     assert.equal(f.calls.length, 0);
     assert.equal(await readFile(settingsPath, "utf8"), raw);
+    const migrated = JSON.parse(await readFile(path.join(f.profile, "app-settings.json"), "utf8"));
+    assert.equal(migrated.videoTools.schemaVersion, 1);
+    assert.equal(migrated.videoTools.configuredPath, selected.configuredPath);
     assert.equal((await reopened.recheck()).state, "ready");
     assert.equal(f.calls.length, 2);
     assert.equal(await readFile(settingsPath, "utf8"), raw);
@@ -187,12 +193,48 @@ test("explicit selection verifies both versions and exact hashes, persists acros
     assert.match(ready.manifest.provenance, /not distributed/);
     await ready.guard.close();
     assert.deepEqual((await inspectVideoTools(ready.directory, true, () => {}, ready.manifest)).files, selected.files);
-    const stored = JSON.parse(await readFile(path.join(f.profile, "video-tools.json"), "utf8"));
-    assert.equal(stored.files[0].sha256, expectedHash);
-    assert.deepEqual((await readdir(f.profile)), ["video-tools.json"]);
+    const stored = JSON.parse(await readFile(path.join(f.profile, "app-settings.json"), "utf8"));
+    assert.equal(stored.videoTools.files[0].sha256, expectedHash);
+    assert.deepEqual((await readdir(f.profile)), ["app-settings.json"]);
     assert.equal((await reopened.select("")).state, "not-set-up");
     assert.equal((await new VideoToolsStore(f.profile, f.runner).status()).state, "not-set-up");
   } finally { await f.directory.cleanup(); }
+});
+
+test("Check again retries a failed settings read and verifies the saved decoder pair", async t => {
+  const f = await fixture();
+  const originalReadFile = fs.promises.readFile;
+  try {
+    const selected = await f.store.select(path.join(f.tools, "ffmpeg.exe"));
+    const settingsPath = path.join(f.profile, "app-settings.json");
+    const original = await readFile(settingsPath, "utf8");
+    f.calls.length = 0;
+    let fail = true;
+    t.mock.method(fs.promises, "readFile", (async (...args: Parameters<typeof originalReadFile>) => {
+      if (fail && args[0] === settingsPath) throw Object.assign(new Error("Read failed"), { code: "EIO" });
+      return originalReadFile(...args);
+    }) as typeof originalReadFile);
+    syncBuiltinESMExports();
+    const reopened = new VideoToolsStore(f.profile, f.runner, f.pathHelper);
+    assert.equal((await reopened.status()).state, "failed");
+    assert.equal((await reopened.recheck()).state, "failed");
+    assert.deepEqual(f.calls, []);
+    fail = false;
+    const recovered = await reopened.recheck();
+    assert.equal(recovered.state, "ready");
+    assert.equal(recovered.mode, "manual");
+    assert.equal(recovered.configuredPath, selected.configuredPath);
+    assert.deepEqual(recovered.files, selected.files);
+    assert.deepEqual(f.calls, [path.join(f.tools, "ffmpeg.exe"), path.join(f.tools, "ffprobe.exe")]);
+    assert.equal((await reopened.status()).state, "ready");
+    assert.equal(await readFile(settingsPath, "utf8"), original);
+    const ready = await reopened.requireReady();
+    await ready.guard.close();
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await f.directory.cleanup();
+  }
 });
 
 test("replacement is blocked before execution; author must explicitly verify the new bytes", async () => {

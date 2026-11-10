@@ -12,7 +12,8 @@ export const chatModelPreferenceSchema = z.object({
 
 export const chatModelPreferenceResultSchema = z.object({
   preference: chatModelPreferenceSchema.nullable(),
-  storageError: z.string().nullable()
+  storageError: z.string().nullable(),
+  migrationWarning: z.string().nullable()
 }).strict();
 
 export type ChatModelPreference = z.infer<typeof chatModelPreferenceSchema>;

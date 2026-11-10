@@ -264,7 +264,8 @@ let recentProjects = new RecentProjectsStore(
       }
     : undefined
 );
-const projectSettingsStore = new ProjectSettingsStore(app.getPath("userData"));
+const appSettingsStore = new AppSettingsStore(app.getPath("userData"));
+const projectSettingsStore = new ProjectSettingsStore(app.getPath("userData"), {}, appSettingsStore);
 const protectedProjectPaths = electronSmoke
   ? [path.join(app.getPath("userData"), "protected-smoke-path")]
   : [
@@ -297,7 +298,6 @@ const copilot = new CopilotService(
   electronSmoke ? createElectronSmokeDraftClientFactory() : undefined,
   app.isPackaged ? process.resourcesPath : undefined
 );
-const appSettingsStore = new AppSettingsStore(app.getPath("userData"));
 registerAppSettingsIpc(
   ipcMain, requireTrustedAppWindow, appSettingsStore,
   model => copilot.isModelAvailable(model),
@@ -308,7 +308,7 @@ const resources = new ResourceService(projectStore, projectSettingsStore, copilo
     undefined, undefined, (origin, signal, facts) =>
       authorizePermission({ capability: "network.fetch", target: origin, facts }, signal),
     (origin, outcome) => permissions.recordOutcome("network.fetch", origin, outcome))));
-const videoTools = new VideoToolsStore(app.getPath("userData"));
+const videoTools = new VideoToolsStore(app.getPath("userData"), undefined, undefined, appSettingsStore);
 const annotations = new ImageAnnotationService(projectStore);
 registerResourcePreviewIpc(
   (channel, handler) => ipcMain.handle(channel, handler),

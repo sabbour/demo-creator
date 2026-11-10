@@ -1,16 +1,42 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { chatModelPreferenceSchema, type ChatModelPreference } from "../shared/app-settings.js";
+import { parseProjectSettings } from "./project-settings-format.js";
+import { isSavedTools } from "./video-tools-settings-format.js";
 
 export const appSettingsReadErrorMessage =
   "Demo Creator could not read app-settings.json. Saved settings are not available, and setting changes cannot be saved.";
+export const appSettingsMigrationWarningMessage =
+  "Demo Creator imported settings but could not save the upgrade. The imported settings are available for this session only.";
 const maxBytes = 1_048_576;
+const invalidLegacy = Object.freeze({ invalidLegacyFile: true });
+const identityPattern = /^[a-f0-9]{64}$/;
+
+interface DocumentV2 {
+  schemaVersion: 2;
+  copilot?: unknown;
+  videoTools?: unknown;
+  projects?: Record<string, unknown>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isInvalidLegacy(value: unknown): boolean {
+  return isRecord(value) && Object.keys(value).length === 1 && value.invalidLegacyFile === true;
+}
+
+function code(error: unknown): string | undefined {
+  return isRecord(error) && typeof error.code === "string" ? error.code : undefined;
+}
 
 export class AppSettingsStore {
   private readonly file: string;
-  private preference: unknown;
+  private document: DocumentV2 = { schemaVersion: 2 };
   private failed = false;
+  private migrationWarning: string | null = null;
   private loading: Promise<void> | undefined;
   private queue: Promise<void> = Promise.resolve();
 
@@ -20,73 +46,215 @@ export class AppSettingsStore {
 
   private async load(): Promise<void> {
     try {
-      const info = await lstat(this.file);
-      if (!info.isFile() || info.isSymbolicLink() || info.size > maxBytes) throw new Error();
-      const bytes = await readFile(this.file);
-      if (bytes.length > maxBytes) throw new Error();
-      const value: unknown = JSON.parse(bytes.toString("utf8"));
-      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
-      const document = value as Record<string, unknown>;
-      if (document.schemaVersion !== 1 ||
-          Object.keys(document).some(key => key !== "schemaVersion" && key !== "copilot") ||
-          (document.copilot !== undefined &&
-            (!document.copilot || typeof document.copilot !== "object" || Array.isArray(document.copilot)))) {
-        throw new Error();
+      let document: DocumentV2 = { schemaVersion: 2 };
+      let upgrade = false;
+      try {
+        const info = await lstat(this.file);
+        if (!info.isFile() || info.isSymbolicLink() || info.size > maxBytes) throw new Error();
+        const bytes = await readFile(this.file);
+        if (bytes.length > maxBytes) throw new Error();
+        const raw: unknown = JSON.parse(bytes.toString("utf8"));
+        if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) throw new Error();
+        const allowed = raw.schemaVersion === 1
+          ? ["schemaVersion", "copilot"] : ["schemaVersion", "copilot", "videoTools", "projects"];
+        if (Object.keys(raw).some(key => !allowed.includes(key)) ||
+            (raw.copilot !== undefined && !isRecord(raw.copilot)) ||
+            (raw.videoTools !== undefined && !isRecord(raw.videoTools)) ||
+            (raw.projects !== undefined && (!isRecord(raw.projects) ||
+              (!isInvalidLegacy(raw.projects) && Object.entries(raw.projects).some(
+                ([identity, entry]) => !identityPattern.test(identity) || !isRecord(entry)))))) {
+          throw new Error();
+        }
+        document = {
+          schemaVersion: 2,
+          ...(raw.copilot === undefined ? {} : { copilot: raw.copilot }),
+          ...(raw.videoTools === undefined ? {} : { videoTools: raw.videoTools }),
+          ...(isRecord(raw.projects) ? { projects: raw.projects } : {})
+        };
+        if (raw.schemaVersion === 2) {
+          this.document = document;
+          this.failed = false;
+          return;
+        }
+        upgrade = true;
+      } catch (error) {
+        if (code(error) !== "ENOENT") throw error;
       }
-      this.preference = document.copilot;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") this.failed = true;
+
+      let video: unknown;
+      let projects: Record<string, unknown> | undefined;
+      video = await this.readLegacyVideoTools();
+      projects = await this.readLegacyProjects();
+      if (video !== undefined) document.videoTools = video;
+      if (projects !== undefined) document.projects = projects;
+      this.document = document;
+      if (upgrade || video !== undefined || projects !== undefined) {
+        try {
+          await this.writeDocument(document);
+        } catch {
+          this.migrationWarning = appSettingsMigrationWarningMessage;
+        }
+      }
+      this.failed = false;
+    } catch {
+      this.failed = true;
     }
   }
 
+  private async readLegacyVideoTools(): Promise<unknown> {
+    const file = path.join(path.dirname(this.file), "video-tools.json");
+    let info: Awaited<ReturnType<typeof lstat>>;
+    try {
+      info = await lstat(file);
+    } catch (error) {
+      if (code(error) === "ENOENT") return undefined;
+      throw error;
+    }
+    if (!info.isFile() || info.isSymbolicLink()) return invalidLegacy;
+    if (info.size > 16_384) throw new Error();
+    const bytes = await readFile(file);
+    if (bytes.length > 16_384) throw new Error();
+    let value: unknown;
+    try { value = JSON.parse(bytes.toString("utf8")); } catch { return invalidLegacy; }
+    if (isRecord(value) && typeof value.schemaVersion === "number" && value.schemaVersion > 2) throw new Error();
+    return isSavedTools(value) ? value : invalidLegacy;
+  }
+
+  private async readLegacyProjects(): Promise<Record<string, unknown> | undefined> {
+    const directory = path.join(path.dirname(this.file), "project-settings");
+    let info: Awaited<ReturnType<typeof lstat>>;
+    try {
+      info = await lstat(directory);
+    } catch (error) {
+      if (code(error) === "ENOENT") return undefined;
+      throw error;
+    }
+    if (!info.isDirectory() || info.isSymbolicLink()) return invalidLegacy;
+    const names = await readdir(directory);
+    const projects: Record<string, unknown> = {};
+    for (const name of names) {
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      const file = path.join(directory, name);
+      const item = await lstat(file);
+      if (!item.isFile() || item.isSymbolicLink()) {
+        projects[name.slice(0, -5)] = invalidLegacy;
+        continue;
+      }
+      const bytes = await readFile(file, "utf8");
+      let value: unknown;
+      try { value = JSON.parse(bytes); } catch {
+        projects[name.slice(0, -5)] = invalidLegacy;
+        continue;
+      }
+      if (isRecord(value) && typeof value.schemaVersion === "number" && value.schemaVersion > 1) throw new Error();
+      try { projects[name.slice(0, -5)] = parseProjectSettings(value); } catch {
+        projects[name.slice(0, -5)] = invalidLegacy;
+      }
+    }
+    return Object.keys(projects).length ? projects : undefined;
+  }
+
+  private async loadIfNeeded(): Promise<void> {
+    const loading = this.loading ??= this.load();
+    await loading;
+    if (this.failed && this.loading === loading) this.loading = undefined;
+  }
+
+  private async ensureLoaded(): Promise<void> {
+    await this.loadIfNeeded();
+    if (this.failed) throw new Error(appSettingsReadErrorMessage);
+  }
+
   async getChatModelPreference() {
-    await (this.loading ??= this.load());
-    const parsed = chatModelPreferenceSchema.safeParse(this.preference);
+    await this.loadIfNeeded();
+    const parsed = chatModelPreferenceSchema.safeParse(this.document.copilot);
     return {
       preference: parsed.success ? parsed.data : null,
-      storageError: this.failed ? appSettingsReadErrorMessage : null
+      storageError: this.failed ? appSettingsReadErrorMessage : null,
+      migrationWarning: this.migrationWarning
     };
   }
 
   async setChatModelPreference(preference: ChatModelPreference): Promise<void> {
     const validated = chatModelPreferenceSchema.parse(preference);
+    return this.update(document => { document.copilot = validated; });
+  }
+
+  async getVideoTools(): Promise<unknown> {
+    await this.ensureLoaded();
+    return structuredClone(this.document.videoTools);
+  }
+
+  setVideoTools(value: unknown): Promise<void> {
+    return this.update(document => {
+      if (value === undefined) delete document.videoTools;
+      else if (isRecord(value)) document.videoTools = structuredClone(value);
+      else throw new Error("Decoder settings are invalid.");
+    });
+  }
+
+  async getProjectSetting(identity: string): Promise<unknown> {
+    if (!identityPattern.test(identity)) throw new Error("Project settings have an invalid identity.");
+    await this.ensureLoaded();
+    const projects = this.document.projects;
+    if (isInvalidLegacy(projects)) return invalidLegacy;
+    return structuredClone(projects?.[identity]);
+  }
+
+  setProjectSetting(identity: string, value: unknown): Promise<void> {
+    if (!identityPattern.test(identity)) throw new Error("Project settings have an invalid identity.");
+    const validated = parseProjectSettings(value);
+    return this.update(document => {
+      if (isInvalidLegacy(document.projects)) throw new Error("Project settings could not be saved.");
+      document.projects = { ...document.projects, [identity]: validated };
+    });
+  }
+
+  private update(change: (document: DocumentV2) => void): Promise<void> {
     const write = this.queue.then(async () => {
-      await (this.loading ??= this.load());
-      if (this.failed) throw new Error(appSettingsReadErrorMessage);
-      const bytes = Buffer.from(`${JSON.stringify({ schemaVersion: 1, copilot: validated }, null, 2)}\n`);
-      if (bytes.length > maxBytes) throw new Error("App settings exceed the size limit.");
-      await mkdir(path.dirname(this.file), { recursive: true });
-      const temporary = `${this.file}.${randomUUID()}.tmp`;
-      let handle: Awaited<ReturnType<typeof open>> | undefined;
-      let created = false;
-      try {
-        handle = await open(temporary, "wx", 0o600);
-        created = true;
-        await handle.writeFile(bytes);
-        await handle.sync();
-        await handle.close();
-        handle = undefined;
-        if (!(await readFile(temporary)).equals(bytes)) throw new Error("App settings verification failed.");
-        for (let attempt = 0; ; attempt++) {
-          try {
-            await this.renameFile(temporary, this.file);
-            break;
-          } catch (error) {
-            if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM" || attempt === 4) throw error;
-            await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
-          }
-        }
-        this.preference = validated;
-      } finally {
-        await handle?.close().catch(() => undefined);
-        if (created) await rm(temporary, { force: true }).catch(() => undefined);
-      }
+      await this.ensureLoaded();
+      const next = structuredClone(this.document);
+      change(next);
+      await this.writeDocument(next);
+      this.document = next;
+      this.migrationWarning = null;
     });
     this.queue = write.catch(() => undefined);
-    await write;
+    return write;
+  }
+
+  private async writeDocument(document: DocumentV2): Promise<void> {
+    const bytes = Buffer.from(`${JSON.stringify(document, null, 2)}\n`);
+    if (bytes.length > maxBytes) throw new Error("App settings exceed the size limit.");
+    await mkdir(path.dirname(this.file), { recursive: true });
+    const temporary = `${this.file}.${randomUUID()}.tmp`;
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    let created = false;
+    try {
+      handle = await open(temporary, "wx", 0o600);
+      created = true;
+      await handle.writeFile(bytes);
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
+      if (!(await readFile(temporary)).equals(bytes)) throw new Error("App settings verification failed.");
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await this.renameFile(temporary, this.file);
+          break;
+        } catch (error) {
+          if (process.platform !== "win32" || code(error) !== "EPERM" || attempt === 4) throw error;
+          await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
+        }
+      }
+    } finally {
+      await handle?.close().catch(() => undefined);
+      if (created) await rm(temporary, { force: true }).catch(() => undefined);
+    }
   }
 
   async flush(): Promise<void> {
     await this.queue;
+    await this.loading;
   }
 }

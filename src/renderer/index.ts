@@ -825,7 +825,7 @@ let modelChoices: ModelChoice[] = [];
 let selectedModelId = "";
 let selectedReasoningEffort = "";
 let savedChatModelPreference: ChatModelPreference | null = null;
-let chatModelPreferenceLoadPromise: Promise<void> | undefined;
+let chatModelPreferenceLoadPromise: Promise<boolean> | undefined;
 let chatModelSelectionExplicit = false;
 let chatModelSelectionRestored = false;
 let chatModelSaveGeneration = 0;
@@ -10289,29 +10289,37 @@ async function reloadProject(): Promise<void> {
 }
 
 async function checkCopilot(): Promise<void> {
-  await ensureChatModelPreferenceLoaded();
-  return updateCopilotStatus(false);
+  const preferenceLoaded = await ensureChatModelPreferenceLoaded();
+  return updateCopilotStatus(false, preferenceLoaded);
 }
 
 async function retryCopilotCheck(): Promise<void> {
-  await ensureChatModelPreferenceLoaded();
-  return updateCopilotStatus(true);
+  const preferenceLoaded = await ensureChatModelPreferenceLoaded();
+  return updateCopilotStatus(true, preferenceLoaded);
 }
 
-async function ensureChatModelPreferenceLoaded(): Promise<void> {
-  chatModelPreferenceLoadPromise ??= (async () => {
+async function ensureChatModelPreferenceLoaded(): Promise<boolean> {
+  const loading = chatModelPreferenceLoadPromise ??= (async () => {
     try {
       const result = await window.demoCreator.getChatModelPreference();
+      if (result.storageError) {
+        setNotice(result.storageError, true);
+        return false;
+      }
       savedChatModelPreference = result.preference;
-      if (result.storageError) setNotice(result.storageError, true);
+      if (result.migrationWarning) setNotice(result.migrationWarning);
+      return true;
     } catch {
       setNotice("Demo Creator could not read app-settings.json. Saved settings are not available, and setting changes cannot be saved.", true);
+      return false;
     }
   })();
-  await chatModelPreferenceLoadPromise;
+  const loaded = await loading;
+  if (!loaded && chatModelPreferenceLoadPromise === loading) chatModelPreferenceLoadPromise = undefined;
+  return loaded;
 }
 
-async function updateCopilotStatus(explicitRetry: boolean): Promise<void> {
+async function updateCopilotStatus(explicitRetry: boolean, preferenceLoaded: boolean): Promise<void> {
   const requestActive = chatRequestActive || generating || resourceEnriching;
   const showSpinner = !requestActive &&
     (explicitRetry || checkingCopilot || copilotStatusMessage === "Copilot has not been checked.");
@@ -10338,7 +10346,7 @@ async function updateCopilotStatus(explicitRetry: boolean): Promise<void> {
       }, savedChatModelPreference, chatModelSelectionExplicit || chatModelSelectionRestored);
       selectedModelId = selected.modelId;
       selectedReasoningEffort = selected.reasoningEffort;
-      chatModelSelectionRestored = true;
+      chatModelSelectionRestored ||= preferenceLoaded;
     }
     copilotStatusMessage = result.message;
     copilotStatusIsError = !result.ready;

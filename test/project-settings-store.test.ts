@@ -63,7 +63,7 @@ test("failed OFF writes stay pending and suspend automatic enrichment until retr
       error: null
     });
     assert.equal((await new ProjectSettingsStore(userData).load(projectFile)).autoEnrichResources, false);
-    assert.deepEqual((await readdir(path.join(userData, "project-settings"))).filter((name) => name.endsWith(".tmp")), []);
+    assert.deepEqual((await readdir(userData)).filter((name) => name.endsWith(".tmp")), []);
   } finally {
     await testDirectory.cleanup();
   }

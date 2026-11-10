@@ -1,15 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
-import type { FileHandle } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { rename } from "node:fs/promises";
 import path from "node:path";
 import type { ProjectSettingsState } from "../shared/project-ipc.js";
+import { AppSettingsStore, appSettingsReadErrorMessage } from "./app-settings-store.js";
+import { parseProjectSettings, type ProjectSettingsDocument } from "./project-settings-format.js";
 
 export type { ProjectSettingsState } from "../shared/project-ipc.js";
-
-interface ProjectSettingsDocument {
-  schemaVersion: 1;
-  autoEnrichResources: boolean;
-}
 
 export interface ProjectSettingsFileSystem {
   rename?: typeof rename;
@@ -24,13 +20,13 @@ const writeError = "Project settings could not be saved. Automatic enrichment is
 
 export class ProjectSettingsStore {
   private readonly settingsDirectory: string;
-  private readonly renameFile: typeof rename;
+  private readonly settings: AppSettingsStore;
   private readonly pending = new Map<string, PendingSetting>();
   private queue: Promise<void> = Promise.resolve();
 
-  constructor(userDataDirectory: string, fileSystem: ProjectSettingsFileSystem = {}) {
+  constructor(userDataDirectory: string, fileSystem: ProjectSettingsFileSystem = {}, settings?: AppSettingsStore) {
     this.settingsDirectory = path.join(userDataDirectory, "project-settings");
-    this.renameFile = fileSystem.rename ?? rename;
+    this.settings = settings ?? new AppSettingsStore(userDataDirectory, fileSystem.rename);
   }
 
   load(projectFilePath: string): Promise<ProjectSettingsState> {
@@ -51,7 +47,7 @@ export class ProjectSettingsStore {
       const pending = this.pending.get(identity);
       if (!pending) {
         const current = await this.readDocument(filePath);
-        if (current.status === "error") {
+        if (current.status === "error" && current.error !== appSettingsReadErrorMessage) {
           return current;
         }
       }
@@ -137,23 +133,8 @@ export class ProjectSettingsStore {
 
   private async readDocument(filePath: string): Promise<ProjectSettingsState> {
     try {
-      const directoryInfo = await lstat(this.settingsDirectory);
-      if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) {
-        throw new Error("The project settings folder must be a regular directory.");
-      }
-      const fileInfo = await lstat(filePath);
-      if (!fileInfo.isFile() || fileInfo.isSymbolicLink()) {
-        throw new Error("The project settings file must be a regular file.");
-      }
-      const document = parseDocument(await readFile(filePath, "utf8"));
-      return {
-        autoEnrichResources: document.autoEnrichResources,
-        status: "saved",
-        suspendAutomaticEnrichment: false,
-        error: null
-      };
-    } catch (error) {
-      if (errorCode(error) === "ENOENT") {
+      const value = await this.settings.getProjectSetting(path.basename(filePath, ".json"));
+      if (value === undefined) {
         return {
           autoEnrichResources: true,
           status: "default",
@@ -161,11 +142,20 @@ export class ProjectSettingsStore {
           error: null
         };
       }
+      const document = parseProjectSettings(value);
+      return {
+        autoEnrichResources: document.autoEnrichResources,
+        status: "saved",
+        suspendAutomaticEnrichment: false,
+        error: null
+      };
+    } catch (error) {
       return {
         autoEnrichResources: false,
         status: "error",
         suspendAutomaticEnrichment: true,
-        error: "Project settings could not be read. Automatic enrichment is suspended."
+        error: error instanceof Error && error.message === appSettingsReadErrorMessage
+          ? error.message : "Project settings could not be read. Automatic enrichment is suspended."
       };
     }
   }
@@ -194,30 +184,7 @@ export class ProjectSettingsStore {
   }
 
   private async writeDocument(filePath: string, document: ProjectSettingsDocument): Promise<void> {
-    await ensureSettingsDirectory(this.settingsDirectory);
-    const temporaryPath = path.join(this.settingsDirectory, `.${path.basename(filePath)}.${randomUUID()}.tmp`);
-    const bytes = Buffer.from(`${JSON.stringify(document, null, 2)}\n`, "utf8");
-    let handle: FileHandle | undefined;
-    let committed = false;
-    try {
-      handle = await open(temporaryPath, "wx", 0o600);
-      await handle.writeFile(bytes);
-      await handle.sync();
-      await handle.close();
-      handle = undefined;
-
-      const written = await readFile(temporaryPath);
-      if (JSON.stringify(parseDocument(written.toString("utf8"))) !== JSON.stringify(document)) {
-        throw new Error("The temporary project settings did not match the requested value.");
-      }
-      await replaceSettingsFile(this.renameFile, temporaryPath, filePath);
-      committed = true;
-    } finally {
-      await handle?.close().catch(() => undefined);
-      if (!committed) {
-        await rm(temporaryPath, { force: true }).catch(() => undefined);
-      }
-    }
+    await this.settings.setProjectSetting(path.basename(filePath, ".json"), document);
   }
 
   private filePath(identity: string): string {
@@ -231,20 +198,6 @@ export class ProjectSettingsStore {
   }
 }
 
-function parseDocument(contents: string): ProjectSettingsDocument {
-  let value: unknown;
-  try {
-    value = JSON.parse(contents);
-  } catch {
-    throw new Error("Project settings contain invalid JSON.");
-  }
-  if (!isRecord(value) || !hasExactKeys(value, ["schemaVersion", "autoEnrichResources"]) ||
-      value.schemaVersion !== 1 || typeof value.autoEnrichResources !== "boolean") {
-    throw new Error("Project settings have an unsupported or invalid format.");
-  }
-  return { schemaVersion: 1, autoEnrichResources: value.autoEnrichResources };
-}
-
 function normalizeProjectFilePath(projectFilePath: string): { identity: string } {
   if (typeof projectFilePath !== "string" || !path.isAbsolute(projectFilePath) ||
       path.basename(projectFilePath).toLowerCase() !== "demo.yaml") {
@@ -255,52 +208,4 @@ function normalizeProjectFilePath(projectFilePath: string): { identity: string }
   return {
     identity: createHash("sha256").update(canonical).digest("hex")
   };
-}
-
-async function ensureSettingsDirectory(directory: string): Promise<void> {
-  try {
-    const info = await lstat(directory);
-    if (!info.isDirectory() || info.isSymbolicLink()) {
-      throw new Error("The project settings path must be a regular folder.");
-    }
-  } catch (error) {
-    if (errorCode(error) !== "ENOENT") {
-      throw error;
-    }
-    await mkdir(directory, { recursive: false });
-  }
-}
-
-async function replaceSettingsFile(
-  renameFile: typeof rename,
-  source: string,
-  destination: string
-): Promise<void> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await renameFile(source, destination);
-      return;
-    } catch (error) {
-      if (process.platform !== "win32" || errorCode(error) !== "EPERM" || attempt === 4) {
-        throw error;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
-    }
-  }
-}
-
-function hasExactKeys(value: Record<string, unknown>, expected: string[]): boolean {
-  const keys = Object.keys(value).sort();
-  const sortedExpected = [...expected].sort();
-  return keys.length === sortedExpected.length && keys.every((key, index) => key === sortedExpected[index]);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function errorCode(error: unknown): string | undefined {
-  return typeof error === "object" && error !== null && "code" in error
-    ? String((error as NodeJS.ErrnoException).code)
-    : undefined;
 }

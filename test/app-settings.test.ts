@@ -26,7 +26,7 @@ test("model choice persists, concurrent writes serialize, and failed replacement
     const file = path.join(directory, "app-settings.json");
     const bytes = await readFile(file);
     assert.deepEqual(JSON.parse(bytes.toString()), {
-      schemaVersion: 1, copilot: { modelId: "second", reasoningEffort: "high" }
+      schemaVersion: 2, copilot: { modelId: "second", reasoningEffort: "high" }
     });
     const failing = new AppSettingsStore(directory, async () => { throw new Error("rename failed"); });
     await assert.rejects(failing.setChatModelPreference({ modelId: "third", reasoningEffort: "" }));
@@ -104,13 +104,13 @@ test("the app close lifecycle waits for the real settings store with or without 
 });
 
 test("damaged, oversized, or newer settings stay untouched and reject writes", async () => {
-  for (const contents of ["{", '{"schemaVersion":2}', '{"schemaVersion":1,"unknown":{}}', " ".repeat(1_048_577)]) {
+  for (const contents of ["{", '{"schemaVersion":3}', '{"schemaVersion":1,"unknown":{}}', " ".repeat(1_048_577)]) {
     const directory = await fixture();
     try {
       const file = path.join(directory, "app-settings.json");
       await writeFile(file, contents);
       const store = new AppSettingsStore(directory);
-      assert.deepEqual(await store.getChatModelPreference(), { preference: null, storageError: appSettingsReadErrorMessage });
+      assert.deepEqual(await store.getChatModelPreference(), { preference: null, storageError: appSettingsReadErrorMessage, migrationWarning: null });
       await assert.rejects(store.setChatModelPreference({ modelId: "model", reasoningEffort: "" }));
       assert.equal(await readFile(file, "utf8"), contents);
     } finally { await rm(directory, { recursive: true, force: true }); }
@@ -121,10 +121,10 @@ test("an invalid model section falls back without blocking an explicit replaceme
   const directory = await fixture();
   try {
     const file = path.join(directory, "app-settings.json");
-    const contents = '{"schemaVersion":1,"copilot":{"modelId":2}}';
+    const contents = '{"schemaVersion":2,"copilot":{"modelId":2}}';
     await writeFile(file, contents);
     const store = new AppSettingsStore(directory);
-    assert.deepEqual(await store.getChatModelPreference(), { preference: null, storageError: null });
+    assert.deepEqual(await store.getChatModelPreference(), { preference: null, storageError: null, migrationWarning: null });
     assert.equal(await readFile(file, "utf8"), contents);
     await store.setChatModelPreference({ modelId: "model", reasoningEffort: "" });
     assert.equal((await new AppSettingsStore(directory).getChatModelPreference()).preference?.modelId, "model");
@@ -149,7 +149,7 @@ test("IPC checks the sender, payload, live model and supported effort", async ()
     await assert.rejects(set({ trusted: true }, "model", "low"));
     await set({ trusted: true }, "model", "high");
     assert.deepEqual(await handlers.get(appSettingsChannels.getChatModel)!({ trusted: true }),
-      { preference: { modelId: "model", reasoningEffort: "high" }, storageError: null });
+      { preference: { modelId: "model", reasoningEffort: "high" }, storageError: null, migrationWarning: null });
     unregister();
     assert.equal(handlers.size, 0);
   } finally { await rm(directory, { recursive: true, force: true }); }

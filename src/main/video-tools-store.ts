@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { runVideoProcess, videoLimits, type VideoRunner, type VideoToolManifest } from "./video-context.js";
 import type {
@@ -9,11 +8,9 @@ import {
   getVideoToolsPaths, type PairRequest, type VideoToolPairGuard, type VideoToolPairSnapshot,
   type VideoToolsPathHelper
 } from "./video-tools-paths.js";
+import { isOrdinaryDrivePath, isSavedTools, type SavedTools } from "./video-tools-settings-format.js";
+import { AppSettingsStore } from "./app-settings-store.js";
 
-type SavedTools =
-  | { schemaVersion: 1; configuredPath: string; files: VideoToolIdentity[] }
-  | { schemaVersion: 2; mode: "manual"; configuredPath: string; discoveredPath: string; files: VideoToolIdentity[] }
-  | { schemaVersion: 2; mode: "automatic"; configuredPath: string | null; discoveredPath: string | null; files: VideoToolIdentity[] };
 type PinnedTools =
   | Extract<SavedTools, { schemaVersion: 1 }>
   | Extract<SavedTools, { schemaVersion: 2; mode: "manual" }>
@@ -42,9 +39,6 @@ const emptyStatus = (): VideoToolsStatus => ({
 });
 const isPin = (saved: SavedTools | null): saved is PinnedTools =>
   Boolean(saved && saved.configuredPath);
-const isOrdinaryDrivePath = (value: string): boolean =>
-  /^[A-Za-z]:\\/.test(value) && !/[\/]/.test(value) && !value.startsWith("\\\\") &&
-  !/(?:^|\\)\.{1,2}(?:\\|$)/.test(value);
 const normalizeWindowsPath = (value: string): string => path.win32.normalize(value);
 const samePath = (left: string, right: string): boolean => left.toLowerCase() === right.toLowerCase();
 const compareOrdinal = (left: string, right: string): number => {
@@ -55,36 +49,6 @@ const errorCode = (error: unknown): string =>
   typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
     ? error.code : "io-error";
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
-
-function isIdentity(value: unknown, name: typeof fileNames[number]): value is VideoToolIdentity {
-  if (!value || typeof value !== "object") return false;
-  const file = value as Partial<VideoToolIdentity>;
-  return file.name === name && /^[a-f0-9]{64}$/.test(file.sha256 ?? "") &&
-    Number.isSafeInteger(file.byteLength) && file.byteLength! > 0 && file.byteLength! <= videoLimits.toolBytes &&
-    typeof file.version === "string" && file.version.length > 0 && file.version.length <= 1024;
-}
-
-function isSavedTools(value: unknown): value is SavedTools {
-  if (!value || typeof value !== "object") return false;
-  const saved = value as Record<string, unknown>;
-  if (!Array.isArray(saved.files)) return false;
-  const files = saved.files;
-  const pairIsValid = files.length === 2 && isIdentity(files[0], fileNames[0]) && isIdentity(files[1], fileNames[1]);
-  if (saved.schemaVersion === 1) {
-    return typeof saved.configuredPath === "string" && isOrdinaryDrivePath(saved.configuredPath) &&
-      path.win32.basename(saved.configuredPath).toLowerCase() === fileNames[0] && pairIsValid;
-  }
-  if (saved.schemaVersion !== 2 || (saved.mode !== "manual" && saved.mode !== "automatic")) return false;
-  if (saved.mode === "manual") {
-    return typeof saved.configuredPath === "string" && isOrdinaryDrivePath(saved.configuredPath) &&
-      path.win32.basename(saved.configuredPath).toLowerCase() === fileNames[0] &&
-      saved.discoveredPath === saved.configuredPath && pairIsValid;
-  }
-  if (saved.configuredPath === null && saved.discoveredPath === null) return files.length === 0;
-  return typeof saved.configuredPath === "string" && isOrdinaryDrivePath(saved.configuredPath) &&
-    path.win32.basename(saved.configuredPath).toLowerCase() === fileNames[0] &&
-    typeof saved.discoveredPath === "string" && isOrdinaryDrivePath(saved.discoveredPath) && pairIsValid;
-}
 
 function filesFromHash(
   hashes: [{ sha256: string; byteLength: number }, { sha256: string; byteLength: number }],
@@ -121,7 +85,7 @@ function sameSnapshot(left: VideoToolPairSnapshot, right: VideoToolPairSnapshot)
 }
 
 export class VideoToolsStore {
-  private readonly settingsFile: string;
+  private readonly settings: AppSettingsStore;
   private readonly injectedPathHelper: VideoToolsPathHelper | undefined;
   private loaded = false;
   private loading: Promise<void> | undefined;
@@ -141,9 +105,10 @@ export class VideoToolsStore {
   constructor(
     userData: string,
     private readonly runner: VideoRunner = runVideoProcess,
-    pathHelper?: VideoToolsPathHelper
+    pathHelper?: VideoToolsPathHelper,
+    settings?: AppSettingsStore
   ) {
-    this.settingsFile = path.join(userData, "video-tools.json");
+    this.settings = settings ?? new AppSettingsStore(userData);
     this.injectedPathHelper = pathHelper;
   }
 
@@ -156,28 +121,17 @@ export class VideoToolsStore {
     if (this.loading) return this.loading;
     this.loading = (async () => {
       try {
-        let bytes: Buffer;
-        try {
-          const info = await lstat(this.settingsFile);
-          if (!info.isFile() || info.isSymbolicLink() || info.size > 16384) {
-            throw new Error("Decoder settings are not a safe settings file.");
-          }
-          bytes = await readFile(this.settingsFile);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-            this.saved = null;
-            return;
-          }
-          throw error;
+        const parsed = await this.settings.getVideoTools();
+        if (parsed === undefined) {
+          this.saved = null;
+        } else {
+          if (!isSavedTools(parsed)) throw new Error("Decoder settings are invalid or use an unsupported format. Choose the files again.");
+          this.saved = parsed;
         }
-        if (bytes.length > 16384) throw new Error("Decoder settings exceed their byte limit.");
-        const parsed: unknown = JSON.parse(bytes.toString("utf8"));
-        if (!isSavedTools(parsed)) throw new Error("Decoder settings are invalid or use an unsupported format. Choose the files again.");
-        this.saved = parsed;
+        this.loadFailure = undefined;
+        this.loaded = true;
       } catch (error) {
         this.loadFailure = messageOf(error);
-      } finally {
-        this.loaded = true;
       }
     })();
     try { await this.loading; } finally { this.loading = undefined; }
@@ -252,14 +206,7 @@ export class VideoToolsStore {
   }
 
   private async save(saved: SavedTools): Promise<void> {
-    await mkdir(path.dirname(this.settingsFile), { recursive: true });
-    const pending = this.settingsFile + "." + randomUUID() + ".pending";
-    try {
-      await writeFile(pending, JSON.stringify(saved, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-      await rename(pending, this.settingsFile);
-    } finally {
-      await rm(pending, { force: true });
-    }
+    await this.settings.setVideoTools(saved);
   }
 
   private rememberFailure(error: unknown, attemptedPath: string | null = null): VideoToolsStatus {
@@ -354,7 +301,7 @@ export class VideoToolsStore {
       const normalized = value.trim().startsWith('"') && value.trim().endsWith('"')
         ? value.trim().slice(1, -1).trim() : value.trim();
       if (!normalized) {
-        await rm(this.settingsFile, { force: true });
+        await this.settings.setVideoTools(undefined);
         this.saved = null;
         this.loadFailure = undefined;
         this.lastFailure = undefined;
@@ -601,7 +548,7 @@ export class VideoToolsStore {
     this.downloading = false;
     await this.ensureLoaded();
     try {
-      if (this.loadFailure) throw new Error("Decoder settings are invalid. Clear selection or save a valid manual pair.");
+      if (this.loadFailure) return this.currentStatus("failed");
       if (!choice || typeof choice !== "object" || Array.isArray(choice)) {
         return this.currentStatus("failed", { reason: "Automatic detection needs an empty request or a current candidate choice." });
       }
@@ -710,7 +657,7 @@ export class VideoToolsStore {
     this.downloading = false;
     await this.ensureLoaded();
     try {
-      if (this.loadFailure) throw new Error("Decoder settings are invalid. Clear selection or save a valid manual pair.");
+      if (this.loadFailure) return this.currentStatus("failed");
       if (!this.saved) {
         this.processReady = false;
         this.discoveryOutcome = undefined;
