@@ -1728,11 +1728,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
         L"Target.getTargetInfo", L"{}",
         Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
             [this, env](HRESULT status, LPCWSTR response) -> HRESULT {
+              // Clear the pending state before settling: settling drains microtasks,
+              // and the continuation can request the identity again.
               const PendingPtr pending = fixtureIdentityPending_;
-              if (!pending) {
-                FinishFixtureIdentityRef();
-                return S_OK;
-              }
+              fixtureIdentityPending_.reset();
+              FinishFixtureIdentityRef();
+              if (!pending) return S_OK;
               if (closed_ || processFailed_ || FAILED(status)) {
                 if (FAILED(status)) {
                   RejectNative(pending, "init", "read-fixture-debug-identity", status);
@@ -1752,8 +1753,6 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
                   });
                 }
               }
-              fixtureIdentityPending_.reset();
-              FinishFixtureIdentityRef();
               return S_OK;
             }).Get());
     if (FAILED(result)) {
