@@ -106,6 +106,7 @@ function processPng(
   const bytes = Buffer.from(input);
   let compressedInput: Buffer | undefined;
   let inflated: Buffer | undefined;
+  let decodedPixels: Buffer | undefined;
   let pixels: Buffer | undefined;
   let scanlines: Buffer | undefined;
   let compressedOutput: Buffer | undefined;
@@ -145,25 +146,28 @@ function processPng(
     }
     offset += length + 12;
   }
+  const bytesPerPixel = colorType === 6 ? 4 : colorType === 2 ? 3 : 0;
   if (!ended || width < 1 || height < 1 || width * height > 16_777_216 ||
-      bitDepth !== 8 || colorType !== 6 || interlace !== 0 || !idat.length) {
+      bitDepth !== 8 || bytesPerPixel === 0 || interlace !== 0 || !idat.length) {
     throw new Error("The page image format cannot be safely redacted.");
   }
-  const rowBytes = width * 4;
+  const rowBytes = width * bytesPerPixel;
+  const rgbaRowBytes = width * 4;
   const expectedLength = height * (rowBytes + 1);
   compressedInput = Buffer.concat(idat);
   inflated = inflateSync(compressedInput, { maxOutputLength: expectedLength });
   if (inflated.length !== expectedLength) throw new Error("The page image data is invalid.");
-  pixels = Buffer.alloc(height * rowBytes);
+  decodedPixels = Buffer.alloc(height * rowBytes);
   for (let y = 0; y < height; y++) {
     const filter = inflated[y * (rowBytes + 1)]!;
     const sourceStart = y * (rowBytes + 1) + 1;
     const rowStart = y * rowBytes;
     for (let x = 0; x < rowBytes; x++) {
       const raw = inflated[sourceStart + x]!;
-      const left = x >= 4 ? pixels[rowStart + x - 4]! : 0;
-      const up = y > 0 ? pixels[rowStart - rowBytes + x]! : 0;
-      const upperLeft = y > 0 && x >= 4 ? pixels[rowStart - rowBytes + x - 4]! : 0;
+      const left = x >= bytesPerPixel ? decodedPixels[rowStart + x - bytesPerPixel]! : 0;
+      const up = y > 0 ? decodedPixels[rowStart - rowBytes + x]! : 0;
+      const upperLeft = y > 0 && x >= bytesPerPixel
+        ? decodedPixels[rowStart - rowBytes + x - bytesPerPixel]! : 0;
       const predictor = filter === 0 ? 0
         : filter === 1 ? left
           : filter === 2 ? up
@@ -171,9 +175,22 @@ function processPng(
               : filter === 4 ? paeth(left, up, upperLeft)
                 : -1;
       if (predictor < 0) throw new Error("The page image uses an unsupported PNG filter.");
-      pixels[rowStart + x] = (raw + predictor) & 0xff;
+      decodedPixels[rowStart + x] = (raw + predictor) & 0xff;
     }
   }
+  pixels = Buffer.alloc(height * rgbaRowBytes);
+  if (colorType === 6) {
+    decodedPixels.copy(pixels);
+  } else {
+    for (let source = 0, target = 0; source < decodedPixels.length; source += 3, target += 4) {
+      pixels[target] = decodedPixels[source]!;
+      pixels[target + 1] = decodedPixels[source + 1]!;
+      pixels[target + 2] = decodedPixels[source + 2]!;
+      pixels[target + 3] = 255;
+    }
+  }
+  decodedPixels.fill(0);
+  decodedPixels = undefined;
   if (redactions === null) {
     succeeded = true;
     return { width, height };
@@ -196,11 +213,11 @@ function processPng(
       }
     }
   }
-  scanlines = Buffer.alloc(expectedLength);
+  scanlines = Buffer.alloc(height * (rgbaRowBytes + 1));
   for (let y = 0; y < height; y++) {
-    const destination = y * (rowBytes + 1);
+    const destination = y * (rgbaRowBytes + 1);
     scanlines[destination] = 0;
-    pixels.copy(scanlines, destination + 1, y * rowBytes, (y + 1) * rowBytes);
+    pixels.copy(scanlines, destination + 1, y * rgbaRowBytes, (y + 1) * rgbaRowBytes);
   }
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
@@ -222,6 +239,7 @@ function processPng(
     bytes.fill(0);
     compressedInput?.fill(0);
     inflated?.fill(0);
+    decodedPixels?.fill(0);
     pixels?.fill(0);
     scanlines?.fill(0);
     compressedOutput?.fill(0);

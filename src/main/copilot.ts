@@ -1792,6 +1792,7 @@ function assertReviewedPagePayload(
       page.provenance.source.path.includes("?") ||
       page.provenance.source.path.includes("#") ||
       !page.provenance.source.path.startsWith("/") ||
+      !page.provenance.captureStartedAt.endsWith("Z") ||
       !page.provenance.capturedAt.endsWith("Z") ||
       (page.text !== undefined && Buffer.byteLength(page.text, "utf8") > 65_536)) {
     throw new Error("The reviewed page provenance or text is invalid.");

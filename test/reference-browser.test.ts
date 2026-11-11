@@ -96,6 +96,7 @@ class FakeHost {
   diagnostic?: (diagnostic: ReferenceBrowserDiagnostic) => void;
   nextCapture: Promise<Uint8Array> | null = null;
   captureBytes: Uint8Array | null = null;
+  captureSamples: Uint8Array[] = [];
   captureDpi: number | null = 144;
   rasterizationScale: number | null = 1.5;
   useNativeCallbackPromises = false;
@@ -123,6 +124,8 @@ class FakeHost {
   pageStampCurrent = true;
   viewportOnlyMetadata = false;
   visiblePageText = "Visible account page";
+  pageDocumentsEncountered = 1;
+  visiblePageSamples: string[] = [];
 
   init() {
     this.recordNativeCall("init");
@@ -174,8 +177,8 @@ class FakeHost {
   readVisiblePage() {
     this.recordNativeCall("readVisiblePage");
     return Promise.resolve(JSON.stringify({
-      text: this.visiblePageText,
-      documentsEncountered: 1,
+      text: this.visiblePageSamples.shift() ?? this.visiblePageText,
+      documentsEncountered: this.pageDocumentsEncountered,
       omissions: ["form-value", "canvas"],
       pageRevision: this.nativePageRevision,
       viewport: { widthCss: 100, heightCss: 80, dpr: 1 }
@@ -185,7 +188,7 @@ class FakeHost {
   readPageInfo() {
     this.recordNativeCall("readPageInfo");
     return Promise.resolve(JSON.stringify({
-      ...(this.viewportOnlyMetadata ? {} : { documentsEncountered: 1 }),
+      ...(this.viewportOnlyMetadata ? {} : { documentsEncountered: this.pageDocumentsEncountered }),
       omissions: ["form-value", "canvas"],
       pageRevision: this.nativePageRevision,
       title: "Current page",
@@ -256,10 +259,11 @@ class FakeHost {
         : Promise.reject(error);
     }
     if (this.nextCapture) return this.nextCapture;
+    if (this.captureSamples.length) return Promise.resolve(Uint8Array.from(this.captureSamples.shift()!));
     this.captureBytes ??= makePng(this.bounds.width, this.bounds.height);
     return this.useNativeCallbackPromises
-      ? this.settleFromNativeCallback(this.captureBytes)
-      : Promise.resolve(this.captureBytes);
+      ? this.settleFromNativeCallback(Uint8Array.from(this.captureBytes))
+      : Promise.resolve(Uint8Array.from(this.captureBytes));
   }
 
   reportCaptureViewportMismatch(
@@ -502,7 +506,7 @@ function pngChunk(type: string, data: Uint8Array): Uint8Array {
   return chunk;
 }
 
-function makeValidPng(): Uint8Array {
+function makeValidPng(red = 20): Uint8Array {
   const header = Buffer.alloc(13);
   header.writeUInt32BE(1, 0);
   header.writeUInt32BE(1, 4);
@@ -511,10 +515,24 @@ function makeValidPng(): Uint8Array {
   const chunks = [
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     pngChunk("IHDR", header),
-    pngChunk("IDAT", deflateSync(Buffer.from([0, 20, 40, 60, 255]))),
+    pngChunk("IDAT", deflateSync(Buffer.from([0, red, 40, 60, 255]))),
     pngChunk("IEND", new Uint8Array())
   ];
   return Uint8Array.from(Buffer.concat(chunks));
+}
+
+function makeRgbPng(): Uint8Array {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(1, 0);
+  header.writeUInt32BE(1, 4);
+  header[8] = 8;
+  header[9] = 2;
+  return Uint8Array.from(Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", header),
+    pngChunk("IDAT", deflateSync(Buffer.from([0, 20, 40, 60]))),
+    pngChunk("IEND", new Uint8Array())
+  ]));
 }
 
 test("page PNG validation preserves bytes and rejects corruption", () => {
@@ -524,6 +542,13 @@ test("page PNG validation preserves bytes and rejects corruption", () => {
   assert.deepEqual(png, before);
   png[png.length - 1] = png[png.length - 1]! ^ 1;
   assert.throws(() => validatePagePng(png), /integrity check/);
+});
+
+test("native RGB screenshots validate and support manual redaction", () => {
+  const png = makeRgbPng();
+  assert.deepEqual(validatePagePng(png), { width: 1, height: 1 });
+  const redacted = redactPng(png, [{ x: 0, y: 0, width: 1, height: 1 }]);
+  assert.deepEqual(validatePagePng(redacted.data), { width: 1, height: 1 });
 });
 
 test("page image redaction clears working pixels on success and invalid edits", () => {
@@ -1837,6 +1862,29 @@ test("unsupported native collector denies page reads before capture or text acce
   await controller.close(window, browserId);
 });
 
+test("viewport-only page reads do not inherit the text frame-count limit", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  harness.host.pageDocumentsEncountered = 17;
+
+  const { evidence } = await prepareConnectedPage(harness, "viewport");
+
+  assert.equal(evidence.representations.text, undefined);
+  assert.ok(evidence.representations.png);
+  assert.equal(harness.host.nativeCalls.includes("readPageInfo"), true);
+  assert.equal(harness.host.nativeCalls.includes("readVisiblePage"), false);
+});
+
+test("text page reads reject a frame tree over the collector limit", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  harness.host.pageDocumentsEncountered = 17;
+
+  await assert.rejects(
+    prepareConnectedPage(harness, "text"),
+    /exceeded the local read limits/
+  );
+  assert.equal(harness.host.nativeCalls.includes("captureLocal"), false);
+});
+
 test("authenticated page read, exact review, and reviewed Send use the project batch transport", async (t) => {
   const harness = await makeM1dProjectHarness(t);
   const { controller, window, browserId, transport } = harness;
@@ -1907,6 +1955,33 @@ test("authenticated page read, exact review, and reviewed Send use the project b
   );
   assert.equal(transport.calls, 1);
   await controller.close(window, browserId);
+});
+
+test("page acquisition retries a mismatched sample pair and seals the second matched sample", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const firstMatchedImage = makeValidPng(20);
+  const mismatchedImage = makeValidPng(21);
+  const finalImage = makeValidPng(22);
+  harness.host.visiblePageSamples = [
+    "discarded sample",
+    "discarded sample",
+    "accepted sample",
+    "accepted sample"
+  ];
+  harness.host.captureSamples = [
+    firstMatchedImage,
+    mismatchedImage,
+    finalImage,
+    finalImage
+  ];
+
+  const { evidence } = await prepareConnectedPage(harness);
+
+  assert.equal(evidence.representations.text, "accepted sample");
+  assert.deepEqual(evidence.representations.png?.data, finalImage);
+  assert.equal(harness.host.nativeCalls.filter((call) => call === "captureLocal").length, 4);
+  assert.ok(evidence.provenance.captureStartedAt.endsWith("Z"));
+  assert.ok(evidence.provenance.capturedAt.endsWith("Z"));
 });
 
 test("manual image marks change the preview and the bytes sent", async (t) => {
@@ -3545,7 +3620,7 @@ test("oversized captures are rejected and cleared before they leave main", async
 test("exact viewport PNGs bypass normalization and keep their original bytes", async () => {
   const host = new FakeHost();
   const inputPng = makePng(30, 15);
-  host.captureBytes = inputPng;
+  host.nextCapture = Promise.resolve(inputPng);
   let imageFactoryCalls = 0;
   const { controller, removedProfiles } = makeController({
     host,
@@ -3577,7 +3652,7 @@ test("fractional-DIP PNG excess is cropped from the physical top-left and rehash
   const host = new FakeHost();
   const inputPng = makePng(1283, 1175);
   const outputPng = makePng(1281, 1173);
-  host.captureBytes = inputPng;
+  host.nextCapture = Promise.resolve(inputPng);
   let cropRect: { x: number; y: number; width: number; height: number } | undefined;
   const { controller, removedProfiles } = makeController({
     host,
@@ -3623,7 +3698,7 @@ test("owner changes during normalization discard both capture buffers", async ()
   const host = new FakeHost();
   const inputPng = makePng(1283, 1175);
   const outputPng = makePng(1281, 1173);
-  host.captureBytes = inputPng;
+  host.nextCapture = Promise.resolve(inputPng);
   let context: ReferenceBrowserContext = {
     projectFilePath: path.join(tempRoot, "fixture-project", "demo.yaml"),
     projectVersion: "version-1",
@@ -3703,7 +3778,7 @@ test("viewport normalization rejects undersized, one-axis, out-of-range, and wro
 
   for (const [index, scenario] of scenarios.entries()) {
     const host = new FakeHost();
-    host.captureBytes = scenario.inputPng;
+    host.nextCapture = Promise.resolve(scenario.inputPng);
     let imageFactoryCalls = 0;
     const { controller, removedProfiles } = makeController({
       host,
@@ -3808,7 +3883,7 @@ test("viewport normalization rejects unknown scale and invalid or oversized imag
 
   for (const [index, scenario] of scenarios.entries()) {
     const host = new FakeHost();
-    host.captureBytes = scenario.inputPng;
+    host.nextCapture = Promise.resolve(scenario.inputPng);
     let imageFactoryCalls = 0;
     const { controller, removedProfiles } = makeController({
       host,
@@ -4298,7 +4373,7 @@ test("unavailable runtime paths do not create a profile or start a browser", asy
   assert.deepEqual(removedProfiles, []);
 });
 
-test("native browsing accepts arbitrary author websites and keeps page reading unsupported", async () => {
+test("native browsing accepts author websites and provides fixed page-read methods", async () => {
   const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
   const topNavigation = source.match(/add_NavigationStarting\([\s\S]*?hasNavigationToken_/);
   const frameNavigation = source.match(/add_FrameNavigationStarting\([\s\S]*?hasFrameNavigationToken_/);
@@ -4327,8 +4402,19 @@ test("native browsing accepts arbitrary author websites and keeps page reading u
   assert.match(source, /COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL/);
   assert.match(source, /put_AllowSingleSignOnUsingOSPrimaryAccount\(FALSE\)/);
   assert.match(source, /kMaxCaptureBytes/);
-  assert.match(source, /capabilities\.Set\("viewportRevision", "unsupported"\)/);
-  assert.match(source, /capabilities\.Set\("textVisibility", "unsupported"\)/);
+  assert.match(source, /capabilities\.Set\("viewportRevision", status\)/);
+  assert.match(source, /capabilities\.Set\("textVisibility", status\)/);
+  assert.match(source, /InstanceMethod\("readPageInfo", &WebView2Host::ReadPageInfo\)/);
+  assert.match(source, /InstanceMethod\("readVisiblePage", &WebView2Host::ReadVisiblePage\)/);
+  assert.match(source, /InstanceMethod\("pageRevision", &WebView2Host::PageRevision\)/);
+  assert.match(source, /ReadPageFrameTree\(tree\)/);
+  assert.match(source, /entries\.size\(\) >= 16/);
+  assert.match(source, /Page\.createIsolatedWorld/);
+  assert.match(source, /Runtime\.evaluate/);
+  assert.match(source, /expectedOrigin && actualOrigin !== expectedOrigin/);
+  assert.match(source, /if \(textBase64\) \{\s*if \(textBase64->empty\(\)\) text = std::string\(\);/);
+  assert.doesNotMatch(source, /element\.contentDocument/);
+  assert.match(source, /crossOriginFrame = true/);
 });
 
 test("native host verifies its owned controller host and closed-gate readback", async () => {
@@ -4450,7 +4536,7 @@ test("native init rejection and COM lifetime stay within safe callback and close
   assert.match(source, /WebView2 phase=.*? step=.*? hresult=/s);
   assert.match(
     source,
-    /if \(comInitialized_ && nativeCloseSucceeded_ &&\s*!initRefHeld_ && !loadRefHeld_ && !captureRefHeld_ &&\s*!fixtureIdentityRefHeld_ && !popupRefHeld_\)/
+    /if \(comInitialized_ && nativeCloseSucceeded_ &&\s*!initRefHeld_ && !loadRefHeld_ && !captureRefHeld_ &&\s*!fixtureIdentityRefHeld_ && !pageReadRefHeld_ && !popupRefHeld_\)/
   );
   assert.match(source, /nativeCloseSucceeded_ = succeeded;\s*MaybeUninitializeCom\(\);/);
   assert.match(source, /args->put_Handled\(TRUE\);\s*if \(FAILED\(result\)\) \{\s*FailPopupHost\(\);/);

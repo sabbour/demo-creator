@@ -424,6 +424,7 @@ test("renderer control sends Space only for a visible, enabled, focused button",
   const inputEvents: unknown[] = [];
   const fakeWindow = {
     isDestroyed: () => false,
+    show() {},
     focus() {},
     webContents: {
       focus() {},
@@ -602,7 +603,12 @@ test("renderer harness finish awaits cleanup of a session on a destroyed window"
     const destroyMode = options.remainingProfiles !== undefined;
     const selfTest: Record<string, unknown> = destroyMode
       ? { phase: "window-destroyed", sessionActiveAtDestroy: true }
-      : { phase: "complete", windowCloseStarted: true, closeHarnessControlRequested: true };
+      : {
+          phase: "complete",
+          windowCloseStarted: true,
+          closeHarnessControlRequested: true,
+          savedReferenceBrowser: { status: "passed" }
+        };
     const window = { isDestroyed: () => true };
     const controller = {
       listPendingCleanup: (owner: unknown) => {
@@ -624,7 +630,9 @@ test("renderer harness finish awaits cleanup of a session on a destroyed window"
       "getFailureDiagnostics", "addFailureDiagnostics", "disposeStateObserver", "disposeIpc",
       "startedAt", "windowDestroyMode", "createdProfiles", "fs", "nativeCloseTrace",
       `let exitCode = 0; let taskActive = true; let loopbackDebugOperations = 0;
-       let externalRequestCount = 0; ${declaration}; return finish;`
+       let externalRequestCount = 0; let localFixtureRequestCount = 0; let fakeTransport;
+       let savedReferenceController; let savedPageFixture; let savedProjectDirectory;
+       ${declaration}; return finish;`
     )(
       selfTest, controller, window, options.lastCloseResult,
       { exit: (code: number) => { events.push(`exit:${code}`); } },

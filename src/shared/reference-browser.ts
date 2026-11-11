@@ -274,6 +274,7 @@ export interface ReviewedPagePayloadV3 {
   };
   provenance: {
     source: { origin: string; path: string };
+    captureStartedAt: string;
     capturedAt: string;
     viewport: { widthCss: number; heightCss: number; dpr: number };
     coverage: "viewport-only";

@@ -122,6 +122,7 @@ export interface ReviewedPageChatContextV3 {
   payloadSha256: string;
   provenance: {
     source: { origin: string; path: string };
+    captureStartedAt: string;
     capturedAt: string;
     viewport: { widthCss: number; heightCss: number; dpr: number };
     coverage: "viewport-only";
@@ -235,6 +236,7 @@ const reviewedPageChatContextSchema = z.object({
       origin: z.string().url().refine((value) => new URL(value).protocol === "https:"),
       path: z.string().min(1)
     }).strict(),
+    captureStartedAt: z.string().datetime({ offset: true }),
     capturedAt: z.string().datetime({ offset: true }),
     viewport: z.object({
       widthCss: z.number().finite().positive(),
@@ -310,6 +312,7 @@ export function validateReviewedPageChatBatchPrompt(
       payloadSha256: parsed.reviewedPage.payloadSha256,
       provenance: {
         source: { ...parsed.reviewedPage.provenance.source },
+        captureStartedAt: parsed.reviewedPage.provenance.captureStartedAt,
         capturedAt: parsed.reviewedPage.provenance.capturedAt,
         viewport: { ...parsed.reviewedPage.provenance.viewport },
         coverage: parsed.reviewedPage.provenance.coverage,

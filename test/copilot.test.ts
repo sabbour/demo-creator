@@ -569,6 +569,7 @@ test("session settings isolate generation to one description and a fixed schema"
         const pngHash = sha256(png);
         const provenance = {
           source: { origin: "https://example.test", path: "/account" },
+          captureStartedAt: "2026-11-09T00:00:00.000Z",
           capturedAt: "2026-11-09T00:00:00.000Z",
           viewport: { widthCss: 100, heightCss: 80, dpr: 1 },
           coverage: "viewport-only",

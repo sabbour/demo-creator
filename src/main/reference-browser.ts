@@ -50,6 +50,7 @@ import type {
 
 const captureLimitBytes = 8 * 1024 * 1024;
 const operationDeadlineMs = 10_000;
+const pageReadAttempts = 3;
 const processExitDeadlineMs = 5_000;
 const maxRecentCloseResults = 32;
 const requireFromMain = createRequire(__filename);
@@ -159,7 +160,7 @@ interface NativeWebView {
   initializePageTracker?(): Promise<void>;
   readVisiblePage?(): Promise<string>;
   readPageInfo?(): Promise<string>;
-  pageRevision?(): Promise<number>;
+  pageRevision?(): Promise<number> | number;
   currentUri?(): string | null;
   pageCollectorCapabilities?(): {
     viewportRevision: "supported" | "unsupported";
@@ -1363,6 +1364,8 @@ export class ReferenceBrowserController {
     let screenshot: Uint8Array | undefined;
     let viewport: VisiblePageRead["viewport"];
     let omissions: VisiblePageRead["omissions"] = [];
+    let captureStartedAt = "";
+    let capturedAt = "";
     session.projectReference!.activePageReadRequestId = request.requestId;
     try {
       const beforeRevision = await readHostPageRevision(host);
@@ -1379,47 +1382,93 @@ export class ReferenceBrowserController {
       const operationStart = (this.options.now ?? Date.now)();
       const remaining = () => Math.max(1, operationDeadlineMs -
         ((this.options.now ?? Date.now)() - operationStart));
-      let observation: VisiblePageRead;
-      if (request.representation === "viewport") {
-        const info = await withDeadline(host.readPageInfo(), remaining(),
-          "The page read exceeded its 10-second deadline.");
-        observation = parseVisiblePageRead(info, false);
-      } else {
-        rawText = await withDeadline(host.readVisiblePage!(), remaining(),
-          "The page read exceeded its 10-second deadline.");
-        observation = parseVisiblePageRead(rawText, true);
-      }
-      if (request.representation !== "viewport") {
-        rawText = observation.text;
-      }
-      viewport = observation.viewport;
-      omissions = observation.omissions;
-      if (observation.pageRevision !== beforeRevision) {
-        await this.syncPageRevision(session);
-        throw new Error("The page changed while the collector started. Read it again.");
-      }
-      if ((observation.documentsEncountered ?? 0) > 16 ||
-          (request.representation !== "viewport" &&
-            Buffer.byteLength(rawText, "utf8") > 65_536)) {
-        throw new Error("The visible page exceeds the local read limits.");
-      }
-      if (request.representation === "text-and-viewport" ||
-          request.representation === "viewport") {
-        screenshot = await withDeadline(host.captureLocal(), remaining(),
+      const readObservation = async () => {
+        if (!host.isPageStampCurrent?.(expectedStamp)) {
+          throw new Error("The page changed during reading. Read it again before review.");
+        }
+        const requiresText = request.representation !== "viewport";
+        const value = requiresText
+          ? await withDeadline(host.readVisiblePage!(), remaining(),
+            "The page read exceeded its 10-second deadline.")
+          : await withDeadline(host.readPageInfo!(), remaining(),
+            "The page read exceeded its 10-second deadline.");
+        const observation = parseVisiblePageRead(value, requiresText);
+        const text = requiresText ? observation.text : "";
+        if (observation.pageRevision !== beforeRevision ||
+            (requiresText && (observation.documentsEncountered ?? 0) > 16) ||
+            (requiresText && Buffer.byteLength(text, "utf8") > 65_536)) {
+          throw new Error("The page changed or exceeded the local read limits.");
+        }
+        const image = await withDeadline(host.captureLocal(), remaining(),
           "The page capture exceeded its 10-second deadline.");
-        if (screenshot.byteLength > captureLimitBytes) {
-          throw new Error("The page image exceeds the 8 MiB limit.");
+        try {
+          if (image.byteLength > captureLimitBytes) {
+            throw new Error("The page image exceeds the 8 MiB limit.");
+          }
+          const dimensions = readPngDimensions(image);
+          const source = this.options.createCaptureImage?.(image);
+          if (source && source.isEmpty()) throw new Error("The page image is invalid.");
+          const validated = validatePagePng(image);
+          if (validated.width !== dimensions.width || validated.height !== dimensions.height) {
+            throw new Error("The page image changed while it was captured.");
+          }
+          if (!host.isPageStampCurrent?.(expectedStamp) ||
+              await readHostPageRevision(host, false, remaining()) !== beforeRevision) {
+            throw new Error("The page changed during reading. Read it again before review.");
+          }
+          return {
+            observation,
+            text,
+            textHash: requiresText ? sha256(text) : undefined,
+            image,
+            imageHash: sha256(image)
+          };
+        } catch (error) {
+          image.fill(0);
+          throw error;
         }
-        const dimensions = readPngDimensions(screenshot);
-        const source = this.options.createCaptureImage?.(screenshot);
-        if (source && source.isEmpty()) throw new Error("The page image is invalid.");
-        const validated = validatePagePng(screenshot);
-        if (validated.width !== dimensions.width || validated.height !== dimensions.height) {
-          throw new Error("The page image changed while it was captured.");
+      };
+      let accepted: Awaited<ReturnType<typeof readObservation>> | undefined;
+      for (let attempt = 0; attempt < pageReadAttempts; attempt++) {
+        const intervalStart = (this.options.now ?? Date.now)();
+        const first = await readObservation();
+        let second: Awaited<ReturnType<typeof readObservation>>;
+        try {
+          second = await readObservation();
+        } catch (error) {
+          first.image.fill(0);
+          throw error;
         }
+        const intervalEnd = (this.options.now ?? Date.now)();
+        const stable = first.imageHash === second.imageHash &&
+          first.textHash === second.textHash &&
+          first.observation.viewport.widthCss === second.observation.viewport.widthCss &&
+          first.observation.viewport.heightCss === second.observation.viewport.heightCss &&
+          first.observation.viewport.dpr === second.observation.viewport.dpr &&
+          first.observation.omissions.join(",") === second.observation.omissions.join(",");
+        first.image.fill(0);
+        if (!stable) {
+          second.image.fill(0);
+          continue;
+        }
+        accepted = second;
+        captureStartedAt = new Date(intervalStart).toISOString();
+        capturedAt = new Date(intervalEnd).toISOString();
+        break;
+      }
+      if (!accepted) {
+        throw new Error("The page changed between samples. Read it again before review.");
+      }
+      rawText = accepted.text;
+      viewport = accepted.observation.viewport;
+      omissions = accepted.observation.omissions;
+      if (request.representation !== "text") {
+        screenshot = accepted.image;
+      } else {
+        accepted.image.fill(0);
       }
       const afterRevision = await readHostPageRevision(host);
-      if (afterRevision !== beforeRevision || observation.pageRevision !== beforeRevision) {
+      if (afterRevision !== beforeRevision || !host.isPageStampCurrent?.(expectedStamp)) {
         await this.syncPageRevision(session);
         throw new Error("The page changed during reading. Read it again before review.");
       }
@@ -1447,11 +1496,13 @@ export class ReferenceBrowserController {
       const url = host.currentUri?.() ?? "";
       const provenance = {
         source: safePageSource(url),
-        capturedAt: new Date((this.options.now ?? Date.now)()).toISOString(),
+        captureStartedAt,
+        capturedAt,
         viewport: { ...viewport },
         coverage: "viewport-only" as const,
         omissions: [...new Set(omissions)],
-        ...(observation.title ? { contextLabel: sanitizePageText(observation.title) } : {})
+        ...(accepted.observation.title
+          ? { contextLabel: sanitizePageText(accepted.observation.title) } : {})
       };
       const representations: ReviewedPagePayloadV3["representations"] = {};
       if (request.representation !== "viewport") {
@@ -3304,9 +3355,13 @@ function parseVisiblePageRead(value: string, requiresText: boolean): VisiblePage
   };
 }
 
-async function readHostPageRevision(host: NativeWebView, allowMissing = false): Promise<number> {
+async function readHostPageRevision(
+  host: NativeWebView,
+  allowMissing = false,
+  timeoutMs = operationDeadlineMs
+): Promise<number> {
   if (!host.pageRevision) throw new Error("The native page revision is unavailable.");
-  const revision = await withDeadline(host.pageRevision(), operationDeadlineMs,
+  const revision = await withDeadline(Promise.resolve(host.pageRevision()), timeoutMs,
     "The native page revision check timed out.");
   if (!Number.isSafeInteger(revision) || revision < (allowMissing ? 0 : 1)) {
     throw new Error("The native page revision is unavailable.");

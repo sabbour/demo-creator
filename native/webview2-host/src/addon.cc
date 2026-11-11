@@ -14,6 +14,8 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <utility>
+#include <cstdlib>
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
 #include "bounded-capture-stream.h"
@@ -165,6 +167,684 @@ std::optional<std::string> ReadJsonStringField(
   }
   if (position >= end) return std::nullopt;
   return json.substr(valueStart, position - valueStart);
+}
+
+struct JsonObjectSpan {
+  size_t start;
+  size_t end;
+};
+
+std::optional<JsonObjectSpan> FindJsonObjectValueAfterKey(
+    const std::string& json, const std::string& field, size_t start) {
+  size_t position = start;
+  while (position < json.size()) {
+    if (json[position] != '"') {
+      ++position;
+      continue;
+    }
+    const size_t keyStart = position + 1;
+    size_t keyEnd = keyStart;
+    bool escaped = false;
+    for (; keyEnd < json.size(); ++keyEnd) {
+      if (escaped) escaped = false;
+      else if (json[keyEnd] == '\\') escaped = true;
+      else if (json[keyEnd] == '"') break;
+    }
+    if (keyEnd >= json.size()) return std::nullopt;
+    const bool matches = !escaped &&
+        keyEnd - keyStart == field.size() &&
+        json.compare(keyStart, field.size(), field) == 0;
+    size_t valueStart = keyEnd + 1;
+    while (valueStart < json.size() &&
+           (json[valueStart] == ' ' || json[valueStart] == '\t' ||
+            json[valueStart] == '\r' || json[valueStart] == '\n')) {
+      ++valueStart;
+    }
+    if (matches && valueStart < json.size() && json[valueStart++] == ':') {
+      while (valueStart < json.size() &&
+             (json[valueStart] == ' ' || json[valueStart] == '\t' ||
+              json[valueStart] == '\r' || json[valueStart] == '\n')) {
+        ++valueStart;
+      }
+      if (valueStart < json.size() && json[valueStart] == '{') {
+        size_t objectEnd = valueStart;
+        int depth = 0;
+        bool inString = false;
+        bool objectEscaped = false;
+        for (; objectEnd < json.size(); ++objectEnd) {
+          const char value = json[objectEnd];
+          if (inString) {
+            if (objectEscaped) objectEscaped = false;
+            else if (value == '\\') objectEscaped = true;
+            else if (value == '"') inString = false;
+          } else if (value == '"') {
+            inString = true;
+          } else if (value == '{') {
+            ++depth;
+          } else if (value == '}' && --depth == 0) {
+            return JsonObjectSpan{valueStart, objectEnd + 1};
+          }
+        }
+        return std::nullopt;
+      }
+    }
+    position = keyEnd + 1;
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> ReadJsonObjectStringField(
+    const std::string& json, const std::string& field,
+    size_t objectStart, size_t objectEnd) {
+  size_t position = objectStart;
+  int objectDepth = 0;
+  int arrayDepth = 0;
+  std::optional<std::string> result;
+  while (position < objectEnd) {
+    if (json[position] == '"') {
+      const size_t keyStart = position + 1;
+      size_t keyEnd = keyStart;
+      bool escaped = false;
+      for (; keyEnd < objectEnd; ++keyEnd) {
+        if (escaped) escaped = false;
+        else if (json[keyEnd] == '\\') escaped = true;
+        else if (json[keyEnd] == '"') break;
+      }
+      if (keyEnd >= objectEnd) return std::nullopt;
+      const bool matches = !escaped && objectDepth == 1 && arrayDepth == 0 &&
+          keyEnd - keyStart == field.size() &&
+          json.compare(keyStart, field.size(), field) == 0;
+      size_t afterKey = keyEnd + 1;
+      while (afterKey < objectEnd &&
+             (json[afterKey] == ' ' || json[afterKey] == '\t' ||
+              json[afterKey] == '\r' || json[afterKey] == '\n')) {
+        ++afterKey;
+      }
+      if (matches && afterKey < objectEnd && json[afterKey++] == ':') {
+        while (afterKey < objectEnd &&
+               (json[afterKey] == ' ' || json[afterKey] == '\t' ||
+                json[afterKey] == '\r' || json[afterKey] == '\n')) {
+          ++afterKey;
+        }
+        if (afterKey >= objectEnd || json[afterKey++] != '"' || result) {
+          return std::nullopt;
+        }
+        const size_t valueStart = afterKey;
+        while (afterKey < objectEnd && json[afterKey] != '"') {
+          if (json[afterKey] == '\\' ||
+              static_cast<unsigned char>(json[afterKey]) < 0x20) {
+            return std::nullopt;
+          }
+          ++afterKey;
+        }
+        if (afterKey >= objectEnd) return std::nullopt;
+        result = json.substr(valueStart, afterKey - valueStart);
+        position = afterKey + 1;
+        continue;
+      }
+      position = keyEnd + 1;
+    } else {
+      if (json[position] == '{') ++objectDepth;
+      else if (json[position] == '}') --objectDepth;
+      else if (json[position] == '[') ++arrayDepth;
+      else if (json[position] == ']') --arrayDepth;
+      ++position;
+    }
+  }
+  return result;
+}
+
+std::optional<uint32_t> ReadJsonUint32Field(
+    const std::string& json,
+    const std::string& field) {
+  const std::string key = "\"" + field + "\"";
+  const size_t keyPosition = json.find(key);
+  if (keyPosition == std::string::npos ||
+      json.find(key, keyPosition + key.size()) != std::string::npos) {
+    return std::nullopt;
+  }
+  size_t position = keyPosition + key.size();
+  while (position < json.size() && (json[position] == ' ' || json[position] == '\t' ||
+                                   json[position] == '\r' || json[position] == '\n')) {
+    ++position;
+  }
+  if (position >= json.size() || json[position++] != ':') return std::nullopt;
+  while (position < json.size() && (json[position] == ' ' || json[position] == '\t' ||
+                                   json[position] == '\r' || json[position] == '\n')) {
+    ++position;
+  }
+  if (position >= json.size() || json[position] < '0' || json[position] > '9') {
+    return std::nullopt;
+  }
+  uint64_t value = 0;
+  while (position < json.size() && json[position] >= '0' && json[position] <= '9') {
+    value = value * 10 + static_cast<uint64_t>(json[position++] - '0');
+    if (value > UINT32_MAX) return std::nullopt;
+  }
+  if (position < json.size() && json[position] != ',' && json[position] != '}' &&
+      json[position] != ' ' && json[position] != '\t' &&
+      json[position] != '\r' && json[position] != '\n') {
+    return std::nullopt;
+  }
+  return static_cast<uint32_t>(value);
+}
+
+std::optional<std::string> ReadJsonNumberField(const std::string& json,
+                                                const std::string& field) {
+  const std::string key = "\"" + field + "\"";
+  const size_t keyPosition = json.find(key);
+  if (keyPosition == std::string::npos ||
+      json.find(key, keyPosition + key.size()) != std::string::npos) {
+    return std::nullopt;
+  }
+  size_t position = keyPosition + key.size();
+  while (position < json.size() && (json[position] == ' ' || json[position] == '\t' ||
+                                   json[position] == '\r' || json[position] == '\n')) {
+    ++position;
+  }
+  if (position >= json.size() || json[position++] != ':') return std::nullopt;
+  while (position < json.size() && (json[position] == ' ' || json[position] == '\t' ||
+                                   json[position] == '\r' || json[position] == '\n')) {
+    ++position;
+  }
+  const size_t valueStart = position;
+  while (position < json.size() &&
+         ((json[position] >= '0' && json[position] <= '9') ||
+          json[position] == '-' || json[position] == '+' ||
+          json[position] == '.' || json[position] == 'e' || json[position] == 'E')) {
+    ++position;
+  }
+  if (position == valueStart ||
+      (position < json.size() && json[position] != ',' && json[position] != '}' &&
+       json[position] != ' ' && json[position] != '\t' &&
+       json[position] != '\r' && json[position] != '\n')) {
+    return std::nullopt;
+  }
+  const std::string value = json.substr(valueStart, position - valueStart);
+  char* end = nullptr;
+  const double parsed = std::strtod(value.c_str(), &end);
+  if (!end || *end != '\0' || !std::isfinite(parsed)) return std::nullopt;
+  return value;
+}
+
+std::optional<bool> ReadJsonBooleanField(const std::string& json,
+                                         const std::string& field) {
+  const std::string key = "\"" + field + "\"";
+  const size_t keyPosition = json.find(key);
+  if (keyPosition == std::string::npos ||
+      json.find(key, keyPosition + key.size()) != std::string::npos) {
+    return std::nullopt;
+  }
+  size_t position = keyPosition + key.size();
+  while (position < json.size() && (json[position] == ' ' || json[position] == '\t' ||
+                                   json[position] == '\r' || json[position] == '\n')) {
+    ++position;
+  }
+  if (position >= json.size() || json[position++] != ':') return std::nullopt;
+  while (position < json.size() && (json[position] == ' ' || json[position] == '\t' ||
+                                   json[position] == '\r' || json[position] == '\n')) {
+    ++position;
+  }
+  const bool value = json.compare(position, 4, "true") == 0;
+  const bool falseValue = json.compare(position, 5, "false") == 0;
+  if (!value && !falseValue) return std::nullopt;
+  position += value ? 4 : 5;
+  if (position < json.size() && json[position] != ',' && json[position] != '}' &&
+      json[position] != ' ' && json[position] != '\t' &&
+      json[position] != '\r' && json[position] != '\n') {
+    return std::nullopt;
+  }
+  return value;
+}
+
+std::string JsonQuote(const std::string& value) {
+  std::string quoted = "\"";
+  quoted.reserve(value.size() + 2);
+  for (const unsigned char character : value) {
+    if (character == '"' || character == '\\') {
+      quoted.push_back('\\');
+      quoted.push_back(static_cast<char>(character));
+    } else if (character < 0x20) {
+      static constexpr char hex[] = "0123456789abcdef";
+      quoted += "\\u00";
+      quoted.push_back(hex[character >> 4]);
+      quoted.push_back(hex[character & 0x0f]);
+    } else {
+      quoted.push_back(static_cast<char>(character));
+    }
+  }
+  quoted.push_back('"');
+  return quoted;
+}
+
+std::optional<std::string> DecodeBase64(const std::string& value) {
+  if (value.empty() || value.size() > 192 * 1024 || value.size() % 4 != 0) {
+    return std::nullopt;
+  }
+  auto Decode = [](char character) -> int {
+    if (character >= 'A' && character <= 'Z') return character - 'A';
+    if (character >= 'a' && character <= 'z') return character - 'a' + 26;
+    if (character >= '0' && character <= '9') return character - '0' + 52;
+    if (character == '+') return 62;
+    if (character == '/') return 63;
+    return -1;
+  };
+  std::string decoded;
+  decoded.reserve(value.size() * 3 / 4);
+  for (size_t index = 0; index < value.size(); index += 4) {
+    const int a = Decode(value[index]);
+    const int b = Decode(value[index + 1]);
+    const int c = value[index + 2] == '=' ? 0 : Decode(value[index + 2]);
+    const int d = value[index + 3] == '=' ? 0 : Decode(value[index + 3]);
+    const bool last = index + 4 == value.size();
+    if (a < 0 || b < 0 || c < 0 || d < 0 ||
+        (value[index + 2] == '=' && (!last || value[index + 3] != '=')) ||
+        (value[index + 3] == '=' && !last)) {
+      return std::nullopt;
+    }
+    decoded.push_back(static_cast<char>((a << 2) | (b >> 4)));
+    if (value[index + 2] != '=') {
+      decoded.push_back(static_cast<char>((b << 4) | (c >> 2)));
+    }
+    if (value[index + 3] != '=') {
+      decoded.push_back(static_cast<char>((c << 6) | d));
+    }
+  }
+  return decoded;
+}
+
+bool IsSafeFrameId(const std::string& value) {
+  return !value.empty() && value.size() <= 256 &&
+      std::all_of(value.begin(), value.end(), [](unsigned char character) {
+        return (character >= 'a' && character <= 'z') ||
+            (character >= 'A' && character <= 'Z') ||
+            (character >= '0' && character <= '9') ||
+            character == '-' || character == '_' || character == '.';
+      });
+}
+
+struct PageFrameEntry {
+  std::string id;
+  std::optional<std::string> parentId;
+};
+
+struct PageReadRun {
+  std::vector<PageFrameEntry> frames;
+  std::string rootOrigin;
+  std::string title;
+  std::string text;
+  std::string widthCss;
+  std::string heightCss;
+  std::string dpr;
+  size_t nodeVisits = 0;
+  bool crossOriginFrame = false;
+};
+
+std::optional<std::vector<PageFrameEntry>> ReadPageFrameTree(
+    const std::string& json) {
+  std::vector<PageFrameEntry> entries;
+  size_t position = 0;
+  while (const auto object = FindJsonObjectValueAfterKey(json, "frame", position)) {
+    const auto id = ReadJsonObjectStringField(
+        json, "id", object->start, object->end);
+    const auto parentId = ReadJsonObjectStringField(
+        json, "parentId", object->start, object->end);
+    if (!id || !IsSafeFrameId(*id) || entries.size() >= 16) {
+      return std::nullopt;
+    }
+    if (std::any_of(entries.begin(), entries.end(), [&id](const PageFrameEntry& entry) {
+          return entry.id == *id;
+        })) {
+      return std::nullopt;
+    }
+    entries.push_back({*id, parentId});
+    position = object->end;
+  }
+  if (entries.empty()) return std::nullopt;
+  const PageFrameEntry* root = nullptr;
+  for (const auto& entry : entries) {
+    if (!entry.parentId) {
+      if (root) return std::nullopt;
+      root = &entry;
+    }
+  }
+  if (!root) return std::nullopt;
+
+  std::vector<PageFrameEntry> ordered;
+  ordered.push_back(*root);
+  for (size_t parentIndex = 0; parentIndex < ordered.size(); ++parentIndex) {
+    for (const auto& entry : entries) {
+      if (entry.parentId && *entry.parentId == ordered[parentIndex].id) {
+        if (std::any_of(ordered.begin(), ordered.end(), [&entry](const PageFrameEntry& item) {
+              return item.id == entry.id;
+            })) {
+          return std::nullopt;
+        }
+        ordered.push_back(entry);
+      }
+    }
+  }
+  if (ordered.size() != entries.size()) return std::nullopt;
+  return ordered;
+}
+
+std::optional<std::string> ReadRootFrameId(const std::string& json) {
+  size_t position = 0;
+  while (const auto object = FindJsonObjectValueAfterKey(json, "frame", position)) {
+    const auto parentId = ReadJsonObjectStringField(
+        json, "parentId", object->start, object->end);
+    const auto id = ReadJsonObjectStringField(
+        json, "id", object->start, object->end);
+    if (!parentId && id && IsSafeFrameId(*id)) return id;
+    position = object->end;
+  }
+  return std::nullopt;
+}
+
+std::string PageCollectorScript(
+    bool includeText, uint64_t revision, size_t documentsEncountered,
+    const std::string& expectedOrigin) {
+  std::string script = R"JS((() => {
+      const expectedOrigin = EXPECTED_ORIGIN;
+    const actualOrigin = window.location.origin;
+      if (expectedOrigin && actualOrigin !== expectedOrigin) {
+      return btoa(unescape(encodeURIComponent(JSON.stringify({ crossOrigin: true }))));
+    }
+    const result = {
+      pageRevision: 0,
+      text: "",
+      title: document.title,
+      origin: actualOrigin,
+      documentsEncountered: DOCUMENTS,
+      omissions: ["form-value", "canvas"],
+      viewport: {
+        widthCss: window.innerWidth,
+        heightCss: window.innerHeight,
+        dpr: window.devicePixelRatio
+      }
+    };
+    let visits = 0;
+    if (!Number.isFinite(result.viewport.widthCss) ||
+        !Number.isFinite(result.viewport.heightCss) ||
+        !Number.isFinite(result.viewport.dpr) ||
+        result.viewport.widthCss < 1 || result.viewport.heightCss < 1 ||
+        result.viewport.dpr <= 0) return { error: "unavailable" };
+    if ()JS";
+  script += includeText ? "true" : "false";
+  script += R"JS() {
+      const maxNodes = 20000;
+      const maxBytes = 65536;
+      const parts = [];
+      const omissions = new Set(result.omissions);
+      const encoder = new TextEncoder();
+      let bytes = 0;
+      const hidden = (element, view) => {
+        for (let current = element; current; current = current.parentElement) {
+          const style = view.getComputedStyle(current);
+          if (current.hidden || current.getAttribute("aria-hidden") === "true" ||
+              style.display === "none" || style.visibility === "hidden" ||
+              style.visibility === "collapse" || style.contentVisibility === "hidden" ||
+              Number(style.opacity) === 0) return true;
+          if (style.transform !== "none" || style.clipPath !== "none" ||
+              style.filter !== "none" || style.perspective !== "none") {
+            throw new Error();
+          }
+        }
+        return false;
+      };
+      const intersect = (left, top, right, bottom, clip) => ({
+        left: Math.max(left, clip.left),
+        top: Math.max(top, clip.top),
+        right: Math.min(right, clip.right),
+        bottom: Math.min(bottom, clip.bottom)
+      });
+      const currentFrameContext = () => {
+        const edges = [];
+        let child = window;
+        try {
+          while (child !== child.top) {
+            const parent = child.parent;
+            const element = child.frameElement;
+            if (!element || parent.location.origin !== result.origin) {
+              return { crossOrigin: true };
+            }
+            edges.push({ child, parent, element });
+            child = parent;
+          }
+        } catch {
+          return { crossOrigin: true };
+        }
+        edges.reverse();
+        let clip = {
+          left: 0, top: 0, right: child.innerWidth, bottom: child.innerHeight
+        };
+        const frameChain = [];
+        for (const edge of edges) {
+          const { child, parent, element } = edge;
+          if (hidden(element, parent)) return { hidden: true };
+          const rect = element.getBoundingClientRect();
+          const left = rect.left + element.clientLeft;
+          const top = rect.top + element.clientTop;
+          const width = element.clientWidth;
+          const height = element.clientHeight;
+          const scaleX = width / child.innerWidth;
+          const scaleY = height / child.innerHeight;
+          if (![left, top, width, height, scaleX, scaleY].every(Number.isFinite) ||
+              width < 1 || height < 1 || child.innerWidth < 1 ||
+              child.innerHeight < 1 || Math.abs(scaleX - 1) > 0.01 ||
+              Math.abs(scaleY - 1) > 0.01 ||
+              Math.abs(rect.width - element.offsetWidth) > 1 ||
+              Math.abs(rect.height - element.offsetHeight) > 1) throw new Error();
+          let frameClip = intersect(
+            left, top, left + width, top + height, clip
+          );
+          frameClip = intersect(frameClip.left, frameClip.top,
+            frameClip.right, frameClip.bottom, {
+              left: 0, top: 0, right: parent.innerWidth, bottom: parent.innerHeight
+            });
+          for (let current = element.parentElement; current; current = current.parentElement) {
+            const style = parent.getComputedStyle(current);
+            if (style.transform !== "none" || style.clipPath !== "none" ||
+                style.filter !== "none" || style.perspective !== "none") throw new Error();
+            if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+              const bounds = current.getBoundingClientRect();
+              const clipLeft = bounds.left + current.clientLeft;
+              const clipTop = bounds.top + current.clientTop;
+              const clipRight = clipLeft + current.clientWidth;
+              const clipBottom = clipTop + current.clientHeight;
+              frameClip = {
+                left: style.overflowX === "visible" ? frameClip.left :
+                  Math.max(frameClip.left, clipLeft),
+                right: style.overflowX === "visible" ? frameClip.right :
+                  Math.min(frameClip.right, clipRight),
+                top: style.overflowY === "visible" ? frameClip.top :
+                  Math.max(frameClip.top, clipTop),
+                bottom: style.overflowY === "visible" ? frameClip.bottom :
+                  Math.min(frameClip.bottom, clipBottom)
+              };
+            }
+          }
+          if (frameClip.right <= frameClip.left || frameClip.bottom <= frameClip.top) {
+            return { hidden: true };
+          }
+          const childClip = {
+            left: (frameClip.left - left) / scaleX,
+            top: (frameClip.top - top) / scaleY,
+            right: (frameClip.right - left) / scaleX,
+            bottom: (frameClip.bottom - top) / scaleY
+          };
+          frameChain.push({ doc: parent.document, element, left, top, scaleX, scaleY });
+          clip = childClip;
+        }
+        return { clip, frameChain };
+      };
+      const visible = (range, owner, doc, view, clip, frameChain) => {
+        const rects = [...range.getClientRects()];
+        if (!rects.length) return false;
+        let visibleRects = 0;
+        let outsideRects = 0;
+        for (const rect of rects) {
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          if (rect.right <= 0 || rect.bottom <= 0 ||
+              rect.left >= view.innerWidth || rect.top >= view.innerHeight) {
+            outsideRects++;
+            continue;
+          }
+          if (rect.left < 0 || rect.top < 0 ||
+              rect.right > view.innerWidth || rect.bottom > view.innerHeight) {
+            throw new Error();
+          }
+          if (frameChain.length) {
+            const clipped = intersect(rect.left, rect.top, rect.right, rect.bottom, clip);
+            if (clipped.right <= clipped.left || clipped.bottom <= clipped.top) {
+              outsideRects++;
+              continue;
+            }
+            if (clipped.left !== rect.left || clipped.top !== rect.top ||
+                clipped.right !== rect.right || clipped.bottom !== rect.bottom) throw new Error();
+          }
+          let clippedOut = false;
+          for (let current = owner.parentElement; current; current = current.parentElement) {
+            const style = view.getComputedStyle(current);
+            if (style.overflowX !== "visible" || style.overflowY !== "visible") {
+              const clip = current.getBoundingClientRect();
+              if (rect.right <= clip.left || rect.bottom <= clip.top ||
+                  rect.left >= clip.right || rect.top >= clip.bottom) {
+                clippedOut = true;
+                break;
+              }
+              if (rect.left < clip.left || rect.top < clip.top ||
+                  rect.right > clip.right || rect.bottom > clip.bottom) throw new Error();
+            }
+          }
+          if (clippedOut) {
+            outsideRects++;
+            continue;
+          }
+          visibleRects++;
+          const inset = Math.min(1, rect.width / 4, rect.height / 4);
+          for (const [x, y] of [
+            [rect.left + rect.width / 2, rect.top + rect.height / 2],
+            [rect.left + inset, rect.top + inset],
+            [rect.right - inset, rect.top + inset],
+            [rect.left + inset, rect.bottom - inset],
+            [rect.right - inset, rect.bottom - inset]
+          ]) {
+            const target = doc.elementFromPoint(x, y);
+            if (!target || !(owner === target || owner.contains(target) || target.contains(owner))) {
+              throw new Error();
+            }
+            let pointX = x;
+            let pointY = y;
+            for (let index = frameChain.length - 1; index >= 0; index--) {
+              const frame = frameChain[index];
+              pointX = frame.left + pointX * frame.scaleX;
+              pointY = frame.top + pointY * frame.scaleY;
+              if (frame.doc.elementFromPoint(pointX, pointY) !== frame.element) {
+                throw new Error();
+              }
+            }
+          }
+        }
+        if (visibleRects && outsideRects) throw new Error();
+        return visibleRects > 0;
+      };
+      const collect = (doc, view, clip, frameChain) => {
+        if (!doc.documentElement ||
+            (doc.readyState !== "interactive" && doc.readyState !== "complete")) {
+          throw new Error();
+        }
+        const stack = [doc.documentElement];
+        while (stack.length) {
+          if (++visits > maxNodes) throw new Error();
+          const node = stack.pop();
+          if (node.nodeType === Node.ELEMENT_NODE) {
+            const element = node;
+            const tag = element.tagName;
+            if (tag === "IFRAME" || tag === "FRAME") continue;
+            if (["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD"].includes(tag) ||
+                ["INPUT", "TEXTAREA", "SELECT", "OPTION"].includes(tag) ||
+                element.isContentEditable || hidden(element, view)) continue;
+            if (tag === "CANVAS") continue;
+            const children = element.childNodes;
+            if (children.length > maxNodes - visits) throw new Error();
+            for (let index = children.length - 1; index >= 0; index--) {
+              stack.push(children[index]);
+            }
+          } else if (node.nodeType === Node.TEXT_NODE) {
+            const owner = node.parentElement;
+            if (!owner || hidden(owner, view)) continue;
+            for (let offset = 0; offset < node.length;) {
+              let end = Math.min(node.length, offset + 64);
+              if (end < node.length &&
+                  node.data.charCodeAt(end - 1) >= 0xd800 &&
+                  node.data.charCodeAt(end - 1) <= 0xdbff &&
+                  node.data.charCodeAt(end) >= 0xdc00 &&
+                  node.data.charCodeAt(end) <= 0xdfff) end--;
+              const range = doc.createRange();
+              range.setStart(node, offset);
+              range.setEnd(node, end);
+              const chunk = node.substringData(offset, end - offset);
+              if (visible(range, owner, doc, view, clip, frameChain)) {
+                const length = encoder.encode(chunk).length;
+                bytes += length;
+                if (bytes > maxBytes) throw new Error();
+                parts.push(chunk);
+              }
+              offset = end;
+            }
+          }
+        }
+      };
+      try {
+        const frameContext = currentFrameContext();
+        if (frameContext.crossOrigin) {
+          return btoa(unescape(encodeURIComponent(JSON.stringify({ crossOrigin: true }))));
+        }
+        if (!frameContext.hidden) {
+          collect(document, window, frameContext.clip, frameContext.frameChain);
+        }
+      } catch {
+        return { error: "unavailable" };
+      }
+      result.omissions = [...omissions];
+      result.text = parts.join("");
+      result.viewport.utf8Bytes = bytes;
+    }
+    result.pageRevision = REVISION;
+    const encodeText = (value) => btoa(unescape(encodeURIComponent(value)));
+    const serialized = JSON.stringify({
+      textBase64: encodeText(result.text),
+      titleBase64: encodeText(result.title),
+      originBase64: encodeText(result.origin),
+      widthCss: result.viewport.widthCss,
+      heightCss: result.viewport.heightCss,
+      dpr: result.viewport.dpr,
+      nodeVisits: visits,
+      documentsEncountered: result.documentsEncountered
+    });
+    if (new TextEncoder().encode(serialized).length > 128 * 1024) {
+      return { error: "unavailable" };
+    }
+    return btoa(unescape(encodeURIComponent(serialized)));
+  })())JS";
+  const std::string revisionMarker = "REVISION";
+  const size_t revisionPosition = script.find(revisionMarker);
+  if (revisionPosition != std::string::npos) {
+    script.replace(revisionPosition, revisionMarker.size(), std::to_string(revision));
+  }
+  const std::string documentsMarker = "DOCUMENTS";
+  const size_t documentsPosition = script.find(documentsMarker);
+  if (documentsPosition != std::string::npos) {
+    script.replace(documentsPosition, documentsMarker.size(),
+        std::to_string(documentsEncountered));
+  }
+  const std::string originMarker = "EXPECTED_ORIGIN";
+  const size_t originPosition = script.find(originMarker);
+  if (originPosition != std::string::npos) {
+    script.replace(originPosition, originMarker.size(), JsonQuote(expectedOrigin));
+  }
+  return script;
 }
 
 std::optional<std::string> TargetIdFromResult(LPCWSTR result) {
@@ -478,6 +1158,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       InstanceMethod("releaseFocus", &WebView2Host::ReleaseFocus),
       InstanceMethod("captureLocal", &WebView2Host::CaptureLocal),
       InstanceMethod("pageCollectorCapabilities", &WebView2Host::PageCollectorCapabilities),
+      InstanceMethod("initializePageTracker", &WebView2Host::InitializePageTracker),
+      InstanceMethod("readPageInfo", &WebView2Host::ReadPageInfo),
+      InstanceMethod("readVisiblePage", &WebView2Host::ReadVisiblePage),
+      InstanceMethod("pageRevision", &WebView2Host::PageRevision),
+      InstanceMethod("currentUri", &WebView2Host::CurrentUri),
+      InstanceMethod("isPageStampCurrent", &WebView2Host::IsPageStampCurrent),
       InstanceMethod("fixtureDebugIdentity", &WebView2Host::FixtureDebugIdentity),
       InstanceMethod("fixtureDebugListenerStatus", &WebView2Host::FixtureDebugListenerStatus),
       InstanceMethod("reportCaptureViewportMismatch", &WebView2Host::ReportCaptureViewportMismatch),
@@ -656,6 +1342,22 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   HRESULT FailAt(const char* step, HRESULT result) {
     if (FAILED(result)) failureStep_ = step;
     return result;
+  }
+
+  bool AdvancePageRevision(bool mainNavigation) {
+    constexpr uint64_t maximumSafeInteger = 9007199254740991ULL;
+    if (pageRevision_ >= maximumSafeInteger ||
+        (mainNavigation && navigationGeneration_ >= maximumSafeInteger)) {
+      processFailed_ = true;
+      loaded_ = false;
+      if (!SetNativeManualInput(false)) inputGateReady_ = false;
+      if (hostWindow_ && IsWindow(hostWindow_)) ShowWindow(hostWindow_, SW_HIDE);
+      if (controller_) controller_->put_IsVisible(FALSE);
+      return false;
+    }
+    ++pageRevision_;
+    if (mainNavigation) ++navigationGeneration_;
+    return true;
   }
 
   static Napi::Value RuntimeVersion(const Napi::CallbackInfo& info) {
@@ -873,7 +1575,11 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
                   hasNavigationId_ = SUCCEEDED(args->get_NavigationId(&navigationId));
                   if (hasNavigationId_) navigationId_ = navigationId;
                   navigationRequested_ = false;
-                  ++navigationGeneration_;
+                  if (!AdvancePageRevision(true)) {
+                    CoTaskMemFree(uri);
+                    args->put_Cancel(TRUE);
+                    return S_OK;
+                  }
                   navigationPending_ = true;
                   navigationError_ = -1;
                 }
@@ -905,6 +1611,10 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
               const HRESULT uriResult = args->get_Uri(&uri);
               if (authorReferenceEnabled_ && SUCCEEDED(uriResult) &&
                   IsHttpAuthorUri(uri)) {
+                if (!AdvancePageRevision(false)) {
+                  CoTaskMemFree(uri);
+                  return args->put_Cancel(TRUE);
+                }
                 CoTaskMemFree(uri);
                 return S_OK;
               }
@@ -1044,9 +1754,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
                 Reject(loadPending_, "The browser process failed.");
                 Reject(capturePending_, "The browser process failed.");
                 Reject(fixtureIdentityPending_, "The fixture target identity is unavailable.");
+                Reject(pageReadPending_, "The page could not be read safely.");
               });
               loadPending_.reset();
+              pageReadPending_.reset();
               FinishLoadRef();
+              FinishPageReadRef();
               if (processFailure_) {
                 InJs(env, [&] { processFailure_.Call({}); });
               }
@@ -1788,9 +2501,323 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       return info.Env().Undefined();
     }
     Napi::Object capabilities = Napi::Object::New(info.Env());
-    capabilities.Set("viewportRevision", "unsupported");
-    capabilities.Set("textVisibility", "unsupported");
+    const char* status = authorReferenceEnabled_ ? "supported" : "unsupported";
+    capabilities.Set("viewportRevision", status);
+    capabilities.Set("textVisibility", status);
     return capabilities;
+  }
+
+  Napi::Value InitializePageTracker(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 0 || !authorReferenceEnabled_ || !webView_ ||
+        !loaded_ || closed_ || processFailed_ || navigationPending_ ||
+        popupPending_ || popupController_) {
+      Napi::Error::New(env, "The page revision tracker is unavailable.")
+          .ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    pageTrackerInitialized_ = true;
+    auto result = Napi::Promise::Deferred::New(env);
+    result.Resolve(env.Undefined());
+    return result.Promise();
+  }
+
+  Napi::Value PageRevision(const Napi::CallbackInfo& info) {
+    if (info.Length() != 0 || !authorReferenceEnabled_ ||
+        !pageTrackerInitialized_ || closed_ || processFailed_ ||
+        pageRevision_ == 0 || pageRevision_ > 9007199254740991ULL) {
+      Napi::Error::New(info.Env(), "The native page revision is unavailable.")
+          .ThrowAsJavaScriptException();
+      return info.Env().Undefined();
+    }
+    return Napi::Number::New(info.Env(), static_cast<double>(pageRevision_));
+  }
+
+  Napi::Value CurrentUri(const Napi::CallbackInfo& info) {
+    if (info.Length() != 0 || !authorReferenceEnabled_ || !webView_ ||
+        closed_ || processFailed_) {
+      return info.Env().Null();
+    }
+    LPWSTR source = nullptr;
+    if (FAILED(webView_->get_Source(&source)) || !source) return info.Env().Null();
+    const std::string uri = ToUtf8(source);
+    CoTaskMemFree(source);
+    return uri.empty() ? info.Env().Null() : Napi::String::New(info.Env(), uri);
+  }
+
+  Napi::Value IsPageStampCurrent(const Napi::CallbackInfo& info) {
+    if (info.Length() != 1 || !info[0].IsObject() || info[0].IsArray()) {
+      return Napi::Boolean::New(info.Env(), false);
+    }
+    const auto stamp = info[0].As<Napi::Object>();
+    const auto keys = stamp.GetPropertyNames();
+    if (keys.Length() != 6 || !stamp.Get("browserId").IsString() ||
+        !stamp.Get("ownerGeneration").IsNumber() ||
+        !stamp.Get("connectionRevision").IsNumber() ||
+        !stamp.Get("navigationGeneration").IsNumber() ||
+        !stamp.Get("pageRevision").IsNumber() ||
+        !stamp.Get("controlEpoch").IsNumber()) {
+      return Napi::Boolean::New(info.Env(), false);
+    }
+    const double navigationGeneration = stamp.Get("navigationGeneration")
+        .As<Napi::Number>().DoubleValue();
+    const double pageRevision = stamp.Get("pageRevision").As<Napi::Number>().DoubleValue();
+    return Napi::Boolean::New(info.Env(),
+        authorReferenceEnabled_ && pageTrackerInitialized_ && webView_ &&
+        !closed_ && !processFailed_ && !navigationPending_ &&
+        std::isfinite(navigationGeneration) &&
+        navigationGeneration == static_cast<double>(navigationGeneration_) &&
+        std::isfinite(pageRevision) &&
+        pageRevision >= 1 && pageRevision <= 9007199254740991.0);
+  }
+
+  Napi::Value ReadPageInfo(const Napi::CallbackInfo& info) {
+    return StartPageRead(info, false);
+  }
+
+  Napi::Value ReadVisiblePage(const Napi::CallbackInfo& info) {
+    return StartPageRead(info, true);
+  }
+
+  Napi::Value StartPageRead(const Napi::CallbackInfo& info, bool includeText) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 0 || !authorReferenceEnabled_ ||
+        !pageTrackerInitialized_ || !webView_ || !loaded_ ||
+        closed_ || processFailed_ || navigationPending_ ||
+        popupPending_ || popupController_ || pageReadPending_ ||
+        pageRevision_ == 0 || pageRevision_ > 9007199254740991ULL) {
+      Napi::Error::New(env, "The page could not be read safely.")
+          .ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    auto pending = std::make_shared<Pending>(env);
+    pageReadPending_ = pending;
+    pageReadIncludesText_ = includeText;
+    pageReadRevision_ = pageRevision_;
+    pageReadNavigationGeneration_ = navigationGeneration_;
+    Ref();
+    pageReadRefHeld_ = true;
+    const Napi::Promise promise = pending->deferred.Promise();
+    auto run = std::make_shared<PageReadRun>();
+    const HRESULT result = webView_->CallDevToolsProtocolMethod(
+        L"Page.getFrameTree", L"{}",
+        Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [this, env, pending, run](HRESULT status, LPCWSTR response) -> HRESULT {
+              if (pageReadPending_ != pending) return S_OK;
+              if (FAILED(status) || !response || closed_ || processFailed_) {
+                FinishPageRead(env, pending, nullptr);
+                return S_OK;
+              }
+              const std::string tree = ToUtf8(response);
+              if (pageReadIncludesText_ && tree.size() > 64 * 1024) {
+                FinishPageRead(env, pending, nullptr);
+                return S_OK;
+              }
+              const auto frameId = ReadRootFrameId(tree);
+              if (!frameId || !IsSafeFrameId(*frameId)) {
+                FinishPageRead(env, pending, nullptr);
+                return S_OK;
+              }
+              if (pageReadIncludesText_) {
+                auto frames = ReadPageFrameTree(tree);
+                if (!frames || frames->empty() || frames->front().id != *frameId) {
+                  FinishPageRead(env, pending, nullptr);
+                  return S_OK;
+                }
+                run->frames = std::move(*frames);
+              } else {
+                run->frames.push_back({*frameId, std::nullopt});
+              }
+              StartPageWorld(env, pending, run, 0);
+              return S_OK;
+            }).Get());
+    if (FAILED(result)) FinishPageRead(env, pending, nullptr);
+    return promise;
+  }
+
+  void StartPageWorld(
+      Napi::Env env, PendingPtr pending, std::shared_ptr<PageReadRun> run,
+      size_t frameIndex) {
+    if (pageReadPending_ != pending || closed_ || processFailed_ ||
+        navigationPending_ || pageReadRevision_ != pageRevision_ ||
+        pageReadNavigationGeneration_ != navigationGeneration_) {
+      FinishPageRead(env, pending, nullptr);
+      return;
+    }
+    if (frameIndex >= run->frames.size()) {
+      FinishPageRead(env, pending, nullptr);
+      return;
+    }
+    const std::string& frameId = run->frames[frameIndex].id;
+    const std::string parameters = "{\"frameId\":" + JsonQuote(frameId) +
+        ",\"worldName\":\"DemoCreatorFixedPageCollector\",\"grantUniveralAccess\":false}";
+    const HRESULT result = webView_->CallDevToolsProtocolMethod(
+        L"Page.createIsolatedWorld", ToWide(parameters).c_str(),
+        Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [this, env, pending, run, frameIndex](HRESULT status, LPCWSTR response) -> HRESULT {
+              if (pageReadPending_ != pending) return S_OK;
+              if (FAILED(status) || !response || closed_ || processFailed_ ||
+                  navigationPending_ || pageReadRevision_ != pageRevision_ ||
+                  pageReadNavigationGeneration_ != navigationGeneration_) {
+                FinishPageRead(env, pending, nullptr);
+                return S_OK;
+              }
+              const auto contextId = ReadJsonUint32Field(ToUtf8(response), "executionContextId");
+              if (!contextId || *contextId == 0) {
+                FinishPageRead(env, pending, nullptr);
+                return S_OK;
+              }
+              StartPageEvaluation(env, pending, run, frameIndex, *contextId);
+              return S_OK;
+            }).Get());
+    if (FAILED(result)) FinishPageRead(env, pending, nullptr);
+  }
+
+  void StartPageEvaluation(
+      Napi::Env env, PendingPtr pending, std::shared_ptr<PageReadRun> run,
+      size_t frameIndex, uint32_t contextId) {
+    if (pageReadPending_ != pending || closed_ || processFailed_ ||
+        navigationPending_ || pageReadRevision_ != pageRevision_ ||
+        pageReadNavigationGeneration_ != navigationGeneration_) {
+      FinishPageRead(env, pending, nullptr);
+      return;
+    }
+    const size_t documentsEncountered = pageReadIncludesText_ ? run->frames.size() : 1;
+    const std::string expectedOrigin = frameIndex == 0 ? "" : run->rootOrigin;
+    const std::string expression = PageCollectorScript(
+        pageReadIncludesText_, pageReadRevision_, documentsEncountered, expectedOrigin);
+    const std::string parameters = "{\"expression\":" + JsonQuote(expression) +
+        ",\"contextId\":" + std::to_string(contextId) +
+        ",\"returnByValue\":true,\"awaitPromise\":true}";
+    const HRESULT evaluateResult = webView_->CallDevToolsProtocolMethod(
+        L"Runtime.evaluate", ToWide(parameters).c_str(),
+        Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [this, env, pending, run, frameIndex](HRESULT status, LPCWSTR response) -> HRESULT {
+              if (pageReadPending_ != pending) return S_OK;
+              if (FAILED(status) || !response || closed_ || processFailed_ ||
+                  navigationPending_ || pageReadRevision_ != pageRevision_ ||
+                  pageReadNavigationGeneration_ != navigationGeneration_) {
+                FinishPageRead(env, pending, nullptr);
+                return S_OK;
+              }
+              const std::string protocolResult = ToUtf8(response);
+              const auto encoded = ReadJsonStringField(
+                  protocolResult, "value", 0, protocolResult.size());
+              if (!encoded) {
+                FinishPageRead(env, pending, nullptr);
+                return S_OK;
+              }
+              const auto decoded = DecodeBase64(*encoded);
+              if (!decoded || decoded->size() > 128 * 1024 ||
+                  decoded->size() < 2 || decoded->front() != '{' ||
+                  decoded->back() != '}') {
+                FinishPageRead(env, pending, nullptr);
+                return S_OK;
+              }
+              const auto crossOrigin = ReadJsonBooleanField(*decoded, "crossOrigin");
+              if (crossOrigin && *crossOrigin) {
+                if (frameIndex == 0) {
+                  FinishPageRead(env, pending, nullptr);
+                  return S_OK;
+                }
+                run->crossOriginFrame = true;
+              } else {
+                const auto nodeVisits = ReadJsonUint32Field(*decoded, "nodeVisits");
+                const auto textBase64 = ReadJsonStringField(
+                    *decoded, "textBase64", 0, decoded->size());
+                std::optional<std::string> text;
+                if (textBase64) {
+                  if (textBase64->empty()) text = std::string();
+                  else text = DecodeBase64(*textBase64);
+                }
+                if (!nodeVisits || *nodeVisits > 20000 - run->nodeVisits ||
+                    !text || text->size() > 65536 - run->text.size()) {
+                  FinishPageRead(env, pending, nullptr);
+                  return S_OK;
+                }
+                run->nodeVisits += *nodeVisits;
+                run->text += *text;
+                if (frameIndex == 0) {
+                  const auto titleBase64 = ReadJsonStringField(
+                      *decoded, "titleBase64", 0, decoded->size());
+                  const auto originBase64 = ReadJsonStringField(
+                      *decoded, "originBase64", 0, decoded->size());
+                  const auto widthCss = ReadJsonNumberField(*decoded, "widthCss");
+                  const auto heightCss = ReadJsonNumberField(*decoded, "heightCss");
+                  const auto dpr = ReadJsonNumberField(*decoded, "dpr");
+                  std::optional<std::string> title;
+                  if (titleBase64) {
+                    if (titleBase64->empty()) title = std::string();
+                    else title = DecodeBase64(*titleBase64);
+                  }
+                  const auto origin = originBase64 ? DecodeBase64(*originBase64) : std::nullopt;
+                  if (!title || !origin || origin->empty() ||
+                      !widthCss || !heightCss || !dpr ||
+                      std::strtod(widthCss->c_str(), nullptr) <= 0 ||
+                      std::strtod(heightCss->c_str(), nullptr) <= 0 ||
+                      std::strtod(dpr->c_str(), nullptr) <= 0) {
+                    FinishPageRead(env, pending, nullptr);
+                    return S_OK;
+                  }
+                  run->title = *title;
+                  run->rootOrigin = *origin;
+                  run->widthCss = *widthCss;
+                  run->heightCss = *heightCss;
+                  run->dpr = *dpr;
+                } else if (run->rootOrigin.empty()) {
+                  FinishPageRead(env, pending, nullptr);
+                  return S_OK;
+                }
+              }
+              if (frameIndex + 1 < run->frames.size()) {
+                StartPageWorld(env, pending, run, frameIndex + 1);
+                return S_OK;
+              }
+              const size_t documentsEncountered =
+                  pageReadIncludesText_ ? run->frames.size() : 1;
+              std::string pageResult =
+                  "{\"text\":" + JsonQuote(run->text) +
+                  ",\"title\":" + JsonQuote(run->title) +
+                  ",\"documentsEncountered\":" + std::to_string(documentsEncountered) +
+                  ",\"omissions\":[\"form-value\",\"canvas\"";
+              if (run->crossOriginFrame) pageResult += ",\"cross-origin-frame\"";
+              pageResult += "],\"pageRevision\":" + std::to_string(pageReadRevision_) +
+                  ",\"viewport\":{\"widthCss\":" + run->widthCss +
+                  ",\"heightCss\":" + run->heightCss +
+                  ",\"dpr\":" + run->dpr +
+                  ",\"utf8Bytes\":" + std::to_string(run->text.size()) + "}}";
+              if (pageResult.size() > 128 * 1024) {
+                FinishPageRead(env, pending, nullptr);
+                return S_OK;
+              }
+              FinishPageRead(env, pending, pageResult.c_str());
+              return S_OK;
+            }).Get());
+    if (FAILED(evaluateResult)) FinishPageRead(env, pending, nullptr);
+  }
+
+  void FinishPageRead(Napi::Env env, PendingPtr pending, const char* result) {
+    if (pageReadPending_ != pending) return;
+    const bool current = result && !closed_ && !processFailed_ &&
+        !navigationPending_ && pageReadRevision_ == pageRevision_ &&
+        pageReadNavigationGeneration_ == navigationGeneration_;
+    pageReadPending_.reset();
+    FinishPageReadRef();
+    InJs(env, [&] {
+      if (!current) {
+        Reject(pending, "The page could not be read safely.");
+      } else {
+        Resolve(pending, Napi::String::New(env, result));
+      }
+    });
+  }
+
+  void FinishPageReadRef() {
+    if (pageReadRefHeld_) {
+      pageReadRefHeld_ = false;
+      Unref();
+    }
+    MaybeUninitializeCom();
   }
 
   Napi::Value CaptureLocal(const Napi::CallbackInfo& info) {
@@ -1970,7 +2997,8 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     state.Set("processFailed", Napi::Boolean::New(env, processFailed_));
     state.Set("inputGateReady", Napi::Boolean::New(env, inputGateReady_));
     state.Set("manualInputEnabled", Napi::Boolean::New(env, manualInputEnabled_));
-    state.Set("navigationGeneration", Napi::Number::New(env, navigationGeneration_));
+    state.Set("navigationGeneration", Napi::Number::New(
+        env, static_cast<double>(navigationGeneration_)));
     state.Set("navigationPending", Napi::Boolean::New(env, navigationPending_));
     state.Set("navigationError", Napi::Number::New(env, navigationError_));
     state.Set("popupStatus", Napi::String::New(env,
@@ -2086,11 +3114,14 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       Reject(loadPending_, "The browser was closed.");
       Reject(capturePending_, "The browser was closed.");
       Reject(fixtureIdentityPending_, "The fixture target identity is unavailable.");
+      Reject(pageReadPending_, "The page could not be read safely.");
     });
     initPending_.reset();
     loadPending_.reset();
     capturePending_.reset();
     fixtureIdentityPending_.reset();
+    pageReadPending_.reset();
+    FinishPageReadRef();
     return Napi::Boolean::New(info.Env(), CloseNative());
   }
 
@@ -2279,7 +3310,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   void MaybeUninitializeCom() {
     if (comInitialized_ && nativeCloseSucceeded_ &&
         !initRefHeld_ && !loadRefHeld_ && !captureRefHeld_ &&
-        !fixtureIdentityRefHeld_ && !popupRefHeld_) {
+        !fixtureIdentityRefHeld_ && !pageReadRefHeld_ && !popupRefHeld_) {
       comInitialized_ = false;
       CoUninitialize();
     }
@@ -2347,6 +3378,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   PendingPtr loadPending_;
   PendingPtr capturePending_;
   PendingPtr fixtureIdentityPending_;
+  PendingPtr pageReadPending_;
   EventRegistrationToken navigationToken_{};
   EventRegistrationToken frameNavigationToken_{};
   EventRegistrationToken navigationCompletedToken_{};
@@ -2374,6 +3406,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   bool loadRefHeld_ = false;
   bool captureRefHeld_ = false;
   bool fixtureIdentityRefHeld_ = false;
+  bool pageReadRefHeld_ = false;
   bool closed_ = false;
   bool closeAttempted_ = false;
   bool nativeCloseSucceeded_ = false;
@@ -2381,7 +3414,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   bool processFailed_ = false;
   bool fixtureDebuggingEnabled_ = false;
   bool authorReferenceEnabled_ = false;
-  uint32_t navigationGeneration_ = 0;
+  uint64_t navigationGeneration_ = 0;
+  uint64_t pageRevision_ = 0;
+  uint64_t pageReadRevision_ = 0;
+  uint64_t pageReadNavigationGeneration_ = 0;
+  bool pageTrackerInitialized_ = false;
+  bool pageReadIncludesText_ = false;
   bool inputGateReady_ = false;
   bool manualInputEnabled_ = false;
   bool initialNavigationSeen_ = false;
