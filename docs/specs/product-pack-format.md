@@ -230,8 +230,20 @@ proposals, not an implemented schema.
 - Pack-owned references remain separate from project-owned references. Supply,
   redaction, rights, and refresh use the
   [production reference workflow](./demo-authoring-pipeline.md#references-in-demo-production-proposed).
-- A public web reference capture can come from any host. Its URL must use
-  HTTPS and the default port, and it must not contain a user name or password.
+- A public web reference capture can come from any public host. Its URL must
+  use HTTPS and the default port, and it must not contain a user name or
+  password. The URL must not name a local or private network host:
+  - `localhost`, a name that ends in `.localhost`, or a name without a dot;
+  - an IPv4 address in `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`,
+    `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, or `192.168.0.0/16`;
+  - the IPv6 address `::1` or `::`, an address in `fc00::/7` or `fe80::/10`,
+    or an IPv4-mapped (`::ffff:`) form of a blocked IPv4 address.
+
+  The check uses the host name after URL parsing, so other IPv4 forms such as
+  `2130706433` are checked as `127.0.0.1`. The check does not resolve DNS
+  names. A public name that resolves to a private address is not blocked.
+  This rule applies to capture receipts. Navigation in the reference browser
+  uses a separate HTTP or HTTPS check that does not block these hosts.
   The receipt uses source ID `public-web` and the product-build label
   "Public web reference capture; not a product build." Receipts saved earlier
   keep source ID `bing-public-web`.
