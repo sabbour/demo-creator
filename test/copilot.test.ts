@@ -567,14 +567,6 @@ test("session settings isolate generation to one description and a fixed schema"
         png.writeUInt32BE(1, 16);
         png.writeUInt32BE(1, 20);
         const pngHash = sha256(png);
-        const provenance = {
-          source: { origin: "https://example.test", path: "/account" },
-          captureStartedAt: "2026-11-09T00:00:00.000Z",
-          capturedAt: "2026-11-09T00:00:00.000Z",
-          viewport: { widthCss: 100, heightCss: 80, dpr: 1 },
-          coverage: "viewport-only",
-          omissions: []
-        };
         const representations = {
           text: "Visible page text",
           png: {
@@ -586,23 +578,33 @@ test("session settings isolate generation to one description and a fixed schema"
             pixelHeight: 1
           }
         };
-        const prompt = JSON.stringify({
-          message: "Review this page.",
-          editions: [{ editionId: "edition-1", story }],
-          reviewedPage: {
-            payloadSha256: sha256(canonicalJson({ representations, provenance })),
-            provenance,
-            text: representations.text,
-            png: {
-              mimeType: "image/png",
-              sha256: pngHash,
-              byteLength: png.length,
-              pixelWidth: 1,
-              pixelHeight: 1,
-              attachmentIndex: 0
+        const promptForOrigin = (origin: string) => {
+          const provenance = {
+            source: { origin, path: "/account" },
+            captureStartedAt: "2026-11-09T00:00:00.000Z",
+            capturedAt: "2026-11-09T00:00:00.000Z",
+            viewport: { widthCss: 100, heightCss: 80, dpr: 1 },
+            coverage: "viewport-only",
+            omissions: []
+          };
+          return JSON.stringify({
+            message: "Review this page.",
+            editions: [{ editionId: "edition-1", story }],
+            reviewedPage: {
+              payloadSha256: sha256(canonicalJson({ representations, provenance })),
+              provenance,
+              text: representations.text,
+              png: {
+                mimeType: "image/png",
+                sha256: pngHash,
+                byteLength: png.length,
+                pixelWidth: 1,
+                pixelHeight: 1,
+                attachmentIndex: 0
+              }
             }
-          }
-        });
+          });
+        };
         const attachments = [{
           type: "blob" as const,
           data: png.toString("base64"),
@@ -618,8 +620,8 @@ test("session settings isolate generation to one description and a fixed schema"
           const reviewedPageOptions = {
             beforeDispatch: () => { dispatches.push("allowed"); }
           };
-          const result = await service.generateChatBatch(
-            prompt,
+          const sendReviewedPage = (origin: string) => service.generateChatBatch(
+            promptForOrigin(origin),
             "unknown-model",
             undefined,
             attachments,
@@ -627,29 +629,33 @@ test("session settings isolate generation to one description and a fixed schema"
             undefined,
             reviewedPageOptions
           );
-          assert.equal(result.message, "Page draft ready.");
-          assert.equal(fake.sendCount, 1);
-          assert.deepEqual(fake.attachments, attachments);
-          assert.deepEqual(dispatches, ["allowed"]);
+          const acceptedOrigins = [
+            "http://127.0.0.1:43123",
+            "http://localhost:43123",
+            "https://example.test"
+          ];
+          for (const [index, origin] of acceptedOrigins.entries()) {
+            const result = await sendReviewedPage(origin);
+            assert.equal(result.message, "Page draft ready.");
+            assert.equal(fake.sendCount, index + 1);
+            assert.deepEqual(fake.attachments, attachments);
+          }
+          assert.deepEqual(dispatches, acceptedOrigins.map(() => "allowed"));
+
+          await assert.rejects(() => sendReviewedPage("http://example.test:43123"));
+          assert.equal(fake.sendCount, acceptedOrigins.length);
+          assert.deepEqual(dispatches, acceptedOrigins.map(() => "allowed"));
 
           const modelError = new Error("The requested model failed in the SDK.");
           fake.generationError = modelError;
-          await assert.rejects(() => service.generateChatBatch(
-            prompt,
-            "unknown-model",
-            undefined,
-            attachments,
-            undefined,
-            undefined,
-            reviewedPageOptions
-          ), (error: unknown) => {
+          await assert.rejects(() => sendReviewedPage("http://127.0.0.1:43123"), (error: unknown) => {
             assert.ok(error instanceof Error);
             assert.equal(error.message, copilotRequestFailedMessage);
             assert.equal(error.cause, modelError);
             return true;
           });
-          assert.equal(fake.sendCount, 2);
-          assert.deepEqual(dispatches, ["allowed", "allowed"]);
+          assert.equal(fake.sendCount, acceptedOrigins.length + 1);
+          assert.deepEqual(dispatches, [...acceptedOrigins.map(() => "allowed"), "allowed"]);
         } finally {
           await service.stop();
           await testDirectory.cleanup();

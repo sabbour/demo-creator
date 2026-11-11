@@ -1786,7 +1786,10 @@ function assertReviewedPagePayload(
   const page = request.reviewedPage;
   const origin = new URL(page.provenance.source.origin);
   const safeSource = safePageSource(`${page.provenance.source.origin}${page.provenance.source.path}`);
-  if (origin.protocol !== "https:" || origin.origin !== page.provenance.source.origin ||
+  const isLocalHttpOrigin = origin.protocol === "http:" &&
+    (origin.hostname === "localhost" || origin.hostname === "127.0.0.1");
+  if ((origin.protocol !== "https:" && !isLocalHttpOrigin) ||
+      origin.origin !== page.provenance.source.origin ||
       safeSource.origin !== page.provenance.source.origin ||
       safeSource.path !== page.provenance.source.path ||
       page.provenance.source.path.includes("?") ||

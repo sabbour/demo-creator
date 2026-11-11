@@ -233,7 +233,12 @@ const reviewedPageChatContextSchema = z.object({
   payloadSha256: z.string().regex(/^[a-f0-9]{64}$/),
   provenance: z.object({
     source: z.object({
-      origin: z.string().url().refine((value) => new URL(value).protocol === "https:"),
+      origin: z.string().url().refine((value) => {
+        const origin = new URL(value);
+        return origin.protocol === "https:" ||
+          (origin.protocol === "http:" &&
+            (origin.hostname === "localhost" || origin.hostname === "127.0.0.1"));
+      }),
       path: z.string().min(1)
     }).strict(),
     captureStartedAt: z.string().datetime({ offset: true }),
