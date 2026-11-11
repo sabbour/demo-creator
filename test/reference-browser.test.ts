@@ -969,6 +969,7 @@ async function makeM1dProjectHarness(
   options: {
     failTransport?: Error;
     beforeDispatch?: () => void;
+    afterDispatch?: () => Promise<void>;
     collectorSupported?: boolean;
     beforeOwnerCheck?: () => Promise<void>;
     createCaptureImage?: (png: Uint8Array) => TestCaptureImage;
@@ -1050,6 +1051,7 @@ async function makeM1dProjectHarness(
       transportedPrompt = prompt;
       transportedAttachments = attachments.map((attachment) => ({ ...attachment }));
       transportModelId = modelId;
+      await options.afterDispatch?.();
       if (options.failTransport) throw options.failTransport;
       return {
         message: "Draft ready",
@@ -2051,10 +2053,54 @@ test("cancelling the page request during Send denies dispatch", async (t) => {
   const { send } = await reviewConnectedPage(harness);
   cancel = () => controller.cancelPageRead(window, send.requestId);
 
-  await assert.rejects(controller.sendWithReviewedPage(window, send), /changed before Send/);
+  await assert.rejects(controller.sendWithReviewedPage(window, send), /(stopped|changed) before Send/);
   assert.equal(transport.calls, 0);
   assert.equal(transport.aborts, 1);
   await assert.rejects(controller.sendWithReviewedPage(window, send), /not eligible for Send/);
+  assert.equal(transport.calls, 0);
+  await controller.close(window, browserId);
+});
+
+test("cancelling after dispatch stops the transport and discards the late result", async (t) => {
+  let cancel: (() => Promise<void>) | undefined;
+  const harness = await makeM1dProjectHarness(t, { afterDispatch: async () => { await cancel?.(); } });
+  const { controller, window, browserId, transport } = harness;
+  const { send } = await reviewConnectedPage(harness);
+  cancel = () => controller.cancelPageRead(window, send.requestId);
+
+  await assert.rejects(controller.sendWithReviewedPage(window, send), /cannot be recalled/);
+  assert.equal(transport.calls, 1);
+  assert.equal(transport.aborts, 1);
+  await assert.rejects(controller.sendWithReviewedPage(window, send), /not eligible for Send/);
+  assert.equal(transport.calls, 1);
+  await controller.close(window, browserId);
+});
+
+test("a project version change at the final fence denies dispatch", async (t) => {
+  let changeVersion: (() => void) | undefined;
+  const harness = await makeM1dProjectHarness(t, { beforeDispatch: () => changeVersion?.() });
+  const { controller, window, browserId, transport, context } = harness;
+  const { send } = await reviewConnectedPage(harness);
+  changeVersion = () => { context.version = "b".repeat(64); };
+
+  await assert.rejects(controller.sendWithReviewedPage(window, send), /saved version changed/);
+  assert.equal(transport.calls, 0);
+  await assert.rejects(controller.sendWithReviewedPage(window, send), /not eligible for Send/);
+  assert.equal(transport.calls, 0);
+  await controller.close(window, browserId);
+});
+
+test("text-redaction failure publishes no preview and permits no Send", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, host, transport } = harness;
+  const events: Array<{ state: string; evidenceId?: string }> = [];
+  controller.onPageEvidenceStateChanged((_window, event) => { events.push(event); });
+  // Each address grows from 7 to 11 bytes when redacted, so the redacted text exceeds the limit.
+  host.visiblePageText = "a@b.cc ".repeat(9_000);
+
+  await assert.rejects(prepareConnectedPage(harness), /65,536-byte limit/);
+  assert.equal(events.some((event) => event.evidenceId !== undefined), false);
+  assert.equal(events.at(-1)?.state, "failed");
   assert.equal(transport.calls, 0);
   await controller.close(window, browserId);
 });

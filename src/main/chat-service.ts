@@ -682,7 +682,14 @@ export class ChatService {
         },
         (delta) => stream.delta(delta),
         request.reviewedPage
-          ? { beforeDispatch: request.reviewedPage.beforeDispatch }
+          ? {
+              beforeDispatch: () => {
+                if (this.abandonedRequestId === request.requestId) throw new Error("The request was stopped before Send.");
+                assertBatchRequestCurrent(request, this.projectStore.getOpenProjectContext(),
+                  this.copilot.isModelAvailable(request.modelId));
+                request.reviewedPage!.beforeDispatch();
+              }
+            }
           : undefined
       );
       const result = validateChatBatchResult(
