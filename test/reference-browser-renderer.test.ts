@@ -595,14 +595,14 @@ test("renderer harness finish awaits cleanup of a session on a destroyed window"
     pending?: string[];
     retry?: Promise<CloseResult>;
     lastCloseResult?: CloseResult;
+    remainingProfiles?: string[];
   }) => {
     const events: string[] = [];
     const output: Record<string, unknown>[] = [];
-    const selfTest: Record<string, unknown> = {
-      phase: "complete",
-      windowCloseStarted: true,
-      closeHarnessControlRequested: true
-    };
+    const destroyMode = options.remainingProfiles !== undefined;
+    const selfTest: Record<string, unknown> = destroyMode
+      ? { phase: "window-destroyed", sessionActiveAtDestroy: true }
+      : { phase: "complete", windowCloseStarted: true, closeHarnessControlRequested: true };
     const window = { isDestroyed: () => true };
     const controller = {
       listPendingCleanup: (owner: unknown) => {
@@ -622,7 +622,7 @@ test("renderer harness finish awaits cleanup of a session on a destroyed window"
     const finish = new Function(
       "selfTest", "controller", "window", "lastCloseResult", "app", "writeJson", "process",
       "getFailureDiagnostics", "addFailureDiagnostics", "disposeStateObserver", "disposeIpc",
-      "startedAt",
+      "startedAt", "windowDestroyMode", "createdProfiles", "fs",
       `let exitCode = 0; let taskActive = true; let loopbackDebugOperations = 0;
        let externalRequestCount = 0; ${declaration}; return finish;`
     )(
@@ -637,7 +637,10 @@ test("renderer harness finish awaits cleanup of a session on a destroyed window"
       () => undefined,
       () => undefined,
       () => undefined,
-      Date.now()
+      Date.now(),
+      destroyMode,
+      destroyMode ? ["profile-1"] : [],
+      { existsSync: (profile: string) => options.remainingProfiles?.includes(profile) ?? false }
     ) as () => Promise<void>;
     const done = finish();
     for (let i = 0; i < 5; i++) await Promise.resolve();
@@ -678,4 +681,21 @@ test("renderer harness finish awaits cleanup of a session on a destroyed window"
   await idleRun.done;
   assert.deepEqual(idleRun.events, ["write", "exit:0"]);
   assert.equal(idleRun.output[0]?.closeResult, "closed");
+
+  const destroyed = deferred();
+  const destroyedRun = await run({ invalidate: destroyed.promise, remainingProfiles: [] });
+  assert.deepEqual(destroyedRun.events, []);
+  destroyed.resolve({ kind: "closed" });
+  await destroyedRun.done;
+  assert.deepEqual(destroyedRun.events, ["write", "exit:0"]);
+  assert.equal(destroyedRun.selfTest.status, "passed");
+  assert.equal(destroyedRun.selfTest.profilesRemaining, 0);
+
+  const leftover = deferred();
+  const leftoverRun = await run({ invalidate: leftover.promise, remainingProfiles: ["profile-1"] });
+  leftover.resolve({ kind: "closed" });
+  await leftoverRun.done;
+  assert.deepEqual(leftoverRun.events, ["write", "exit:1"]);
+  assert.equal(leftoverRun.selfTest.status, "failed");
+  assert.equal(leftoverRun.selfTest.profilesRemaining, 1);
 });

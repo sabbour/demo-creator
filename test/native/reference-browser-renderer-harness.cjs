@@ -18,7 +18,8 @@ const { isTrustedAppWindow } = require(path.join(repoRoot, "src", "main", "trust
 const { ReferenceBrowserController } = require(path.join(repoRoot, "src", "main", "reference-browser.ts"));
 const { registerReferenceBrowserIpc } = require(path.join(repoRoot, "src", "main", "reference-browser-ipc.ts"));
 const { connectFixtureObservationDriver } = require("./reference-browser-playwright-driver.cjs");
-const selfTestMode = process.argv.includes("--self-test-handoff");
+const windowDestroyMode = process.argv.includes("--self-test-window-destroy");
+const selfTestMode = process.argv.includes("--self-test-handoff") || windowDestroyMode;
 const selfTestStepDeadlineMs = 10_000;
 
 function writeJson(stream, value) {
@@ -85,6 +86,7 @@ async function run() {
   let lastCloseResult;
   let disposeStateObserver = () => undefined;
   const rendererConsoleErrors = [];
+  const createdProfiles = [];
   const selfTest = selfTestMode
     ? {
         status: "running",
@@ -237,6 +239,33 @@ async function run() {
       return Boolean(matched);
     }, failureMessage);
     return matched;
+  }
+
+  async function runWindowDestroySelfTest() {
+    selfTest.phase = "open";
+    await activateRendererControl("open-browser");
+    const ready = await waitForState(
+      (state) => state.kind === "ready" &&
+        state.controlState === "agent" &&
+        state.visible &&
+        state.driverKind === "synthetic-fixture" &&
+        state.taskBound,
+      0,
+      "The fixture did not reach native and CDP ready state."
+    );
+    assert.ok(loopbackDebugOperations > 0, "The fixture must verify its loopback CDP binding.");
+    selfTest.nativeAndCdpReady = true;
+    selfTest.openedControlEpoch = ready.controlEpoch;
+    assert.equal(createdProfiles.length, 1, "The fixture must create one browser profile.");
+    assert.ok(fs.existsSync(createdProfiles[0]), "The browser profile must exist before the window is destroyed.");
+    assert.equal(lastCloseResult, undefined, "The browser must still be open before the window is destroyed.");
+    assert.equal(externalRequestCount, 0, "The fixture must not attempt external requests.");
+    selfTest.sessionActiveAtDestroy = true;
+    selfTest.profileExistedAtDestroy = true;
+
+    // Destroy the owner window without closing the browser first. This emits only "closed".
+    selfTest.phase = "window-destroyed";
+    window.destroy();
   }
 
   async function runHandoffSelfTest() {
@@ -425,6 +454,13 @@ async function run() {
           onLoopbackOperation: () => { loopbackDebugOperations++; }
         }),
       loadNativeAddon: () => require(addonPath),
+      ...(windowDestroyMode ? {
+        createProfile: async (root, prefix) => {
+          const profilePath = await fs.promises.mkdtemp(path.join(root, prefix));
+          createdProfiles.push(profilePath);
+          return profilePath;
+        }
+      } : {}),
       onCloseResult: (result) => {
         lastCloseResult = result;
         if (selfTest) selfTest.browserCloseResult = result.kind;
@@ -500,9 +536,10 @@ async function run() {
       sdkCalls: 0,
       artifactDirectory: path.dirname(preloadPath),
       elapsedMs: Date.now() - startedAt,
-      ...(selfTest ? { mode: "self-test-handoff" } : {})
+      ...(selfTest ? { mode: windowDestroyMode ? "self-test-window-destroy" : "self-test-handoff" } : {})
     });
-    if (selfTest) await runHandoffSelfTest();
+    if (windowDestroyMode) await runWindowDestroySelfTest();
+    else if (selfTest) await runHandoffSelfTest();
   } catch (error) {
     if (selfTest && closing) return;
     if (selfTest) {
@@ -592,15 +629,29 @@ async function run() {
     if (selfTest) {
       selfTest.cleanupResult = closeResult.kind;
       selfTest.cleanupConfirmed = closeResult.kind === "closed";
-      selfTest.status = selfTest.phase === "complete" &&
-        selfTest.windowCloseStarted &&
-        selfTest.closeHarnessControlRequested &&
-        closeResult.kind === "closed"
-        ? "passed"
-        : "failed";
+      if (windowDestroyMode) {
+        selfTest.profilesCreated = createdProfiles.length;
+        selfTest.profilesRemaining = createdProfiles.filter((profile) => fs.existsSync(profile)).length;
+        selfTest.status = selfTest.phase === "window-destroyed" &&
+          selfTest.sessionActiveAtDestroy === true &&
+          closeResult.kind === "closed" &&
+          selfTest.profilesCreated === 1 &&
+          selfTest.profilesRemaining === 0
+          ? "passed"
+          : "failed";
+      } else {
+        selfTest.status = selfTest.phase === "complete" &&
+          selfTest.windowCloseStarted &&
+          selfTest.closeHarnessControlRequested &&
+          closeResult.kind === "closed"
+          ? "passed"
+          : "failed";
+      }
       if (selfTest.status !== "passed" && exitCode === 0) exitCode = 1;
       if (selfTest.status !== "passed") {
-        selfTest.failure ??= "The harness closed before the handoff self-test completed.";
+        selfTest.failure ??= windowDestroyMode
+          ? "The window-destroy self-test did not confirm browser and profile cleanup."
+          : "The harness closed before the handoff self-test completed.";
         addFailureDiagnostics(failureDiagnostics ?? getFailureDiagnostics());
       }
     }
