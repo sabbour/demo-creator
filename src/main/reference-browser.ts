@@ -1980,7 +1980,7 @@ export class ReferenceBrowserController {
       controlEpoch,
       overlayEpoch,
       driver !== null,
-      session.sourceKind === "project"
+      driver !== null || session.sourceKind === "project"
     );
     session.pendingCaptures.add(operation);
     try {
@@ -2019,17 +2019,7 @@ export class ReferenceBrowserController {
       let outputPng = png;
       if (dimensions.width !== session.bounds.width || dimensions.height !== session.bounds.height) {
         const scaleFactor = session.scaleFactor;
-        const canCropQuantizationExcess = scaleFactor !== null &&
-          Number.isFinite(scaleFactor) &&
-          scaleFactor >= 0.5 &&
-          scaleFactor <= 4 &&
-          dimensions.width >= session.bounds.width &&
-          dimensions.height >= session.bounds.height &&
-          (allowSingleAxisExcess ||
-            (dimensions.width > session.bounds.width && dimensions.height > session.bounds.height)) &&
-          dimensions.width <= Math.ceil(Math.ceil(session.bounds.width / scaleFactor) * scaleFactor) &&
-          dimensions.height <= Math.ceil(Math.ceil(session.bounds.height / scaleFactor) * scaleFactor);
-        if (!canCropQuantizationExcess) {
+        if (!canCropQuantizationExcess(dimensions, session.bounds, scaleFactor, allowSingleAxisExcess)) {
           host.reportCaptureViewportMismatch(
             session.bounds.width,
             session.bounds.height,
@@ -2251,8 +2241,22 @@ export class ReferenceBrowserController {
         operationDeadlineMs,
         "The current browser viewport timed out."
       );
-      if (observation.byteLength > captureLimitBytes ||
-          !matchesPngViewport(observation, session.bounds)) {
+      if (observation.byteLength > captureLimitBytes) {
+        throw new Error("The current browser viewport is invalid.");
+      }
+      const dimensions = readPngDimensions(observation);
+      if ((dimensions.width !== session.bounds.width || dimensions.height !== session.bounds.height) &&
+          canCropQuantizationExcess(dimensions, session.bounds, session.scaleFactor, true)) {
+        const raw = observation;
+        observation = cropPngToViewport(
+          raw,
+          dimensions,
+          session.bounds,
+          this.options.createCaptureImage ?? createNativeCaptureImage
+        );
+        if (observation.buffer !== raw.buffer) raw.fill(0);
+      }
+      if (!matchesPngViewport(observation, session.bounds)) {
         throw new Error("The current browser viewport is invalid.");
       }
       this.assertTransitionCurrent(session, generation, epoch, "returning", overlayEpoch);
@@ -3553,6 +3557,26 @@ function isValidFixtureDebugIdentity(
     identity.processId > 0 &&
     typeof identity.targetId === "string" &&
     /^[a-f\d]{32}$/i.test(identity.targetId);
+}
+
+// At a fractional scale, Chromium rounds the CSS viewport up to whole CSS pixels,
+// so a device-scale PNG can be slightly larger than the physical bounds.
+function canCropQuantizationExcess(
+  dimensions: { width: number; height: number },
+  bounds: PhysicalBounds,
+  scaleFactor: number | null,
+  allowSingleAxisExcess: boolean
+): boolean {
+  return scaleFactor !== null &&
+    Number.isFinite(scaleFactor) &&
+    scaleFactor >= 0.5 &&
+    scaleFactor <= 4 &&
+    dimensions.width >= bounds.width &&
+    dimensions.height >= bounds.height &&
+    (allowSingleAxisExcess ||
+      (dimensions.width > bounds.width && dimensions.height > bounds.height)) &&
+    dimensions.width <= Math.ceil(Math.ceil(bounds.width / scaleFactor) * scaleFactor) &&
+    dimensions.height <= Math.ceil(Math.ceil(bounds.height / scaleFactor) * scaleFactor);
 }
 
 function matchesPngViewport(

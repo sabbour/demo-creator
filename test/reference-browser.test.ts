@@ -2283,6 +2283,50 @@ test("return stops when the native input gate does not acknowledge closure", asy
   assert.equal(host.closed, true);
 });
 
+test("fixture driver crops fractional-scale single-axis excess on return and capture", async () => {
+  const host = new FakeHost();
+  const driver = new FakeFixtureDriver();
+  const fixtureTask = makeFixtureTask();
+  const inputPng = makePng(1236, 480);
+  driver.currentViewport = inputPng;
+  const cropRects: Array<{ x: number; y: number; width: number; height: number }> = [];
+  const { controller } = makeController({
+    ...fixtureDriverOptions(host, driver, fixtureTask.task),
+    getScaleFactor: () => 1.5,
+    createCaptureImage: () => makeCaptureImage({
+      sourceSize: { width: 1236, height: 480 },
+      croppedSize: { width: 1235, height: 480 },
+      output: makePng(1235, 480),
+      onCrop: (rect) => { cropRects.push(rect); }
+    })
+  });
+  const window = createWindow(702);
+  window.getContentSize = () => [900, 400];
+  const { browserId } = await openBrowser(controller, window);
+  const initial = await controller.state(window, browserId);
+  assert.equal(initial.kind, "ready");
+  if (initial.kind !== "ready") throw new Error("The fixture driver did not open.");
+  await controller.layout(window, browserId, {
+    x: 0, y: 0, width: 1235 / 1.5, height: 320, sequence: 1, overlayEpoch: 0
+  });
+  const manual = await controller.takeOver(window, browserId, initial.controlEpoch);
+  assert.equal(manual.kind, "ready");
+  if (manual.kind !== "ready") throw new Error("Manual takeover did not complete.");
+
+  const returned = await controller.giveControlBack(window, browserId, manual.controlEpoch);
+  assert.equal(returned.kind, "ready");
+  if (returned.kind === "ready") assert.equal(returned.controlState, "agent");
+  assert.deepEqual(cropRects, [{ x: 0, y: 0, width: 1235, height: 480 }]);
+  assert.deepEqual(fixtureTask.reevaluated, [makePng(1235, 480)]);
+  assert.equal(inputPng[0], 0);
+
+  driver.currentViewport = makePng(1236, 480);
+  const capture = await controller.captureLocal(window, browserId);
+  assert.equal(capture.pixelWidth, 1235);
+  assert.equal(capture.pixelHeight, 480);
+  assert.equal(cropRects.length, 2);
+});
+
 for (const [label, release] of [
   ["returns false", () => false],
   ["throws", () => { throw new Error("Focus release failed."); }]
