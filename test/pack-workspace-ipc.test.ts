@@ -11,7 +11,7 @@ import { PackCreatorWorkspaceService } from "../src/main/pack-creator-workspace.
 import { registerPackWorkspaceIpc } from "../src/main/pack-workspace-ipc.js";
 import { PackStore } from "../src/main/pack-store.js";
 import type { ReferenceBrowserController, ReferenceBrowserWindow } from "../src/main/reference-browser.js";
-import { makeBrief } from "./pack-creator-fixtures.js";
+import { makeBinding, makeBrief } from "./pack-creator-fixtures.js";
 
 test("trusted IPC creates a saved workspace and opens its saved reference", async (t) => {
   const root = path.resolve("test", "fixtures", "reference-browser", `pack-ipc-${randomUUID()}`);
@@ -30,6 +30,93 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
     },
     createEvidenceStore: () => new PackCreatorEvidenceStore(),
     browserOwners: owners, workspaceOwnerDirectory: await realpath(root), onSnapshot: () => undefined
+  });
+
+  await t.test("a delayed create failure cannot close the replacement workspace", async (t) => {
+    const root = path.resolve("test", "fixtures", "reference-browser", `pack-ipc-race-${randomUUID()}`);
+    await mkdir(root, { recursive: true });
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });
+    const window = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false, webContents: contents
+    }) as unknown as ReferenceBrowserWindow;
+    const owners = new PackCreatorBrowserOwnerRegistry();
+    const store = new PackStore(root);
+    const saveBrief = store.saveBrief.bind(store);
+    let rejectFirst!: (error: Error) => void;
+    const firstSave = new Promise<void>((_resolve, reject) => { rejectFirst = reject; });
+    let saves = 0;
+    store.saveBrief = async (...args) => {
+      if (++saves === 1) return firstSave;
+      return saveBrief(...args);
+    };
+    const workspaces = new PackCreatorWorkspaceService({
+      store,
+      model: {
+        isModelAvailable: () => false,
+        generatePackCandidate: async () => { throw new Error("No model request is expected."); }
+      },
+      createEvidenceStore: () => new PackCreatorEvidenceStore(),
+      browserOwners: owners, workspaceOwnerDirectory: await realpath(root), onSnapshot: () => undefined
+    });
+    const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>();
+    const ipc = {
+      handle: (name: string, handler: (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown) => handlers.set(name, handler),
+      removeHandler: (name: string) => handlers.delete(name)
+    } as unknown as IpcMain;
+    const trusted = {} as IpcMainInvokeEvent;
+    const remove = registerPackWorkspaceIpc({
+      ipcMain: ipc, workspaces, browser: {} as ReferenceBrowserController,
+      requireTrustedWindow: () => window as unknown as BrowserWindow
+    });
+    t.after(() => { workspaces.close(window); remove(); });
+    const call = (name: string, ...args: unknown[]) => handlers.get(`pack-workspace:${name}`)!(trusted, ...args);
+    const first = call("create", makeBrief()) as Promise<unknown>;
+    const failed = assert.rejects(first, /first save failed/);
+    assert.equal(saves, 1);
+    const firstId = workspaces.currentSnapshot(window)!.workspaceId;
+    owners.clear(window);
+    assert.equal(workspaces.currentSnapshot(window), null);
+    const second = await call("create", makeBrief()) as NonNullable<ReturnType<typeof workspaces.currentSnapshot>>;
+    assert.notEqual(second.workspaceId, firstId);
+    const edited = await workspaces.command(window, {
+      schemaVersion: 1, kind: "update-brief", binding: makeBinding(second),
+      brief: { ...makeBrief(), request: "Keep these unsaved edits." }
+    });
+    rejectFirst(new Error("first save failed"));
+    await failed;
+    assert.deepEqual(workspaces.currentSnapshot(window), edited);
+    assert.equal(workspaces.currentSnapshot(window)?.brief.request, "Keep these unsaved edits.");
+    assert.equal(owners.getBinding(window)?.workspaceId, second.workspaceId);
+    workspaces.close(window);
+    store.saveBrief = async () => { throw new Error("current save failed"); };
+    await assert.rejects(call("create", makeBrief()) as Promise<unknown>, /current save failed/);
+    assert.equal(workspaces.currentSnapshot(window), null);
+    assert.equal(owners.getBinding(window), null);
+
+    let saved!: () => void;
+    let rejectReloaded!: (error: Error) => void;
+    const savedSignal = new Promise<void>((resolve) => { saved = resolve; });
+    const delayedFailure = new Promise<void>((_resolve, reject) => { rejectReloaded = reject; });
+    store.saveBrief = async (...args) => {
+      await saveBrief(...args);
+      saved();
+      return delayedFailure;
+    };
+    const third = call("create", makeBrief()) as Promise<unknown>;
+    const thirdFailed = assert.rejects(third, /late save failure/);
+    await savedSignal;
+    const thirdId = workspaces.currentSnapshot(window)!.workspaceId;
+    await call("close");
+    const reloaded = await call("load", thirdId) as NonNullable<ReturnType<typeof workspaces.currentSnapshot>>;
+    const reloadedEdit = await workspaces.command(window, {
+      schemaVersion: 1, kind: "update-brief", binding: makeBinding(reloaded),
+      brief: { ...makeBrief(), request: "Keep reloaded edits." }
+    });
+    rejectReloaded(new Error("late save failure"));
+    await thirdFailed;
+    assert.deepEqual(workspaces.currentSnapshot(window), reloadedEdit);
+    assert.equal(owners.getBinding(window)?.workspaceId, thirdId);
   });
   const browser = {
     packOwner: async () => {

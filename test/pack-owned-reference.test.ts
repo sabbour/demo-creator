@@ -20,8 +20,9 @@ function window(): ReferenceBrowserWindow {
 }
 
 test("saved Pack reference resolves only for its current workspace owner", async (t) => {
-  const root = path.resolve("test", "fixtures", "reference-browser", `pack-ref-${randomUUID()}`);
-  await mkdir(root, { recursive: true });
+  const directory = path.resolve("test", "fixtures", "reference-browser", `pack-ref-${randomUUID()}`);
+  await mkdir(directory, { recursive: true });
+  const root = await realpath(directory);
   t.after(() => rm(root, { recursive: true, force: true }));
   const ownerWindow = window();
   const otherWindow = window();
@@ -76,6 +77,7 @@ test("saved Pack reference resolves only for its current workspace owner", async
   await rename(savedDirectory, `${savedDirectory}-original`);
   await mkdir(savedDirectory);
   assert.equal(owners.getBinding(otherWindow), null, "Replacing the workspace must invalidate its owner");
-  await assert.rejects(() => workspaces.listReferences(otherWindow, reloadedOwner), /owner changed/i);
+  assert.equal(workspaces.currentSnapshot(otherWindow), null);
+  await assert.rejects(() => workspaces.listReferences(otherWindow, reloadedOwner), /open a pack workspace/i);
   workspaces.close(otherWindow);
 });

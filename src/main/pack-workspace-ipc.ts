@@ -28,21 +28,7 @@ export function registerPackWorkspaceIpc(options: {
     return current;
   };
   const handlers: Record<string, (window: ReferenceBrowserWindow, ...args: unknown[]) => unknown> = {
-    "pack-workspace:create": async (window, brief) => {
-      const snapshot = options.workspaces.create(window, brief);
-      try {
-        await options.workspaces.saveBrief(window, {
-          workspaceId: snapshot.workspaceId,
-          expectedWorkspaceRevision: snapshot.revision,
-          requestId: null, candidateId: null, expectedCandidateRevision: null,
-          candidateHash: null, browserEpoch: null
-        });
-        return snapshot;
-      } catch (error) {
-        options.workspaces.close(window);
-        throw error;
-      }
-    },
+    "pack-workspace:create": (window, brief) => options.workspaces.createSaved(window, brief),
     "pack-workspace:list": () => options.workspaces.listWorkspaces(),
     "pack-workspace:load": (window, id) => options.workspaces.load(window, packIdSchema.parse(id)),
     "pack-workspace:close": (window) => options.workspaces.close(window),

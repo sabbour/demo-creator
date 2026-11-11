@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { EventEmitter } from "node:events";
-import { realpathSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import path from "node:path";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js";
 import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
@@ -30,6 +32,7 @@ function createHarness(
   loadWorkspace: (workspaceId: string) => Promise<PackStoredWorkspaceV1 | null>,
   modelAvailable = false,
   captureBrowser?: (window: ReferenceBrowserWindow, browserId: string) => Promise<ReferenceBrowserCapture>,
+  workspaceOwnerDirectory = realpathSync("."),
 ) {
   const sent: PackWorkspaceSnapshotV1[] = [];
   const ownerChanges: Array<string | null> = [];
@@ -64,7 +67,7 @@ function createHarness(
     createEvidenceStore: (ownerWindow) =>
       ownerWindow === window ? evidenceStore : new PackCreatorEvidenceStore(),
     browserOwners,
-    workspaceOwnerDirectory: realpathSync("."),
+    workspaceOwnerDirectory,
     ...(captureBrowser ? { captureBrowser } : {}),
     onSnapshot: (_window, snapshot) => sent.push(snapshot),
   });
@@ -514,6 +517,175 @@ test("cancel requires the current full workspace binding, not only its request I
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(service.currentSnapshot(harness.window)?.candidate, null);
   assert.equal(service.currentSnapshot(harness.window)?.request?.status, "cancelled");
+});
+
+test("losing the Pack owner cancels its request and cannot affect a new workspace", async () => {
+  const receipt = makeReceipt();
+  const snapshot = makeWorkspace([receipt]);
+  const response = deferred<unknown>();
+  const modelStarted = deferred<AbortSignal>();
+  const evidenceStore = new PackCreatorEvidenceStore();
+  evidenceStore.register(receipt, {
+    bytes: evidenceBytes(),
+    mimeType: "text/plain",
+    licenseBytes: new TextEncoder().encode("Fixture license."),
+  });
+  const harness = createHarness(async () => ({ snapshot, draftPackage: null }));
+  const service = new PackCreatorWorkspaceService({
+    store: {
+      loadWorkspace: async () => ({ snapshot, draftPackage: null }),
+      saveDraft: async () => {},
+    } as unknown as PackStore,
+    model: {
+      isModelAvailable: () => true,
+      generatePackCandidate: async (_prompt, _modelId, _attachments, signal) => {
+        modelStarted.resolve(signal);
+        return response.promise;
+      },
+    },
+    createEvidenceStore: () => evidenceStore,
+    browserOwners: harness.browserOwners,
+    workspaceOwnerDirectory: realpathSync("."),
+    onSnapshot: () => {},
+  });
+  const opened = await service.load(harness.window, snapshot.workspaceId);
+  assert.ok(opened);
+  await service.command(harness.window, {
+    schemaVersion: 1,
+    kind: "review-send",
+    binding: makeBinding(opened),
+    review: makeReview(opened),
+  });
+  const signal = await modelStarted.promise;
+  harness.browserOwners.clear(harness.window);
+  assert.equal(signal.aborted, true);
+  assert.equal(service.currentSnapshot(harness.window), null);
+  await assert.rejects(service.command(harness.window, {
+    schemaVersion: 1, kind: "review-send", binding: makeBinding(opened), review: makeReview(opened),
+  }), /open a pack workspace/i);
+
+  const next = service.create(harness.window, makeBrief());
+  response.resolve(null);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(service.currentSnapshot(harness.window), next);
+  assert.equal(harness.browserOwners.getBinding(harness.window)?.workspaceId, next.workspaceId);
+  service.close(harness.window);
+});
+
+test("replacing an owner at the same workspace revision closes the workspace", () => {
+  const harness = createHarness(async () => null);
+  const opened = harness.service.create(harness.window, makeBrief());
+  const initialOwner = harness.browserOwners.getBinding(harness.window)!;
+  harness.browserOwners.bind(
+    harness.window, opened.workspaceId, opened.revision, realpathSync("test"),
+  );
+  assert.equal(harness.service.currentSnapshot(harness.window), null);
+  assert.equal(harness.browserOwners.getBinding(harness.window), null);
+  assert.throws(() => harness.browserOwners.assertCurrent(initialOwner), /owner changed/i);
+  const next = harness.service.create(harness.window, makeBrief());
+  assert.notEqual(next.workspaceId, opened.workspaceId);
+  harness.service.close(harness.window);
+});
+
+test("owner replacement during snapshot publication closes instead of publishing stale state", async (t) => {
+  const harness = createHarness(async () => null);
+  const opened = harness.service.create(harness.window, makeBrief());
+  let replaced = false;
+  const unsubscribe = harness.browserOwners.onChanged((window) => {
+    const owner = harness.browserOwners.getBinding(window);
+    if (!replaced && owner && owner.revision > opened.revision) {
+      replaced = true;
+      harness.browserOwners.bind(window, owner.workspaceId, owner.revision, realpathSync("test"));
+    }
+  });
+  t.mock.method(console, "error", () => {});
+  await assert.rejects(harness.service.command(harness.window, {
+    schemaVersion: 1,
+    kind: "update-brief",
+    binding: makeBinding(opened),
+    brief: { ...makeBrief(), request: "Changed request." },
+  }), /owner changed/i);
+  assert.equal(replaced, true);
+  assert.equal(harness.service.currentSnapshot(harness.window), null);
+  assert.equal(harness.browserOwners.getBinding(harness.window), null);
+  assert.equal(harness.sent.length, 1);
+  unsubscribe();
+});
+
+test("a directory swap during publication cannot bind or publish the old workspace", async (t) => {
+  const directory = path.resolve(`.owner-revocation-${randomUUID()}`);
+  const oldDirectory = `${directory}-old`;
+  mkdirSync(directory);
+  const harness = createHarness(async () => null, false, undefined, realpathSync(directory));
+  try {
+    const opened = harness.service.create(harness.window, makeBrief());
+    const getBinding = harness.browserOwners.getBinding.bind(harness.browserOwners);
+    let swapped = false;
+    harness.browserOwners.getBinding = (window) => {
+      if (!swapped && harness.service.currentSnapshot(window)?.revision === opened.revision + 1) {
+        swapped = true;
+        renameSync(directory, oldDirectory);
+        mkdirSync(directory);
+      }
+      return getBinding(window);
+    };
+    t.mock.method(console, "error", () => {});
+    await assert.rejects(harness.service.command(harness.window, {
+      schemaVersion: 1,
+      kind: "update-brief",
+      binding: makeBinding(opened),
+      brief: { ...makeBrief(), request: "Changed request." },
+    }), /owner changed|open a pack workspace/i);
+    assert.equal(swapped, true);
+    assert.equal(harness.service.currentSnapshot(harness.window), null);
+    assert.equal(getBinding(harness.window), null);
+    assert.deepEqual(harness.ownerChanges, [opened.workspaceId, null]);
+    assert.deepEqual(harness.sent, [opened]);
+  } finally {
+    harness.service.close(harness.window);
+    rmSync(directory, { recursive: true, force: true });
+    rmSync(oldDirectory, { recursive: true, force: true });
+  }
+});
+
+test("a failed create cannot close a replacement workspace or clear its evidence", () => {
+  const harness = createHarness(async () => null);
+  const stores: PackCreatorEvidenceStore[] = [];
+  let replacement: PackWorkspaceSnapshotV1 | undefined;
+  let service!: PackCreatorWorkspaceService;
+  service = new PackCreatorWorkspaceService({
+    store: { loadWorkspace: async () => null } as unknown as PackStore,
+    model: {
+      isModelAvailable: () => false,
+      generatePackCandidate: async () => { throw new Error("Unexpected model request."); },
+    },
+    createEvidenceStore: () => {
+      const store = new PackCreatorEvidenceStore();
+      stores.push(store);
+      return store;
+    },
+    browserOwners: harness.browserOwners,
+    workspaceOwnerDirectory: realpathSync("."),
+    onSnapshot: (_window, snapshot) => {
+      if (stores.length !== 1) return;
+      service.close(harness.window);
+      const opened = service.create(harness.window, makeBrief());
+      const receipt = makeReceipt();
+      stores[1]!.register(receipt, {
+        bytes: evidenceBytes(), mimeType: "text/plain",
+        licenseBytes: new TextEncoder().encode("Fixture license text."),
+      });
+      replacement = service.selectEvidence(harness.window, makeBinding(opened), [receipt.evidenceId]);
+      throw new Error("The first create failed.");
+    },
+  });
+
+  assert.throws(() => service.create(harness.window, makeBrief()), /The first create failed/);
+  assert.ok(replacement);
+  assert.deepEqual(service.currentSnapshot(harness.window), replacement);
+  assert.equal(harness.browserOwners.getBinding(harness.window)?.workspaceId, replacement.workspaceId);
+  assert.equal(service.listEvidence(harness.window)[0]?.selected, true);
+  service.close(harness.window);
 });
 
 test("synthetic browser capture is workspace-bound, rights-reviewed, and never Send-eligible", async () => {

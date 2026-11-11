@@ -68,7 +68,8 @@ interface OpenPackWorkspace {
   service: PackCreatorService;
   evidenceStore: PackCreatorEvidenceStore;
   unsubscribe: () => void;
-  ownerBound: boolean;
+  owner: PackBrowserOwnerBinding | undefined;
+  bindingOwner: boolean;
 }
 
 const sha256: PackSha256V1 = (bytes) =>
@@ -151,6 +152,18 @@ export class PackCreatorWorkspaceService {
       return this.attach(window, snapshot, null, evidenceStore);
     } catch (error) {
       evidenceStore.clear();
+      throw error;
+    }
+  }
+
+  async createSaved(window: ReferenceBrowserWindow, briefValue: unknown): Promise<PackWorkspaceSnapshotV1> {
+    const snapshot = this.create(window, briefValue);
+    const workspace = this.openWorkspaces.get(window);
+    try {
+      await this.saveBrief(window, workspaceBinding(snapshot));
+      return snapshot;
+    } catch (error) {
+      if (this.openWorkspaces.get(window) === workspace) this.close(window);
       throw error;
     }
   }
@@ -267,7 +280,7 @@ export class PackCreatorWorkspaceService {
     if (this.requireWorkspace(window) !== workspace) {
       throw new Error("The Pack workspace owner changed.");
     }
-    this.publish(window, workspace.service.currentSnapshot());
+    this.publish(window, workspace.service.currentSnapshot(), workspace.service);
   }
 
   listEvidence(window: ReferenceBrowserWindow): PackEvidenceReviewItemV1[] {
@@ -559,40 +572,54 @@ export class PackCreatorWorkspaceService {
   }
 
   async command(window: ReferenceBrowserWindow, commandValue: unknown): Promise<PackWorkspaceSnapshotV1> {
-    const workspace = this.openWorkspaces.get(window);
-    if (!workspace) throw new Error("Open a Pack workspace before sending a command.");
+    const workspace = this.requireWorkspace(window);
     const snapshot = workspace.service.currentSnapshot();
     const command = validatePackCreatorCommand(
       commandValue,
       workspaceBinding(snapshot),
       candidateSelection(snapshot),
     ) as PackCreatorCommandV1;
+    let result: PackWorkspaceSnapshotV1;
     switch (command.kind) {
       case "update-brief":
-        return workspace.service.updateBrief(command.brief, command.binding);
+        result = workspace.service.updateBrief(command.brief, command.binding);
+        break;
       case "replace-source":
-        return workspace.service.replaceCandidate(command.candidate, command.binding);
+        result = workspace.service.replaceCandidate(command.candidate, command.binding);
+        break;
       case "review-send":
         workspace.service.start({ binding: command.binding, review: command.review });
-        return workspace.service.currentSnapshot();
+        result = workspace.service.currentSnapshot();
+        break;
       case "cancel":
         if (!command.binding.requestId || !workspace.service.cancel(command.binding.requestId)) {
           throw new Error("The Pack request changed before cancellation.");
         }
-        return workspace.service.currentSnapshot();
+        result = workspace.service.currentSnapshot();
+        break;
       case "save-draft":
         await workspace.service.saveDraft(command.binding);
-        return workspace.service.currentSnapshot();
+        result = workspace.service.currentSnapshot();
+        break;
       case "build":
-        return workspace.service.build(command.binding);
+        result = await workspace.service.build(command.binding);
+        break;
       case "open-preview":
-        return workspace.service.requestPreview(command.binding, command.componentId, command.profileId);
+        result = await workspace.service.requestPreview(command.binding, command.componentId, command.profileId);
+        break;
       case "close-preview":
-        return workspace.service.closePreview(command.binding);
+        result = await workspace.service.closePreview(command.binding);
+        break;
       case "accept-library":
         await workspace.service.acceptLibrary(command.binding, command.packageContentHash);
-        return workspace.service.currentSnapshot();
+        result = workspace.service.currentSnapshot();
+        break;
     }
+    if (this.openWorkspaces.get(window) !== workspace) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    this.requireWorkspace(window);
+    return result;
   }
 
   isPreviewCurrent(binding: PackPreviewBindingV1): boolean {
@@ -654,31 +681,44 @@ export class PackCreatorWorkspaceService {
       ...(this.options.library ? { library: this.options.library } : {}),
       ...(this.options.previewHost ? { previewHost: this.options.previewHost } : {}),
     }, draftPackage);
-    const unsubscribeSnapshot = service.onSnapshot((next) => this.publish(window, next));
+    const unsubscribeSnapshot = service.onSnapshot((next) => this.publish(window, next, service));
     const close = () => this.close(window);
     const navigation = (_event: Electron.Event, _url: string, inPlace: boolean, mainFrame: boolean) => {
       if (mainFrame && !inPlace) close();
     };
     const contents = window.webContents;
+    const unsubscribeOwner = this.options.browserOwners.onChanged((changedWindow) => {
+      const workspace = this.openWorkspaces.get(window);
+      if (changedWindow !== window || !workspace || workspace.service !== service) return;
+      const owner = this.options.browserOwners.getBinding(window);
+      const current = service.currentSnapshot();
+      if (!owner || owner.workspaceId !== current.workspaceId || owner.revision !== current.revision ||
+          (!workspace.bindingOwner && owner !== workspace.owner)) {
+        this.close(window);
+      }
+    });
     window.once("closed", close);
     contents.on("destroyed", close);
     contents.on("render-process-gone", close);
     contents.on("did-start-navigation", navigation);
     const unsubscribe = () => {
       unsubscribeSnapshot();
+      unsubscribeOwner();
       window.removeListener("closed", close);
       contents.removeListener("destroyed", close);
       contents.removeListener("render-process-gone", close);
       contents.removeListener("did-start-navigation", navigation);
     };
-    const workspace = { service, evidenceStore, unsubscribe, ownerBound: false };
+    const workspace: OpenPackWorkspace = {
+      service, evidenceStore, unsubscribe, owner: undefined, bindingOwner: false,
+    };
     this.openWorkspaces.set(window, workspace);
     this.workspacesById.set(snapshot.workspaceId, { window, workspace });
     const current = service.currentSnapshot();
     try {
-      this.publish(window, current);
+      this.publish(window, current, service);
     } catch (error) {
-      this.close(window);
+      if (this.openWorkspaces.get(window) === workspace) this.close(window);
       throw error;
     }
     return current;
@@ -688,6 +728,13 @@ export class PackCreatorWorkspaceService {
     if (window.isDestroyed()) throw new Error("A destroyed window cannot use a Pack workspace.");
     const workspace = this.openWorkspaces.get(window);
     if (!workspace) throw new Error("Open a Pack workspace before using this operation.");
+    const owner = this.options.browserOwners.getBinding(window);
+    const snapshot = workspace.service.currentSnapshot();
+    if (!owner || owner !== workspace.owner ||
+        owner.workspaceId !== snapshot.workspaceId || owner.revision !== snapshot.revision) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    this.options.browserOwners.assertCurrent(owner);
     return workspace;
   }
 
@@ -702,8 +749,22 @@ export class PackCreatorWorkspaceService {
     }
   }
 
-  private publish(window: ReferenceBrowserWindow, snapshot: PackWorkspaceSnapshotV1): void {
+  private publish(
+    window: ReferenceBrowserWindow,
+    snapshot: PackWorkspaceSnapshotV1,
+    service: PackCreatorService,
+  ): void {
     if (window.isDestroyed()) return;
+    const workspace = this.openWorkspaces.get(window);
+    if (!workspace || workspace.service !== service) throw new Error("The Pack workspace owner changed.");
+    const assertPublicationCurrent = () => {
+      const current = service.currentSnapshot();
+      if (this.openWorkspaces.get(window) !== workspace ||
+          current.workspaceId !== snapshot.workspaceId || current.revision !== snapshot.revision) {
+        throw new Error("The Pack workspace owner changed.");
+      }
+    };
+    assertPublicationCurrent();
     const pending = this.pendingBrowserCaptures.get(window);
     if (pending) {
       for (const [captureId, entry] of pending) {
@@ -716,15 +777,29 @@ export class PackCreatorWorkspaceService {
       if (pending.size === 0) this.pendingBrowserCaptures.delete(window);
     }
     const previous = this.options.browserOwners.getBinding(window);
-    const workspace = this.openWorkspaces.get(window);
-    if (workspace?.ownerBound && !previous) throw new Error("The Pack workspace owner changed.");
+    assertPublicationCurrent();
+    if (workspace.owner && previous !== workspace.owner) throw new Error("The Pack workspace owner changed.");
     if (previous) this.options.browserOwners.assertCurrent(previous);
     const directory = typeof this.options.workspaceOwnerDirectory === "function"
       ? this.options.workspaceOwnerDirectory(snapshot.workspaceId)
       : this.options.workspaceOwnerDirectory;
-    this.options.browserOwners.bind(window, snapshot.workspaceId, snapshot.revision, directory);
-    if (workspace) workspace.ownerBound = true;
+    assertPublicationCurrent();
+    workspace.bindingOwner = true;
+    try {
+      const owner = this.options.browserOwners.bind(window, snapshot.workspaceId, snapshot.revision, directory);
+      assertPublicationCurrent();
+      const boundOwner = this.options.browserOwners.getBinding(window);
+      assertPublicationCurrent();
+      if (boundOwner !== owner) {
+        if (this.openWorkspaces.get(window) === workspace) this.close(window);
+        throw new Error("The Pack workspace owner changed.");
+      }
+      workspace.owner = owner;
+    } finally {
+      workspace.bindingOwner = false;
+    }
     this.options.onSnapshot(window, snapshot);
+    assertPublicationCurrent();
   }
 
   private requireBrowserOwner(
