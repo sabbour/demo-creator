@@ -1542,19 +1542,26 @@ test("popup attachment checks the project version again", async (t) => {
   assert.equal(harness.host.closed, true);
 });
 
-test("popup admission invalidates evidence and rejects stale close selectors", async (t) => {
+test("popup admission keeps a sealed snapshot and rejects stale close selectors", async (t) => {
   const harness = await makeM1dProjectHarness(t);
-  const { controller, window, browserId, host } = harness;
+  const { controller, window, browserId, host, transport } = harness;
   const { frozen, evidence } = await prepareConnectedPage(harness);
   assert.equal(host.startPopup(), true);
   assert.equal(host.finishPopup(), true);
-  await assert.rejects(controller.beginPageReview(window, {
+  const reviewed = await controller.beginPageReview(window, {
     requestId: frozen.requestId,
     evidenceId: evidence.evidenceId,
     expectedEvidenceRevision: evidence.evidenceRevision,
     expectedPayloadSha256: evidence.payloadSha256,
     selection: { text: true, png: true }
-  }));
+  });
+  await controller.sendWithReviewedPage(window, {
+    requestId: frozen.requestId,
+    reviewId: reviewed.reviewId,
+    expectedReviewRevision: reviewed.reviewRevision,
+    expectedPayloadSha256: reviewed.payloadSha256
+  });
+  assert.equal(transport.calls, 1);
   await assert.rejects(controller.navigateReference(window, browserId, "https://example.test/"),
     /Close the sign-in window/);
   await assert.rejects(controller.closePopup(window, browserId, "999"),
@@ -1947,10 +1954,10 @@ test("viewport-only reads do not call the text collector or require frame counts
   await controller.close(window, browserId);
 });
 
-test("the final reviewed-page fence denies stale dispatch before the transport call", async (t) => {
+test("the final reviewed-page fence denies dispatch after a native process failure", async (t) => {
   let host: FakeHost | undefined;
   const harness = await makeM1dProjectHarness(t, {
-    beforeDispatch: () => { if (host) host.pageStampCurrent = false; }
+    beforeDispatch: () => { if (host) host.processFailed = true; }
   });
   host = harness.host;
   const { controller, window, browserId, transport } = harness;
@@ -2122,17 +2129,17 @@ test("concurrent duplicate Send dispatches the selected snapshot once", async (t
 });
 
 // CAP-23: page changes after source sealing must not invalidate the snapshot.
-// The current reviewed-page consumer predates the 2026-11-09 Send correction
-// (M1d-C4) and still invalidates on these changes.
-const cap23PageChangeGap = "CAP-23 gap: the M1d-C4 consumer rewrite (Integrations) is not implemented";
-
-test("Send after manual takeover sends the sealed snapshot", { todo: cap23PageChangeGap }, async (t) => {
+test("Send after manual takeover sends the sealed snapshot", async (t) => {
   const harness = await makeM1dProjectHarness(t);
   const { controller, window, browserId, transport } = harness;
   const expectedPng = Uint8Array.from(harness.host.captureBytes!);
   const { send } = await reviewConnectedPage(harness);
   const state = await controller.stateV3(window, browserId);
-  await controller.takeOver(window, browserId, state.controlEpoch);
+  assert.equal(state.controlState, "manual");
+  harness.host.captureBytes = makePng(100, 80);
+  const app = await controller.giveControlBack(window, browserId, state.controlEpoch);
+  await controller.takeOver(window, browserId, app.controlEpoch);
+  assert.equal((await controller.stateV3(window, browserId)).controlState, "manual");
 
   await controller.sendWithReviewedPage(window, send);
   assert.equal(transport.calls, 1);
@@ -2140,7 +2147,7 @@ test("Send after manual takeover sends the sealed snapshot", { todo: cap23PageCh
   await controller.close(window, browserId);
 });
 
-test("Send after navigation sends the sealed snapshot with its original source", { todo: cap23PageChangeGap }, async (t) => {
+test("Send after navigation sends the sealed snapshot with its original source", async (t) => {
   const harness = await makeM1dProjectHarness(t);
   const { controller, window, browserId, transport } = harness;
   const expectedPng = Uint8Array.from(harness.host.captureBytes!);
@@ -2158,7 +2165,7 @@ test("Send after navigation sends the sealed snapshot with its original source",
   await controller.close(window, browserId);
 });
 
-test("Send after an in-page change sends the sealed snapshot", { todo: cap23PageChangeGap }, async (t) => {
+test("Send after an in-page change sends the sealed snapshot", async (t) => {
   let host: FakeHost | undefined;
   const harness = await makeM1dProjectHarness(t, {
     beforeDispatch: () => { if (host) host.pageStampCurrent = false; }

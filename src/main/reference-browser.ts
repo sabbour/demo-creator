@@ -680,7 +680,7 @@ export class ReferenceBrowserController {
           session.controlState === "manual" && session.visible &&
           !session.overlayLatchHeld && !session.overlayHidden && !session.overlayTransition &&
           !session.projectReference?.activePageReadRequestId;
-        if (valid && phase === "start") this.invalidatePageEvidence(session);
+        if (valid && phase === "start") this.invalidateUnsealedPageWork(session);
         return valid;
       });
       session.host.onPopupChanged?.(() => {
@@ -745,7 +745,7 @@ export class ReferenceBrowserController {
               session.navigationGeneration = native.navigationGeneration!;
               reference.nativePageRevision = 0;
               reference.pageRevision++;
-              this.invalidatePageEvidence(session);
+              this.invalidateUnsealedPageWork(session);
             }
             this.emitState(session);
           }
@@ -1080,7 +1080,7 @@ export class ReferenceBrowserController {
     session.projectReference!.nativeNavigationGeneration = navigationGeneration!;
     session.projectReference!.nativePageRevision = 0;
     session.projectReference!.pageRevision++;
-    this.invalidatePageEvidence(session);
+    this.invalidateUnsealedPageWork(session);
     await this.assertProjectBindingCurrent(session);
     this.emitState(session);
     return this.toStateV3(session);
@@ -1674,7 +1674,6 @@ export class ReferenceBrowserController {
           const host = requireHost(session);
           const reference = session.projectReference;
           const binding = session.projectOwnerBinding;
-          const capabilities = this.pageCollectorCapabilities(host);
           const nativeState = host.state();
           const hasText = record.preview.payload.representations.text !== undefined;
           const hasPng = record.preview.payload.representations.png !== undefined;
@@ -1697,14 +1696,10 @@ export class ReferenceBrowserController {
               reference.connection?.state !== "connected" ||
               !reference.profileLease || !this.profileProvider.isCurrent(reference.profileLease) ||
               !binding || this.options.projectOwnerResolver?.getBinding(session.window) !== binding ||
-              capabilities.viewportRevision !== "supported" ||
-              (hasText && capabilities.textVisibility !== "supported") ||
-              !host.isPageStampCurrent ||
-              canonicalJson(this.pageStamp(session)) !== canonicalJson(record.evidence.stamp) ||
-              !nativeState.ready || !nativeState.loaded || nativeState.processFailed ||
-              nativeState.navigationPending ||
-              (nativeState.popupStatus && nativeState.popupStatus !== "none") ||
-              !host.isPageStampCurrent(record.evidence.stamp)) {
+              record.evidence.browserId !== session.browserId ||
+              record.evidence.ownerGeneration !== session.ownerGeneration ||
+              record.evidence.stamp.connectionRevision !== reference.connectionRevision ||
+              !nativeState.ready || nativeState.processFailed) {
             throw new Error("The reviewed page changed before Send.");
           }
         }
@@ -2690,7 +2685,7 @@ export class ReferenceBrowserController {
         session.navigationGeneration = nativeState.navigationGeneration!;
       }
       reference.pageRevision++;
-      this.invalidatePageEvidence(session);
+      this.invalidateUnsealedPageWork(session);
       this.emitState(session);
     }
   }
@@ -2712,32 +2707,35 @@ export class ReferenceBrowserController {
     session.pageRevisionPoll.unref?.();
   }
 
+  // CAP-23: a sealed snapshot survives page, navigation, control and popup changes; only authority changes revoke it.
   private async assertCurrentPageEvidence(
     session: BrowserSession,
     evidence: ReferencePageEvidenceV3
   ): Promise<void> {
-    const host = requireHost(session);
-    const capabilities = this.pageCollectorCapabilities(host);
-    if (capabilities.viewportRevision !== "supported" ||
-        ((evidence.representations.text !== undefined) &&
-          capabilities.textVisibility !== "supported") ||
-        !host.isPageStampCurrent) {
-      throw new Error("The native host cannot safely verify this reviewed page.");
+    await this.assertProjectBindingCurrent(session);
+    const reference = session.projectReference;
+    const lease = reference?.profileLease;
+    if (!reference || reference.pageMode !== "authenticated" ||
+        reference.connection?.state !== "connected" || !lease ||
+        !this.profileProvider.isCurrent(lease)) {
+      throw new Error("Connect to this site and confirm sign-in before sending the page.");
     }
-    await this.assertConnectedPageSession(session);
-    await this.syncPageRevision(session);
+    assertNativeReady(requireHost(session).state());
     if (evidence.browserId !== session.browserId ||
         evidence.ownerGeneration !== session.ownerGeneration ||
-        evidence.navigationGeneration !== session.navigationGeneration ||
-        evidence.pageRevision !== session.projectReference!.pageRevision ||
-        evidence.stamp.connectionRevision !== session.projectReference!.connectionRevision ||
-        evidence.stamp.controlEpoch !== session.controlEpoch) {
+        evidence.stamp.connectionRevision !== reference.connectionRevision) {
       this.invalidatePageEvidence(session);
-      throw new Error("The page or connection changed. Read and review the current page again.");
+      throw new Error("The browser owner or connection changed. Read and review the page again.");
     }
-    if (!host.isPageStampCurrent(evidence.stamp)) {
-      this.invalidatePageEvidence(session, evidence.requestId);
-      throw new Error("The page changed. Read and review the current page again.");
+  }
+
+  private invalidateUnsealedPageWork(session: BrowserSession): void {
+    for (const requestId of [...(session.projectReference?.pageRequestIds ?? [])]) {
+      if (this.pageEvidence.has(requestId)) continue;
+      this.pageRequests.delete(requestId);
+      this.options.cancelReviewedPageRequest?.(requestId);
+      session.projectReference!.pageRequestIds.delete(requestId);
+      this.emitPageEvidence(session, requestId, undefined, "stale", false);
     }
   }
 
