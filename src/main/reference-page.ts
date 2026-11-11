@@ -34,8 +34,9 @@ export function safePageSource(value: string): { origin: string; path: string } 
   } catch {
     throw new Error("The page source is unavailable.");
   }
-  if (url.protocol !== "https:" || !url.hostname || url.username || url.password) {
-    throw new Error("Only an HTTPS page can be supplied as a reference.");
+  if ((url.protocol !== "http:" && url.protocol !== "https:") ||
+      !url.hostname || url.username || url.password) {
+    throw new Error("Only an HTTP or HTTPS page without credentials can be supplied as a reference.");
   }
   const path = url.pathname.split("/").map((segment) => {
     if (!segment) return "";

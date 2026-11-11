@@ -55,7 +55,7 @@ test("reference capture URLs allow HTTP and HTTPS on any host and port without c
     "not a url",
   ]) assert.equal(isAllowedPublicReferenceUrl(url), false, url);
 });
-import { canonicalJson, redactPng, sha256, validatePagePng } from "../src/main/reference-page.js";
+import { canonicalJson, redactPng, safePageSource, sha256, validatePagePng } from "../src/main/reference-page.js";
 
 const tempRoot = path.resolve("test/fixtures/reference-browser");
 const fixture = "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'\">";
@@ -4459,4 +4459,13 @@ test("native init rejection and COM lifetime stay within safe callback and close
   assert.match(source, /get_WebErrorStatus/);
   assert.match(source, /get_StatusCode/);
   assert.doesNotMatch(source, /ToUtf8\(uri\)/);
+});
+
+test("page source accepts a local HTTP server and rejects credentials and other schemes", () => {
+  assert.deepEqual(safePageSource("http://localhost:3000/app"), {
+    origin: "http://localhost:3000",
+    path: "/app"
+  });
+  assert.throws(() => safePageSource("http://user:pass@localhost:3000/"), /without credentials/);
+  assert.throws(() => safePageSource("file:///C:/page.html"), /HTTP or HTTPS/);
 });
