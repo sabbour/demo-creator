@@ -319,6 +319,12 @@ approved. Preserve the synthetic-fixture `agent` → `taking-over` → `manual`
 → `returning` → `agent` path and its real stop barrier and fresh reevaluation.
 
 The `m1d-webview2-spike` native Return check failed on **2026-11-06**.
+On **2026-11-11**, after four fixes, a user-approved native self-test with the
+synthetic local fixture recorded Return to `agent` at epoch 2 with one fresh
+local viewport PNG. The
+[roadmap](./milestone-roadmap.md#m1d--authenticated-reference-reading-proposed)
+records the evidence path and fields. This is native evidence, not acceptance;
+physical input proof stays open.
 Fix the failed Return behavior as part of implementation rather than making
 the fixture-only state the product design. Document approval and offline
 tests do not establish physical input, focus/capture, fresh viewport, or
