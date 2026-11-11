@@ -3825,6 +3825,37 @@ test("unconfirmed native close blocks the editor and retains the profile", async
   assert.equal(result.removedProfiles.length, 0);
 });
 
+test("destroying the owner window with an active browser closes it and reports the real cleanup result", async () => {
+  for (const exited of [true, false]) {
+    const host = new FakeHost();
+    host.processExited = exited;
+    const closeResults: { kind: "closed" | "cleanup-pending" }[] = [];
+    const result = makeController({ host, onCloseResult: (close) => closeResults.push(close) });
+    const { browserId, window } = await openBrowser(result.controller, createWindow(exited ? 61 : 62));
+    Object.defineProperty(window, "isDestroyed", { value: () => true });
+    (window as unknown as EventEmitter).emit("closed");
+    // A caller that runs after the window is gone still reaches the same in-flight close.
+    const pending = result.controller.listPendingCleanup(window);
+    const closes = [
+      result.controller.invalidate(window),
+      ...pending.map((id) => result.controller.retryCleanup(window, id))
+    ].filter((close) => close !== null);
+    assert.ok(closes.length > 0);
+    const expected = exited ? "closed" : "cleanup-pending";
+    for (const close of await Promise.all(closes)) assert.equal(close.kind, expected);
+    assert.equal(host.closed, true);
+    assert.deepEqual(closeResults, [{ kind: expected }]);
+    assert.equal(result.removedProfiles.length, exited ? 1 : 0);
+    assert.deepEqual(result.controller.listPendingCleanup(window), exited ? [] : [browserId]);
+    assert.equal(result.controller.invalidate(window), null);
+    if (!exited) {
+      host.processExited = true;
+      assert.deepEqual(await result.controller.retryCleanup(window, browserId), { kind: "closed" });
+      assert.equal(result.removedProfiles.length, 1);
+    }
+  }
+});
+
 test("cleanup retries process exit confirmation without repeating the native close", async () => {
   const host = new FakeHost();
   host.processExited = false;
