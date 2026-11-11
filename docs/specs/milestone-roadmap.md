@@ -60,9 +60,9 @@ prerequisite checks are complete.
 | F4, next authoring milestone proposal; no numbered milestone assigned | Chief Director across projects; [routing and inventory contract](chat-and-agent-ui.md#chief-director-across-active-projects-proposed-next-authoring-milestone) | Proposed; acceptance Planned. Depends on verified F1 identities and a real active-project inventory/routing producer. A producer-contract handoff is not an implemented dashboard. |
 | [M1c](#m1c--project-version-history-and-github-publishing-proposed) | Local version checkpoints, history compare/restore, then GitHub publishing; [version history](project-version-history-and-github-publishing.md) | Proposed; acceptance Planned. Bounded initialization policy accepted, not full implementation. Autosave and C6 acceptance remain prerequisites; GitHub transfer is a separate stage with separate permissions. |
 | [M1d](#m1d--authenticated-reference-reading-proposed) | Authenticated reference browser; [live capture browser](live-capture-browser.md), [ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md) | Blocked by the failed native Return check. The 2026-11-06 12:55 run passed Open/CDP and Takeover, then failed Return at epoch 2; no agent, fresh viewport, or PNG was produced. Cleanup reports all 13 owned PIDs exited; the parent verified 24 input hashes and unchanged HEAD/branch. The single approved run consumed permission; no retry or fourth RCA is authorized. M1d awaits a separately approved bounded next step. Full reference-reading/Send acceptance remains open. Normal-app, real-web, and model access remain disabled. |
-| [M2.1](#m21--approve-production-contracts) | Pack/Demo schemas, compatibility, recipe/lock, runtime controls, and Preview feedback; [Pack format](product-pack-format.md), [Demo pipeline](demo-authoring-pipeline.md), [runtime controls](playback-and-stage-mode.md#published-demo-control-contract-proposed) | Proposed; acceptance Planned. Approve the five production contracts before M2.2 implementation. Specification drafts are not accepted contracts. |
-| [M2.2](#m22--build-the-standalone-pack-creator-and-local-library) | Standalone Pack Creator / Pack Builder, Pack-owned references, isolated component preview, and local immutable library; [Product Packs](product-packs.md#pack-builder), [library format](product-pack-format.md#local-library-and-later-pack-exchange) | Planned; no implementation acceptance recorded. User priority is Pack Creator, focused on creating the Azure portal Pack for testing. Requested direction: LLM-powered adaptive navigation through the existing app browser, with reusable structured output in the canonical Pack schema. This records priority only; it does not claim implementation, approval, or completion. Depends on M2.1. Pack creation must work without an open Demo project; component preview and exact-version acceptance are part of this checkpoint. |
-| [M2.3](#m23--capture-the-first-selected-azure-portal-pack) | First selected Azure portal Pack and read-only capture; [Pack capture/fidelity](product-packs.md#reference-captures-and-fidelity-tests), [browser safety](live-capture-browser.md) | Planned; no accepted first Pack recorded. Depends on M2.1 and M2.2; selected screens, provenance, rights, fidelity, and author acceptance remain required. M1d browser work does not complete this Pack. |
+| [M2.1](#m21--approve-production-contracts) | Pack/Demo schemas, compatibility, recipe/lock, runtime controls, and Preview feedback; [Pack format](product-pack-format.md), [Demo pipeline](demo-authoring-pipeline.md), [runtime controls](playback-and-stage-mode.md#published-demo-control-contract-proposed) | Proposed; acceptance Planned. Approve each production contract when implementation needs it, before the dependent work starts. M2.2 does not wait for all five. M2.1 is complete only when all five are approved. Specification drafts are not accepted contracts. None of the five is approved by this sequencing rule. |
+| [M2.2](#m22--build-the-standalone-pack-creator-and-local-library) | Standalone Pack Creator / Pack Builder, Pack-owned references, isolated component preview, and local immutable library; [Product Packs](product-packs.md#pack-builder), [library format](product-pack-format.md#local-library-and-later-pack-exchange) | Planned; no implementation acceptance recorded. User priority is Pack Creator, focused on creating the Azure portal Pack for testing. Requested direction: LLM-powered adaptive navigation through the existing app browser, with reusable structured output in the canonical Pack schema. This records priority only; it does not claim implementation, approval, or completion. It is not an M2 handoff: no C8 closeout, scope exception, or M2 authorization is recorded. Each part depends on the M2.1 contract that it uses; approve that contract before the part is implemented. Pack creation must work without an open Demo project; component preview and exact-version acceptance are part of this checkpoint. |
+| [M2.3](#m23--capture-the-first-selected-azure-portal-pack) | First selected Azure portal Pack and read-only capture; [Pack capture/fidelity](product-packs.md#reference-captures-and-fidelity-tests), [browser safety](live-capture-browser.md) | Planned; no accepted first Pack recorded. Depends on M2.2 and on the M2.1 contracts that capture uses; selected screens, provenance, rights, fidelity, and author acceptance remain required. M1d browser work does not complete this Pack. |
 | [M2.4a](#m24a--save-a-reference-grounded-recipe-and-compile-the-demo) | Saved production recipe/lock and compiled Demo; [production pipeline](demo-authoring-pipeline.md#repeatable-demo-production-proposed) | Planned. Depends on M2.1-M2.3 and an accepted exact Pack version. Implement provenance, typed stage outputs, invalidation, reset, and seek. |
 | [M2.4b](#m24b--produce-a-review-only-video-draft-and-timing-manifest) | Review-only video draft and timing manifest; [render profiles](render-and-delivery.md#render-profiles-proposed), [production evidence](quality-gates.md#production-evidence-and-output-profiles-proposed) | Planned. Depends on M2.4a and a verified FFmpeg/FFprobe pair. A draft does not satisfy final film acceptance. |
 | [M2.4c](#m24c--deliver-one-dual-mode-demo-preview-canvas) | One SDK Demo Preview canvas with interactive and video-draft modes; [Preview feedback](demo-authoring-pipeline.md#demo-preview-canvas-and-feedback-proposed) | Planned. Depends on M2.4a, M2.4b, the accepted F1 adapter, and approved Preview registration/schema. This is neither the local authoring editor nor Pack Builder's component preview. |
@@ -860,14 +860,20 @@ video modes. Final films remain in M4.
 
 #### M2.1 — Approve production contracts
 
-**Owner:** Lead. **Prerequisite:** Review the contracts before M2 implementation.
+**Owner:** Lead. **Prerequisite:** Review each contract before the
+implementation that depends on it.
 **Output:** Approved Pack format, Demo-schema compatibility, published runtime
 controls, production recipe/lock, and Demo Preview feedback contracts.
 **Acceptance (Planned):** Record approval for all five contracts. Together,
 the contracts must define version and compatibility rules, exact Pack pins,
 typed runtime controls, recipe provenance and invalidation, and the review-only
 Preview boundary.
-M2.2 must not start before this approval.
+**Sequencing rule (user decision, 2026-11-11):** Approve each contract when
+the work needs it. Work that depends on a contract must not start before that
+contract is approved. Work that does not depend on an unapproved contract can
+start. M2.2 does not wait for all five approvals. This rule sets order only.
+It approves none of the five contracts. It grants no native-app, live-web, or
+model authority.
 **Canonical contracts:** [Product Packs](product-packs.md#pack-contents);
 [Pack manifest](product-pack-format.md#package-and-manifest) and
 [exact pins](product-pack-format.md#exact-pins-and-compatibility);
@@ -878,9 +884,44 @@ M2.2 must not start before this approval.
 [ADR 0001](../architecture/decisions/0001-single-source-story-compiles-to-site-and-film.md);
 [ADR 0004](../architecture/decisions/0004-packs-built-from-live-product-captures.md).
 
+**Contract review, 2026-11-11:** M2.1 is not complete. Under the sequencing
+rule, that does not block M2.2 work that uses only approved contract scope.
+The committed specifications at `4d86f65` record these approval boundaries:
+
+| Contract | Recorded approval and remaining scope |
+| --- | --- |
+| [Pack format](product-pack-format.md#structured-creation-and-minimum-v1-bundle-proposed) | PACKFMT-11/12's structured candidate and local React/TSX preview bundle are Accepted. The wider Pack format and exact-version compatibility contract remain Proposed. |
+| [Demo-schema compatibility](demo-authoring-pipeline.md#data-model) | The future M2 Pack compatibility contract remains Proposed. Accepted M1 authoring and PIPE-RESOURCE-12 do not approve it. |
+| [Published runtime controls](playback-and-stage-mode.md#published-demo-control-contract-proposed) | Proposed. The accepted local Pack preview controls do not approve compiled-Demo or published-runtime controls. |
+| [Production recipe/lock](demo-authoring-pipeline.md#repeatable-demo-production-proposed) | Proposed. Approval for recipe provenance and invalidation is not recorded. |
+| [Demo Preview feedback](demo-authoring-pipeline.md#demo-preview-canvas-and-feedback-proposed) | Proposed. Selecting interactive and draft-video modes did not authorize implementation. |
+
+Under the sequencing rule above, approve the remaining scope of each contract
+when the work needs it. For Pack Creator work, the first such decision is the
+remaining local Pack format scope; see
+[Product Packs open question 3](product-packs.md#open-questions-and-decisions).
+Keep existing accepted amendments accepted; do not request
+approval for them again. Source recovery and fixture results do not satisfy
+the criterion to record all five approvals. This review neither grants
+implementation permission nor changes any acceptance state.
+
+Pack Creator is the user's current priority. That priority is not an M2
+handoff. No C8 closeout, scope exception, or M2 authorization is recorded.
+These M1, M1b, and M1d items remain open:
+
+- M1/M1b: integrated and packaged verification (C7), Save/recovery/Undo,
+  Windows shell interactions, resource/model and video-quality evidence (C5),
+  and explicit author acceptance at C8.
+- M1d: the native Return check failed at epoch 2. No fresh agent, viewport, or
+  PNG followed. Fixture tests and source changes are not proof. A native
+  retry needs its own bounded authorization.
+
+Normal-app, real-web, and model access remain disabled.
+
 #### M2.2 — Build the standalone Pack Creator and local library
 
-**Owner:** Pipeline. **Prerequisite:** M2.1 contracts are approved.
+**Owner:** Pipeline. **Prerequisite:** Each M2.1 contract that a part of M2.2
+uses is approved before that part is implemented.
 **Output:** A standalone Pack Creator and local immutable library, with
 Pack-owned references and an isolated component preview. Prompt-led creation
 from Pack-owned references is the primary workflow.
@@ -894,10 +935,26 @@ library.
 [Pack preview and fidelity](product-packs.md#reference-captures-and-fidelity-tests);
 [local library](product-pack-format.md#local-library-and-later-pack-exchange).
 
+**Partial recovery evidence, 2026-11-11:** Local commit `4d86f65` recovered
+the 41-path Pack authoring and session-only preview-mode slice. Its recorded
+validation passed typecheck and 117 controlled fixture tests. It did not
+verify native preview, live creation, capture, or full M2.2 acceptance.
+The recovery excluded Create changes and reference staging.
+
+The 24 preserved WIP paths remain separate from that commit. They include
+mixed source, tests, and documentation; they are not an accepted delivery.
+The recovery record confirms that all 55 original WIP file hashes were
+preserved; this was rechecked during the contract review. In particular,
+browser ownership guards and reference-flow tests remain available to reuse.
+Other mixed hunks reverse committed review fixes or describe older preview
+behavior, so copying whole WIP files would lose reviewed work. Reconcile
+individual hunks rather than replacing files. No preserved WIP was changed
+by this review. M2.2 acceptance remains Planned.
+
 #### M2.3 — Capture the first selected Azure portal Pack
 
-**Owner:** Integrations. **Prerequisite:** M2.1 contracts are approved and
-M2.2 provides the local library and isolated preview.
+**Owner:** Integrations. **Prerequisite:** The M2.1 contracts that capture
+uses are approved, and M2.2 provides the local library and isolated preview.
 **Output:** An app-owned, read-only capture path and a Pack for the
 author-selected Azure portal screens, with exact source provenance and rights
 evidence.
