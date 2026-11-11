@@ -1024,6 +1024,7 @@ async function makeM1dProjectHarness(
   host.visiblePageText = "Owner: user@example.test; access_token=abc123";
   host.captureBytes = makeValidPng();
   let transportCalls = 0;
+  let transportAborts = 0;
   let transportedPrompt: string | undefined;
   let transportedAttachments: Array<{ type: string; data: string; mimeType: string }> = [];
   let transportModelId: string | undefined;
@@ -1032,6 +1033,7 @@ async function makeM1dProjectHarness(
     isReasoningEffortAvailable: () => false,
     getModelChoice: () => undefined,
     assertReviewedPageTransportAvailable: () => undefined,
+    abortCurrentRequest: async () => { transportAborts++; },
     generateChatBatch: async (
       prompt: string,
       modelId: string,
@@ -1113,6 +1115,7 @@ async function makeM1dProjectHarness(
     get profilePath() { return profilePath; },
     transport: {
       get calls() { return transportCalls; },
+      get aborts() { return transportAborts; },
       get prompt() { return transportedPrompt; },
       get attachments() { return transportedAttachments; },
       get modelId() { return transportModelId; }
@@ -2017,6 +2020,108 @@ test("actual reviewed-page transport errors reach the caller without an automati
   await assert.rejects(controller.sendWithReviewedPage(window, send), (error) => error === failure);
   assert.equal(transport.calls, 1);
   await assert.rejects(controller.sendWithReviewedPage(window, send), /not eligible for Send/);
+  assert.equal(transport.calls, 1);
+  await controller.close(window, browserId);
+});
+
+async function reviewConnectedPage(harness: Awaited<ReturnType<typeof makeM1dProjectHarness>>) {
+  const { frozen, evidence } = await prepareConnectedPage(harness);
+  const reviewed = await harness.controller.beginPageReview(harness.window, {
+    requestId: frozen.requestId,
+    evidenceId: evidence.evidenceId,
+    expectedEvidenceRevision: evidence.evidenceRevision,
+    expectedPayloadSha256: evidence.payloadSha256,
+    selection: { text: true, png: true }
+  });
+  return {
+    reviewed,
+    send: {
+      requestId: frozen.requestId,
+      reviewId: reviewed.reviewId,
+      expectedReviewRevision: reviewed.reviewRevision,
+      expectedPayloadSha256: reviewed.payloadSha256
+    }
+  };
+}
+
+test("cancelling the page request during Send denies dispatch", async (t) => {
+  let cancel: (() => Promise<void>) | undefined;
+  const harness = await makeM1dProjectHarness(t, { beforeDispatch: () => { void cancel?.(); } });
+  const { controller, window, browserId, transport } = harness;
+  const { send } = await reviewConnectedPage(harness);
+  cancel = () => controller.cancelPageRead(window, send.requestId);
+
+  await assert.rejects(controller.sendWithReviewedPage(window, send), /changed before Send/);
+  assert.equal(transport.calls, 0);
+  assert.equal(transport.aborts, 1);
+  await assert.rejects(controller.sendWithReviewedPage(window, send), /not eligible for Send/);
+  assert.equal(transport.calls, 0);
+  await controller.close(window, browserId);
+});
+
+test("concurrent duplicate Send dispatches the selected snapshot once", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, transport } = harness;
+  const { send } = await reviewConnectedPage(harness);
+
+  const results = await Promise.allSettled([
+    controller.sendWithReviewedPage(window, send),
+    controller.sendWithReviewedPage(window, send)
+  ]);
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  const rejected = results.find((result) => result.status === "rejected") as PromiseRejectedResult;
+  assert.match(String(rejected.reason), /not eligible for Send/);
+  assert.equal(transport.calls, 1);
+  await controller.close(window, browserId);
+});
+
+// CAP-23: page changes after source sealing must not invalidate the snapshot.
+// The current reviewed-page consumer predates the 2026-11-09 Send correction
+// (M1d-C4) and still invalidates on these changes.
+const cap23PageChangeGap = "CAP-23 gap: the M1d-C4 consumer rewrite (Integrations) is not implemented";
+
+test("Send after manual takeover sends the sealed snapshot", { todo: cap23PageChangeGap }, async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, transport } = harness;
+  const expectedPng = Uint8Array.from(harness.host.captureBytes!);
+  const { send } = await reviewConnectedPage(harness);
+  const state = await controller.stateV3(window, browserId);
+  await controller.takeOver(window, browserId, state.controlEpoch);
+
+  await controller.sendWithReviewedPage(window, send);
+  assert.equal(transport.calls, 1);
+  assert.deepEqual(Uint8Array.from(Buffer.from(transport.attachments[0]!.data, "base64")), expectedPng);
+  await controller.close(window, browserId);
+});
+
+test("Send after navigation sends the sealed snapshot with its original source", { todo: cap23PageChangeGap }, async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, transport } = harness;
+  const expectedPng = Uint8Array.from(harness.host.captureBytes!);
+  const { send } = await reviewConnectedPage(harness);
+  await controller.navigateReference(window, browserId, "https://login.other-company.example/next");
+
+  await controller.sendWithReviewedPage(window, send);
+  assert.equal(transport.calls, 1);
+  assert.deepEqual(Uint8Array.from(Buffer.from(transport.attachments[0]!.data, "base64")), expectedPng);
+  const prompt = JSON.parse(transport.prompt!) as { reviewedPage: ReviewedPagePayloadV3 };
+  assert.deepEqual(prompt.reviewedPage.provenance.source, {
+    origin: "https://login.other-company.example",
+    path: "/sign-in"
+  });
+  await controller.close(window, browserId);
+});
+
+test("Send after an in-page change sends the sealed snapshot", { todo: cap23PageChangeGap }, async (t) => {
+  let host: FakeHost | undefined;
+  const harness = await makeM1dProjectHarness(t, {
+    beforeDispatch: () => { if (host) host.pageStampCurrent = false; }
+  });
+  host = harness.host;
+  const { controller, window, browserId, transport } = harness;
+  const { send } = await reviewConnectedPage(harness);
+
+  await controller.sendWithReviewedPage(window, send);
   assert.equal(transport.calls, 1);
   await controller.close(window, browserId);
 });
