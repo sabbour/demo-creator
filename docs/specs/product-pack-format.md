@@ -235,8 +235,8 @@ proposals, not an implemented schema.
   server app. Its URL must use HTTP or HTTPS, and it must not contain a user
   name or password. This is the same scheme and credential rule that
   navigation in the reference browser uses.
-  The receipt uses source ID `public-web` and the product-build label
-  "Web reference capture; not a product build." Receipts saved earlier
+  The receipt uses source ID `public-web` and the product-build value
+  "Web reference capture". Receipts saved earlier
   keep source ID `bing-public-web`.
 - The package contract refines
   [ADR 0004](../architecture/decisions/0004-packs-built-from-live-product-captures.md).

@@ -419,7 +419,7 @@ export class PackCreatorWorkspaceService {
         : { kind: "opaque", value: `synthetic-fixture:${provenance.fixtureId}` },
       capturedAt: pending.capture.capturedAt,
       productBuild: provenance.kind === "public-web"
-        ? "Web reference capture; not a product build."
+        ? "Web reference capture"
         : "Synthetic fixture; not a product build.",
       renderProfile: null,
       redaction: "not-required",
