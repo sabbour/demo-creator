@@ -4108,6 +4108,31 @@ svg.empty-state-icon {
   max-width: 760px;
 }
 
+.pack-preview-settings-control {
+  display: grid;
+  gap: var(--size80);
+  margin-top: var(--size100);
+}
+
+.pack-preview-settings-control label {
+  display: flex;
+  align-items: center;
+  gap: var(--size80);
+}
+
+.pack-preview-settings-control p {
+  margin: 0;
+  color: var(--colorNeutralForeground2);
+}
+
+.pack-preview-settings-control .pack-preview-warning {
+  padding: var(--size100) var(--size120);
+  border: 1px solid var(--colorStatusWarningForeground1);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorStatusWarningBackground1);
+  color: var(--colorStatusWarningForeground1);
+}
+
 .settings-connection-row {
   display: flex;
   min-width: 0;

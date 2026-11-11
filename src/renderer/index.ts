@@ -22,7 +22,9 @@ import {
 import { renderChatMarkdown } from "./chat-markdown.js";
 import { imageMarkupEditor } from "./image-markup.js";
 import { reviewAndPersistImageMarkup } from "./image-markup-workflow.js";
-import { packRuntimeProfileV1 } from "../shared/packs.js";
+import { mountPackCreator, type PackDemoTarget } from "./pack-creator.js";
+import { createPackPreviewSettingsControl } from "./pack-preview.js";
+import type { PackComponentRef } from "../shared/model.js";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
 import type { PackWorkspaceListItemV1 } from "../shared/pack-creator-api.js";
 import type { PackWorkspaceOwner } from "../shared/pack-workspace-ipc.js";
@@ -399,6 +401,11 @@ root.innerHTML = `
                 <ul id="settings-local-voice-gates"></ul>
               </details>
             </section>
+            <section class="settings-results" aria-label="Pack preview">
+              <h3>Pack preview</h3>
+              <p>Choose whether Pack previews run with isolation. This choice lasts for this app session only.</p>
+              <div id="settings-pack-preview-control"></div>
+            </section>
           </section>
           <section id="settings-project-results" class="settings-results" aria-label="Project settings" hidden>
             <p id="settings-project-path" class="settings-project-path"></p>
@@ -537,6 +544,8 @@ let permissionSettingsSelected = false;
 const permissionPane = permissionsSettings(window.demoCreator);
 settingsSearchNoResults.before(permissionPane.host);
 permissionPane.host.hidden = true;
+const packPreviewSettingsControl = createPackPreviewSettingsControl(window.demoCreator);
+mustGet<HTMLElement>("#settings-pack-preview-control").append(packPreviewSettingsControl.host);
 const sandboxStatus = mustGet<HTMLElement>("#sandbox-status");
 const sandboxLabels: Record<SandboxStatus, string> = {
   idle: "No sandbox active", launching: "Sandbox starting", active: "Sandbox active",
@@ -677,14 +686,20 @@ let m1dBrowserNotice = "";
 let m1dBrowserOperationPending = false;
 let m1dLayoutSequence = 0;
 let packScreen = false;
+let packCreatorHost: HTMLElement | null = null;
+let disposePackCreator: (() => void) | null = null;
 let packBusy = false;
 let packOperation: Promise<void> | null = null;
 let packNotice = "";
 let packSnapshot: PackWorkspaceSnapshotV1 | null = null;
 let packOwner: PackWorkspaceOwner | null = null;
-let savedPacks: PackWorkspaceListItemV1[] = [];
 let packReferences: Array<{ referenceId: string; url: string }> = [];
-const packDraft = { product: "", surface: "", request: "", address: "" };
+let packAddress = "";
+let packView: "editor" | "references" | "browser" = "editor";
+let packReferenceGeneration = 0;
+let packReferencePanel: HTMLElement | null = null;
+let packEditorPanel: HTMLElement | null = null;
+let packTabs: HTMLButtonElement[] = [];
 let view: View = { kind: "project" };
 const unavailableProjects = new Set<string>();
 
@@ -6485,7 +6500,7 @@ function renderSettingsProjectList(): void {
 function applySettingsSearch(): void {
   const query = settingsSearchQuery;
   const copilotMatches = !query ||
-    "copilot github stored sign in available models voice local dictation whisper offline microphone model download".includes(query);
+    "copilot github stored sign in available models voice local dictation whisper offline microphone model download pack preview isolation sandbox".includes(query);
   const entries = knownProjects();
   const projectsMatch = !query ||
     "projects automatically generate resource titles descriptions default edition delete recent".includes(query) ||
@@ -7411,6 +7426,54 @@ function renderSidebar(): void {
   renderSettingsFooter();
 }
 
+function getPackDemoTarget(): PackDemoTarget | null {
+  if (!project) return null;
+  const activeView = view;
+  const edition = activeView.kind === "edition"
+    ? project.editions.find(item => item.id === activeView.id) : undefined;
+  const blockedReason = !activeProjectFilePath ? "Open a saved Demo project first."
+    : !edition ? "Open an edition in the active Demo first."
+    : projectConflict ? "Resolve the project save conflict first."
+    : projectAutosaveState.status === "error" ? projectAutosaveState.error || "Save the Demo project first."
+    : saving || autosaveQueued > 0 || projectAutosaveState.pending || projectAutosaveState.status === "saving"
+      ? "Wait for the Demo project save to finish."
+    : isDirty() ? "Save the Demo project first."
+    : !version ? "The saved Demo version is not available." : null;
+  return {
+    projectId: project.id, projectName: project.name, projectVersion: version,
+    editionId: edition?.id ?? "", editionName: edition?.name ?? "",
+    canSave: blockedReason === null, blockedReason,
+    cues: edition?.story.cues.map((cue, index) => ({
+      id: cue.id, label: cue.narration.trim().replace(/\s+/gu, " ").slice(0, 100) || `Cue ${index + 1}`,
+      componentRef: cue.componentRef ?? null
+    })) ?? []
+  };
+}
+
+async function addPackToDemo(
+  expectedProjectId: string, editionId: string, cueId: string,
+  componentRef: PackComponentRef, expectedProjectVersion: string
+): Promise<void> {
+  const target = getPackDemoTarget();
+  if (!target?.canSave || target.projectId !== expectedProjectId ||
+      target.editionId !== editionId || target.projectVersion !== expectedProjectVersion) {
+    throw new Error(target?.blockedReason ?? "The active Demo or edition changed. Select it again.");
+  }
+  const edition = findEdition(editionId);
+  const cue = edition.story.cues.find(item => item.id === cueId);
+  if (!cue) throw new Error("The selected Demo cue no longer exists.");
+  if (cue.componentRef) throw new Error("This cue already has a Pack reference.");
+  cue.componentRef = { ...componentRef };
+  changed(edition, true);
+  await flushProjectEdits();
+  const savedCue = savedProject?.id === expectedProjectId
+    ? savedProject.editions.find(item => item.id === editionId)?.story.cues.find(item => item.id === cueId)
+    : undefined;
+  if (JSON.stringify(savedCue?.componentRef) !== JSON.stringify(componentRef)) {
+    throw new Error("The Pack reference was not confirmed in the saved Demo.");
+  }
+}
+
 async function openPackWorkspace(): Promise<void> {
   if (isWorkspaceBusy() || packScreen || packBusy) return;
   if (!(await flushBeforeProjectSwitch())) return;
@@ -7421,9 +7484,7 @@ async function openPackWorkspace(): Promise<void> {
   }
   if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
   packScreen = true;
-  await runPackOperation(async () => {
-    savedPacks = await window.demoCreator.packWorkspace.list();
-  });
+  render();
 }
 
 async function runPackOperation(action: () => Promise<void>): Promise<void> {
@@ -7453,8 +7514,24 @@ async function closePackWorkspace(): Promise<void> {
     await closeM1dReferenceBrowser();
     if (m1dReferenceBrowserState) throw new Error("Close the browser before leaving the Pack workspace.");
   }
-  const closed = await window.demoCreator.packWorkspace.close(packOwner ?? undefined);
+  if (m1dBrowserCleanup.size || m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError) {
+    throw new Error("Finish browser cleanup before leaving the Pack workspace.");
+  }
+  const snapshot = await window.demoCreator.getPackWorkspace();
+  const owner = snapshot ? await window.demoCreator.packWorkspace.owner() : null;
+  if (snapshot && (!owner || owner.workspaceId !== snapshot.workspaceId || owner.revision !== snapshot.revision)) {
+    throw new Error("The Pack workspace owner changed.");
+  }
+  const closed = await window.demoCreator.packWorkspace.close(owner);
   if (!closed) throw new Error("The Pack workspace owner changed.");
+  disposePackCreator?.();
+  disposePackCreator = null;
+  packCreatorHost = null;
+  packEditorPanel = null;
+  packReferencePanel = null;
+  packTabs = [];
+  packReferenceGeneration++;
+  packView = "editor";
   packSnapshot = null;
   packOwner = null;
   packReferences = [];
@@ -7490,6 +7567,7 @@ async function openPackReference(referenceId: string): Promise<void> {
     m1dBrowserCleanup.activate(state.browserId);
     m1dAddressValue = "";
     m1dBrowserNotice = navigationNotice(current) ?? "Browser opened.";
+    packView = "browser";
   } catch (error) {
     if (openedId && m1dReferenceBrowserState?.browserId === openedId) {
       m1dReferenceBrowserState = null;
@@ -7507,10 +7585,18 @@ async function openPackReference(referenceId: string): Promise<void> {
   }
 }
 
-async function showPackWorkspace(snapshot: PackWorkspaceSnapshotV1): Promise<void> {
-  let owner: PackWorkspaceOwner | null = null;
+async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Promise<void> {
+  const generation = ++packReferenceGeneration;
+  packSnapshot = snapshot;
+  packOwner = null;
+  packReferences = [];
+  if (!snapshot) {
+    packView = "editor";
+    if (packScreen) render();
+    return;
+  }
   try {
-    owner = await window.demoCreator.packWorkspace.owner();
+    const owner = await window.demoCreator.packWorkspace.owner();
     if (owner.workspaceId !== snapshot.workspaceId || owner.revision !== snapshot.revision) {
       throw new Error("The Pack workspace owner changed.");
     }
@@ -7521,15 +7607,15 @@ async function showPackWorkspace(snapshot: PackWorkspaceSnapshotV1): Promise<voi
         currentOwner.ownerGeneration !== owner.ownerGeneration) {
       throw new Error("The Pack workspace owner changed.");
     }
+    if (generation !== packReferenceGeneration || !packScreen) return;
     packOwner = owner;
     packSnapshot = snapshot;
     packReferences = references;
   } catch (error) {
-    if (owner && owner.workspaceId === snapshot.workspaceId && owner.revision === snapshot.revision) {
-      await window.demoCreator.packWorkspace.close(owner);
-    }
-    throw error;
+    if (generation !== packReferenceGeneration || !packScreen) return;
+    packNotice = error instanceof Error ? error.message : "The references could not be loaded.";
   }
+  if (packScreen) render();
 }
 
 function renderPackBrowser(): HTMLElement {
@@ -7584,72 +7670,52 @@ function renderPackBrowser(): HTMLElement {
   return panel;
 }
 
-function renderPackWorkspace(): void {
-  const page = document.createElement("div");
-  page.className = "page";
-  page.append(textElement("h1", "Pack workspace"));
-  page.append(button("Back", () => runPackOperation(closePackWorkspace), { disabled: packBusy }));
+function renderPackReferencePanel(page: HTMLElement): void {
+  page.replaceChildren();
   if (packNotice) {
     const notice = textElement("p", packNotice);
     notice.setAttribute("role", "status");
     page.append(notice);
   }
+  if (packSnapshot && !packOwner) {
+    page.append(button("Refresh references", () => { void updatePackWorkspace(packSnapshot); }));
+  }
   if (!packSnapshot) {
-    const section = makeSection("Create a Pack workspace");
-    const product = inputField(packDraft.product, (value) => { packDraft.product = value; });
-    const surface = inputField(packDraft.surface, (value) => { packDraft.surface = value; });
-    const request = inputField(packDraft.request, (value) => { packDraft.request = value; }, { multiline: true });
-    section.append(labelFor("Product name", product), labelFor("Surface description", surface),
-      labelFor("What do you want to create?", request));
-    section.append(button("Create workspace", () => runPackOperation(async () => {
-      const snapshot = await window.demoCreator.packWorkspace.create({
-        schemaVersion: 1,
-        request: packDraft.request.trim(),
-        product: { productId: "product-main", name: packDraft.product.trim() },
-        surfaces: [{ surfaceId: "surface-main", description: packDraft.surface.trim() }],
-        tasks: [], sourceIds: [],
-        requestedCompatibility: {
-          runtime: packRuntimeProfileV1,
-          renderProfiles: [{ profileId: "desktop-light", width: 1280, height: 800, dpr: 1, uiScale: 100, theme: "light" }]
-        }
-      });
-      await showPackWorkspace(snapshot);
-    }), { className: "button button-primary", disabled: packBusy }));
-    page.append(section);
-    const saved = makeSection("Saved Pack workspaces");
-    if (!savedPacks.length) saved.append(textElement("p", "No saved Pack workspaces."));
-    for (const item of savedPacks) {
-      saved.append(button(item.brief.product.name, () => runPackOperation(async () => {
-        const snapshot = await window.demoCreator.packWorkspace.load(item.workspaceId);
-        if (!snapshot) throw new Error("The saved Pack workspace was not found.");
-        await showPackWorkspace(snapshot);
-      }), { disabled: packBusy }));
+    page.append(textElement("p", "Open a Pack workspace to manage references."));
+  } else if (packView === "browser") {
+    if (m1dReferenceBrowserState) {
+      page.append(renderPackBrowser());
+      page.append(textElement("p", "Pack browser capture is not available yet."));
+    } else {
+      page.append(textElement("p", m1dBrowserNotice || "Open a saved reference to use the browser."));
     }
-    page.append(saved);
   } else {
-    page.append(textElement("h2", packSnapshot.brief.product.name));
-    page.append(textElement("p", packSnapshot.brief.surfaces[0]?.description ?? ""));
     const references = makeSection("References");
-    const address = inputField(packDraft.address, (value) => { packDraft.address = value; }, {
+    const address = inputField(packAddress, (value) => { packAddress = value; }, {
       placeholder: "https://example.com"
     });
     references.append(labelFor("Website address", address));
     references.append(button("Add reference", () => runPackOperation(async () => {
       if (!packOwner) throw new Error("The Pack workspace owner changed.");
-      await window.demoCreator.packWorkspace.addReference(packDraft.address.trim(), packOwner);
-      packDraft.address = "";
-      packReferences = await window.demoCreator.packWorkspace.references(packOwner);
-    }), { disabled: packBusy }));
+      const owner = packOwner;
+      const snapshot = packSnapshot;
+      await window.demoCreator.packWorkspace.addReference(packAddress.trim(), owner);
+      if (packOwner !== owner || packSnapshot !== snapshot) throw new Error("The Pack workspace owner changed.");
+      const references = await window.demoCreator.packWorkspace.references(owner);
+      if (packOwner !== owner || packSnapshot !== snapshot) throw new Error("The Pack workspace owner changed.");
+      packAddress = "";
+      packReferences = references;
+    }), { disabled: packBusy || !packOwner }));
     if (!packReferences.length) references.append(textElement("p", "No references yet."));
     for (const item of packReferences) {
       const row = document.createElement("div");
       row.className = "reference-row";
-      row.append(textElement("span", item.url), button("Open in browser", () =>
-        runPackOperation(() => openPackReference(item.referenceId)), { disabled: packBusy }));
+      row.append(textElement("span", item.url), textElement("span", "Added"),
+        button("Open in browser", () =>
+          runPackOperation(() => openPackReference(item.referenceId)), { disabled: packBusy || !packOwner }));
       references.append(row);
     }
     page.append(references);
-    if (m1dReferenceBrowserState) page.append(renderPackBrowser());
   }
   if (m1dBrowserCleanup.size || m1dBrowserCleanupRestoreError) {
     const retry = button("Retry browser cleanup", () =>
@@ -7657,15 +7723,70 @@ function renderPackWorkspace(): void {
     retry.id = "pack-retry-browser-cleanup";
     page.append(retry);
   }
-  content.append(page);
 }
 
 function renderContent(): void {
-  content.replaceChildren();
   if (packScreen) {
-    renderPackWorkspace();
+    if (!packCreatorHost) {
+      packCreatorHost = document.createElement("div");
+      packCreatorHost.className = "pack-creator-host";
+      const back = button("Back", () => runPackOperation(closePackWorkspace), { className: "button button-quiet" });
+      const host = document.createElement("div");
+      packEditorPanel = host;
+      packReferencePanel = document.createElement("div");
+      packReferencePanel.className = "page";
+      const tabs = document.createElement("nav");
+      tabs.setAttribute("aria-label", "Pack workspace views");
+      packTabs = [];
+      for (const [label, target] of [["Editor", "editor"], ["References", "references"], ["Browser", "browser"]] as const) {
+        const tab = button(label, () => {
+          packView = target;
+          render();
+          requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
+        });
+        tab.dataset.packView = target;
+        packTabs.push(tab);
+        tabs.append(tab);
+      }
+      packCreatorHost.append(back, tabs, host, packReferencePanel);
+      disposePackCreator = mountPackCreator(host, {
+        api: window.demoCreator,
+        getCopilotState: () => ({
+          state: copilotStatusIsError ? "failed" : copilotReady ? "ready" : "unchecked",
+          ready: copilotReady,
+          message: copilotStatusMessage,
+          models: modelChoices,
+          ...(copilotAccountIdentity ? { account: copilotAccountIdentity } : {}),
+          selectedModelId
+        }),
+        refreshCopilot: retryCopilotCheck,
+        getDemoTarget: getPackDemoTarget,
+        onWorkspaceChange: (snapshot) => { void updatePackWorkspace(snapshot); },
+        beforeCloseWorkspace: async () => {
+          await m1dBrowserOpening;
+          if (m1dReferenceBrowserState) await closeM1dReferenceBrowser();
+          if (m1dReferenceBrowserState || m1dBrowserCleanup.size ||
+              m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError) {
+            throw new Error("Finish browser cleanup before closing the Pack workspace.");
+          }
+        },
+        addPackToDemo
+      });
+    }
+    if (packCreatorHost.parentElement !== content) content.replaceChildren(packCreatorHost);
+    for (const tab of packTabs) {
+      if (tab.dataset.packView === packView) tab.setAttribute("aria-current", "page");
+      else tab.removeAttribute("aria-current");
+    }
+    if (packEditorPanel) packEditorPanel.hidden = packView !== "editor";
+    if (packReferencePanel) {
+      packReferencePanel.hidden = packView === "editor";
+      renderPackReferencePanel(packReferencePanel);
+    }
+    requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
     return;
   }
+  content.replaceChildren();
   if (chatState && !chatState.activeCanvasInstanceId) {
     const empty = emptyState("document", "Choose what to work on",
       "Open an edition, project details, or references from Projects. Your chat stays here.");

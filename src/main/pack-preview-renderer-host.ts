@@ -1,0 +1,839 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { z } from "zod";
+import {
+  packComponentSchemaV1,
+  packBuildResultSchemaV1,
+  packHashSchema,
+  packIdSchema,
+  packLimitsV1,
+  packPathSchema,
+  packRenderProfileSchemaV1,
+  type PackComponentV1,
+  type PackBuildResultV1,
+} from "../shared/packs.js";
+import {
+  packPreviewChannels,
+  packPreviewBindingSchemaV1,
+  packPreviewEventSchemaV1,
+  packSurfaceSnapshotSchemaV1,
+  type PackPreviewBindingV1,
+  type PackPreviewCommandV1,
+  type PackPreviewEventV1,
+  type PackSurfaceSnapshotV1,
+} from "../shared/pack-runtime.js";
+import { validatePackPreviewCommand, validatePackPreviewEvent } from "../shared/pack-validation.js";
+
+export const packPreviewScheme = "pack-preview";
+const previewBootstrapPath = "preview-bootstrap.js";
+const previewEventLimitPerSecond = 64;
+function previewLockdownScript(binding: PackPreviewBindingV1): string {
+  return `(() => {
+  const stop = (event) => {
+    const fileInput = event.composedPath().find((item) =>
+      item instanceof HTMLInputElement && item.type === "file");
+    if (fileInput) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  };
+  document.addEventListener("click", stop, true);
+  for (const type of ["dragenter", "dragover", "drop"]) {
+    document.addEventListener(type, (event) => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }, true);
+  }
+  const input = HTMLInputElement.prototype;
+  const click = input.click;
+  Object.defineProperty(input, "click", {
+    configurable: false,
+    writable: false,
+    value: function() {
+      if (this.type !== "file") Reflect.apply(click, this, []);
+    },
+  });
+  if (typeof input.showPicker === "function") {
+    const showPicker = input.showPicker;
+    Object.defineProperty(input, "showPicker", {
+      configurable: false,
+      writable: false,
+      value: function() {
+        if (this.type !== "file") Reflect.apply(showPicker, this, []);
+      },
+    });
+  }
+  for (const name of ["showOpenFilePicker", "showSaveFilePicker", "showDirectoryPicker"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+    if (!descriptor || descriptor.configurable) {
+      Object.defineProperty(globalThis, name, { configurable: false, writable: false, value: undefined });
+    } else if (descriptor.writable) {
+      Object.defineProperty(globalThis, name, { writable: false, value: undefined });
+    } else if (typeof globalThis[name] === "function") {
+      window.packPreviewBridge.emitEvent({
+        schemaVersion: 1,
+        binding: ${JSON.stringify(binding)},
+        kind: "closed",
+        reason: {
+          code: "denied-permission",
+          severity: "error",
+          message: "The preview cannot disable file-picker access.",
+          componentId: null,
+          path: null,
+        },
+      });
+      return;
+    }
+  }
+})();`;
+}
+
+function previewHtml(
+  nonce: string,
+  binding: PackPreviewBindingV1,
+  componentId: string,
+  entryPath: string,
+  stylesheetPath: string | null,
+): string {
+  const config = JSON.stringify({
+    binding,
+    componentId,
+    entryPath,
+  }).replace(/</g, "\\u003c");
+  const stylesheet = stylesheetPath
+    ? `<link rel="stylesheet" href="./${stylesheetPath.split("/").map(encodeURIComponent).join("/")}">`
+    : "";
+  return `<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8">${stylesheet}</head>
+  <body><main id="pack-preview-root"></main><script nonce="${nonce}">globalThis.packPreviewConfig=${config};</script><script nonce="${nonce}">${previewLockdownScript(binding)}</script><script type="module" src="./${previewBootstrapPath}"></script></body>
+</html>`;
+}
+export const packPreviewCsp = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self'",
+  "font-src 'self'",
+  "connect-src 'none'",
+  "media-src 'none'",
+  "object-src 'none'",
+  "frame-src 'none'",
+  "child-src 'none'",
+  "worker-src 'none'",
+  "manifest-src 'none'",
+  "form-action 'none'",
+  "base-uri 'none'",
+  "navigate-to 'none'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+export interface PackPreviewResourceV1 {
+  path: string;
+  mimeType: string;
+  sha256: string;
+  bytes: Uint8Array;
+}
+
+export interface PackPreviewAssetV1 {
+  assetId: string;
+  handle: string;
+  mimeType: string;
+  sha256: string;
+  bytes: Uint8Array;
+}
+
+interface CancelableEvent {
+  preventDefault(): void;
+}
+
+interface PackPreviewSessionPort {
+  webRequest: {
+    onBeforeRequest(
+      filter: { urls: string[] },
+      listener: ((details: { url: string }, callback: (response: { cancel: boolean }) => void) => void) | null,
+    ): void;
+  };
+  protocol: {
+    handle(scheme: string, handler: (request: { url: string; method: string }) => Response): void;
+    unhandle(scheme: string): void;
+  };
+  setPermissionRequestHandler(
+    handler: ((webContents: unknown, permission: unknown, callback: (granted: boolean) => void) => void) | null,
+  ): void;
+  setPermissionCheckHandler(handler: ((...args: unknown[]) => boolean) | null): void;
+  setDevicePermissionHandler(handler: ((...args: unknown[]) => boolean) | null): void;
+  on(event: "will-download", listener: (event: CancelableEvent, item: { cancel(): void }) => void): void;
+  off(event: "will-download", listener: (event: CancelableEvent, item: { cancel(): void }) => void): void;
+  clearStorageData(): Promise<void>;
+  clearCache(): Promise<void>;
+  closeAllConnections(): Promise<void>;
+}
+
+interface PackPreviewWebContentsPort {
+  send(channel: string, value: unknown): void;
+  setWindowOpenHandler(handler: () => { action: "deny" }): void;
+  isDestroyed(): boolean;
+  on(event: "will-navigate", listener: (event: CancelableEvent, url: string) => void): void;
+  on(event: "will-redirect", listener: (event: CancelableEvent, url: string) => void): void;
+  on(event: "will-attach-webview", listener: (event: CancelableEvent) => void): void;
+  on(event: "did-finish-load", listener: () => void): void;
+  on(event: "render-process-gone", listener: () => void): void;
+  on(event: "ipc-message", listener: (event: unknown, channel: string, ...args: unknown[]) => void): void;
+}
+
+interface PackPreviewWindowPort {
+  webContents: PackPreviewWebContentsPort;
+  isDestroyed(): boolean;
+  loadURL(url: string): Promise<void>;
+  show(): void;
+  close(): void;
+  once(event: "closed", listener: () => void): void;
+}
+
+export interface PackPreviewWindowOptionsV1 {
+  width: number;
+  height: number;
+  show: false;
+  webPreferences: {
+    session: PackPreviewSessionPort;
+    preload: string;
+    sandbox: true;
+    contextIsolation: true;
+    nodeIntegration: false;
+    webSecurity: true;
+    webviewTag: false;
+    allowRunningInsecureContent: false;
+    spellcheck: false;
+  };
+}
+
+export interface PackPreviewRendererHostOptions {
+  preloadPath: string;
+  loadPreviewBootstrap(): Promise<Uint8Array>;
+  createSession(partition: string): PackPreviewSessionPort;
+  createWindow(options: PackPreviewWindowOptionsV1): PackPreviewWindowPort;
+  isCurrent(binding: PackPreviewBindingV1): boolean;
+  onEvent(event: PackPreviewEventV1): void;
+  onClosed(
+    reason: "stale" | "timeout" | "crash" | "policy" | "closed",
+    binding: PackPreviewBindingV1,
+  ): void;
+  now?(): number;
+  setInterval?(callback: () => void, milliseconds: number): ReturnType<typeof setInterval>;
+  clearInterval?(timer: ReturnType<typeof setInterval>): void;
+}
+
+export interface PackPreviewRendererHostOpenV1 {
+  binding: PackPreviewBindingV1;
+  component: PackComponentV1;
+  profile: z.infer<typeof packRenderProfileSchemaV1>;
+  build: PackBuildResultV1;
+  entryPath: string;
+  snapshot: PackSurfaceSnapshotV1;
+  resources: readonly PackPreviewResourceV1[];
+  assets: readonly PackPreviewAssetV1[];
+}
+
+export interface PackPreviewRendererHostHandle {
+  readonly binding: PackPreviewBindingV1;
+  send(command: PackPreviewCommandV1): void;
+  close(): Promise<void>;
+}
+
+interface ActivePreview {
+  scopeId: string;
+  binding: PackPreviewBindingV1;
+  component: PackComponentV1;
+  snapshot: PackSurfaceSnapshotV1;
+  window: PackPreviewWindowPort;
+  session: PackPreviewSessionPort;
+  resources: Map<string, PackPreviewResourceV1>;
+  timer: ReturnType<typeof setInterval> | null;
+  ready: boolean;
+  heartbeatSequence: number;
+  lastHeartbeatAt: number;
+  eventWindowStart: number;
+  eventsInWindow: number;
+  scriptNonce: string;
+  closed: boolean;
+  initialNavigationAllowed: boolean;
+  downloadListener: (event: CancelableEvent, item: { cancel(): void }) => void;
+  closing: Promise<void> | null;
+}
+
+export class PackPreviewRendererHostError extends Error {
+  override name = "PackPreviewRendererHostError";
+}
+
+export class PackPreviewRendererHost {
+  private active: ActivePreview | undefined;
+  private opening = false;
+  private openGeneration = 0;
+  private openingBinding: PackPreviewBindingV1 | undefined;
+
+  constructor(private readonly options: PackPreviewRendererHostOptions) {}
+
+  async open(inputValue: PackPreviewRendererHostOpenV1): Promise<PackPreviewRendererHostHandle> {
+    if (this.active || this.opening) throw new Error("Close the current Pack preview before opening another.");
+    const binding = packPreviewBindingSchemaV1.parse(inputValue.binding);
+    this.opening = true;
+    const generation = ++this.openGeneration;
+    this.openingBinding = binding;
+    try {
+      return await this.openCurrent(inputValue, generation);
+    } finally {
+      if (this.openGeneration === generation) {
+        this.opening = false;
+        this.openingBinding = undefined;
+      }
+    }
+  }
+
+  private async openCurrent(
+    inputValue: PackPreviewRendererHostOpenV1,
+    generation: number,
+  ): Promise<PackPreviewRendererHostHandle> {
+    const binding = packPreviewBindingSchemaV1.parse(inputValue.binding);
+    const component = packComponentSchemaV1.parse(inputValue.component);
+    const profile = packRenderProfileSchemaV1.parse(inputValue.profile);
+    const build = packBuildResultSchemaV1.parse(inputValue.build);
+    const snapshot = packSurfaceSnapshotSchemaV1.parse(inputValue.snapshot);
+    validatePackPreviewCommand({
+      schemaVersion: 1,
+      binding,
+      kind: "render",
+      snapshot,
+    }, binding, component);
+    this.validateResources(inputValue.resources);
+    this.    validateAssets(inputValue.assets, component);
+    this.validateBuild(inputValue, binding, component, build);
+    if (!this.options.isCurrent(binding)) throw new PackPreviewRendererHostError("The Pack preview identity is stale.");
+
+    const bootstrapBytes = await this.options.loadPreviewBootstrap();
+    if (!(bootstrapBytes instanceof Uint8Array) || bootstrapBytes.byteLength === 0 ||
+        bootstrapBytes.byteLength > 1024 * 1024) {
+      throw new PackPreviewRendererHostError("The Pack preview bootstrap is invalid.");
+    }
+    this.assertOpenCurrent(generation, binding);
+    const resourceBytes = inputValue.resources.reduce((total, resource) => total + resource.bytes.byteLength, 0) +
+      inputValue.assets.reduce((total, asset) => total + asset.bytes.byteLength, 0);
+    if (resourceBytes + bootstrapBytes.byteLength > packLimitsV1.outputBytes) {
+      throw new PackPreviewRendererHostError("The Pack preview resource limit was reached.");
+    }
+    const scopeId = randomUUID();
+    const scriptNonce = randomBytes(16).toString("base64");
+    const partition = `pack-preview-${scopeId}`;
+    const entryUrl = resourceUrl(scopeId, "index.html");
+    const resources = new Map<string, PackPreviewResourceV1>();
+    let session: PackPreviewSessionPort;
+    try {
+      const assetUrls = new Map(inputValue.assets.map((asset) =>
+        [asset.assetId, resourceUrl(scopeId, `assets/${asset.handle}`)]));
+      for (const resource of inputValue.resources) {
+        const bytes = resource.mimeType === "text/css"
+          ? this.rewriteAssetUrls(resource.bytes, assetUrls)
+          : new Uint8Array(resource.bytes);
+        resources.set(resourceUrl(scopeId, resource.path), {
+          ...resource,
+          bytes,
+          sha256: digest(bytes),
+        });
+      }
+      for (const asset of inputValue.assets) {
+        resources.set(resourceUrl(scopeId, `assets/${asset.handle}`), {
+          path: `assets/${asset.handle}`,
+          mimeType: asset.mimeType,
+          bytes: new Uint8Array(asset.bytes),
+          sha256: asset.sha256,
+        });
+      }
+      const transformedBytes = [...resources.values()]
+        .reduce((total, resource) => total + resource.bytes.byteLength, 0);
+      if (transformedBytes + bootstrapBytes.byteLength > packLimitsV1.outputBytes ||
+          resources.size + 2 > packLimitsV1.files) {
+        throw new PackPreviewRendererHostError("The Pack preview resource limit was reached.");
+      }
+      resources.set(resourceUrl(scopeId, previewBootstrapPath), {
+        path: previewBootstrapPath,
+        mimeType: "text/javascript",
+        bytes: new Uint8Array(bootstrapBytes),
+        sha256: digest(bootstrapBytes),
+      });
+      const stylesheetPath = inputValue.build.outputs.find((output) =>
+        output.path === `build/${component.componentId}.css` &&
+        output.role === "built-css" &&
+        resources.has(resourceUrl(scopeId, output.path)))?.path ?? null;
+      const htmlBytes = new TextEncoder().encode(previewHtml(
+        scriptNonce,
+        binding,
+        component.componentId,
+        inputValue.entryPath,
+        stylesheetPath,
+      ));
+      resources.set(entryUrl, {
+        path: "index.html",
+        mimeType: "text/html",
+        bytes: htmlBytes,
+        sha256: digest(htmlBytes),
+      });
+      session = this.options.createSession(partition);
+    } catch (error) {
+      for (const resource of resources.values()) resource.bytes.fill(0);
+      resources.clear();
+      throw error;
+    }
+
+    let window: PackPreviewWindowPort;
+    try {
+      window = this.options.createWindow({
+      width: profile.width,
+      height: profile.height,
+      show: false,
+      webPreferences: {
+        session,
+        preload: this.options.preloadPath,
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        webSecurity: true,
+        webviewTag: false,
+        allowRunningInsecureContent: false,
+        spellcheck: false,
+      },
+      });
+    } catch (error) {
+      await Promise.allSettled([
+        session.closeAllConnections(),
+        session.clearStorageData(),
+        session.clearCache(),
+      ]);
+      for (const resource of resources.values()) resource.bytes.fill(0);
+      resources.clear();
+      throw error;
+    }
+    const active: ActivePreview = {
+      scopeId,
+      binding,
+      component,
+      snapshot,
+      window,
+      session,
+      resources,
+      timer: null,
+      ready: false,
+      heartbeatSequence: 0,
+      lastHeartbeatAt: this.now(),
+      eventWindowStart: this.now(),
+      eventsInWindow: 0,
+      scriptNonce,
+      closed: false,
+      initialNavigationAllowed: true,
+      downloadListener: (event, item) => {
+        event.preventDefault();
+        item.cancel();
+      },
+      closing: null,
+    };
+    this.active = active;
+    try {
+      this.installPolicy(active, entryUrl);
+      active.timer = (this.options.setInterval ?? setInterval)(
+        () => this.checkWatchdog(active),
+        Math.min(1000, packLimitsV1.previewDeadlineMs),
+      );
+      window.once("closed", () => { void this.closeActive(active, "closed", false); });
+      void window.loadURL(entryUrl).then(() => {
+        active.initialNavigationAllowed = false;
+      }).catch(() => this.closeActive(active, "policy"));
+    } catch (error) {
+      await this.closeActive(active, "policy");
+      throw error;
+    }
+
+    return {
+      binding: { ...binding },
+      send: (command) => this.send(active, command),
+      close: () => this.closeActive(active, "closed"),
+    };
+  }
+
+  close(reason: "stale" | "timeout" | "crash" | "policy" | "closed" = "closed"): Promise<void> {
+    this.openGeneration += 1;
+    this.opening = false;
+    this.openingBinding = undefined;
+    return this.active ? this.closeActive(this.active, reason) : Promise.resolve();
+  }
+
+  closeBinding(
+    bindingValue: PackPreviewBindingV1,
+    reason: "stale" | "timeout" | "crash" | "policy" | "closed" = "closed",
+  ): Promise<void> {
+    const binding = packPreviewBindingSchemaV1.parse(bindingValue);
+    if (this.active && JSON.stringify(this.active.binding) === JSON.stringify(binding)) {
+      return this.closeActive(this.active, reason);
+    }
+    if (this.openingBinding && JSON.stringify(this.openingBinding) === JSON.stringify(binding)) {
+      this.openGeneration += 1;
+      this.opening = false;
+      this.openingBinding = undefined;
+    }
+    return Promise.resolve();
+  }
+
+  private validateBuild(
+    input: PackPreviewRendererHostOpenV1,
+    binding: PackPreviewBindingV1,
+    component: PackComponentV1,
+    build: PackBuildResultV1,
+  ): void {
+    const entryPath = packPathSchema.parse(input.entryPath);
+    if (build.status !== "succeeded" ||
+        build.buildHash !== binding.buildHash ||
+        build.binding.candidateId !== binding.candidateId ||
+        build.binding.candidateRevision !== binding.candidateRevision ||
+        build.binding.candidateHash !== binding.candidateHash) {
+      throw new PackPreviewRendererHostError("The Pack preview build does not match the current candidate.");
+    }
+    const calculatedBuildHash = digest(new TextEncoder().encode(JSON.stringify([
+      build.binding,
+      build.outputs.map((output) => [output.path, output.byteCount, output.sha256]),
+    ])));
+    if (calculatedBuildHash !== build.buildHash) {
+      throw new PackPreviewRendererHostError("The Pack preview build hash is invalid.");
+    }
+    if (entryPath !== `build/${component.componentId}.js` ||
+        !build.outputs.some((output) =>
+          output.path === entryPath && output.role === "built-js" && output.mime === "text/javascript")) {
+      throw new PackPreviewRendererHostError("The Pack preview component entry is missing.");
+    }
+    const selectedOutputs = build.outputs.filter((output) =>
+      output.path === entryPath || output.path.startsWith(`build/${component.componentId}.`));
+    if (selectedOutputs.some((output) =>
+      !input.resources.some((resource) =>
+        resource.path === output.path &&
+        resource.sha256 === output.sha256 &&
+        resource.bytes.byteLength === output.byteCount &&
+        resource.mimeType === output.mime)) ||
+        input.resources.some((resource) => !selectedOutputs.some((output) => output.path === resource.path))) {
+      throw new PackPreviewRendererHostError("The Pack preview resources do not match the selected build output.");
+    }
+  }
+
+  private validateResources(resources: readonly PackPreviewResourceV1[]): void {
+    if (!Array.isArray(resources) || resources.length === 0 || resources.length > packLimitsV1.files - 2) {
+      throw new Error("The Pack preview resource count is invalid.");
+    }
+    const paths = new Set<string>();
+    let totalBytes = 0;
+    for (const resource of resources) {
+      const path = packPathSchema.parse(resource.path);
+      packHashSchema.parse(resource.sha256);
+      if (paths.has(path)) throw new Error("The Pack preview has duplicate resource paths.");
+      if (path === "index.html" || path === previewBootstrapPath) {
+        throw new Error("The Pack preview document and bootstrap are app-owned.");
+      }
+      paths.add(path);
+      totalBytes += resource.bytes instanceof Uint8Array ? resource.bytes.byteLength : 0;
+      if (!(resource.bytes instanceof Uint8Array) ||
+          resource.bytes.byteLength > 32 * 1024 * 1024 ||
+          totalBytes > packLimitsV1.outputBytes ||
+          digest(resource.bytes) !== resource.sha256 ||
+          !previewMimeTypes.has(resource.mimeType)) {
+        throw new Error("A Pack preview resource is invalid.");
+      }
+    }
+  }
+
+  private validateAssets(assets: readonly PackPreviewAssetV1[], component: PackComponentV1): void {
+    if (!Array.isArray(assets) || assets.length > 128) {
+      throw new PackPreviewRendererHostError("The Pack preview asset count is invalid.");
+    }
+    const assetIds = new Set<string>();
+    const handles = new Set<string>();
+    let totalBytes = 0;
+    for (const asset of assets) {
+      const assetId = packIdSchema.parse(asset.assetId);
+      const handle = packIdSchema.parse(asset.handle);
+      packHashSchema.parse(asset.sha256);
+      if (!component.assetIds.includes(assetId) || assetIds.has(assetId) || handles.has(handle)) {
+        throw new PackPreviewRendererHostError("The Pack preview asset identity is invalid.");
+      }
+      if (!(asset.bytes instanceof Uint8Array) ||
+          asset.bytes.byteLength > 32 * 1024 * 1024 ||
+          !previewMimeTypes.has(asset.mimeType) ||
+          digest(asset.bytes) !== asset.sha256) {
+        throw new PackPreviewRendererHostError("A Pack preview asset is invalid.");
+      }
+      assetIds.add(assetId);
+      handles.add(handle);
+      totalBytes += asset.bytes.byteLength;
+      if (totalBytes > packLimitsV1.outputBytes) {
+        throw new PackPreviewRendererHostError("The Pack preview asset limit was reached.");
+      }
+    }
+    if (assetIds.size !== component.assetIds.length) {
+      throw new PackPreviewRendererHostError("A declared Pack preview asset is missing.");
+    }
+  }
+
+  private rewriteAssetUrls(
+    source: Uint8Array,
+    assetUrls: ReadonlyMap<string, string>,
+  ): Uint8Array {
+    let css: string;
+    try {
+      css = new TextDecoder("utf-8", { fatal: true }).decode(source);
+    } catch {
+      throw new PackPreviewRendererHostError("A Pack CSS resource is not valid UTF-8.");
+    }
+    for (const [assetId, url] of assetUrls) {
+      const escapedId = assetId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      css = css.replace(new RegExp(`pack-asset://${escapedId}(?![A-Za-z0-9._-])`, "g"), url);
+    }
+    if (css.includes("pack-asset://")) {
+      throw new PackPreviewRendererHostError("Pack CSS references an undeclared asset.");
+    }
+    return new TextEncoder().encode(css);
+  }
+
+  private installPolicy(active: ActivePreview, entryUrl: string): void {
+    const { session, window } = active;
+    const allowed = active.resources;
+    session.webRequest.onBeforeRequest({ urls: ["<all_urls>"] }, (details, callback) => {
+      const requestAllowed = this.isCurrent(active) && allowed.has(details.url);
+      callback({ cancel: !requestAllowed });
+      if (!requestAllowed) void this.closeActive(active, this.isCurrent(active) ? "policy" : "stale");
+    });
+    session.protocol.handle(packPreviewScheme, (request) => {
+      const resource = request.method === "GET" ? allowed.get(request.url) : undefined;
+      if (!resource || !this.isCurrent(active)) {
+        void this.closeActive(active, this.isCurrent(active) ? "policy" : "stale");
+        return new Response(null, { status: 404, headers: responseHeaders("text/plain") });
+      }
+      if (digest(resource.bytes) !== resource.sha256) {
+        void this.closeActive(active, "policy");
+        return new Response(null, { status: 404, headers: responseHeaders("text/plain") });
+      }
+      return new Response(Buffer.from(resource.bytes), {
+        status: 200,
+        headers: responseHeaders(resource.mimeType, resource.path === "index.html" ? active.scriptNonce : undefined),
+      });
+    });
+    session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+    session.setPermissionCheckHandler(() => false);
+    session.setDevicePermissionHandler(() => false);
+    session.on("will-download", active.downloadListener);
+
+    const contents = window.webContents;
+    contents.setWindowOpenHandler(() => ({ action: "deny" }));
+    contents.on("will-navigate", (event, url) => {
+      if (active.initialNavigationAllowed && url === entryUrl) {
+        active.initialNavigationAllowed = false;
+        return;
+      }
+      event.preventDefault();
+      void this.closeActive(active, "policy");
+    });
+    contents.on("will-redirect", (event) => {
+      event.preventDefault();
+      void this.closeActive(active, "policy");
+    });
+    contents.on("will-attach-webview", (event) => event.preventDefault());
+    contents.on("render-process-gone", () => { void this.closeActive(active, "crash"); });
+    contents.on("did-finish-load", () => { active.initialNavigationAllowed = false; });
+    contents.on("did-finish-load", () => {
+      try {
+        this.send(active, {
+          schemaVersion: 1,
+          binding: active.binding,
+          kind: "render",
+          snapshot: this.initialSnapshot(active),
+        });
+      } catch {
+        void this.closeActive(active, "stale");
+      }
+    });
+    contents.on("ipc-message", (_event, channel, ...args) => {
+      if (channel !== packPreviewChannels.event || args.length !== 1) {
+        void this.closeActive(active, "policy");
+        return;
+      }
+      this.receive(active, args[0]);
+    });
+  }
+
+  private receive(active: ActivePreview, value: unknown): void {
+    if (!this.isCurrent(active)) {
+      void this.closeActive(active, "stale");
+      return;
+    }
+    const now = this.now();
+    if (now - active.eventWindowStart >= 1000) {
+      active.eventWindowStart = now;
+      active.eventsInWindow = 0;
+    }
+    if (++active.eventsInWindow > previewEventLimitPerSecond) {
+      void this.closeActive(active, "policy");
+      return;
+    }
+    let event: PackPreviewEventV1;
+    try {
+      event = validatePackPreviewEvent(value, active.binding, active.component);
+    } catch {
+      void this.closeActive(active, "policy");
+      return;
+    }
+    if (event.kind === "ready") {
+      if (active.ready) {
+        void this.closeActive(active, "policy");
+        return;
+      }
+      active.ready = true;
+      active.lastHeartbeatAt = this.now();
+      active.window.show();
+    } else if (event.kind === "closed") {
+      try { this.options.onEvent(event); } catch {
+        void this.closeActive(active, "policy");
+        return;
+      }
+      void this.closeActive(active, event.reason?.code === "preview-crash" ? "crash" : "closed");
+      return;
+    } else if (event.kind === "heartbeat") {
+      if (!active.ready || event.sequence !== active.heartbeatSequence + 1) {
+        void this.closeActive(active, "policy");
+        return;
+      }
+      active.heartbeatSequence = event.sequence;
+      active.lastHeartbeatAt = this.now();
+    } else if (!active.ready) {
+      void this.closeActive(active, "policy");
+      return;
+    }
+    try { this.options.onEvent(event);     } catch {
+      void this.closeActive(active, "policy");
+      return;
+    }
+  }
+
+  private send(active: ActivePreview, value: unknown): void {
+    if (!this.isCurrent(active)) {
+      void this.closeActive(active, "stale");
+      throw new PackPreviewRendererHostError("The Pack preview identity is stale.");
+    }
+    const command = validatePackPreviewCommand(value, active.binding, active.component);
+    if (active.closed || active.window.isDestroyed() || active.window.webContents.isDestroyed()) {
+      throw new PackPreviewRendererHostError("The Pack preview is closed.");
+    }
+    if (command.kind === "close") {
+      void this.closeActive(active, "closed");
+      return;
+    }
+    active.window.webContents.send(packPreviewChannels.command, command);
+  }
+
+  private initialSnapshot(active: ActivePreview): PackSurfaceSnapshotV1 {
+    return active.snapshot;
+  }
+
+  private checkWatchdog(active: ActivePreview): void {
+    if (active.closed) return;
+    if (!this.isCurrent(active)) {
+      void this.closeActive(active, "stale");
+      return;
+    }
+    if (this.now() - active.lastHeartbeatAt >= packLimitsV1.previewDeadlineMs) {
+      void this.closeActive(active, "timeout");
+    }
+  }
+
+  private isCurrent(active: ActivePreview): boolean {
+    return this.active === active && !active.closed && this.options.isCurrent(active.binding);
+  }
+
+  private now(): number {
+    return this.options.now?.() ?? Date.now();
+  }
+
+  private assertOpenCurrent(generation: number, binding: PackPreviewBindingV1): void {
+    if (generation !== this.openGeneration || !this.options.isCurrent(binding)) {
+      throw new PackPreviewRendererHostError("The Pack preview identity is stale.");
+    }
+  }
+
+  private closeActive(
+    active: ActivePreview,
+    reason: "stale" | "timeout" | "crash" | "policy" | "closed",
+    closeWindow = true,
+  ): Promise<void> {
+    if (active.closing) return active.closing;
+    if (active.closed) return Promise.resolve();
+    active.closed = true;
+    if (this.active === active) this.active = undefined;
+    if (active.timer !== null) (this.options.clearInterval ?? clearInterval)(active.timer);
+    active.session.webRequest.onBeforeRequest({ urls: ["<all_urls>"] }, null);
+    active.session.protocol.unhandle(packPreviewScheme);
+    active.session.setPermissionRequestHandler(null);
+    active.session.setPermissionCheckHandler(null);
+    active.session.setDevicePermissionHandler(null);
+    active.session.off("will-download", active.downloadListener);
+    if (closeWindow && !active.window.isDestroyed()) {
+      try { active.window.close(); } catch { /* Continue revoking the session after a window-close error. */ }
+    }
+    for (const resource of active.resources.values()) resource.bytes.fill(0);
+    active.resources.clear();
+    active.closing = Promise.allSettled([
+      Promise.resolve().then(() => active.session.closeAllConnections()),
+      Promise.resolve().then(() => active.session.clearStorageData()),
+      Promise.resolve().then(() => active.session.clearCache()),
+    ]).then(() => {
+      try { this.options.onClosed(reason, active.binding); } catch { /* Cleanup must complete even if the owner callback fails. */ }
+    });
+    return active.closing;
+  }
+}
+
+export function registerPackPreviewScheme(protocol: {
+  registerSchemesAsPrivileged(schemes: Array<{ scheme: string; privileges: {
+    standard: boolean;
+    secure: boolean;
+    supportFetchAPI: boolean;
+    corsEnabled: boolean;
+  } }>): void;
+}): void {
+  protocol.registerSchemesAsPrivileged([{
+    scheme: packPreviewScheme,
+    privileges: { standard: true, secure: true, supportFetchAPI: false, corsEnabled: false },
+  }]);
+}
+
+function resourceUrl(scopeId: string, resourcePath: string): string {
+  return `${packPreviewScheme}://${scopeId}/${resourcePath.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+function digest(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+const previewMimeTypes = new Set([
+  "text/javascript",
+  "text/css",
+  "application/json",
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/svg+xml",
+  "font/woff2",
+]);
+
+function responseHeaders(mimeType: string, scriptNonce?: string): HeadersInit {
+  return {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": scriptNonce
+      ? packPreviewCsp.replace("script-src 'self'", `script-src 'self' 'nonce-${scriptNonce}'`)
+      : packPreviewCsp,
+    "Content-Type": mimeType,
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Permissions-Policy": "clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=(), usb=(), hid=(), serial=(), bluetooth=()",
+    "X-Content-Type-Options": "nosniff",
+  };
+}

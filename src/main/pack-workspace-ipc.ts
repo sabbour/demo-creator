@@ -4,31 +4,32 @@ import type { PackCreatorWorkspaceService } from "./pack-creator-workspace.js";
 import type { ReferenceBrowserController, ReferenceBrowserWindow } from "./reference-browser.js";
 import type { PackWorkspaceOwner } from "../shared/pack-workspace-ipc.js";
 
+export function parsePackWorkspaceOwner(value: unknown): PackWorkspaceOwner {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("The Pack workspace owner is invalid.");
+  }
+  const owner = value as Record<string, unknown>;
+  if (Object.keys(owner).sort().join(",") !== "ownerGeneration,revision,workspaceId" ||
+      typeof owner.workspaceId !== "string" ||
+      typeof owner.revision !== "number" || !Number.isSafeInteger(owner.revision) ||
+      typeof owner.ownerGeneration !== "number" || !Number.isSafeInteger(owner.ownerGeneration)) {
+    throw new Error("The Pack workspace owner is invalid.");
+  }
+  return {
+    workspaceId: owner.workspaceId,
+    revision: owner.revision,
+    ownerGeneration: owner.ownerGeneration,
+  };
+}
+
 export function registerPackWorkspaceIpc(options: {
   ipcMain: Pick<IpcMain, "handle" | "removeHandler">;
   requireTrustedWindow(event: IpcMainInvokeEvent): BrowserWindow;
   workspaces: PackCreatorWorkspaceService;
   browser: ReferenceBrowserController;
 }): () => void {
-  const parseOwner = (value: unknown): PackWorkspaceOwner => {
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error("The Pack workspace owner is invalid.");
-    }
-    const owner = value as Record<string, unknown>;
-    if (Object.keys(owner).sort().join(",") !== "ownerGeneration,revision,workspaceId" ||
-        typeof owner.workspaceId !== "string" ||
-        typeof owner.revision !== "number" || !Number.isSafeInteger(owner.revision) ||
-        typeof owner.ownerGeneration !== "number" || !Number.isSafeInteger(owner.ownerGeneration)) {
-      throw new Error("The Pack workspace owner is invalid.");
-    }
-    return {
-      workspaceId: owner.workspaceId,
-      revision: owner.revision,
-      ownerGeneration: owner.ownerGeneration,
-    };
-  };
   const requireOwner = async (window: ReferenceBrowserWindow, value: unknown) => {
-    const owner = parseOwner(value);
+    const owner = parsePackWorkspaceOwner(value);
     const current = await options.browser.packOwner(window);
     if (current.workspaceId !== owner.workspaceId || current.revision !== owner.revision ||
         current.ownerGeneration !== owner.ownerGeneration) {
@@ -41,7 +42,7 @@ export function registerPackWorkspaceIpc(options: {
     "pack-workspace:list": () => options.workspaces.listWorkspaces(),
     "pack-workspace:load": (window, id) => options.workspaces.load(window, packIdSchema.parse(id)),
     "pack-workspace:close": (window, owner) =>
-      options.workspaces.close(window, owner === undefined ? undefined : parseOwner(owner)),
+      options.workspaces.close(window, owner == null ? owner : parsePackWorkspaceOwner(owner)),
     "pack-workspace:references": async (window, owner) => {
       return options.workspaces.listReferences(window, await requireOwner(window, owner));
     },

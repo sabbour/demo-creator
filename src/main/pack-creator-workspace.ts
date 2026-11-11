@@ -651,8 +651,9 @@ export class PackCreatorWorkspaceService {
     owner.workspace.service.handlePreviewClosed(binding, reason);
   }
 
-  close(window: ReferenceBrowserWindow, expectedOwner?: PackWorkspaceOwner): boolean {
+  close(window: ReferenceBrowserWindow, expectedOwner?: PackWorkspaceOwner | null): boolean {
     const owner = this.options.browserOwners.getBinding(window);
+    if (expectedOwner === null && (owner || this.openWorkspaces.has(window))) return false;
     if (expectedOwner && (!owner ||
         owner.workspaceId !== expectedOwner.workspaceId ||
         owner.revision !== expectedOwner.revision ||

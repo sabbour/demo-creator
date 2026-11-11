@@ -1,5 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, screen, shell } from "electron";
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -31,6 +32,15 @@ import { PackCreatorWorkspaceService } from "./pack-creator-workspace.js";
 import { PackCreatorEvidenceStore } from "./pack-creator-evidence.js";
 import { PackStore } from "./pack-store.js";
 import { registerPackWorkspaceIpc } from "./pack-workspace-ipc.js";
+import { registerPackCreatorIpc } from "./pack-creator-ipc.js";
+import { packCreatorIpcChannels } from "../shared/pack-creator-ipc.js";
+import { PackBuildService } from "./pack-build-service.js";
+import { PackLibraryStore } from "./pack-library-store.js";
+import { PackPreviewHost } from "./pack-preview-host.js";
+import { MxcPackPreviewIsolation, MxcSdkPackPreviewBackend } from "./mxc-pack-preview-isolation.js";
+import { PackPreviewSettingsStore } from "./pack-preview-settings-store.js";
+import { ElectronPackPreviewProcessLauncherV1, PackPreviewLauncherV1 } from "./pack-preview-launcher.js";
+import { registerPackPreviewSettingsIpc } from "./pack-preview-settings-ipc.js";
 import { configureAuthorVideoTools } from "./video-context.js";
 import { VideoToolsStore } from "./video-tools-store.js";
 import { registerVideoToolsIpc } from "./video-tools-ipc.js";
@@ -379,7 +389,60 @@ let mainWindow: BrowserWindow | null = null;
 const projectReferenceOwners = new ProjectReferenceOwnerResolverV3(projectStore);
 const packOwners = new PackCreatorBrowserOwnerRegistry();
 const packStore = new PackStore(app.getPath("userData"));
-const packWorkspaces = new PackCreatorWorkspaceService({
+const packLibrary = new PackLibraryStore(app.getPath("userData"));
+const requireFromApp = createRequire(path.join(app.getAppPath(), "package.json"));
+const packBuilder = new PackBuildService({
+  resolveDirectory: app.getAppPath(),
+  loadEsbuild: async () => requireFromApp("esbuild")
+});
+const packPreviewBackend = new MxcSdkPackPreviewBackend({
+  getRuntimePaths: () => {
+    const appPath = app.getAppPath();
+    const root = app.isPackaged ? `${appPath}.unpacked` : appPath;
+    return {
+      appRuntimePaths: [root, appPath, path.dirname(process.execPath)],
+      helperScriptPath: path.join(root, "dist", "main", "pack-preview-helper.js"),
+      executablePath: process.execPath,
+      tempDirectory: app.getPath("temp"),
+      systemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows"
+    };
+  },
+  runtimeAcceptance: "pending"
+});
+const packPreviewSettings = new PackPreviewSettingsStore(
+  process.platform, process.versions.node,
+  () => packPreviewBackend.checkCapability()
+);
+const packPreviewLauncher = new PackPreviewLauncherV1(
+  packPreviewSettings,
+  new MxcPackPreviewIsolation(packPreviewBackend),
+  new ElectronPackPreviewProcessLauncherV1(() => {
+    const appPath = app.getAppPath();
+    const root = app.isPackaged ? `${appPath}.unpacked` : appPath;
+    return {
+      platform: process.platform,
+      executablePath: process.execPath,
+      helperAppDirectory: path.join(root, "dist", "pack-preview-helper-app"),
+      tempDirectory: path.join(app.getPath("userData"), "pack-preview-temp"),
+      systemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows"
+    };
+  })
+);
+const packPreviewHost: PackPreviewHost = new PackPreviewHost({
+  isolation: packPreviewLauncher,
+  isCurrent: binding => packWorkspaces.isPreviewCurrent(binding),
+  isLeaseCurrent: lease => (lease.mode === "sandboxed" || lease.mode === "non-sandboxed") &&
+    lease.preferenceRevision !== undefined &&
+    packPreviewSettings.isLeaseCurrent(lease.mode, lease.preferenceRevision),
+  onLease: lease => {
+    if (lease.mode && lease.preferenceRevision !== undefined) {
+      packWorkspaces.handlePreviewLease(lease.binding, lease.mode, lease.preferenceRevision);
+    }
+  },
+  onEvent: event => packWorkspaces.handlePreviewEvent(event),
+  onClosed: (reason, binding) => packWorkspaces.handlePreviewClosed(binding, reason)
+});
+const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceService({
   store: packStore,
   model: copilot,
   createEvidenceStore: () => new PackCreatorEvidenceStore(),
@@ -388,7 +451,14 @@ const packWorkspaces = new PackCreatorWorkspaceService({
     const directory = packStore.workspaceDirectory(workspaceId);
     return existsSync(directory) ? directory : app.getPath("userData");
   },
-  onSnapshot: () => undefined
+  builder: packBuilder,
+  library: packLibrary,
+  previewHost: packPreviewHost,
+  onSnapshot: (window, snapshot) => {
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send(packCreatorIpcChannels.changed, snapshot);
+    }
+  }
 });
 const referenceBrowser = new ReferenceBrowserController({
   tempDirectory: app.getPath("temp"),
@@ -417,6 +487,9 @@ registerPackWorkspaceIpc({
   workspaces: packWorkspaces,
   browser: referenceBrowser
 });
+registerPackCreatorIpc({ ipcMain, requireTrustedWindow: requireTrustedAppWindow, workspaces: packWorkspaces });
+registerPackPreviewSettingsIpc(ipcMain, requireTrustedAppWindow, packPreviewSettings);
+packPreviewSettings.setOnChange(() => packPreviewHost.close("stale"));
 const voiceOwnerIds = new WeakMap<BrowserWindow, string>();
 function voiceOwnerForWindow(window: BrowserWindow): string {
   let owner = voiceOwnerIds.get(window);
@@ -1436,6 +1509,7 @@ if (hasSingleInstanceLock) {
     shutdownFlushing = true;
     void flushForClose(null).then(async (canClose) => {
       if (!canClose) { quitRequested = false; return; }
+      await packPreviewHost.close("closed");
       closing = true;
       await referenceBrowser.dispose().catch((error: unknown) =>
         console.error("Reference browser cleanup failed during shutdown:", error)

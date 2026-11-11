@@ -167,6 +167,27 @@ export interface WindowState {
 }
 
 export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, VoiceDictationApi {
+  getPackPreviewSettings(): Promise<import("./pack-preview-settings.js").PackPreviewSettingsStatusV1>;
+  setPackPreviewSandbox(enabled: boolean, expectedRevision: number): Promise<import("./pack-preview-settings.js").PackPreviewSettingsStatusV1>;
+  onPackPreviewSettingsChanged(listener: (status: import("./pack-preview-settings.js").PackPreviewSettingsStatusV1) => void): () => void;
+  createPackWorkspace(brief: import("./pack-creator.js").PackBriefV1): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
+  loadPackWorkspace(workspaceId: string): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1 | null>;
+  getPackWorkspace(): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1 | null>;
+  sendPackCreatorCommand(command: import("./pack-creator.js").PackCreatorCommandV1): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
+  closePackWorkspace(owner: import("./pack-workspace-ipc.js").PackWorkspaceOwner): Promise<boolean>;
+  listPackWorkspaces(): Promise<import("./pack-creator-api.js").PackWorkspaceListItemV1[]>;
+  listAcceptedPacks(): Promise<import("./packs.js").PackLibraryRecordV1[]>;
+  loadAcceptedPack(packId: string, version: string): Promise<import("./pack-creator-api.js").AcceptedPackBrowserItemV1 | null>;
+  savePackBrief(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<void>;
+  listPackEvidence(): Promise<import("./pack-creator-api.js").PackEvidenceReviewItemV1[]>;
+  selectPackEvidence(binding: import("./pack-creator.js").PackWorkspaceBindingV1, evidenceIds: string[]): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
+  capturePackBrowserEvidence(request: import("./pack-creator-api.js").PackBrowserCaptureRequestV1): Promise<import("./pack-creator-api.js").PackBrowserCapturePreviewV1>;
+  reviewPackBrowserEvidenceRights(review: import("./pack-creator-api.js").PackBrowserEvidenceRightsReviewV1): Promise<import("./pack-creator-api.js").PackEvidenceReviewItemV1>;
+  getPackSendDisclosure(modelId: string): Promise<import("./pack-creator-api.js").PackSendDisclosureV1>;
+  getPackLibraryAcceptanceData(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator-api.js").PackLibraryAcceptancePreviewV1>;
+  acceptPackLibrary(binding: import("./pack-creator.js").PackWorkspaceBindingV1, packageContentHash: string): Promise<import("./packs.js").PackLibraryRecordV1>;
+  cancelPackBuild(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<void>;
+  onPackWorkspaceChanged(listener: (snapshot: import("./pack-creator.js").PackWorkspaceSnapshotV1) => void): () => void;
   packWorkspace: import("./pack-workspace-ipc.js").PackWorkspaceApi;
   referenceBrowser: ReferenceBrowserApi;
   getPermissionGrants(): Promise<PermissionGrant[]>;

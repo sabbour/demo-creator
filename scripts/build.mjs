@@ -108,6 +108,35 @@ await build({
 });
 
 await build({
+  entryPoints: ["src/main/pack-preview-helper.ts"],
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  target: "node20.19",
+  external: ["electron", "@microsoft/mxc-sdk"],
+  outfile: "dist/main/pack-preview-helper.js"
+});
+await mkdir(resolve(output, "pack-preview-helper-app"), { recursive: true });
+await cp("src/main/pack-preview-helper-app/package.json", "dist/pack-preview-helper-app/package.json");
+await build({
+  entryPoints: ["src/preload/pack-preview.ts"],
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  target: "node20.19",
+  external: ["electron"],
+  outfile: "dist/preload/pack-preview.cjs"
+});
+await build({
+  entryPoints: ["src/main/pack-preview-bootstrap.ts"],
+  bundle: true,
+  platform: "browser",
+  format: "iife",
+  target: ["chrome132"],
+  outfile: "dist/renderer/pack-preview-bootstrap.js"
+});
+
+await build({
   entryPoints: ["src/renderer/index.ts"],
   bundle: true,
   platform: "browser",
@@ -119,5 +148,6 @@ await build({
 await mkdir(resolve(output, "renderer"), { recursive: true });
 await cp("src/renderer/index.html", "dist/renderer/index.html");
 await cp("src/renderer/styles.css", "dist/renderer/styles.css");
+await cp("src/renderer/pack-creator.css", "dist/renderer/pack-creator.css");
 await cp("src/renderer/icon-licenses.txt", "dist/renderer/icon-licenses.txt");
 await cp("THIRD_PARTY_NOTICES.md", "dist/THIRD_PARTY_NOTICES.md");

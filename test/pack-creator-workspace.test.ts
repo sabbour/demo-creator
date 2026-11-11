@@ -833,3 +833,12 @@ test("pending browser capture bytes have a fixed aggregate memory limit", async 
   );
   harness.service.close(harness.window);
 });
+
+test("close with an empty-owner expectation cannot close an open workspace", () => {
+  const harness = createHarness(async () => null);
+  const created = harness.service.create(harness.window, makeBrief());
+  assert.equal(harness.service.close(harness.window, null), false);
+  assert.equal(harness.service.currentSnapshot(harness.window)?.workspaceId, created.workspaceId);
+  assert.equal(harness.browserOwners.getBinding(harness.window)?.workspaceId, created.workspaceId);
+  harness.service.close(harness.window);
+});

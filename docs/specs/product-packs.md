@@ -142,6 +142,19 @@ The Pack Creator design was accepted on 2026-11-10. The wider specification
 and ADR 0004 remain Proposed; implementation and runtime validation remain
 Planned.
 
+**Preview policy revision — 2026-11-11:** The user decided: "Retain an
+explicit non-isolated mode and revise the spec". PACK-28 and
+[ADR 0017](../architecture/decisions/0017-isolated-pack-preview-helper.md)
+record that scoped change to the accepted Pack Creator design. The user also
+chose "Both" selection locations: the Pack preview panel and app Settings.
+The user then confirmed: "Both controls change one app-wide setting".
+Both controls show and change the same app-wide current-session preview-mode
+value; neither creates a per-Pack override. The user decided: "Reset to
+isolated mode on each app start (Recommended)". The user also decided: "Show
+a persistent warning without a confirmation step". This is a product
+interface decision. It does not let an agent run generated code or skip
+tool-level consent. This does not establish runtime validation.
+
 - **PACK-25 — Standalone workspace:** The author can create or open a Pack
   Creator workspace without an open demo project. Prompt-led creation starts
   with a saved product/surface brief and explicitly selected Pack-owned
@@ -167,26 +180,45 @@ Planned.
   next state, and visible result. Unsupported actions are reported, not
   replaced with a static hotspot or a live product call. Keep demo-specific
   names, prices, narration, identities, and outcomes in edition fixtures.
-- **PACK-28 — Isolated preview and acceptance:** Let the author preview each
+- **PACK-28 — Preview modes and acceptance:** Let the author preview each
   component, select supported themes/scales, supply validation fixtures, and
   try its declared controls through the same
   [runtime control contract](./playback-and-stage-mode.md#published-demo-control-contract-proposed)
-  used by a demo. Preview changes only local simulation state. Run the preview
-  process with network egress, inbound network access, and host loopback
-  denied. The proposed interactive gallery in
+  used by a demo. Declared preview controls change only local simulation state.
+  Run the preview
+  in an embedded view, not a local server, under
   [ADR 0017](../architecture/decisions/0017-isolated-pack-preview-helper.md)
-  would run the selected generated React/TSX build and let the author use
-  declared controls live. The author chose an embedded view, not a local
-  server; its isolation still needs native proof. The production
-  `runtimeAcceptance` block remains until the packaged local native acceptance
-  test passes. Unknown or failed isolation blocks preview; Settings has no
-  preview opt-out or uncontained fallback. A different use case must provide
-  its own explicit network policy;
-  Pack preview policy is not a default for other uses. Run schema, contract,
-  asset, licensing, and PACK-12 through PACK-14 fidelity checks. Show
-  side-by-side captures, differences, test failures, and DEC-7 findings.
-  Author acceptance is bound to the candidate's content hash and current
-  passing tests. A later change invalidates that acceptance.
+  to run the selected generated React/TSX build and use declared controls live.
+  - **Default isolated mode:** Require sandboxed/MXC preview with network
+    egress, inbound network access, and host loopback denied. Its isolation
+    still needs native proof. Keep the production `runtimeAcceptance` block
+    until the packaged local native acceptance test passes, subject to
+    ADR 0017's separately reviewed gate change. Failed or unknown isolation
+    blocks this mode. Never silently switch to non-isolated mode.
+  - **Explicit non-isolated mode:** Retain this mode only when the author
+    explicitly selects it in the current app session. It runs the helper as an
+    ordinary Windows process with no containment and bypasses the MXC
+    runtime-acceptance gate. Do not claim network or host-access containment,
+    safety, or validated runtime
+    behavior for this mode. Never enable it silently or as a fallback.
+    Offer preview-mode selection in both the Pack preview panel and app
+    Settings. Both controls show and change one app-wide current-session
+    value, not per-Pack overrides. Every app start begins in isolated mode.
+    An existing saved `enabled:false` preference must not select non-isolated
+    mode at app start.
+    - **Warning:** While non-isolated mode is selected, show a persistent
+      warning that preview runs without isolation. Do not add a confirmation
+      step to select the mode.
+    - **Agent boundary:** The product warning does not authorize an agent to
+      run generated code or bypass tool-level consent.
+  - **Unchanged validation and acceptance:** Run schema, contract, asset,
+    licensing, and PACK-12 through PACK-14 fidelity checks. Show side-by-side
+    captures, differences, test failures, and DEC-7 findings. Author acceptance
+    is bound to the candidate's content hash and current passing tests. A later
+    change invalidates that acceptance. Selecting a preview mode grants no
+    capture, evidence, provenance, rights, model-Send, or library acceptance
+    permission. Other use cases still need their own explicit network policy;
+    Pack preview policy is not a default for them.
 - **PACK-29 — Version and library:** After validation and author acceptance,
   freeze an immutable exact version in the shared local Pack library. Keep
   drafts, rejected candidates, accepted versions, and drift reports distinct.
@@ -475,8 +507,9 @@ returning restores only the current valid browser binding. Closing the tab
 returns focus to its opener when possible, without losing the chat draft.
 Close, workspace switch, resize, overlays, focus, and cleanup follow the existing browser
 ownership and handoff rules. Do not change those rules or infer the cause of
-the reported blank view. The browser and gallery are different surfaces with
-different network policies.
+the reported blank view. The browser and gallery are different surfaces.
+The browser policy differs from the default isolated gallery policy;
+non-isolated preview has no network containment.
 
 At normal desktop widths, place the canvas and Pack Chat side by side. At
 narrow widths use the existing responsive canvas/chat arrangement, keeping
@@ -494,10 +527,11 @@ On model, capture, build, preview, or save failure, name the failed step and
 the next permitted action in chat and in the affected canvas. Preserve the
 brief, references, unsent message, last valid candidate, and local findings.
 Offer a deliberate retry only after the relevant failure is resolved; never
-replay consent, silently change models, or claim a candidate passed. If native
-preview acceptance is unavailable, show why the gallery is blocked and keep
-the rest of the workspace usable; do not run it outside isolation. In that
-state, present the actual saved candidate's component and control list and
+replay consent, silently change models, or claim a candidate passed. If
+native acceptance for isolated preview is unavailable, show why that mode is blocked and
+keep the rest of the workspace usable. Do not switch to non-isolated mode;
+it requires the author's explicit selection under PACK-28. While preview is
+blocked, present the actual saved candidate's component and control list and
 available validation findings as non-interactive metadata. Keep reference
 links and **Review findings** usable. If no candidate or findings exist, say
 so. Do not display invented components or imply that controls can be tried.
@@ -563,6 +597,28 @@ so. Do not display invented components or imply that controls can be tried.
   owns candidate generation and review. Editions own fixture values, story,
   narration, choreography, and exact version pins.
 
+### Preview mode source facts (2026-11-11 WIP)
+
+The recovered source holds one app-wide preview mode and revision in memory
+in `src/main/pack-preview-settings-store.ts`. Each new store session starts
+in isolated mode. The store does not load or update saved preferences, so an
+existing saved `enabled:false` cannot select non-isolated mode at app start.
+Failed or unknown capability blocks isolated preview, not the author's
+explicit current-session choice of non-isolated mode.
+Trusted IPC in `src/main/pack-preview-settings-ipc.ts` and the preload API in
+`src/preload/index.ts` expose mode changes. The Pack preview panel and app
+Settings both use `createPackPreviewSettingsControl` in
+`src/renderer/pack-preview.ts` to show and change the same value. Both show a
+persistent warning while non-isolated mode is selected, without a confirmation
+step.
+
+`src/main/pack-preview-launcher.ts` routes the selected non-isolated mode to
+an ordinary Windows process. In `src/main/index.ts`, MXC
+`runtimeAcceptance` remains `pending`; the ordinary-process path bypasses
+that gate. Controlled fixture tests cover mode selection, shared controls,
+and session reset. These checks do not prove a working native gallery,
+containment, safety, or native acceptance. Native acceptance remains Planned.
+
 ### Bounded implementation handoff (Proposed)
 
 Historical source baseline for the proposed handoff, before later Pack work:
@@ -575,8 +631,8 @@ Historical source baseline for the proposed handoff, before later Pack work:
 | `src/main/resource-service.ts:18–89`; `src/main/retained-resource-files.ts:6–48` | Selected resource representations, byte hashes, and bounded retained-file reads exist. They are project-rooted; URL/Figma inputs provide only URL/public metadata and video is local-only for story use. Reuse safe representation/read helpers under a Pack-owned root; do not treat links as captured evidence or widen existing media Send. |
 | `src/main/project-transaction.ts:31–68, 70–114, 136–156`; `src/renderer/fluent.ts:1–32` | Disk locking, staged verification/recovery, and the Fluent UI/React foundation exist. The transaction schema is Demo-specific, not a Pack store. Add a small Pack-specific verified write path and local primitive preview; no Pack library or component renderer currently exists. |
 
-At baseline `19da5c4`, Pack workspace, storage, creator, and preview host
-source exists. The normal app creates the workspace without a preview host;
+At historical baseline `19da5c4`, Pack workspace, storage, creator, and preview
+host source exists. The normal app creates the workspace without a preview host;
 the host's default MXC adapter also has no backend. The shared MXC runner and
 Pack policy adapter exist, but normal preview wiring does not connect them.
 These source facts do not prove a working isolated gallery or native acceptance.
@@ -589,7 +645,7 @@ scopes; some paths and types now exist.
 | Owner | Deliverable and disjoint file scope |
 | --- | --- |
 | Pipeline | Define `PackManifestV1`, `PackCandidateOutputV1`, `PackWorkspaceSnapshotV1`, typed commands/events, evidence receipts and error results in new `src/shared/packs.ts`, `src/shared/pack-validation.ts`, and `src/shared/pack-creator.ts`. Implement orchestration/tools in new `src/main/pack-creator-service.ts` and `src/main/pack-creator-tools.ts`; workspace/library persistence in new `src/main/pack-store.ts`; trusted handlers in new `src/main/pack-creator-ipc.ts`. Own the minimal wiring in `src/main/copilot.ts`, `src/main/index.ts`, `src/preload/index.ts`, and `src/shared/ipc.ts`, plus backend/schema tests. Preserve existing M1 no-tool policies. |
-| Experience | Consume the frozen shared boundary. Build the standalone brief, selected evidence and Send review, plan/activity, component/fixture editor, isolated local preview, browser handoff controls, diagnostics, and library selection in new `src/renderer/pack-creator.ts`, `src/renderer/pack-preview.ts`, and `src/renderer/pack-creator.css`. Own the bounded entry wiring in `src/renderer/index.ts` and `src/renderer/index.html`, plus Pack UI tests. Do not own SDK calls, storage, capture execution, or acceptance decisions. |
+| Experience | Consume the frozen shared boundary. Build the standalone brief, selected evidence and Send review, plan/activity, component/fixture editor, local preview under PACK-28, browser handoff controls, diagnostics, and library selection in new `src/renderer/pack-creator.ts`, `src/renderer/pack-preview.ts`, and `src/renderer/pack-creator.css`. Own the bounded entry wiring in `src/renderer/index.ts` and `src/renderer/index.html`, plus Pack UI tests. Do not own SDK calls, storage, capture execution, or acceptance decisions. |
 | Integrations, only for the concrete browser gap | Extend `src/shared/reference-browser.ts`, `src/main/reference-browser.ts`, `src/main/reference-browser-ipc.ts`, `src/preload/reference-browser.ts`, and `src/renderer/reference-browser.ts`, with browser-only tests and the existing host/driver adapter only where needed. Supply standalone owner binding and permitted real-page navigation/observation/capture receipts to Pipeline. Do not build another Pack generator or browser. Live-site/native changes need their own bounded browser approval; offline boundary implementation need not wait for private Azure execution. |
 
 `PackWorkspaceSnapshotV1` carries workspace ID/revision, request/session
@@ -617,7 +673,8 @@ Minimum sequence:
    Integrations contributes only the identified existing-browser gap.
 3. Join the real paths: selected brief/evidence → bounded plan/tools →
    structured components → canonical package validation → saved editable
-   candidate → isolated review → separately authorized immutable library entry.
+   candidate → preview and review under PACK-28 →
+   separately authorized immutable library entry.
 4. Verify deterministic offline contracts first. Run native/model/private
    Azure checks only under separate authorization. The first user test asks
    the same creator to build the author-selected Azure portal surfaces.
@@ -631,6 +688,10 @@ Minimum sequence:
   result and the diffs for review and doesn't add it to the pack.
 - If drift watch can't reach a page, it records the failure and keeps the
   existing references.
+- If isolation fails or is unknown, block default isolated preview and
+  preserve the candidate and findings. Never automatically select
+  non-isolated mode as recovery. Only the author's explicit mode selection can choose that path;
+  it does not resolve or validate the failed isolation.
 - A stale candidate, missing required evidence, unsupported control, or
   incompatible runtime/profile cannot enter the accepted library. Preserve
   the candidate and findings; the author can supply evidence or revise it.
@@ -661,8 +722,9 @@ Minimum sequence:
 | Every rendered icon is byte-identical to its prefixed harvested original. | Icon byte-identity test across all surfaces. | Planned |
 | No two icons rendered on one page share a gradient, clip path, mask, or filter ID. | DOM test that collects IDs on each surface. | Planned |
 | The differing-pixel ratio between a surface and its reference is at or under the pack threshold at 100% and 125%. | Image diff test per surface and scale. | Planned |
-| The Pack preview SDK request explicitly denies egress, ingress, and host loopback. | Unit test inspects the request generated by the Pack policy adapter. | Planned |
-| The interactive Pack gallery runs generated code only in the isolated boundary after native acceptance. | Run ADR 0017's packaged local native acceptance tests with synthetic generated code, including live control input, network and host-access denial, display ownership, bounded transport, and process-tree cleanup. Verify production remains blocked until the test passes and no uncontained fallback exists. | Planned |
+| The default isolated Pack preview SDK request explicitly denies egress, ingress, and host loopback. | Unit test inspects the request generated by the Pack policy adapter. | Planned |
+| Default isolated preview requires native acceptance and never falls back to non-isolated mode. | Run ADR 0017's packaged local native acceptance tests with synthetic generated code, including live control input, network and host-access denial, display ownership, bounded transport, and process-tree cleanup. Verify isolated production preview remains blocked pending acceptance and a separately reviewed gate change. Test missing, invalid, and enabled preferences with supported, failed, and unknown capability; none may silently select non-isolated mode. | Planned |
+| The Pack preview panel and app Settings show and change one app-wide current-session preview-mode value, with no per-Pack override. Every app start begins in isolated mode. Non-isolated preview requires explicit author selection in the current session, shows a persistent warning without a confirmation step, and makes no containment or runtime-validation claim. | Test that either control changes the same current-session value and both show that value. Verify app start selects isolated mode even with a saved `enabled:false` preference, and a non-isolated selection lasts only for the current app session. Select non-isolated mode from each control; verify that the warning stays visible while that mode is selected and no confirmation step appears. Verify ordinary Windows process dispatch without the MXC runtime-acceptance gate, no automatic fallback, unchanged evidence and acceptance gates, and no claim that isolated-mode native tests validate this path. Use controlled launch fixtures; they do not prove native runtime behavior. | Planned |
 | A surface missing a required fixture value fails to render and names the field. | Unit test with one missing field. | Planned |
 | Renaming a `data-demo-target` fails the pack contract test unless the major version changes. | Contract test against the previous pack version. | Planned |
 | A changed icon on a live page produces a drift report and doesn't change the pack. | Drift watch test with a modified reference page. | Planned |
@@ -680,8 +742,8 @@ Minimum sequence:
 | Normal-mode Pack refinements require inline acceptance without blocking draft iteration. | Create and preview an unaccepted draft automatically, then request and preview a refinement. Verify the saved current draft does not change until explicit inline acceptance, including with a remembered grant. Refine the unaccepted candidate again, then test stale owner/revision, late result, denial, and discard without overwriting the current draft. Confirm accepting a draft change does not accept or install a Pack library version. | Planned |
 | Pack actions appear in their approved surfaces. | Exercise each fixed control and contextual A2UI action in the placement table. Disable A2UI for capture, rights, and evidence and verify fixed host fallback retains the same authorization and evidence gates. Check the revision-bound target chip, inline draft decision, candidate-header findings and library acceptance, and separate Pack and Project conversations. Reject forged or stale A2UI actions. Verify destructive confirmations are inline, one-time, and never remembered. | Planned |
 | References and browser have clear, separate canvas paths. | Add a URL before and after creation; open it in the browser tab. Test tab switches, native viewport visibility, keyboard focus, takeover, resize, close, stale ownership and recovery. No URL alone counts as capture evidence. | Planned |
-| The gallery and Pack Chat support safe iteration. | Exercise live controls, a valid revision, a failed build, screenshot Redact and explicit Send, and a later chat change. Confirm the last valid candidate survives and no interaction grants evidence or rights. | Planned |
-| Failures and missing permissions preserve work. | Interrupt capture, model, build, preview and save; verify named recovery, no automatic consent replay, no unsafe preview fallback, and preserved drafts. | Planned |
+| The gallery and Pack Chat preserve review boundaries during iteration. | Exercise live controls, a valid revision, a failed build, screenshot Redact and explicit Send, and a later chat change. Confirm the last valid candidate survives and no interaction grants evidence or rights. | Planned |
+| Failures and missing permissions preserve work. | Interrupt capture, model, build, preview and save; verify named recovery, no automatic consent replay, no automatic switch to non-isolated preview, and preserved drafts. | Planned |
 | The workspace makes task and candidate state clear. | Test save failure before creation, a review pause, a stopped run, and a failed newer build. Verify the author sees the correct next action, real activity only, the displayed preview revision, and the reason acceptance is blocked. | Planned |
 | Pack authoring is usable with a keyboard and at narrow widths. | Test canvas tabs, browser takeover, focus return, Stop, unsent chat, and gallery controls at 720 CSS pixels and 200% zoom. Confirm status updates do not steal focus or create a trap. | Planned |
 | Targeted changes and blocked states remain actionable without extra Send approvals. | Select and remove component/control targets; reject stale revision bindings while preserving text. After a newer build fails, keep the old preview interactive but reject target selection from it. With an existing stale chip, close the current-target list and verify it remains unchanged; then select a real component and control by keyboard and check the replacement chip's Pack, IDs, and revision. Change the draft while the list is open, remove a current target, and make current metadata unavailable; verify no silent retarget, invented target, message loss, or code execution. Make discovery unavailable, add a reference and resume only permitted work. Exercise each reference state and its next action, keyboard access to findings while acceptance is disabled, and the blocked gallery's real metadata. Confirm normal Send needs no second approval and no metadata view executes Pack code. | Planned |
@@ -705,7 +767,8 @@ reopenable outside the accepted library.
 3. Approve or revise the remaining local manifest/directory contract in
    [Product Pack format](./product-pack-format.md), including the details of
    the generated React/TSX v1 component bundle and local control subset in
-   PACKFMT-11/12. ADR 0017 accepts the isolated gallery approach.
+   PACKFMT-11/12. ADR 0017 records the default isolated gallery and the
+   explicitly selected non-isolated mode.
    This is the bounded shared-contract choice before dependent implementation,
    not a request to approve all downstream production contracts. Pipeline and
    Experience can use the resulting common types without a published Demo
@@ -719,6 +782,10 @@ reopenable outside the accepted library.
 7. Which authorized source-discovery provider and query disclosure can
    support automatic reference discovery without widening capture or Send
    permissions?
+PACK-28 records the resolved preview-mode selection, session-only reset,
+saved-preference handling, and warning decisions.
+See [ADR 0017](../architecture/decisions/0017-isolated-pack-preview-helper.md).
+
 Related decisions:
 [ADR 0003](../architecture/decisions/0003-deterministic-gates-are-authoritative.md)
 and [ADR 0004](../architecture/decisions/0004-packs-built-from-live-product-captures.md).

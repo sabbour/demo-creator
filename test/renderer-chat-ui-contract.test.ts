@@ -61,19 +61,49 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
 test("a stale Pack workspace response cannot close the current owner's workspace", async () => {
   const source = await readSource("index.ts");
   const closeOwners: unknown[] = [];
+  const previousOwner = { workspaceId: "pack-a", revision: 0, ownerGeneration: 1 };
   const currentOwner = { workspaceId: "pack-b", revision: 3, ownerGeneration: 2 };
-  const showPackWorkspace = loadFunction(source, "showPackWorkspace", {
+  const currentSnapshot = { workspaceId: "pack-b", revision: 3 };
+  let owner = previousOwner;
+  let finishPreviousReferences!: (references: unknown[]) => void;
+  let previousReferencesStarted!: () => void;
+  const started = new Promise<void>((resolve) => { previousReferencesStarted = resolve; });
+  const previousReferences = new Promise<unknown[]>((resolve) => { finishPreviousReferences = resolve; });
+  const currentReferences = [{ referenceId: "current-reference", url: "https://example.com/current" }];
+  const context: TestContext = {
+    packReferenceGeneration: 0,
+    packScreen: true,
+    packSnapshot: null,
+    packOwner: null,
+    packReferences: [],
+    packNotice: "",
+    render() {},
     window: { demoCreator: { packWorkspace: {
-      owner: async () => currentOwner,
-      references: async () => [],
+      owner: async () => owner,
+      references: async (requestedOwner: { workspaceId: string }) => {
+        if (requestedOwner.workspaceId === previousOwner.workspaceId) {
+          previousReferencesStarted();
+          return previousReferences;
+        }
+        return currentReferences;
+      },
       close: async (owner: unknown) => { closeOwners.push(owner); return true; }
     } } }
-  });
+  };
+  const updatePackWorkspace = loadFunction(source, "updatePackWorkspace", context);
+  assert.match(source, /onWorkspaceChange:\s*\(snapshot\)\s*=>\s*\{\s*void updatePackWorkspace\(snapshot\)/);
 
-  await assert.rejects(
-    showPackWorkspace({ workspaceId: "pack-a", revision: 0 }) as Promise<void>,
-    /owner changed/i,
-  );
+  const previousUpdate = updatePackWorkspace({ workspaceId: "pack-a", revision: 0 }) as Promise<void>;
+  await started;
+  owner = currentOwner;
+  await updatePackWorkspace(currentSnapshot);
+  finishPreviousReferences([{ referenceId: "stale-reference", url: "https://example.com/stale" }]);
+  await previousUpdate;
+
+  assert.equal(context.packSnapshot, currentSnapshot);
+  assert.equal(context.packOwner, currentOwner);
+  assert.equal(context.packReferences, currentReferences);
+  assert.equal(context.packNotice, "");
   assert.deepEqual(closeOwners, []);
 });
 

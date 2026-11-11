@@ -45,9 +45,11 @@ Register Pack gallery, references, and browser canvas types through the
 existing proposed SDK canvas integration where supported. The app owns the
 renderer, tab lifecycle, and action authorization. A browser tab hosts the
 existing app-owned capture browser; it is not the isolated gallery. The
-gallery executes generated code only within ADR 0017's accepted isolated
-helper. Canvas registration does not transfer SDK or app authority to that
-code.
+gallery uses ADR 0017's accepted isolated helper by default.
+ADR 0017's scoped revision of 2026-11-11 also retains
+explicitly selected non-isolated preview as an ordinary Windows process with
+no containment. Canvas registration does not transfer SDK or app authority
+to that code.
 
 Use the bounded A2UI profile for validated, app-rendered interactive chat
 surfaces. Any Pack-specific component or action needs an explicit catalog
@@ -95,7 +97,11 @@ A2UI support are dependencies, not proof of implementation.
 Native browser tab ownership and gallery embedding need platform tests.
 When the SDK, browser, model, or isolation is unavailable, the workspace
 must preserve work and explain the next permitted action; it must not use a
-less isolated fallback.
+less isolated fallback. Non-isolated preview requires the author's explicit
+selection under ADR 0017 and PACK-28; an isolation failure never selects it.
+Those documents record the shared selection controls, warning, and
+session-only reset rule. Every app start begins in isolated mode, even with
+an existing saved `enabled:false` preference.
 
 ## Related decisions
 

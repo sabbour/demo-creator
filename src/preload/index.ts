@@ -17,6 +17,9 @@ import { resourcePreviewChannels } from "../shared/reference-preview.js";
 import { createReferenceBrowserApi } from "./reference-browser.js";
 import { voiceIpcChannels } from "../shared/voice.js";
 import { welcomeChatChannels } from "../shared/welcome-chat.js";
+import { packCreatorIpcChannels as packChannels } from "../shared/pack-creator-ipc.js";
+import { packPreviewSettingsChannels as previewChannels, packPreviewSettingsStatusSchemaV1 } from "../shared/pack-preview-settings.js";
+import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
 import {
   sdkCanvasNavigationAckChannel,
   sdkCanvasNavigationChannel,
@@ -36,6 +39,36 @@ async function invokeCopilot(channel: string, ...args: unknown[]) {
 }
 
 const api: DesktopApi = {
+  getPackPreviewSettings: async () => packPreviewSettingsStatusSchemaV1.parse(await ipcRenderer.invoke(previewChannels.status)),
+  setPackPreviewSandbox: async (enabled, expectedRevision) => packPreviewSettingsStatusSchemaV1.parse(
+    await ipcRenderer.invoke(previewChannels.change, { schemaVersion: 1, enabled, expectedRevision })),
+  onPackPreviewSettingsChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, value: unknown) => listener(packPreviewSettingsStatusSchemaV1.parse(value));
+    ipcRenderer.on(previewChannels.changed, handler);
+    return () => ipcRenderer.removeListener(previewChannels.changed, handler);
+  },
+  createPackWorkspace: (brief) => ipcRenderer.invoke(packChannels.create, brief),
+  loadPackWorkspace: (id) => ipcRenderer.invoke(packChannels.load, id),
+  getPackWorkspace: () => ipcRenderer.invoke(packChannels.current),
+  sendPackCreatorCommand: (command) => ipcRenderer.invoke(packChannels.command, command),
+  closePackWorkspace: (owner) => ipcRenderer.invoke(packChannels.close, owner),
+  listPackWorkspaces: () => ipcRenderer.invoke(packChannels.listWorkspaces),
+  listAcceptedPacks: () => ipcRenderer.invoke(packChannels.listAcceptedPacks),
+  loadAcceptedPack: (id, version) => ipcRenderer.invoke(packChannels.loadAcceptedPack, id, version),
+  savePackBrief: (binding) => ipcRenderer.invoke(packChannels.saveBrief, binding),
+  listPackEvidence: () => ipcRenderer.invoke(packChannels.listEvidence),
+  selectPackEvidence: (binding, ids) => ipcRenderer.invoke(packChannels.selectEvidence, binding, ids),
+  capturePackBrowserEvidence: (request) => ipcRenderer.invoke(packChannels.captureBrowserEvidence, request),
+  reviewPackBrowserEvidenceRights: (review) => ipcRenderer.invoke(packChannels.reviewBrowserEvidenceRights, review),
+  getPackSendDisclosure: (modelId) => ipcRenderer.invoke(packChannels.sendDisclosure, modelId),
+  getPackLibraryAcceptanceData: (binding) => ipcRenderer.invoke(packChannels.acceptanceData, binding),
+  acceptPackLibrary: (binding, hash) => ipcRenderer.invoke(packChannels.acceptLibrary, binding, hash),
+  cancelPackBuild: (binding) => ipcRenderer.invoke(packChannels.cancelBuild, binding),
+  onPackWorkspaceChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, snapshot: PackWorkspaceSnapshotV1) => listener(snapshot);
+    ipcRenderer.on(packChannels.changed, handler);
+    return () => ipcRenderer.removeListener(packChannels.changed, handler);
+  },
   getChatModelPreference: async () => chatModelPreferenceResultSchema.parse(
     await ipcRenderer.invoke(appSettingsChannels.getChatModel)
   ),
