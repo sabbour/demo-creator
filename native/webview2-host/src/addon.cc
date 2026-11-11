@@ -2171,6 +2171,11 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   bool CloseNative() {
     if (closeAttempted_) return nativeCloseSucceeded_;
     bool succeeded = true;
+    // WebView2 closes with its parent window; it then reports ERROR_INVALID_STATE for handler removal.
+    const bool closedWithParent = hostWindow_ && !IsWindow(hostWindow_);
+    auto Removed = [closedWithParent](HRESULT hr) {
+      return SUCCEEDED(hr) || (closedWithParent && hr == HRESULT_FROM_WIN32(ERROR_INVALID_STATE));
+    };
     closed_ = true;
     if (hostWindow_ && IsWindow(hostWindow_)) {
       manualInputEnabled_ = false;
@@ -2178,30 +2183,30 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       if (IsWindowEnabled(hostWindow_)) succeeded = false;
     }
     if (webView_) {
-      if (hasNavigationToken_ && FAILED(webView_->remove_NavigationStarting(navigationToken_))) succeeded = false;
-      if (hasFrameNavigationToken_ && FAILED(webView_->remove_FrameNavigationStarting(frameNavigationToken_))) succeeded = false;
-      if (hasNavigationCompletedToken_ && FAILED(webView_->remove_NavigationCompleted(navigationCompletedToken_))) succeeded = false;
-      if (hasResourceToken_ && FAILED(webView_->remove_WebResourceRequested(resourceToken_))) succeeded = false;
-      if (hasPermissionToken_ && FAILED(webView_->remove_PermissionRequested(permissionToken_))) succeeded = false;
-      if (hasNewWindowToken_ && FAILED(webView_->remove_NewWindowRequested(newWindowToken_))) succeeded = false;
-      if (hasProcessFailedToken_ && FAILED(webView_->remove_ProcessFailed(processFailedToken_))) succeeded = false;
+      if (hasNavigationToken_ && !Removed(webView_->remove_NavigationStarting(navigationToken_))) succeeded = false;
+      if (hasFrameNavigationToken_ && !Removed(webView_->remove_FrameNavigationStarting(frameNavigationToken_))) succeeded = false;
+      if (hasNavigationCompletedToken_ && !Removed(webView_->remove_NavigationCompleted(navigationCompletedToken_))) succeeded = false;
+      if (hasResourceToken_ && !Removed(webView_->remove_WebResourceRequested(resourceToken_))) succeeded = false;
+      if (hasPermissionToken_ && !Removed(webView_->remove_PermissionRequested(permissionToken_))) succeeded = false;
+      if (hasNewWindowToken_ && !Removed(webView_->remove_NewWindowRequested(newWindowToken_))) succeeded = false;
+      if (hasProcessFailedToken_ && !Removed(webView_->remove_ProcessFailed(processFailedToken_))) succeeded = false;
     }
     if (webView4_ && hasDownloadToken_ &&
-        FAILED(webView4_->remove_DownloadStarting(downloadToken_))) succeeded = false;
+        !Removed(webView4_->remove_DownloadStarting(downloadToken_))) succeeded = false;
     if (webView14_ && hasCertificateToken_ &&
-        FAILED(webView14_->remove_ServerCertificateErrorDetected(certificateToken_))) {
+        !Removed(webView14_->remove_ServerCertificateErrorDetected(certificateToken_))) {
       succeeded = false;
     }
     if (webView18_ && hasExternalSchemeToken_ &&
-        FAILED(webView18_->remove_LaunchingExternalUriScheme(externalSchemeToken_))) {
+        !Removed(webView18_->remove_LaunchingExternalUriScheme(externalSchemeToken_))) {
       succeeded = false;
     }
     if (webView2_ && hasResponseReceivedToken_ &&
-        FAILED(webView2_->remove_WebResourceResponseReceived(responseReceivedToken_))) {
+        !Removed(webView2_->remove_WebResourceResponseReceived(responseReceivedToken_))) {
       succeeded = false;
     }
     if (controller_ && hasMoveFocusToken_ &&
-        FAILED(controller_->remove_MoveFocusRequested(moveFocusToken_))) {
+        !Removed(controller_->remove_MoveFocusRequested(moveFocusToken_))) {
       succeeded = false;
     }
     if (popupPending_ || popupUncertain_) succeeded = false;
@@ -2216,7 +2221,8 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     environment_.Reset();
     blockedResponse_.Reset();
     if (hostWindow_) {
-      if (DestroyWindow(hostWindow_)) {
+      // The host is a child window; Windows already destroyed it if the owner window closed first.
+      if (!IsWindow(hostWindow_) || DestroyWindow(hostWindow_)) {
         inputGateReady_ = false;
         hostWindow_ = nullptr;
       } else {

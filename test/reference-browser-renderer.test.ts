@@ -622,7 +622,7 @@ test("renderer harness finish awaits cleanup of a session on a destroyed window"
     const finish = new Function(
       "selfTest", "controller", "window", "lastCloseResult", "app", "writeJson", "process",
       "getFailureDiagnostics", "addFailureDiagnostics", "disposeStateObserver", "disposeIpc",
-      "startedAt", "windowDestroyMode", "createdProfiles", "fs",
+      "startedAt", "windowDestroyMode", "createdProfiles", "fs", "nativeCloseTrace",
       `let exitCode = 0; let taskActive = true; let loopbackDebugOperations = 0;
        let externalRequestCount = 0; ${declaration}; return finish;`
     )(
@@ -640,7 +640,8 @@ test("renderer harness finish awaits cleanup of a session on a destroyed window"
       Date.now(),
       destroyMode,
       destroyMode ? ["profile-1"] : [],
-      { existsSync: (profile: string) => options.remainingProfiles?.includes(profile) ?? false }
+      { existsSync: (profile: string) => options.remainingProfiles?.includes(profile) ?? false },
+      {}
     ) as () => Promise<void>;
     const done = finish();
     for (let i = 0; i < 5; i++) await Promise.resolve();

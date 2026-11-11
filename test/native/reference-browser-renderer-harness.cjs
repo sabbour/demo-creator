@@ -87,6 +87,7 @@ async function run() {
   let disposeStateObserver = () => undefined;
   const rendererConsoleErrors = [];
   const createdProfiles = [];
+  const nativeCloseTrace = {};
   const selfTest = selfTestMode
     ? {
         status: "running",
@@ -453,7 +454,33 @@ async function run() {
           onInvalid: binding.onInvalid,
           onLoopbackOperation: () => { loopbackDebugOperations++; }
         }),
-      loadNativeAddon: () => require(addonPath),
+      loadNativeAddon: () => {
+        const addon = require(addonPath);
+        if (!windowDestroyMode) return addon;
+        // Record each native cleanup step so a failed result can be attributed.
+        class TracedWebView2Host extends addon.WebView2Host {
+          close() {
+            const closed = super.close();
+            nativeCloseTrace.close = closed;
+            return closed;
+          }
+          waitForProcessExit(limit) {
+            return Promise.resolve(super.waitForProcessExit(limit)).then((exited) => {
+              nativeCloseTrace.processExit = exited;
+              return exited;
+            }, (error) => {
+              nativeCloseTrace.processExit = "error";
+              throw error;
+            });
+          }
+          fixtureDebugListenerStatus() {
+            const status = super.fixtureDebugListenerStatus();
+            nativeCloseTrace.listenerStatus = status;
+            return status;
+          }
+        }
+        return { runtimeVersion: () => addon.runtimeVersion(), WebView2Host: TracedWebView2Host };
+      },
       ...(windowDestroyMode ? {
         createProfile: async (root, prefix) => {
           const profilePath = await fs.promises.mkdtemp(path.join(root, prefix));
@@ -632,6 +659,7 @@ async function run() {
       if (windowDestroyMode) {
         selfTest.profilesCreated = createdProfiles.length;
         selfTest.profilesRemaining = createdProfiles.filter((profile) => fs.existsSync(profile)).length;
+        selfTest.nativeCloseTrace = nativeCloseTrace;
         selfTest.status = selfTest.phase === "window-destroyed" &&
           selfTest.sessionActiveAtDestroy === true &&
           closeResult.kind === "closed" &&
