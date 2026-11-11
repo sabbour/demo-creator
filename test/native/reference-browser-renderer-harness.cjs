@@ -480,6 +480,14 @@ async function run() {
       if (selfTest) selfTest.windowCloseStarted = true;
       void finish();
     });
+    // A renderer window.close() can destroy the window without a "close" event.
+    window.on("closed", () => {
+      if (closing) return;
+      closing = true;
+      phase = "close";
+      if (selfTest) selfTest.windowCloseStarted = true;
+      void finish();
+    });
     await window.loadURL(trustedUrl);
     phase = "renderer-ready";
     writeJson(process.stdout, {
@@ -560,7 +568,9 @@ async function run() {
       (selfTest.phase !== "complete" || !selfTest.closeHarnessControlRequested)
       ? getFailureDiagnostics()
       : null;
-    const close = controller ? controller.invalidate(window) : null;
+    const close = controller && window && !window.isDestroyed()
+      ? controller.invalidate(window)
+      : null;
     taskActive = false;
     let closeResult = lastCloseResult;
     try {
