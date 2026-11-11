@@ -7453,7 +7453,8 @@ async function closePackWorkspace(): Promise<void> {
     await closeM1dReferenceBrowser();
     if (m1dReferenceBrowserState) throw new Error("Close the browser before leaving the Pack workspace.");
   }
-  await window.demoCreator.packWorkspace.close();
+  const closed = await window.demoCreator.packWorkspace.close(packOwner ?? undefined);
+  if (!closed) throw new Error("The Pack workspace owner changed.");
   packSnapshot = null;
   packOwner = null;
   packReferences = [];
@@ -7507,17 +7508,26 @@ async function openPackReference(referenceId: string): Promise<void> {
 }
 
 async function showPackWorkspace(snapshot: PackWorkspaceSnapshotV1): Promise<void> {
+  let owner: PackWorkspaceOwner | null = null;
   try {
-    const owner = await window.demoCreator.packWorkspace.owner();
+    owner = await window.demoCreator.packWorkspace.owner();
     if (owner.workspaceId !== snapshot.workspaceId || owner.revision !== snapshot.revision) {
       throw new Error("The Pack workspace owner changed.");
     }
     const references = await window.demoCreator.packWorkspace.references(owner);
+    const currentOwner = await window.demoCreator.packWorkspace.owner();
+    if (currentOwner.workspaceId !== owner.workspaceId ||
+        currentOwner.revision !== owner.revision ||
+        currentOwner.ownerGeneration !== owner.ownerGeneration) {
+      throw new Error("The Pack workspace owner changed.");
+    }
     packOwner = owner;
     packSnapshot = snapshot;
     packReferences = references;
   } catch (error) {
-    await window.demoCreator.packWorkspace.close();
+    if (owner && owner.workspaceId === snapshot.workspaceId && owner.revision === snapshot.revision) {
+      await window.demoCreator.packWorkspace.close(owner);
+    }
     throw error;
   }
 }

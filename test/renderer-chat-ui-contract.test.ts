@@ -58,6 +58,25 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
   return context.__rendererFunction as TestFunction;
 }
 
+test("a stale Pack workspace response cannot close the current owner's workspace", async () => {
+  const source = await readSource("index.ts");
+  const closeOwners: unknown[] = [];
+  const currentOwner = { workspaceId: "pack-b", revision: 3, ownerGeneration: 2 };
+  const showPackWorkspace = loadFunction(source, "showPackWorkspace", {
+    window: { demoCreator: { packWorkspace: {
+      owner: async () => currentOwner,
+      references: async () => [],
+      close: async (owner: unknown) => { closeOwners.push(owner); return true; }
+    } } }
+  });
+
+  await assert.rejects(
+    showPackWorkspace({ workspaceId: "pack-a", revision: 0 }) as Promise<void>,
+    /owner changed/i,
+  );
+  assert.deepEqual(closeOwners, []);
+});
+
 type RendererMockNode = {
   id: string;
   tag: string;

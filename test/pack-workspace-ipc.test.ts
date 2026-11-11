@@ -74,8 +74,14 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
     const first = call("create", makeBrief()) as Promise<unknown>;
     const failed = assert.rejects(first, /first save failed/);
     assert.equal(saves, 1);
+    const firstBinding = owners.getBinding(window)!;
+    const firstOwner = {
+      workspaceId: firstBinding.workspaceId,
+      revision: firstBinding.revision,
+      ownerGeneration: firstBinding.ownerGeneration
+    };
     const firstId = workspaces.currentSnapshot(window)!.workspaceId;
-    owners.clear(window);
+    assert.equal(await call("close", firstOwner), true);
     assert.equal(workspaces.currentSnapshot(window), null);
     const second = await call("create", makeBrief()) as NonNullable<ReturnType<typeof workspaces.currentSnapshot>>;
     assert.notEqual(second.workspaceId, firstId);
@@ -85,6 +91,7 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
     });
     rejectFirst(new Error("first save failed"));
     await failed;
+    assert.equal(await call("close", firstOwner), false);
     assert.deepEqual(workspaces.currentSnapshot(window), edited);
     assert.equal(workspaces.currentSnapshot(window)?.brief.request, "Keep these unsaved edits.");
     assert.equal(owners.getBinding(window)?.workspaceId, second.workspaceId);
@@ -117,6 +124,62 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
     await thirdFailed;
     assert.deepEqual(workspaces.currentSnapshot(window), reloadedEdit);
     assert.equal(owners.getBinding(window)?.workspaceId, thirdId);
+  });
+  await t.test("a delayed stale create save cannot commit after its owner closes", async (t) => {
+    const root = path.resolve("test", "fixtures", "reference-browser", `pack-ipc-stale-save-${randomUUID()}`);
+    await mkdir(root, { recursive: true });
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const contents = Object.assign(new EventEmitter(), { isDestroyed: () => false });
+    const window = Object.assign(new EventEmitter(), {
+      isDestroyed: () => false, webContents: contents
+    }) as unknown as ReferenceBrowserWindow;
+    const owners = new PackCreatorBrowserOwnerRegistry();
+    const store = new PackStore(root);
+    const saveBrief = store.saveBrief.bind(store);
+    let releaseFirst!: () => void;
+    let firstStarted!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const firstSaveStarted = new Promise<void>((resolve) => { firstStarted = resolve; });
+    let saves = 0;
+    store.saveBrief = async (...args) => {
+      if (++saves === 1) {
+        firstStarted();
+        await firstGate;
+      }
+      return saveBrief(...args);
+    };
+    const workspaces = new PackCreatorWorkspaceService({
+      store,
+      model: {
+        isModelAvailable: () => false,
+        generatePackCandidate: async () => { throw new Error("No model request is expected."); }
+      },
+      createEvidenceStore: () => new PackCreatorEvidenceStore(),
+      browserOwners: owners, workspaceOwnerDirectory: await realpath(root), onSnapshot: () => undefined
+    });
+    t.after(() => { workspaces.close(window); });
+
+    const first = workspaces.createSaved(window, makeBrief());
+    await firstSaveStarted;
+    const stale = owners.getBinding(window)!;
+    const firstId = stale.workspaceId;
+    assert.equal(workspaces.close(window, {
+      workspaceId: stale.workspaceId,
+      revision: stale.revision,
+      ownerGeneration: stale.ownerGeneration
+    }), true);
+    const second = await workspaces.createSaved(window, makeBrief());
+    const edited = await workspaces.command(window, {
+      schemaVersion: 1, kind: "update-brief", binding: makeBinding(second),
+      brief: { ...makeBrief(), request: "Keep Pack B edits." }
+    });
+
+    releaseFirst();
+    await assert.rejects(first, /owner changed/i);
+    assert.deepEqual(workspaces.currentSnapshot(window), edited);
+    const saved = await store.listWorkspaces();
+    assert.ok(saved.some((item) => item.workspaceId === second.workspaceId));
+    assert.ok(!saved.some((item) => item.workspaceId === firstId));
   });
   const browser = {
     packOwner: async () => {

@@ -159,8 +159,12 @@ export class PackCreatorWorkspaceService {
   async createSaved(window: ReferenceBrowserWindow, briefValue: unknown): Promise<PackWorkspaceSnapshotV1> {
     const snapshot = this.create(window, briefValue);
     const workspace = this.openWorkspaces.get(window);
+    if (!workspace) throw new Error("The Pack workspace owner changed.");
+    const binding = workspaceBinding(snapshot);
     try {
-      await this.saveBrief(window, workspaceBinding(snapshot));
+      await workspace.service.saveBrief(binding, () =>
+        this.assertSaveOwnerCurrent(window, workspace, binding));
+      this.publish(window, snapshot, workspace.service);
       return snapshot;
     } catch (error) {
       if (this.openWorkspaces.get(window) === workspace) this.close(window);
@@ -276,7 +280,10 @@ export class PackCreatorWorkspaceService {
 
   async saveBrief(window: ReferenceBrowserWindow, bindingValue: unknown): Promise<void> {
     const workspace = this.requireWorkspace(window);
-    await workspace.service.saveBrief(packWorkspaceBindingSchemaV1.parse(bindingValue));
+    const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
+    const assertOwnerCurrent = () => this.assertSaveOwnerCurrent(window, workspace, binding);
+    await workspace.service.saveBrief(binding, assertOwnerCurrent);
+    assertOwnerCurrent();
     if (this.requireWorkspace(window) !== workspace) {
       throw new Error("The Pack workspace owner changed.");
     }
@@ -598,7 +605,8 @@ export class PackCreatorWorkspaceService {
         result = workspace.service.currentSnapshot();
         break;
       case "save-draft":
-        await workspace.service.saveDraft(command.binding);
+        await workspace.service.saveDraft(command.binding, () =>
+          this.assertSaveOwnerCurrent(window, workspace, command.binding));
         result = workspace.service.currentSnapshot();
         break;
       case "build":
@@ -643,14 +651,20 @@ export class PackCreatorWorkspaceService {
     owner.workspace.service.handlePreviewClosed(binding, reason);
   }
 
-  close(window: ReferenceBrowserWindow): void {
+  close(window: ReferenceBrowserWindow, expectedOwner?: PackWorkspaceOwner): boolean {
+    const owner = this.options.browserOwners.getBinding(window);
+    if (expectedOwner && (!owner ||
+        owner.workspaceId !== expectedOwner.workspaceId ||
+        owner.revision !== expectedOwner.revision ||
+        owner.ownerGeneration !== expectedOwner.ownerGeneration)) return false;
+    const workspace = this.openWorkspaces.get(window);
+    if (expectedOwner && owner !== workspace?.owner) return false;
     this.pendingOpens.get(window)?.unsubscribe();
     this.pendingOpens.delete(window);
     this.clearPendingBrowserCaptures(window);
-    const workspace = this.openWorkspaces.get(window);
     if (!workspace) {
-      this.options.browserOwners.clear(window);
-      return;
+      if (!expectedOwner) this.options.browserOwners.clear(window);
+      return !expectedOwner;
     }
     workspace.unsubscribe();
     this.openWorkspaces.delete(window);
@@ -662,6 +676,7 @@ export class PackCreatorWorkspaceService {
     workspace.service.cancelLibraryAcceptance();
     void workspace.service.closePreviewForWorkspace();
     workspace.evidenceStore.clear();
+    return true;
   }
 
   private attach(
@@ -736,6 +751,20 @@ export class PackCreatorWorkspaceService {
     }
     this.options.browserOwners.assertCurrent(owner);
     return workspace;
+  }
+
+  private assertSaveOwnerCurrent(
+    window: ReferenceBrowserWindow,
+    workspace: OpenPackWorkspace,
+    binding: PackWorkspaceBindingV1,
+  ): void {
+    const owner = this.options.browserOwners.getBinding(window);
+    if (this.openWorkspaces.get(window) !== workspace || !owner || owner !== workspace.owner ||
+        owner.workspaceId !== binding.workspaceId ||
+        owner.revision !== binding.expectedWorkspaceRevision) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    this.options.browserOwners.assertCurrent(owner);
   }
 
   private assertDisclosureCurrent(

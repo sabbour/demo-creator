@@ -6,7 +6,7 @@ export interface PackWorkspaceApi {
   create(brief: PackBriefV1): Promise<PackWorkspaceSnapshotV1>;
   list(): Promise<PackWorkspaceListItemV1[]>;
   load(workspaceId: string): Promise<PackWorkspaceSnapshotV1 | null>;
-  close(): Promise<void>;
+  close(owner?: PackWorkspaceOwner): Promise<boolean>;
   references(owner: PackWorkspaceOwner): Promise<Array<{ referenceId: string; url: string }>>;
   addReference(address: string, owner: PackWorkspaceOwner): Promise<string>;
   owner(): Promise<PackWorkspaceOwner>;

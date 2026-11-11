@@ -507,7 +507,7 @@ export class PackCreatorService {
     return this.currentSnapshot();
   }
 
-  async saveDraft(binding: PackWorkspaceBindingV1): Promise<void> {
+  async saveDraft(binding: PackWorkspaceBindingV1, assertOwnerCurrent?: () => void): Promise<void> {
     this.assertNoOperation("Wait for the current Pack operation before saving.");
     if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for the current Pack request before saving.");
     if (!same(binding, this.currentBinding())) throw new PackCreatorError("stale-identity", "The Pack candidate changed. Reload before saving.");
@@ -518,7 +518,9 @@ export class PackCreatorService {
       throw new PackCreatorError("persistence-failure", "There is no materialized Pack candidate to save.");
     }
     const expected = this.persisted;
-    await this.dependencies.store.saveDraft(savedSnapshot, savedPackage, expected);
+    assertOwnerCurrent?.();
+    await this.dependencies.store.saveDraft(savedSnapshot, savedPackage, expected, assertOwnerCurrent);
+    assertOwnerCurrent?.();
     this.persisted = {
       workspaceRevision: savedSnapshot.revision,
       candidateId: savedCandidate.candidateId,
@@ -527,7 +529,7 @@ export class PackCreatorService {
     };
   }
 
-  async saveBrief(binding: PackWorkspaceBindingV1): Promise<void> {
+  async saveBrief(binding: PackWorkspaceBindingV1, assertOwnerCurrent?: () => void): Promise<void> {
     this.assertNoOperation("Wait for the current Pack operation before saving the brief.");
     if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for Pack source generation before saving the brief.");
     if (!same(binding, this.currentBinding())) {
@@ -538,7 +540,9 @@ export class PackCreatorService {
     }
     const savedSnapshot = this.snapshot;
     const expected = this.persisted;
-    await this.dependencies.store.saveBrief(savedSnapshot, expected);
+    assertOwnerCurrent?.();
+    await this.dependencies.store.saveBrief(savedSnapshot, expected, assertOwnerCurrent);
+    assertOwnerCurrent?.();
     this.persisted = {
       workspaceRevision: savedSnapshot.revision,
       candidateId: null,

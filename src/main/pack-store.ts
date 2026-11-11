@@ -244,6 +244,7 @@ export class PackStore {
   async saveBrief(
     snapshotValue: PackWorkspaceSnapshotV1,
     expected: PackStoreExpectedV1,
+    assertOwnerCurrent?: () => void,
   ): Promise<void> {
     const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
     if (snapshot.candidate || snapshot.selectedEvidence.length > 0) {
@@ -254,7 +255,7 @@ export class PackStore {
     }
     this.savingWorkspaces.add(snapshot.workspaceId);
     try {
-      await this.commitBrief(snapshot, expected);
+      await this.commitBrief(snapshot, expected, assertOwnerCurrent);
     } finally {
       this.savingWorkspaces.delete(snapshot.workspaceId);
     }
@@ -264,6 +265,7 @@ export class PackStore {
     snapshotValue: PackWorkspaceSnapshotV1,
     draftPackage: PackDraftPackageV1,
     expected: PackStoreExpectedV1,
+    assertOwnerCurrent?: () => void,
   ): Promise<void> {
     const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
     if (!snapshot.candidate) throw new Error("A current Pack candidate is required.");
@@ -273,7 +275,7 @@ export class PackStore {
     }
     this.savingWorkspaces.add(snapshot.workspaceId);
     try {
-      await this.commitDraft(snapshot, draftPackage, expected);
+      await this.commitDraft(snapshot, draftPackage, expected, assertOwnerCurrent);
     } finally {
       this.savingWorkspaces.delete(snapshot.workspaceId);
     }
@@ -283,7 +285,9 @@ export class PackStore {
     snapshot: PackWorkspaceSnapshotV1,
     draftPackage: PackDraftPackageV1,
     expected: PackStoreExpectedV1,
+    assertOwnerCurrent?: () => void,
   ): Promise<void> {
+    assertOwnerCurrent?.();
     if (!snapshot.candidate) throw new Error("A current Pack candidate is required.");
     const directory = this.workspaceDirectory(snapshot.workspaceId);
     await this.ensureDirectory(this.workspaceRoot);
@@ -316,16 +320,20 @@ export class PackStore {
     if (existingDraft) {
       if (!existingDraft.equals(storedDraft)) throw new Error("A different Pack candidate already uses this revision.");
     } else {
-      await this.atomicWrite(draftPath, storedDraft, false);
+      assertOwnerCurrent?.();
+      await this.atomicWrite(draftPath, storedDraft, false, assertOwnerCurrent);
     }
     const envelope = Buffer.from(JSON.stringify({ schemaVersion: 1, snapshot }), "utf8");
-    await this.atomicWrite(path.join(directory, "workspace.json"), envelope, true);
+    assertOwnerCurrent?.();
+    await this.atomicWrite(path.join(directory, "workspace.json"), envelope, true, assertOwnerCurrent);
   }
 
   private async commitBrief(
     snapshot: PackWorkspaceSnapshotV1,
     expected: PackStoreExpectedV1,
+    assertOwnerCurrent?: () => void,
   ): Promise<void> {
+    assertOwnerCurrent?.();
     const directory = this.workspaceDirectory(snapshot.workspaceId);
     await this.ensureDirectory(this.workspaceRoot);
     await this.ensureDirectory(directory);
@@ -347,7 +355,13 @@ export class PackStore {
         expected.candidateRevision !== null || expected.candidateHash !== null) {
       throw new Error("The saved Pack workspace changed. Reload before saving the brief.");
     }
-    await this.atomicWrite(workspacePath, Buffer.from(JSON.stringify({ schemaVersion: 1, snapshot }), "utf8"), true);
+    assertOwnerCurrent?.();
+    await this.atomicWrite(
+      workspacePath,
+      Buffer.from(JSON.stringify({ schemaVersion: 1, snapshot }), "utf8"),
+      true,
+      assertOwnerCurrent,
+    );
   }
 
   private validateDraft(snapshot: PackWorkspaceSnapshotV1, draftPackage: PackDraftPackageV1): void {
@@ -492,14 +506,22 @@ export class PackStore {
     }), "utf8");
   }
 
-  private async atomicWrite(target: string, bytes: Buffer, replace: boolean): Promise<void> {
+  private async atomicWrite(
+    target: string,
+    bytes: Buffer,
+    replace: boolean,
+    assertOwnerCurrent?: () => void,
+  ): Promise<void> {
+    assertOwnerCurrent?.();
     const existing = await this.readRegularFile(target);
     if (existing && !replace) throw new Error("A Pack candidate revision already exists.");
     const temporary = `${target}.${randomUUID()}.tmp`;
+    assertOwnerCurrent?.();
     await this.fileSystem.writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
     try {
       const staged = await this.readRegularFile(temporary);
       if (!staged?.equals(bytes)) throw new Error("The staged Pack save did not verify.");
+      assertOwnerCurrent?.();
       await this.fileSystem.rename(temporary, target);
     } catch (error) {
       await this.fileSystem.unlink(temporary).catch(() => undefined);
