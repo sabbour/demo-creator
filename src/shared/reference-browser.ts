@@ -42,8 +42,7 @@ export function isAllowedPublicReferenceUrl(value: string): boolean {
   try {
     const url = new URL(value);
     return url.protocol === "https:" && !url.username && !url.password &&
-      (!url.port || url.port === "443") &&
-      (url.hostname === "bing.com" || url.hostname.endsWith(".bing.com"));
+      (!url.port || url.port === "443");
   } catch {
     return false;
   }

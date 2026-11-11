@@ -738,11 +738,11 @@ test("synthetic browser capture is workspace-bound, rights-reviewed, and never S
   assert.equal(item.modelEligible, false);
 });
 
-test("public Bing rights review grants model context only after explicit consent", async () => {
+test("public web rights review grants model context only after explicit consent", async () => {
   const browserId = "22222222-2222-4222-8222-222222222222";
   const captured = {
     ...makeBrowserCapture(browserId),
-    origin: { kind: "public-web", url: "https://www.bing.com/" },
+    origin: { kind: "public-web", url: "https://learn.microsoft.com/azure/" },
   } satisfies ReferenceBrowserCapture;
   const harness = createHarness(async () => null, true, async () => captured);
   const brief = makeBrief();
@@ -763,16 +763,16 @@ test("public Bing rights review grants model context only after explicit consent
     captureId: preview.captureId,
     sha256: preview.sha256,
     rights: {
-      licenseText: "Public Bing reference, local review.",
+      licenseText: "Public web reference, local review.",
       restrictions: ["Use only within this Demo Creator Pack."],
-      attribution: "Bing",
+      attribution: "Microsoft Learn",
       allowModelContext: true,
     },
   });
 
   assert.deepEqual(item.receipt.provenance, {
     kind: "public-web",
-    url: "https://www.bing.com/",
+    url: "https://learn.microsoft.com/azure/",
     workspaceId: created.workspaceId,
     workspaceRevision: created.revision,
     workspaceGeneration: 1,
@@ -780,6 +780,8 @@ test("public Bing rights review grants model context only after explicit consent
     browserOwnerGeneration: 2,
     navigationGeneration: 1,
   });
+  assert.equal(item.receipt.sourceId, "public-web");
+  assert.equal(item.receipt.productBuild, "Public web reference capture; not a product build.");
   assert.deepEqual(item.receipt.supplyPurposes, ["local-review", "model-context"]);
   assert.equal(item.modelEligible, true);
 });

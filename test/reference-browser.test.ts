@@ -38,6 +38,24 @@ import type {
   ReviewedPageEnvelopeV3,
   ReviewedPagePayloadV3
 } from "../src/shared/reference-browser.js";
+import { isAllowedPublicReferenceUrl } from "../src/shared/reference-browser.js";
+
+test("public reference URLs allow any HTTPS host on the default port without credentials", () => {
+  for (const url of [
+    "https://learn.microsoft.com/azure/",
+    "https://example.com/path?q=1",
+    "https://www.bing.com/",
+    "https://example.com:443/",
+  ]) assert.equal(isAllowedPublicReferenceUrl(url), true, url);
+  for (const url of [
+    "http://example.com/",
+    "https://user:secret@example.com/",
+    "https://user@example.com/",
+    "https://example.com:8443/",
+    "file:///C:/reference.html",
+    "not a url",
+  ]) assert.equal(isAllowedPublicReferenceUrl(url), false, url);
+});
 import { canonicalJson, redactPng, sha256, validatePagePng } from "../src/main/reference-page.js";
 
 const tempRoot = path.resolve("test/fixtures/reference-browser");

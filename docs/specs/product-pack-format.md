@@ -230,6 +230,11 @@ proposals, not an implemented schema.
 - Pack-owned references remain separate from project-owned references. Supply,
   redaction, rights, and refresh use the
   [production reference workflow](./demo-authoring-pipeline.md#references-in-demo-production-proposed).
+- A public web reference capture can come from any host. Its URL must use
+  HTTPS and the default port, and it must not contain a user name or password.
+  The receipt uses source ID `public-web` and the product-build label
+  "Public web reference capture; not a product build." Receipts saved earlier
+  keep source ID `bing-public-web`.
 - The package contract refines
   [ADR 0004](../architecture/decisions/0004-packs-built-from-live-product-captures.md).
   Publishing/delivery permissions remain in

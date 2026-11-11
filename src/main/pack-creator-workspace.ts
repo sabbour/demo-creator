@@ -406,7 +406,7 @@ export class PackCreatorWorkspaceService {
     const receipt = packEvidenceReceiptSchemaV1.parse({
       schemaVersion: 1,
       evidenceId,
-      sourceId: provenance.kind === "public-web" ? "bing-public-web" : provenance.fixtureId,
+      sourceId: provenance.kind === "public-web" ? "public-web" : provenance.fixtureId,
       assetId: null,
       representation: "screenshot",
       filePath: `references/${evidenceId}.png`,
@@ -419,7 +419,7 @@ export class PackCreatorWorkspaceService {
         : { kind: "opaque", value: `synthetic-fixture:${provenance.fixtureId}` },
       capturedAt: pending.capture.capturedAt,
       productBuild: provenance.kind === "public-web"
-        ? "Public Bing reference capture; not a product build."
+        ? "Public web reference capture; not a product build."
         : "Synthetic fixture; not a product build.",
       renderProfile: null,
       redaction: "not-required",
