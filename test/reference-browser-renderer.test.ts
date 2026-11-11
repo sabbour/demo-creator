@@ -584,3 +584,98 @@ test("renderer harness sends an early window close request to cleanup", () => {
   assert.equal(selfTest.windowCloseStarted, true);
   assert.equal(finishCalls, 1);
 });
+test("renderer harness finish awaits cleanup of a session on a destroyed window", async () => {
+  const start = rendererHarnessSource.indexOf("  async function finish() {");
+  const end = rendererHarnessSource.indexOf("\n}\n\nfunction isPngViewport", start);
+  assert.ok(start >= 0 && end > start);
+  const declaration = rendererHarnessSource.slice(start, end);
+  type CloseResult = { kind: string };
+  const run = async (options: {
+    invalidate?: Promise<CloseResult> | null;
+    pending?: string[];
+    retry?: Promise<CloseResult>;
+    lastCloseResult?: CloseResult;
+  }) => {
+    const events: string[] = [];
+    const output: Record<string, unknown>[] = [];
+    const selfTest: Record<string, unknown> = {
+      phase: "complete",
+      windowCloseStarted: true,
+      closeHarnessControlRequested: true
+    };
+    const window = { isDestroyed: () => true };
+    const controller = {
+      listPendingCleanup: (owner: unknown) => {
+        assert.equal(owner, window);
+        return options.pending ?? [];
+      },
+      invalidate: (owner: unknown) => {
+        assert.equal(owner, window);
+        return options.invalidate ?? null;
+      },
+      retryCleanup: (owner: unknown, browserId: string) => {
+        assert.equal(owner, window);
+        events.push(`retry:${browserId}`);
+        return options.retry!;
+      }
+    };
+    const finish = new Function(
+      "selfTest", "controller", "window", "lastCloseResult", "app", "writeJson", "process",
+      "getFailureDiagnostics", "addFailureDiagnostics", "disposeStateObserver", "disposeIpc",
+      "startedAt",
+      `let exitCode = 0; let taskActive = true; let loopbackDebugOperations = 0;
+       let externalRequestCount = 0; ${declaration}; return finish;`
+    )(
+      selfTest, controller, window, options.lastCloseResult,
+      { exit: (code: number) => { events.push(`exit:${code}`); } },
+      (_stream: unknown, value: Record<string, unknown>) => {
+        events.push("write");
+        output.push(value);
+      },
+      { stdout: {} },
+      () => ({ rendererConsoleErrors: [], windowState: null }),
+      () => undefined,
+      () => undefined,
+      () => undefined,
+      Date.now()
+    ) as () => Promise<void>;
+    const done = finish();
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    return { done, events, output, selfTest };
+  };
+  const deferred = () => {
+    let resolve!: (value: CloseResult) => void;
+    const promise = new Promise<CloseResult>((settle) => { resolve = settle; });
+    return { promise, resolve };
+  };
+
+  const open = deferred();
+  const openRun = await run({ invalidate: open.promise });
+  assert.deepEqual(openRun.events, []);
+  open.resolve({ kind: "closed" });
+  await openRun.done;
+  assert.deepEqual(openRun.events, ["write", "exit:0"]);
+  assert.equal(openRun.output[0]?.status, "harness-closed");
+  assert.equal(openRun.selfTest.status, "passed");
+
+  const failed = deferred();
+  const failedRun = await run({ invalidate: failed.promise, lastCloseResult: { kind: "closed" } });
+  assert.deepEqual(failedRun.events, []);
+  failed.resolve({ kind: "cleanup-pending" });
+  await failedRun.done;
+  assert.deepEqual(failedRun.events, ["write", "exit:3"]);
+  assert.equal(failedRun.output[0]?.status, "cleanup-pending");
+  assert.equal(failedRun.selfTest.status, "failed");
+
+  const closing = deferred();
+  const closingRun = await run({ pending: ["browser-1"], retry: closing.promise });
+  assert.deepEqual(closingRun.events, ["retry:browser-1"]);
+  closing.resolve({ kind: "closed" });
+  await closingRun.done;
+  assert.deepEqual(closingRun.events, ["retry:browser-1", "write", "exit:0"]);
+
+  const idleRun = await run({});
+  await idleRun.done;
+  assert.deepEqual(idleRun.events, ["write", "exit:0"]);
+  assert.equal(idleRun.output[0]?.closeResult, "closed");
+});

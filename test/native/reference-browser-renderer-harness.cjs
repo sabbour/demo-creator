@@ -481,6 +481,8 @@ async function run() {
       void finish();
     });
     // A renderer window.close() can destroy the window without a "close" event.
+    // finish() owns the exit, so the default quit must not end cleanup early.
+    app.on("window-all-closed", () => undefined);
     window.on("closed", () => {
       if (closing) return;
       closing = true;
@@ -568,13 +570,20 @@ async function run() {
       (selfTest.phase !== "complete" || !selfTest.closeHarnessControlRequested)
       ? getFailureDiagnostics()
       : null;
-    const close = controller && window && !window.isDestroyed()
-      ? controller.invalidate(window)
-      : null;
+    // The window can already be destroyed; the controller still tracks its sessions.
     taskActive = false;
     let closeResult = lastCloseResult;
     try {
-      if (close) closeResult = await close;
+      const alreadyClosing = controller && window ? controller.listPendingCleanup(window) : [];
+      const close = controller && window ? controller.invalidate(window) : null;
+      const closes = [
+        ...(close ? [close] : []),
+        ...alreadyClosing.map((browserId) => controller.retryCleanup(window, browserId))
+      ];
+      if (closes.length > 0) closeResult = undefined;
+      for (const result of await Promise.all(closes)) {
+        if (!closeResult || closeResult.kind === "closed") closeResult = result;
+      }
     } catch {
       closeResult = { kind: "cleanup-pending" };
     }
