@@ -131,6 +131,7 @@ class FakeClient implements DraftClient {
   createdSessions = 0;
   disconnectCount = 0;
   disconnectGate: Promise<void> | undefined;
+  disconnectStarted: (() => void) | undefined;
   sessionConfig: SessionConfig | undefined;
   sessionConfigs: SessionConfig[] = [];
   prompt: string | undefined;
@@ -303,6 +304,7 @@ class FakeClient implements DraftClient {
       },
       disconnect: async () => {
         this.disconnectCount += 1;
+        this.disconnectStarted?.();
         await this.disconnectGate;
         this.disconnected = true;
         if (this.disconnectError) {
@@ -993,7 +995,7 @@ test("single-edition Send keeps the native SDK canvas for editor actions without
   }
 });
 
-test("request deadline covers retirement of the previous SDK canvas owner", async () => {
+test("request deadline covers retirement of the previous SDK canvas owner", async (t) => {
   const directory = await makeTestDirectory();
   const projectDirectory = path.join(directory.path, "project");
   await mkdir(projectDirectory);
@@ -1001,14 +1003,20 @@ test("request deadline covers retirement of the previous SDK canvas owner", asyn
   const project = sampleProject();
   await store.create(projectDirectory, project);
   const fake = new FakeClient();
+  const retirementStarted = deferred();
+  fake.disconnectStarted = retirementStarted.resolve;
   let releaseDisconnect!: () => void;
   fake.disconnectGate = new Promise<void>((resolve) => {
     releaseDisconnect = resolve;
   });
   const service = new CopilotService(directory.path, () => fake, undefined, undefined, 50);
   const chat = new ChatService(store, service);
+  const realSetTimeout = setTimeout;
+  const realClearTimeout = clearTimeout;
+  let watchdogTimer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await service.check();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    assert.equal((await service.check()).ready, true);
     const first = await chat.sendMessage("Review this edition.", "edition-1", "model-live");
     const previousCanvas = fake.sessionConfigs[0]?.canvases?.[0];
     const previousWorkingDirectory = fake.sessionConfigs[0]?.workingDirectory;
@@ -1017,10 +1025,18 @@ test("request deadline covers retirement of the previous SDK canvas owner", asyn
     const previousSessionRoot = path.dirname(previousWorkingDirectory);
     chat.discardCandidate(first.candidate.candidateId);
 
-    await assert.rejects(
-      () => chat.sendMessage("Review it again.", "edition-1", "model-live"),
-      /Copilot took too long to respond/
-    );
+    const watchdog = new Promise<never>((_resolve, reject) => {
+      watchdogTimer = realSetTimeout(() => reject(new Error("Timed out waiting for retirement or request completion.")), 5_000);
+    });
+    const second = chat.sendMessage("Review it again.", "edition-1", "model-live");
+    const completed = second.then(() => "completed" as const, () => "completed" as const);
+    assert.equal(await Promise.race([
+      retirementStarted.promise.then(() => "started" as const),
+      completed,
+      watchdog
+    ]), "started", "The request completed before retirement started.");
+    t.mock.timers.tick(50);
+    await assert.rejects(Promise.race([second, watchdog]), /Copilot took too long to respond/);
     assert.equal(fake.createdSessions, 1);
     assert.equal(fake.sendCount, 1);
     assert.equal(fake.disconnectCount, 1);
@@ -1040,9 +1056,14 @@ test("request deadline covers retirement of the previous SDK canvas owner", asyn
       instanceId: "late-owner-callback"
     }), /no longer active/);
   } finally {
+    if (watchdogTimer) realClearTimeout(watchdogTimer);
     releaseDisconnect();
-    await service.stop();
-    await directory.cleanup();
+    t.mock.timers.reset();
+    try {
+      await service.stop();
+    } finally {
+      await directory.cleanup();
+    }
   }
 });
 
