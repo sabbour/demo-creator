@@ -41,44 +41,11 @@ export type ReferenceBrowserSourceId = ReferenceBrowserFixtureId;
 export function isAllowedPublicReferenceUrl(value: string): boolean {
   try {
     const url = new URL(value);
-    return url.protocol === "https:" && !url.username && !url.password &&
-      (!url.port || url.port === "443") && isPublicHostname(url.hostname);
+    return (url.protocol === "https:" || url.protocol === "http:") &&
+      !url.username && !url.password;
   } catch {
     return false;
   }
-}
-
-// shortcut: DNS names that resolve to private addresses are not checked here.
-function isPublicHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/\.$/, "");
-  if (host.startsWith("[") && host.endsWith("]")) return isPublicIpv6(host.slice(1, -1));
-  if (!host.includes(".") || host === "localhost" || host.endsWith(".localhost")) return false;
-  const ipv4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
-  return !ipv4 || isPublicIpv4(Number(ipv4[1]), Number(ipv4[2]));
-}
-
-function isPublicIpv4(a: number, b: number): boolean {
-  return !(a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) ||
-    (a === 100 && b >= 64 && b <= 127));
-}
-
-function isPublicIpv6(address: string): boolean {
-  const [head, tail = ""] = address.split("::");
-  const left = head ? head.split(":") : [];
-  const right = tail ? tail.split(":") : [];
-  const groups = address.includes("::")
-    ? [...left, ...Array(8 - left.length - right.length).fill("0"), ...right]
-    : left;
-  const words = groups.map((group) => parseInt(group, 16));
-  const [first = NaN, , , , , sixth = NaN, seventh = NaN, last = NaN] = words;
-  if (words.length !== 8 || words.some((word) => Number.isNaN(word))) return false;
-  if (words.slice(0, 7).every((word) => word === 0) && last <= 1) return false;
-  if ((first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80) return false;
-  if (words.slice(0, 5).every((word) => word === 0) && sixth === 0xffff) {
-    return isPublicIpv4(seventh >> 8, seventh & 0xff);
-  }
-  return true;
 }
 
 export interface ReferenceBrowserLayout {

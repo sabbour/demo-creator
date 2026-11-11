@@ -781,7 +781,7 @@ test("public web rights review grants model context only after explicit consent"
     navigationGeneration: 1,
   });
   assert.equal(item.receipt.sourceId, "public-web");
-  assert.equal(item.receipt.productBuild, "Public web reference capture; not a product build.");
+  assert.equal(item.receipt.productBuild, "Web reference capture; not a product build.");
   assert.deepEqual(item.receipt.supplyPurposes, ["local-review", "model-context"]);
   assert.equal(item.modelEligible, true);
 });

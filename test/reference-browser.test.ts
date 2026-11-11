@@ -40,44 +40,20 @@ import type {
 } from "../src/shared/reference-browser.js";
 import { isAllowedPublicReferenceUrl } from "../src/shared/reference-browser.js";
 
-test("public reference URLs allow any HTTPS host on the default port without credentials", () => {
+test("reference capture URLs allow HTTP and HTTPS on any host and port without credentials", () => {
   for (const url of [
-    "https://learn.microsoft.com/azure/",
-    "https://example.com/path?q=1",
-    "https://www.bing.com/",
-    "https://example.com:443/",
+    "https://example.com/",
+    "http://localhost:3000/",
+    "http://192.168.1.10:8080/",
   ]) assert.equal(isAllowedPublicReferenceUrl(url), true, url);
   for (const url of [
-    "http://example.com/",
     "https://user:secret@example.com/",
-    "https://user@example.com/",
-    "https://example.com:8443/",
+    "http://user@localhost:3000/",
     "file:///C:/reference.html",
+    "javascript:alert(1)",
+    "data:text/html,<p>reference</p>",
     "not a url",
   ]) assert.equal(isAllowedPublicReferenceUrl(url), false, url);
-});
-
-test("public reference URLs reject localhost and private network addresses", () => {
- assert.equal(isAllowedPublicReferenceUrl("https://8.8.8.8/"), true);
- assert.equal(isAllowedPublicReferenceUrl("https://[2606:4700::1111]/"), true);
- for (const url of [
-   "https://localhost/",
-   "https://app.localhost/",
-   "https://127.0.0.1/",
-   "https://2130706433/",
-   "https://10.0.0.5/",
-   "https://192.168.1.1/",
-   "https://172.16.0.1/",
-   "https://169.254.169.254/",
-   "https://100.64.0.1/",
-   "https://0.0.0.0/",
-   "https://[::1]/",
-   "https://[::]/",
-   "https://[fe80::1]/",
-   "https://[fd00::1]/",
-   "https://[::ffff:127.0.0.1]/",
-   "https://intranet/",
- ]) assert.equal(isAllowedPublicReferenceUrl(url), false, url);
 });
 import { canonicalJson, redactPng, sha256, validatePagePng } from "../src/main/reference-page.js";
 
