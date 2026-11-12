@@ -188,6 +188,7 @@ const api: DesktopApi = {
     ipcRenderer.invoke(projectIpcChannels.projectMigrationSwitch, confirmationId),
   createProject: (project) => ipcRenderer.invoke(projectIpcChannels.projectCreate, project),
   loadWelcomeChat: () => ipcRenderer.invoke(welcomeChatChannels.load),
+  clearWelcomeChat: (contextId) => ipcRenderer.invoke(welcomeChatChannels.clear, contextId),
   saveWelcomeChat: (contextId, state) =>
     ipcRenderer.invoke(welcomeChatChannels.save, contextId, state),
   sendWelcomeChat: (contextId, message, modelId, reasoningEffort) =>

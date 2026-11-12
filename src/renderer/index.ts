@@ -279,8 +279,14 @@ root.innerHTML = `
                 <div id="chat-page-snapshot"></div>
                 <label class="field" for="chat-message">
                   <span class="visually-hidden">Message</span>
-                  <textarea id="chat-message" name="message" rows="2" maxlength="12000" placeholder="Write a message…" required></textarea>
+                  <textarea id="chat-message" name="message" rows="2" maxlength="12000" placeholder="Write a message…" required aria-autocomplete="list" aria-controls="chat-command-picker"></textarea>
                 </label>
+                <div id="chat-command-picker" class="chat-command-picker" role="listbox" aria-label="Slash commands" hidden>
+                  <button id="chat-command-clear" class="chat-command-option" type="button" role="option" aria-selected="true">
+                    <span class="chat-command-name">/clear</span>
+                    <span class="chat-command-description">Clear the chat and start a new session</span>
+                  </button>
+                </div>
                 <div id="chat-mention-picker" class="chat-mention-picker" role="group" aria-label="Insert an edition or Reference mention" hidden>
                   <p class="chat-mention-picker-title">Choose an edition or Reference</p>
                   <div id="chat-mention-control"></div>
@@ -652,6 +658,8 @@ const chatPreview = mustGet<HTMLElement>("#chat-preview");
 const chatStateStatus = mustGet<HTMLElement>("#chat-state-status");
 const retryChatStateButton = mustGet<HTMLButtonElement>("#retry-chat-state");
 const chatMessageInput = mustGet<HTMLTextAreaElement>("#chat-message");
+const chatCommandPicker = mustGet<HTMLElement>("#chat-command-picker");
+const chatCommandClearOption = mustGet<HTMLButtonElement>("#chat-command-clear");
 const chatMicrophone = mustGet<HTMLButtonElement>("#chat-microphone");
 const chatVoiceCancelButton = mustGet<HTMLButtonElement>("#chat-voice-cancel");
 const chatVoiceStatus = mustGet<HTMLElement>("#chat-voice-status");
@@ -989,6 +997,7 @@ let chatBusy = false;
 let chatRequestActive = false;
 let chatRequestGeneration = 0;
 let activeChatMessageId = "";
+let chatCommandPickerDismissed = false;
 let chatRequestDispatched = false;
 let chatTranscriptQuiet = false;
 let metadataNeedsRetry = false;
@@ -2849,6 +2858,7 @@ function renderChatPanel(): void {
     ? "Describe the project you want to create…"
     : "Describe the story change…";
   refreshChatMentions();
+  renderChatCommandPicker();
   renderChatHistory();
   renderChatLiveCard();
   renderChatPreview();
@@ -2925,19 +2935,27 @@ function renderChatPanel(): void {
     chatLiveCard.hidden = true;
     chatPreview.hidden = !welcomeRequestDetails;
     chatMessageInput.disabled = welcomeBusy || !welcomeChatContextId;
-    const canSend = Boolean(
-      !welcomeChatLoading &&
-      welcomeChatContextId &&
-      !welcomeMetadataNeedsRetry &&
-      !welcomeSetupContinuationInFlight &&
-      !welcomeProposal &&
-      !welcomeChatState.creationAttempt &&
-      copilotReady &&
-      selectedModelId &&
-      welcomeChatState.draft.trim() &&
-      !welcomeRequestActive &&
-      !welcomeStopping
-    );
+    const canSend = isClearChatCommand(chatMessageInput.value)
+      ? Boolean(
+        !welcomeChatLoading &&
+        welcomeChatContextId &&
+        !welcomeSetupContinuationInFlight &&
+        !welcomeChatState.creationAttempt &&
+        !welcomeStopping
+      )
+      : Boolean(
+        !welcomeChatLoading &&
+        welcomeChatContextId &&
+        !welcomeMetadataNeedsRetry &&
+        !welcomeSetupContinuationInFlight &&
+        !welcomeProposal &&
+        !welcomeChatState.creationAttempt &&
+        copilotReady &&
+        selectedModelId &&
+        welcomeChatState.draft.trim() &&
+        !welcomeRequestActive &&
+        !welcomeStopping
+      );
     const sendButton = mustGet<HTMLButtonElement>("#chat-send");
     updateFluentButton(sendButton, {
       icon: welcomeRequestActive ? "stop" : "send",
@@ -3000,26 +3018,41 @@ function renderChatPanel(): void {
   if (localVoiceController) {
     void localVoiceController.onTargetChanged().finally(renderVoiceControllerUi);
   }
-  const canSend = Boolean(
-    project &&
-    selection.editionIds.length > 0 &&
-    !selection.error &&
-    (!chatCandidate && !chatBatchCandidate ||
-      proposalMatchesChatScope(selection) &&
-      !isPendingChatProposalStale() &&
-      !isDirty() &&
-      !projectConflict) &&
-    chatModeSelect.value === "interactive" &&
-    copilotReady &&
-    selectedModelId &&
-    !metadataNeedsRetry &&
-    chatMessageInput.value.trim() &&
-    !chatBusy &&
-    !m1dBrowserOperationPending &&
-    !localVoiceController?.sendBlocked &&
-    !imageMarkupOpen &&
-    !projectConflict
-  );
+  const canSend = isClearChatCommand(chatMessageInput.value)
+    ? Boolean(
+      project &&
+      selection.editionIds.length > 0 &&
+      !selection.error &&
+      !metadataNeedsRetry &&
+      metadataSavePendingCount === 0 &&
+      !chatBusy &&
+      !chatRequestActive &&
+      !m1dBrowserOperationPending &&
+      !m1dPageAcquisitionPending &&
+      !localVoiceController?.sendBlocked &&
+      !imageMarkupOpen &&
+      !projectTransitioning
+    )
+    : Boolean(
+      project &&
+      selection.editionIds.length > 0 &&
+      !selection.error &&
+      (!chatCandidate && !chatBatchCandidate ||
+        proposalMatchesChatScope(selection) &&
+        !isPendingChatProposalStale() &&
+        !isDirty() &&
+        !projectConflict) &&
+      chatModeSelect.value === "interactive" &&
+      copilotReady &&
+      selectedModelId &&
+      !metadataNeedsRetry &&
+      chatMessageInput.value.trim() &&
+      !chatBusy &&
+      !m1dBrowserOperationPending &&
+      !localVoiceController?.sendBlocked &&
+      !imageMarkupOpen &&
+      !projectConflict
+    );
   const sendButton = mustGet<HTMLButtonElement>("#chat-send");
   updateFluentButton(sendButton, {
     icon: chatRequestActive ? "stop" : "send",
@@ -3040,6 +3073,90 @@ function renderChatPanel(): void {
   renderMentionTokens();
   renderSelectedImageTiles();
   renderVoiceControllerUi();
+}
+
+function getChatCommandSuggestion(value: string): "/clear" | null {
+  return /^\/[^\s]*$/u.test(value) && "/clear".startsWith(value.toLowerCase())
+    ? "/clear"
+    : null;
+}
+
+function isClearChatCommand(value: string): boolean {
+  return value.toLowerCase() === "/clear";
+}
+
+function renderChatCommandPicker(): void {
+  const visible = !chatCommandPickerDismissed &&
+    getChatCommandSuggestion(chatMessageInput.value) === "/clear";
+  chatCommandPicker.hidden = !visible;
+  if (visible) {
+    chatMessageInput.setAttribute("aria-activedescendant", "chat-command-clear");
+    chatCommandClearOption.setAttribute("aria-selected", "true");
+  } else {
+    chatMessageInput.removeAttribute("aria-activedescendant");
+  }
+}
+
+function acceptChatCommandSuggestion(): void {
+  if (chatCommandPicker.hidden) return;
+  chatMessageInput.value = "/clear";
+  chatMessageInput.dispatchEvent(new Event("input", { bubbles: true }));
+  chatMessageInput.focus();
+}
+
+function handleChatSlashKeydown(event: KeyboardEvent): boolean {
+  if (chatCommandPicker.hidden) return false;
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    return true;
+  }
+  if (event.key === "Escape") {
+    event.preventDefault();
+    chatCommandPickerDismissed = true;
+    renderChatCommandPicker();
+    return true;
+  }
+  if (event.key === "Tab" ||
+      (event.key === "Enter" && !isClearChatCommand(chatMessageInput.value))) {
+    event.preventDefault();
+    acceptChatCommandSuggestion();
+    return true;
+  }
+  return false;
+}
+
+async function clearCurrentChat(): Promise<void> {
+  chatCommandPickerDismissed = true;
+  if (project) {
+    await startNewStoryChat();
+    return;
+  }
+  if (welcomeChatState.creationAttempt) {
+    setNotice("Retry or resolve the saved project creation before clearing Welcome Chat.", true);
+    return;
+  }
+  if (welcomeChatLoading || welcomeSetupContinuationInFlight || !welcomeChatContextId) return;
+  if (welcomeSaveTimer) {
+    clearTimeout(welcomeSaveTimer);
+    welcomeSaveTimer = null;
+  }
+  welcomeRequestGeneration += 1;
+  await welcomeSaveQueue;
+  const result = await window.demoCreator.clearWelcomeChat(welcomeChatContextId);
+  welcomeChatContextId = result.contextId;
+  welcomeRequestActive = false;
+  welcomeStopping = false;
+  activeWelcomeRequest = null;
+  welcomeProposal = null;
+  welcomeRequestDetails = null;
+  welcomeChatState = defaultWelcomeChatState();
+  welcomeProjectFieldErrors = { name: "", description: "" };
+  chatMessageInput.value = "";
+  composerValueBeforeInput = "";
+  clearChatRequestDetails();
+  render();
+  chatMessageInput.focus();
+  setNotice("Chat cleared.");
 }
 
 function hasPendingChatProposalForScope(selection = getChatSelection()): boolean {
@@ -12378,6 +12495,10 @@ async function openProject(): Promise<void> {
 }
 
 async function sendCurrentChatRequest(): Promise<void> {
+  if (isClearChatCommand(chatMessageInput.value)) {
+    await clearCurrentChat();
+    return;
+  }
   if (chatRequestActive) {
     await stopChatRequest();
     return;
@@ -12868,6 +12989,7 @@ chatForm.addEventListener("submit", (event) => {
 chatMessageInput.addEventListener("input", (event) => {
   const previous = composerValueBeforeInput;
   const next = chatMessageInput.value;
+  chatCommandPickerDismissed = false;
   updateMentionRanges(previous, next);
   markComposerDraftChange(previous, next);
   composerValueBeforeInput = next;
@@ -13005,6 +13127,9 @@ function handleChatMessageKeydown(event: KeyboardEvent): void {
   if (handleChatMentionKeydown(event)) {
     return;
   }
+  if (handleChatSlashKeydown(event)) {
+    return;
+  }
   if (event.key !== "Enter") {
     return;
   }
@@ -13027,6 +13152,8 @@ function handleChatMessageKeydown(event: KeyboardEvent): void {
   run(sendCurrentChatRequest);
 }
 chatMessageInput.addEventListener("keydown", handleChatMessageKeydown);
+chatCommandClearOption.addEventListener("mousedown", (event) => event.preventDefault());
+chatCommandClearOption.addEventListener("click", acceptChatCommandSuggestion);
 chatEditionSelect.addEventListener("change", () => {
   chatSelectedEditionId = chatEditionSelect.value;
   chatSessionScopeOverride = null;

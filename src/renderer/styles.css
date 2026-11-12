@@ -1665,6 +1665,39 @@ summary:focus-visible {
   box-shadow: 0 8px 24px rgb(0 0 0 / 16%);
 }
 
+.chat-command-picker {
+  position: absolute;
+  z-index: 22;
+  bottom: calc(100% + var(--size80));
+  left: var(--size80);
+  width: min(360px, calc(100vw - var(--size320)));
+  padding: var(--size80);
+  border: 1px solid var(--colorNeutralStroke1);
+  border-radius: var(--borderRadiusLarge);
+  background: var(--surface);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 16%);
+}
+
+.chat-command-option {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--size40);
+  padding: var(--size100);
+  text-align: left;
+}
+
+.chat-command-name {
+  font-weight: 600;
+}
+
+.chat-command-description {
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeCaption);
+}
+
 .chat-mention-picker-title {
   margin: 0 0 var(--size80);
   color: var(--colorNeutralForeground2);
@@ -1846,7 +1879,7 @@ summary:focus-visible {
   border-radius: var(--borderRadiusCircular);
   background: conic-gradient(
     var(--copilot-usage-color, var(--colorBrandForeground1)) var(--copilot-usage-used, 0%),
-    var(--colorNeutralForeground3) 0
+    var(--colorNeutralStroke2) 0
   );
   mask: radial-gradient(circle, transparent 5px, #000 5.5px);
   pointer-events: none;
@@ -1854,7 +1887,7 @@ summary:focus-visible {
 }
 
 .copilot-usage-ring.is-unknown {
-  background: var(--colorNeutralForeground3);
+  background: var(--colorNeutralStroke2);
 }
 
 .copilot-usage-ring.is-high,

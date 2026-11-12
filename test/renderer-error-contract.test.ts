@@ -969,6 +969,8 @@ test("normal Chat Send uses the reviewed page snapshot and blocks unreviewed edi
   const context: TestContext = {
     Error,
     project: { id: "project-1" },
+    chatMessageInput: { value: "Show the reviewed page." },
+    isClearChatCommand: () => false,
     chatRequestActive: false,
     m1dPageEvidence: { requestId: "page-request" },
     m1dPageReview: { maySend: true },

@@ -2,6 +2,46 @@ import { z } from "zod";
 
 export const a2uiCatalogId = "demo-creator.chat.v1";
 
+export const welcomeProjectSetupTemplate = {
+  version: "1.0",
+  createSurface: {
+    surfaceId: "setup",
+    catalogId: a2uiCatalogId,
+    sendDataModel: false,
+    components: [
+      { id: "root", component: "Column", children: ["name", "description", "submit"] },
+      {
+        id: "name",
+        component: "TextField",
+        label: "Project name",
+        value: { "@path": "/project/name" },
+        variant: "shortText"
+      },
+      {
+        id: "description",
+        component: "TextField",
+        label: "Project description",
+        value: { "@path": "/project/description" },
+        variant: "longText"
+      },
+      {
+        id: "submit",
+        component: "Button",
+        child: "submit-label",
+        action: {
+          functionCall: {
+            "@call": "submitProjectSetup",
+            catalogId: a2uiCatalogId,
+            args: {}
+          }
+        }
+      },
+      { id: "submit-label", component: "Text", text: "Create project" }
+    ],
+    dataModel: { project: { name: "", description: "" } }
+  }
+} as const;
+
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 const noData = z.object({}).strict();
 const emptyArguments = noData;

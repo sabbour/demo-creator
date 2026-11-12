@@ -232,6 +232,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   cancelResourceEnrichment(): Promise<void>;
   createProject(project: DemoProject): Promise<CreateProjectResult | null>;
   loadWelcomeChat(): Promise<WelcomeChatLoad>;
+  clearWelcomeChat(contextId: string): Promise<{ contextId: string }>;
   saveWelcomeChat(contextId: string, state: WelcomeChatState): Promise<WelcomeChatState>;
   sendWelcomeChat(
     contextId: string,

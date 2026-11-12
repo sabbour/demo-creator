@@ -3,6 +3,7 @@ import type { IpcMain, IpcMainInvokeEvent } from "electron";
 import type { DemoProject } from "../shared/model.js";
 import type { CreateProjectResult } from "../shared/ipc.js";
 import {
+  defaultWelcomeChatState,
   welcomeChatChannels,
   welcomeProjectSetupResponseSchema,
   validateWelcomeChatState,
@@ -145,7 +146,7 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
     creationPromises.set(savedAttempt.creationId, promise);
     return promise;
   };
-  const invalidate = (): void => {
+  const invalidate = (): Promise<void> => {
     const retiredContextId = contextId;
     contextId = randomUUID();
     for (const [intentId, intent] of intents) {
@@ -156,12 +157,13 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
       }
     }
     if (activeRequest?.contextId === retiredContextId) {
-      void options.copilot.abortCurrentRequest().catch((error: unknown) =>
-        console.error("Welcome Chat request cleanup failed:", error)
-      );
+      return options.copilot.abortCurrentRequest().catch((error: unknown) => {
+        console.error("Welcome Chat request cleanup failed:", error);
+      });
     }
+    return Promise.resolve();
   };
-  options.projectStore.onDidChange(invalidate);
+  options.projectStore.onDidChange(() => { void invalidate(); });
 
   options.ipcMain.handle(welcomeChatChannels.load, (event) => {
     options.requireTrustedWindow(event);
@@ -193,6 +195,28 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
     });
     requireCurrent(expected);
     return saved;
+  });
+
+  options.ipcMain.handle(welcomeChatChannels.clear, async (event, expectedContextId: unknown) => {
+    options.requireTrustedWindow(event);
+    const expected = requireCurrent(expectedContextId);
+    if (options.isProjectBusy()) throw new Error("Wait for the current operation to finish.");
+    const { state } = await options.store.load();
+    requireCurrent(expected);
+    if (state.creationAttempt) {
+      throw new Error("Retry or resolve the saved project creation before clearing Welcome Chat.");
+    }
+    await options.store.update((currentState) => {
+      requireCurrent(expected);
+      if (currentState.creationAttempt) {
+        throw new Error("Retry or resolve the saved project creation before clearing Welcome Chat.");
+      }
+      return defaultWelcomeChatState();
+    });
+    requireCurrent(expected);
+    await invalidate();
+    if (activeRequest?.contextId === expected) activeRequest = undefined;
+    return { contextId };
   });
 
   options.ipcMain.handle(
@@ -249,6 +273,10 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
           history
         );
         const response = welcomeProjectSetupResponseSchema.parse(generated);
+        if (typeof message === "string" && isProjectCreationRequest(message) &&
+            response.a2uiMessages.length === 0) {
+          throw new Error("The project setup form is missing. Retry the request.");
+        }
         if (activeRequest?.requestId !== requestId || activeRequest.cancelled) {
           throw new Error("The Welcome Chat request was stopped.");
         }
@@ -569,4 +597,8 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
       return runCreation(event, expected, state.creationAttempt);
     }
   );
+}
+
+function isProjectCreationRequest(message: string): boolean {
+  return /\b(?:create|make|start|set up)\b[\s\S]{0,80}\bproject\b/i.test(message);
 }

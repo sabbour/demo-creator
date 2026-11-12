@@ -114,6 +114,15 @@ test("premium request ring has a clear hit area and focus ring", async () => {
   assert.match(styles, /\.chat-composer \.copilot-usage-trigger:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--colorFocusRing\)/s);
 });
 
+test("usage ring and unknown state use the light neutral track", async () => {
+  const styles = await readFile(path.join(process.cwd(), "src", "renderer", "styles.css"), "utf8");
+  const ring = styles.match(/\.copilot-usage-ring\s*\{([^}]*)\}/)?.[1] ?? "";
+  const unknown = styles.match(/\.copilot-usage-ring\.is-unknown\s*\{([^}]*)\}/)?.[1] ?? "";
+
+  assert.match(ring, /var\(--colorNeutralStroke2\)\s+0/);
+  assert.match(unknown, /background:\s*var\(--colorNeutralStroke2\)/);
+});
+
 test("Settings Copilot card shows checking state and the reported account identity", async () => {
   const source = await readRendererSource();
   const status = mockElement();

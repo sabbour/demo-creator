@@ -10,6 +10,7 @@ export const welcomeChatChannels = {
   save: "welcome-chat:save",
   send: "welcome-chat:send",
   requestStarted: "welcome-chat:request-started",
+  clear: "welcome-chat:clear",
   cancel: "welcome-chat:cancel",
   discardProposal: "welcome-chat:discard-proposal",
   continueProposal: "welcome-chat:continue-proposal",

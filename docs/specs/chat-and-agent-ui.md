@@ -47,6 +47,12 @@ established by this document.
 bounded earlier turns, follow-up messages with a pending proposal, and stable,
 accessible response streaming. Acceptance criteria are Planned.
 
+**Status of CHAT-63 and the CHAT-55/56 refinements:** Proposed. Welcome and
+Story Chat gain `/clear` autocomplete. The usage ring gains a lighter unused
+track, and Welcome setup instructions include the exact A2UI form template
+and reject a missing form for a creation request. Acceptance criteria are
+Planned.
+
 **Live browser control:** The author requested this capability and chose
 Playwright over loopback CDP on 2026-11-11. The accepted sharing and approval
 contract is in
@@ -484,9 +490,9 @@ below changes these three boundaries through the existing
   Chat header beside the existing header actions. Match the New chat
   placement in GitHub Copilot desktop and VS Code Copilot Chat. Use a Fluent
   button with the visible tooltip and accessible name **New chat**. Reach it
-  with Tab and activate it with Enter or Space. Keep session navigation to
-  this one action. New chat works for a resolved target scope while Copilot
-  is unavailable.
+  with Tab and activate it with Enter or Space. Keep this button alongside
+  CHAT-63's `/clear` command; add no session picker. New chat works for a
+  resolved target scope while Copilot is unavailable.
 
   Each edition has one current app-owned chat session. Bind it to the
   canonical project identity and stable edition ID. A CHAT-54 batch has its
@@ -637,10 +643,58 @@ below changes these three boundaries through the existing
   CHAT-40's root-message filter, final validation, and late-event guards
   still apply.
 
+#### Clear chat with slash-command autocomplete — Proposed
+
+- **CHAT-63 — Clear chat:** Support `/clear` in both Welcome Chat and project
+  (Story) Chat. Typing `/` at the start of the composer opens an accessible
+  autocomplete list with a **/clear — Start a new chat** option. Filter the
+  list as the author types the command. Use a labelled `listbox` with
+  `option` items and expose the composer's expanded state, controlled list,
+  and active option to assistive technology. Keep keyboard focus in the
+  composer, with a visible active option.
+
+  Up/Down moves the active option. Enter or Tab accepts it; a mouse click
+  accepts the clicked option. Acceptance inserts `/clear` and closes the
+  list. Acceptance alone neither resets the conversation nor sends a
+  request. Escape closes the list without changing the draft or submitting.
+  Popup handling takes precedence over Send and retains CHAT-40's IME and
+  repeated-key guards.
+
+  Submitting `/clear` as the complete composer message, ignoring surrounding
+  whitespace, runs a local command instead of dispatching a model request.
+  A slash inside ordinary message text is not a command. Do not send or save
+  the command as a model conversation turn. The command works without
+  Copilot readiness. Keep the existing project **New chat** button.
+
+  In Story Chat, use CHAT-59's same reset operation, target scope, proposal
+  confirmation, history retention, metadata failure handling, and busy-state
+  guards. The command text itself does not count as an unsent draft for the
+  confirmation. Clear the visible conversation and start an empty current
+  session; former turns never enter its model context. Preserve the saved
+  story, editor buffers, canvases, settings, and guarded Undo.
+
+  In Welcome Chat, discard the Welcome session and history, composer draft,
+  Request details, saved project-name/description values, and any pending or
+  saved setup form. Invalidate its proposal, creation intent, and late
+  callbacks. Start an empty Welcome session; the next Send contains no old
+  history, and reopening cannot restore the discarded form. Preserve saved
+  projects and model/settings.
+
+  Block Welcome reset while a request or Stop cleanup, metadata replacement,
+  recording/transcription, folder selection, or project creation is active.
+  Explain the active operation. An unresolved creation attempt must complete
+  its existing recovery before reset; never erase its recovery marker.
+  Serialize the reset with Welcome saves and commit it before clearing the
+  UI. On save failure, preserve the current session and form and offer a
+  metadata-only retry. Ignore old callbacks and queued saves after success.
+  Return focus to the composer and announce **New chat started** once.
+  Neither autocomplete nor reset starts a model request.
+
 #### One-step send and keyboard
 
 - **CHAT-40:** In Interactive mode, selecting **Send** or pressing Enter sends
-  the current message once. There is no separate **Review message** or
+  the current message once, except for CHAT-63's local `/clear` command.
+  There is no separate **Review message** or
   **Send this message and story** approval. For an edition request, the composer identifies
   the selected edition, live selected model, mode, and included context:
   **Message + saved story**, with a count of explicitly selected resources
@@ -807,7 +861,12 @@ project-owned state.
 
   When the author asks to create a project, the model returns a complete
   A2UI setup form in its response, even when the name or description is
-  missing. Display the validated form in Chat with editable **Project name**
+  missing. Fixed model instructions include the exact valid A2UI message
+  template for that form, not just a description of its shape. Only the
+  project-name and project-description values in `dataModel` change.
+  Treat an empty form response for a creation request as an error, not a
+  successful plain-text reply. A complete form with blank field values is
+  valid. Display the validated form in Chat with editable **Project name**
   and **Project description** fields and a **Create project** button.
   Prefill details supplied by the author; leave missing values blank.
   Generated values are suggestions, not committed project source. Resolve
@@ -1075,6 +1134,11 @@ Normal Send sends the disclosed request without a second approval.
   **Unlimited** without a percentage for an unlimited entitlement.
   Missing, invalid, or unsupported values say **Not reported**, not zero.
   Do not silently clamp invalid percentages or invent a remaining count.
+
+  Use the same light neutral stroke color for the compact ring's unused
+  track and the popover meter track. Reuse the same Fluent color token so
+  their contrast matches the reference; do not use a darker unused disk.
+  Keep the used-percentage stroke distinct.
 
   Display checking, available, stale, and unavailable states with text, not
   color alone. Explain signed-out, unsupported-method, missing-account-binding,
@@ -3107,9 +3171,19 @@ The proposed strict response is `{message, a2uiMessages}`, with `message`
 bounded to 16,000 characters and `a2uiMessages` an array of JSON-encoded
 A2UI 1.0 message strings. Reject unknown response fields. For a creation
 request, fixed instructions require one complete project form in the array,
-even when either detail is missing. Other replies use an empty array and
-grant no operation. Preserve only details supplied by the author; do not
-silently invent a name or description.
+even when either detail is missing. Include the exact valid JSON-encoded
+A2UI message template in those instructions, with the complete surface,
+component tree, field bindings, and local submit action defined below.
+Only `dataModel.project.name` and `dataModel.project.description` values
+change; protocol fields, IDs, labels, bindings, and actions stay fixed.
+Validate the instruction template against the pinned schemas and Welcome
+profile. An empty `a2uiMessages` array for a creation request is an invalid
+setup response: show an app-owned error, preserve the draft, and require a
+deliberate retry. Do not silently accept the assistant text alone or
+substitute a native form. A complete form with empty field values remains
+valid. Other replies use an empty array and grant no operation. Preserve
+only details supplied by the author; do not silently invent a name or
+description.
 
 Main decodes and validates the whole array against the pinned upstream
 schemas, the Welcome-specific app catalog, lifecycle, tree, and bounds before
@@ -3465,6 +3539,9 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| Slash-command autocomplete is accessible in Welcome and Story Chat (CHAT-63). | Type `/` at the start of each composer and filter to `/clear`. Verify labelled listbox/options, expanded and active-option state, visible selection, Up/Down, Enter/Tab acceptance, mouse selection, Escape, IME, and repeated keys. Acceptance inserts the command without reset or Send; Escape preserves the draft. A slash inside ordinary text does not invoke a command. | Planned |
+| `/clear` starts a new Story session through the existing reset path (CHAT-59/63). | Submit the command through Enter and Send while offline and with a pending proposal. Assert zero model calls and no command turn, unchanged header New chat, the same confirmation/busy/failure guards, cleared visible conversation, bounded archived history, no old history in the next request, preserved source/editor/canvas/Undo state, and composer focus. Command text alone must not trigger the unsent-draft confirmation. | Planned |
+| `/clear` discards Welcome history and setup forms safely (CHAT-55/63). | Clear sessions with prior turns and blank, partial, edited, pending, and saved forms. Reopen and send again; assert empty Welcome history, no restored fields/form/intent, no old request context, and unchanged saved projects/settings. Hold active requests, Stop cleanup, saves, voice work, picker/creation, and unresolved recovery; assert reset is blocked. Fail the reset save, retry metadata only, then deliver old callbacks and queued saves; assert preserved state on failure, no stale restoration after success, one completion announcement, and zero model calls. | Planned |
 | New chat clears the current Story session and preserves saved work (CHAT-59). | In offline renderer/main fixtures, activate the header button with pointer, Tab/Enter, and Tab/Space. Exercise immediate reset, nonblank draft, pending single/batch proposal, Cancel, and Escape. Assert archived turns, an empty new visible/model session, cleared draft/optional context, stable target/model, preserved source/editor buffers/canvases/guarded Undo, and composer or opener focus. A repeated action on an empty session creates no extra record or model call. | Planned |
 | Reset respects running work and metadata failure (CHAT-59). | Hold a request, Stop cleanup, Apply/Undo, metadata replacement, and voice work. Assert New chat is disabled with the relevant reason until safe. Fail the atomic reset save; retain the session, draft, and proposal. Retry metadata only; then deliver old callbacks, question/approval gestures, and queued saves. Assert no old-session restoration, new-session append, mutation, or model dispatch. | Planned |
 | Story history follows the saved session and Welcome bounds (CHAT-60). | Use main/store and recording-SDK fixtures with sent user/assistant turns plus blank, pending, failed, interrupted, and not-sent entries. Test 40/41 turns, exactly 48,000 and over-limit UTF-16 code units, an oversized newest turn, and whole-turn oldest-first output. Assert the current message occurs once, Request details match exact input, and only bounded role/text fields leave the saved current session. Apply/Discard/reopen must preserve delivery eligibility. | Planned |
@@ -3486,6 +3563,7 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Readiness adds no account or model side effects (CHAT-36/44 readiness amendment). | Inject SDK, IPC, and clock fixtures; fail on real-client construction. Assert the existing argument-free check channel, trusted-window rejection, allowlisted host/login/outcome only, no raw auth or selector exposure, no persistence, and zero session creation/resume, sends, project-content transfer, account enumeration/switching, credential reads, fallback auth, quota calls, or duplicate usage transport/cache. Repeated SDK-cached model lists must not be labelled fresh network reads. | Planned |
 | Connection states remain accessible and separate from quota (CHAT-36/44 readiness amendment). | Renderer fixtures at 640/720/800/1280 CSS pixels and 200% zoom: verify labelled spinner/status, reduced motion, non-color state text, visible focus, keyboard Retry, Escape and focus return, no focus jump on completion, and no overflow. Missing quota leaves model readiness and Stop unchanged. App reopen starts a new check rather than restoring account/readiness metadata. | Planned |
 | Account quota uses reported request units and separate buckets (CHAT-56). | Inject finite, fractional, zero, unlimited, overage, and multiple-bucket responses. Verify named rows, valid `100 - remainingPercentage` used rings only for one eligible bucket, preserved additional-usage policy, and optional ISO reset handling. No bucket is presented as the whole plan or as AI credits. | Planned |
+| The usage ring and popover use matching light neutral tracks (CHAT-56). | In renderer fixtures and a visual comparison with the reference, inspect the compact ring and popover meter at 0%, partial, and 100% usage. Assert the same light neutral Fluent stroke token on both unused tracks, with a distinct used stroke and no darker unused disk. | Planned |
 | Missing or invalid quota cannot become invented usage (CHAT-56). | Supply empty snapshots, absent reset dates, invalid numbers/percentages, unknown keys, and unsupported methods. Assert Not reported or a specific unavailable state, no zero substitution, no silent clamping, and no token/context/credit fallback. Secondary session statistics remain omitted or Not reported. | Planned |
 | Quota acquisition stays bound to the selected stored-user account (CHAT-56). | Deferred fake SDK: resolve credential-free active account A, assert `account.getQuota` receives A's main-held `selectionId`, switch to B during acquisition and back to A before recheck, and verify only selected-A data can publish. Also leave B active, remove/change the selector or safe identity, retire the owner, reset the client, and supersede the refresh; assert rejection. Fail if a selector is omitted or supplied by the renderer, or a legacy credential-bearing/account-switch surface is called. | Planned |
 | A stalled quota read or disconnect cannot leave checking stuck (CHAT-56). | With the injected deadline, stall session creation, each identity/quota read, disconnect, and path cleanup. Assert checking ends, the refresh slot is released, and no automatic retry occurs. While creation or disconnect remains unresolved, an explicit refresh creates no second accounting session. After a disconnect failure, an explicit refresh retries only that session. If creation resolves late, assert the exact session disconnects and cannot change a newer snapshot, readiness, or request lifecycle. | Planned |
@@ -3495,7 +3573,7 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | The quota control preserves readiness and accessible Chat controls (CHAT-56). | Renderer fixtures: checking, ready quota, unlimited, stale, missing binding, failure, and timeout. Verify labelled Fluent control/popover, keyboard activation, Escape, focus return, readable non-color status, narrow layout, unchanged readiness/Settings, and usable Send/Stop and editing when quota is unavailable. | Planned |
 | Welcome Chat works without an active project, regardless of saved-project count (CHAT-55). | Renderer fixtures with zero and two saved entries. Assert a usable composer, correct disclosure, no edition requirement, and no project-file reads. Keep manual creation usable without Copilot readiness. | Planned |
 | Only deliberate Send dispatches one setup request (CHAT-55). | Fake SDK: exercise typing, startup, settings, button/Enter, repeat, IME, Stop, and timeout. Assert the exact `{message}` input for the first request, `{history, message}` with only earlier sent Welcome turns for a follow-up, selected model/settings, one call, and no tools, edition chat history, or other-project data. A creation request returns a complete model-generated form even with missing details. | Planned |
-| Welcome A2UI validates the whole bounded form (CHAT-55). | Supply valid blank, partial, and populated model-generated forms. Assert exact field labels, paths, local action, displayed values, and `sendDataModel: false`. Reject malformed JSON, unknown fields/actions/paths, extra or duplicate controls, wrong labels, cycles, deleted surfaces, stale context, and each size/tree limit before display. Verify the Story and question profiles still reject Welcome fields and bindings. | Planned |
+| Welcome A2UI validates the whole bounded form (CHAT-55). | Inspect fixed model instructions for the exact valid message template and validate it against the pinned schemas and Welcome profile. Supply blank, partial, and populated field values with only the two `dataModel` values changed. Assert exact field labels, paths, local action, displayed values, and `sendDataModel: false`. For a creation request, reject an empty `a2uiMessages` array with an app-owned error and retained draft, not a plain-text success or native-form fallback; a complete form with blank values remains valid. Other replies can use an empty array. Reject malformed JSON, unknown fields/actions/paths, extra or duplicate controls, wrong labels, cycles, deleted surfaces, stale context, and each size/tree limit before display. Verify the Story and question profiles still reject Welcome fields and bindings. | Planned |
 | Project setup reuses the trusted creation flow (CHAT-55). | Renderer and IPC fixtures: edit the validated form, activate **Create project**, choose a parent, and inspect the saved layout, Default edition, ownership, active snapshot, and catalog entry. Defer or fail the latest field save; assert no stale submission or picker, and retain visible edits on failure. Assert no project write before author activation and folder choice, no second model call, and no adoption of existing contents. | Planned |
 | Saved setup resumes only after an explicit action (CHAT-55). | Restore valid forms with both fields blank, one field, and edited values; restore version-1 records with no form and a saved partial proposal or attempt. Assert inactive controls, preserved values, no model call or folder pick, and the legacy Continue/Review flow without a synthetic model form. Continue revalidates the saved definition, overlays edited values, binds a fresh intent, and focuses **Project name**. Reject corrupt or stale forms; **Back** returns focus to the opener. Verify that the strict version-1 reader's IPC update path preserves an unreadable new-form record. | Planned |
 | Retry creation checks the saved attempt before another write (CHAT-55). | Interrupt creation before and after the target is saved. Assert the retry uses the same creation and project IDs and target, opens a matching project already on disk without another create, rejects a different project at that target, and requests a folder choice when no target was saved. Run duplicate retry gestures concurrently and assert one operation. Edit the later proposal details and assert the retry still uses its saved attempt values. | Planned |

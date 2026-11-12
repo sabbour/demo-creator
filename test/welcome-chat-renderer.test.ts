@@ -10,8 +10,12 @@ type TestContext = Record<string, unknown>;
 
 type RendererApi = {
   appendWelcomeMessage: (...args: unknown[]) => string;
+  getChatCommandSuggestion: (value: string) => "/clear" | null;
+  handleChatSlashKeydown: (event: KeyboardEvent) => boolean;
+  isClearChatCommand: (value: string) => boolean;
   cancelActiveWelcomeRequest: () => void;
   persistWelcomeChatState: () => Promise<boolean>;
+  sendCurrentChatRequest: () => Promise<void>;
   sendWelcomeChatMessage: () => Promise<void>;
   stopWelcomeChatRequest: () => Promise<void>;
   updateWelcomeMessageOutcome: (...args: unknown[]) => void;
@@ -47,6 +51,95 @@ test.before(async () => {
     path.join(process.cwd(), "src", "renderer", "index.ts"),
     "utf8"
   );
+});
+
+test("slash command autocomplete matches only a leading command prefix", () => {
+  const api = loadFunctions(rendererSource, [
+    "getChatCommandSuggestion",
+    "isClearChatCommand"
+  ], {});
+
+  assert.equal(api.getChatCommandSuggestion("/"), "/clear");
+  assert.equal(api.getChatCommandSuggestion("/cle"), "/clear");
+  assert.equal(api.getChatCommandSuggestion("/clear"), "/clear");
+  assert.equal(api.getChatCommandSuggestion("Write /clear"), null);
+  assert.equal(api.getChatCommandSuggestion("/unknown"), null);
+  assert.equal(api.isClearChatCommand("/clear"), true);
+  assert.equal(api.isClearChatCommand("/clear "), false);
+  assert.equal(api.isClearChatCommand(" /clear"), false);
+});
+
+test("slash command keyboard controls accept, navigate, and close suggestions", () => {
+  const picker = { hidden: false };
+  const input = {
+    value: "/cl",
+    dispatchEvent: () => true,
+    focus: () => {},
+    setAttribute: () => {},
+    removeAttribute: () => {}
+  };
+  const context: TestContext = {
+    chatCommandPicker: picker,
+    chatMessageInput: input,
+    chatCommandPickerDismissed: false,
+    chatCommandClearOption: { setAttribute: () => {} },
+    renderChatCommandPicker: () => {
+      picker.hidden = Boolean(context.chatCommandPickerDismissed);
+    },
+    Event
+  };
+  const api = loadFunctions(rendererSource, [
+    "isClearChatCommand",
+    "acceptChatCommandSuggestion",
+    "renderChatCommandPicker",
+    "handleChatSlashKeydown"
+  ], context);
+  const key = (keyName: string) => ({
+    key: keyName,
+    prevented: false,
+    preventDefault() { this.prevented = true; }
+  });
+
+  for (const keyName of ["ArrowDown", "ArrowUp"]) {
+    const event = key(keyName);
+    assert.equal(api.handleChatSlashKeydown(event as unknown as KeyboardEvent), true);
+    assert.equal(event.prevented, true);
+  }
+  const enter = key("Enter");
+  assert.equal(api.handleChatSlashKeydown(enter as unknown as KeyboardEvent), true);
+  assert.equal(input.value, "/clear");
+
+  input.value = "/cl";
+  picker.hidden = false;
+  const tab = key("Tab");
+  assert.equal(api.handleChatSlashKeydown(tab as unknown as KeyboardEvent), true);
+  assert.equal(input.value, "/clear");
+
+  picker.hidden = false;
+  const escape = key("Escape");
+  assert.equal(api.handleChatSlashKeydown(escape as unknown as KeyboardEvent), true);
+  assert.equal(escape.prevented, true);
+  assert.equal(picker.hidden, true);
+
+  input.value = "/clear";
+  picker.hidden = false;
+  assert.equal(api.handleChatSlashKeydown(key("Enter") as unknown as KeyboardEvent), false);
+});
+
+test("submitting /clear clears the session instead of sending a model request", async () => {
+  let clearCalls = 0;
+  const context: TestContext = {
+    chatMessageInput: { value: "/clear" },
+    clearCurrentChat: async () => { clearCalls += 1; },
+    chatRequestActive: true
+  };
+  const api = loadFunctions(rendererSource, [
+    "isClearChatCommand",
+    "sendCurrentChatRequest"
+  ], context);
+
+  await api.sendCurrentChatRequest();
+  assert.equal(clearCalls, 1);
 });
 
 test("Welcome Stop keeps a late response stale and preserves the message as interrupted", async () => {

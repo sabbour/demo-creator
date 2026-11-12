@@ -7,7 +7,10 @@ import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
 import type { DemoProject } from "../src/shared/model.js";
-import { a2uiCatalogId } from "../src/shared/a2ui.js";
+import {
+  a2uiCatalogId,
+  welcomeProjectSetupTemplate
+} from "../src/shared/a2ui.js";
 import type { CreateProjectResult } from "../src/shared/ipc.js";
 import {
   defaultWelcomeChatState,
@@ -38,6 +41,7 @@ type ProjectCreationOutcomeErrorConstructor = new (recoveryDirectory: string, ca
 
 let registerWelcomeChatIpcHandlers: (options: WelcomeChatIpcOptions) => void;
 let ProjectCreationOutcomeError: ProjectCreationOutcomeErrorConstructor;
+let welcomeSetupInstructionsForTest = "";
 
 function projectSetupMessages(
   name = "Feature demo",
@@ -123,14 +127,17 @@ test.before(async () => {
   const code = [
     findClassSource(lifecycleSource, "ProjectCreationOutcomeError"),
     findVariableStatementSource(copilotSource, "welcomeProjectSetupInstructions"),
+    findFunctionSource(ipcSource, "isProjectCreationRequest"),
     findFunctionSource(ipcSource, "registerWelcomeChatIpcHandlers"),
-    "globalThis.__welcomeFixture = { ProjectCreationOutcomeError, registerWelcomeChatIpcHandlers };"
+    "globalThis.__welcomeFixture = { ProjectCreationOutcomeError, registerWelcomeChatIpcHandlers, welcomeProjectSetupInstructions };"
   ].join("\n");
   const javascript = ts.transpileModule(code, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
   const context: Record<string, unknown> = {
     randomUUID,
+    defaultWelcomeChatState,
+    welcomeProjectSetupTemplate,
     welcomeChatChannels,
     welcomeProjectSetupResponseSchema,
     validateWelcomeChatState,
@@ -146,9 +153,11 @@ test.before(async () => {
   const fixture = context.__welcomeFixture as {
     ProjectCreationOutcomeError: ProjectCreationOutcomeErrorConstructor;
     registerWelcomeChatIpcHandlers: (options: WelcomeChatIpcOptions) => void;
+    welcomeProjectSetupInstructions: string;
   };
   ProjectCreationOutcomeError = fixture.ProjectCreationOutcomeError;
   registerWelcomeChatIpcHandlers = fixture.registerWelcomeChatIpcHandlers;
+  welcomeSetupInstructionsForTest = fixture.welcomeProjectSetupInstructions;
 });
 
 const createdResult = {
@@ -370,6 +379,85 @@ async function beginCreation(
   );
   return { creationId, projectId };
 }
+
+test("the project setup instruction template passes Welcome A2UI validation", () => {
+  const template = JSON.stringify(welcomeProjectSetupTemplate);
+  assert.ok(welcomeSetupInstructionsForTest.includes(template));
+  const result = validateWelcomeA2UIBatch([template], randomUUID(), "welcome-context");
+  assert.equal(result.form?.components.find((component) => component.id === "root")?.component, "Column");
+  assert.equal(result.surface?.root, "root");
+});
+
+test("Welcome clear discards saved setup and rotates the context", async () => {
+  const harness = createHarness();
+  const contextId = await loadContext(harness);
+  const form = validateWelcomeA2UIBatch(
+    [JSON.stringify(welcomeProjectSetupTemplate)],
+    randomUUID(),
+    contextId
+  ).form;
+  await harness.invoke(welcomeChatChannels.save, contextId, {
+    ...defaultWelcomeChatState(),
+    messages: [{
+      id: "message-1",
+      role: "user",
+      text: "Create a project.",
+      createdAt: new Date().toISOString(),
+      outcome: "sent"
+    }],
+    draft: "A draft.",
+    projectName: "Feature demo",
+    projectDescription: "Show the feature.",
+    a2uiForm: form
+  });
+  await assert.rejects(
+    async () => harness.handlers.get(welcomeChatChannels.clear)?.(
+      harness.untrustedEvent,
+      contextId
+    ),
+    /only available to the Demo Creator window/
+  );
+
+  const cleared = await harness.invoke(welcomeChatChannels.clear, contextId) as {
+    contextId: string;
+  };
+  assert.notEqual(cleared.contextId, contextId);
+  assert.deepEqual(harness.storedState, defaultWelcomeChatState());
+  await assert.rejects(
+    harness.invoke(welcomeChatChannels.save, contextId, defaultWelcomeChatState()),
+    /no longer available in this project context/
+  );
+});
+
+test("Welcome clear preserves a pending project creation", async () => {
+  const harness = createHarness();
+  const contextId = await loadContext(harness);
+  const attempt = {
+    creationId: randomUUID(),
+    projectId: randomUUID(),
+    projectName: "Feature demo",
+    projectDescription: "Show the feature."
+  };
+  harness.storedState.creationAttempt = attempt;
+
+  await assert.rejects(
+    harness.invoke(welcomeChatChannels.clear, contextId),
+    /Retry or resolve the saved project creation/
+  );
+  assert.deepEqual(harness.storedState.creationAttempt, attempt);
+});
+
+test("a project-creation request fails when the response has no A2UI form", async () => {
+  const harness = createHarness();
+  harness.setResponse({ message: "I can help with that.", a2uiMessages: [] });
+  const contextId = await loadContext(harness);
+
+  await assert.rejects(
+    harness.invoke(welcomeChatChannels.send, contextId, "Create a project for Acme.", "model-live"),
+    /project setup form is missing/
+  );
+  assert.equal(harness.createCount(), 0);
+});
 
 test("Welcome setup sends one message and requires an explicit, validated creation gesture", async () => {
   const harness = createHarness();
