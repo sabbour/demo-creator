@@ -1847,7 +1847,7 @@ summary:focus-visible {
   border-radius: var(--borderRadiusCircular);
   background: conic-gradient(
     var(--copilot-usage-color, var(--colorBrandForeground1)) var(--copilot-usage-used, 0%),
-    var(--colorNeutralStroke2) 0
+    var(--colorNeutralForeground3) 0
   );
   mask: radial-gradient(circle, transparent 5px, #000 5.5px);
   pointer-events: none;
@@ -1855,7 +1855,7 @@ summary:focus-visible {
 }
 
 .copilot-usage-ring.is-unknown {
-  background: var(--colorNeutralStroke2);
+  background: var(--colorNeutralForeground3);
 }
 
 .copilot-usage-ring.is-high,

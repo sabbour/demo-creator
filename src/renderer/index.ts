@@ -472,7 +472,6 @@ root.innerHTML = `
       <label class="field">
         <span>Project description</span>
         <textarea id="new-project-description" name="description" rows="5" required maxlength="12000"></textarea>
-        <small>Creating a project sends nothing to Copilot. Asking for a draft sends only the saved description.</small>
       </label>
       <div class="dialog-actions">
         <button id="cancel-new-project" class="button button-quiet" type="button">Cancel</button>
