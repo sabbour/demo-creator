@@ -115,6 +115,48 @@ test("dedicated projects under a user profile child folder remain eligible", asy
   }
 });
 
+test("a retry opens the matching saved project before attempting another create", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    const projectStore = new ProjectStore();
+    const create = projectStore.create.bind(projectStore);
+    let createCount = 0;
+    projectStore.create = async (...args) => {
+      createCount += 1;
+      return create(...args);
+    };
+    const { projectsDirectory, lifecycle } = await setup(directory.path, undefined, projectStore);
+    const creationId = randomUUID();
+    const project = { ...sampleProject(), id: randomUUID() };
+    let recoveryDirectory = "";
+    const first = await lifecycle.createDedicated(projectsDirectory, project, {
+      creationId,
+      onTargetChosen: async (target) => { recoveryDirectory = target; }
+    });
+    assert.equal(createCount, 1);
+    assert.ok(recoveryDirectory);
+
+    const retry = await lifecycle.createDedicated(projectsDirectory, project, {
+      creationId,
+      recoveryDirectory
+    });
+    assert.equal(createCount, 1, "A matching project must be opened instead of created again.");
+    assert.equal(retry.projectFilePath, first.projectFilePath);
+    assert.deepEqual(retry.snapshot.project, first.snapshot.project);
+
+    await assert.rejects(
+      lifecycle.createDedicated(projectsDirectory, {
+        ...project,
+        description: "Different project details."
+      }, { creationId, recoveryDirectory }),
+      /needs recovery/
+    );
+    assert.equal(createCount, 1, "A different project at the saved target must not be overwritten.");
+  } finally {
+    await directory.cleanup();
+  }
+});
+
 test("Cancel leaves an owned project and its recent entry unchanged", async () => {
   const testDirectory = await makeTestDirectory();
   try {

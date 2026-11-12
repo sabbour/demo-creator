@@ -115,7 +115,8 @@ import type {
   CopilotUsageSnapshot,
   CopilotQuotaBucket,
   ModelChoice,
-  ReviewScriptPayload
+  ReviewScriptPayload,
+  CreateProjectResult
 } from "../shared/ipc.js";
 import type {
   SdkCanvasNavigation,
@@ -491,7 +492,7 @@ root.innerHTML = `
   </dialog>
   <dialog id="browser-safety-dialog" class="reference-browser-safety-dialog" aria-labelledby="browser-safety-title">
     <header class="dialog-heading">
-      <h2 id="browser-safety-title">Browser access</h2>
+      <h2 id="browser-safety-title">Browser access information</h2>
       <button id="browser-safety-close" class="button icon-button" type="button" aria-label="Close browser access information" title="Close browser access information"></button>
     </header>
     <ul>
@@ -975,7 +976,14 @@ let activeWelcomeRequest: {
   requestId?: string;
   cancelSent?: boolean;
 } | null = null;
-let welcomeProposal: { creationIntentId: string; messageId: string; reviewing: boolean } | null = null;
+let welcomeProposal: {
+  creationIntentId: string;
+  messageId: string;
+  reviewing: boolean;
+  fromSaved?: boolean;
+} | null = null;
+let welcomeSetupContinuationInFlight = false;
+let welcomeSetupReviewExitInFlight = false;
 let welcomeRequestDetails: WelcomeChatRequestDetails | null = null;
 let welcomeMetadataNeedsRetry = false;
 let welcomeSaveQueue: Promise<void> = Promise.resolve();
@@ -2861,7 +2869,9 @@ function renderChatPanel(): void {
       !welcomeChatLoading &&
       welcomeChatContextId &&
       !welcomeMetadataNeedsRetry &&
+      !welcomeSetupContinuationInFlight &&
       !welcomeProposal &&
+      !welcomeChatState.creationAttempt &&
       copilotReady &&
       selectedModelId &&
       welcomeChatState.draft.trim() &&
@@ -2876,6 +2886,7 @@ function renderChatPanel(): void {
       tooltip: welcomeRequestActive ? "Stop setup request"
         : !welcomeChatContextId || welcomeChatLoading ? "Loading Welcome Chat"
         : welcomeMetadataNeedsRetry ? "Retry saving Welcome Chat before sending"
+        : welcomeChatState.creationAttempt ? "Retry or resolve the saved project creation first"
         : welcomeProposal ? "Review or discard the project proposal first"
         : !copilotReady || !selectedModelId ? "Check Copilot and choose an available model"
         : !welcomeChatState.draft.trim() ? "Enter a message to send"
@@ -3936,6 +3947,7 @@ function renderChatHistory(): void {
 }
 
 function renderWelcomeChatHistory(previousScrollTop: number, scrollToEnd: boolean): void {
+  let proposalAttached = false;
   if (!welcomeChatState.messages.length && !welcomeRequestActive && !welcomeStopping) {
     const empty = emptyState(
       "copilot",
@@ -3962,9 +3974,21 @@ function renderWelcomeChatHistory(previousScrollTop: number, scrollToEnd: boolea
     }
     if (welcomeProposal?.messageId === entry.id) {
       body.append(renderWelcomeProposalCard());
+      proposalAttached = true;
     }
     item.append(body);
     chatHistory.append(item);
+  }
+  if (welcomeProposal && !proposalAttached) {
+    chatHistory.append(renderWelcomeProposalCard());
+  }
+  if (welcomeChatState.creationAttempt) {
+    chatHistory.append(renderWelcomeCreationAttemptCard());
+  }
+  if (!welcomeProposal &&
+      welcomeChatState.projectName.trim() &&
+      welcomeChatState.projectDescription.trim()) {
+    chatHistory.append(renderWelcomeSetupContinuation());
   }
   if (welcomeRequestActive || welcomeStopping) {
     const progress = document.createElement("article");
@@ -3979,6 +4003,44 @@ function renderWelcomeChatHistory(previousScrollTop: number, scrollToEnd: boolea
   else chatHistory.scrollTop = previousScrollTop;
 }
 
+function renderWelcomeSetupContinuation(): HTMLElement {
+  const card = document.createElement("section");
+  card.className = "welcome-project-proposal";
+  card.setAttribute("aria-label", "Saved project setup");
+  card.append(textElement("p", "Your project details are saved. Continue to review them before you create the project.", "chat-card-context"));
+  const continueButton = button("Continue project setup", continueWelcomeProjectSetup, {
+    className: "button button-primary",
+    disabled: isWorkspaceBusy()
+  });
+  continueButton.dataset.welcomeContinue = "true";
+  card.append(continueButton);
+  return card;
+}
+
+function renderWelcomeCreationAttemptCard(): HTMLElement {
+  const attempt = welcomeChatState.creationAttempt!;
+  const creating = isWorkspaceBusy();
+  const card = document.createElement("section");
+  card.className = "welcome-project-proposal";
+  card.setAttribute("aria-label", "Saved project creation attempt");
+  card.append(textElement(
+    "p",
+    creating
+      ? `Creating “${attempt.projectName}”…`
+      : `Creation of “${attempt.projectName}” did not report a result. Retry checks the saved folder before it creates this attempt again.`,
+    "chat-card-context"
+  ));
+  card.append(button(creating ? "Creating…" : "Retry creation", retryWelcomeProjectCreation, {
+    className: "button button-primary",
+    disabled: creating
+  }));
+  return card;
+}
+
+function focusWelcomeProjectName(): void {
+  chatHistory.querySelector<HTMLInputElement>('.welcome-project-form input[name="projectName"]')?.focus();
+}
+
 function renderWelcomeProposalCard(): HTMLElement {
   const card = document.createElement("section");
   card.className = "welcome-project-proposal";
@@ -3989,10 +4051,13 @@ function renderWelcomeProposalCard(): HTMLElement {
     "chat-card-context"
   ));
   if (!welcomeProposal?.reviewing) {
-    card.append(button("Review project", () => {
+    const review = button("Review project", () => {
       if (welcomeProposal) welcomeProposal.reviewing = true;
       renderChatHistory();
-    }, { className: "button button-primary" }));
+      focusWelcomeProjectName();
+    }, { className: "button button-primary" });
+    review.dataset.welcomeReview = "true";
+    card.append(review);
   } else {
     const form = document.createElement("form");
     form.className = "welcome-project-form form-stack";
@@ -4018,11 +4083,21 @@ function renderWelcomeProposalCard(): HTMLElement {
     const actions = document.createElement("div");
     actions.className = "welcome-project-proposal-actions";
     actions.append(button("Back", () => {
-      if (welcomeProposal) welcomeProposal.reviewing = false;
+      const proposal = welcomeProposal;
+      if (proposal?.fromSaved) {
+        return leaveWelcomeProjectSetup(proposal.creationIntentId);
+      }
+      if (proposal) {
+        proposal.reviewing = false;
+      }
       renderChatHistory();
+      chatHistory.querySelector<HTMLButtonElement>(
+        "[data-welcome-review]"
+      )?.focus();
     }, { className: "button button-quiet" }));
     actions.append(button("Discard proposal", () => run(discardWelcomeProposal), {
-      className: "button button-quiet"
+      className: "button button-quiet",
+      disabled: Boolean(welcomeChatState.creationAttempt)
     }));
     const create = button("Create project", () => {}, {
       className: "button button-primary",
@@ -4031,9 +4106,17 @@ function renderWelcomeProposalCard(): HTMLElement {
     const updateFormState = (): void => {
       welcomeChatState.projectName = name.value;
       welcomeChatState.projectDescription = description.value;
-      create.disabled = !name.value.trim() || !description.value.trim() || isWorkspaceBusy();
+      create.disabled = !name.value.trim() || !description.value.trim() ||
+        isWorkspaceBusy() || Boolean(welcomeChatState.creationAttempt);
       scheduleWelcomeChatSave();
     };
+    if (welcomeChatState.creationAttempt) {
+      form.append(textElement(
+        "p",
+        "Retry or resolve the saved creation attempt before you start another project.",
+        "chat-card-context"
+      ));
+    }
     name.addEventListener("input", updateFormState);
     description.addEventListener("input", updateFormState);
     form.addEventListener("submit", (event) => {
@@ -4048,7 +4131,8 @@ function renderWelcomeProposalCard(): HTMLElement {
   }
   if (!welcomeProposal?.reviewing) {
     const discard = button("Discard proposal", () => run(discardWelcomeProposal), {
-      className: "button button-quiet"
+      className: "button button-quiet",
+      disabled: Boolean(welcomeChatState.creationAttempt)
     });
     const actions = document.createElement("div");
     actions.className = "welcome-project-proposal-actions";
@@ -4843,7 +4927,6 @@ function renderEditorStoryCues(edition: Edition): HTMLElement[] {
     if (position === edition.story.cues.length) {
       continue;
     }
-    nodes.push(cueInsertion(edition, position));
     nodes.push(renderCue(edition, edition.story.cues[position]!, position));
   }
   return nodes;
@@ -5430,7 +5513,7 @@ function renderChatPreview(): void {
     const summary = mustGet<HTMLElement>("#chat-preview").querySelector("summary");
     if (summary) summary.textContent = "Welcome request details";
     mustGet<HTMLElement>("#chat-preview-context").textContent =
-      `Mode: Welcome setup · Message only · Tools: Off · Model: ${welcomeRequestDetails.modelId} · ` +
+      `Mode: Welcome setup · Message and earlier setup turns · Tools: Off · Model: ${welcomeRequestDetails.modelId} · ` +
       `Reasoning: ${welcomeRequestDetails.reasoningEffort ?? "Default"}`;
     if (label) label.textContent = "Exact model input";
     prompt.value = welcomeRequestDetails.prompt;
@@ -5788,7 +5871,8 @@ async function sendWelcomeChatMessage(): Promise<void> {
     await stopWelcomeChatRequest();
     return;
   }
-  if (welcomeChatLoading || welcomeStopping || !welcomeChatContextId || welcomeMetadataNeedsRetry) {
+  if (welcomeChatLoading || welcomeStopping || welcomeSetupContinuationInFlight ||
+      !welcomeChatContextId || welcomeMetadataNeedsRetry) {
     return;
   }
   if (welcomeProposal) {
@@ -5831,14 +5915,19 @@ async function sendWelcomeChatMessage(): Promise<void> {
     updateWelcomeMessageOutcome(messageId, "sent");
     const responseMessageId = appendWelcomeMessage("assistant", result.response.message, "sent");
     welcomeRequestDetails = result.details;
+    delete welcomeChatState.proposalMessageId;
     if (result.response.project && result.creationIntentId) {
       welcomeChatState.projectName = result.response.project.name ?? "";
       welcomeChatState.projectDescription = result.response.project.description ?? "";
+      welcomeChatState.proposalMessageId = responseMessageId;
       welcomeProposal = {
         creationIntentId: result.creationIntentId,
         messageId: responseMessageId,
         reviewing: false
       };
+    } else {
+      welcomeChatState.projectName = "";
+      welcomeChatState.projectDescription = "";
     }
     if (welcomeChatState.draft === message) {
       welcomeChatState.draft = "";
@@ -5874,9 +5963,54 @@ async function discardWelcomeProposal(): Promise<void> {
   await window.demoCreator.discardWelcomeProposal(contextId, proposal.creationIntentId);
   if (welcomeProposal?.creationIntentId === proposal.creationIntentId) {
     welcomeProposal = null;
+    welcomeChatState.projectName = "";
+    welcomeChatState.projectDescription = "";
+    delete welcomeChatState.proposalMessageId;
     await persistWelcomeChatState();
     setNotice("Project proposal discarded. Your Welcome chat remains saved.");
     renderChatPanel();
+  }
+}
+
+async function continueWelcomeProjectSetup(): Promise<void> {
+  const contextId = welcomeChatContextId;
+  if (!contextId || isWorkspaceBusy() || welcomeSetupContinuationInFlight || welcomeProposal) return;
+  welcomeSetupContinuationInFlight = true;
+  try {
+    const resumed = await window.demoCreator.continueWelcomeProjectSetup(contextId);
+    if (contextId !== welcomeChatContextId) return;
+    welcomeProposal = {
+      creationIntentId: resumed.creationIntentId,
+      messageId: resumed.messageId,
+      reviewing: true,
+      fromSaved: true
+    };
+    renderChatHistory();
+    focusWelcomeProjectName();
+  } finally {
+    welcomeSetupContinuationInFlight = false;
+  }
+}
+
+async function leaveWelcomeProjectSetup(creationIntentId: string): Promise<void> {
+  const proposal = welcomeProposal;
+  const contextId = welcomeChatContextId;
+  if (!proposal?.fromSaved || proposal.creationIntentId !== creationIntentId ||
+      !contextId || welcomeSetupReviewExitInFlight) {
+    return;
+  }
+  welcomeSetupReviewExitInFlight = true;
+  try {
+    await window.demoCreator.retireWelcomeProposal(contextId, creationIntentId);
+    if (contextId !== welcomeChatContextId ||
+        welcomeProposal?.creationIntentId !== creationIntentId) {
+      return;
+    }
+    welcomeProposal = null;
+    renderChatHistory();
+    chatHistory.querySelector<HTMLButtonElement>("[data-welcome-continue]")?.focus();
+  } finally {
+    welcomeSetupReviewExitInFlight = false;
   }
 }
 
@@ -5887,39 +6021,96 @@ async function createWelcomeProjectFromProposal(): Promise<void> {
   const description = welcomeChatState.projectDescription.trim();
   if (!proposal || !contextId) throw new Error("Review a current project proposal first.");
   if (!name || !description) throw new Error("Enter a project name and description.");
+  if (welcomeChatState.creationAttempt) {
+    throw new Error("Retry or resolve the saved project creation before starting another.");
+  }
   if (isWorkspaceBusy()) return;
   await flushWelcomeChatBeforeProjectSwitch();
   await withProjectTransition(async () => {
+    const creationId = newId();
+    const projectId = newId();
+    const savedAttempt = await window.demoCreator.beginWelcomeProjectCreation(
+      contextId,
+      proposal.creationIntentId,
+      creationId,
+      projectId,
+      name,
+      description
+    );
+    if (!savedAttempt) throw new Error("The project creation attempt was not saved.");
+    welcomeChatState.creationAttempt = savedAttempt;
+    renderChatHistory();
     const result = await window.demoCreator.createWelcomeProject(
       contextId,
       proposal.creationIntentId,
+      creationId,
       name,
       description
     );
     if (!result) {
+      delete welcomeChatState.creationAttempt;
+      await persistWelcomeChatState();
       setNotice("Folder selection cancelled. Your project details are saved.");
+      renderChatPanel();
       return;
     }
-    welcomeProposal = null;
-    chatState = null;
-    chatCandidate = null;
-    chatUndoId = null;
-    clearChatRequestDetails();
-    chatMessageInput.value = "";
-    composerValueBeforeInput = "";
-    applySnapshot(result.snapshot, false, result.projectFilePath);
-    view = { kind: "project" };
-    await refreshRecentProjects();
-    const recoveryNotice = await loadChatState();
-    const metadataSaved = await persistChatState(true);
-    const notices = [
-      !metadataSaved ? "Project saved; chat and canvas state not saved." : "",
-      ...result.warnings,
-      recoveryNotice,
-      metadataSaved && result.warnings.length === 0 && !recoveryNotice ? "Project created and saved." : ""
-    ].filter(Boolean);
-    setNotice(notices.join(" "), !metadataSaved || result.warnings.length > 0);
+    await finishWelcomeProjectCreation(result, savedAttempt);
   });
+}
+
+async function retryWelcomeProjectCreation(): Promise<void> {
+  const contextId = welcomeChatContextId;
+  const attempt = welcomeChatState.creationAttempt;
+  if (!contextId || !attempt || isWorkspaceBusy()) return;
+  await flushWelcomeChatBeforeProjectSwitch();
+  await withProjectTransition(async () => {
+    const result = await window.demoCreator.retryWelcomeProjectCreation(
+      contextId,
+      attempt.creationId
+    );
+    if (!result) {
+      delete welcomeChatState.creationAttempt;
+      await persistWelcomeChatState();
+      setNotice("Folder selection cancelled. The saved project details remain available.");
+      renderChatPanel();
+      return;
+    }
+    await finishWelcomeProjectCreation(result, attempt);
+  });
+}
+
+async function finishWelcomeProjectCreation(
+  result: CreateProjectResult,
+  attempt: NonNullable<WelcomeChatState["creationAttempt"]>
+): Promise<void> {
+  if (welcomeChatState.creationAttempt?.creationId === attempt.creationId) {
+    delete welcomeChatState.creationAttempt;
+  }
+  if (welcomeChatState.projectName.trim() === attempt.projectName &&
+      welcomeChatState.projectDescription.trim() === attempt.projectDescription) {
+    welcomeChatState.projectName = "";
+    welcomeChatState.projectDescription = "";
+    delete welcomeChatState.proposalMessageId;
+  }
+  welcomeProposal = null;
+  chatState = null;
+  chatCandidate = null;
+  chatUndoId = null;
+  clearChatRequestDetails();
+  chatMessageInput.value = "";
+  composerValueBeforeInput = "";
+  applySnapshot(result.snapshot, false, result.projectFilePath);
+  view = { kind: "project" };
+  await refreshRecentProjects();
+  const recoveryNotice = await loadChatState();
+  const metadataSaved = await persistChatState(true);
+  const notices = [
+    !metadataSaved ? "Project saved; chat and canvas state not saved." : "",
+    ...result.warnings,
+    recoveryNotice,
+    metadataSaved && result.warnings.length === 0 && !recoveryNotice ? "Project created and saved." : ""
+  ].filter(Boolean);
+  setNotice(notices.join(" "), !metadataSaved || result.warnings.length > 0);
 }
 
 async function sendChatRequest(): Promise<void> {
@@ -8517,11 +8708,6 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
 
   panel.append(toolbar);
   appendBrowserAgentControls(panel, toolbar, state);
-  panel.append(textElement(
-    "p",
-    "Local debug access stays on until browser close. Other local processes may control this page.",
-    "reference-browser-safety-line"
-  ));
 
   const viewport = document.createElement("div");
   viewport.id = "m1d-reference-browser-viewport";
@@ -10358,6 +10544,28 @@ function renderEdition(edition: Edition): void {
   heading.append(titleArea, headingActions);
   page.append(heading);
 
+  const storySection = makeSection(
+    "Story plan",
+    "Cues are planning notes, not demo actions."
+  );
+  storySection.classList.add("edition-story-section");
+  const cueList = document.createElement("div");
+  cueList.className = "cue-list";
+  const editorCues = renderEditorStoryCues(edition);
+  if (edition.story.cues.length === 0 && editorCues.length === 0) {
+    cueList.append(emptyState("edit", "Start with one cue",
+      "A cue pairs what the audience hears with the actions you plan to show. Add a cue below, or ask Chat to help draft the story."));
+  } else {
+    cueList.append(...editorCues);
+  }
+  const cueActions = document.createElement("div");
+  cueActions.className = "section-actions";
+  cueActions.append(cueInsertion(edition, edition.story.cues.length));
+  storySection.append(cueList);
+  if (edition.reviewState === "reviewed") storySection.append(editionReviewNote());
+  storySection.append(cueActions);
+  page.append(storySection);
+
   const editionDescription = inputField(edition.description ?? "", (value) => {
     if (value) {
       edition.description = value;
@@ -10411,28 +10619,6 @@ function renderEdition(edition: Edition): void {
   }
   referenceSection.append(referenceChoices);
 
-  const storySection = makeSection(
-    "Story plan",
-    "Cues are planning notes, not demo actions."
-  );
-  storySection.classList.add("edition-story-section");
-  const cueList = document.createElement("div");
-  cueList.className = "cue-list";
-  const editorCues = renderEditorStoryCues(edition);
-  if (edition.story.cues.length === 0 && editorCues.length === 0) {
-    cueList.append(emptyState("edit", "Start with one cue",
-      "A cue pairs what the audience hears with the actions you plan to show. Add a cue below, or ask Chat to help draft the story."));
-  } else {
-    cueList.append(...editorCues);
-  }
-  const cueActions = document.createElement("div");
-  cueActions.className = "section-actions";
-  cueActions.append(cueInsertion(edition, edition.story.cues.length));
-  storySection.append(cueList);
-  if (edition.reviewState === "reviewed") storySection.append(editionReviewNote());
-  storySection.append(cueActions);
-  page.append(storySection);
-
   page.append(referenceSection);
   const proposalReview = renderEditionChatDiff(edition);
   if (proposalReview.childElementCount) {
@@ -10480,32 +10666,127 @@ function documentMenu(
 function cueInsertion(edition: Edition, index: number): HTMLElement {
   const line = document.createElement("div");
   line.className = "document-insertion-line";
-  line.append(button("Add cue", () => {
-    const cue: Cue = { id: newId(), narration: "", actions: [] };
-    edition.story.cues.splice(index, 0, cue);
-    changed(edition, true);
-    render();
-    document.getElementById(`cue-narration-${cue.id}`)?.focus();
-  }, { className: "document-insert", iconName: "add", appearance: "transparent" }));
+  line.append(button("Add cue", () => insertCueAt(edition, index), {
+    className: "document-insert",
+    iconName: "add",
+    appearance: "transparent"
+  }));
   return line;
+}
+
+function insertCueAt(edition: Edition, index: number): void {
+  const cue: Cue = { id: newId(), narration: "", actions: [] };
+  edition.story.cues.splice(index, 0, cue);
+  changed(edition, true);
+  render();
+  document.getElementById(`cue-narration-${cue.id}`)?.focus();
+}
+
+function insertActionAt(edition: Edition, cue: Cue, index: number): void {
+  const action: PlannedAction = { id: newId(), kind: "click", summary: "" };
+  cue.actions.splice(index, 0, action);
+  changed(edition, true);
+  render();
+  document.getElementById(`action-type-${action.id}`)?.focus();
 }
 
 function actionInsertion(edition: Edition, cue: Cue, index: number): HTMLElement {
   const line = document.createElement("div");
   line.className = "document-insertion-line action-insertion-line";
-  line.append(button("", () => {
-    const action: PlannedAction = { id: newId(), kind: "click", summary: "" };
-    cue.actions.splice(index, 0, action);
-    changed(edition, true);
-    render();
-    document.getElementById(`action-summary-${action.id}`)?.focus();
-  }, {
+  line.append(button("", () => insertActionAt(edition, cue, index), {
     className: "document-insert",
     ariaLabel: "Add action",
     iconName: "add",
     appearance: "transparent"
   }));
   return line;
+}
+
+const collapsedCueIds = new Set<string>();
+const cueDragDataType = "application/x-demo-creator-cue";
+let activeCueDrag: {
+  cueId: string;
+  sourceCue: HTMLElement;
+  dropTarget: HTMLElement | null;
+  dropAfter: boolean;
+} | null = null;
+
+function clearCueDrag(): void {
+  if (!activeCueDrag) return;
+  activeCueDrag.sourceCue.classList.remove("cue-dragging");
+  activeCueDrag.dropTarget?.classList.remove("cue-drop-before", "cue-drop-after");
+  activeCueDrag = null;
+}
+
+function moveCueToIndex(edition: Edition, fromIndex: number, toIndex: number): void {
+  if (fromIndex < 0 || fromIndex >= edition.story.cues.length ||
+      toIndex < 0 || toIndex >= edition.story.cues.length || fromIndex === toIndex) {
+    return;
+  }
+  const [cue] = edition.story.cues.splice(fromIndex, 1);
+  if (!cue) return;
+  edition.story.cues.splice(toIndex, 0, cue);
+  changed(edition, true);
+  render();
+  document.getElementById(collapsedCueIds.has(cue.id)
+    ? `toggle-cue-${cue.id}`
+    : `cue-narration-${cue.id}`)?.focus();
+}
+
+function renderCueInsertMenu(edition: Edition, cue: Cue, index: number, narration: HTMLElement): HTMLElement {
+  const menu = document.createElement("div");
+  menu.className = "cue-insert-menu";
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", "Insert in cue");
+  menu.hidden = true;
+  const addMenuItem = (label: string, action: () => void): void => {
+    const item = button(label, () => {
+      menu.hidden = true;
+      narration.setAttribute("aria-expanded", "false");
+      action();
+    }, { className: "cue-insert-menu-item", ariaLabel: label });
+    item.setAttribute("role", "menuitem");
+    menu.append(item);
+  };
+  addMenuItem("Add action", () => insertActionAt(edition, cue, cue.actions.length));
+  addMenuItem("Add cue below", () => insertCueAt(edition, index + 1));
+  menu.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      menu.hidden = true;
+      narration.setAttribute("aria-expanded", "false");
+      narration.focus();
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>("button"));
+    if (!items.length) return;
+    event.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const offset = event.key === "ArrowDown" ? 1 : -1;
+    items[(current + offset + items.length) % items.length]?.focus();
+  });
+  menu.addEventListener("focusout", (event) => {
+    if (menu.contains(event.relatedTarget as Node | null)) return;
+    menu.hidden = true;
+    narration.setAttribute("aria-expanded", "false");
+  });
+  narration.addEventListener("keydown", (event) => {
+    if (event.key !== "/" || event.altKey || event.ctrlKey || event.metaKey) return;
+    const field = narration as HTMLTextAreaElement;
+    const caret = field.selectionStart ?? 0;
+    const caretEnd = field.selectionEnd ?? caret;
+    // Open the menu only for "/" at the start of a line; elsewhere "/" is ordinary text.
+    if (caret !== caretEnd || (caret > 0 && field.value[caret - 1] !== "\n")) return;
+    event.preventDefault();
+    menu.hidden = false;
+    narration.setAttribute("aria-expanded", "true");
+    menu.querySelector<HTMLButtonElement>("button")?.focus();
+  });
+  narration.setAttribute("aria-haspopup", "menu");
+  narration.setAttribute("aria-controls", menu.id = `cue-insert-menu-${cue.id}`);
+  narration.setAttribute("aria-expanded", "false");
+  return menu;
 }
 
 function renderCue(edition: Edition, cue: Cue, index: number): HTMLElement {
@@ -10518,8 +10799,101 @@ function renderCue(edition: Edition, cue: Cue, index: number): HTMLElement {
     activeCanvas.selectedCueId === cue.id;
   card.className = `cue-card${selected ? " cue-card-selected" : ""}`;
   card.dataset.cueId = cue.id;
+  card.addEventListener("keydown", (event) => {
+    if (!event.altKey || event.ctrlKey || event.metaKey ||
+        (event.key !== "ArrowUp" && event.key !== "ArrowDown")) {
+      return;
+    }
+    event.preventDefault();
+    moveCue(edition, index, event.key === "ArrowUp" ? -1 : 1);
+  });
+  card.addEventListener("dragover", (event) => {
+    const drag = activeCueDrag;
+    if (!drag || drag.cueId === cue.id || !event.dataTransfer ||
+        !Array.from(event.dataTransfer.types).includes(cueDragDataType)) {
+      return;
+    }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    if (drag.dropTarget && drag.dropTarget !== card) {
+      drag.dropTarget.classList.remove("cue-drop-before", "cue-drop-after");
+    }
+    drag.dropTarget = card;
+    drag.dropAfter = event.clientY >= card.getBoundingClientRect().top + card.getBoundingClientRect().height / 2;
+    card.classList.toggle("cue-drop-before", !drag.dropAfter);
+    card.classList.toggle("cue-drop-after", drag.dropAfter);
+  });
+  card.addEventListener("dragleave", (event) => {
+    if (card.contains(event.relatedTarget as Node | null)) return;
+    card.classList.remove("cue-drop-before", "cue-drop-after");
+    if (activeCueDrag?.dropTarget === card) activeCueDrag.dropTarget = null;
+  });
+  card.addEventListener("drop", (event) => {
+    const drag = activeCueDrag;
+    if (!drag || drag.cueId === cue.id || drag.dropTarget !== card ||
+        event.dataTransfer?.getData(cueDragDataType) !== drag.cueId) {
+      if (drag) clearCueDrag();
+      return;
+    }
+    event.preventDefault();
+    const fromIndex = edition.story.cues.findIndex((item) => item.id === drag.cueId);
+    const insertionIndex = index + Number(drag.dropAfter);
+    const toIndex = insertionIndex > fromIndex ? insertionIndex - 1 : insertionIndex;
+    clearCueDrag();
+    moveCueToIndex(edition, fromIndex, toIndex);
+  });
+
+  const gutter = document.createElement("div");
+  gutter.className = "cue-gutter";
+  const insertBelow = button("", () => insertCueAt(edition, index + 1), {
+    className: "button icon-button cue-gutter-control cue-insert-below",
+    ariaLabel: `Insert cue below cue ${index + 1}`,
+    iconName: "add",
+    appearance: "transparent"
+  });
+  insertBelow.id = `insert-cue-below-${cue.id}`;
+  const dragHandle = button("", () => {}, {
+    className: "button icon-button cue-gutter-control cue-drag-handle",
+    ariaLabel: `Drag cue ${index + 1}; use Alt+Up or Alt+Down to move by keyboard`,
+    iconName: "move",
+    appearance: "transparent"
+  });
+  dragHandle.id = `drag-cue-${cue.id}`;
+  dragHandle.draggable = true;
+  dragHandle.setAttribute("draggable", "true");
+  dragHandle.addEventListener("dragstart", (event) => {
+    if (!event.dataTransfer) return;
+    clearCueDrag();
+    activeCueDrag = { cueId: cue.id, sourceCue: card, dropTarget: null, dropAfter: false };
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData(cueDragDataType, cue.id);
+    card.classList.add("cue-dragging");
+  });
+  dragHandle.addEventListener("dragend", clearCueDrag);
+  dragHandle.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") clearCueDrag();
+  });
+  gutter.append(insertBelow, dragHandle);
+
   const top = document.createElement("div");
   top.className = "cue-heading";
+  const collapsed = collapsedCueIds.has(cue.id);
+  const collapse = button("", () => {
+    const expanded = collapsedCueIds.has(cue.id);
+    if (expanded) collapsedCueIds.delete(cue.id);
+    else collapsedCueIds.add(cue.id);
+    body.hidden = !expanded;
+    collapse.setAttribute("aria-expanded", String(expanded));
+    collapse.setAttribute("aria-label", `${expanded ? "Collapse" : "Expand"} cue ${index + 1}`);
+  }, {
+    className: "button icon-button cue-collapse-toggle",
+    ariaLabel: `${collapsed ? "Expand" : "Collapse"} cue ${index + 1}`,
+    iconName: "chevron-down",
+    appearance: "transparent"
+  });
+  collapse.id = `toggle-cue-${cue.id}`;
+  collapse.setAttribute("aria-expanded", String(!collapsed));
+  collapse.setAttribute("aria-controls", `cue-content-${cue.id}`);
   const title = document.createElement("h3");
   title.className = "cue-title";
   const selectCue = button(`Cue ${index + 1}`, () => selectCanvasItem(edition.id, cue.id), {
@@ -10529,7 +10903,7 @@ function renderCue(edition: Edition, cue: Cue, index: number): HTMLElement {
   });
   selectCue.id = `select-cue-${cue.id}`;
   title.append(selectCue);
-  top.append(title);
+  top.append(collapse, title);
   const cueActions = document.createElement("div");
   cueActions.className = "cue-heading-actions";
   const moveUp = button("", () => moveCue(edition, index, -1), {
@@ -10557,26 +10931,45 @@ function renderCue(edition: Edition, cue: Cue, index: number): HTMLElement {
   remove.id = `remove-cue-${cue.id}`;
   cueActions.append(moveUp, moveDown, remove);
   top.append(cueActions);
-  card.append(top);
+  const body = document.createElement("div");
+  body.id = `cue-content-${cue.id}`;
+  body.className = "cue-content";
+  body.hidden = collapsed;
 
   const narration = inputField(cue.narration, (value) => {
     cue.narration = value;
+    narrationRequirement.hidden = Boolean(value.trim());
+    narration.setAttribute("aria-invalid", String(!value.trim()));
     changed(edition, true);
   }, { multiline: true, rows: 3, placeholder: "What should the audience hear?" });
   narration.id = `cue-narration-${cue.id}`;
-  card.append(labelFor("Narration", narration));
+  narration.setAttribute("aria-label", `Narration for cue ${index + 1}`);
+  const narrationRequirement = textElement(
+    "p",
+    cue.narration.trim() ? "" : "Narration is required.",
+    "cue-validation-message"
+  );
+  narrationRequirement.id = `narration-required-${cue.id}`;
+  narrationRequirement.hidden = Boolean(cue.narration.trim());
+  narration.setAttribute("aria-invalid", String(!cue.narration.trim()));
+  narration.setAttribute("aria-describedby", narrationRequirement.id);
+  const narrationField = labelFor("Narration", narration);
+  narrationField.classList.add("cue-narration-field");
+  narrationField.append(narrationRequirement);
+  body.append(narrationField, renderCueInsertMenu(edition, cue, index, narration));
 
   const actionAdditions = getAddedActionChangesBySavedPosition(edition, cue);
   for (let position = 0; position <= cue.actions.length; position += 1) {
-    card.append(...renderEditorAddedActions(
+    body.append(...renderEditorAddedActions(
       edition,
       actionAdditions.get(position) ?? []
     ));
     if (position < cue.actions.length) {
-      card.append(renderAction(edition, cue, cue.actions[position]!, position));
+      body.append(renderAction(edition, cue, cue.actions[position]!, position));
     }
   }
-  card.append(actionInsertion(edition, cue, cue.actions.length));
+  body.append(actionInsertion(edition, cue, cue.actions.length));
+  card.append(gutter, top, body);
   return card;
 }
 
@@ -10590,19 +10983,65 @@ function renderAction(
   row.className = "action-row";
   row.dataset.actionId = action.id;
   row.dataset.cueId = cue.id;
+  const actionTypeLabel = (kind: PlannedAction["kind"]): string =>
+    kind === "altTab" ? "Alt+Tab" : `${kind.charAt(0).toUpperCase()}${kind.slice(1)}`;
+  const initialTypeLabel = actionTypeLabel(action.kind);
+  const chip = button(initialTypeLabel, () => {
+    fields.hidden = !fields.hidden;
+    chip.setAttribute("aria-expanded", String(!fields.hidden));
+    if (!fields.hidden) summary.focus();
+  }, {
+    className: `button action-type-chip action-kind-${action.kind}`,
+    ariaLabel: `Edit ${initialTypeLabel} action summary`,
+    appearance: "transparent"
+  });
+  chip.id = `action-type-${action.id}`;
+  chip.setAttribute("aria-expanded", "false");
+  chip.setAttribute("aria-controls", `action-editor-${action.id}`);
+  chip.dataset.actionKind = action.kind;
+  const summaryDisplay = textElement(
+    "span",
+    action.summary.trim() ? action.summary : "Action summary required",
+    `action-summary-display${action.summary.trim() ? "" : " is-missing"}`
+  );
+  const summaryRequirement = textElement(
+    "p",
+    action.summary.trim() ? "" : "Action summary is required.",
+    "cue-validation-message"
+  );
+  summaryRequirement.id = `action-summary-required-${action.id}`;
+  summaryRequirement.hidden = Boolean(action.summary.trim());
   const kind = selectField(
-    actionKinds.map((value) => ({ value, label: value.charAt(0).toUpperCase() + value.slice(1) })),
+    actionKinds.map((value) => ({ value, label: actionTypeLabel(value) })),
     action.kind,
     (value) => {
+      const previousKind = action.kind;
       action.kind = value as PlannedAction["kind"];
+      const typeLabel = actionTypeLabel(action.kind);
+      chip.textContent = typeLabel;
+      chip.setAttribute("aria-label", `Edit ${typeLabel} action summary`);
+      chip.classList.remove(`action-kind-${previousKind}`);
+      chip.classList.add(`action-kind-${action.kind}`);
+      chip.dataset.actionKind = action.kind;
       changed(edition, true);
     }
   );
+  const fields = document.createElement("div");
+  fields.id = `action-editor-${action.id}`;
+  fields.className = "action-fields";
+  fields.hidden = true;
   const summary = inputField(action.summary, (value) => {
     action.summary = value;
+    summaryDisplay.textContent = value.trim() ? value : "Action summary required";
+    summaryDisplay.classList.toggle("is-missing", !value.trim());
+    summaryRequirement.hidden = Boolean(value.trim());
+    summary.setAttribute("aria-invalid", String(!value.trim()));
     changed(edition, true);
   }, { multiline: true, rows: 1, placeholder: "Describe the intended action…" });
   summary.id = `action-summary-${action.id}`;
+  summary.setAttribute("aria-label", `Action summary for cue ${index + 1}`);
+  summary.setAttribute("aria-describedby", summaryRequirement.id);
+  summary.setAttribute("aria-invalid", String(!action.summary.trim()));
   const target = inputField(action.target ?? "", (value) => {
     const normalized = value.trim();
     if (normalized) {
@@ -10612,9 +11051,13 @@ function renderAction(
     }
     changed(edition, true);
   }, { multiline: true, rows: 1, placeholder: "Optional target" });
-  const fields = document.createElement("div");
-  fields.className = "action-fields";
-  fields.append(labelFor("Action type", kind), labelFor("Target", target), labelFor("Action summary", summary));
+  target.setAttribute("aria-label", `Optional target for action ${index + 1}`);
+  fields.append(
+    labelFor("Action type", kind),
+    labelFor("Target", target),
+    labelFor("Action summary", summary),
+    summaryRequirement
+  );
   const activeCanvas = chatState?.canvases.find((canvas) =>
     canvas.instanceId === chatState?.activeCanvasInstanceId
   );
@@ -10718,7 +11161,10 @@ function renderAction(
   });
   remove.id = `remove-action-${action.id}`;
   controls.append(dragHandle, moveUp, moveDown, selectAction, remove);
-  row.append(fields, controls);
+  const content = document.createElement("div");
+  content.className = "action-row-main";
+  content.append(chip, summaryDisplay, controls);
+  row.append(content, fields);
   return row;
 }
 
@@ -10748,7 +11194,7 @@ function moveActionToIndex(edition: Edition, cue: Cue, fromIndex: number, toInde
   cue.actions.splice(toIndex, 0, action);
   changed(edition, true);
   render();
-  document.getElementById(`action-summary-${action.id}`)?.focus();
+  document.getElementById(`action-type-${action.id}`)?.focus();
 }
 
 function moveCue(edition: Edition, index: number, offset: number): void {
@@ -10756,12 +11202,7 @@ function moveCue(edition: Edition, index: number, offset: number): void {
   if (next < 0 || next >= edition.story.cues.length) {
     return;
   }
-  [edition.story.cues[index], edition.story.cues[next]] =
-    [edition.story.cues[next]!, edition.story.cues[index]!];
-  const movedCueId = edition.story.cues[next]!.id;
-  changed(edition, true);
-  render();
-  document.getElementById(`cue-narration-${movedCueId}`)?.focus();
+  moveCueToIndex(edition, index, next);
 }
 
 function moveAction(edition: Edition, cue: Cue, index: number, offset: number): void {
@@ -10771,11 +11212,17 @@ function moveAction(edition: Edition, cue: Cue, index: number, offset: number): 
 
 function removeCue(edition: Edition, cueId: string): void {
   const index = edition.story.cues.findIndex(cue => cue.id === cueId);
+  collapsedCueIds.delete(cueId);
   edition.story.cues = edition.story.cues.filter((cue) => cue.id !== cueId);
   changed(edition, true);
   render();
   const next = edition.story.cues[Math.min(index, edition.story.cues.length - 1)];
-  if (next) document.getElementById(`cue-narration-${next.id}`)?.focus();
+  if (next) {
+    const focusTarget = collapsedCueIds.has(next.id)
+      ? `toggle-cue-${next.id}`
+      : `cue-narration-${next.id}`;
+    document.getElementById(focusTarget)?.focus();
+  }
   else content.querySelector<HTMLButtonElement>(".document-insert")?.focus();
 }
 
@@ -10785,7 +11232,7 @@ function removeAction(edition: Edition, cue: Cue, actionId: string): void {
   changed(edition, true);
   render();
   const next = cue.actions[Math.min(index, cue.actions.length - 1)];
-  document.getElementById(next ? `action-summary-${next.id}` : `cue-narration-${cue.id}`)?.focus();
+  document.getElementById(next ? `action-type-${next.id}` : `cue-narration-${cue.id}`)?.focus();
 }
 
 function removeEdition(editionId: string): void {

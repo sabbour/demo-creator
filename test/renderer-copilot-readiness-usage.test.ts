@@ -108,6 +108,12 @@ async function readRendererSource(): Promise<string> {
   return readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
 }
 
+test("premium request ring has a clear hit area and focus ring", async () => {
+  const styles = await readFile(path.join(process.cwd(), "src", "renderer", "styles.css"), "utf8");
+  assert.match(styles, /\.chat-composer \.copilot-usage-trigger\s*\{[^}]*width:\s*var\(--size280\);[^}]*border:\s*0;[^}]*background:\s*transparent;/s);
+  assert.match(styles, /\.chat-composer \.copilot-usage-trigger:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--colorFocusRing\)/s);
+});
+
 test("Settings Copilot card shows checking state and the reported account identity", async () => {
   const source = await readRendererSource();
   const status = mockElement();

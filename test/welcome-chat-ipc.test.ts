@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, rename } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
@@ -13,14 +13,19 @@ import {
   welcomeChatChannels,
   welcomeProjectSetupResponseSchema,
   validateWelcomeChatState,
+  welcomeSetupHistory,
+  welcomeSetupPrompt,
   type WelcomeChatSendResult,
-  type WelcomeProjectSetupResponse
+  type WelcomeSetupTurn,
+  type WelcomeProjectSetupResponse,
+  type WelcomeChatState
 } from "../src/shared/welcome-chat.js";
 import type { WelcomeChatIpcOptions } from "../src/main/welcome-chat-ipc.js";
 import type { ProjectCreationAttempt } from "../src/main/project-lifecycle-ipc.js";
 import type { ProjectStore } from "../src/main/project-store.js";
-import type { WelcomeChatStore } from "../src/main/welcome-chat-store.js";
+import { WelcomeChatStore } from "../src/main/welcome-chat-store.js";
 import { isTrustedAppWindow } from "../src/main/trusted-app-window.js";
+import { makeTestDirectory } from "./helpers.js";
 
 type InvokeHandler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
 type ProjectCreationOutcomeErrorConstructor = new (recoveryDirectory: string, cause: unknown) => Error;
@@ -78,6 +83,8 @@ test.before(async () => {
     welcomeChatChannels,
     welcomeProjectSetupResponseSchema,
     validateWelcomeChatState,
+    welcomeSetupHistory,
+    welcomeSetupPrompt,
     isTrustedAppWindow,
     console
   };
@@ -114,6 +121,7 @@ function createHarness(options: {
     reasoningEffort?: string
   ) => Promise<WelcomeProjectSetupResponse>;
   onAbort?: () => void | Promise<void>;
+  store?: WelcomeChatStore;
   createProject?: (
     event: IpcMainInvokeEvent,
     project: DemoProject,
@@ -135,13 +143,27 @@ function createHarness(options: {
     handle: (channel: string, handler: InvokeHandler) => handlers.set(channel, handler)
   } as unknown as Pick<IpcMain, "handle">;
   const storedState = defaultWelcomeChatState();
-  const store = {
-    load: async () => ({ state: structuredClone(storedState), notice: "" }),
-    save: async (state: typeof storedState) => {
-      Object.assign(storedState, structuredClone(state));
-      return structuredClone(storedState);
+  const replaceStoredState = (state: unknown): WelcomeChatState => {
+    const next = validateWelcomeChatState(state);
+    for (const key of Object.keys(storedState) as Array<keyof typeof storedState>) {
+      if (!(key in next)) delete storedState[key];
     }
+    Object.assign(storedState, structuredClone(next));
+    return structuredClone(storedState);
+  };
+  let storeQueue: Promise<void> = Promise.resolve();
+  const serializeStore = <T>(action: () => Promise<T> | T): Promise<T> => {
+    const operation = storeQueue.then(action, action);
+    storeQueue = operation.then(() => undefined, () => undefined);
+    return operation;
+  };
+  const fakeStore = {
+    load: async () => ({ state: structuredClone(storedState), notice: "" }),
+    save: (state: typeof storedState) => serializeStore(() => replaceStoredState(state)),
+    update: (update: (state: typeof storedState) => unknown) =>
+      serializeStore(() => replaceStoredState(update(structuredClone(storedState))))
   } as unknown as WelcomeChatStore;
+  const store = options.store ?? fakeStore;
   let projectOpen = false;
   const changeListeners: Array<() => void> = [];
   const projectStore = {
@@ -152,6 +174,7 @@ function createHarness(options: {
     }
   } as unknown as ProjectStore;
   const calls: Array<{ message: string; modelId: string; reasoningEffort?: string }> = [];
+  const histories: WelcomeSetupTurn[][] = [];
   let response: WelcomeProjectSetupResponse = {
     message: "I have enough detail to set up the project.",
     project: { name: "Feature demo", description: "Show the feature." }
@@ -159,7 +182,13 @@ function createHarness(options: {
   let generationError: Error | undefined;
   let abortCount = 0;
   const copilot = {
-    generateWelcomeProject: async (message: string, modelId: string, reasoningEffort?: string) => {
+    generateWelcomeProject: async (
+      message: string,
+      modelId: string,
+      reasoningEffort?: string,
+      history: WelcomeSetupTurn[] = []
+    ) => {
+      histories.push(structuredClone(history));
       calls.push({ message, modelId, ...(reasoningEffort ? { reasoningEffort } : {}) });
       if (generationError) throw generationError;
       return options.generateProject
@@ -223,6 +252,7 @@ function createHarness(options: {
     calls,
     createCount: () => createCount,
     handlers,
+    histories,
     invoke,
     setGenerationError: (error?: Error) => { generationError = error; },
     setProjectOpen: (value: boolean) => { projectOpen = value; },
@@ -240,16 +270,51 @@ async function loadContext(harness: ReturnType<typeof createHarness>): Promise<s
   return loaded.contextId;
 }
 
+async function waitFor(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 20 && !predicate(); attempt += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
 async function requestProposal(
   harness: ReturnType<typeof createHarness>,
   contextId: string
 ): Promise<WelcomeChatSendResult> {
-  return await harness.invoke(
+  const proposal = await harness.invoke(
     welcomeChatChannels.send,
     contextId,
     "Create a feature demo.",
     "model-live"
   ) as WelcomeChatSendResult;
+  if (proposal.response.project) {
+    harness.storedState.projectName = proposal.response.project.name ?? "";
+    harness.storedState.projectDescription = proposal.response.project.description ?? "";
+    harness.storedState.proposalMessageId = "proposal-message";
+  }
+  return proposal;
+}
+
+async function beginCreation(
+  harness: ReturnType<typeof createHarness>,
+  contextId: string,
+  proposal: WelcomeChatSendResult,
+  name: string,
+  description: string
+): Promise<{ creationId: string; projectId: string }> {
+  const creationId = randomUUID();
+  const projectId = randomUUID();
+  harness.storedState.projectName = name;
+  harness.storedState.projectDescription = description;
+  await harness.invoke(
+    welcomeChatChannels.beginCreation,
+    contextId,
+    proposal.creationIntentId,
+    creationId,
+    projectId,
+    name,
+    description
+  );
+  return { creationId, projectId };
 }
 
 test("Welcome setup sends one message and requires an explicit, validated creation gesture", async () => {
@@ -264,19 +329,35 @@ test("Welcome setup sends one message and requires an explicit, validated creati
   assert.equal(harness.createCount(), 0, "A model response must not create a project.");
 
   await assert.rejects(
-    harness.invoke(welcomeChatChannels.createProject, contextId, proposal.creationIntentId, " ", "Description"),
+    harness.invoke(
+      welcomeChatChannels.createProject,
+      contextId,
+      proposal.creationIntentId,
+      randomUUID(),
+      " ",
+      "Description"
+    ),
     /project name/
   );
   await assert.rejects(
-    harness.invoke(welcomeChatChannels.createProject, contextId, proposal.creationIntentId, "Name", " "),
+    harness.invoke(
+      welcomeChatChannels.createProject,
+      contextId,
+      proposal.creationIntentId,
+      randomUUID(),
+      "Name",
+      " "
+    ),
     /project description/
   );
   assert.equal(harness.createCount(), 0);
+  const attempt = await beginCreation(harness, contextId, proposal, "Author name", "Author description");
 
   const result = await harness.invoke(
     welcomeChatChannels.createProject,
     contextId,
     proposal.creationIntentId,
+    attempt.creationId,
     "Author name",
     "Author description"
   );
@@ -288,11 +369,231 @@ test("Welcome setup sends one message and requires an explicit, validated creati
     welcomeChatChannels.createProject,
     contextId,
     proposal.creationIntentId,
+    attempt.creationId,
     "Author name",
     "Author description"
   );
   assert.deepEqual(duplicate, createdResult);
   assert.equal(harness.createCount(), 1);
+});
+
+test("saved setup resumes explicitly and retry keeps its captured attempt separate from later edits", async () => {
+  let resolveCreate!: (result: CreateProjectResult | null) => void;
+  const createGate = new Promise<CreateProjectResult | null>((resolve) => { resolveCreate = resolve; });
+  let createdProject: DemoProject | undefined;
+  const harness = createHarness({
+    createProject: async (_event, project) => {
+      createdProject = structuredClone(project);
+      return createGate;
+    }
+  });
+  const contextId = await loadContext(harness);
+  harness.storedState.messages.push({
+    id: "saved-proposal",
+    role: "assistant",
+    text: "Saved setup details.",
+    createdAt: new Date().toISOString(),
+    outcome: "sent"
+  });
+  harness.storedState.projectName = "Saved project";
+  harness.storedState.projectDescription = "Saved project description.";
+  harness.storedState.proposalMessageId = "saved-proposal";
+
+  const restored = await harness.invoke(welcomeChatChannels.load) as {
+    state: typeof harness.storedState;
+  };
+  assert.equal(restored.state.projectName, "Saved project");
+  assert.equal(harness.createCount(), 0, "Loading saved setup must not create a project.");
+  const continued = await harness.invoke(welcomeChatChannels.continueProposal, contextId) as {
+    creationIntentId: string;
+    messageId: string;
+  };
+  assert.equal(continued.messageId, "saved-proposal");
+  assert.equal(harness.createCount(), 0, "Continue restores review authority, not project creation.");
+
+  const savedAttempt = {
+    creationId: randomUUID(),
+    projectId: randomUUID(),
+    projectName: "Saved project",
+    projectDescription: "Saved project description.",
+    recoveryDirectory: "C:\\projects\\saved-project-attempt"
+  };
+  harness.storedState.creationAttempt = savedAttempt;
+  harness.storedState.projectName = "Later edit";
+  harness.storedState.projectDescription = "New details for a later setup.";
+  await assert.rejects(
+    harness.invoke(welcomeChatChannels.send, contextId, "Continue this setup.", "model-live"),
+    /Retry or resolve the saved project creation/
+  );
+  await harness.invoke(welcomeChatChannels.save, contextId, {
+    ...harness.storedState,
+    creationAttempt: {
+      ...savedAttempt,
+      recoveryDirectory: undefined
+    }
+  });
+  assert.equal(
+    harness.storedState.creationAttempt?.recoveryDirectory,
+    savedAttempt.recoveryDirectory,
+    "A stale renderer save must not erase the saved retry target."
+  );
+
+  const firstRetry = harness.invoke(welcomeChatChannels.retryCreation, contextId, savedAttempt.creationId);
+  const duplicateRetry = harness.invoke(welcomeChatChannels.retryCreation, contextId, savedAttempt.creationId);
+  await waitFor(() => harness.createCount() > 0);
+  assert.equal(harness.createCount(), 1, "Concurrent retry gestures must join the saved operation.");
+  assert.equal(harness.attempts[0]?.creationId, savedAttempt.creationId);
+  assert.equal(harness.attempts[0]?.recoveryDirectory, savedAttempt.recoveryDirectory);
+  assert.equal(createdProject?.id, savedAttempt.projectId);
+  assert.equal(createdProject?.name, savedAttempt.projectName);
+  assert.equal(createdProject?.description, savedAttempt.projectDescription);
+  resolveCreate(createdResult);
+  assert.deepEqual(await firstRetry, createdResult);
+  assert.deepEqual(await duplicateRetry, createdResult);
+  assert.equal(harness.createCount(), 1);
+  assert.equal(harness.storedState.creationAttempt, undefined);
+  assert.equal(harness.storedState.projectName, "Later edit");
+  assert.equal(harness.storedState.projectDescription, "New details for a later setup.");
+});
+
+test("continued setup reuses and retires its review intent before Send", async () => {
+  const harness = createHarness();
+  const contextId = await loadContext(harness);
+  harness.storedState.draft = "Keep this draft.";
+  harness.storedState.projectName = "Saved project";
+  harness.storedState.projectDescription = "Saved description.";
+  harness.storedState.proposalMessageId = "saved-proposal";
+
+  const first = await harness.invoke(welcomeChatChannels.continueProposal, contextId) as {
+    creationIntentId: string;
+    messageId: string;
+  };
+  const repeated = await harness.invoke(welcomeChatChannels.continueProposal, contextId) as {
+    creationIntentId: string;
+    messageId: string;
+  };
+  assert.equal(repeated.creationIntentId, first.creationIntentId);
+
+  await harness.invoke(welcomeChatChannels.retireProposal, contextId, first.creationIntentId);
+  await harness.invoke(welcomeChatChannels.retireProposal, contextId, first.creationIntentId);
+  assert.equal(harness.storedState.projectName, "Saved project");
+  assert.equal(harness.storedState.projectDescription, "Saved description.");
+  assert.equal(harness.storedState.draft, "Keep this draft.");
+
+  const sent = await harness.invoke(
+    welcomeChatChannels.send,
+    contextId,
+    "Continue the saved setup.",
+    "model-live"
+  ) as WelcomeChatSendResult;
+  assert.equal(sent.response.message, "I have enough detail to set up the project.");
+  assert.deepEqual(harness.calls, [{
+    message: "Continue the saved setup.",
+    modelId: "model-live"
+  }]);
+});
+
+test("target persistence and renderer saves preserve the selected folder and later edits", async () => {
+  const directory = await makeTestDirectory();
+  let releaseRename!: () => void;
+  let targetRenameStarted!: () => void;
+  let completeCreation!: (result: CreateProjectResult | null) => void;
+  const renameGate = new Promise<void>((resolve) => { releaseRename = resolve; });
+  const targetStarted = new Promise<void>((resolve) => { targetRenameStarted = resolve; });
+  const creationGate = new Promise<CreateProjectResult | null>((resolve) => { completeCreation = resolve; });
+  let pauseRename = false;
+  let renameReached = false;
+  try {
+    const userDataDirectory = path.join(directory.path, "user-data");
+    await mkdir(userDataDirectory);
+    const store = new WelcomeChatStore(userDataDirectory, async (source, destination) => {
+      if (pauseRename) {
+        pauseRename = false;
+        renameReached = true;
+        targetRenameStarted();
+        await renameGate;
+      }
+      await rename(source, destination);
+    });
+    await store.save({
+      ...defaultWelcomeChatState(),
+      draft: "Original draft.",
+      projectName: "Saved project",
+      projectDescription: "Saved description.",
+      proposalMessageId: "saved-proposal",
+      messages: [{
+        id: "saved-proposal",
+        role: "assistant",
+        text: "Saved setup.",
+        createdAt: new Date().toISOString(),
+        outcome: "sent"
+      }]
+    });
+    const recoveryDirectory = path.join(directory.path, "saved-project-attempt");
+    const harness = createHarness({
+      store,
+      createProject: async (_event, _project, attempt) => {
+        await attempt.onTargetChosen?.(recoveryDirectory);
+        return creationGate;
+      }
+    });
+    const contextId = await loadContext(harness);
+    const proposal = await harness.invoke(welcomeChatChannels.continueProposal, contextId) as {
+      creationIntentId: string;
+    };
+    const creationId = randomUUID();
+    const projectId = randomUUID();
+    await harness.invoke(
+      welcomeChatChannels.beginCreation,
+      contextId,
+      proposal.creationIntentId,
+      creationId,
+      projectId,
+      "Saved project",
+      "Saved description."
+    );
+
+    pauseRename = true;
+    const creation = harness.invoke(
+      welcomeChatChannels.createProject,
+      contextId,
+      proposal.creationIntentId,
+      creationId,
+      "Saved project",
+      "Saved description."
+    );
+    await Promise.race([
+      targetStarted,
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error("The target save did not reach its rename.")), 2_000)
+      )
+    ]);
+
+    const staleRendererState = (await store.load()).state;
+    assert.equal(staleRendererState.creationAttempt?.recoveryDirectory, undefined);
+    const rendererSave = harness.invoke(welcomeChatChannels.save, contextId, {
+      ...staleRendererState,
+      draft: "Later draft.",
+      projectName: "Later edit",
+      projectDescription: "Later description."
+    });
+    releaseRename();
+    await rendererSave;
+
+    const saved = (await store.load()).state;
+    assert.equal(saved.creationAttempt?.recoveryDirectory, recoveryDirectory);
+    assert.equal(saved.projectName, "Later edit");
+    assert.equal(saved.projectDescription, "Later description.");
+    assert.equal(saved.draft, "Later draft.");
+
+    completeCreation(null);
+    await creation;
+  } finally {
+    releaseRename();
+    completeCreation(null);
+    if (renameReached) await new Promise((resolve) => setImmediate(resolve));
+    await directory.cleanup();
+  }
 });
 
 test("Welcome creation joins duplicate gestures and retries an uncertain attempt at the same target", async () => {
@@ -301,10 +602,12 @@ test("Welcome creation joins duplicate gestures and retries an uncertain attempt
   const duplicateHarness = createHarness({ createProject: async () => createGate });
   const contextId = await loadContext(duplicateHarness);
   const proposal = await requestProposal(duplicateHarness, contextId);
+  const savedAttempt = await beginCreation(duplicateHarness, contextId, proposal, "Feature demo", "Show the feature.");
   const first = duplicateHarness.invoke(
     welcomeChatChannels.createProject,
     contextId,
     proposal.creationIntentId,
+    savedAttempt.creationId,
     "Feature demo",
     "Show the feature."
   );
@@ -312,10 +615,11 @@ test("Welcome creation joins duplicate gestures and retries an uncertain attempt
     welcomeChatChannels.createProject,
     contextId,
     proposal.creationIntentId,
+    savedAttempt.creationId,
     "Feature demo",
     "Show the feature."
   );
-  await Promise.resolve();
+  await waitFor(() => duplicateHarness.createCount() > 0);
   assert.equal(duplicateHarness.createCount(), 1, "Duplicate gestures must join one creation.");
   assert.equal(duplicateHarness.attempts.length, 1);
   resolveCreate(createdResult);
@@ -338,11 +642,19 @@ test("Welcome creation joins duplicate gestures and retries an uncertain attempt
   });
   const recoveryContext = await loadContext(recoveryHarness);
   const recoveryProposal = await requestProposal(recoveryHarness, recoveryContext);
+  const recoveryAttempt = await beginCreation(
+    recoveryHarness,
+    recoveryContext,
+    recoveryProposal,
+    "Feature demo",
+    "Show the feature."
+  );
   await assert.rejects(
     recoveryHarness.invoke(
       welcomeChatChannels.createProject,
       recoveryContext,
       recoveryProposal.creationIntentId,
+      recoveryAttempt.creationId,
       "Feature demo",
       "Show the feature."
     ),
@@ -353,17 +665,16 @@ test("Welcome creation joins duplicate gestures and retries an uncertain attempt
       welcomeChatChannels.createProject,
       recoveryContext,
       recoveryProposal.creationIntentId,
+      recoveryAttempt.creationId,
       "Different name",
       "Show the feature."
     ),
-    /Keep the saved project details unchanged/
+    /saved project creation attempt does not match/
   );
   assert.deepEqual(await recoveryHarness.invoke(
-    welcomeChatChannels.createProject,
+    welcomeChatChannels.retryCreation,
     recoveryContext,
-    recoveryProposal.creationIntentId,
-    "Feature demo",
-    "Show the feature."
+    recoveryAttempt.creationId
   ), createdResult);
   assert.equal(attempts[1]?.creationId, attempts[0]?.creationId);
   assert.equal(attempts[0]?.recoveryDirectory, undefined);
@@ -377,18 +688,22 @@ test("Welcome cancellation allows a new attempt, and stale contexts cannot accep
   });
   const contextId = await loadContext(cancellationHarness);
   const proposal = await requestProposal(cancellationHarness, contextId);
+  const firstAttempt = await beginCreation(cancellationHarness, contextId, proposal, "Feature demo", "Show the feature.");
   assert.equal(await cancellationHarness.invoke(
     welcomeChatChannels.createProject,
     contextId,
     proposal.creationIntentId,
+    firstAttempt.creationId,
     "Feature demo",
     "Show the feature."
   ), null);
   assert.equal(cancellationHarness.attempts.length, 1);
+  const secondAttempt = await beginCreation(cancellationHarness, contextId, proposal, "Feature demo", "Show the feature.");
   assert.equal(await cancellationHarness.invoke(
     welcomeChatChannels.createProject,
     contextId,
     proposal.creationIntentId,
+    secondAttempt.creationId,
     "Feature demo",
     "Show the feature."
   ), null);
@@ -396,7 +711,7 @@ test("Welcome cancellation allows a new attempt, and stale contexts cannot accep
   assert.notEqual(
     cancellationHarness.attempts[0]?.creationId,
     cancellationHarness.attempts[1]?.creationId,
-    "A cancelled folder choice must not reuse a target that was never selected."
+    "A cancelled folder choice must use a new attempt identity."
   );
 
   let resolveResponse!: (response: WelcomeProjectSetupResponse) => void;
@@ -404,7 +719,7 @@ test("Welcome cancellation allows a new attempt, and stale contexts cannot accep
   const staleHarness = createHarness({ generateProject: async () => responseGate });
   const staleContextId = await loadContext(staleHarness);
   const staleRequest = requestProposal(staleHarness, staleContextId);
-  await Promise.resolve();
+  while (staleHarness.calls.length === 0) await new Promise((resolve) => setImmediate(resolve));
   staleHarness.setProjectOpen(true);
   staleHarness.notifyProjectChange();
   resolveResponse({
@@ -432,6 +747,7 @@ test("Welcome Stop cancels only the active request", async () => {
   });
   const contextId = await loadContext(harness);
   const pendingRequest = requestProposal(harness, contextId);
+  await waitFor(() => harness.startedEvents.length > 0);
   const started = harness.startedEvents[0]?.value as { requestId: string };
   assert.ok(started?.requestId);
 
@@ -461,6 +777,7 @@ test("Welcome Stop fences a successful response during abort cleanup and permits
   });
   const contextId = await loadContext(harness);
   const pendingRequest = requestProposal(harness, contextId);
+  await waitFor(() => harness.startedEvents.length > 0);
   const started = harness.startedEvents[0]?.value as { requestId: string };
   assert.ok(started?.requestId);
 
@@ -520,4 +837,38 @@ test("Welcome IPC rejects untrusted, malformed, and stale operations without cha
     harness.invoke(welcomeChatChannels.save, contextId, saved),
     /no longer available in this project context/
   );
+});
+
+test("Welcome follow-up includes the earlier setup conversation and skips incomplete turns", async () => {
+  const harness = createHarness();
+  harness.setResponse({ message: "Which audience is this for?", project: null });
+  const contextId = await loadContext(harness);
+  const now = new Date().toISOString();
+  await harness.invoke(welcomeChatChannels.save, contextId, {
+    ...defaultWelcomeChatState(),
+    messages: [
+      { id: "u1", role: "user", text: "Demo the billing export feature.", createdAt: now, outcome: "sent" },
+      { id: "a1", role: "assistant", text: "Which audience is this for?", createdAt: now, outcome: "sent" },
+      { id: "u2", role: "user", text: "Lost request.", createdAt: now, outcome: "failed" },
+      { id: "a2", role: "assistant", text: "Fixture error.", createdAt: now, outcome: "failed" },
+      { id: "u3", role: "user", text: "Finance admins.", createdAt: now, outcome: "pending" }
+    ]
+  });
+
+  const result = await harness.invoke(
+    welcomeChatChannels.send,
+    contextId,
+    "Finance admins.",
+    "model-live"
+  ) as WelcomeChatSendResult;
+
+  const expectedHistory = [
+    { role: "user", text: "Demo the billing export feature." },
+    { role: "assistant", text: "Which audience is this for?" }
+  ];
+  assert.deepEqual(harness.histories.at(-1), expectedHistory);
+  assert.deepEqual(JSON.parse(result.details.prompt), {
+    history: expectedHistory,
+    message: "Finance admins."
+  });
 });

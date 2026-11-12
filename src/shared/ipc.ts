@@ -241,12 +241,24 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   onWelcomeChatRequestStarted(listener: (request: WelcomeChatRequestStarted) => void): () => void;
   cancelWelcomeChat(contextId: string, requestId: string): Promise<void>;
   discardWelcomeProposal(contextId: string, creationIntentId: string): Promise<void>;
+  continueWelcomeProjectSetup(contextId: string): Promise<{ creationIntentId: string; messageId: string }>;
+  retireWelcomeProposal(contextId: string, creationIntentId: string): Promise<void>;
+  beginWelcomeProjectCreation(
+    contextId: string,
+    creationIntentId: string,
+    creationId: string,
+    projectId: string,
+    name: string,
+    description: string
+  ): Promise<WelcomeChatState["creationAttempt"]>;
   createWelcomeProject(
     contextId: string,
     creationIntentId: string,
+    creationId: string,
     name: string,
     description: string
   ): Promise<CreateProjectResult | null>;
+  retryWelcomeProjectCreation(contextId: string, creationId: string): Promise<CreateProjectResult | null>;
   openProject(): Promise<OpenProjectResponse | null>;
   openRecentProject(projectFilePath: string): Promise<OpenProjectResponse>;
   getRecentProjects(): Promise<RecentProjectsResult>;

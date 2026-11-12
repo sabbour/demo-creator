@@ -12,6 +12,8 @@ export interface WelcomeChatMetadataLoad {
   notice: string;
 }
 
+const unreadableNotice = "Saved Welcome chat could not be read. The existing record was kept.";
+
 export class WelcomeChatStore {
   private saveQueue: Promise<void> = Promise.resolve();
 
@@ -42,19 +44,22 @@ export class WelcomeChatStore {
       }
       return {
         state: defaultWelcomeChatState(),
-        notice: "Saved Welcome chat could not be read. The existing record was kept."
+        notice: unreadableNotice
       };
     }
   }
 
   save(value: unknown): Promise<WelcomeChatState> {
     const state = validateWelcomeChatState(value);
-    const operation = this.saveQueue.then(
-      () => this.writeState(state),
-      () => this.writeState(state)
-    );
-    this.saveQueue = operation.then(() => undefined, () => undefined);
-    return operation;
+    return this.serialize(() => this.writeState(state));
+  }
+
+  update(update: (state: WelcomeChatState) => unknown): Promise<WelcomeChatState> {
+    return this.serialize(async () => {
+      const loaded = await this.load();
+      if (loaded.notice === unreadableNotice) throw new Error(unreadableNotice);
+      return this.writeState(validateWelcomeChatState(update(loaded.state)));
+    });
   }
 
   private async writeState(state: WelcomeChatState): Promise<WelcomeChatState> {
@@ -82,6 +87,12 @@ export class WelcomeChatStore {
     } finally {
       if (!committed) await rm(temporaryPath, { force: true }).catch(() => undefined);
     }
+  }
+
+  private serialize<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.saveQueue.then(action, action);
+    this.saveQueue = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   private filePath(): string {

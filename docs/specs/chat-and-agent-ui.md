@@ -217,7 +217,7 @@ Apply, clean-save requirements, exact payload binding, or SDK isolation.
   workspace-busy protection during a send or save; reject duplicate sends
   and context changes while busy.
 
-  The Proposed CHAT-55 Welcome flow is a separate, message-only exception to
+  The Proposed CHAT-55 Welcome flow is a separate, Welcome-only exception to
   this edition/saved-project prerequisite. It does not change M1
   **Generate draft** or the accepted baseline above.
 
@@ -467,7 +467,7 @@ they explicitly replace.
   schema, model/settings, and any prepared attachments. Opening that view is
   optional and never grants permission to apply changes.
 
-  CHAT-55 defines the separate Welcome setup request, its **Message only**
+  CHAT-55 defines the separate Welcome setup request, its **Message and earlier setup turns**
   disclosure, and its no-edition prerequisite. Its project-details review and
   folder choice authorize local creation, not another model request.
 
@@ -606,8 +606,8 @@ cannot route project creation through these edition-only contracts.
 
   Show **Create a project in Chat** with the guidance **Describe the demo you
   want to create. Review the project details, then choose a folder.** Use
-  **Describe your new project…** as the composer placeholder and **Message
-  only** as its context disclosure.
+  **Describe your new project…** as the composer placeholder and **Message and
+  earlier setup turns** as its context disclosure.
 
   Keep the live model and supported settings controls. Require Interactive
   mode, an available selected model, nonblank text, and an idle workspace
@@ -2784,14 +2784,21 @@ Validate both before dispatch, after asynchronous preparation, and before
 accepting results or creation gestures. Do not use a fake project ID,
 edition ID, or saved-source version.
 
-The exact variable model input is `{ "message": authorMessage }`, with fixed
-setup instructions and a strict response schema. Preserve the existing
-1-to-12,000-character message limit and reject whitespace-only input.
-Request details expose the actual input, instructions, schema, model, and
-supported settings. Do not add recent-project metadata, another project's
-content, transcript history, files, references, canvas state, or app-added
-filesystem paths. Literal paths already typed by the author remain message
-text only; never resolve them.
+The exact variable model input is `{ "message": authorMessage }` for the
+first request. A follow-up request is
+`{ "history": [{ "role", "text" }], "message": authorMessage }`, where
+`history` lists the earlier Welcome turns, oldest first, so the setup keeps
+the original topic. Main reads `history` from the saved Welcome record, not
+from the renderer request. It includes only turns with the `sent` outcome and
+excludes pending, failed, interrupted, and not-sent turns. It keeps at most
+the newest 40 turns and 48,000 characters. History is untrusted text, the same
+as the message. Fixed setup instructions and a strict response schema apply.
+Preserve the existing 1-to-12,000-character message limit and reject
+whitespace-only input. Request details expose the actual input, including
+history, instructions, schema, model, and supported settings. Do not add
+recent-project metadata, another project's content, edition chat history,
+files, references, canvas state, or app-added filesystem paths. Literal paths
+already typed by the author remain message text only; never resolve them.
 
 The proposed strict response is:
 
@@ -2827,20 +2834,35 @@ resume. Extend the existing structured-response helper in
 [CopilotService](../../src/main/copilot.ts), not the edition Story schema or
 its exact request/result envelopes.
 
-Store Welcome messages and the composer draft in one separately validated
+Store Welcome messages, the composer draft, the reviewed project name and
+description, and any in-progress creation marker in one separately validated
 app-local metadata record, outside project source and SDK directories. Reuse
 the existing serialized, validated replacement mechanism. Do not loosen the
 project-owned `ChatUiState` contract. Restore pending outcomes as interrupted
 and controls as inactive; do not restore a live proposal or approval.
 Welcome history stays Welcome-owned and is not copied into an unrelated
-project or sent as context. Extend the existing trusted main/preload/shared
+project. It is sent only as the bounded `history` input of a later Welcome
+setup request. Extend the existing trusted main/preload/shared
 IPC boundary only for bounded Welcome send/load/save operations; do not add
 a generic model action dispatcher.
 
+When saved project details exist without an active project proposal, show
+**Continue project setup**. The author must choose it to restore the details
+for review. Loading the Welcome record never creates a project or opens the
+folder picker. **Review project** and **Continue project setup** move keyboard
+focus to **Project name**. **Back** returns focus to the control that opened
+the review.
+
 Bind each creation attempt to a main-held, single-use operation identity.
-Duplicate gestures or delivery must join the running attempt or return its
-known result, not choose another fresh directory. Resolve an uncertain outcome
-against that attempt's known target before offering another creation attempt.
+Save a creation marker with the attempt ID, project ID, name, and description
+before opening the folder picker. Save the selected target before writing
+project files. If the attempt does not report a result, show **Retry
+creation** as a separate state. Keep its saved name, description, ID, and
+target separate from later edits. Retry checks the saved target first. If it
+contains the matching project, open that project; if it contains another
+project, do not overwrite it or choose a new target. If the target was not
+saved, require a new folder choice. Duplicate gestures join the running
+attempt or return its known result; they do not choose another fresh folder.
 This identity grants no model authority or replay permission.
 
 The existing
@@ -3099,8 +3121,10 @@ authorized implementation/validation task; none occurs during this design.
 | Account-quota fixtures have no implicit external effects (CHAT-56). | Inject SDK, IPC, and clock fixtures and fail on real-client construction. With no existing eligible owner, assert unavailable and zero session creation/resume/retention, model calls, account enumeration/switching, credential reads, external requests, or source writes. Exercise startup/end-of-request/explicit refresh triggers through the fake boundary only. | Planned |
 | The quota control preserves readiness and accessible Chat controls (CHAT-56). | Renderer fixtures: checking, ready quota, unlimited, stale, missing binding, failure, and timeout. Verify labelled Fluent control/popover, keyboard activation, Escape, focus return, readable non-color status, narrow layout, unchanged readiness/Settings, and usable Send/Stop and editing when quota is unavailable. | Planned |
 | Welcome Chat works without an active project, regardless of saved-project count (CHAT-55). | Renderer fixtures with zero and two saved entries. Assert a usable composer, correct disclosure, no edition requirement, and no project-file reads. Keep manual creation usable without Copilot readiness. | Planned |
-| Only deliberate Send dispatches one setup request (CHAT-55). | Fake SDK: exercise typing, startup, settings, button/Enter, repeat, IME, Stop, and timeout. Assert the exact `{message}` input, selected model/settings, one call, and no tools, history, or other-project data. Reject malformed, oversized, and unknown-field responses before any setup control appears. | Planned |
+| Only deliberate Send dispatches one setup request (CHAT-55). | Fake SDK: exercise typing, startup, settings, button/Enter, repeat, IME, Stop, and timeout. Assert the exact `{message}` input for the first request, `{history, message}` with only earlier sent Welcome turns for a follow-up, selected model/settings, one call, and no tools, edition chat history, or other-project data. Reject malformed, oversized, and unknown-field responses before any setup control appears. | Planned |
 | Project setup reuses the existing controls and storage (CHAT-55). | Renderer and IPC fixtures: validate the response, activate Review project, edit name/description, choose a parent, and inspect the saved layout, Default edition, ownership, active snapshot, and catalog entry. Assert no second model call and no adoption of existing contents. | Planned |
+| Saved setup resumes only after an explicit action (CHAT-55). | Restore a Welcome record with saved proposal details. Assert **Continue project setup** appears, the saved values remain available, and load performs no project creation, folder pick, or active-proposal restoration. Activate Continue and **Review project**; assert focus moves to **Project name**. Press **Back** and assert focus returns to the opener. | Planned |
+| Retry creation checks the saved attempt before another write (CHAT-55). | Interrupt creation before and after the target is saved. Assert the retry uses the same creation and project IDs and target, opens a matching project already on disk without another create, rejects a different project at that target, and requests a folder choice when no target was saved. Run duplicate retry gestures concurrently and assert one operation. Edit the later proposal details and assert the retry still uses its saved attempt values. | Planned |
 | Missing details and cancellation preserve the draft (CHAT-55). | Test null name/description, empty fields, dialog Cancel/Escape, and picker cancellation. Assert required fields, zero project writes, retained composer/form text, and local reopening without another model call. | Planned |
 | Late or foreign work cannot create a project (CHAT-55). | Change active context during model preparation, response, dialog, and picker waits. Deliver old results and repeated gestures. Assert no stale controls, retargeting, second directory, or active-project overwrite. | Planned |
 | Creation failures do not become duplicate or falsely successful projects (CHAT-55). | Inject staging/commit failures and uncertain effects. Inspect actual files, transaction state, active context, operation identity, and catalog. Verify safe recovery, a retained draft, preserved unknown bytes, and blocked replay. | Planned |

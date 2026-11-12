@@ -6,6 +6,8 @@ import {
   welcomeChatChannels,
   welcomeProjectSetupResponseSchema,
   validateWelcomeChatState,
+  welcomeSetupHistory,
+  welcomeSetupPrompt,
   type WelcomeChatRequestDetails,
   type WelcomeChatSendResult
 } from "../shared/welcome-chat.js";
@@ -28,6 +30,7 @@ interface CreationAttemptState {
 interface CreationIntent {
   contextId: string;
   status: "ready" | "creating" | "uncertain" | "created";
+  resumed?: boolean;
   attempt?: CreationAttemptState;
   invalidated?: boolean;
 }
@@ -52,6 +55,7 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
   let contextId = randomUUID();
   let activeRequest: { requestId: string; contextId: string; cancelled: boolean } | undefined;
   const intents = new Map<string, CreationIntent>();
+  const creationPromises = new Map<string, Promise<CreateProjectResult | null>>();
 
   const current = (expectedContextId: string): boolean =>
     !options.projectStore.hasOpenProject() && contextId === expectedContextId;
@@ -60,6 +64,77 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
       throw new Error("Welcome Chat is no longer available in this project context.");
     }
     return expectedContextId;
+  };
+  const saveAttemptTarget = async (
+    expectedContextId: string,
+    creationId: string,
+    recoveryDirectory: string
+  ): Promise<void> => {
+    await options.store.update((state) => {
+      requireCurrent(expectedContextId);
+      if (state.creationAttempt?.creationId !== creationId) {
+        throw new Error("The saved project creation attempt changed.");
+      }
+      return {
+        ...state,
+        creationAttempt: { ...state.creationAttempt, recoveryDirectory }
+      };
+    });
+    requireCurrent(expectedContextId);
+  };
+  const clearSavedAttempt = async (
+    savedAttempt: NonNullable<Awaited<ReturnType<WelcomeChatStore["load"]>>["state"]["creationAttempt"]>,
+    created: boolean
+  ): Promise<void> => {
+    await options.store.update((state) => {
+      if (state.creationAttempt?.creationId !== savedAttempt.creationId) return state;
+      const { creationAttempt: _creationAttempt, ...withoutAttempt } = state;
+      if (created &&
+          state.projectName.trim() === savedAttempt.projectName &&
+          state.projectDescription.trim() === savedAttempt.projectDescription) {
+        withoutAttempt.projectName = "";
+        withoutAttempt.projectDescription = "";
+        delete withoutAttempt.proposalMessageId;
+      }
+      return withoutAttempt;
+    });
+  };
+  const runCreation = (
+    event: IpcMainInvokeEvent,
+    expectedContextId: string,
+    savedAttempt: NonNullable<Awaited<ReturnType<WelcomeChatStore["load"]>>["state"]["creationAttempt"]>
+  ): Promise<CreateProjectResult | null> => {
+    const currentCreation = creationPromises.get(savedAttempt.creationId);
+    if (currentCreation) return currentCreation;
+    const project: DemoProject = {
+      schemaVersion: 1,
+      id: savedAttempt.projectId,
+      name: savedAttempt.projectName,
+      description: savedAttempt.projectDescription,
+      references: [],
+      editions: []
+    };
+    const promise = options.createProject(event, project, {
+      creationId: savedAttempt.creationId,
+      ...(savedAttempt.recoveryDirectory
+        ? { recoveryDirectory: savedAttempt.recoveryDirectory }
+        : {}),
+      onTargetChosen: (recoveryDirectory) =>
+        saveAttemptTarget(expectedContextId, savedAttempt.creationId, recoveryDirectory),
+      isCurrent: () => current(expectedContextId)
+    }).then(async (result) => {
+      await clearSavedAttempt(savedAttempt, result !== null);
+      return result;
+    }).catch(async (error: unknown) => {
+      if (error instanceof ProjectCreationOutcomeError) {
+        await saveAttemptTarget(expectedContextId, savedAttempt.creationId, error.recoveryDirectory);
+      }
+      throw error;
+    }).finally(() => {
+      creationPromises.delete(savedAttempt.creationId);
+    });
+    creationPromises.set(savedAttempt.creationId, promise);
+    return promise;
   };
   const invalidate = (): void => {
     const retiredContextId = contextId;
@@ -99,7 +174,13 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
     options.requireTrustedWindow(event);
     const expected = requireCurrent(expectedContextId);
     const state = validateWelcomeChatState(value);
-    const saved = await options.store.save(state);
+    const saved = await options.store.update((currentState) => {
+      requireCurrent(expected);
+      const { creationAttempt: _creationAttempt, ...rendererState } = state;
+      return currentState.creationAttempt
+        ? { ...rendererState, creationAttempt: currentState.creationAttempt }
+        : rendererState;
+    });
     requireCurrent(expected);
     return saved;
   });
@@ -117,6 +198,11 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
       const expected = requireCurrent(expectedContextId);
       if (options.isProjectBusy() || activeRequest) {
         throw new Error("Wait for the current operation to finish.");
+      }
+      const { state: savedState } = await options.store.load();
+      requireCurrent(expected);
+      if (savedState.creationAttempt) {
+        throw new Error("Retry or resolve the saved project creation before sending another message.");
       }
       if ([...intents.values()].some((intent) =>
         intent.contextId === expected && intent.status !== "created")) {
@@ -141,10 +227,12 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
           contextId: expected,
           requestId
         });
+        const history = welcomeSetupHistory(savedState.messages);
         const response = await options.copilot.generateWelcomeProject(
           message,
           modelId,
-          typeof reasoningEffort === "string" ? reasoningEffort : undefined
+          typeof reasoningEffort === "string" ? reasoningEffort : undefined,
+          history
         );
         if (activeRequest?.requestId !== requestId || activeRequest.cancelled) {
           throw new Error("The Welcome Chat request was stopped.");
@@ -153,7 +241,7 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
         const details: WelcomeChatRequestDetails = {
           requestId,
           modelId,
-          prompt: JSON.stringify({ message }),
+          prompt: welcomeSetupPrompt(message, history),
           instructions: welcomeProjectSetupInstructions,
           responseSchema: welcomeProjectSetupResponseSchema.toJSONSchema() as Record<string, unknown>,
           ...(typeof reasoningEffort === "string" ? { reasoningEffort } : {})
@@ -186,11 +274,111 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
   );
 
   options.ipcMain.handle(
+    welcomeChatChannels.continueProposal,
+    async (event, expectedContextId: unknown): Promise<{ creationIntentId: string; messageId: string }> => {
+      options.requireTrustedWindow(event);
+      const expected = requireCurrent(expectedContextId);
+      if (options.isProjectBusy()) throw new Error("Wait for the current operation to finish.");
+      const { state } = await options.store.load();
+      requireCurrent(expected);
+      if (!state.projectName.trim() || !state.projectDescription.trim()) {
+        throw new Error("Saved project details are not ready to review.");
+      }
+      const intentId = randomUUID();
+      const messageId = state.proposalMessageId ??
+        [...state.messages].reverse().find((message) => message.role === "assistant")?.id ?? "";
+      const existing = [...intents.entries()].find(([, intent]) =>
+        intent.contextId === expected && intent.resumed && intent.status !== "created"
+      );
+      if (existing) {
+        if (existing[1].status === "creating") {
+          throw new Error("Wait for the current operation to finish.");
+        }
+        return { creationIntentId: existing[0], messageId };
+      }
+      intents.set(intentId, { contextId: expected, status: "ready", resumed: true });
+      return { creationIntentId: intentId, messageId };
+    }
+  );
+
+  options.ipcMain.handle(
+    welcomeChatChannels.retireProposal,
+    async (event, expectedContextId: unknown, intentId: unknown): Promise<void> => {
+      options.requireTrustedWindow(event);
+      const expected = requireCurrent(expectedContextId);
+      if (typeof intentId !== "string") {
+        throw new Error("Choose a saved project review to leave.");
+      }
+      const intent = intents.get(intentId);
+      if (!intent) return;
+      if (intent.contextId !== expected || !intent.resumed ||
+          intent.status === "creating" || intent.status === "created") {
+        throw new Error("The saved project review is no longer available.");
+      }
+      intents.delete(intentId);
+    }
+  );
+
+  options.ipcMain.handle(
+    welcomeChatChannels.beginCreation,
+    async (
+      event,
+      expectedContextId: unknown,
+      intentId: unknown,
+      creationId: unknown,
+      projectId: unknown,
+      name: unknown,
+      description: unknown
+    ) => {
+      options.requireTrustedWindow(event);
+      const expected = requireCurrent(expectedContextId);
+      const intent = typeof intentId === "string" ? intents.get(intentId) : undefined;
+      if (!intent || intent.contextId !== expected || intent.status !== "ready") {
+        throw new Error("Review a current project proposal first.");
+      }
+      if (typeof creationId !== "string" || typeof projectId !== "string") {
+        throw new Error("The project creation attempt is invalid.");
+      }
+      if (typeof name !== "string" || !name.trim() || name.length > 120) {
+        throw new Error("Enter a project name of 1 to 120 characters.");
+      }
+      if (typeof description !== "string" || !description.trim() || description.length > 12_000) {
+        throw new Error("Enter a project description of 1 to 12,000 characters.");
+      }
+      if (options.isProjectBusy()) throw new Error("Wait for the current operation to finish.");
+      const creationAttempt = {
+        creationId,
+        projectId,
+        projectName: name.trim(),
+        projectDescription: description.trim()
+      };
+      const nextState = await options.store.update((state) => {
+        requireCurrent(expected);
+        if (state.creationAttempt) {
+          throw new Error("Retry or resolve the saved project creation before starting another.");
+        }
+        if (state.projectName.trim() !== name.trim() ||
+            state.projectDescription.trim() !== description.trim()) {
+          throw new Error("Save the reviewed project details before creation.");
+        }
+        return validateWelcomeChatState({ ...state, creationAttempt });
+      });
+      requireCurrent(expected);
+      return nextState.creationAttempt;
+    }
+  );
+
+  options.ipcMain.handle(
     welcomeChatChannels.discardProposal,
-    (event, expectedContextId: unknown, value: unknown) => {
+    async (event, expectedContextId: unknown, value: unknown) => {
       options.requireTrustedWindow(event);
       const expected = requireCurrent(expectedContextId);
       if (typeof value !== "string") return;
+      const { state } = await options.store.load();
+      requireCurrent(expected);
+      if (state.creationAttempt) {
+        throw new Error("Retry or resolve the saved project creation before discarding these details.");
+      }
       const intent = intents.get(value);
       if (!intent || intent.contextId !== expected || intent.status !== "ready") {
         throw new Error("Resolve the current project creation before sending another message.");
@@ -205,6 +393,7 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
       event,
       expectedContextId: unknown,
       intentId: unknown,
+      creationId: unknown,
       name: unknown,
       description: unknown
     ): Promise<CreateProjectResult | null> => {
@@ -225,9 +414,21 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
       if (typeof description !== "string" || !description.trim() || description.length > 12_000) {
         throw new Error("Enter a project description of 1 to 12,000 characters.");
       }
+      if (typeof creationId !== "string") {
+        throw new Error("Save this project creation attempt before you continue.");
+      }
 
       const normalizedName = name.trim();
       const normalizedDescription = description.trim();
+      const { state } = await options.store.load();
+      requireCurrent(expected);
+      const savedAttempt = state.creationAttempt;
+      if (!savedAttempt ||
+          savedAttempt.creationId !== creationId ||
+          savedAttempt.projectName !== normalizedName ||
+          savedAttempt.projectDescription !== normalizedDescription) {
+        throw new Error("The saved project creation attempt does not match these details.");
+      }
       const attempt = intent.attempt;
       if (attempt?.status === "uncertain" &&
           (attempt.project.name !== normalizedName ||
@@ -242,28 +443,23 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
       if (attempt?.status === "created" && attempt.result) return attempt.result;
 
       const projectAttempt = attempt ?? {
-        id: randomUUID(),
+        id: savedAttempt.creationId,
         project: {
           schemaVersion: 1 as const,
-          id: randomUUID(),
+          id: savedAttempt.projectId,
           name: normalizedName,
           description: normalizedDescription,
           references: [],
           editions: []
         },
         fingerprint: JSON.stringify([normalizedName, normalizedDescription]),
-        status: "running" as const
+        status: "running" as const,
+        ...(savedAttempt.recoveryDirectory ? { recoveryDirectory: savedAttempt.recoveryDirectory } : {})
       };
       intent.attempt = projectAttempt;
       intent.status = "creating";
       projectAttempt.status = "running";
-      const promise = options.createProject(event, projectAttempt.project, {
-        creationId: projectAttempt.id,
-        ...(projectAttempt.recoveryDirectory
-          ? { recoveryDirectory: projectAttempt.recoveryDirectory }
-          : {}),
-        isCurrent: () => current(expected) && !intent.invalidated
-      });
+      const promise = runCreation(event, expected, savedAttempt);
       projectAttempt.promise = promise;
       try {
         const created = await promise;
@@ -281,18 +477,35 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
           projectAttempt.status = "uncertain";
           projectAttempt.recoveryDirectory = error.recoveryDirectory;
           intent.status = "uncertain";
-        } else if (projectAttempt.recoveryDirectory) {
+        } else {
           projectAttempt.status = "uncertain";
           intent.status = "uncertain";
-        } else {
-          delete intent.attempt;
-          intent.status = "ready";
         }
         if (!current(expected)) intents.delete(intentId);
         throw error;
       } finally {
         delete projectAttempt.promise;
       }
+    }
+  );
+
+  options.ipcMain.handle(
+    welcomeChatChannels.retryCreation,
+    async (
+      event,
+      expectedContextId: unknown,
+      creationId: unknown
+    ): Promise<CreateProjectResult | null> => {
+      options.requireTrustedWindow(event);
+      const expected = requireCurrent(expectedContextId);
+      if (options.isProjectBusy()) throw new Error("Wait for the current operation to finish.");
+      if (typeof creationId !== "string") throw new Error("Choose a saved project creation attempt to retry.");
+      const { state } = await options.store.load();
+      requireCurrent(expected);
+      if (state.creationAttempt?.creationId !== creationId) {
+        throw new Error("This saved project creation attempt is no longer available.");
+      }
+      return runCreation(event, expected, state.creationAttempt);
     }
   );
 }

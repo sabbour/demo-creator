@@ -7,7 +7,11 @@ export const welcomeChatChannels = {
   requestStarted: "welcome-chat:request-started",
   cancel: "welcome-chat:cancel",
   discardProposal: "welcome-chat:discard-proposal",
-  createProject: "welcome-chat:create-project"
+  continueProposal: "welcome-chat:continue-proposal",
+  retireProposal: "welcome-chat:retire-proposal",
+  beginCreation: "welcome-chat:begin-creation",
+  createProject: "welcome-chat:create-project",
+  retryCreation: "welcome-chat:retry-creation"
 } as const;
 
 export const welcomeProjectSetupResponseSchema = z.object({
@@ -33,7 +37,15 @@ export const welcomeChatStateSchema = z.object({
   messages: z.array(welcomeMessageSchema).max(200),
   draft: z.string().max(12_000),
   projectName: z.string().max(120),
-  projectDescription: z.string().max(12_000)
+  projectDescription: z.string().max(12_000),
+  proposalMessageId: z.string().min(1).max(128).optional(),
+  creationAttempt: z.object({
+    creationId: z.string().uuid(),
+    projectId: z.string().uuid(),
+    projectName: z.string().max(120).refine((value) => value.trim().length > 0),
+    projectDescription: z.string().max(12_000).refine((value) => value.trim().length > 0),
+    recoveryDirectory: z.string().min(1).max(32_767).optional()
+  }).strict().optional()
 }).strict();
 
 export type WelcomeChatMessage = z.infer<typeof welcomeMessageSchema>;
@@ -78,4 +90,33 @@ export function defaultWelcomeChatState(): WelcomeChatState {
 
 export function validateWelcomeChatState(value: unknown): WelcomeChatState {
   return welcomeChatStateSchema.parse(value);
+}
+
+export interface WelcomeSetupTurn {
+  role: WelcomeChatMessage["role"];
+  text: string;
+}
+
+const maxSetupHistoryTurns = 40;
+const maxSetupHistoryCharacters = 48_000;
+
+// Returns earlier completed turns, oldest first. When a bound applies, the newest turns are kept.
+// Pending, failed, interrupted, and not-sent messages are excluded.
+export function welcomeSetupHistory(messages: readonly WelcomeChatMessage[]): WelcomeSetupTurn[] {
+  const turns: WelcomeSetupTurn[] = [];
+  let characters = 0;
+  for (let index = messages.length - 1; index >= 0 && turns.length < maxSetupHistoryTurns; index -= 1) {
+    const message = messages[index]!;
+    if (message.outcome !== "sent" || !message.text.trim()) continue;
+    characters += message.text.length;
+    if (characters > maxSetupHistoryCharacters) break;
+    turns.unshift({ role: message.role, text: message.text });
+  }
+  return turns;
+}
+
+export function welcomeSetupPrompt(message: string, history: readonly WelcomeSetupTurn[]): string {
+  return JSON.stringify(history.length
+    ? { history: history.map(({ role, text }) => ({ role, text })), message }
+    : { message });
 }

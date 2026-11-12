@@ -125,6 +125,7 @@ interface RecentProjectsStorePort {
 export interface ProjectCreationAttempt {
   creationId: string;
   recoveryDirectory?: string;
+  onTargetChosen?(recoveryDirectory: string): Promise<void>;
 }
 
 export class ProjectCreationOutcomeError extends Error {
@@ -195,6 +196,7 @@ export class ProjectLifecycleStore {
     }
     this.assertSafeTarget(directoryPath);
     await assertPathIdentities(parent.components);
+    await attempt?.onTargetChosen?.(directoryPath);
 
     if (attempt?.recoveryDirectory) {
       try {
@@ -211,30 +213,43 @@ export class ProjectLifecycleStore {
     }
 
     let created: { snapshot: ProjectSnapshot; warnings: string[] };
-    try {
-      created = await this.projectStore.create(directoryPath, project, 2);
-    } catch (error) {
-      if (!attempt) throw error;
+    const projectFilePath = path.join(directoryPath, "demo.yaml");
+    if (attempt?.recoveryDirectory && await pathExists(projectFilePath)) {
       try {
         const layout = await readProjectLayout(directoryPath);
         if (!sameCreatedProject(layout.project, project)) {
           throw new Error("The project in the recovery folder does not match this attempt.");
         }
-        created = { snapshot: await this.projectStore.open(path.join(directoryPath, "demo.yaml")), warnings: [] };
-      } catch {
+        created = { snapshot: await this.projectStore.open(projectFilePath), warnings: [] };
+      } catch (error) {
         throw new ProjectCreationOutcomeError(directoryPath, error);
       }
+    } else {
+      try {
+        created = await this.projectStore.create(directoryPath, project, 2);
+      } catch (error) {
+        if (!attempt) throw error;
+        try {
+          const layout = await readProjectLayout(directoryPath);
+          if (!sameCreatedProject(layout.project, project)) {
+            throw new Error("The project in the recovery folder does not match this attempt.");
+          }
+          created = { snapshot: await this.projectStore.open(projectFilePath), warnings: [] };
+        } catch {
+          throw new ProjectCreationOutcomeError(directoryPath, error);
+        }
+      }
     }
-    const projectFilePath = path.join(await realpath(directoryPath), "demo.yaml");
+    const finalProjectFilePath = path.join(await realpath(directoryPath), "demo.yaml");
     const warnings = [...created.warnings];
     let ownershipRegistered = false;
     try {
-      await this.registerOwnership(path.dirname(projectFilePath), created.snapshot.project.id);
+      await this.registerOwnership(path.dirname(finalProjectFilePath), created.snapshot.project.id);
       ownershipRegistered = true;
     } catch (error) {
       warnings.push(`The project was created, but ownership could not be recorded: ${errorMessage(error)} Delete is disabled for this folder.`);
     }
-    return { ...created, projectFilePath, warnings, ownershipRegistered };
+    return { ...created, projectFilePath: finalProjectFilePath, warnings, ownershipRegistered };
   }
 
   async prepareDelete(projectFilePath: string): Promise<PrepareProjectDeleteResult> {

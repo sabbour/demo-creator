@@ -897,7 +897,7 @@ test("session settings isolate generation to one description and a fixed schema"
   }
 });
 
-test("Welcome setup sends only the message in a tool-free session and accepts one strict response", async () => {
+test("Welcome setup sends the message and earlier turns in a tool-free session and accepts one strict response", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
   fake.chatResponse = {
@@ -943,6 +943,14 @@ test("Welcome setup sends only the message in a tool-free session and accepts on
       /Unrecognized key/
     );
     assert.equal(fake.sendCount, 2, "A malformed response must not trigger an automatic retry.");
+
+    fake.chatResponse = { message: "Who is the audience?", project: null };
+    const history = [
+      { role: "user" as const, text: "Demo the billing export feature." },
+      { role: "assistant" as const, text: "Who is the audience?" }
+    ];
+    await service.generateWelcomeProject("Finance admins.", "model-live", undefined, history);
+    assert.deepEqual(JSON.parse(fake.prompt!), { history, message: "Finance admins." });
   } finally {
     await service.stop();
     await directory.cleanup();

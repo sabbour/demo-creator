@@ -204,8 +204,38 @@ const api: DesktopApi = {
     ipcRenderer.invoke(welcomeChatChannels.cancel, contextId, requestId),
   discardWelcomeProposal: (contextId, creationIntentId) =>
     ipcRenderer.invoke(welcomeChatChannels.discardProposal, contextId, creationIntentId),
-  createWelcomeProject: (contextId, creationIntentId, name, description) =>
-    ipcRenderer.invoke(welcomeChatChannels.createProject, contextId, creationIntentId, name, description),
+  continueWelcomeProjectSetup: (contextId) =>
+    ipcRenderer.invoke(welcomeChatChannels.continueProposal, contextId),
+  retireWelcomeProposal: (contextId, creationIntentId) =>
+    ipcRenderer.invoke(welcomeChatChannels.retireProposal, contextId, creationIntentId),
+  beginWelcomeProjectCreation: (
+    contextId,
+    creationIntentId,
+    creationId,
+    projectId,
+    name,
+    description
+  ) =>
+    ipcRenderer.invoke(
+      welcomeChatChannels.beginCreation,
+      contextId,
+      creationIntentId,
+      creationId,
+      projectId,
+      name,
+      description
+    ),
+  createWelcomeProject: (contextId, creationIntentId, creationId, name, description) =>
+    ipcRenderer.invoke(
+      welcomeChatChannels.createProject,
+      contextId,
+      creationIntentId,
+      creationId,
+      name,
+      description
+    ),
+  retryWelcomeProjectCreation: (contextId, creationId) =>
+    ipcRenderer.invoke(welcomeChatChannels.retryCreation, contextId, creationId),
   openProject: () => ipcRenderer.invoke("project:open"),
   openRecentProject: (projectFilePath) =>
     ipcRenderer.invoke("project:open-recent", projectFilePath),

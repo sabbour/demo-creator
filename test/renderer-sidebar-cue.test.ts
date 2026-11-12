@@ -18,6 +18,8 @@ class FixtureElement {
   disabled = false;
   draggable = false;
   value = "";
+  selectionStart: number | null = null;
+  selectionEnd: number | null = null;
   title = "";
   private text = "";
   private elementId = "";
@@ -197,6 +199,10 @@ type TestApi = {
   renderSidebar(): void;
   renderCue(edition: Record<string, any>, cue: Record<string, any>, index: number): FixtureElement;
   renderAction(edition: Record<string, any>, cue: Record<string, any>, action: Record<string, any>, index: number): FixtureElement;
+  insertCueAt(edition: Record<string, any>, index: number): void;
+  moveCueToIndex(edition: Record<string, any>, from: number, to: number): void;
+  clearCueDrag(): void;
+  cueDragDataType: string;
   moveActionToIndex(edition: Record<string, any>, cue: Record<string, any>, from: number, to: number): void;
   clearActionDrag(): void;
   actionDragDataType: string;
@@ -361,7 +367,8 @@ function createHarness(): {
   };
   const names = new Set([
     "renderSidebar", "bindTreeGroup", "explainTreeLabel", "renderSettingsFooter",
-    "renderCue", "renderAction", "actionInsertion", "moveCue", "moveAction",
+    "renderCue", "renderAction", "renderCueInsertMenu", "actionInsertion", "moveCue",
+    "moveCueToIndex", "insertCueAt", "insertActionAt", "clearCueDrag", "moveAction",
     "moveActionToIndex", "clearActionDrag", "removeCue", "removeAction", "changed"
   ]);
   const file = ts.createSourceFile("renderer.ts", source, ts.ScriptTarget.Latest, true);
@@ -369,12 +376,14 @@ function createHarness(): {
     if (ts.isFunctionDeclaration(statement) && statement.name) return names.has(statement.name.text);
     if (!ts.isVariableStatement(statement)) return false;
     return statement.declarationList.declarations.some(declaration =>
-      ts.isIdentifier(declaration.name) && ["actionDragDataType", "activeActionDrag"].includes(declaration.name.text)
+      ts.isIdentifier(declaration.name) && [
+        "actionDragDataType", "activeActionDrag", "cueDragDataType", "activeCueDrag", "collapsedCueIds"
+      ].includes(declaration.name.text)
     );
   });
   const code = [
     ...declarations.map(declaration => declaration.getText(file)),
-    `globalThis.__renderer = { ${[...names].join(", ")}, actionDragDataType };`
+    `globalThis.__renderer = { ${[...names].join(", ")}, actionDragDataType, cueDragDataType };`
   ].join("\n");
   const javascript = ts.transpileModule(code, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
@@ -543,7 +552,92 @@ test("cue and action controls are compact, accessible, and respect boundaries", 
   addAction.click();
   assert.equal(firstCue.actions.at(-1)?.id, "action-added");
   assert.equal(harness.queuedEdits, 1);
-  assert.equal(harness.document.activeElement?.id, "action-summary-action-added");
+  assert.equal(harness.document.activeElement?.id, "action-type-action-added");
+});
+
+test("story cues collapse, insert from the left gutter, and open the slash menu", () => {
+  const harness = createHarness();
+  const edition = harness.edition;
+  const cue = edition.story.cues[0];
+  const card = harness.api.renderCue(edition, cue, 0);
+  const toggle = descendants(card, `toggle-cue-${cue.id}`);
+  const body = descendants(card, `cue-content-${cue.id}`);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  toggle.click();
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(body.hidden, true);
+  toggle.click();
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(body.hidden, false);
+
+  const narration = descendants(card, `cue-narration-${cue.id}`);
+  const menu = descendants(card, `cue-insert-menu-${cue.id}`);
+  narration.value = "and";
+  narration.selectionStart = narration.selectionEnd = 3;
+  narration.dispatch("keydown", { key: "/" });
+  assert.equal(menu.hidden, true, "mid-text slash is ordinary narration text");
+  narration.selectionStart = narration.selectionEnd = 0;
+  narration.dispatch("keydown", { key: "/" });
+  assert.equal(menu.hidden, false);
+  assert.equal(narration.getAttribute("aria-expanded"), "true");
+  assert.equal(harness.document.activeElement?.getAttribute("aria-label"), "Add action");
+  menu.querySelector("button")?.click();
+  assert.equal(cue.actions.at(-1)?.id, "action-added");
+  assert.equal(harness.document.activeElement?.id, "action-type-action-added");
+
+  const insert = descendants(card, `insert-cue-below-${cue.id}`);
+  insert.click();
+  assert.equal(edition.story.cues[1]?.id, "action-added");
+  assert.equal(harness.document.activeElement?.id, "cue-narration-action-added");
+});
+
+test("action chips open their summary editor and show only the action type", () => {
+  const harness = createHarness();
+  const cue = harness.edition.story.cues[0];
+  const action = cue.actions[0];
+  const row = harness.api.renderAction(harness.edition, cue, action, 0);
+  const chip = descendants(row, `action-type-${action.id}`);
+  const fields = row.querySelector(".action-fields");
+  assert.ok(fields);
+  assert.equal(chip.textContent, "Click");
+  assert.doesNotMatch(chip.textContent, /Action:/);
+  assert.equal(chip.getAttribute("aria-expanded"), "false");
+  assert.equal(fields.hidden, true);
+  chip.click();
+  assert.equal(chip.getAttribute("aria-expanded"), "true");
+  assert.equal(fields.hidden, false);
+  assert.equal(harness.document.activeElement?.id, `action-summary-${action.id}`);
+});
+
+test("Alt+Arrow keys and cue dragging reorder cues without losing their content", () => {
+  const keyboard = createHarness();
+  const keyboardEdition = keyboard.edition;
+  const firstCue = keyboardEdition.story.cues[0];
+  const firstCard = keyboard.api.renderCue(keyboardEdition, firstCue, 0);
+  const moveDown = firstCard.dispatch("keydown", { key: "ArrowDown", altKey: true });
+  assert.equal(moveDown.defaultPrevented, true);
+  assert.deepEqual(keyboardEdition.story.cues.map((cue: Record<string, unknown>) => cue.id), [
+    "cue-second", "cue-first"
+  ]);
+  assert.equal(keyboardEdition.story.cues[1].narration, "The opening narration.");
+  assert.equal(keyboard.document.activeElement?.id, "cue-narration-cue-first");
+
+  const dragged = createHarness();
+  const draggedEdition = dragged.edition;
+  const sourceCue = draggedEdition.story.cues[0];
+  const source = dragged.api.renderCue(draggedEdition, sourceCue, 0);
+  const target = dragged.api.renderCue(draggedEdition, draggedEdition.story.cues[1], 1);
+  const transfer = createDataTransfer();
+  descendants(source, `drag-cue-${sourceCue.id}`).dispatch("dragstart", { dataTransfer: transfer });
+  const over = target.dispatch("dragover", { dataTransfer: transfer, clientY: 75 });
+  assert.equal(over.defaultPrevented, true);
+  const drop = target.dispatch("drop", { dataTransfer: transfer });
+  assert.equal(drop.defaultPrevented, true);
+  assert.deepEqual(draggedEdition.story.cues.map((cue: Record<string, unknown>) => cue.id), [
+    "cue-second", "cue-first"
+  ]);
+  assert.equal(draggedEdition.story.cues[1].actions.length, 3);
+  assert.equal(dragged.document.activeElement?.id, "cue-narration-cue-first");
 });
 
 test("keyboard action and cue controls reuse edit, selection, removal, and focus handlers", () => {
@@ -556,7 +650,7 @@ test("keyboard action and cue controls reuse edit, selection, removal, and focus
   assert.deepEqual(cue.actions.map((action: Record<string, unknown>) => action.id), [
     "action-second", "action-first", "action-third"
   ]);
-  assert.equal(actionHarness.document.activeElement?.id, `action-summary-${firstAction.id}`);
+  assert.equal(actionHarness.document.activeElement?.id, `action-type-${firstAction.id}`);
   assert.equal(actionHarness.queuedEdits, 1);
   assert.equal(edition.reviewState, "draft");
 
@@ -564,7 +658,7 @@ test("keyboard action and cue controls reuse edit, selection, removal, and focus
   const removeRow = actionHarness.api.renderAction(edition, cue, actionToRemove, 0);
   descendants(removeRow, `remove-action-${actionToRemove.id}`).click();
   assert.equal(cue.actions.some((action: Record<string, unknown>) => action.id === actionToRemove.id), false);
-  assert.equal(actionHarness.document.activeElement?.id, "action-summary-action-first");
+  assert.equal(actionHarness.document.activeElement?.id, "action-type-action-first");
   assert.equal(actionHarness.queuedEdits, 2);
 
   const cueHarness = createHarness();
@@ -583,6 +677,15 @@ test("keyboard action and cue controls reuse edit, selection, removal, and focus
   assert.deepEqual(cueEdition.story.cues.map((item: Record<string, unknown>) => item.id), ["cue-second"]);
   assert.equal(cueHarness.document.activeElement?.id, "cue-narration-cue-second");
   assert.equal(cueHarness.queuedEdits, 2);
+
+  const collapsedHarness = createHarness();
+  const collapsedEdition = collapsedHarness.edition;
+  const remainingCue = collapsedEdition.story.cues[1];
+  const remainingCard = collapsedHarness.api.renderCue(collapsedEdition, remainingCue, 1);
+  descendants(remainingCard, `toggle-cue-${remainingCue.id}`).click();
+  const removableCard = collapsedHarness.api.renderCue(collapsedEdition, collapsedEdition.story.cues[0], 0);
+  descendants(removableCard, `remove-cue-${collapsedEdition.story.cues[0].id}`).click();
+  assert.equal(collapsedHarness.document.activeElement?.id, `toggle-cue-${remainingCue.id}`);
 });
 
 test("drag reorders actions within a cue and preserves action data, save path, and focus", () => {
@@ -612,7 +715,7 @@ test("drag reorders actions within a cue and preserves action data, save path, a
   assert.equal(edition.reviewState, "draft");
   assert.equal(harness.queuedEdits, 1);
   assert.equal(harness.renderCount, 1);
-  assert.equal(harness.document.activeElement?.id, "action-summary-action-first");
+  assert.equal(harness.document.activeElement?.id, "action-type-action-first");
   assert.equal(source.classList.contains("action-row-dragging"), false);
   assert.equal(target.classList.contains("action-drop-after"), false);
 });

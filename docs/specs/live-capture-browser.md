@@ -885,7 +885,7 @@ neutral surfaces. Use brand color only for active sharing and selected tabs.
 | Toolbar | Screen with arrow | **Share page with agent** / **Stop sharing** — Use one toggle with `aria-pressed`. Disable sharing in Pack mode. |
 | More | Page with add mark | **Add page to Chat** — Keep CAP-24's representation menu and snapshot rules for an existing supported consumer. |
 | More | Hand / return arrow | **Take control** / **Return control** — Use one handoff slot. Apply the state rules below. |
-| More | Information | **Browser access information** — Open the accessible information popover. |
+| More | Information | **Browser access information** — Open the accessible information dialog. |
 | More | Window with dismiss mark | **Close sign-in window** — Show only while the owned sign-in popup exists. Keep its current browser ID and popup generation checks. |
 | More | `dismiss` | **Close browser** — Revoke access before close. Keep this action reachable during loading and agent work. |
 
@@ -939,13 +939,11 @@ Use the existing drain and failure rules for work already in flight.
 
 #### Browser access information
 
-Replace the long standing warning with an information icon and a short,
-always-visible line: **Local debug access stays on until browser close.**
-Add the concise risk statement: **Other local processes may control this page.**
-Do not place these statements only in a hover tooltip.
-Keep them visible when sharing is off.
+Keep the risk disclosure in the **Browser access information** dialog. Do not
+show a warning banner in the browser pane. Keep the dialog available when
+sharing is off.
 
-The information popover contains these safety facts:
+The information dialog contains these safety facts:
 
 - While the browser is open, its local debugging port stays active.
   Other local processes that can reach the port can control the page.
@@ -961,11 +959,9 @@ The information popover contains these safety facts:
   sign-in codes, or payment details. These checks cannot detect every secret
   field.
 
-Open the popover only when the author activates the information icon.
+Open the dialog only when the author activates the information icon.
 Use the normal overlay and focus guard.
-The persistent safety line states the local-debug limit before sharing.
-The popover adds no confirmation button or per-action approval.
-Keep the concise safety line visible after dismissal.
+The dialog adds no confirmation button or per-action approval.
 Do not expose the port number or a raw CDP connection action in the toolbar.
 
 ### Captures
@@ -1059,7 +1055,7 @@ values are rejected. These checks cannot identify every possible secret field.
   requests. Other request types remain tool-free.
 - `src\main\browser-agent-ipc.ts` validates trusted-window requests and cancels
   chat work when the author stops sharing.
-- `src\renderer\index.ts` shows the sharing control, endpoint warning, and
+- `src\renderer\index.ts` shows the sharing control, browser access dialog, and
   **Take control** button. Stop sharing and **Take control** cancel agent work.
 - `test\browser-agent-control.test.ts` and `test\copilot.test.ts` cover the
   controller and SDK wiring. These tests do not establish packaged GUI or
@@ -1797,7 +1793,7 @@ The following cases belong to the wider Proposed M2 flow:
 | The toolbar has compact, accessible Fluent icon controls (CAP-26). | Check the defined order, icon names, tooltips, pressed state, native history availability, and Reload availability during loading. Use keyboard-only navigation and a screen reader. Verify tab arrow keys, Enter, Escape, focus retention, and More-menu dismissal in the native app. Check that only one handoff control appears. Open an owned synthetic sign-in popup. Verify its conditional close action, navigation blocking, generation-checked close, and the main browser staying open. | Planned |
 | The canvas and toolbar remain usable at small sizes and large text (CAP-26). | Test wide and narrow canvases. Test light and dark themes, Windows high contrast, 100% and 200% scale, and long addresses. Verify the address field, reachable revocation controls, visible focus, readable status, and no native overlap with Chat or recording controls. | Planned |
 | Sharing status follows main acknowledgement (CAP-26). | Delay sharing and revocation. Inject connection and native handoff failures. Verify Connecting/Stopping states, no premature shared badge, correct manual/app control, and immediate rejection of new actions after revocation. Verify that Return control does not restore a share or resume cancelled work. | Planned |
-| Safety information is compact but not hidden (CAP-26). | Verify the persistent local-debug line before sharing and while unshared. Verify no automatic popover on opening. Open the information popover with its icon. Verify keyboard dismissal and reopening. Check all six safety facts, accessible status text, and no extra confirmation or per-action prompt. | Planned |
+| Safety information is compact but not hidden (CAP-26). | Verify no warning banner appears. Open the information dialog while sharing is on and off. Verify no automatic dialog on opening, keyboard dismissal and reopening, and all six safety facts. Check accessible status text and no extra confirmation or per-action prompt. | Planned |
 | Real Project Chat acts on the shared page without a story edit (CAP-26 and CAP-25). | With an approved synthetic setup and connected model, use the normal Project Chat composer. Share the owned browser. Send **Use the shared browser: navigate to https://example.com and report the page title.** Run through real Chat, not a direct controller call. Verify a recorded `browser_navigate` call, the same visible WebView2 page at the requested address, a `browser_snapshot` observation, and the actual page title in the reply. Verify unchanged story data and no required story-edit proposal. Keep the reported bug open until this check passes. | Planned |
 | Real Project Chat uses the browser while its tab is active (CAP-26). | Share a local synthetic page under a Project owner. Switch between Resources and recording preview while Browser remains active. Send a browser-only request from normal Project Chat to inspect a unique fixture heading. Verify the tool event, matching visible page and reply. Switch from Browser to Workspace and verify that sharing is revoked before the browser is hidden. Repeat after Stop sharing, Take control, and browser close. Verify tool access ends without a fabricated result. Use the connected SDK and record its version and request events. | Planned |
 | The browser does not become the preview runtime (CAP-26). | Show a live website beside the Pack gallery and beside a recording. Verify separate hosts and input bounds. Check that gallery code cannot reach the browser bridge or CDP endpoint in isolated mode. Verify unchanged preview-mode warnings and no automatic mode change. Confirm no implicit media upload or snapshot Send. | Planned |

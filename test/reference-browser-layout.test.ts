@@ -16,6 +16,16 @@ test("browser bounds follow the scroll viewport and hide outside it", () => {
   assert.deepEqual(visibleBrowserBounds(clip, null), { x: 0, y: 0, width: 0, height: 0 });
 });
 
+test("browser address fills the toolbar and risk details stay in the access dialog", async () => {
+  const renderer = await readFile("src/renderer/index.ts", "utf8");
+  const styles = await readFile("src/renderer/styles.css", "utf8");
+  assert.match(styles, /\.reference-browser-address\s*\{[^}]*min-width:\s*0;[^}]*flex:\s*1 1 0/s);
+  assert.match(styles, /\.reference-browser-address input\s*\{[^}]*margin:\s*0;[^}]*padding:\s*0 var\(--size100\);[^}]*font-size:\s*var\(--fontSizeBody\)/s);
+  assert.doesNotMatch(renderer, /reference-browser-safety-line/);
+  assert.doesNotMatch(styles, /reference-browser-safety-line/);
+  assert.match(renderer, /<dialog id="browser-safety-dialog"[\s\S]*?<h2 id="browser-safety-title">Browser access information<\/h2>[\s\S]*?Other local processes that can reach the port can control the page\./);
+});
+
 test("layout follows scroll and view changes without exposing a hidden surface", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   assert.match(source, /content\.addEventListener\("scroll",/);

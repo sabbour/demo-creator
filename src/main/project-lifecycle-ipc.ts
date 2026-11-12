@@ -36,6 +36,7 @@ export interface ProjectLifecycleIpcOptions {
 export interface ProjectCreationAttempt {
   creationId: string;
   recoveryDirectory?: string;
+  onTargetChosen?(recoveryDirectory: string): Promise<void>;
   isCurrent(): boolean;
 }
 
@@ -74,7 +75,8 @@ export async function createProjectWithLifecycle(
       }
       return options.lifecycle.createDedicated(parentDirectory, value, attempt ? {
         creationId: attempt.creationId,
-        ...(attempt.recoveryDirectory ? { recoveryDirectory: attempt.recoveryDirectory } : {})
+        ...(attempt.recoveryDirectory ? { recoveryDirectory: attempt.recoveryDirectory } : {}),
+        ...(attempt.onTargetChosen ? { onTargetChosen: attempt.onTargetChosen } : {})
       } : undefined);
     })
   );

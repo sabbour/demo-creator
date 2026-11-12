@@ -111,8 +111,12 @@ type RendererMockNode = {
   id: string;
   tag: string;
   className: string;
+  name: string;
   title: string;
   disabled: boolean;
+  hidden: boolean;
+  draggable: boolean;
+  value: string;
   tabIndex: number;
   focused: boolean;
   attributes: Record<string, string>;
@@ -123,8 +127,10 @@ type RendererMockNode = {
   action?: () => void;
   classList: {
     add(...names: string[]): void;
+    remove(...names: string[]): void;
     toggle(name: string, force?: boolean): void;
   };
+  addEventListener(type: string, listener: (...args: unknown[]) => void): void;
   setAttribute(name: string, value: string): void;
   append(...items: RendererMockNode[]): void;
   prepend(...items: RendererMockNode[]): void;
@@ -137,14 +143,19 @@ function rendererMockNode(tag: string): RendererMockNode {
     id: "",
     tag,
     className: "",
+    name: "",
     title: "",
     disabled: false,
+    hidden: false,
+    draggable: false,
+    value: "",
     tabIndex: -1,
     focused: false,
     attributes: {},
     dataset: {},
     children: [],
-    classList: { add: () => {}, toggle: () => {} },
+    classList: { add: () => {}, remove: () => {}, toggle: () => {} },
+    addEventListener() {},
     setAttribute(name, value) { this.attributes[name] = value; },
     append(...items) { this.children.push(...items); },
     prepend(...items) { this.children.unshift(...items); },
@@ -1260,26 +1271,33 @@ test("Editor preview keeps saved cues and actions and places proposal additions 
   assert.deepEqual(Array.from(cueNodes, (node) =>
     node.dataset.proposedCueId
       ? `proposal:${node.dataset.proposedCueId}`
-      : node.tag === "cue-insertion"
-        ? `insert:${node.dataset.savedPosition}`
-        : node.tag === "saved-cue"
-          ? `saved:${node.dataset.cueId}`
-          : node.tag
+      : node.tag === "saved-cue"
+        ? `saved:${node.dataset.cueId}`
+        : node.tag
   ), [
-    "insert:0",
     "saved:cue-a",
     "proposal:cue-new",
-    "insert:1",
     "saved:cue-b",
   ]);
 
   loadFunction(source, "getAddedActionChangesBySavedPosition", context);
   loadFunction(source, "renderEditorAddedActions", context);
+  loadFunction(source, "renderCueInsertMenu", context);
   const renderCue = loadFunction(source, "renderCue", context);
+  Object.assign(context, {
+    collapsedCueIds: new Set<string>(),
+    cueDragDataType: "application/x-demo-creator-cue",
+    activeCueDrag: null,
+    clearCueDrag: () => {},
+    moveCue: () => {},
+    insertCueAt: () => {},
+    insertActionAt: () => {},
+    changed: () => {},
+    newId: () => "new-id"
+  });
   const cueCard = renderCue(edition, edition.story.cues[0]!, 0) as RendererMockNode;
-  const actionRows = cueCard.children.filter((node) =>
-    node.dataset.actionId || node.dataset.proposedActionId
-  );
+  const actionRows = [cueCard, ...cueCard.children.flatMap((node) => [node, ...node.children])]
+    .filter((node) => node.dataset.actionId || node.dataset.proposedActionId);
   assert.deepEqual(actionRows.map((node) => node.dataset.actionId ?? node.dataset.proposedActionId), [
     "action-a",
     "action-new",
@@ -2041,6 +2059,190 @@ test("stream events stop at terminal state and cannot cross request generations"
   assert.equal(failedStream.incomplete, true);
   assert.match(source, /chatStream !== stream \|\| generation !== chatRequestGeneration/);
   assert.match(source, /event\.sequence <= stream\.sequence/);
+});
+
+test("saved setup resumes into the name field and Back restores focus", async () => {
+  const source = await readSource("index.ts");
+  let createCount = 0;
+  let continueCalls = 0;
+  let retireCalls = 0;
+  let failNextRetire = true;
+  const retiredIntents: string[] = [];
+  const nodes: RendererMockNode[] = [];
+  const buttons: RendererMockNode[] = [];
+  const restoredState = {
+    schemaVersion: 1 as const,
+    messages: [{
+      id: "proposal-message",
+      role: "assistant" as const,
+      text: "Saved proposal.",
+      createdAt: new Date().toISOString(),
+      outcome: "sent" as const
+    }],
+    draft: "Keep this draft.",
+    projectName: "Saved project",
+    projectDescription: "Saved description.",
+    proposalMessageId: "proposal-message"
+  };
+  const chatHistory = rendererMockNode("div") as RendererMockNode & {
+    scrollTop: number;
+    scrollHeight: number;
+    clientHeight: number;
+    replaceChildren(...items: RendererMockNode[]): void;
+    querySelector(selector: string): RendererMockNode | null;
+  };
+  chatHistory.scrollTop = 0;
+  chatHistory.scrollHeight = 0;
+  chatHistory.clientHeight = 0;
+  chatHistory.replaceChildren = (...items) => {
+    chatHistory.children = [];
+    chatHistory.append(...items);
+  };
+  chatHistory.querySelector = (selector) => {
+    const matches = selector.includes("projectName")
+      ? nodes.filter((node) => node.tag === "input" && node.name === "projectName")
+      : selector.includes("welcome-continue")
+        ? buttons.filter((node) => node.dataset.welcomeContinue === "true")
+        : buttons.filter((node) => node.dataset.welcomeReview === "true");
+    return matches[matches.length - 1] ?? null;
+  };
+  const context: TestContext = {
+    welcomeChatState: restoredState,
+    welcomeChatContextId: "",
+    welcomeChatLoading: true,
+    welcomeProposal: null,
+    welcomeSetupContinuationInFlight: false,
+    welcomeSetupReviewExitInFlight: false,
+    welcomeRequestDetails: null,
+    welcomeMetadataNeedsRetry: false,
+    welcomeRequestActive: false,
+    welcomeStopping: false,
+    chatHistory,
+    chatMessageInput: rendererMockNode("textarea"),
+    retryChatStateButton: rendererMockNode("button"),
+    composerValueBeforeInput: "",
+    setNotice() {},
+    render() {},
+    isWorkspaceBusy: () => false,
+    scheduleWelcomeChatSave() {},
+    run: (action: () => unknown) => action(),
+    discardWelcomeProposal() {},
+    formatChatTime: () => "",
+    renderChatMarkdown: (text: string) => {
+      const node = rendererMockNode("p");
+      node.text = text;
+      nodes.push(node);
+      return node;
+    },
+    emptyState: () => rendererMockNode("div"),
+    fluentChatProgress: () => rendererMockNode("div"),
+    textElement: (tag: string, text: string) => {
+      const node = rendererMockNode(tag);
+      node.text = text;
+      nodes.push(node);
+      return node;
+    },
+    button: (label: string, action: () => unknown, options: { disabled?: boolean } = {}) => {
+      const node = rendererMockNode("button");
+      node.text = label;
+      node.disabled = Boolean(options.disabled);
+      node.action = action;
+      buttons.push(node);
+      return node;
+    },
+    document: {
+      createElement: (tag: string) => {
+        const node = rendererMockNode(tag);
+        nodes.push(node);
+        return node;
+      }
+    },
+    window: {
+      demoCreator: {
+        loadWelcomeChat: async () => ({ state: restoredState, contextId: "welcome-context", notice: "" }),
+        continueWelcomeProjectSetup: async () => ({
+          creationIntentId: `intent-${++continueCalls}`,
+          messageId: "proposal-message"
+        }),
+        retireWelcomeProposal: async (_contextId: string, intentId: string) => {
+          retireCalls += 1;
+          if (failNextRetire) {
+            failNextRetire = false;
+            throw new Error("Retirement failed.");
+          }
+          retiredIntents.push(intentId);
+        },
+        createWelcomeProject: async () => { createCount++; return null; }
+      }
+    }
+  };
+  const renderWelcomeProposalCard = loadFunction(source, "renderWelcomeProposalCard", context);
+  loadFunction(source, "renderWelcomeSetupContinuation", context);
+  loadFunction(source, "renderWelcomeCreationAttemptCard", context);
+  const continueSetup = loadFunction(source, "continueWelcomeProjectSetup", context);
+  loadFunction(source, "leaveWelcomeProjectSetup", context);
+  const renderWelcomeChatHistory = loadFunction(source, "renderWelcomeChatHistory", context);
+  const focusWelcomeProjectName = loadFunction(source, "focusWelcomeProjectName", context);
+  context.renderChatHistory = () => {
+    chatHistory.replaceChildren();
+    renderWelcomeChatHistory(0, false);
+  };
+  const loadState = loadFunction(source, "loadWelcomeChatState", context);
+  await loadState();
+  assert.equal(context.welcomeProposal, null, "Loading saved details must not restore an active proposal.");
+  assert.equal(createCount, 0, "Loading saved details must not create a project.");
+  renderWelcomeChatHistory(0, false);
+  assert.ok(buttons.some((node) => node.text === "Continue project setup"));
+
+  await continueSetup();
+  assert.equal(createCount, 0, "Continue opens review and does not create.");
+  assert.equal(chatHistory.querySelector('input[name="projectName"]')?.focused, true);
+
+  const back = buttons.find((node) => node.text === "Back");
+  assert.ok(back?.action);
+  const backAction = back.action as () => Promise<void>;
+  await assert.rejects(backAction(), /Retirement failed/);
+  assert.equal((context.welcomeProposal as { creationIntentId: string } | null)?.creationIntentId, "intent-1");
+  assert.equal(restoredState.projectName, "Saved project");
+  assert.equal(restoredState.projectDescription, "Saved description.");
+  assert.equal(restoredState.draft, "Keep this draft.");
+
+  const firstExit = backAction();
+  const duplicateExit = backAction();
+  await Promise.all([firstExit, duplicateExit]);
+  assert.equal(retireCalls, 2, "Repeated Back activation must share one retirement.");
+  assert.deepEqual(retiredIntents, ["intent-1"]);
+  assert.equal(chatHistory.querySelector("[data-welcome-continue]")?.focused, true);
+
+  const continueOnce = continueSetup();
+  const repeatedContinue = continueSetup();
+  await Promise.all([continueOnce, repeatedContinue]);
+  assert.equal(continueCalls, 2, "Repeated Continue activation must create one review intent.");
+  assert.equal((context.welcomeProposal as { creationIntentId: string } | null)?.creationIntentId, "intent-2");
+  const secondBack = [...buttons].reverse().find((node) => node.text === "Back");
+  assert.ok(secondBack?.action);
+  const secondBackAction = secondBack.action as () => Promise<void>;
+  await Promise.all([secondBackAction(), secondBackAction()]);
+  assert.deepEqual(retiredIntents, ["intent-1", "intent-2"]);
+  assert.equal(chatHistory.querySelector("[data-welcome-continue]")?.focused, true);
+
+  const freshProposal = {
+    creationIntentId: "intent-3",
+    messageId: "proposal-message",
+    reviewing: false
+  };
+  context.welcomeProposal = freshProposal;
+  renderWelcomeChatHistory(0, false);
+  const review = [...buttons].reverse().find((node) => node.text === "Review project");
+  assert.ok(review?.action);
+  review.action();
+  assert.equal(chatHistory.querySelector('input[name="projectName"]')?.focused, true);
+  const reviewBack = [...buttons].reverse().find((node) => node.text === "Back");
+  assert.ok(reviewBack?.action);
+  reviewBack.action();
+  assert.equal(chatHistory.querySelector("[data-welcome-review]")?.focused, true);
+  assert.equal(typeof renderWelcomeProposalCard, "function");
+  assert.equal(typeof focusWelcomeProjectName, "function");
 });
 
 test("text buttons keep the 32px minimum and diff actions use the text-button class", async () => {
