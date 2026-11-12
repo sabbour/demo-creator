@@ -3313,6 +3313,47 @@ test("unresolved allocated project profile is not reported as cleaned or deleted
   await controller.dispose();
 });
 
+test("reference-free project browser opens when the project path has capital letters", {
+  skip: process.platform !== "win32"
+}, async (t) => {
+  await mkdir(tempRoot, { recursive: true });
+  const root = await mkdtemp(path.join(tempRoot, "owned-project-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const window = createWindow(804);
+  const projectFilePath = path.join(root, "My Project", "demo.yaml");
+  const context = {
+    filePath: projectFilePath, version: "b".repeat(64), project: { id: "project" }
+  } as OpenProjectContext;
+  const resolver = new ProjectReferenceOwnerResolverV3({
+    getOpenProjectContext: () => context, assertCurrentVersion: async () => {}
+  }, async () => ({
+    projectFilePath, projectDirectory: path.dirname(projectFilePath),
+    device: 1, inode: 2, directoryDevice: 1, directoryInode: 3
+  }));
+  resolver.associate(window, context);
+  const controller = new ReferenceBrowserController({
+    tempDirectory: root, fixtures: new Map(), getContext: () => null,
+    projectOwnerResolver: resolver, getScaleFactor: () => 1,
+    createProfile: async (directory, prefix) => mkdtemp(path.join(directory, prefix)),
+    removeProfile: async (profile) => rm(profile, { recursive: true, force: true }),
+    loadNativeAddon: () => ({
+      runtimeVersion: () => "fixture",
+      WebView2Host: class extends FakeHost {}
+    })
+  });
+  t.after(() => controller.dispose());
+  const owner = await controller.projectOwner(window);
+  const opened = await controller.openOwned(window, {
+    kind: "project",
+    expectedOwnerVersion: owner.projectVersion,
+    expectedOwnerGeneration: owner.ownerGeneration
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The project browser did not open.");
+  assert.equal(opened.pageMode, "unreferenced");
+  assert.deepEqual(await controller.close(window, opened.browserId), { kind: "closed" });
+});
+
 test("failed profile removal can be retried after confirmed exit", async () => {
   let attempts = 0;
   const result = makeController({

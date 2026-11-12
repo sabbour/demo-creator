@@ -3834,19 +3834,21 @@ function canonicalOwner(
 function ownerFromBinding(
   binding: ProjectBrowserOwnerBindingV3 | PackBrowserOwnerBinding
 ): CanonicalOwner {
-  return binding.kind === "project"
-    ? {
-        kind: "project",
-        projectFilePath: binding.projectFilePath,
-        projectVersion: binding.projectVersion,
-        requestId: binding.ownerRequestId
-      }
-    : {
-        kind: "pack-workspace",
-        workspaceId: binding.workspaceId,
-        revision: binding.revision,
-        requestId: binding.ownerRequestId
-      };
+  if (binding.kind === "project") {
+    const owner = canonicalOwner({
+      projectFilePath: binding.projectFilePath,
+      projectVersion: binding.projectVersion,
+      requestId: binding.ownerRequestId
+    });
+    if (!owner) throw new Error("The project browser owner is unavailable.");
+    return owner;
+  }
+  return {
+    kind: "pack-workspace",
+    workspaceId: binding.workspaceId,
+    revision: binding.revision,
+    requestId: binding.ownerRequestId
+  };
 }
 
 function sameOwner(left: CanonicalOwner, right: CanonicalOwner | null): boolean {
