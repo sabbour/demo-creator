@@ -29,31 +29,30 @@ const setupStatus: VoiceSetupStatus = Object.freeze({
     inspectedRuntimeBytes: 3_472_384
   },
   verificationNotice:
-    "Static inspection matched the pinned archive and model hashes. It did not approve a production manifest, redistribution, download, or execution. Files present on disk would not mean voice input is ready.",
+    "Voice download and execution are disabled. The production manifest and redistribution terms need approval.",
   policy: {
     language: "Detect the spoken language and transcribe in that language. Do not translate.",
     automaticSend: false as const,
     inferenceThreads: voiceLimits.inferenceThreads,
     committedMemoryBytes: voiceLimits.committedMemoryBytes,
     maxModelBytes: voiceLimits.maxModelBytes,
-    destination: "App-owned user-data directory; the exact destination is not yet approved.",
+    destination: "Voice files use the app's user-data folder. The exact folder is not approved.",
     diskDisclosure:
-      "Known download sizes: runtime archive 8,928,640 bytes and model 147,951,465 bytes. The inspected five-file runtime subset is 3,472,384 bytes. Additional staging and installed disk requirements are not verified."
+      "Runtime archive: 8,928,640 bytes. Model: 147,951,465 bytes. The five runtime files total 3,472,384 bytes. Total staging and installed disk space is unknown."
   },
   licenseNotes: [
     "The pinned whisper.cpp source and model declare MIT. The release archive contains no license or notice files.",
-    "The source includes miniaudio 0.11.24 (MIT-0 or public domain) and stb_vorbis 1.22 (MIT or public domain); common-whisper includes both even for WAV input.",
-    "The provenance of the FP16-derived ggml-impl.h content is unresolved. A separate official snapshot has an MIT notice, but its identity as the original source is not proven.",
-    "The optional llamafile component is default-off in source and is not confirmed as part of the inspected binary subset.",
-    "The runtime uses Microsoft VCOMP140 OpenMP, not LLVM OpenMP. Its package version, compatibility, system availability, and redistribution terms are not verified.",
-    "No complete license-notice or redistribution review has been approved."
+    "The source includes miniaudio 0.11.24 (MIT-0 or public domain) and stb_vorbis 1.22 (MIT or public domain). common-whisper includes both, including for WAV input.",
+    "The origin of the FP16-derived ggml-impl.h content is unknown. A separate official snapshot has an MIT notice, but its link to this file is unknown.",
+    "The optional llamafile component is off by default in source. Its presence in this binary is unknown.",
+    "The runtime uses Microsoft VCOMP140 OpenMP, not LLVM OpenMP. Its package version, compatibility, system availability, and redistribution terms are unknown."
   ],
   openGates: [
     "Complete and approve third-party license notices, provenance, and redistribution terms.",
-    "Verify Windows runtime dependencies, compatibility, availability, and CPU backend selection.",
+    "Check Windows runtime dependencies, compatibility, availability, and CPU backend selection.",
     "Approve the complete extraction and file-hash manifest.",
-    "Verify a suspended-child Job Object supervisor that enforces the two-thread and 2 GiB committed-memory limits.",
-    "Verify packaged offline execution and device behavior."
+    "Check that the suspended-child Job Object supervisor enforces the two-thread and 2 GiB committed-memory limits.",
+    "Check offline execution and device behavior in the packaged app."
   ]
 });
 

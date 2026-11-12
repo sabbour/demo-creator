@@ -8,7 +8,7 @@ const execFileAsync = promisify(execFile);
 const maximumBytes = 1_048_576;
 export const diagnosticLoggingNotices = {
   failed: "Local diagnostic logging failed.",
-  pending: "Local diagnostic logging is still pending and may fail."
+  pending: "Local diagnostic logging is pending."
 } as const;
 
 export function reportDiagnosticLoggingFailure(dialog: {

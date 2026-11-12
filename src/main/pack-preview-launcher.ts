@@ -179,7 +179,7 @@ export class ElectronPackPreviewProcessLauncherV1 implements PackPreviewOrdinary
   async ensureReady(): Promise<void> {
     if (this.orphanCleanup) {
       if (!await this.orphanCleanup()) {
-        throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "A previous Pack preview process tree has not confirmed termination.");
+        throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "The previous Pack preview may still be running.");
       }
       this.orphanCleanup = undefined;
     }

@@ -687,6 +687,6 @@ test("main blocks replacement previews when process-tree cleanup is unconfirmed"
     clearInterval: () => undefined,
   });
   const handle = await host.open(input);
-  await assert.rejects(handle.close(), /termination/i);
+  await assert.rejects(handle.close(), /may still be running/i);
   await assert.rejects(host.open(input), /current Pack preview/i);
 });

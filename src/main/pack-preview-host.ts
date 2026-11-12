@@ -132,7 +132,7 @@ export class PackPreviewHost {
       throw new PackPreviewIsolationError("Close the current Pack preview before opening another.");
     }
     if (this.cleanupBlocked && (!this.blockedLease || !await this.terminateUnclaimed(this.blockedLease))) {
-      throw new PackPreviewIsolationError("The previous Pack preview process tree has not confirmed termination.", "cleanup-unconfirmed");
+      throw new PackPreviewIsolationError("The previous Pack preview may still be running.", "cleanup-unconfirmed");
     }
     const input = this.copyAndValidateInput(inputValue);
     const binding = input.binding;
@@ -667,7 +667,7 @@ export class PackPreviewHost {
       if (!confirmed) {
         this.cleanupBlocked = true;
         this.blockedLease = active.lease;
-        throw new PackPreviewIsolationError("The Pack preview process tree did not confirm termination.", "cleanup-unconfirmed");
+        throw new PackPreviewIsolationError("The Pack preview may still be running.", "cleanup-unconfirmed");
       }
       active.terminationConfirmed = true;
       this.cleanupBlocked = false;

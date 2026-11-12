@@ -18,7 +18,7 @@ export function registerAppSettingsIpc(
     requireTrustedWindow(event);
     if (args.length !== 2) throw new Error("Chat model settings need a model and reasoning effort.");
     const preference = chatModelPreferenceSchema.parse({ modelId: args[0], reasoningEffort: args[1] });
-    if (!isModelAvailable(preference.modelId)) throw new Error("Choose a model that is currently available.");
+    if (!isModelAvailable(preference.modelId)) throw new Error("Choose an available model.");
     if (preference.reasoningEffort && !isEffortAvailable(preference.modelId, preference.reasoningEffort)) {
       throw new Error("Choose a reasoning effort that is available for this model.");
     }

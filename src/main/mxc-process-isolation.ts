@@ -286,7 +286,7 @@ export class MxcProcessIsolation implements MxcProcessIsolationPortV1 {
       if (this.orphan && !await this.terminateRecord(this.orphan)) {
         throw new MxcProcessIsolationError(
           "cleanup-unconfirmed",
-          "A previous MXC process or scratch directory has not confirmed cleanup."
+          "A previous MXC process may still be running."
         );
       }
       if (this.orphanScratch) {

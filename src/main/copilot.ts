@@ -338,7 +338,7 @@ export class CopilotService {
   private readinessSnapshot: CopilotStatus = {
     state: "unchecked",
     ready: false,
-    message: "Copilot has not been checked.",
+    message: "Copilot status: Not checked.",
     models: []
   };
   private readinessPromise: Promise<CopilotStatus> | undefined;
@@ -355,7 +355,7 @@ export class CopilotService {
   private deferredFreshReadinessCheck = false;
   private usageSnapshot: CopilotUsageSnapshot = {
     state: "unknown",
-    message: "Copilot usage has not been checked.",
+    message: "Copilot usage: Not checked.",
     buckets: [],
     generation: 0,
     accountEpoch: 0,
@@ -1214,7 +1214,7 @@ export class CopilotService {
     if (!attachments.length) return;
     const documents = attachments.filter((item) => item.mimeType === docxMimeType);
     if (documents.length && (!supportsNativeDocx(modelId) || !this.isModelAvailable(modelId))) {
-      throw new Error("DOCX content-aware Send is blocked for this model. Native DOCX input is verified only for gpt-6.1-sol. The import is preserved.");
+      throw new Error("Native DOCX input needs an available gpt-6.1-sol model. The imported file stays in your project.");
     }
     this.assertImageAttachmentsWithChoice(modelId, attachments, this.modelChoices.get(modelId), this.isModelAvailable(modelId));
   }
@@ -1228,7 +1228,7 @@ export class CopilotService {
     const images = attachments.filter((item) => item.mimeType !== docxMimeType);
     if (!images.length) return;
     if (!modelAvailable) {
-      throw new Error("Check Copilot and select a currently available model before sending this image.");
+      throw new Error("Check Copilot and choose an available model before sending this image.");
     }
     const vision = choice?.vision;
     if (!vision || vision.support === "unknown") {
@@ -1408,7 +1408,7 @@ export class CopilotService {
     if (!this.client ||
         (!skipReviewedImagePreflight &&
           (this.readinessPromise || !this.readyModels.has(modelId)))) {
-      throw new Error("Check Copilot and select a currently available model before you request a draft.");
+      throw new Error("Check Copilot and choose an available model before requesting a draft.");
     }
     if (signal?.aborted) throw new Error("The Copilot request was stopped.");
     if (this.requestInFlight) throw new Error("Wait for the current Copilot request to finish.");

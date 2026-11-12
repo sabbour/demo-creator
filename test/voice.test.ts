@@ -991,7 +991,7 @@ test("voice setup shows its status and disclosed setup details without enabling 
   assert.equal(status.policy.inferenceThreads, 2);
   assert.equal(status.policy.committedMemoryBytes, 2 * 1024 * 1024 * 1024);
   assert.equal(status.policy.automaticSend, false);
-  assert.match(status.policy.destination, /App-owned user-data/);
+  assert.match(status.policy.destination, /app's user-data folder/);
   assert.equal(status.openGates.length, 5);
 
   const field = () => ({ textContent: "" }) as HTMLElement;
@@ -1018,7 +1018,7 @@ test("voice setup shows its status and disclosed setup details without enabling 
     assert.match(elements.model.textContent!, new RegExp(status.candidate.model.sha256));
     assert.equal(elements.verification.textContent, status.verificationNotice);
     assert.match(elements.policy.textContent!, /Automatic Send is off/);
-    assert.match(elements.destination.textContent!, /not yet approved/);
+    assert.match(elements.destination.textContent!, /not approved/);
     assert.equal(elements.disk.textContent, status.policy.diskDisclosure);
     assert.deepEqual(licenseNotes.children.map((item) => item.textContent), status.licenseNotes);
     assert.deepEqual(openGates.children.map((item) => item.textContent), status.openGates);

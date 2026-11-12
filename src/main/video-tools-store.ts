@@ -581,7 +581,7 @@ export class VideoToolsStore {
         }
       }
       if (keys.length !== 0) {
-        return this.currentStatus("failed", { reason: "Automatic detection needs an empty request unless you choose a candidate." });
+        return this.currentStatus("failed", { reason: "Clear the request or choose a candidate to run automatic detection." });
       }
       this.invalidateCandidates();
 

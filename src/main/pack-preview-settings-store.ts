@@ -23,7 +23,7 @@ export class PackPreviewSettingsStore {
       ? { state: "unsupported", reason: "MXC processcontainer preview is supported only on Windows." }
       : !supportsMxcWindowsStdio(nodeVersion)
         ? { state: "unsupported", reason: "The app's embedded Node.js runtime does not meet the MXC Windows stdio requirement." }
-        : { state: "checking", reason: "MXC runtime capability has not been checked by a native probe." };
+        : { state: "checking", reason: "MXC runtime capability is unknown." };
   }
 
   setOnChange(callback: () => Promise<void>): void {

@@ -540,7 +540,7 @@ test("no-change single and batch replies keep the exact response and clear the s
   assert.equal(renderedButtons.find((button) => button.text === "Apply changes")?.disabled, true);
   assert.equal(renderedButtons.some((button) => button.text === "Discard batch"), true);
   assert.equal(liveCard.children.some((child) =>
-    (child as { text?: string }).text === "The batch does not change any stories."
+    (child as { text?: string }).text === "No story changes."
   ), true);
 
   const single = makeChatRequestContext(async () => ({

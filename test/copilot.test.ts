@@ -1460,7 +1460,7 @@ test("model discovery excludes Auto/router entries and blocks them before SDK re
     for (const id of ["auto", "Auto", " AUTO ", "router", "router-entry"]) {
       assert.equal(service.isModelAvailable(id), false);
       assert.equal(service.getModelChoice(id), undefined);
-      await assert.rejects(() => service.generate("Description.", id), /choose another model|currently available model/i);
+      await assert.rejects(() => service.generate("Description.", id), /choose another model|choose an available model/i);
     }
     assert.equal(fake.createdSessions, 0);
     await service.generate("Description.", status.models[0]!.id);
@@ -1468,7 +1468,7 @@ test("model discovery excludes Auto/router entries and blocks them before SDK re
 
     await assert.rejects(
       () => service.generate("Description.", "disabled-model"),
-      /currently available model/i
+      /choose an available model/i
     );
     assert.equal(fake.createdSessions, 1);
   } finally {
@@ -2273,7 +2273,7 @@ test("deadline reports a pending diagnostic and a later write failure is safely 
     await started.promise;
     await finished.promise;
     assert.equal((requestError as Error).message,
-      "Copilot took too long to respond. Try again. Local diagnostic logging is still pending and may fail.");
+      "Copilot took too long to respond. Try again. Local diagnostic logging is pending.");
     const result = pack.currentSnapshot();
     assert.equal(result.progress.at(-1)?.message,
       "The Pack source request did not complete.");

@@ -406,7 +406,7 @@ test("automatic IPC rejects untrusted, extra, malformed, and stale choices befor
     assert.throws(() => automatic({}, {}), /Untrusted/);
     assert.throws(() => automatic(trusted, {}, {}), /one request payload/);
     assert.throws(() => automatic(trusted, { path: "C:\\tools\\ffmpeg.exe" }), /does not accept a path/);
-    assert.throws(() => automatic(trusted, { replace: false }), /empty request/);
+    assert.throws(() => automatic(trusted, { replace: false }), /Clear the request or choose a candidate/);
     const stale = await automatic(trusted, { candidateId: "stale", generation: 99 }) as {
       state: string; reason: string;
     };

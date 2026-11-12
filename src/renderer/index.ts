@@ -238,7 +238,7 @@ root.innerHTML = `
                   aria-label="Copilot status: Not checked. Open Settings to check."
                   aria-haspopup="dialog"
                   aria-controls="settings-dialog"
-                  title="Copilot status has not been checked. Select to open Settings."
+                  title="Copilot status: Not checked. Select to open Settings."
                 ></button>
               </div>
             </header>
@@ -384,7 +384,7 @@ root.innerHTML = `
               <div class="settings-connection-copy">
                 <h3 id="settings-copilot-title">GitHub Copilot</h3>
                 <p>This check does not send project data.</p>
-                <p id="copilot-status" class="settings-status" role="status" aria-live="polite" aria-busy="false">Copilot has not been checked.</p>
+                <p id="copilot-status" class="settings-status" role="status" aria-live="polite" aria-busy="false">Copilot status: Not checked.</p>
                 <p id="copilot-account" class="settings-account" hidden></p>
               </div>
               <button id="check-copilot-button" class="button button-quiet" type="button" hidden>Retry</button>
@@ -571,7 +571,7 @@ mustGet<HTMLElement>("#settings-pack-preview-control").append(packPreviewSetting
 const sandboxStatus = mustGet<HTMLElement>("#sandbox-status");
 const sandboxLabels: Record<SandboxStatus, string> = {
   idle: "No sandbox active", launching: "Sandbox starting", active: "Sandbox active",
-  cleaning: "Sandbox stopping", "cleanup-unconfirmed": "Sandbox cleanup not confirmed"
+  cleaning: "Sandbox stopping", "cleanup-unconfirmed": "Sandbox cleanup needs confirmation"
 };
 let sandboxStatusReceived = false;
 window.demoCreator.onSandboxStatus((status) => {
@@ -887,13 +887,13 @@ let autosaveQueue: Promise<void> = Promise.resolve();
 let autosaveQueued = 0;
 let lastQueuedFingerprint = "";
 let copilotReady = false;
-let copilotStatusMessage = "Copilot has not been checked.";
+let copilotStatusMessage = "Copilot status: Not checked.";
 let copilotStatusIsError = false;
 let checkingCopilot = false;
 let copilotAccountIdentity: CopilotStatus["account"] | undefined;
 let copilotUsage: CopilotUsageSnapshot = {
   state: "unknown",
-  message: "Copilot usage has not been checked.",
+  message: "Copilot usage: Not checked.",
   buckets: [],
   generation: 0,
   accountEpoch: 0,
@@ -1394,7 +1394,7 @@ async function copyActiveScriptForReview(edition: Edition): Promise<void> {
     reviewCopyStatus = {
       projectId,
       editionId: edition.id,
-      message: editsMayBeUnsaved ? `${message} Includes edits that may not be saved.` : message
+      message: editsMayBeUnsaved ? `${message} Some project edits are not saved.` : message
     };
   } catch {
     reviewCopyStatus = {
@@ -2728,7 +2728,7 @@ function voiceControllerStatusText(): string {
   switch (state.error) {
     case "permission-denied": return "Microphone permission was denied. Allow access in Windows settings, then try again.";
     case "device-lost": return "The microphone is not available. Check the device, then try again.";
-    case "cleanup-failed": return "Voice cleanup was not confirmed. Voice input is blocked until cleanup succeeds.";
+    case "cleanup-failed": return "Voice cleanup needs confirmation. Voice input is blocked until cleanup succeeds.";
     case "not-ready": return "Local voice input is not ready. Check its setup in Settings.";
     case "invalid-audio": return "The audio was not valid. Try again.";
     case "audio-limit": return "The recording reached its audio limit.";
@@ -3229,7 +3229,7 @@ function getChatSelection(): {
     if (representation.type === "resource" &&
         (matches[0]!.kind === "walkthroughVideo" ||
           (matches[0]!.uri.toLowerCase().endsWith(".docx") && !supportsNativeDocx(selectedModelId)))) {
-      return { editionIds, referenceContexts: [], error: "Content-aware Send is blocked: video input is unsupported; native DOCX input is verified only for gpt-6.1-sol. Remove the unsupported content selection to continue. The import is preserved." };
+      return { editionIds, referenceContexts: [], error: "Content-aware Send cannot use this selection. Remove the selection to continue. Native DOCX input needs an available gpt-6.1-sol model. The imported file stays in your project." };
     }
     referenceContexts.push({ referenceId, representation });
   }
@@ -4189,7 +4189,7 @@ function renderChatLiveCard(): void {
       ));
     }
     if (!changedEditions.length) {
-      chatLiveCard.append(textElement("p", "The batch does not change any stories.", "empty-inline"));
+      chatLiveCard.append(textElement("p", "No story changes.", "empty-inline"));
     }
     for (const edition of candidate.editions) {
       const item = document.createElement("section");
@@ -4968,7 +4968,7 @@ function renderEditionChatDiff(edition: Edition): HTMLElement {
     return section;
   }
   if (changes.length === 0) {
-    section.append(textElement("p", "The proposal does not change the story.", "empty-inline"));
+    section.append(textElement("p", "No story changes.", "empty-inline"));
     return section;
   }
   const cursorOwner = currentCandidate
@@ -7672,7 +7672,7 @@ function renderSidebar(): void {
   referenceToggle.id = "toggle-references-tree";
   bindTreeGroup(referenceToggle, referenceList, `${currentProject.id}:references`, currentProject.references.length <= 5);
   const referenceNav = navButton("References", { kind: "references" }, "references");
-  explainTreeLabel(referenceNav, "References", "Files and links that give Copilot context. Copilot does not change the original files or links.");
+  explainTreeLabel(referenceNav, "References", "Files and links that give Copilot context. Your originals stay unchanged.");
   referenceRow.append(referenceNav, referenceToggle, addReference);
   projectChildren.append(referenceRow);
   for (const reference of currentProject.references) {
@@ -7778,7 +7778,7 @@ async function addPackToDemo(
     ? savedProject.editions.find(item => item.id === editionId)?.story.cues.find(item => item.id === cueId)
     : undefined;
   if (JSON.stringify(savedCue?.componentRef) !== JSON.stringify(componentRef)) {
-    throw new Error("The Pack reference was not confirmed in the saved Demo.");
+    throw new Error("The saved Demo does not match the selected Pack reference.");
   }
 }
 
@@ -8772,7 +8772,7 @@ function createM1dPageSnapshotPanel(): HTMLElement {
   snapshot.classList.add("reference-page-snapshot");
   snapshot.append(textElement(
     "p",
-    `Captured at ${evidence.capturedAt}. This fixed snapshot may not show the current page.`
+    `Captured at ${evidence.capturedAt}. This snapshot shows the page at that time.`
   ));
   snapshot.append(textElement(
     "p",
@@ -10413,7 +10413,7 @@ function renderEdition(edition: Edition): void {
 
   const storySection = makeSection(
     "Story plan",
-    "Cues and planned actions are authoring notes. They do not run the demo."
+    "Cues are planning notes, not demo actions."
   );
   storySection.classList.add("edition-story-section");
   const cueList = document.createElement("div");
@@ -11260,7 +11260,7 @@ async function ensureChatModelPreferenceLoaded(): Promise<boolean> {
 async function updateCopilotStatus(explicitRetry: boolean, preferenceLoaded: boolean): Promise<void> {
   const requestActive = chatRequestActive || generating || resourceEnriching;
   const showSpinner = !requestActive &&
-    (explicitRetry || checkingCopilot || copilotStatusMessage === "Copilot has not been checked.");
+    (explicitRetry || checkingCopilot || copilotStatusMessage === "Copilot status: Not checked.");
   if (showSpinner) {
     checkingCopilot = true;
     copilotReady = false;
@@ -11651,7 +11651,7 @@ chatMicrophone.addEventListener("click", (event) => {
       await starting;
     } catch (error) {
       renderVoiceSetupLoadError(voiceSettingsElements);
-      setNotice(error instanceof Error ? error.message : "Local voice setup could not be checked.", true);
+      setNotice(error instanceof Error ? error.message : "Could not check local voice setup.", true);
     } finally {
       voiceSetupAttemptPending = false;
       renderChatPanel();
@@ -11668,7 +11668,7 @@ chatVoiceCancelButton.addEventListener("click", () => {
     renderChatPanel();
     if (cleanupRetry) {
       const cleaned = await cancellation;
-      if (!cleaned) setNotice("Voice cleanup is still not confirmed. Voice input remains blocked.", true);
+      if (!cleaned) setNotice("Voice cleanup needs confirmation. Voice input remains blocked.", true);
     } else {
       await cancellation;
     }

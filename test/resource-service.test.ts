@@ -288,7 +288,7 @@ test("text content selection reaches chat while DOCX on unverified models cannot
     await f.copilot.stop();
     assert.equal((await f.copilot.retryCheck()).ready, true);
     await assert.rejects(chat.prepareBatchRequest("Use Word content", [project.editions[0]!.id], "unverified-model", saved.version,
-      undefined, [{ referenceId: batch.references[1]!.id, representation: { type: "resource" } }]), /DOCX content-aware Send is blocked/);
+      undefined, [{ referenceId: batch.references[1]!.id, representation: { type: "resource" } }]), /available gpt-6.1-sol model/);
     assert.equal(f.calls.length, 0);
     assert.deepEqual((await f.store.reload()).project.editions, project.editions);
   } finally { await f.copilot.stop(); await f.directory.cleanup(); }
@@ -331,7 +331,7 @@ test("native DOCX chat sends exact opaque blobs only on the verified available m
       /retained document bytes changed/);
     assert.deepEqual(f.store.getOpenProjectContext().project.editions, project.editions);
     await f.copilot.stop();
-    assert.throws(() => f.copilot.assertImageAttachments(visionModel.id, f.calls[0]!.blobs), /DOCX content-aware Send is blocked/);
+    assert.throws(() => f.copilot.assertImageAttachments(visionModel.id, f.calls[0]!.blobs), /available gpt-6.1-sol model/);
   } finally { await f.copilot.stop(); await f.directory.cleanup(); }
 });
 
@@ -521,7 +521,7 @@ test("reported image limits and missing byte transport block without sending or 
     assert.deepEqual(missing.fields, []);
     assert.match(missing.notice, /no verified attachment route/);
     assert.equal(f.calls.length, 0);
-    assert.throws(() => f.copilot.assertImageAttachments("unverified-model", [blob]), /currently available model/);
+    assert.throws(() => f.copilot.assertImageAttachments("unverified-model", [blob]), /choose an available model/);
     assert.equal(f.calls.length, 0);
   } finally { await f.copilot.stop(); await f.directory.cleanup(); }
 });

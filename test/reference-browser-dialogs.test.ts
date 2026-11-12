@@ -132,6 +132,7 @@ test("the author can stop sharing while the browser is loading", async () => {
     {
       m1dBrowserAgentState: { sharing: true, browserId: "browser" },
       m1dBrowserOperationPending: false,
+      packScreen: false,
       button: (label: string, onClick: () => void, options?: { disabled?: boolean }) => {
         const value = { label, onClick, ...options };
         buttons.push(value);

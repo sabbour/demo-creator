@@ -48,7 +48,7 @@ export function registerVideoToolsIpc(
         throw new Error("Choose a current automatic-detection candidate.");
       }
     } else if (Object.keys(choice).length !== 0) {
-      throw new Error("Automatic detection needs an empty request unless you choose a candidate.");
+      throw new Error("Clear the request or choose a candidate to run automatic detection.");
     }
     return store.useAutomatic(choice as { candidateId?: string; generation?: number; replace?: boolean });
   });

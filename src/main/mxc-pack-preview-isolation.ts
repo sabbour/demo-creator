@@ -225,7 +225,7 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
     if (this.orphan && !await this.terminateRecord(this.orphan)) {
       throw new PackPreviewIsolationUnavailableError(
         "cleanup-unconfirmed",
-        "A previous MXC process tree has not confirmed termination.",
+        "A previous MXC process may still be running.",
       );
     }
     if (this.orphanScratch) {
@@ -269,7 +269,7 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
         record = { process, scratchDirectory, terminated: false };
         this.orphan = record;
         if (!await this.terminateRecord(record)) {
-          throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "The warned MXC process did not confirm termination.");
+          throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "The warned MXC process may still be running.");
         }
         throw new PackPreviewIsolationUnavailableError("unsupported-capability", "The MXC process reported a launch warning.");
       }
@@ -293,7 +293,7 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
       this.records.set(owner, record);
       if (!Number.isSafeInteger(processId) || processId < 1 || !stdout || !stdin) {
         if (!await this.terminateRecord(record)) {
-          throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "The incomplete MXC process did not confirm termination.");
+          throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "The incomplete MXC process may still be running.");
         }
         throw new PackPreviewIsolationUnavailableError("stdio-unavailable", "MXC did not provide the required standard input and output pipes.");
       }
@@ -301,13 +301,13 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
     } catch (error) {
       if (record) {
         if (!record.terminated && !await this.terminateRecord(record)) {
-          throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "The rejected MXC process did not confirm termination.");
+          throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "The rejected MXC process may still be running.");
         }
       } else if (process && scratchDirectory) {
         record = { process, scratchDirectory, terminated: false };
         this.orphan = record;
         if (!await this.terminateRecord(record)) {
-          throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "The rejected MXC process did not confirm termination.");
+          throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "The rejected MXC process may still be running.");
         }
       } else if (scratchDirectory) {
         try {
@@ -546,7 +546,7 @@ export class MxcPackPreviewIsolation implements PackPreviewIsolationPortV1 {
     if (this.orphan && !await this.cleanOrphan()) {
       throw new PackPreviewIsolationUnavailableError(
         "cleanup-unconfirmed",
-        "A previous Pack preview process tree has not confirmed termination.",
+        "The previous Pack preview may still be running.",
       );
     }
     if (this.activeProcess) {

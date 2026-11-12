@@ -184,7 +184,7 @@ test("review copy freezes working edits and reports the captured save state", as
     {
       projectId: "project-working",
       editionId: "edition-working",
-      message: "Script copied for review. Includes edits that may not be saved."
+      message: "Script copied for review. Some project edits are not saved."
     }
   );
   assert.equal(JSON.stringify({
@@ -272,7 +272,7 @@ test("review copy records dirty, queued, pending, saving, and failed-save snapsh
     const copy = loadFunction(source, "copyActiveScriptForReview", context);
     await copy(edition);
     const message = (context.reviewCopyStatus as { message: string }).message;
-    assert.equal(message.includes("Includes edits that may not be saved."), state.note, JSON.stringify(state));
+    assert.equal(message.includes("Some project edits are not saved."), state.note, JSON.stringify(state));
   }
 });
 

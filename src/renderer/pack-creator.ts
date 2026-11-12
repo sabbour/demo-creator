@@ -1094,7 +1094,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     section.append(openForm);
     section.append(node(
       "p",
-      "The current API does not list saved workspaces. Use a workspace ID from a saved Pack record.",
+      "Saved workspaces are not listed. Enter a workspace ID from a saved Pack record to open one.",
       "pack-panel-hint",
     ));
     host.append(section);
@@ -1110,14 +1110,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     identity.append(node(
       "p",
       !snapshot.candidate
-        ? "This brief is not saved. The current API cannot save a brief-only workspace."
+        ? "This workspace has no candidate and is not saved. Generate a candidate to save it."
         : candidateDraft
           ? "Candidate edits are not applied. Apply them before you save the candidate."
           : candidateSaved === "saved"
             ? "Candidate draft saved."
             : candidateSaved === "unsaved"
               ? "Candidate changes are not saved."
-              : "The save status is not confirmed. Save the candidate draft before you close.",
+              : "Save status is unknown. Save the candidate draft before closing to keep it.",
       "pack-muted",
     ));
     toolbar.append(identity);
@@ -1164,11 +1164,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const hasUnappliedDraft = Boolean(candidateDraft || hasUnappliedBriefDraft(briefDraft, current.brief));
     let impact: string;
     if (hasUnappliedDraft) {
-      impact = "Your editor changes are not applied. Closing will discard those local edits.";
+      impact = "Closing will discard changes that you have not applied.";
     } else if (!current.candidate) {
-      impact = "This workspace has no candidate. The current API cannot save a brief-only workspace.";
+      impact = "This workspace has no candidate and is not saved. Generate a candidate to save it.";
     } else if (candidateSaved !== "saved") {
-      impact = "The candidate is not confirmed as saved. Save it before closing if you need to keep it.";
+      impact = "Save the candidate draft before closing to keep it.";
     } else {
       impact = "The saved candidate will remain available by its workspace ID.";
     }
@@ -1319,7 +1319,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       candidateDraft ? candidateDraftIsStale
         ? "The candidate changed while you were editing. Your text is preserved; reload before applying."
         : "Candidate edits are not applied."
-        : "Generated source appears here as editable text. This editor does not run it.",
+        : "Edit generated source here. This text editor cannot execute code.",
       `pack-editor-status${candidateDraftIsStale ? " pack-notice-warning" : ""}`,
     );
     section.append(status);
@@ -1696,7 +1696,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     previewRow.append(node(
       "p",
-      "Preview runs the current built component through the main-owned isolated preview host. It does not run the full saved Demo.",
+      "Preview runs the current built component in isolation. It does not play the full saved Demo.",
       "pack-disabled-reason",
     ));
     section.append(previewRow);
@@ -1863,7 +1863,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     ));
     section.append(node(
       "p",
-      "This saves the exact accepted Pack ID, version, and component ID on the selected cue. Pack component preview does not run full Demo playback.",
+      "This saves the accepted Pack ID, version, and component ID to the selected cue. Pack preview does not play the full saved Demo.",
       "pack-panel-hint",
     ));
     host.append(section);
