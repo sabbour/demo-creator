@@ -5218,10 +5218,6 @@ svg.empty-state-icon {
   background: var(--colorBrandBackground2);
 }
 
-.reference-browser-share-label {
-  white-space: nowrap;
-}
-
 .reference-browser-overflow {
   position: relative;
   display: flex;

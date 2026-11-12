@@ -8512,6 +8512,7 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
     address.value = m1dAddressValue;
     address.setSelectionRange(address.value.length, address.value.length);
   });
+  addressForm.append(address);
   toolbar.append(addressForm);
 
   panel.append(toolbar);
@@ -8609,10 +8610,10 @@ function browserIconButton(
   action: () => void | Promise<void>,
   disabled = false,
   id?: string,
-  options: { title?: string } = {}
+  options: { title?: string; text?: string; className?: string } = {}
 ): HTMLButtonElement {
-  const control = button("", action, {
-    className: "button icon-button",
+  const control = button(options.text ?? "", action, {
+    className: `button icon-button${options.className ? ` ${options.className}` : ""}`,
     ariaLabel: label,
     title: options.title ?? label,
     iconName,
@@ -8644,18 +8645,15 @@ function appendBrowserAgentControls(
     packScreen || m1dBrowserOperationPending || !browserState ||
       (!sharedHere && (browserState.kind !== "ready" || browserState.navigationStatus === "loading")),
     "m1d-browser-share",
-    packScreen ? { title: "Agent browser control is not available in Pack mode." } : {}
+    {
+      ...(packScreen ? { title: "Agent browser control is not available in Pack mode." } : {}),
+      // Set text and classes at creation: a later Fluent re-render replaces className.
+      ...(sharedHere
+        ? { text: "Shared", className: "reference-browser-share-button is-shared" }
+        : { className: "reference-browser-share-button" })
+    }
   );
   share.setAttribute("aria-pressed", String(sharedHere));
-  if (sharedHere) {
-    share.classList.add("reference-browser-share-button", "is-shared");
-    updateFluentButton(share, { children: [
-      fluentIconContainerElement("share-screen"),
-      fluentTextElement("span", "Shared", "reference-browser-share-label")
-    ] });
-  } else {
-    share.classList.add("reference-browser-share-button");
-  }
   controls.append(share);
 
   const overflow = document.createElement("div");
