@@ -10,6 +10,8 @@ export interface BrowserAgentIpcOptions {
   requireTrustedWindow(event: IpcMainInvokeEvent): BrowserWindow;
   getControl(window: BrowserWindow): BrowserAgentControl;
   cancelChatWork(window: BrowserWindow): Promise<void>;
+  /** Returns the browser from manual control to app control before a new share. */
+  prepareShare?(window: BrowserWindow, browserId: string): Promise<void>;
 }
 
 const browserIdSchema = z.string().uuid();
@@ -44,6 +46,9 @@ export function registerBrowserAgentIpc(options: BrowserAgentIpcOptions): () => 
         control.stop("The author shared another browser page."),
         options.cancelChatWork(window)
       ]);
+    }
+    if (!(current.sharing && current.browserId === browserId)) {
+      await options.prepareShare?.(window, browserId);
     }
     return control.share(browserId, true);
   });

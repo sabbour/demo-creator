@@ -3351,6 +3351,12 @@ test("reference-free project browser opens when the project path has capital let
   assert.equal(opened.kind, "ready");
   if (opened.kind !== "ready") throw new Error("The project browser did not open.");
   assert.equal(opened.pageMode, "unreferenced");
+  assert.equal(opened.controlState, "manual");
+  await controller.layout(window, opened.browserId, {
+    x: 0, y: 0, width: 40, height: 40, sequence: 1, overlayEpoch: 0
+  });
+  await controller.returnControlForAgent(window, opened.browserId);
+  assert.equal((await controller.state(window, opened.browserId)).controlState, "agent");
   assert.deepEqual(await controller.close(window, opened.browserId), { kind: "closed" });
 });
 

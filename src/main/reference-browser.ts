@@ -528,6 +528,17 @@ export class ReferenceBrowserController {
     return { browserId: session.browserId, port: session.agentControlPort };
   }
 
+  /** Returns a manually controlled owned project browser to app control before sharing. */
+  async returnControlForAgent(window: ReferenceBrowserWindow, browserId: string): Promise<void> {
+    const session = this.requireSession(window, browserId);
+    if (session.controlState === "agent") return;
+    if (session.controlState !== "manual" || !session.projectOwnerBinding) return;
+    const state = await this.giveControlBack(window, browserId, session.controlEpoch);
+    if (state.controlState !== "agent") {
+      throw new Error("The browser could not return control to the app before sharing.");
+    }
+  }
+
   async open(
     window: ReferenceBrowserWindow,
     sourceId: ReferenceBrowserSourceId
@@ -2508,7 +2519,9 @@ export class ReferenceBrowserController {
     expectedControlEpoch: number
   ): Promise<ReferenceBrowserState> {
     const session = this.requireSession(window, browserId);
-    if (session.projectReference) return this.takeOverProject(session, expectedControlEpoch);
+    if (session.projectReference || session.referenceFreePage) {
+      return this.takeOverProject(session, expectedControlEpoch);
+    }
     this.assertCurrent(session);
     if (!Number.isSafeInteger(expectedControlEpoch) ||
         expectedControlEpoch !== session.controlEpoch ||
@@ -2556,7 +2569,9 @@ export class ReferenceBrowserController {
     expectedControlEpoch: number
   ): Promise<ReferenceBrowserState> {
     const session = this.requireSession(window, browserId);
-    if (session.projectReference) return this.returnProject(session, expectedControlEpoch);
+    if (session.projectReference || session.referenceFreePage) {
+      return this.returnProject(session, expectedControlEpoch);
+    }
     this.assertCurrent(session);
     if (!Number.isSafeInteger(expectedControlEpoch) ||
         expectedControlEpoch !== session.controlEpoch ||

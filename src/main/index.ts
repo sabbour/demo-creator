@@ -522,7 +522,9 @@ registerBrowserAgentIpc({
   getControl: getBrowserAgentControl,
   cancelChatWork: async (window) => {
     if (mainWindow === window) await copilot.abortBrowserToolRequest();
-  }
+  },
+  prepareShare: (window, browserId) =>
+    referenceBrowser.returnControlForAgent(window as ReferenceBrowserWindow, browserId)
 });
 referenceBrowser.onStateChangedV3((window, state) => {
   const control = browserAgentControls.get(window.id);
