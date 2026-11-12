@@ -7,7 +7,8 @@ import {
   type PrepareReviewedPageRequestV3,
   type PageReadRequestV3,
   type BeginPageReviewV3,
-  type UpdatePageReviewV3
+  type UpdatePageReviewV3,
+  type ReferenceBrowserOwnerOpenRequestV3
 } from "../shared/reference-browser.js";
 import {
   ReferenceBrowserController,
@@ -65,6 +66,8 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
     options.controller.stateV3(window, requireBrowserId(args[0])));
   handle(referenceBrowserChannels.projectOwner, 0, (window) =>
     options.controller.projectOwner(window));
+  handle(referenceBrowserChannels.packOwner, 0, (window) =>
+    options.controller.packOwner(window));
   handle(referenceBrowserChannels.navigateReference, 2, (window, args) =>
     options.controller.navigateReference(
       window,
@@ -85,6 +88,10 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
   });
   handle(referenceBrowserChannels.openProjectReference, 1, (window, args) =>
     options.controller.openProjectReference(window, requireProjectAction(args[0])));
+  handle(referenceBrowserChannels.openPackReference, 1, (window, args) =>
+    options.controller.openPackReference(window, requirePackReferenceAction(args[0])));
+  handle(referenceBrowserChannels.openOwned, 1, (window, args) =>
+    options.controller.openOwned(window, requireOwnedOpenAction(args[0])));
   handle(referenceBrowserChannels.connectSite, 1, (window, args) =>
     options.controller.connectSite(window, requireProjectAction(args[0])));
   handle(referenceBrowserChannels.completeSiteConnect, 1, (window, args) =>
@@ -284,6 +291,68 @@ function requireProjectAction(value: unknown): ReferenceSiteActionV3 {
     protocolVersion: 3,
     referenceId: action.referenceId,
     expectedOwnerVersion: action.expectedOwnerVersion,
+    expectedOwnerGeneration: action.expectedOwnerGeneration
+  };
+}
+
+function requireOwnedOpenAction(value: unknown): ReferenceBrowserOwnerOpenRequestV3 {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("The browser owner request is invalid.");
+  }
+  const action = value as Record<string, unknown>;
+  const generation = action.expectedOwnerGeneration;
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) {
+    throw new Error("The browser owner request is invalid.");
+  }
+  if (action.kind === "project") {
+    if (Object.keys(action).sort().join(",") !== "expectedOwnerGeneration,expectedOwnerVersion,kind" ||
+        typeof action.expectedOwnerVersion !== "string" ||
+        !/^[a-f0-9]{64}$/i.test(action.expectedOwnerVersion)) {
+      throw new Error("The browser owner request is invalid.");
+    }
+    return {
+      kind: "project",
+      expectedOwnerVersion: action.expectedOwnerVersion,
+      expectedOwnerGeneration: generation
+    };
+  }
+  if (action.kind === "pack") {
+    if (Object.keys(action).sort().join(",") !== "expectedOwnerGeneration,expectedRevision,kind" ||
+        typeof action.expectedRevision !== "number" ||
+        !Number.isSafeInteger(action.expectedRevision) || action.expectedRevision < 0) {
+      throw new Error("The browser owner request is invalid.");
+    }
+    return {
+      kind: "pack",
+      expectedRevision: action.expectedRevision,
+      expectedOwnerGeneration: generation
+    };
+  }
+  throw new Error("The browser owner request is invalid.");
+}
+
+function requirePackReferenceAction(value: unknown): {
+  referenceId: string;
+  expectedRevision: number;
+  expectedOwnerGeneration: number;
+} {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("The Pack reference request is invalid.");
+  }
+  const action = value as Record<string, unknown>;
+  if (Object.keys(action).sort().join(",") !==
+        "expectedOwnerGeneration,expectedRevision,referenceId" ||
+      typeof action.referenceId !== "string" ||
+      !/^[a-zA-Z][a-zA-Z0-9._-]{0,127}$/u.test(action.referenceId) ||
+      typeof action.expectedRevision !== "number" ||
+      !Number.isSafeInteger(action.expectedRevision) || action.expectedRevision < 0 ||
+      typeof action.expectedOwnerGeneration !== "number" ||
+      !Number.isSafeInteger(action.expectedOwnerGeneration) || action.expectedOwnerGeneration < 1) {
+    throw new Error("The Pack reference request is invalid.");
+  }
+  return {
+    referenceId: action.referenceId,
+    expectedRevision: action.expectedRevision,
     expectedOwnerGeneration: action.expectedOwnerGeneration
   };
 }

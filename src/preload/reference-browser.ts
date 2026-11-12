@@ -13,6 +13,7 @@ import {
   type ReferenceBrowserTabOut,
   type ReferenceSiteActionV3,
   type ProjectReferenceOwnerSnapshotV3,
+  type ReferenceBrowserOwnerOpenRequestV3,
   type ReferenceSiteConnectionV3,
   type PrepareReviewedPageRequestV3,
   type FrozenPageRequestV3,
@@ -30,10 +31,24 @@ export function createReferenceBrowserApi(
   return Object.freeze({
     open: (sourceId: ReferenceBrowserSourceId) =>
       ipcRenderer.invoke(referenceBrowserChannels.open, sourceId) as Promise<ReferenceBrowserOpenResult>,
+    openOwned: (input: ReferenceBrowserOwnerOpenRequestV3) =>
+      ipcRenderer.invoke(referenceBrowserChannels.openOwned, input) as Promise<ProjectReferenceOpenResultV3>,
     openProjectReference: (input: ReferenceSiteActionV3) =>
       ipcRenderer.invoke(referenceBrowserChannels.openProjectReference, input) as Promise<ProjectReferenceOpenResultV3>,
+    openPackReference: (input: {
+      referenceId: string;
+      expectedRevision: number;
+      expectedOwnerGeneration: number;
+    }) =>
+      ipcRenderer.invoke(referenceBrowserChannels.openPackReference, input) as Promise<ProjectReferenceOpenResultV3>,
     projectOwner: () =>
       ipcRenderer.invoke(referenceBrowserChannels.projectOwner) as Promise<ProjectReferenceOwnerSnapshotV3>,
+    packOwner: () =>
+      ipcRenderer.invoke(referenceBrowserChannels.packOwner) as Promise<{
+        workspaceId: string;
+        revision: number;
+        ownerGeneration: number;
+      }>,
     navigateReference: (browserId: string, url: string) =>
       ipcRenderer.invoke(referenceBrowserChannels.navigateReference, browserId, url) as Promise<ReferenceBrowserStateV3>,
     goBack: (browserId: string) =>

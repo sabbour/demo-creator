@@ -161,6 +161,15 @@ class FakeHost {
     return Promise.resolve();
   }
 
+  loadReferenceBlank() {
+    this.recordNativeCall("loadReferenceBlank");
+    this.uri = "about:blank";
+    this.loaded = true;
+    this.navigationGeneration = 1;
+    this.nativePageRevision = 1;
+    return Promise.resolve();
+  }
+
   navigateReferenceUrl(value: string) {
     this.recordNativeCall("navigateReferenceUrl");
     this.referenceUrl = value;
@@ -862,6 +871,30 @@ test("Pack reference uses its own owner, browser controls, and isolated profile"
   assert.equal(returned.controlState, "agent");
   assert.deepEqual(await h.controller.close(h.window, opened.browserId), { kind: "closed" });
   await assert.rejects(() => stat(h.profile), { code: "ENOENT" });
+});
+
+test("reference-free browser opens only for the current Pack owner", async (t) => {
+  const h = await makePackBrowserHarness(t);
+  await assert.rejects(() => h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration + 1
+  }), /Pack workspace owner changed/);
+  assert.equal(h.host.nativeCalls.includes("loadReferenceBlank"), false);
+
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  assert.equal(opened.ownerGeneration, h.binding.ownerGeneration);
+  assert.equal(opened.pageMode, "unreferenced");
+  assert.equal(opened.supplyState, "unreviewed");
+  assert.equal(h.host.uri, "about:blank");
+  assert.equal(h.host.nativeCalls.filter((call) => call === "loadReferenceBlank").length, 1);
+  await h.controller.close(h.window, opened.browserId);
 });
 
 test("a late Pack reference cannot open after its owner changes", async (t) => {
@@ -3634,19 +3667,25 @@ test("failed project open returns only an owned cleanup reference through IPC an
   resolver.associate(window, context);
   await assert.rejects(api.openProjectReference(action), /stale/);
   const nextOwner = await api.projectOwner();
+  const blocked = await api.openProjectReference({
+    ...action, expectedOwnerGeneration: nextOwner.ownerGeneration
+  });
+  assert.deepEqual(blocked, { kind: "cleanup-pending", browserId: failed.browserId });
+  assert.equal(profiles, 1);
+  assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "cleanup-pending" });
+  assert.equal((await stat(failedProfile)).isDirectory(), true);
+  assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "closed" });
+  assert.equal(removals, 3);
+  await assert.rejects(stat(failedProfile), { code: "ENOENT" });
+
   const replacement = await api.openProjectReference({
     ...action, expectedOwnerGeneration: nextOwner.ownerGeneration
   });
   assert.equal(replacement.kind, "ready");
   assert.notEqual(replacement.browserId, failed.browserId);
   await assert.rejects(api.retryCleanup(replacement.browserId), /not awaiting cleanup/);
-  assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "cleanup-pending" });
-  assert.equal((await stat(failedProfile)).isDirectory(), true);
-  assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "closed" });
   assert.deepEqual(await api.retryCleanup(failed.browserId), { kind: "closed" });
   assert.deepEqual(await api.pendingCleanup(), []);
-  assert.equal(removals, 3);
-  await assert.rejects(stat(failedProfile), { code: "ENOENT" });
   assert.equal((await api.stateV3(replacement.browserId)).kind, "ready");
   assert.equal(replacementHost.closed, false);
   assert.deepEqual(await api.close(replacement.browserId), { kind: "closed" });

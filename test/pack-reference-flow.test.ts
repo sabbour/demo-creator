@@ -7,7 +7,7 @@ import * as ts from "typescript";
 const source = readFileSync("src/renderer/index.ts", "utf8");
 const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
 const names = ["updatePackWorkspace", "openPackReference", "closePackWorkspace",
-  "runPackOperation", "renderPackBrowser", "renderPackReferencePanel", "appendBrowserAgentControls"];
+  "runPackOperation", "renderPackReferencePanel"];
 const declarations = names.map((name) => {
   const declaration = parsed.statements.find((item) =>
     ts.isFunctionDeclaration(item) && item.name?.text === name);
@@ -44,6 +44,7 @@ function harness() {
   const state = { kind: "ready", browserId: "browser", ownerGeneration: owner.ownerGeneration };
   const cleanup = new Set<string>();
   const closed: string[] = [];
+  const ownedRequests: unknown[] = [];
   let savedReferences: Array<{ referenceId: string; url: string }> = [];
   const api = {
     packWorkspace: {
@@ -58,6 +59,10 @@ function harness() {
     },
     getPackWorkspace: async () => snapshot,
     referenceBrowser: {
+      openOwned: async (request: unknown) => {
+        ownedRequests.push(request);
+        return state;
+      },
       stateV3: async (_id: string) => state,
       close: async (id: string) => { closed.push(id); return { kind: "closed" }; }
     }
@@ -67,6 +72,8 @@ function harness() {
     packScreen: true, packSnapshot: null as typeof snapshot | null,
     packOwner: null as typeof owner | null, packReferences: [] as unknown[],
     packReferenceGeneration: 0, packView: "references", packNotice: "",
+    m1dBrowserPaneOpen: false, m1dBrowserNotice: "",
+    canvasPanelCollapsed: false,
     m1dReferenceBrowserState: null as typeof state | null,
     m1dBrowserOpening: null as Promise<void> | null,
     m1dBrowserCleanup: {
@@ -79,8 +86,8 @@ function harness() {
     m1dBrowserOperationPending: false,
     m1dBrowserAgentState: { browserId: null, sharing: false, error: null },
     m1dOpeningClosePending: new Set<string>(), m1dDialogs: { busy: false },
-    m1dAddressValue: "", m1dBrowserNotice: "",
-    updateM1dCleanupButton: () => {}, navigationNotice: () => null,
+    m1dAddressValue: "",
+    updateM1dCleanupButton: () => {}, clearM1dPageData: () => {}, navigationNotice: () => null,
     render: () => {}, closeM1dReferenceBrowser: async () => {},
     disposePackCreator: null, packCreatorHost: null, packEditorPanel: null,
     packReferencePanel: null, packTabs: [],
@@ -98,10 +105,10 @@ function harness() {
     closePackWorkspace(): Promise<void>;
     renderPackReferencePanel(page: FakeElement): void;
   };
-  return { owner, snapshot, state, api, context, actions, closed, cleanup };
+  return { owner, snapshot, state, api, context, actions, closed, cleanup, ownedRequests };
 }
 
-test("saved references load with the current owner and open in the Pack browser", async () => {
+test("saved Pack references open in the shared browser without leaving the editor view", async () => {
   const h = harness();
   let observedOwner: typeof h.owner | undefined;
   h.api.packWorkspace.openReference = async (_reference, owner) => {
@@ -123,12 +130,15 @@ test("saved references load with the current owner and open in the Pack browser"
   h.actions.renderPackReferencePanel(panel);
   await panel.find("Open in browser")?.action?.();
   assert.equal(observedOwner, h.owner);
-  assert.equal(h.context.packView, "browser");
+  assert.deepEqual(JSON.parse(JSON.stringify(h.ownedRequests)), [{
+    kind: "pack",
+    expectedRevision: h.owner.revision,
+    expectedOwnerGeneration: h.owner.ownerGeneration
+  }]);
+  assert.equal(h.context.packView, "references");
+  assert.equal(h.context.m1dBrowserPaneOpen, true);
   assert.equal(h.context.m1dReferenceBrowserState?.browserId, "browser");
   assert.equal(h.cleanup.size, 0);
-  h.actions.renderPackReferencePanel(panel);
-  assert.ok(panel.findId("m1d-reference-browser-viewport"));
-  h.context.packView = "references";
   h.actions.renderPackReferencePanel(panel);
   assert.equal(panel.findId("m1d-reference-browser-viewport"), undefined);
 });

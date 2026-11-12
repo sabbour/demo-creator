@@ -1149,6 +1149,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     const auto constructor = DefineClass(env, "WebView2Host", {
       InstanceMethod("init", &WebView2Host::InitWebView),
       InstanceMethod("loadFixture", &WebView2Host::LoadFixture),
+      InstanceMethod("loadReferenceBlank", &WebView2Host::LoadReferenceBlank),
       InstanceMethod("loadReferenceUrl", &WebView2Host::LoadReferenceUrl),
       InstanceMethod("navigateReferenceUrl", &WebView2Host::NavigateReferenceUrl),
       InstanceMethod("goBack", &WebView2Host::GoBack),
@@ -1625,8 +1626,11 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
                   !authorReferenceEnabled_ && loadPending_ && !initialNavigationSeen_ &&
                   (wcscmp(uri, L"about:blank") == 0 ||
                    (UriScheme(uri) == "data" && DataMimePrefix(uri) == "text/html"));
+              const bool initialAuthorBlank = SUCCEEDED(uriResult) && uri &&
+                  authorReferenceEnabled_ && loadPending_ && !initialNavigationSeen_ &&
+                  wcscmp(uri, L"about:blank") == 0;
               const bool authorNavigation = authorReferenceEnabled_ &&
-                  SUCCEEDED(uriResult) && IsHttpAuthorUri(uri);
+                  SUCCEEDED(uriResult) && (IsHttpAuthorUri(uri) || initialAuthorBlank);
               const bool allow = SUCCEEDED(uriResult) && uri &&
                   (fixtureNavigation || authorNavigation);
               if (allow) {
@@ -2307,6 +2311,30 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     const HRESULT result = webView_->Navigate(uri.c_str());
     if (FAILED(result)) {
       RejectNative(loadPending_, "load", "navigate-to-reference", result);
+      loadPending_.reset();
+      FinishLoadRef();
+      return promise;
+    }
+    return promise;
+  }
+
+  Napi::Value LoadReferenceBlank(const Napi::CallbackInfo& info) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 0 || !authorReferenceEnabled_ || !webView_ || closed_ ||
+        loaded_ || loadPending_) {
+      Napi::TypeError::New(env, "The empty author browser cannot be loaded.")
+          .ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    loadPending_ = std::make_shared<Pending>(env);
+    initialNavigationSeen_ = false;
+    lastHttpStatus_ = -1;
+    Ref();
+    loadRefHeld_ = true;
+    const Napi::Promise promise = loadPending_->deferred.Promise();
+    const HRESULT result = webView_->Navigate(L"about:blank");
+    if (FAILED(result)) {
+      RejectNative(loadPending_, "load", "navigate-to-empty-reference", result);
       loadPending_.reset();
       FinishLoadRef();
       return promise;

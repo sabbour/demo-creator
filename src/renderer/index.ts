@@ -133,7 +133,6 @@ import {
 type View =
   | { kind: "project" }
   | { kind: "references" }
-  | { kind: "browser" }
   | { kind: "edition"; id: string };
 
 const root = document.querySelector<HTMLElement>("#app");
@@ -190,6 +189,7 @@ root.innerHTML = `
           <div class="workspace-command-actions" role="group" aria-label="Workspace controls">
             <button id="new-pack-button" class="button button-quiet" type="button">New Pack</button>
             <button id="open-project-button" class="button" type="button" aria-label="Open project" title="Open project">Open</button>
+            <button id="open-browser-button" class="button icon-button" type="button" aria-label="Open browser" title="Open browser" aria-controls="browser-host" aria-pressed="false"></button>
             <button id="reload-project-button" class="button button-quiet icon-button hidden" type="button" aria-label="Reload project" title="Reload project">Reload</button>
             <span id="project-history-menu"></span>
           </div>
@@ -197,15 +197,30 @@ root.innerHTML = `
         <div class="workspace-body">
           <section id="canvas-host" class="canvas-host" aria-label="Project canvases">
             <div id="canvas-tabs" class="canvas-tabs" role="tablist" aria-label="Workspace tabs"></div>
-            <header id="canvas-header" class="canvas-header">
-              <h2 id="canvas-title">Project details</h2>
-              <div class="canvas-header-actions">
-                <button id="collapse-canvas" class="text-button icon-button panel-collapse-button panel-toggle-button" type="button" aria-label="Collapse canvas panel" title="Collapse canvas panel" aria-controls="canvas-host" aria-expanded="true"></button>
-                <button id="maximize-canvas" class="button icon-button" type="button" aria-label="Maximize canvas panel" title="Maximize canvas panel" aria-controls="canvas-host" aria-pressed="false"></button>
-                <button id="close-canvas" class="text-button icon-button" type="button" aria-label="Close editor" title="Close editor"></button>
-              </div>
-            </header>
-            <section id="content" class="content"></section>
+            <div class="canvas-work-area">
+              <header id="canvas-header" class="canvas-header">
+                <h2 id="canvas-title">Project details</h2>
+                <div class="canvas-header-actions">
+                  <button id="collapse-canvas" class="text-button icon-button panel-collapse-button panel-toggle-button" type="button" aria-label="Collapse canvas panel" title="Collapse canvas panel" aria-controls="canvas-host" aria-expanded="true"></button>
+                  <button id="maximize-canvas" class="button icon-button" type="button" aria-label="Maximize canvas panel" title="Maximize canvas panel" aria-controls="canvas-host" aria-pressed="false"></button>
+                  <button id="close-canvas" class="text-button icon-button" type="button" aria-label="Close editor" title="Close editor"></button>
+                </div>
+              </header>
+              <section id="content" class="content"></section>
+            </div>
+            <div
+              id="browser-splitter"
+              class="panel-splitter panel-splitter-browser"
+              role="separator"
+              tabindex="0"
+              aria-label="Resize browser pane"
+              aria-orientation="vertical"
+              aria-valuemin="320"
+              aria-valuemax="560"
+              aria-valuenow="360"
+              hidden
+            ></div>
+            <aside id="browser-host" class="browser-host" aria-label="Shared browser" hidden></aside>
           </section>
           <div id="canvas-rail" class="panel-rail canvas-rail" aria-label="Canvas panel" hidden>
             <button id="show-canvas" class="button icon-button panel-toggle-button" type="button" aria-label="Show canvas panel" title="Show canvas panel" aria-controls="canvas-host" aria-expanded="false"></button>
@@ -485,6 +500,20 @@ root.innerHTML = `
       <button id="close-preview" class="button button-primary" type="button">Close</button>
     </div>
   </dialog>
+  <dialog id="browser-safety-dialog" class="reference-browser-safety-dialog" aria-labelledby="browser-safety-title">
+    <header class="dialog-heading">
+      <h2 id="browser-safety-title">Browser access</h2>
+      <button id="browser-safety-close" class="button icon-button" type="button" aria-label="Close browser access information" title="Close browser access information"></button>
+    </header>
+    <ul>
+      <li>While the browser is open, its local debugging port stays active. Other local processes that can reach the port can control the page.</li>
+      <li>Stop sharing ends Demo Creator's agent access. It does not close that port. Close the browser to end the browser's local debugging endpoint.</li>
+      <li>While sharing is on, the agent can read and act without asking. HTTP or HTTPS redirects do not stop sharing.</li>
+      <li>Sharing alone does not send page content. A later Chat request can send page observations to the selected model.</li>
+      <li>An action can change page data or send data to an external service. Revocation cannot undo an action that already ran.</li>
+      <li>The tools block password fields and fields marked for common credentials, sign-in codes, or payment details. These checks cannot detect every secret field.</li>
+    </ul>
+  </dialog>
 `;
 
 installFluentProvider(root);
@@ -504,6 +533,8 @@ const sidebar = mustGet<HTMLElement>("#sidebar");
 const workspace = mustGet<HTMLElement>("#workspace");
 const workspaceBody = mustGet<HTMLElement>(".workspace-body");
 const canvasHost = mustGet<HTMLElement>("#canvas-host");
+const browserHost = mustGet<HTMLElement>("#browser-host");
+const browserSplitter = mustGet<HTMLElement>("#browser-splitter");
 const content = mustGet<HTMLElement>("#content");
 const chatPanel = mustGet<HTMLElement>("#chat-panel");
 const projectsSplitter = mustGet<HTMLElement>("#projects-splitter");
@@ -595,6 +626,7 @@ const migrationCompleteDescription = mustGet<HTMLElement>("#project-migration-co
 const migrationCompleteCancel = mustGet<HTMLButtonElement>("#stay-on-source-project");
 const migrationCompleteOpen = mustGet<HTMLButtonElement>("#open-migrated-project");
 const previewDialog = mustGet<FluentDialogElement>("#preview-dialog");
+const browserSafetyDialog = mustGet<FluentDialogElement>("#browser-safety-dialog");
 const previewTitle = mustGet<HTMLElement>("#preview-title");
 const previewContent = mustGet<HTMLElement>("#preview-content");
 const previewError = mustGet<HTMLElement>("#preview-error");
@@ -692,6 +724,8 @@ let m1dTextRangesValue = "";
 let m1dReviewImageRedactionValue = "";
 let m1dBrowserNotice = "";
 let m1dBrowserOperationPending = false;
+let m1dBrowserPaneOpen = false;
+let m1dBrowserPaneExtent = 360;
 let m1dPageAcquisitionPending = false;
 let m1dLayoutSequence = 0;
 let packScreen = false;
@@ -704,7 +738,7 @@ let packSnapshot: PackWorkspaceSnapshotV1 | null = null;
 let packOwner: PackWorkspaceOwner | null = null;
 let packReferences: Array<{ referenceId: string; url: string }> = [];
 let packAddress = "";
-let packView: "editor" | "references" | "browser" = "editor";
+let packView: "editor" | "references" = "editor";
 let packReferenceGeneration = 0;
 let packReferencePanel: HTMLElement | null = null;
 let packEditorPanel: HTMLElement | null = null;
@@ -779,12 +813,12 @@ const m1dDialogs = new ReferenceBrowserDialogs<{
 });
 for (const dialog of [
   settingsDialog, newProjectDialog, projectDeleteDialog, defaultEditionDeleteDialog,
-  migrationCompleteDialog, previewDialog
+  migrationCompleteDialog, previewDialog, browserSafetyDialog
 ]) m1dDialogs.guard(dialog);
 
 function receiveBrowserAgentState(state: BrowserAgentState): void {
   m1dBrowserAgentState = state;
-  if (view.kind === "browser" || (packScreen && packView === "browser")) render();
+  if (m1dBrowserPaneOpen) render();
 }
 
 window.demoCreator.browserAgent.onStateChanged(receiveBrowserAgentState);
@@ -848,6 +882,7 @@ window.demoCreator.referenceBrowser.onPageEvidenceStateChanged((event) => {
 window.addEventListener("resize", () => { void layoutM1dReferenceBrowser(); });
 content.addEventListener("scroll", () => { void layoutM1dReferenceBrowser(); });
 new ResizeObserver(() => { void layoutM1dReferenceBrowser(); }).observe(content);
+new ResizeObserver(() => { void layoutM1dReferenceBrowser(); }).observe(canvasHost);
 let chatFailure: { messageId: string; requestId: string; retry(): Promise<void> } | null = null;
 let chatStream: { requestId: string; sequence: number; text: string; terminal: boolean; incomplete: boolean } | null = null;
 let visibleChatMentionOptions: FluentMentionOption[] = [];
@@ -1096,10 +1131,12 @@ function upgradeStaticControls(container: HTMLElement): void {
   const iconById: Record<string, FluentIconName> = {
     "new-project-button": "add",
     "open-project-button": "folder",
+    "open-browser-button": "globe",
     "reload-project-button": "sync",
     "window-minimize": "subtract",
     "window-maximize": "maximize",
     "window-close": "dismiss",
+    "browser-safety-close": "dismiss",
     "close-settings": "dismiss",
     "chat-context-button": "add",
     "chat-mention-action": "link",
@@ -1841,6 +1878,7 @@ function render(): void {
   renderSidebar();
   renderCanvasHost();
   renderContent();
+  renderSharedBrowserPane();
   renderChatPanel();
   updateHeader();
   syncPanelLayout();
@@ -1865,6 +1903,28 @@ function syncPanelLayout(): void {
   workspace.style.setProperty("--projects-height", `${Math.min(projectsPanelHeight, projectsMax)}px`);
   workspaceBody.style.setProperty("--chat-width", `${Math.min(chatPanelWidth, chatMax)}px`);
   workspaceBody.style.setProperty("--chat-height", `${Math.min(chatPanelHeight, chatMax)}px`);
+  const browserPaneOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null;
+  canvasHost.classList.toggle("browser-open", browserPaneOpen);
+  browserHost.hidden = !browserPaneOpen;
+  browserSplitter.hidden = !browserPaneOpen;
+  const browserStacked = canvasHost.getBoundingClientRect().width < 720;
+  canvasHost.classList.toggle("browser-stacked", browserStacked);
+  canvasHost.style.setProperty("--browser-pane-size", `${m1dBrowserPaneExtent}px`);
+  const browserBounds = browserStacked
+    ? { axis: "y" as const, min: 180, max: Math.max(180, canvasHost.clientHeight - 206) }
+    : { axis: "x" as const, min: 320, max: Math.max(320, canvasHost.clientWidth - 326) };
+  m1dBrowserPaneExtent = boundedSize(m1dBrowserPaneExtent, browserBounds.min,
+    Math.min(560, browserBounds.max));
+  canvasHost.style.setProperty("--browser-pane-size", `${m1dBrowserPaneExtent}px`);
+  browserSplitter.setAttribute("aria-orientation", browserBounds.axis === "x" ? "vertical" : "horizontal");
+  updateSplitterValue(
+    browserSplitter,
+    m1dBrowserPaneExtent,
+    browserBounds.min,
+    Math.min(560, browserBounds.max)
+  );
+  const openBrowserButton = mustGet<HTMLButtonElement>("#open-browser-button");
+  openBrowserButton.setAttribute("aria-pressed", String(browserPaneOpen));
   workspace.classList.toggle("projects-collapsed", projectsPanelCollapsed);
   workspaceBody.classList.toggle("canvas-collapsed", canvasPanelCollapsed);
   workspaceBody.classList.toggle("chat-collapsed", chatPanelCollapsed || packScreen);
@@ -2082,6 +2142,63 @@ function configurePanelSplitter(splitter: HTMLElement, panel: "projects" | "chat
   });
 }
 
+function configureBrowserPaneSplitter(): void {
+  const currentConfig = () => {
+    const stacked = canvasHost.getBoundingClientRect().width < 720;
+    return {
+      axis: stacked ? "y" as const : "x" as const,
+      direction: -1,
+      min: stacked ? 180 : 320,
+      max: Math.min(560, Math.max(stacked ? 180 : 320,
+        stacked ? canvasHost.clientHeight - 206 : canvasHost.clientWidth - 326)),
+      get: () => m1dBrowserPaneExtent,
+      set: (value: number) => { m1dBrowserPaneExtent = value; }
+    };
+  };
+  let drag: { pointerId: number; coordinate: number; size: number; config: ReturnType<typeof currentConfig> } | null = null;
+  browserSplitter.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || !event.isPrimary) return;
+    const config = currentConfig();
+    drag = {
+      pointerId: event.pointerId,
+      coordinate: config.axis === "x" ? event.clientX : event.clientY,
+      size: config.get(),
+      config
+    };
+    browserSplitter.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  browserSplitter.addEventListener("pointermove", (event) => {
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const coordinate = drag.config.axis === "x" ? event.clientX : event.clientY;
+    drag.config.set(boundedSize(
+      drag.size + (coordinate - drag.coordinate) * drag.config.direction,
+      drag.config.min,
+      drag.config.max
+    ));
+    syncPanelLayout();
+    event.preventDefault();
+  });
+  const stopDrag = (event: PointerEvent) => {
+    if (drag?.pointerId === event.pointerId) drag = null;
+  };
+  browserSplitter.addEventListener("pointerup", stopDrag);
+  browserSplitter.addEventListener("pointercancel", stopDrag);
+  browserSplitter.addEventListener("keydown", (event) => {
+    const config = currentConfig();
+    const expandKey = config.axis === "x" ? "ArrowLeft" : "ArrowUp";
+    const shrinkKey = config.axis === "x" ? "ArrowRight" : "ArrowDown";
+    const next = event.key === expandKey ? config.get() + 16
+      : event.key === shrinkKey ? config.get() - 16
+        : event.key === "Home" ? config.min
+          : event.key === "End" ? config.max : null;
+    if (next === null) return;
+    event.preventDefault();
+    config.set(boundedSize(next, config.min, config.max));
+    syncPanelLayout();
+  });
+}
+
 function renderCanvasHost(): void {
   const active = chatState?.canvases.find((canvas) =>
     canvas.instanceId === chatState?.activeCanvasInstanceId
@@ -2124,19 +2241,8 @@ function renderCanvasHost(): void {
       canvasTabs.append(tab);
     }
   }
-  if (view.kind === "browser") {
-    const tab = button("Browser", openBrowserTab, { className: "canvas-tab active" });
-    tab.id = "canvas-tab-browser";
-    tab.setAttribute("role", "tab");
-    tab.setAttribute("aria-selected", "true");
-    tab.setAttribute("tabindex", "0");
-    tab.setAttribute("aria-controls", "content");
-    tab.setAttribute("aria-current", "page");
-    canvasTabs.append(tab);
-  }
-  canvasTabs.hidden = !ownsActiveCanvas && view.kind !== "browser";
-  const title = packScreen ? "Pack workspace" : !project ? "Welcome"
-    : view.kind === "browser" ? "Browser" : selectedEdition
+  canvasTabs.hidden = !ownsActiveCanvas;
+  const title = packScreen ? "Pack workspace" : !project ? "Welcome" : selectedEdition
     ? getMentionDisplayLabel("edition", selectedEdition.id) ?? selectedEdition.name
     : active ? canvasLabel(active) : "No editor open";
   canvasTitle.textContent = active && sdkCanvasAvailability.get(active.instanceId)?.status === "unavailable"
@@ -2146,8 +2252,7 @@ function renderCanvasHost(): void {
   mustGet<HTMLButtonElement>("#close-canvas").disabled = (chatState?.canvases.length ?? 0) === 0;
   mustGet<HTMLElement>("#canvas-host").setAttribute(
     "aria-label",
-    view.kind === "browser" ? "Browser view"
-      : selectedEdition ? `${canvasTitle.textContent} canvases` : `${canvasTitle.textContent} view`
+    selectedEdition ? `${canvasTitle.textContent} canvases` : `${canvasTitle.textContent} view`
   );
 }
 
@@ -2283,14 +2388,158 @@ function openCanvas(
 }
 
 function openBrowserTab(): void {
-  if (!project || !chatState || packScreen || isWorkspaceBusy()) return;
-  if (!chatState.activeCanvasInstanceId) {
-    openCanvas("references", undefined, undefined, undefined, "nav-browser", false, false);
+  void openSharedBrowser();
+}
+
+function renderSharedBrowserPane(): void {
+  const isOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null;
+  const active = browserHost.contains(document.activeElement)
+    ? document.activeElement as HTMLElement
+    : null;
+  const activeId = active?.id;
+  const selection = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
+    ? [active.selectionStart, active.selectionEnd] as const
+    : null;
+  browserHost.hidden = !isOpen;
+  browserSplitter.hidden = !isOpen;
+  if (!isOpen) {
+    browserHost.replaceChildren();
+    return;
   }
-  if (!chatState.activeCanvasInstanceId) return;
-  view = { kind: "browser" };
+  browserHost.replaceChildren(createM1dReferenceBrowserPanel());
+  if (activeId) {
+    const replacement = document.getElementById(activeId);
+    if (replacement instanceof HTMLElement) {
+      replacement.focus();
+      if (selection && (replacement instanceof HTMLInputElement || replacement instanceof HTMLTextAreaElement)) {
+        replacement.setSelectionRange(selection[0], selection[1]);
+      }
+    }
+  }
+}
+
+async function openSharedBrowser(): Promise<void> {
+  m1dBrowserPaneOpen = true;
+  if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
+  if (m1dBrowserOperationPending || m1dBrowserOpening || m1dBrowserCleanup.size ||
+      m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError || m1dDialogs.busy) {
+    m1dBrowserNotice = m1dBrowserCleanup.size || m1dBrowserCleanupRestoreError
+      ? "Finish browser cleanup before opening it."
+      : "Wait for the current browser operation to finish.";
+    render();
+    return;
+  }
+  if (packScreen && (!packSnapshot || !packOwner)) {
+    m1dBrowserNotice = "";
+    render();
+    return;
+  }
+  if (!packScreen && !project) {
+    m1dBrowserNotice = "";
+    render();
+    return;
+  }
+
+  m1dBrowserOperationPending = true;
+  m1dBrowserNotice = "Opening the app browser…";
+  let finishOpening!: () => void;
+  m1dBrowserOpening = new Promise<void>((resolve) => { finishOpening = resolve; });
   render();
-  void persistChatState();
+  const projectPath = activeProjectFilePath;
+  const projectId = project?.id;
+  const projectVersion = version;
+  const previousBrowserId = m1dReferenceBrowserState?.browserId;
+  let expectedOwnerGeneration: number;
+  let openedBrowserId: string | null = null;
+  const retireOpening = async (browserId: string): Promise<void> => {
+    try {
+      m1dBrowserCleanup.complete(browserId, await window.demoCreator.referenceBrowser.close(browserId));
+      m1dOpeningClosePending.delete(browserId);
+    } catch {
+      m1dOpeningClosePending.add(browserId);
+    }
+    updateM1dCleanupButton();
+  };
+  try {
+    const api = window.demoCreator.referenceBrowser;
+    let request: Parameters<typeof api.openOwned>[0];
+    if (packScreen) {
+      const owner = await api.packOwner();
+      if (!packSnapshot || !packOwner ||
+          owner.workspaceId !== packSnapshot.workspaceId ||
+          owner.workspaceId !== packOwner.workspaceId ||
+          owner.revision !== packSnapshot.revision ||
+          owner.revision !== packOwner.revision ||
+          owner.ownerGeneration !== packOwner.ownerGeneration) {
+        throw new Error("The Pack workspace owner changed.");
+      }
+      expectedOwnerGeneration = owner.ownerGeneration;
+      request = {
+        kind: "pack",
+        expectedRevision: owner.revision,
+        expectedOwnerGeneration: owner.ownerGeneration
+      };
+    } else {
+      const owner = await api.projectOwner();
+      if (owner.projectVersion !== projectVersion) {
+        throw new Error("The project browser owner changed.");
+      }
+      expectedOwnerGeneration = owner.ownerGeneration;
+      request = {
+        kind: "project",
+        expectedOwnerVersion: owner.projectVersion,
+        expectedOwnerGeneration: owner.ownerGeneration
+      };
+    }
+    const opened = await api.openOwned(request);
+    if (opened.kind === "cleanup-pending") {
+      m1dBrowserCleanup.remember(opened.browserId);
+      m1dBrowserNotice = "Browser cleanup is still pending.";
+      return;
+    }
+    openedBrowserId = opened.browserId;
+    m1dBrowserCleanup.remember(opened.browserId);
+    updateM1dCleanupButton();
+    const current = await api.stateV3(opened.browserId);
+    const ownerStillMatches = packScreen
+      ? Boolean(packSnapshot && packOwner &&
+          packSnapshot.workspaceId === packOwner.workspaceId &&
+          current.ownerGeneration === expectedOwnerGeneration)
+      : project?.id === projectId && activeProjectFilePath === projectPath &&
+        version === projectVersion && current.ownerGeneration === expectedOwnerGeneration;
+    if (!ownerStillMatches || current.kind !== "ready") {
+      await retireOpening(opened.browserId);
+      m1dBrowserNotice = "The browser owner changed while it was opening.";
+      return;
+    }
+    m1dReferenceBrowserState = current;
+    if (previousBrowserId !== current.browserId) {
+      m1dReferenceId = null;
+      m1dAddressValue = current.address ?? "";
+      clearM1dPageData();
+    } else if (!m1dAddressValue) {
+      m1dAddressValue = current.address ?? "";
+    }
+    m1dBrowserCleanup.activate(current.browserId);
+    m1dBrowserNotice = navigationNotice(current) ?? "Browser opened.";
+    render();
+    requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
+  } catch (error) {
+    if (openedBrowserId && openedBrowserId !== previousBrowserId) {
+      await retireOpening(openedBrowserId);
+    }
+    m1dBrowserNotice = error instanceof Error ? error.message : String(error);
+  } finally {
+    m1dBrowserOperationPending = false;
+    finishOpening();
+    m1dBrowserOpening = null;
+    updateM1dCleanupButton();
+    render();
+    if (m1dBrowserPaneOpen) {
+      document.getElementById("m1d-reference-browser-address")?.focus();
+      requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
+    }
+  }
 }
 
 function closeActiveCanvas(): void {
@@ -7338,7 +7587,7 @@ function renderSidebar(): void {
   const navIconNames = {
     project: "document",
     references: "link",
-    browser: "link",
+    browser: "globe",
     edition: "edit"
   } as const;
   const navButton = (
@@ -7349,10 +7598,6 @@ function renderSidebar(): void {
     const active = view.kind === target.kind &&
       (target.kind !== "edition" || (view.kind === "edition" && view.id === target.id));
     const element = button(label, () => {
-      if (target.kind === "browser") {
-        openBrowserTab();
-        return;
-      }
       openCanvas(
         target.kind === "edition" ? "edition" : target.kind,
         target.kind === "edition" ? target.id : undefined,
@@ -7431,9 +7676,19 @@ function renderSidebar(): void {
   const details = navButton("Project details", { kind: "project" }, "project");
   explainTreeLabel(details, "Project details", "Set the project name and description. Copilot uses the description to draft a story.");
   projectChildren.append(details);
-  const browser = navButton("Browser", { kind: "browser" }, "browser");
-  explainTreeLabel(browser, "Browser", "Browse a saved web page. Add a local snapshot to Chat when you want to send it.");
+  const browser = button("Browser", openBrowserTab, {
+    className: `nav-item${m1dBrowserPaneOpen || m1dReferenceBrowserState ? " active" : ""}`,
+    ariaLabel: "Browser"
+  });
+  updateFluentButton(browser, { children: [
+    fluentIconContainerElement(navIconNames.browser, "nav-icon"),
+    fluentTextElement("span", "Browser", "nav-label")
+  ] });
+  if (m1dBrowserPaneOpen || m1dReferenceBrowserState) {
+    browser.setAttribute("aria-current", "page");
+  }
   browser.id = "nav-browser";
+  explainTreeLabel(browser, "Browser", "Browse a saved web page. Add a local snapshot to Chat when you want to send it.");
   projectChildren.append(browser);
   const referenceRow = document.createElement("div");
   referenceRow.className = "project-nav-row project-reference-group";
@@ -7618,10 +7873,15 @@ async function closePackWorkspace(): Promise<void> {
 }
 
 async function openPackReference(referenceId: string): Promise<void> {
-  if (m1dReferenceBrowserState || m1dBrowserOpening || m1dBrowserCleanup.size ||
+  if (m1dBrowserOperationPending || m1dBrowserOpening || m1dBrowserCleanup.size ||
       m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError || m1dDialogs.busy) {
-    throw new Error("Close the browser and finish any pending cleanup before opening another.");
+    throw new Error("Finish browser cleanup before opening the saved page.");
   }
+  m1dBrowserPaneOpen = true;
+  if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
+  const existingBrowserId = m1dReferenceBrowserState?.browserId;
+  m1dBrowserOperationPending = true;
+  m1dBrowserNotice = "Opening the saved Pack page…";
   let finishOpening!: () => void;
   m1dBrowserOpening = new Promise<void>((resolve) => { finishOpening = resolve; });
   let openedId: string | null = null;
@@ -7630,12 +7890,36 @@ async function openPackReference(referenceId: string): Promise<void> {
       throw new Error("The Pack workspace owner changed.");
     }
     const openingOwner = packOwner;
-    const state = await window.demoCreator.packWorkspace.openReference(referenceId, openingOwner);
-    openedId = state.browserId;
-    m1dBrowserCleanup.remember(state.browserId);
+    const opened = await window.demoCreator.referenceBrowser.openOwned({
+      kind: "pack",
+      expectedRevision: openingOwner.revision,
+      expectedOwnerGeneration: openingOwner.ownerGeneration
+    });
+    if (opened.kind === "cleanup-pending") {
+      if (m1dReferenceBrowserState?.browserId === opened.browserId) {
+        m1dReferenceBrowserState = null;
+        clearM1dPageData();
+      }
+      m1dBrowserCleanup.remember(opened.browserId);
+      m1dBrowserNotice = "Browser cleanup is still pending.";
+      return;
+    }
+    openedId = opened.browserId;
+    m1dBrowserCleanup.remember(opened.browserId);
     updateM1dCleanupButton();
+    if (opened.ownerGeneration !== openingOwner.ownerGeneration) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    m1dReferenceBrowserState = opened;
+    const state = await window.demoCreator.packWorkspace.openReference(referenceId, openingOwner);
     if (state.kind === "cleanup-pending") {
-      throw new Error("The browser could not open. Browser cleanup is still pending.");
+      if (m1dReferenceBrowserState?.browserId === state.browserId) {
+        m1dReferenceBrowserState = null;
+        clearM1dPageData();
+      }
+      m1dBrowserCleanup.remember(state.browserId);
+      m1dBrowserNotice = "Browser cleanup is still pending.";
+      return;
     }
     m1dReferenceBrowserState = state;
     const current = await window.demoCreator.referenceBrowser.stateV3(state.browserId);
@@ -7651,11 +7935,12 @@ async function openPackReference(referenceId: string): Promise<void> {
     }
     m1dReferenceBrowserState = current;
     m1dBrowserCleanup.activate(state.browserId);
-    m1dAddressValue = "";
+    m1dReferenceId = null;
+    m1dAddressValue = current.address ?? "";
+    clearM1dPageData();
     m1dBrowserNotice = navigationNotice(current) ?? "Browser opened.";
-    packView = "browser";
   } catch (error) {
-    if (openedId && m1dReferenceBrowserState?.browserId === openedId) {
+    if (openedId && openedId !== existingBrowserId && m1dReferenceBrowserState?.browserId === openedId) {
       m1dReferenceBrowserState = null;
       try {
         m1dBrowserCleanup.complete(openedId, await window.demoCreator.referenceBrowser.close(openedId));
@@ -7665,6 +7950,7 @@ async function openPackReference(referenceId: string): Promise<void> {
     }
     throw error;
   } finally {
+    m1dBrowserOperationPending = false;
     finishOpening();
     m1dBrowserOpening = null;
     updateM1dCleanupButton();
@@ -7704,86 +7990,6 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
   if (packScreen) render();
 }
 
-function renderPackBrowser(): HTMLElement {
-  const state = m1dReferenceBrowserState!;
-  const panel = document.createElement("section");
-  panel.className = "reference-browser-panel";
-  panel.setAttribute("aria-label", "Pack reference browser");
-  panel.append(textElement("h2", "App browser"));
-  const status = textElement("p", m1dBrowserNotice, "reference-browser-status");
-  status.id = "m1d-reference-browser-status";
-  status.setAttribute("role", "status");
-  panel.append(status);
-  const toolbar = document.createElement("div");
-  toolbar.className = "reference-browser-toolbar";
-  const history = document.createElement("div");
-  history.className = "reference-browser-history";
-  const historyDisabled = state.kind !== "ready" ||
-    state.navigationStatus === "loading" || m1dBrowserOperationPending;
-  for (const [label, action, unavailable] of [
-    ["Back", "back", !state.canGoBack],
-    ["Forward", "forward", !state.canGoForward],
-    ["Reload", "reload", state.navigationStatus !== "loaded"]
-  ] as const) {
-    const control = button(label, () => { void navigateM1dBrowserHistory(action); }, {
-      disabled: historyDisabled || unavailable,
-      title: label === "Back" ? "Back to the previous page."
-        : label === "Forward" ? "Forward to the next page." : "Reload this page."
-    });
-    control.id = `pack-browser-${label.toLowerCase()}`;
-    history.append(control);
-  }
-  toolbar.append(history);
-  const addressForm = document.createElement("form");
-  addressForm.className = "reference-browser-address";
-  const address = inputField(m1dAddressValue, (value) => { m1dAddressValue = value; }, {
-    placeholder: "https://example.com"
-  });
-  address.setAttribute("aria-label", "Website address");
-  const go = button("Go", () => { void navigateM1dReferenceBrowser(address.value); }, {
-    disabled: state.kind !== "ready" || m1dBrowserOperationPending
-  });
-  go.id = "pack-browser-go";
-  addressForm.append(address, go);
-  addressForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void navigateM1dReferenceBrowser(address.value);
-  });
-  const takeOver = button("Take over", () => handoffM1dBrowser(true), {
-    disabled: state.kind !== "ready" || state.controlState !== "app" ||
-      !state.visible || state.overlayHidden || m1dBrowserOperationPending
-  });
-  takeOver.id = "pack-browser-take-over";
-  const giveBack = button("Give control back", () => handoffM1dBrowser(false), {
-    disabled: state.kind !== "ready" || state.controlState !== "manual" ||
-      !state.visible || state.overlayHidden || m1dBrowserOperationPending
-  });
-  giveBack.id = "pack-browser-give-back";
-  toolbar.append(addressForm);
-  if (state.controlState === "app") toolbar.append(takeOver);
-  if (state.controlState === "manual") toolbar.append(giveBack);
-  if (state.popupStatus && state.popupStatus !== "none") {
-    const closePopup = button("Close sign-in window", () => closeM1dPopup(state.browserId, state.popupGeneration), {
-      disabled: m1dBrowserOperationPending || !state.popupGeneration
-    });
-    closePopup.id = "pack-browser-close-popup";
-    toolbar.append(closePopup);
-  }
-  const close = button("Close browser", closeM1dReferenceBrowser, { disabled: m1dBrowserOperationPending });
-  close.id = "pack-browser-close";
-  toolbar.append(close);
-  panel.append(toolbar);
-  appendBrowserAgentControls(panel, toolbar, state);
-  const viewport = document.createElement("div");
-  viewport.id = "m1d-reference-browser-viewport";
-  viewport.className = "reference-browser-viewport";
-  viewport.setAttribute("role", "region");
-  viewport.setAttribute("aria-label", "Website viewport");
-  viewport.style.minHeight = "480px";
-  panel.append(viewport);
-  return panel;
-}
-
 function renderPackReferencePanel(page: HTMLElement): void {
   page.replaceChildren();
   if (packNotice) {
@@ -7796,13 +8002,6 @@ function renderPackReferencePanel(page: HTMLElement): void {
   }
   if (!packSnapshot) {
     page.append(textElement("p", "Open a Pack workspace to manage references."));
-  } else if (packView === "browser") {
-    if (m1dReferenceBrowserState) {
-      page.append(renderPackBrowser());
-      page.append(textElement("p", "Pack browser capture is not available yet."));
-    } else {
-      page.append(textElement("p", m1dBrowserNotice || "Open a saved reference to use the browser."));
-    }
   } else {
     const references = makeSection("References");
     const address = inputField(packAddress, (value) => { packAddress = value; }, {
@@ -7853,16 +8052,21 @@ function renderContent(): void {
       const tabs = document.createElement("nav");
       tabs.setAttribute("aria-label", "Pack workspace views");
       packTabs = [];
-      for (const [label, target] of [["Editor", "editor"], ["References", "references"], ["Browser", "browser"]] as const) {
+      for (const [label, target] of [["Editor", "editor"], ["References", "references"]] as const) {
         const tab = button(label, () => {
           packView = target;
           render();
-          requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
         });
         tab.dataset.packView = target;
         packTabs.push(tab);
         tabs.append(tab);
       }
+      const browserButton = button("Browser", openBrowserTab);
+      browserButton.dataset.packView = "browser";
+      browserButton.setAttribute("aria-controls", "browser-host");
+      browserButton.setAttribute("aria-pressed", "false");
+      packTabs.push(browserButton);
+      tabs.append(browserButton);
       packCreatorHost.append(back, tabs, host, packReferencePanel);
       disposePackCreator = mountPackCreator(host, {
         api: window.demoCreator,
@@ -7890,8 +8094,17 @@ function renderContent(): void {
     }
     if (packCreatorHost.parentElement !== content) content.replaceChildren(packCreatorHost);
     for (const tab of packTabs) {
-      if (tab.dataset.packView === packView) tab.setAttribute("aria-current", "page");
-      else tab.removeAttribute("aria-current");
+      const browserButton = tab.dataset.packView === "browser";
+      const active = browserButton
+        ? m1dBrowserPaneOpen || m1dReferenceBrowserState !== null
+        : tab.dataset.packView === packView;
+      if (browserButton) {
+        tab.setAttribute("aria-pressed", String(active));
+      } else if (active) {
+        tab.setAttribute("aria-current", "page");
+      } else {
+        tab.removeAttribute("aria-current");
+      }
     }
     if (packEditorPanel) packEditorPanel.hidden = packView !== "editor";
     if (packReferencePanel) {
@@ -7902,7 +8115,7 @@ function renderContent(): void {
     return;
   }
   content.replaceChildren();
-  if (chatState && !chatState.activeCanvasInstanceId && view.kind !== "browser") {
+  if (chatState && !chatState.activeCanvasInstanceId) {
     const empty = emptyState("document", "Choose what to work on",
       "Open an edition, project details, or references from Projects. Your chat stays here.");
     empty.append(button("Open project details", () => openCanvas("project"), {
@@ -7935,8 +8148,6 @@ function renderContent(): void {
     renderProject();
   } else if (view.kind === "references") {
     renderReferences();
-  } else if (view.kind === "browser") {
-    renderBrowser();
   } else {
     const edition = findEdition(view.id);
     if ((editionCanvasPanes.get(edition.id) ?? "editor") === "changes") {
@@ -8057,7 +8268,7 @@ function renderReferences(): void {
     void window.demoCreator.getProjectSettings(filePath).then((state) => {
       if (activeProjectFilePath !== filePath) return;
       resourcePolicy = state;
-      if (view.kind === "references" || view.kind === "browser") render();
+      if (view.kind === "references") render();
     }).catch((error: unknown) => {
       resourceNotice = error instanceof Error ? error.message : String(error);
       if (view.kind === "references") render();
@@ -8159,79 +8370,27 @@ function renderReferences(): void {
     }
     page.append(list);
   }
-  if (m1dReferenceBrowserState) {
-    page.append(createM1dReferenceBrowserPanel());
-  }
-  content.append(page);
-}
-
-function renderBrowser(): void {
-  if (!project) return;
-  content.classList.add("browser-focused");
-  const page = document.createElement("div");
-  page.className = "page reference-browser-page";
-  page.append(
-    textElement("h1", "Browser"),
-    textElement(
-      "p",
-      "Browse a saved web page. Page content stays local until you add a snapshot to Chat.",
-      "page-description"
-    )
-  );
-  if (m1dReferenceBrowserState) {
-    page.append(createM1dReferenceBrowserPanel());
-  } else {
-    const status = textElement("p", m1dBrowserNotice, "reference-browser-status");
-    status.setAttribute("role", "status");
-    status.setAttribute("aria-live", "polite");
-    page.append(status);
-    const links = project.references.filter((reference) =>
-      reference.kind === "webPage" || reference.kind === "figma"
-    );
-    if (links.length) {
-      const list = document.createElement("div");
-      list.className = "reference-list";
-      for (const reference of links) {
-        const row = document.createElement("article");
-        row.className = "reference-row";
-        const title = reference.title?.trim() || reference.uri;
-        row.append(textElement("p", title, "reference-title"));
-        const open = button("Open in Browser", () => {
-          void openM1dReferenceBrowser(reference.id);
-        }, { disabled: isWorkspaceBusy() || projectConflict });
-        open.title = "Open this saved page in the app-owned browser.";
-        open.setAttribute("aria-label", `Open ${title} in Browser`);
-        row.append(open);
-        list.append(row);
-      }
-      page.append(list);
-    } else {
-      const empty = emptyState("link", "Add a web page to References",
-        "Open a saved web page here. You can then browse and add a local snapshot to Chat.");
-      empty.append(button("Open References", () => openCanvas("references"), {
-        className: "button button-quiet"
-      }));
-      page.append(empty);
-    }
-  }
   content.append(page);
 }
 
 async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
   if (m1dBrowserOperationPending || m1dBrowserCleanup.size || m1dBrowserCleanupRestoring ||
-      m1dBrowserCleanupRestoreError || m1dReferenceBrowserState ||
+      m1dBrowserCleanupRestoreError ||
       m1dDialogs.busy) {
-    resourceNotice = "Close the browser and finish any pending cleanup before opening another.";
+    resourceNotice = "Finish browser cleanup before opening the saved page.";
     render();
     return;
   }
   m1dBrowserOperationPending = true;
+  m1dBrowserPaneOpen = true;
   let finishOpening!: () => void;
   m1dBrowserOpening = new Promise<void>((resolve) => { finishOpening = resolve; });
   m1dBrowserNotice = "Opening the app browser…";
+  render();
   const projectPath = activeProjectFilePath;
   const projectId = project?.id;
   const projectVersion = version;
+  const existingBrowserId = m1dReferenceBrowserState?.browserId;
   let openingBrowserId: string | null = null;
   const retireOpening = async (browserId: string): Promise<void> => {
     try {
@@ -8243,24 +8402,47 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     updateM1dCleanupButton();
   };
   try {
-    const owner = await window.demoCreator.referenceBrowser.projectOwner();
-    const state = await window.demoCreator.referenceBrowser.openProjectReference({
+    const api = window.demoCreator.referenceBrowser;
+    const owner = await api.projectOwner();
+    if (owner.projectVersion !== projectVersion) {
+      throw new Error("The project browser owner changed.");
+    }
+    const owned = await api.openOwned({
+      kind: "project",
+      expectedOwnerVersion: owner.projectVersion,
+      expectedOwnerGeneration: owner.ownerGeneration
+    });
+    if (owned.kind === "cleanup-pending") {
+      if (m1dReferenceBrowserState?.browserId === owned.browserId) {
+        m1dReferenceBrowserState = null;
+        clearM1dPageData();
+      }
+      m1dBrowserCleanup.remember(owned.browserId);
+      updateM1dCleanupButton();
+      m1dBrowserNotice = "Browser cleanup is still pending.";
+      resourceNotice = m1dBrowserNotice;
+      return;
+    }
+    openingBrowserId = owned.browserId;
+    m1dBrowserCleanup.remember(owned.browserId);
+    m1dReferenceBrowserState = owned;
+    const state = await api.openProjectReference({
       protocolVersion: 3,
       referenceId,
       expectedOwnerVersion: owner.projectVersion,
       expectedOwnerGeneration: owner.ownerGeneration
     });
-    openingBrowserId = state.browserId;
-    m1dBrowserCleanup.remember(state.browserId);
-    updateM1dCleanupButton();
     if (state.kind === "cleanup-pending") {
-      if (project?.id === projectId && activeProjectFilePath === projectPath &&
-          version === projectVersion) {
-        resourceNotice = "The browser could not open. Browser cleanup is still pending.";
-        if (view.kind === "references") render();
+      if (m1dReferenceBrowserState?.browserId === state.browserId) {
+        m1dReferenceBrowserState = null;
+        clearM1dPageData();
       }
+      m1dBrowserCleanup.remember(state.browserId);
+      m1dBrowserNotice = "Browser cleanup is still pending.";
+      resourceNotice = m1dBrowserNotice;
       return;
     }
+    updateM1dCleanupButton();
     if (project?.id !== projectId || activeProjectFilePath !== projectPath ||
         version !== projectVersion) {
       await retireOpening(state.browserId);
@@ -8289,11 +8471,10 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     m1dAddressValue = m1dReferenceBrowserState.address ?? "";
     clearM1dPageData();
     m1dBrowserNotice = navigationNotice(m1dReferenceBrowserState) ?? "Browser opened.";
-    view = { kind: "browser" };
     render();
     requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
   } catch (error) {
-    if (openingBrowserId) await retireOpening(openingBrowserId);
+    if (openingBrowserId && openingBrowserId !== existingBrowserId) await retireOpening(openingBrowserId);
     if (openingBrowserId && m1dReferenceBrowserState?.browserId === openingBrowserId) {
       m1dReferenceBrowserState = null;
       clearM1dPageData();
@@ -8302,7 +8483,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
         version === projectVersion) {
       m1dBrowserNotice = error instanceof Error ? error.message : String(error);
       resourceNotice = m1dBrowserNotice;
-      if (view.kind === "references" || view.kind === "browser") render();
+      if (m1dBrowserPaneOpen || view.kind === "references") render();
     }
   } finally {
     m1dBrowserOperationPending = false;
@@ -8310,132 +8491,173 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     m1dBrowserOpening = null;
     updateM1dCleanupButton();
     if (packScreen) updateM1dReferenceBrowserPanel();
-    else if (view.kind === "references" || view.kind === "browser") render();
+    else if (m1dBrowserPaneOpen || view.kind === "references") render();
   }
 }
 
 function createM1dReferenceBrowserPanel(): HTMLElement {
   const state = m1dReferenceBrowserState;
-  if (!state) return document.createElement("section");
   const panel = document.createElement("section");
+  panel.id = "shared-browser-panel";
   panel.className = "reference-browser-panel";
-  panel.setAttribute("aria-label", "App-owned reference browser");
+  panel.setAttribute("aria-label", "Shared browser");
   const status = textElement("p", "", "reference-browser-status");
   status.id = "m1d-reference-browser-status";
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
   const toolbar = document.createElement("div");
   toolbar.className = "reference-browser-toolbar";
+  toolbar.setAttribute("role", "group");
+  toolbar.setAttribute("aria-label", "Browser controls");
+
+  if (!state) {
+    toolbar.append(browserIconButton("Close browser pane", "dismiss", () => {
+      m1dBrowserPaneOpen = false;
+      render();
+    }));
+    status.textContent = m1dBrowserNotice || (m1dBrowserOpening
+      ? "Opening the app browser…"
+      : packScreen
+        ? packOwner ? "Choose Open browser to start." : "Create or open a Pack workspace first."
+        : project ? "Choose Open browser to start." : "Open or create a Project first.");
+    panel.append(toolbar, status);
+    return panel;
+  }
+
   const history = document.createElement("div");
   history.className = "reference-browser-history";
+  history.setAttribute("role", "group");
+  history.setAttribute("aria-label", "Page history");
   const navigationDisabled = state.kind !== "ready" ||
     state.navigationStatus === "loading" || m1dBrowserOperationPending;
   history.append(
-    button("Back", () => { void navigateM1dBrowserHistory("back"); }, {
-      disabled: navigationDisabled || !state.canGoBack,
-      title: "Back to the previous page."
-    }),
-    button("Forward", () => { void navigateM1dBrowserHistory("forward"); }, {
-      disabled: navigationDisabled || !state.canGoForward,
-      title: "Forward to the next page."
-    }),
-    button("Reload", () => { void navigateM1dBrowserHistory("reload"); }, {
-      disabled: navigationDisabled || state.navigationStatus !== "loaded",
-      title: "Reload this page."
-    })
+    browserIconButton("Back", "arrow-left", () => { void navigateM1dBrowserHistory("back"); },
+      navigationDisabled || !state.canGoBack, "m1d-browser-back", { title: "Back to the previous page." }),
+    browserIconButton("Forward", "arrow-right", () => { void navigateM1dBrowserHistory("forward"); },
+      navigationDisabled || !state.canGoForward, "m1d-browser-forward", { title: "Forward to the next page." }),
+    browserIconButton("Reload", "sync", () => { void navigateM1dBrowserHistory("reload"); },
+      state.kind !== "ready" || state.navigationStatus !== "loaded" || m1dBrowserOperationPending,
+      "m1d-browser-reload", { title: "Reload this page." })
   );
   toolbar.append(history);
   const addressForm = document.createElement("form");
   addressForm.className = "reference-browser-address";
-  const address = inputField(m1dAddressValue || state.address || "", (value) => { m1dAddressValue = value; }, {
-    placeholder: "https://example.com"
-  });
+  addressForm.setAttribute("role", "group");
+  addressForm.setAttribute("aria-label", "Address and navigation");
+  const address = inputField(m1dAddressValue || state.address || "", (value) => {
+    m1dAddressValue = value;
+  }, { placeholder: "https://example.com" });
+  address.id = "m1d-reference-browser-address";
   address.setAttribute("aria-label", "Website address");
-  addressForm.append(address, button("Go", () => {
+  addressForm.append(address, browserIconButton("Go", "arrow-right", () => {
     void navigateM1dReferenceBrowser(address.value);
-  }, { disabled: state.kind !== "ready" || m1dBrowserOperationPending }));
+  }, state.kind !== "ready" || m1dBrowserOperationPending, "m1d-browser-go"));
   addressForm.addEventListener("submit", (event) => {
     event.preventDefault();
     void navigateM1dReferenceBrowser(address.value);
   });
   toolbar.append(addressForm);
 
-  if (state.controlState === "app" || state.controlState === "manual") {
-    const takingControl = state.controlState === "app";
-    toolbar.append(button(takingControl ? "Take control" : "Return control", () => {
-      void handoffM1dBrowser(takingControl);
-    }, {
-      disabled: state.kind !== "ready" || !state.visible || state.overlayHidden ||
-        m1dBrowserOperationPending
-    }));
+  if (state.popupStatus && state.popupStatus !== "none") {
+    const popupBar = document.createElement("div");
+    popupBar.className = "reference-browser-popup-bar";
+    popupBar.setAttribute("role", "group");
+    popupBar.setAttribute("aria-label", "Sign-in window");
+    popupBar.append(
+      textElement("span", "Sign-in window"),
+      browserIconButton("Close sign-in window", "dismiss", () => {
+        void closeM1dPopup(state.browserId, state.popupGeneration);
+      }, m1dBrowserOperationPending || !state.popupGeneration, "m1d-browser-close-popup")
+    );
+    toolbar.append(popupBar);
   }
 
+  toolbar.append(browserIconButton(
+    "Close browser",
+    "dismiss",
+    () => { void closeM1dReferenceBrowser(); },
+    m1dBrowserOperationPending,
+    "m1d-browser-close"
+  ));
   panel.append(toolbar, status);
   appendBrowserAgentControls(panel, toolbar, state);
-  toolbar.append(button("Close browser", () => { void closeM1dReferenceBrowser(); }, {
-    disabled: m1dBrowserOperationPending
-  }));
-
-  const popupBar = document.createElement("div");
-  popupBar.className = "reference-browser-popup-bar";
-  if (state.popupStatus && state.popupStatus !== "none") {
-    popupBar.append(textElement("span", "Sign-in window"));
-    popupBar.append(button("Close sign-in window", () => {
-      void closeM1dPopup(state.browserId, state.popupGeneration);
-    }, { disabled: m1dBrowserOperationPending || !state.popupGeneration }));
-    panel.append(popupBar);
-  }
+  panel.append(textElement(
+    "p",
+    "Local debug access stays on until browser close. Other local processes may control this page.",
+    "reference-browser-safety-line"
+  ));
 
   const viewport = document.createElement("div");
   viewport.id = "m1d-reference-browser-viewport";
   viewport.className = "reference-browser-viewport";
   viewport.setAttribute("role", "region");
   viewport.setAttribute("aria-label", "Website viewport");
-  viewport.style.minHeight = "480px";
-  viewport.style.position = "relative";
   panel.append(viewport);
 
-  const addPageMenu = document.createElement("details");
-  addPageMenu.className = "reference-browser-add-page";
-  const addSummary = textElement("summary", "Add page to Chat");
-  addSummary.title = "Choose a page representation to add a local snapshot to Chat.";
-  addPageMenu.append(
-    addSummary,
-    textElement("p", "Choose what to capture. The snapshot stays local until you use Chat Send.")
-  );
-  const representations = document.createElement("div");
-  representations.className = "reference-browser-representations";
-  representations.setAttribute("role", "group");
-  representations.setAttribute("aria-label", "Page content to add to Chat");
-  const availableToAdd = state.kind === "ready" && state.visible && !state.overlayHidden &&
-    !m1dBrowserOperationPending && !isWorkspaceBusy();
-  for (const [value, label] of [
-    ["text-and-viewport", "Visible text and viewport"],
-    ["text", "Visible text"],
-    ["viewport", "Viewport image"]
-  ] as const) {
-    const textAvailable = state.collectorCapabilities.textVisibility === "supported";
-    const imageAvailable = state.collectorCapabilities.viewportRevision === "supported";
-    const representationAvailable = value === "text"
-      ? textAvailable
-      : value === "viewport"
-        ? imageAvailable
-        : textAvailable && imageAvailable;
-    const option = button(label, () => {
-      m1dPageRepresentation = value;
-      addPageMenu.open = false;
-      void readM1dPage();
-    }, { disabled: !availableToAdd || !representationAvailable || m1dPageReviewDirty });
-    option.setAttribute("aria-pressed", String(m1dPageRepresentation === value));
-    option.title = representationAvailable
-      ? `Add the page as ${label.toLowerCase()}.`
-      : "This host does not support this page representation.";
-    representations.append(option);
+  if (m1dReferenceId && !packScreen) {
+    const addPageMenu = document.createElement("details");
+    addPageMenu.className = "reference-browser-add-page";
+    const addSummary = document.createElement("summary");
+    addSummary.setAttribute("aria-label", "Add page to Chat");
+    addSummary.title = "Choose a page representation to add a local snapshot to Chat.";
+    addSummary.append(fluentIcon("add"), textElement("span", "Add page to Chat", "visually-hidden"));
+    addPageMenu.append(
+      addSummary,
+      textElement("p", "Choose what to capture. The snapshot stays local until you use Chat Send.")
+    );
+    const representations = document.createElement("div");
+    representations.className = "reference-browser-representations";
+    representations.setAttribute("role", "group");
+    representations.setAttribute("aria-label", "Page content to add to Chat");
+    const availableToAdd = state.kind === "ready" && state.visible && !state.overlayHidden &&
+      !m1dBrowserOperationPending && !isWorkspaceBusy();
+    for (const [value, label] of [
+      ["text-and-viewport", "Visible text and viewport"],
+      ["text", "Visible text"],
+      ["viewport", "Viewport image"]
+    ] as const) {
+      const textAvailable = state.collectorCapabilities.textVisibility === "supported";
+      const imageAvailable = state.collectorCapabilities.viewportRevision === "supported";
+      const representationAvailable = value === "text"
+        ? textAvailable
+        : value === "viewport"
+          ? imageAvailable
+          : textAvailable && imageAvailable;
+      const option = button(label, () => {
+        m1dPageRepresentation = value;
+        addPageMenu.open = false;
+        void readM1dPage();
+      }, { disabled: !availableToAdd || !representationAvailable || m1dPageReviewDirty });
+      option.setAttribute("aria-pressed", String(m1dPageRepresentation === value));
+      option.title = representationAvailable
+        ? `Add the page as ${label.toLowerCase()}.`
+        : "This host does not support this page representation.";
+      representations.append(option);
+    }
+    addPageMenu.append(representations);
+    panel.append(addPageMenu);
   }
-  addPageMenu.append(representations);
-  panel.append(addPageMenu);
   updateM1dReferenceBrowserPanel();
   return panel;
+}
+
+function browserIconButton(
+  label: string,
+  iconName: FluentIconName,
+  action: () => void | Promise<void>,
+  disabled = false,
+  id?: string,
+  options: { title?: string } = {}
+): HTMLButtonElement {
+  const control = button("", action, {
+    className: "button icon-button",
+    ariaLabel: label,
+    title: options.title ?? label,
+    iconName,
+    disabled
+  });
+  if (id) control.id = id;
+  return control;
 }
 
 function appendBrowserAgentControls(
@@ -8446,35 +8668,80 @@ function appendBrowserAgentControls(
   const sharedHere = m1dBrowserAgentState.sharing &&
     m1dBrowserAgentState.browserId === browserState.browserId;
   const sharedElsewhere = m1dBrowserAgentState.sharing && !sharedHere;
-  const buttonLabel = sharedHere
-    ? "Stop sharing"
-    : sharedElsewhere ? "Share this page instead" : "Share page with agent";
-  toolbar.append(button(buttonLabel, () => {
-    if (sharedHere) void stopSharingBrowserAgent(browserState.browserId);
-    else if (browserState.kind === "ready") void shareBrowserWithAgent(browserState.browserId);
-  }, {
-    disabled: m1dBrowserOperationPending || (!sharedHere &&
-      (browserState.kind !== "ready" || browserState.navigationStatus === "loading"))
-  }));
-  if (sharedHere) {
-    toolbar.append(button("Take control", () => {
-      void stopSharingBrowserAgent(browserState.browserId);
-    }, { disabled: m1dBrowserOperationPending }));
+  const controls = document.createElement("div");
+  controls.className = "reference-browser-toolbar-group";
+  controls.setAttribute("role", "group");
+  controls.setAttribute("aria-label", "Browser access");
+  if (packScreen) {
+    const share = browserIconButton(
+      "Share page with agent",
+      "share",
+      () => {},
+      true,
+      "m1d-browser-share",
+      { title: "Agent browser control is not available in Pack mode." }
+    );
+    share.setAttribute("aria-pressed", "false");
+    controls.append(share);
+  } else {
+    const buttonLabel = sharedHere
+      ? "Stop sharing"
+      : sharedElsewhere ? "Share this page instead" : "Share page with agent";
+    const share = browserIconButton(
+      buttonLabel,
+      sharedHere ? "stop" : "share",
+      () => {
+        if (sharedHere) void stopSharingBrowserAgent(browserState.browserId);
+        else if (browserState.kind === "ready") void shareBrowserWithAgent(browserState.browserId);
+      },
+      m1dBrowserOperationPending || (!sharedHere &&
+        (browserState.kind !== "ready" || browserState.navigationStatus === "loading")),
+      "m1d-browser-share"
+    );
+    share.setAttribute("aria-pressed", String(sharedHere));
+    controls.append(share);
   }
+  if (sharedHere) {
+    controls.append(browserIconButton(
+      "Take control",
+      "dismiss",
+      () => { void stopSharingBrowserAgent(browserState.browserId); },
+      m1dBrowserOperationPending,
+      "m1d-browser-take-control",
+      { title: "Stop sharing and take control of the browser." }
+    ));
+  } else if (browserState.controlState === "app" || browserState.controlState === "manual") {
+    const takingControl = browserState.controlState === "app";
+    controls.append(browserIconButton(
+      takingControl ? "Take control" : "Return control",
+      takingControl ? "stop" : "arrow-redo",
+      () => { void handoffM1dBrowser(takingControl); },
+      browserState.kind !== "ready" || !browserState.visible || browserState.overlayHidden ||
+        m1dBrowserOperationPending,
+      takingControl ? "m1d-browser-take-control" : "m1d-browser-return-control"
+    ));
+  }
+  controls.append(browserIconButton(
+    "Browser access information",
+    "info",
+    () => browserSafetyDialog.showModal(),
+    false,
+    "m1d-browser-safety"
+  ));
+  toolbar.append(controls);
   const notice = textElement(
     "p",
     m1dBrowserAgentState.error ??
-      (sharedHere
-        ? "The agent can read and act on this page during Chat. It acts without asking while sharing is on, including after HTTP or HTTPS redirects. Stop sharing, Take control, or close the browser to end access. Password fields and fields marked for credentials, sign-in codes, or payment details are blocked."
-        : "Sharing is off. Share this page before the agent can read or control it."),
+      (packScreen
+        ? "Agent browser control is not available in Pack mode."
+        : sharedHere
+          ? "The agent can read and act on this page without asking while sharing is on."
+          : "Sharing is off. The agent cannot read or control this page."),
     "reference-browser-agent-status"
   );
   notice.setAttribute("role", "status");
   notice.setAttribute("aria-live", "polite");
   panel.append(notice);
-  panel.append(textElement("p",
-    "Local debugging stays available while this browser is open, even when sharing is off. Other local processes may connect.",
-    "reference-browser-agent-risk"));
 }
 
 async function shareBrowserWithAgent(browserId: string): Promise<void> {
@@ -8683,25 +8950,30 @@ function updateM1dReferenceBrowserPanel(): void {
           ? packScreen ? "The browser is open." : "Page content stays local until you add a snapshot to Chat."
           : "No page content is shared.");
   }
-  if (packScreen && m1dReferenceBrowserState) {
-    const state = m1dReferenceBrowserState;
-    const available = state.kind === "ready" && state.visible && !state.overlayHidden;
-    for (const [id, disabled] of [
-      ["pack-browser-go", state.kind !== "ready" || m1dBrowserOperationPending],
-      ["pack-browser-back", state.kind !== "ready" || state.navigationStatus === "loading" ||
-        m1dBrowserOperationPending || !state.canGoBack],
-      ["pack-browser-forward", state.kind !== "ready" || state.navigationStatus === "loading" ||
-        m1dBrowserOperationPending || !state.canGoForward],
-      ["pack-browser-reload", state.kind !== "ready" || state.navigationStatus !== "loaded" ||
-        m1dBrowserOperationPending],
-      ["pack-browser-take-over", !available || state.controlState !== "app" || m1dBrowserOperationPending],
-      ["pack-browser-give-back", !available || state.controlState !== "manual" || m1dBrowserOperationPending],
-      ["pack-browser-close-popup", m1dBrowserOperationPending || !state.popupGeneration],
-      ["pack-browser-close", m1dBrowserOperationPending]
-    ] as const) {
-      const control = document.querySelector<HTMLButtonElement>(`#${id}`);
-      if (control) updateFluentButton(control, { disabled });
-    }
+  const state = m1dReferenceBrowserState;
+  if (!state) return;
+  const available = state.kind === "ready" && state.visible && !state.overlayHidden;
+  const sharedHere = m1dBrowserAgentState.sharing &&
+    m1dBrowserAgentState.browserId === state.browserId;
+  for (const [id, disabled] of [
+    ["m1d-browser-go", state.kind !== "ready" || m1dBrowserOperationPending],
+    ["m1d-browser-back", state.kind !== "ready" || state.navigationStatus === "loading" ||
+      m1dBrowserOperationPending || !state.canGoBack],
+    ["m1d-browser-forward", state.kind !== "ready" || state.navigationStatus === "loading" ||
+      m1dBrowserOperationPending || !state.canGoForward],
+    ["m1d-browser-reload", state.kind !== "ready" || state.navigationStatus !== "loaded" ||
+      m1dBrowserOperationPending],
+    ["m1d-browser-take-control", m1dBrowserOperationPending ||
+      (sharedHere ? false : !available || state.controlState !== "app")],
+    ["m1d-browser-return-control", !available || state.controlState !== "manual" ||
+      m1dBrowserOperationPending],
+    ["m1d-browser-close-popup", m1dBrowserOperationPending || !state.popupGeneration],
+    ["m1d-browser-close", m1dBrowserOperationPending],
+    ["m1d-browser-share", packScreen || m1dBrowserOperationPending ||
+      (!sharedHere && (state.kind !== "ready" || state.navigationStatus === "loading"))]
+  ] as const) {
+    const control = document.querySelector<HTMLButtonElement>(`#${id}`);
+    if (control) updateFluentButton(control, { disabled });
   }
 }
 
@@ -8711,7 +8983,7 @@ async function layoutM1dReferenceBrowser(): Promise<void> {
   if (!state || state.kind !== "ready") return;
   const bounds = visibleBrowserBounds(
     viewport && viewport.getClientRects().length ? viewport.getBoundingClientRect() : null,
-    content.getClientRects().length ? content.getBoundingClientRect() : null
+    canvasHost.getClientRects().length ? canvasHost.getBoundingClientRect() : null
   );
   try {
     await window.demoCreator.referenceBrowser.layout(state.browserId, {
@@ -9128,7 +9400,10 @@ async function sendM1dReviewedPage(): Promise<void> {
 async function closeM1dReferenceBrowser(): Promise<void> {
   await runM1dBrowserOperation(async () => {
     const state = m1dReferenceBrowserState;
-    if (!state) return;
+    if (!state) {
+      m1dBrowserPaneOpen = false;
+      return;
+    }
     m1dBrowserCleanup.remember(state.browserId);
     updateM1dCleanupButton();
     const result = await window.demoCreator.referenceBrowser.close(state.browserId);
@@ -9138,6 +9413,7 @@ async function closeM1dReferenceBrowser(): Promise<void> {
       clearM1dPageData();
       m1dReferenceBrowserState = null;
     }
+    m1dBrowserPaneOpen = false;
     m1dBrowserNotice = result.kind === "cleanup-pending"
       ? "Browser cleanup is still pending."
       : "Browser closed.";
@@ -11130,6 +11406,12 @@ root.addEventListener("click", (event) => {
 });
 
 mustGet<HTMLButtonElement>("#open-project-button").addEventListener("click", () => run(openProject));
+mustGet<HTMLButtonElement>("#open-browser-button").addEventListener("click", () => {
+  void openSharedBrowser();
+});
+mustGet<HTMLButtonElement>("#browser-safety-close").addEventListener("click", () => {
+  browserSafetyDialog.close();
+});
 mustGet<HTMLButtonElement>("#new-pack-button").addEventListener("click", () => run(openPackWorkspace));
 mustGet<HTMLButtonElement>("#reload-project-button").addEventListener("click", () => run(reloadProject));
 mustGet<HTMLButtonElement>("#retry-project-save").addEventListener("click", () => run(async () => { await saveProject(); render(); }));
@@ -11546,6 +11828,7 @@ mustGet<HTMLButtonElement>("#show-chat").addEventListener("click", () =>
 canvasTabs.addEventListener("keydown", handleEditionCanvasTabKeydown);
 configurePanelSplitter(projectsSplitter, "projects");
 configurePanelSplitter(chatSplitter, "chat");
+configureBrowserPaneSplitter();
 window.addEventListener("resize", syncPanelLayout);
 window.demoCreator.onProjectAutosaveState(receiveAutosaveState);
 window.demoCreator.onSdkCanvasNavigation(receiveSdkCanvasNavigation);

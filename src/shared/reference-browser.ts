@@ -11,6 +11,7 @@ export const referenceBrowserChannels = {
   state: "reference-browser:state",
   stateV3: "reference-browser:state-v3",
   projectOwner: "reference-browser:project-owner",
+  packOwner: "reference-browser:pack-owner",
   navigateReference: "reference-browser:navigate-reference",
   goBack: "reference-browser:go-back",
   goForward: "reference-browser:go-forward",
@@ -23,7 +24,9 @@ export const referenceBrowserChannels = {
   releaseOverlay: "reference-browser:release-overlay",
   stateChanged: "reference-browser:state-changed",
   stateChangedV3: "reference-browser:state-changed-v3",
+  openOwned: "reference-browser:open-owned",
   openProjectReference: "reference-browser:open-project-reference",
+  openPackReference: "reference-browser:open-pack-reference",
   connectSite: "reference-browser:connect-site",
   completeSiteConnect: "reference-browser:complete-site-connect",
   disconnectSite: "reference-browser:disconnect-site",
@@ -95,6 +98,18 @@ export type ProjectReferenceOpenResultV3 =
   | ReferenceBrowserStateV3
   | { kind: "cleanup-pending"; browserId: string };
 
+export type ReferenceBrowserOwnerOpenRequestV3 =
+  | {
+      kind: "project";
+      expectedOwnerVersion: string;
+      expectedOwnerGeneration: number;
+    }
+  | {
+      kind: "pack";
+      expectedRevision: number;
+      expectedOwnerGeneration: number;
+    };
+
 export type ReferenceBrowserCloseResult =
   | { kind: "closed" }
   | { kind: "cleanup-pending" };
@@ -145,7 +160,7 @@ export interface ReferenceBrowserStoppedState {
 
 export type ReferenceBrowserState = ReferenceBrowserReadyState | ReferenceBrowserStoppedState;
 
-export type ReferenceBrowserPageModeV3 = "fixture" | "public" | "authenticated";
+export type ReferenceBrowserPageModeV3 = "fixture" | "public" | "authenticated" | "unreferenced";
 export type ReferenceBrowserControlStateV3 =
   | "app" | "taking-over" | "manual" | "returning" | "stopped";
 
@@ -376,8 +391,19 @@ export interface ReferenceBrowserStateChanged {
 
 export interface ReferenceBrowserApi {
   open(sourceId: ReferenceBrowserSourceId): Promise<ReferenceBrowserOpenResult>;
+  openOwned(input: ReferenceBrowserOwnerOpenRequestV3): Promise<ProjectReferenceOpenResultV3>;
   openProjectReference(input: ReferenceSiteActionV3): Promise<ProjectReferenceOpenResultV3>;
+  openPackReference(input: {
+    referenceId: string;
+    expectedRevision: number;
+    expectedOwnerGeneration: number;
+  }): Promise<ProjectReferenceOpenResultV3>;
   projectOwner(): Promise<ProjectReferenceOwnerSnapshotV3>;
+  packOwner(): Promise<{
+    workspaceId: string;
+    revision: number;
+    ownerGeneration: number;
+  }>;
   navigateReference(browserId: string, url: string): Promise<ReferenceBrowserStateV3>;
   goBack(browserId: string): Promise<ReferenceBrowserStateV3>;
   goForward(browserId: string): Promise<ReferenceBrowserStateV3>;

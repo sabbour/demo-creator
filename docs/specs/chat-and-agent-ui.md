@@ -31,11 +31,12 @@ checking and the connection card below extend the existing startup check.
 Their acceptance criteria remain Planned; this amendment does not change
 CHAT-56's account-quota contract.
 
-**Status of CHAT-58:** Accepted on 2026-11-11. The Browser tab, familiar
+**Status of CHAT-58:** Accepted on 2026-11-11. The shared browser pane, familiar
 navigation controls, one **Add page to Chat** control, and a timestamped,
 inspectable, removable snapshot chip use the normal workspace and composer.
-No Connect or separate browser Send is required. Implementation and live GUI
-acceptance are not established by this document.
+No Connect or separate browser Send is required. CAP-26 and ADR 0020 replace
+the Browser-only placement. Implementation and live GUI acceptance are not
+established by this document.
 
 **Live browser control:** The author requested this capability and chose
 Playwright over loopback CDP on 2026-11-11. The accepted sharing and approval
@@ -425,11 +426,12 @@ approval amendment, and CHAT-58 identified below. Their acceptance checks
 are **Planned**. They take precedence over the baseline only for the behaviors
 they explicitly replace.
 
-#### Browser tab and snapshot chip — Accepted
+#### Browser pane and snapshot chip — Accepted
 
-- **CHAT-58:** Keep the existing WebView2 browser as a normal tab in the
-  middle canvas, with Chat available. Project and Pack use the same controls
-  but retain separate owners and conversations. The tab has Back, Forward,
+- **CHAT-58:** Keep the existing WebView2 browser in the shared workspace
+  pane defined by CAP-26, with Chat available where the current workspace
+  supports it. Project and Pack retain separate owners and conversations.
+  The pane has Back, Forward,
   Reload, an address bar with Enter navigation, and one **Add page to Chat**
   control. Author browsing and site sign-in require no Copilot connection,
   Connect action, or recorded sign-in completion.
@@ -2286,7 +2288,7 @@ validated actions.
   | Storyboard | Cues by chapter and persona, with the total-time meter | `open(cueId)`, `select(cueId)` |
   | Choreography timeline | Actions over the narration waveform and words, with warnings | `open(cueId)`, `select(actionId)`, `seek(t)`, `runGate()` |
   | Live preview | The edition in narrated, stage, or record mode | `setMode(mode)`, `seek(t)` |
-  | Capture browser | Normal middle-canvas Browser tab with navigation and Add page to Chat; show sharing and action approval for live agent control | CHAT-58/CAP-24 UI Accepted on 2026-11-11. CAP-25 Playwright control of an explicitly shared WebView2 page Accepted on 2026-11-11; implementation and packaged-app acceptance remain Planned. |
+  | Capture browser | Shared workspace pane beside the active task, with navigation and Add page to Chat where supported | CHAT-58/CAP-24 UI and CAP-26/ADR 0020 placement Accepted on 2026-11-11. CAP-25 Playwright control of an explicitly shared WebView2 page Accepted on 2026-11-11; implementation and packaged-app acceptance remain Planned. |
   | Surface studio | A surface beside its reference, with diff | `open(surfaceId)`, `compare(reference)` |
   | Film player | A film with chapters and captions | `open(filmId)`, `seek(t)` |
   | Publish | Versions, deploy progress, and rollback | `open(edition)` |
@@ -3078,7 +3080,7 @@ authorized implementation/validation task; none occurs during this design.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| Browser capture uses the normal canvas and composer (CHAT-58). | Project and Pack UI fixtures verify the middle Browser tab, history/address controls and one Add page to Chat action without Connect. Add, inspect, edit, remove, refresh and Send a timestamped chip; assert preserved message, exact selected bytes, no extra Send/approval or implicit live sharing, and correct native overlay acknowledgement. A later authorized live GUI check is separate from fixtures. | Planned |
+| Browser capture uses the shared pane and composer where supported (CHAT-58/CAP-26). | Verify the pane stays beside active Project work and all five CAP-26 tasks. In a supported Chat context, verify history/address controls and one Add page to Chat action without Connect. Add, inspect, edit, remove, refresh and Send a timestamped chip; assert preserved message, exact selected bytes, no extra Send/approval or implicit live sharing, and correct native overlay acknowledgement. A later authorized live GUI check is separate from fixtures. | Planned |
 | The task-default model is clear and controllable before Send or Create. | With injected inventories, exercise both tiers, pending and unavailable resolution, manual override and return to task default, stale task context, and an account change. Check the displayed model matches the request, the draft survives, and no second approval or hidden model request occurs. | Planned |
 | Pack and Project use separate chat surfaces with shared controls and scoped Canvas authority. | Verify distinct conversations, session ownership, histories, prompts, and tools, without implicit cross-context transfer. Exercise the shared composer, messages, inline approvals, A2UI renderer, and Canvas actions in both surfaces. Fake SDK and protocol tests open the three Pack tabs from validated actions; reject foreign, stale and forged bindings, unavailable SDK, unauthorized Send or acceptance through A2UI, and all answer actions without explicit author activation. Confirm untrusted gallery code cannot invoke SDK canvas or host actions. | Planned |
 | Copilot checks automatically without a manual-first row (CHAT-36/44 readiness amendment). | With a deferred fake SDK, exercise startup and Copilot Settings entry together. Assert one owned check, a visible labelled Fluent spinner and polite status while pending, no manual-first Check button, and Ready only after authentication, model validation, and identity recheck. Reopen, search, select, and render Settings repeatedly; assert no extra settled checks or automatic failure retry. Explicit Retry starts one new attempt. | Planned |

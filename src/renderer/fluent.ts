@@ -31,6 +31,9 @@ import {
   webLightTheme
 } from "@fluentui/react-components";
 import {
+  ArrowLeftRegular,
+  ArrowRedoRegular,
+  ArrowRightRegular,
   AddRegular,
   ArrowUpRegular,
   ArrowMaximizeRegular,
@@ -48,7 +51,10 @@ import {
   EditRegular,
   FolderOpenRegular,
   ImageRegular,
+  InfoRegular,
   LinkRegular,
+  ShareRegular,
+  GlobeRegular,
   MicRegular,
   MoreHorizontalRegular,
   PanelLeftContractRegular,
@@ -70,6 +76,9 @@ import { ComposerSettings, type ComposerSettingsState } from "./composer-setting
 
 export const fluentIcons = {
   add: AddRegular,
+  "arrow-left": ArrowLeftRegular,
+  "arrow-right": ArrowRightRegular,
+  "arrow-redo": ArrowRedoRegular,
   move: ArrowMoveRegular,
   sync: ArrowSyncRegular,
   undo: ArrowUndoRegular,
@@ -86,7 +95,9 @@ export const fluentIcons = {
   document: DocumentRegular,
   edit: EditRegular,
   folder: FolderOpenRegular,
+  globe: GlobeRegular,
   image: ImageRegular,
+  info: InfoRegular,
   link: LinkRegular,
   microphone: MicRegular,
   more: MoreHorizontalRegular,
@@ -96,6 +107,7 @@ export const fluentIcons = {
   "panel-right-expand": PanelRightExpandRegular,
   save: SaveRegular,
   search: SearchRegular,
+  share: ShareRegular,
   send: ArrowUpRegular,
   settings: SettingsRegular,
   stop: StopRegular,

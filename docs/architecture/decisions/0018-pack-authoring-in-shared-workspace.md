@@ -7,11 +7,13 @@ validation remain Planned.
 
 ## Context
 
-Pack creation currently has its own form and browser placement. The normal
-chat panel is hidden on the Pack screen. The author wants one guided flow:
+At the time of this decision, Pack creation had its own form and browser
+placement. The normal chat panel is hidden on the Pack screen. The author
+wants one guided flow:
 automatic Pack generation, visible agent work, a live interactive gallery,
 and familiar chat for later changes. A reusable Pack must serve more than one
-scenario. The reference browser must open in its own canvas tab.
+scenario. The reference browser now uses the shared workspace pane in
+[ADR 0020](./0020-shared-browser-workspace-pane.md), not its own canvas tab.
 
 [ADR 0008](./0008-chat-with-a2ui-surfaces-and-canvases.md) accepts a bounded
 M1b foundation and proposes further SDK canvas and A2UI integration. It does
@@ -41,11 +43,11 @@ A Pack creation run starts from the author's explicit Create action and uses
 a Pack-specific system prompt and bounded tools. Pack Chat shows
 actual events from that run, not invented progress.
 
-Register Pack gallery, references, and browser canvas types through the
-existing proposed SDK canvas integration where supported. The app owns the
-renderer, tab lifecycle, and action authorization. A browser tab hosts the
-existing app-owned capture browser; it is not the isolated gallery. The
-gallery uses ADR 0017's accepted isolated helper by default.
+Register Pack gallery and references through the existing proposed SDK canvas
+integration where supported. The shared app browser pane is a host-owned
+native surface, not an SDK canvas or the isolated gallery. The app owns its
+renderer, pane lifecycle, and action authorization. The gallery uses
+ADR 0017's accepted isolated helper by default.
 ADR 0017's scoped revision of 2026-11-11 also retains
 explicitly selected non-isolated preview as an ordinary Windows process with
 no containment. Canvas registration does not transfer SDK or app authority
@@ -94,7 +96,8 @@ The author can follow one task without coordinating separate generation
 buttons. The app must distinguish authentic progress, local candidate
 changes, reviewed evidence, and accepted library versions. SDK canvas and
 A2UI support are dependencies, not proof of implementation.
-Native browser tab ownership and gallery embedding need platform tests.
+Native browser pane ownership, layout, and gallery embedding need platform
+tests.
 When the SDK, browser, model, or isolation is unavailable, the workspace
 must preserve work and explain the next permitted action; it must not use a
 less isolated fallback. Non-isolated preview requires the author's explicit

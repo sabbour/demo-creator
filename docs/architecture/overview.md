@@ -412,8 +412,9 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0015](./decisions/0015-windows-video-tool-path-boundary.md) | Validate local video-tool paths and the fixed WinGet alias with an independent Windows-only Node-API helper | Proposed; native implementation, package checks and acceptance remain Planned |
 | [ADR 0016](./decisions/0016-local-portable-permission-policy.md) | Evaluate scoped permissions locally with portable OPA/Rego policy | Accepted, including inline approval and the Pack-preview-specific gate; implementation evidence is tracked in the shared-permissions specification |
 | [ADR 0017](./decisions/0017-isolated-pack-preview-helper.md) | Show an isolated interactive Pack gallery | Accepted; implementation and packaged native acceptance remain Planned |
-| [ADR 0018](./decisions/0018-pack-authoring-in-shared-workspace.md) | Author Packs with shared chat controls and canvases | Accepted; implementation and validation remain Planned |
+| [ADR 0018](./decisions/0018-pack-authoring-in-shared-workspace.md) | Author Packs with shared chat controls and canvases | Accepted; browser-canvas placement superseded by ADR 0020; other implementation and validation remain Planned |
 | [ADR 0019](./decisions/0019-main-owned-live-browser-control.md) | Control an explicitly shared WebView2 page with Playwright over loopback CDP | Accepted; implementation validation and packaged-app acceptance remain Planned |
+| [ADR 0020](./decisions/0020-shared-browser-workspace-pane.md) | Keep the live browser in a shared workspace pane | Accepted on 2026-11-11; implementation and acceptance remain Planned |
 
 ## 10. Quality Requirements
 

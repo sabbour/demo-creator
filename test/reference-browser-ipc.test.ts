@@ -322,7 +322,8 @@ test("preload exposes only typed operations through its factory", async () => {
     "completeSiteConnect", "connectSite", "disconnectSite",
     "focus", "giveControlBack", "goBack", "goForward", "hideForOverlay", "layout", "navigateReference",
     "onPageEvidenceStateChanged", "onStateChanged", "onStateChangedV3", "onTabOut",
-    "open", "openProjectReference", "pendingCleanup", "prepareReviewedPageRequest", "projectOwner",
+    "open", "openOwned", "openPackReference", "openProjectReference", "packOwner",
+    "pendingCleanup", "prepareReviewedPageRequest", "projectOwner",
     "readPageLocal", "releaseOverlay", "reloadReference", "retryCleanup", "sendWithReviewedPage", "state", "stateV3",
     "takeOver", "updatePageReview"
   ]);

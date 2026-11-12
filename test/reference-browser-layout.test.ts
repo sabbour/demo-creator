@@ -41,6 +41,10 @@ test("layout follows scroll and view changes without exposing a hidden surface",
       getClientRects: () => [1],
       getBoundingClientRect: () => ({ x: 10, y: 20, width: 100, height: 80 })
     },
+    canvasHost: {
+      getClientRects: () => [1],
+      getBoundingClientRect: () => ({ x: 10, y: 20, width: 100, height: 80 })
+    },
     window: { demoCreator: { referenceBrowser: {
       layout: async (_id: string, value: typeof calls[number]) => { calls.push(value); }
     } } }
@@ -56,4 +60,141 @@ test("layout follows scroll and view changes without exposing a hidden surface",
   assert.equal(calls[1]?.width, 0);
   assert.equal(calls[1]?.height, 0);
   assert.equal(calls[1]?.sequence, 2);
+});
+
+test("the shared pane opens under the active Project or Pack owner", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "openSharedBrowser");
+  assert.ok(declaration);
+  const ownerRequests: unknown[] = [];
+  const states = new Map<string, { kind: string; browserId: string; ownerGeneration: number }>();
+  const context = {
+    m1dBrowserPaneOpen: false,
+    canvasPanelCollapsed: false,
+    m1dBrowserOperationPending: false,
+    m1dBrowserOpening: null as Promise<void> | null,
+    m1dBrowserCleanup: {
+      pending: new Set<string>(),
+      get size() { return this.pending.size; },
+      remember(id: string) { this.pending.add(id); },
+      activate(id: string) { this.pending.delete(id); }
+    },
+    m1dBrowserCleanupRestoring: false,
+    m1dBrowserCleanupRestoreError: null,
+    m1dDialogs: { busy: false },
+    m1dBrowserNotice: "",
+    packScreen: false,
+    packSnapshot: null as { workspaceId: string; revision: number } | null,
+    packOwner: null as { workspaceId: string; revision: number; ownerGeneration: number } | null,
+    project: { id: "project-1" } as { id: string } | null,
+    activeProjectFilePath: "C:\\projects\\demo.yaml",
+    version: "project-version",
+    m1dReferenceBrowserState: null as typeof states extends Map<string, infer T> ? T | null : never,
+    m1dReferenceId: "saved-reference",
+    m1dAddressValue: "",
+    m1dOpeningClosePending: new Set<string>(),
+    window: {
+      demoCreator: {
+        referenceBrowser: {
+          projectOwner: async () => ({ projectVersion: "project-version", ownerGeneration: 3 }),
+          packOwner: async () => ({ workspaceId: "pack-1", revision: 4, ownerGeneration: 7 }),
+          openOwned: async (request: Record<string, unknown>) => {
+            ownerRequests.push(request);
+            const state = {
+              kind: "ready",
+              browserId: `browser-${ownerRequests.length}`,
+              ownerGeneration: request.expectedOwnerGeneration as number
+            };
+            states.set(state.browserId, state);
+            return state;
+          },
+          stateV3: async (browserId: string) => states.get(browserId)!
+        }
+      }
+    },
+    setPanelCollapsed: () => {},
+    render: () => {},
+    updateM1dCleanupButton: () => {},
+    clearM1dPageData: () => {},
+    navigationNotice: () => null,
+    layoutM1dReferenceBrowser: async () => {},
+    requestAnimationFrame: () => {},
+    document: { getElementById: () => null }
+  };
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  const open = runInNewContext(`${code}; openSharedBrowser`, context) as () => Promise<void>;
+
+  await open();
+  assert.deepEqual(JSON.parse(JSON.stringify(ownerRequests[0])), {
+    kind: "project",
+    expectedOwnerVersion: "project-version",
+    expectedOwnerGeneration: 3
+  });
+  assert.equal(context.m1dBrowserPaneOpen, true);
+  assert.equal(context.m1dReferenceBrowserState?.browserId, "browser-1");
+
+  context.packScreen = true;
+  context.packSnapshot = { workspaceId: "pack-1", revision: 4 };
+  context.packOwner = { workspaceId: "pack-1", revision: 4, ownerGeneration: 7 };
+  await open();
+  assert.deepEqual(JSON.parse(JSON.stringify(ownerRequests[1])), {
+    kind: "pack",
+    expectedRevision: 4,
+    expectedOwnerGeneration: 7
+  });
+  assert.equal(context.m1dReferenceBrowserState?.browserId, "browser-2");
+});
+
+test("the browser share control exposes its acknowledged state", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "appendBrowserAgentControls");
+  assert.ok(declaration);
+  class Element {
+    children: Element[] = [];
+    attributes = new Map<string, string>();
+    className = "";
+    label = "";
+    disabled = false;
+    append(...children: Element[]) { this.children.push(...children); }
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+  }
+  const context = {
+    m1dBrowserAgentState: { browserId: "browser", sharing: false, error: null },
+    packScreen: false,
+    m1dBrowserOperationPending: false,
+    document: { createElement: () => new Element() },
+    browserSafetyDialog: { showModal: () => {} },
+    browserIconButton: (label: string, _icon: string, _action: () => void,
+      disabled = false) => Object.assign(new Element(), { label, disabled }),
+    textElement: (_tag: string, label: string) => Object.assign(new Element(), { label })
+  };
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  const render = runInNewContext(`${code}; appendBrowserAgentControls`, context) as (
+    panel: Element, toolbar: Element, state: Record<string, unknown>
+  ) => void;
+  const state = {
+    kind: "ready", browserId: "browser", controlState: "app", visible: true,
+    overlayHidden: false, navigationStatus: "loaded"
+  };
+  const renderState = () => {
+    const toolbar = new Element();
+    render(new Element(), toolbar, state);
+    return toolbar.children[0]?.children[0];
+  };
+
+  assert.equal(renderState()?.attributes.get("aria-pressed"), "false");
+  context.m1dBrowserAgentState.sharing = true;
+  assert.equal(renderState()?.attributes.get("aria-pressed"), "true");
+  context.packScreen = true;
+  const packShare = renderState();
+  assert.equal(packShare?.attributes.get("aria-pressed"), "false");
+  assert.equal(packShare?.disabled, true);
 });
