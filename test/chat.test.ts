@@ -4,11 +4,15 @@ import path from "node:path";
 import test from "node:test";
 import { ChatMetadataStore, projectContextForMetadata } from "../src/main/chat-metadata-store.js";
 import { ChatService } from "../src/main/chat-service.js";
+import { sendAndRecordChatTurn } from "../src/main/chat-ipc.js";
+import { randomUUID } from "node:crypto";
 import type { CopilotService } from "../src/main/copilot.js";
 import { ExternalProjectEditError, ProjectStore } from "../src/main/project-store.js";
 import {
   buildStoryDiff,
   defaultChatUiState,
+  type ChatSendResult,
+  type ChatBatchSendResult,
   type ChatUiState
 } from "../src/shared/chat.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
@@ -972,6 +976,60 @@ test("batch requests reject malformed, duplicate, missing, and stale stable targ
   }
 });
 
+test("batch follow-up sends earlier context and keeps the pending proposal after failure", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    addSecondEdition(project);
+    const saved = await setup.store.save(project, setup.version);
+    const copilot = fakeCopilot();
+    const chat = makeChatService(setup.store, copilot.copilot);
+    const first = await chat.sendBatchMessage(
+      "Revise both stories.",
+      ["edition-1", "edition-2"],
+      "model-1",
+      saved.version
+    );
+    const history = [{ role: "user" as const, text: "Earlier instruction." }];
+    let followupPrompt: Record<string, unknown> | undefined;
+    copilot.setBatchResponder(async (prompt) => {
+      followupPrompt = JSON.parse(prompt) as Record<string, unknown>;
+      throw new Error("The follow-up failed.");
+    });
+
+    await assert.rejects(() => chat.sendBatchMessage(
+      "Make the opening shorter.",
+      ["edition-1", "edition-2"],
+      "model-1",
+      saved.version,
+      undefined,
+      undefined,
+      history
+    ), /The follow-up failed/);
+    assert.deepEqual(followupPrompt?.history, history);
+    const proposal = followupPrompt?.proposal as {
+      editions: Array<{ editionId: string; story: Story }>;
+    } | undefined;
+    assert.deepEqual(
+      proposal?.editions.map(({ editionId, story }) => ({
+        editionId,
+        narration: story.cues[0]?.narration
+      })),
+      first.candidate.editions.map(({ editionId, story }) => ({
+        editionId,
+        narration: story.cues[0]?.narration
+      }))
+    );
+
+    await chat.applyBatchCandidate(first.candidate.candidateId);
+    const applied = setup.store.getSavedProject();
+    assert.equal(applied.editions[0]?.story.cues[0]?.narration, "Revised edition-1.");
+    assert.equal(applied.editions[1]?.story.cues[0]?.narration, "Revised edition-2.");
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
 test("batch Apply rejects a proposal after an external project write", async () => {
   const setup = await setupProject();
   try {
@@ -1468,6 +1526,264 @@ test("chat metadata restores stable canvas selection and marks pending requests 
     );
     assert.equal(restored.state.messages[0]?.outcome, "interrupted");
     assert.match(restored.notice, /interrupted/i);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("chat sessions archive old turns and reject late writes to the archived session", async () => {
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const metadata = new ChatMetadataStore(userData);
+    const sessionId = await metadata.ensureSession(context, ["edition-1"]);
+    const userMessageId = "00000000-0000-4000-8000-000000000011";
+    const state = (await metadata.load(context)).state;
+    state.messages.push({
+      id: userMessageId,
+      role: "user",
+      text: "Revise the opening.",
+      createdAt: new Date().toISOString(),
+      outcome: "pending",
+      sessionId,
+      targetEditionIds: ["edition-1"],
+      deliveryOutcome: "pending"
+    });
+    await metadata.save(context, state);
+
+    await metadata.recordCompletedTurn(
+      context,
+      sessionId,
+      ["edition-1"],
+      userMessageId,
+      "Revise the opening.",
+      "I revised the opening.",
+      "00000000-0000-4000-8000-000000000012"
+    );
+    const reset = await metadata.resetSession(context, ["edition-1"]);
+    const nextSession = reset.sessions.find((session) => !session.archived);
+    assert.ok(nextSession);
+    assert.notEqual(nextSession.id, sessionId);
+    assert.equal(reset.sessions.find((session) => session.id === sessionId)?.archived, true);
+    assert.deepEqual(await metadata.history(context, nextSession.id), []);
+
+    const lateWrite = structuredClone(reset);
+    const archivedUser = lateWrite.messages.find((entry) => entry.id === userMessageId);
+    assert.ok(archivedUser);
+    archivedUser.text = "A stale overwrite.";
+    lateWrite.messages.push({
+      id: "late-archived-message",
+      role: "user",
+      text: "A stale send.",
+      createdAt: new Date().toISOString(),
+      outcome: "sent",
+      sessionId,
+      targetEditionIds: ["edition-1"],
+      deliveryOutcome: "sent"
+    });
+    await metadata.save(context, lateWrite);
+    const restored = await metadata.load(context);
+    assert.equal(restored.state.messages.some((entry) => entry.id === "late-archived-message"), false);
+    assert.equal(
+      restored.state.messages.find((entry) => entry.id === userMessageId)?.text,
+      "Revise the opening."
+    );
+    assert.deepEqual(await metadata.history(context, nextSession.id), []);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("chat history keeps the newest 40 messages and stops at 48,000 characters", async () => {
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const metadata = new ChatMetadataStore(userData);
+    const sessionId = await metadata.ensureSession(context, ["edition-1"]);
+    const state = (await metadata.load(context)).state;
+    const binding = { sessionId, targetEditionIds: ["edition-1"], deliveryOutcome: "sent" as const };
+    state.messages.push(...Array.from({ length: 42 }, (_, index) => ({
+      id: `short-${index}`,
+      role: index % 2 ? "assistant" as const : "user" as const,
+      text: `turn-${index}`,
+      createdAt: new Date().toISOString(),
+      outcome: "sent" as const,
+      ...binding
+    })));
+    await metadata.save(context, state);
+    const recent = await metadata.history(context, sessionId);
+    assert.equal(recent.length, 40);
+    assert.equal(recent[0]?.text, "turn-2");
+    assert.equal(recent.at(-1)?.text, "turn-41");
+
+    const boundedState = await metadata.load(context);
+    boundedState.state.messages.push(...Array.from({ length: 5 }, (_, index) => ({
+      id: `large-${index}`,
+      role: "user" as const,
+      text: "x".repeat(12_000),
+      createdAt: new Date().toISOString(),
+      outcome: "sent" as const,
+      ...binding
+    })));
+    await metadata.save(context, boundedState.state);
+    const bounded = await metadata.history(context, sessionId);
+    assert.equal(bounded.length, 4);
+    assert.equal(bounded.reduce((total, turn) => total + turn.text.length, 0), 48_000);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+test("CHAT-60 prunes merged and completed history at 200 entries without dropping the newest turn", async () => {
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+    const metadata = new ChatMetadataStore(userData);
+    const sessionId = await metadata.ensureSession(context, ["edition-1"]);
+    const archivedId = randomUUID();
+    const state = (await metadata.load(context)).state;
+    state.sessions.push({ id: archivedId, editionIds: ["edition-1"], archived: true });
+    state.messages = Array.from({ length: 200 }, (_, index) => ({
+      id: randomUUID(), role: "user", text: `Turn ${index}`,
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+      outcome: "sent", deliveryOutcome: "sent",
+      sessionId: index === 199 ? archivedId : sessionId, targetEditionIds: ["edition-1"]
+    }));
+    await metadata.save(context, state);
+    const pending = {
+      id: randomUUID(), role: "user" as const, text: "Newest pending turn",
+      createdAt: new Date().toISOString(), outcome: "pending" as const,
+      deliveryOutcome: "pending" as const, sessionId, targetEditionIds: ["edition-1"]
+    };
+    const merged = await metadata.save(context, { ...state, messages: [pending] });
+    assert.equal(merged.messages.length, 200);
+    assert.equal(merged.messages.at(-1)?.id, pending.id);
+    assert.equal(merged.messages[0]?.id, state.messages[0]?.id);
+    assert.equal(merged.sessions.some((session) => session.id === archivedId), false);
+    const recorded = await metadata.recordCompletedTurn(
+      context, sessionId, ["edition-1"], pending.id, pending.text, "Completed newest turn.", randomUUID()
+    );
+    assert.equal(recorded.state.messages.length, 200);
+    assert.equal(recorded.state.messages[0]?.id, state.messages[1]?.id);
+    assert.deepEqual(recorded.state.messages.slice(-2).map((entry) => [entry.text, entry.deliveryOutcome]), [
+      [pending.text, "sent"], ["Completed newest turn.", "sent"]
+    ]);
+    assert.equal((await metadata.load(context)).state.messages.length, 200);
+    assert.equal((await metadata.save(context, recorded.state)).messages.length, 200);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
+for (const batch of [false, true]) {
+  test(`CHAT-60 retains a completed ${batch ? "batch" : "single"} refinement when metadata replacement fails`, async () => {
+    const setup = await setupProject();
+    try {
+      if (batch) {
+        const project = setup.store.getSavedProject();
+        addSecondEdition(project);
+        await setup.store.save(project, setup.version);
+      }
+      const context = setup.store.getOpenProjectContext();
+      const targets = batch ? ["edition-1", "edition-2"] : ["edition-1"];
+      const userData = path.join(setup.directory, "user-data");
+      await mkdir(userData);
+      let failReplacement = false;
+      const metadata = new ChatMetadataStore(userData, async (source, destination) => {
+        if (failReplacement) throw new Error("Forced completed-turn replacement failure.");
+        await rename(source, destination);
+      });
+      const sessionId = await metadata.ensureSession(context, targets);
+      const fake = fakeCopilot();
+      const chat = new ChatService(setup.store, fake.copilot);
+      const send = async (): Promise<ChatSendResult | ChatBatchSendResult> => batch
+        ? chat.sendBatchMessage("Refine the proposal.", targets, "model-1", context.version)
+        : chat.sendMessage("Refine the proposal.", "edition-1", "model-1");
+      const first = await send();
+      const state = (await metadata.load(context)).state;
+      const userMessageId = randomUUID();
+      state.messages.push({
+        id: userMessageId, role: "user", text: "Refine the proposal.",
+        createdAt: new Date().toISOString(), outcome: "pending", deliveryOutcome: "pending",
+        sessionId, targetEditionIds: targets
+      });
+      await metadata.save(context, state);
+      failReplacement = true;
+      const result = await sendAndRecordChatTurn(send, metadata, context, {
+        sessionId, userMessageId, message: "Refine the proposal.", editionIds: targets
+      });
+      assert.notEqual(result.candidate.candidateId, first.candidate.candidateId);
+      assert.match(result.metadataError ?? "", /Forced completed-turn replacement failure/);
+      const pending = await metadata.load(context);
+      assert.equal(pending.needsRetry, true);
+      assert.deepEqual(pending.state.messages.map((entry) => [entry.text, entry.deliveryOutcome]), [
+        ["Refine the proposal.", "sent"], [result.candidate.message, "sent"]
+      ]);
+      await assert.rejects(() => metadata.ensureSession(context, targets), /Retry saving/);
+      await assert.rejects(() => metadata.history(context, sessionId), /Retry saving/);
+      await assert.rejects(() => metadata.resetSession(context, targets), /Retry saving/);
+      assert.throws(() => metadata.save(context, { ...state, projectId: "another-project" }), /another project/);
+      failReplacement = false;
+      const saved = await metadata.save(context, state);
+      assert.equal(saved.messages.at(-1)?.id, result.assistantMessageId);
+      assert.equal(saved.messages[0]?.deliveryOutcome, "sent");
+      assert.equal((await metadata.load(context)).needsRetry, false);
+      const current = batch
+        ? await chat.refreshBatchCandidate(result.candidate.candidateId)
+        : await chat.refreshCandidate(result.candidate.candidateId);
+      assert.equal(current.candidateId, result.candidate.candidateId);
+      assert.equal(fake.prompts.length, 2, "Metadata retry must not call the model.");
+      assert.equal(setup.store.getOpenProjectContext().version, context.version);
+    } finally {
+      await setup.testDirectory.cleanup();
+    }
+  });
+}
+
+test("reviewed-page preparation includes saved conversation history and its session binding", async () => {
+  const setup = await setupProject();
+  try {
+    const project = setup.store.getSavedProject();
+    project.references.push({
+      id: "reference-1",
+      kind: "webPage",
+      uri: "https://example.test/guide",
+      title: "Guide",
+      notes: "Saved reference notes."
+    });
+    const saved = await setup.store.save(project, setup.version);
+    const chat = makeChatService(setup.store, fakeCopilot().copilot);
+    const history = [
+      { role: "user" as const, text: "Earlier question." },
+      { role: "assistant" as const, text: "Earlier answer." }
+    ];
+    const sessionId = "00000000-0000-4000-8000-000000000021";
+    const userMessageId = "00000000-0000-4000-8000-000000000022";
+    const frozen = await chat.prepareReviewedPageRequest({
+      message: "Use this page to revise the story.",
+      targetEditionIds: ["edition-1"],
+      selectedReferenceIds: ["reference-1"],
+      references: [{
+        referenceId: "reference-1",
+        representation: { type: "url", url: "https://example.test/guide" }
+      }],
+      pageReferenceId: "reference-1",
+      modelId: "model-1"
+    }, {
+      ownerRequestId: "00000000-0000-4000-8000-000000000023",
+      ownerGeneration: 1,
+      projectVersion: saved.version
+    }, { sessionId, userMessageId, history });
+    const prepared = (chat as unknown as { preparedBatch: { prompt: string } }).preparedBatch;
+    assert.deepEqual(JSON.parse(prepared.prompt).history, history);
+    assert.equal(frozen.sessionId, sessionId);
+    assert.equal(frozen.userMessageId, userMessageId);
   } finally {
     await setup.testDirectory.cleanup();
   }

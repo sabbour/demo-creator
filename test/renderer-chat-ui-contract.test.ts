@@ -50,6 +50,12 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 }
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
+  if (["applyChatProposal", "applyChatBatchProposal", "discardChatCandidate", "discardChatBatchCandidate"].includes(name)) {
+    context.chatState ??= { messages: [] };
+    context.chatProposalHistory ??= new Map();
+    context.chatRenderedMessageNodes ??= new Map();
+    loadFunction(source, "retireChatProposal", context);
+  }
   const declaration = findFunction(source, name);
   const javascript = ts.transpileModule(declaration.getText(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
@@ -124,6 +130,7 @@ type RendererMockNode = {
   text?: string;
   dataset: Record<string, string>;
   children: RendererMockNode[];
+  parentElement?: { children: RendererMockNode[] } | undefined;
   action?: () => void;
   classList: {
     add(...names: string[]): void;
@@ -134,6 +141,9 @@ type RendererMockNode = {
   setAttribute(name: string, value: string): void;
   append(...items: RendererMockNode[]): void;
   prepend(...items: RendererMockNode[]): void;
+  replaceChildren(...items: RendererMockNode[]): void;
+  remove(): void;
+  querySelectorAll(): RendererMockNode[];
   focus(): void;
   scrollIntoView(options: { block: string }): void;
 }
@@ -157,8 +167,27 @@ function rendererMockNode(tag: string): RendererMockNode {
     classList: { add: () => {}, remove: () => {}, toggle: () => {} },
     addEventListener() {},
     setAttribute(name, value) { this.attributes[name] = value; },
-    append(...items) { this.children.push(...items); },
-    prepend(...items) { this.children.unshift(...items); },
+    append(...items) {
+      for (const item of items) item.parentElement = this;
+      this.children.push(...items);
+    },
+    prepend(...items) {
+      for (const item of items) item.parentElement = this;
+      this.children.unshift(...items);
+    },
+    replaceChildren(...items) {
+      this.children = [];
+      this.append(...items);
+    },
+    remove() {
+      const parent = this.parentElement;
+      if (parent) {
+        const index = parent.children.indexOf(this);
+        if (index >= 0) parent.children.splice(index, 1);
+      }
+      this.parentElement = undefined;
+    },
+    querySelectorAll() { return []; },
     focus() { this.focused = true; },
     scrollIntoView(options) { this.scrollOptions = options; }
   };
@@ -750,38 +779,71 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
     label?: string;
     attributes: Map<string, string>;
     children: MockNode[];
+    dataset: Record<string, string>;
+    parentElement?: unknown;
     setAttribute(name: string, value: string): void;
     append(...items: MockNode[]): void;
+    prepend(...items: MockNode[]): void;
+    replaceChildren(...items: MockNode[]): void;
+    remove(): void;
+    querySelector(): null;
+    querySelectorAll(): MockNode[];
   };
+  let history: ChatHistory;
   const node = (tag: string): MockNode => ({
     tag,
     className: "",
     title: "",
     attributes: new Map<string, string>(),
     children: [],
+    dataset: {},
     setAttribute(name: string, value: string) { this.attributes.set(name, value); },
     append(...items: MockNode[]) {
       this.children.push(...items);
-    }
+      for (const item of items) item.parentElement = this;
+    },
+    prepend(...items: MockNode[]) {
+      this.children.unshift(...items);
+      for (const item of items) item.parentElement = this;
+    },
+    replaceChildren(...items: MockNode[]) { this.children = [...items]; },
+    remove() {
+      const index = history?.children.indexOf(this) ?? -1;
+      if (index >= 0) history.children.splice(index, 1);
+    },
+    querySelector() { return null; },
+    querySelectorAll() { return []; }
   });
   type ChatHistory = {
     scrollTop: number;
     scrollHeight: number;
     clientHeight: number;
     children: MockNode[];
+    attributes: Map<string, string>;
     replaceChildren(): void;
     append(item: MockNode): void;
+    setAttribute(name: string, value: string): void;
+    insertBefore(item: MockNode, before: MockNode | null): void;
   };
-  const history: ChatHistory = {
+  history = {
     scrollTop: 0,
     scrollHeight: 100,
     clientHeight: 100,
     children: [],
+    attributes: new Map<string, string>(),
     replaceChildren() { this.children = []; },
-    append(item: MockNode) { this.children.push(item); }
+    append(item: MockNode) { item.parentElement = this; this.children.push(item); },
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); },
+    insertBefore(item: MockNode, before: MockNode | null) {
+      item.remove();
+      const index = before ? this.children.indexOf(before) : -1;
+      if (index < 0) this.children.push(item);
+      else this.children.splice(index, 0, item);
+      item.parentElement = this;
+    }
   };
   const context: TestContext = {
-    document: { createElement: node },
+    document: { createElement: node, getElementById: () => null },
     chatHistory: history,
     chatState: {
       messages: [{
@@ -789,12 +851,19 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
         role: "assistant",
         text: "Saved reply",
         createdAt: "2026-11-06T08:00:00.000Z",
-        outcome: "sent"
+        outcome: "sent",
+        sessionId: "00000000-0000-4000-8000-000000000101"
       }]
     },
+    currentChatSessionId: "00000000-0000-4000-8000-000000000101",
+    syncCurrentChatSession: () => {},
+    chatTranscriptQuiet: false,
+    chatRenderedMessageNodes: new Map(),
+    chatProposalHistory: new Map(),
     project: { id: "project-1", editions: [] },
     chatCandidate: null,
     chatBatchCandidate: null,
+    chatFailure: null,
     projectConflict: false,
     version: "version-1",
     isDirty: () => false,
@@ -812,6 +881,8 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
     window: { demoCreator: { openExternalLink: () => {} } }
   };
   loadFunction(source, "chatPendingLabel", context);
+  loadFunction(source, "updateChatStreamNode", context);
+  loadFunction(source, "renderChatHistoryEntry", context);
   const render = loadFunction(source, "renderChatHistory", context);
 
   render();
@@ -821,27 +892,307 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
   assert.equal(history.children.find((item) => item.className === "chat-message chat-message-assistant chat-progress")
     ?.children[0]?.label, "Waiting for a response…");
 
-  context.chatStream = { requestId: "request-1", sequence: 2, text: "Partial", terminal: false, incomplete: false };
+  const streamNode = node("article");
+  const streamBody = node("div");
+  context.chatTranscriptQuiet = true;
+  context.chatStream = {
+    requestId: "request-1", sequence: 2, text: "Partial", terminal: false, incomplete: false,
+    node: streamNode, body: streamBody
+  };
   render();
+  assert.equal(history.attributes.get("aria-live"), "off");
+  assert.equal(history.attributes.get("aria-busy"), "true");
+  assert.equal(history.children.includes(streamNode), true);
   assert.equal(history.children.some((item) =>
-    item.className.includes("chat-streaming") && item.children.some((child) => child.text === "Partial")
+    item.className.includes("chat-streaming") && item.children.some((child) =>
+      child.children.some((content) => content.text === "Partial"))
   ), true);
   assert.equal(history.children.find((item) => item.className.includes("chat-progress"))
     ?.children[0]?.label, "Receiving response…");
 
-  context.chatStream = { requestId: "request-1", sequence: 3, text: "Complete", terminal: true, incomplete: false };
+  Object.assign(context.chatStream as object, {
+    sequence: 3, text: "Complete", terminal: true, incomplete: false
+  });
   render();
   const completed = history.children.find((item) => item.className.includes("chat-stream-complete"));
   if (!completed) throw new Error("Expected the completed stream text to remain visible until it enters history.");
+  assert.equal(completed, streamNode);
   assert.equal(history.children.some((item) => item.className.includes("chat-progress")), false);
 
   context.chatRequestActive = false;
-  context.chatStream = { requestId: "request-1", sequence: 4, text: "Partial", terminal: true, incomplete: true };
+  context.chatTranscriptQuiet = false;
+  Object.assign(context.chatStream as object, {
+    sequence: 4, text: "Partial", terminal: true, incomplete: true
+  });
   render();
   const incomplete = history.children.find((item) => item.className.includes("chat-stream-incomplete"));
   if (!incomplete) throw new Error("Expected the stopped response to remain visible as incomplete.");
+  assert.equal(history.attributes.get("aria-live"), "polite");
+  assert.equal(history.attributes.get("aria-busy"), "false");
   assert.equal(incomplete.children.some((child) => child.text === "Incomplete response."), true);
   assert.equal(history.children.some((item) => item.className.includes("chat-progress")), false);
+});
+
+test("stream updates reuse one assistant node and announce status outside the transcript", async () => {
+  const source = await readSource("index.ts");
+  const attributes = new Map<string, string>();
+  const body = {
+    dataset: {} as Record<string, string>,
+    parentElement: null as unknown,
+    children: [] as Array<{ text: string }>,
+    replaceChildren(...items: Array<{ text: string }>) { this.children = items; }
+  };
+  const node = {
+    className: "",
+    attributes,
+    children: [] as unknown[],
+    setAttribute(name: string, value: string) { attributes.set(name, value); },
+    prepend(item: unknown) {
+      this.children = [item];
+      body.parentElement = this;
+    },
+    querySelector() { return null; },
+    append(item: unknown) { this.children.push(item); }
+  };
+  const update = loadFunction(source, "updateChatStreamNode", {
+    renderChatMarkdown: (text: string) => ({ text }),
+    run: () => {},
+    window: { demoCreator: { openExternalLink: () => {} } }
+  });
+  const stream = {
+    node,
+    body,
+    text: "First chunk",
+    incomplete: false,
+    terminal: false
+  };
+
+  update(stream);
+  const originalNode = stream.node;
+  stream.text = "First chunk, then more.";
+  update(stream);
+  assert.equal(stream.node, originalNode);
+  assert.equal(body.children[0]?.text, "First chunk, then more.");
+  assert.equal(attributes.get("aria-label"), "Assistant response");
+  assert.match(source, /id="chat-request-status"[^>]*role="status"[^>]*aria-live="polite"/);
+  const transcript = findFunction(source, "renderChatHistory").getText();
+  assert.match(transcript, /chatHistory\.setAttribute\("aria-live", chatTranscriptQuiet \? "off" : "polite"\)/);
+});
+
+test("a successful follow-up supersedes the old proposal and a no-change reply keeps it", async () => {
+  const source = await readSource("index.ts");
+  const oldProposal = {
+    candidateId: "old-proposal",
+    editions: [{ editionId: "edition-1", diff: [{ id: "old-change" }] }]
+  };
+  const replacement = {
+    candidateId: "new-proposal",
+    editions: [{ editionId: "edition-1", diff: [{ id: "new-change" }] }]
+  };
+  const entry = { outcome: "candidate" };
+  const context: TestContext = {
+    chatCandidate: null,
+    chatBatchCandidate: oldProposal,
+    chatBatchAppliedChange: { id: "applied-change" },
+    chatBatchUndoId: "undo-old"
+  };
+  const settle = loadFunction(source, "updateChatProposalAfterSend", context);
+
+  const replaced = settle(replacement, null, oldProposal, entry) as {
+    hasStoryChanges: boolean;
+    keepPriorProposal: boolean;
+  };
+  assert.equal(replaced.hasStoryChanges, true);
+  assert.equal(replaced.keepPriorProposal, false);
+  assert.equal(entry.outcome, "superseded");
+  assert.equal(context.chatBatchCandidate, replacement);
+  assert.equal(context.chatBatchAppliedChange, null);
+
+  const noChange = { candidateId: "no-change", editions: [{ editionId: "edition-1", diff: [] }] };
+  const retained = settle(noChange, null, replacement, { outcome: "candidate" }) as {
+    hasStoryChanges: boolean;
+    keepPriorProposal: boolean;
+  };
+  assert.equal(retained.hasStoryChanges, false);
+  assert.equal(retained.keepPriorProposal, true);
+  assert.equal(context.chatBatchCandidate, replacement);
+});
+
+test("CHAT-61 discarded proposal controls cannot apply or discard a later proposal", async () => {
+  const source = await readSource("index.ts");
+  const buttons: RendererMockNode[] = [];
+  const node = (tag: string): RendererMockNode => {
+    const element = rendererMockNode(tag);
+    element.querySelectorAll = () => element.children.flatMap((child) =>
+      [child, ...child.querySelectorAll()].filter((item) => item.tag === "button"));
+    return element;
+  };
+  const proposal = (id: string) => ({
+    candidateId: id, projectId: "project-1", projectVersion: "version-1", editionId: "edition-1",
+    requestId: id, story: { cues: [] }, diff: [{}],
+    a2uiSurface: { requestId: id, projectVersion: "version-1" }
+  });
+  const a = proposal("A");
+  const b = proposal("B");
+  const entry = { id: "reply-A", role: "assistant", text: "Proposal A", outcome: "candidate",
+    createdAt: new Date().toISOString(), sessionId: "session" };
+  const article = node("article");
+  const calls: string[] = [];
+  const operations: Promise<unknown>[] = [];
+  const context: TestContext = {
+    document: { createElement: node },
+    chatState: { messages: [entry] },
+    chatCandidate: a,
+    chatBatchCandidate: null,
+    chatProposalHistory: new Map([["reply-A", a]]),
+    chatRenderedMessageNodes: new Map([["reply-A", { node: article, signature: "" }]]),
+    project: { id: "project-1", editions: [{ id: "edition-1", name: "Launch" }] },
+    version: "version-1", activeProjectFilePath: "project.yaml",
+    projectConflict: false, chatBusy: false, isDirty: () => false, isWorkspaceBusy: () => false,
+    formatChatTime: () => "", renderChatMarkdown: () => node("markdown"),
+    textElement: (_tag: string, text: string) => Object.assign(node("text"), { text }),
+    button: (text: string, action: () => void, options?: { disabled?: boolean }) => {
+      const control = Object.assign(node("button"), { text, action, disabled: options?.disabled ?? false });
+      buttons.push(control);
+      return control;
+    },
+    run: (action: () => Promise<void>) => { operations.push(action()); },
+    captureChatActionUiState: () => ({}), restoreChatActionUiState: () => {},
+    isChatCandidateContextCurrent: () => true, isChatActionOwnerCurrent: () => true,
+    updateHeader: () => {}, appendChatMessage: () => {}, render: () => {},
+    applyChatProposal: async () => { calls.push(`apply-${(context.chatCandidate as typeof a).candidateId}`); },
+    window: { demoCreator: {
+      discardChatCandidate: async (id: string) => { calls.push(`discard-${id}`); },
+      authorizeChatA2UIAction: async () => { calls.push("authorize"); }
+    } }
+  };
+  const renderEntry = loadFunction(source, "renderChatHistoryEntry", context);
+  const discard = loadFunction(source, "discardChatCandidate", context);
+  context.discardChatCandidate = discard;
+  loadFunction(source, "isA2UIChatSurfaceCurrent", context);
+  const activateA2UI = loadFunction(source, "activateA2UIAction", context);
+  context.renderA2UIChatSurface = (surface: unknown) => Object.assign(node("button"), {
+    action: () => { operations.push(activateA2UI(surface, "openCurrentEditor") as Promise<void>); }
+  });
+  renderEntry(entry, article, a);
+  const originalBody = article.children[0];
+  const applyA = buttons.find((control) => control.text === "Apply changes")!;
+  const discardA = buttons.find((control) => control.text === "Discard proposal")!;
+  const a2uiA = article.querySelectorAll().at(-1)!;
+  applyA.focus();
+  discardA.action?.();
+  await Promise.all(operations.splice(0));
+  assert.equal(entry.outcome, "discarded");
+  assert.equal(article.children[0], originalBody);
+  assert.equal(applyA.focused, true);
+  assert.equal(applyA.disabled, true);
+  assert.equal(discardA.disabled, true);
+  assert.equal(a2uiA.disabled, true);
+  context.chatCandidate = b;
+  applyA.action?.();
+  discardA.action?.();
+  a2uiA.action?.();
+  await Promise.all(operations);
+  assert.deepEqual(calls, ["discard-A"]);
+  assert.equal(context.chatCandidate, b);
+
+  const entryB = { ...entry, id: "reply-B", outcome: "candidate", text: "Proposal B" };
+  const articleB = node("article");
+  (context.chatState as { messages: unknown[] }).messages.push(entryB);
+  (context.chatProposalHistory as Map<string, unknown>).set(entryB.id, b);
+  (context.chatRenderedMessageNodes as Map<string, unknown>).set(entryB.id, { node: articleB, signature: "" });
+  Object.assign(context, {
+    structuredClone,
+    metadataSaveQueue: Promise.resolve(), isCurrentChatProposal: () => true,
+    editionCanvasPanes: new Map(), openCanvas: () => {}, applySnapshot: () => {},
+    persistChatState: async () => true, setNotice: () => {}, renderChatPanel: () => {}
+  });
+  (context.window as { demoCreator: Record<string, unknown> }).demoCreator.applyChatCandidate = async (id: string) => {
+    calls.push(`apply-${id}`);
+    return { undoId: "undo", snapshot: { project: context.project, version: "version-1" }, warnings: [] };
+  };
+  context.applyChatProposal = loadFunction(source, "applyChatProposal", context);
+  renderEntry(entryB, articleB, b);
+  const applyB = buttons.filter((control) => control.text === "Apply changes").at(-1)!;
+  const bodyB = articleB.children[0];
+  applyB.action?.();
+  await Promise.all(operations.splice(0));
+  assert.equal(entryB.outcome, "applied");
+  assert.equal(articleB.children[0], bodyB);
+  assert.equal(applyB.disabled, true);
+  context.chatCandidate = proposal("C");
+  applyB.action?.();
+  assert.deepEqual(calls, ["discard-A", "apply-B"]);
+});
+
+test("CHAT-59 description drafts use the target session and render the current proposal card", async () => {
+  const source = await readSource("index.ts");
+  const sessionId = "00000000-0000-4000-8000-000000000101";
+  const requestId = "00000000-0000-4000-8000-000000000102";
+  const edition = { id: "edition-1", name: "Launch" };
+  const candidate = {
+    candidateId: "draft", projectId: "project-1", projectVersion: "version-1", editionId: edition.id,
+    requestId, story: { cues: [] }, diff: [{}], message: "Here is the draft."
+  };
+  const history = Object.assign(rendererMockNode("history"), {
+    scrollTop: 0, scrollHeight: 100, clientHeight: 100,
+    insertBefore(item: RendererMockNode) { history.append(item); }
+  });
+  const buttons: RendererMockNode[] = [];
+  const calls: unknown[][] = [];
+  const applied: string[] = [];
+  const context: TestContext = {
+    project: { id: "project-1", editions: [edition] },
+    savedProject: { description: "Description only." }, version: "version-1", view: { kind: "edition", id: edition.id },
+    copilotReady: true, selectedModelId: "model", metadataNeedsRetry: false, isWorkspaceBusy: () => false,
+    findEdition: () => edition, chatState: { messages: [], sessions: [] },
+    chatRequestGeneration: 0, chatFailure: null, chatStream: null, generating: false, chatBusy: false,
+    chatTranscriptQuiet: false, chatRequestActive: false, chatRequestDispatched: false,
+    chatCandidate: null, chatBatchCandidate: null, chatProposalHistory: new Map(), chatRenderedMessageNodes: new Map(),
+    chatRequestStatus: { textContent: "" }, chatHistory: history,
+    document: { createElement: rendererMockNode, getElementById: () => null },
+    syncCurrentChatSession: () => {}, currentChatSessionId: "", projectConflict: false,
+    isDirty: () => false, chatPendingLabel: () => null,
+    updateHeader: () => {}, renderContent: () => {}, renderChatPanel: () => {}, render: () => {},
+    setNotice: () => {}, persistChatState: async () => true, beginChatStream: () => () => {},
+    bindChatStreamNode: () => {}, markChatStreamIncomplete: () => {},
+    applyReturnedChatProposal: async () => {}, newId: () => "draft-user", formatChatTime: () => "",
+    renderChatMarkdown: (text: string) => Object.assign(rendererMockNode("markdown"), { text }),
+    fluentChatProgress: () => rendererMockNode("progress"),
+    fluentChatError: (text: string) => { throw new Error(text); },
+    textElement: (_tag: string, text: string) => Object.assign(rendererMockNode("text"), { text }),
+    run: (action: () => void) => action(),
+    applyChatProposal: () => { applied.push((context.chatCandidate as typeof candidate).candidateId); },
+    button: (text: string, action: () => void, options?: { disabled?: boolean }) => {
+      const control = Object.assign(rendererMockNode("button"), { text, action, disabled: options?.disabled ?? false });
+      buttons.push(control);
+      return control;
+    },
+    window: { demoCreator: {
+      ensureChatSession: async () => sessionId,
+      generateDescriptionDraft: async (...args: unknown[]) => {
+        calls.push(args);
+        return { candidate, details: { prompt: "Description only." }, sessionId, assistantMessageId: "draft-assistant" };
+      }
+    } }
+  };
+  loadFunction(source, "renderChatHistoryEntry", context);
+  const renderHistory = loadFunction(source, "renderChatHistory", context);
+  context.renderChatHistory = renderHistory;
+  loadFunction(source, "appendChatMessage", context);
+  loadFunction(source, "updateChatOutcome", context);
+  await loadFunction(source, "generateDraft", context)();
+  renderHistory();
+  const state = context.chatState as { messages: Array<{ sessionId: string; targetEditionIds: string[]; text: string }> };
+  assert.equal(state.messages.length, 2);
+  assert.equal(state.messages.every((entry) => entry.sessionId === sessionId && entry.targetEditionIds[0] === edition.id), true);
+  assert.equal(rendererMockText(history).includes(candidate.message), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [[edition.id, "model", "version-1", sessionId, "draft-user"]]);
+  const apply = buttons.find((control) => control.text === "Apply changes");
+  assert.ok(apply);
+  assert.equal(apply.disabled, false);
+  apply.action?.();
+  assert.deepEqual(applied, ["draft"]);
 });
 
 test("stale single and batch proposals expose a refresh action", async () => {
@@ -853,7 +1204,15 @@ test("stale single and batch proposals expose a refresh action", async () => {
     clientHeight: 100,
     children: [] as RendererMockNode[],
     replaceChildren() { this.children = []; },
-    append(item: RendererMockNode) { this.children.push(item); }
+    append(item: RendererMockNode) { item.parentElement = this; this.children.push(item); },
+    setAttribute() {},
+    insertBefore(item: RendererMockNode, before: RendererMockNode | null) {
+      item.remove();
+      const index = before ? this.children.indexOf(before) : -1;
+      if (index < 0) this.children.push(item);
+      else this.children.splice(index, 0, item);
+      item.parentElement = this;
+    }
   };
   const liveCard = {
     hidden: false,
@@ -880,9 +1239,16 @@ test("stale single and batch proposals expose a refresh action", async () => {
         role: "assistant",
         text: "Proposed changes",
         createdAt: "2026-11-06T08:00:00.000Z",
-        outcome: "candidate"
+        outcome: "candidate",
+        sessionId: "00000000-0000-4000-8000-000000000102"
       }]
     },
+    currentChatSessionId: "00000000-0000-4000-8000-000000000102",
+    syncCurrentChatSession: () => {},
+    chatTranscriptQuiet: false,
+    chatRenderedMessageNodes: new Map(),
+    chatProposalHistory: new Map([["candidate-message", candidate]]),
+    proposalMatchesChatScope: () => true,
     chatCandidate: candidate,
     chatBatchCandidate: null,
     chatAppliedChange: null,
@@ -922,6 +1288,7 @@ test("stale single and batch proposals expose a refresh action", async () => {
     run: () => {},
     window: { demoCreator: { openExternalLink: () => {} } }
   };
+  loadFunction(source, "renderChatHistoryEntry", context);
   const renderHistory = loadFunction(source, "renderChatHistory", context);
   renderHistory();
   const refreshSingle = buttons.find((item) => item.text === "Refresh comparison");
@@ -1079,14 +1446,16 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
         role: "assistant",
         text: "Older proposal",
         createdAt: "2026-11-06T07:00:00.000Z",
-        outcome: "candidate"
+        outcome: "candidate",
+        sessionId: "00000000-0000-4000-8000-000000000103"
       },
       {
         id: "candidate-message",
         role: "assistant",
         text: "Proposed changes",
         createdAt: "2026-11-06T08:00:00.000Z",
-        outcome: "candidate"
+        outcome: "candidate",
+        sessionId: "00000000-0000-4000-8000-000000000103"
       }
     ],
     canvases: [] as Array<Record<string, unknown>>,
@@ -1108,7 +1477,15 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
     clientHeight: 100,
     children: [] as RendererMockNode[],
     replaceChildren() { this.children = []; },
-    append(item: RendererMockNode) { this.children.push(item); }
+    append(item: RendererMockNode) { item.parentElement = this; this.children.push(item); },
+    setAttribute() {},
+    insertBefore(item: RendererMockNode, before: RendererMockNode | null) {
+      item.remove();
+      const index = before ? this.children.indexOf(before) : -1;
+      if (index < 0) this.children.push(item);
+      else this.children.splice(index, 0, item);
+      item.parentElement = this;
+    }
   };
   const context: TestContext = {
     document: {
@@ -1117,6 +1494,11 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
     },
     chatHistory: history,
     chatState,
+    currentChatSessionId: "00000000-0000-4000-8000-000000000103",
+    syncCurrentChatSession: () => {},
+    chatTranscriptQuiet: false,
+    chatRenderedMessageNodes: new Map(),
+    chatProposalHistory: new Map([["candidate-message", candidate]]),
     chatBusy: false,
     generating: false,
     chatRequestActive: false,
@@ -1125,6 +1507,7 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
     chatCandidate: candidate,
     chatBatchCandidate: null,
     chatAppliedChange: null,
+    chatFailure: null,
     project,
     projectConflict: false,
     version: "version-1",
@@ -1180,6 +1563,7 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
   loadFunction(source, "selectCanvasItem", context);
   loadFunction(source, "closeCanvasInstance", context);
   loadFunction(source, "closeActiveCanvas", context);
+  loadFunction(source, "renderChatHistoryEntry", context);
   const renderHistory = loadFunction(source, "renderChatHistory", context);
   const renderDiffEntry = loadFunction(source, "renderDiffEntry", context);
   renderHistory();
@@ -1253,7 +1637,7 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
   assert.equal(chatState.canvases.at(-1)?.editionId, "edition-1");
   assert.equal(editionCanvasPanes.get("edition-1"), "editor");
   assert.equal(canvasOpeners.get("canvas-2"), "chat-review-changes");
-  assert.match(source, /setNotice\("The app is checking permission and the current revision before it applies the proposal\."\)/);
+  assert.match(source, /setNotice\("The proposal is ready\. Review and apply it to accept these changes\."\)/);
 });
 
 test("Editor preview keeps saved cues and actions and places proposal additions at saved positions", async () => {
@@ -1995,10 +2379,12 @@ test("stream events stop at terminal state and cannot cross request generations"
   const listeners: Array<(event: Record<string, unknown>) => void> = [];
   let renders = 0;
   const context: TestContext = {
+    document: { createElement: () => ({ className: "" }) },
     project: { id: "project-1" },
     version: "version-1",
     chatRequestGeneration: 1,
     chatStream: null,
+    newId: () => `stream-${renders}`,
     window: {
       demoCreator: {
         onChatStream: (listener: (event: Record<string, unknown>) => void) => {

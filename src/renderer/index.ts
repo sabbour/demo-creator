@@ -230,6 +230,7 @@ root.innerHTML = `
             <header class="chat-header">
               <h2>Chat</h2>
               <div class="chat-header-actions">
+                <button id="new-chat" class="button button-quiet" type="button" aria-label="New chat" title="New chat">New chat</button>
                 <button id="collapse-chat" class="button icon-button panel-collapse-button" type="button" aria-label="Collapse Chat panel" title="Collapse Chat panel" aria-controls="chat-panel" aria-expanded="true"></button>
                 <button id="maximize-chat" class="button icon-button" type="button" aria-label="Maximize Chat panel" title="Maximize Chat panel" aria-controls="chat-panel" aria-pressed="false"></button>
                 <button
@@ -243,7 +244,8 @@ root.innerHTML = `
                 ></button>
               </div>
             </header>
-            <div id="chat-history" class="chat-history" role="log" aria-live="polite" aria-relevant="additions text"></div>
+            <div id="chat-history" class="chat-history" role="log" aria-live="polite" aria-relevant="additions text" aria-busy="false"></div>
+            <p id="chat-request-status" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
             <div id="chat-live-card" class="chat-live-card" hidden></div>
             <details id="chat-preview" class="chat-preview" hidden>
               <summary>Request details</summary>
@@ -266,6 +268,7 @@ root.innerHTML = `
               <div id="chat-composer" class="chat-composer">
                 <div id="chat-context-summary" class="chat-context-summary" role="group" aria-label="Message context"></div>
                 <p id="chat-scope-disclosure" class="chat-scope-disclosure" role="status" aria-live="polite" hidden></p>
+                <button id="chat-discard-mismatched-proposal" class="text-button" type="button" hidden>Discard proposal</button>
                 <div id="chat-mention-tokens" class="chat-mention-tokens" role="list" aria-label="Selected mentions"></div>
                 <div id="chat-image-tiles" class="chat-image-tiles" role="list" aria-label="Selected image References"></div>
                 <div id="chat-page-snapshot"></div>
@@ -437,6 +440,16 @@ root.innerHTML = `
       <button id="project-delete-copy" class="button button-quiet" type="button" hidden>Copy to a dedicated folder</button>
       <button id="project-delete-discard" class="button button-danger" type="button" hidden>Discard and delete</button>
       <button id="project-delete-save" class="button button-primary" type="button" hidden>Save and delete</button>
+    </div>
+  </dialog>
+  <dialog id="new-chat-dialog" class="dialog" aria-labelledby="new-chat-title" aria-describedby="new-chat-description">
+    <div class="dialog-heading">
+      <h2 id="new-chat-title">Start a new chat?</h2>
+      <p id="new-chat-description">The draft will clear and the pending proposal will be discarded. The old conversation stays saved.</p>
+    </div>
+    <div class="dialog-actions">
+      <button id="new-chat-cancel" class="button button-quiet" type="button" autofocus>Cancel</button>
+      <button id="new-chat-confirm" class="button button-primary" type="button">New chat</button>
     </div>
   </dialog>
   <dialog id="default-edition-delete-dialog" class="dialog dialog-wide" aria-labelledby="default-edition-delete-title">
@@ -623,6 +636,13 @@ const canvasTabs = mustGet<HTMLElement>("#canvas-tabs");
 const canvasTitle = mustGet<HTMLElement>("#canvas-title");
 const chatHistory = mustGet<HTMLElement>("#chat-history");
 const chatLiveCard = mustGet<HTMLElement>("#chat-live-card");
+const chatRequestStatus = mustGet<HTMLElement>("#chat-request-status");
+const newChatButton = mustGet<HTMLButtonElement>("#new-chat");
+const newChatDialog = mustGet<FluentDialogElement>("#new-chat-dialog");
+const newChatDescription = mustGet<HTMLElement>("#new-chat-description");
+const newChatCancelButton = mustGet<HTMLButtonElement>("#new-chat-cancel");
+const newChatConfirmButton = mustGet<HTMLButtonElement>("#new-chat-confirm");
+const discardMismatchedProposalButton = mustGet<HTMLButtonElement>("#chat-discard-mismatched-proposal");
 const chatPreview = mustGet<HTMLElement>("#chat-preview");
 const chatStateStatus = mustGet<HTMLElement>("#chat-state-status");
 const retryChatStateButton = mustGet<HTMLButtonElement>("#retry-chat-state");
@@ -873,7 +893,16 @@ content.addEventListener("scroll", () => { void layoutM1dReferenceBrowser(); });
 new ResizeObserver(() => { void layoutM1dReferenceBrowser(); }).observe(content);
 new ResizeObserver(() => { void layoutM1dReferenceBrowser(); }).observe(canvasHost);
 let chatFailure: { messageId: string; requestId: string; retry(): Promise<void> } | null = null;
-let chatStream: { requestId: string; sequence: number; text: string; terminal: boolean; incomplete: boolean } | null = null;
+let chatStream: {
+  requestId: string;
+  sequence: number;
+  text: string;
+  terminal: boolean;
+  incomplete: boolean;
+  messageId: string;
+  node: HTMLElement;
+  body: HTMLElement;
+} | null = null;
 let visibleChatMentionOptions: FluentMentionOption[] = [];
 let activeChatMentionValue = "";
 let projectAutosaveState: AutosaveState = {
@@ -956,11 +985,18 @@ let chatRequestActive = false;
 let chatRequestGeneration = 0;
 let activeChatMessageId = "";
 let chatRequestDispatched = false;
+let chatTranscriptQuiet = false;
 let metadataNeedsRetry = false;
+let metadataSavePendingCount = 0;
+let newChatResetPending = false;
 let metadataSaveQueue: Promise<void> = Promise.resolve();
 let canvasReturnFocusId = "";
 const canvasOpeners = new Map<string, string>();
 let chatSelectedEditionId = "";
+let chatSessionScopeOverride: string[] | null = null;
+let currentChatSessionId = "";
+const chatRenderedMessageNodes = new Map<string, { node: HTMLElement; signature: string }>();
+const chatProposalHistory = new Map<string, ChatCandidate | ChatBatchCandidate>();
 let welcomeChatState: WelcomeChatState = defaultWelcomeChatState();
 let welcomeChatContextId = "";
 let welcomeChatLoading = true;
@@ -2780,6 +2816,19 @@ function renderVoiceControllerUi(): void {
 function renderChatPanel(): void {
   const isWelcome = !project;
   chatPanel.classList.toggle("chat-panel-welcome", isWelcome);
+  newChatButton.hidden = isWelcome;
+  const newChatDisabledReason = chatRequestActive ? "Stop the response before starting a new chat."
+    : newChatResetPending ? "Starting a new chat…"
+    : chatBusy ? "Wait for the current operation to finish."
+    : m1dPageAcquisitionPending ? "Wait for the page snapshot to finish."
+    : localVoiceController?.sendBlocked ? "Stop voice input before starting a new chat."
+    : metadataNeedsRetry || metadataSavePendingCount > 0 ? "Wait for chat metadata saving to finish."
+    : projectTransitioning ? "Wait for the project change to finish."
+    : "";
+  updateFluentButton(newChatButton, {
+    disabled: isWelcome || !project || !getChatSelection().editionIds.length || Boolean(newChatDisabledReason),
+    tooltip: newChatDisabledReason || "Start a new chat"
+  });
   renderM1dPageSnapshotChip();
   const messageLabel = chatMessageInput.closest("label")?.querySelector("span");
   if (messageLabel) messageLabel.textContent = isWelcome
@@ -2803,6 +2852,7 @@ function renderChatPanel(): void {
         label: getMentionDisplayLabel("edition", edition.id) ?? edition.name
       });
     }
+
     chatSelectedEditionId = project.editions.some((edition) => edition.id === previousEdition)
       ? previousEdition
       : project.editions[0]?.id ?? "";
@@ -2943,11 +2993,15 @@ function renderChatPanel(): void {
     project &&
     selection.editionIds.length > 0 &&
     !selection.error &&
+    (!chatCandidate && !chatBatchCandidate ||
+      proposalMatchesChatScope(selection) &&
+      !isPendingChatProposalStale() &&
+      !isDirty() &&
+      !projectConflict) &&
     chatModeSelect.value === "interactive" &&
-    !chatCandidate &&
-    !chatBatchCandidate &&
     copilotReady &&
     selectedModelId &&
+    !metadataNeedsRetry &&
     chatMessageInput.value.trim() &&
     !chatBusy &&
     !m1dBrowserOperationPending &&
@@ -2977,6 +3031,75 @@ function renderChatPanel(): void {
   renderVoiceControllerUi();
 }
 
+function hasPendingChatProposalForScope(selection = getChatSelection()): boolean {
+  return Boolean((chatCandidate || chatBatchCandidate) && proposalMatchesChatScope(selection));
+}
+
+function openNewChatConfirmation(): void {
+  if (!project || newChatButton.disabled) return;
+  const hasDraft = Boolean(chatMessageInput.value.trim());
+  const hasProposal = hasPendingChatProposalForScope();
+  if (!hasDraft && !hasProposal) {
+    void startNewStoryChat();
+    return;
+  }
+  newChatDescription.textContent = hasDraft && hasProposal
+    ? "The draft will clear and the pending proposal will be discarded. The old conversation stays saved."
+    : hasDraft
+      ? "The draft will clear. The old conversation stays saved."
+      : "The pending proposal will be discarded. The old conversation stays saved.";
+  newChatDialog.showModal();
+}
+
+async function startNewStoryChat(): Promise<void> {
+  if (!project || newChatResetPending || chatBusy || chatRequestActive || metadataNeedsRetry ||
+      metadataSavePendingCount > 0) return;
+  const selection = getChatSelection();
+  if (selection.error || !selection.editionIds.length) {
+    setNotice(selection.error ?? "Choose a target edition before starting a new chat.", true);
+    return;
+  }
+  const editionIds = [...selection.editionIds].sort();
+  const clearProposal = hasPendingChatProposalForScope(selection);
+  const pageRequestId = m1dPageEvidence?.requestId;
+  if (newChatDialog.open) newChatDialog.close();
+  newChatResetPending = true;
+  renderChatPanel();
+  try {
+    chatState = await window.demoCreator.startNewChat(editionIds);
+    chatSessionScopeOverride = editionIds;
+    syncCurrentChatSession();
+    if (clearProposal) {
+      chatCandidate = null;
+      chatBatchCandidate = null;
+    }
+    chatMessageInput.value = "";
+    composerValueBeforeInput = "";
+    chatMentions.splice(0);
+    selectedResourceContent.clear();
+    clearChatRequestDetails();
+    chatFailure = null;
+    chatStream = null;
+    chatRequestStatus.textContent = "";
+    clearM1dPageData();
+    if (pageRequestId) {
+      void window.demoCreator.referenceBrowser.cancelPageRead({ requestId: pageRequestId })
+        .catch((error: unknown) => setNotice(error instanceof Error ? error.message : String(error), true));
+    }
+    render();
+    chatMessageInput.focus();
+    setNotice("Started a new chat.");
+  } catch (error) {
+    metadataNeedsRetry = true;
+    retryChatStateButton.classList.remove("hidden");
+    setChatStateMessage("Chat and canvas state not saved. Retry metadata saving.");
+    setNotice(error instanceof Error ? error.message : "The new chat could not be saved.", true);
+  } finally {
+    newChatResetPending = false;
+    renderChatPanel();
+  }
+}
+
 function getSendDisabledReason(canSend: boolean): string {
   if (canSend) {
     return "Send message";
@@ -3001,14 +3124,18 @@ function getSendDisabledReason(canSend: boolean): string {
   if (chatModeSelect.value !== "interactive") {
     return "Plan mode is not available; select Interactive";
   }
+  if ((chatCandidate || chatBatchCandidate) && !proposalMatchesChatScope(selection)) {
+    return "Return to the pending proposal’s targets or discard it";
+  }
+  if ((chatCandidate || chatBatchCandidate) &&
+      (isPendingChatProposalStale() || isDirty() || projectConflict)) {
+    return "Refresh or discard the stale proposal before sending";
+  }
   if (!copilotReady || !selectedModelId) {
     return "Check Copilot and choose an available model";
   }
   if (!chatMessageInput.value.trim()) {
     return "Enter a message to send";
-  }
-  if (chatCandidate || chatBatchCandidate) {
-    return "Review or discard the current proposal first";
   }
   if (projectConflict) {
     return "Reload the project before sending";
@@ -3203,13 +3330,16 @@ function getChatSelection(): {
   if (!project) {
     return { editionIds: [], referenceContexts: [], error: null };
   }
-  const editionIds = [...new Set(chatMentions
+  const currentProject = project;
+  const mentionedEditionIds = [...new Set(chatMentions
     .filter((mention): mention is Extract<ChatMention, { kind: "edition" }> =>
       mention.kind === "edition")
     .map((mention) => mention.editionId))];
-  if (!editionIds.length && chatSelectedEditionId) {
-    editionIds.push(chatSelectedEditionId);
-  }
+  const editionIds = mentionedEditionIds.length
+    ? mentionedEditionIds
+    : chatSessionScopeOverride?.filter((id) =>
+      currentProject.editions.some((edition) => edition.id === id)
+    ) ?? (chatSelectedEditionId ? [chatSelectedEditionId] : []);
   const referenceIds = [...new Set(chatMentions
     .filter((mention): mention is Extract<ChatMention, { kind: "reference" }> =>
       mention.kind === "reference")
@@ -3246,6 +3376,38 @@ function getChatSelection(): {
   return { editionIds, referenceContexts, error: null };
 }
 
+function currentChatEditionIds(): string[] {
+  return [...getChatSelection().editionIds].sort();
+}
+
+function sameChatEditionScope(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index]);
+}
+
+function findCurrentChatSession(state = chatState): string {
+  if (!state) return "";
+  const scope = currentChatEditionIds();
+  return state.sessions.find((session) =>
+    !session.archived && sameChatEditionScope(session.editionIds, scope)
+  )?.id ?? "";
+}
+
+function syncCurrentChatSession(): void {
+  currentChatSessionId = findCurrentChatSession();
+}
+
+function proposalMatchesChatScope(selection = getChatSelection()): boolean {
+  const scope = [...selection.editionIds].sort();
+  if (chatCandidate) return sameChatEditionScope([chatCandidate.editionId], scope);
+  if (chatBatchCandidate) {
+    return sameChatEditionScope(
+      chatBatchCandidate.editions.map(({ editionId }) => editionId).sort(),
+      scope
+    );
+  }
+  return true;
+}
+
 function refreshChatMentions(): void {
   if (!project || !chatMentions.length) {
     return;
@@ -3280,9 +3442,13 @@ function refreshChatMentions(): void {
 
 function renderChatScopeDisclosure(selection = getChatSelection()): void {
   const hasExplicitScope = chatMentions.length > 0 || selection.editionIds.length > 1 || selectedResourceContent.size > 0;
-  chatScopeDisclosure.hidden = !hasExplicitScope;
+  const proposalPending = Boolean(chatCandidate || chatBatchCandidate);
+  const proposalMatches = proposalMatchesChatScope(selection);
+  chatScopeDisclosure.hidden = !hasExplicitScope && !proposalPending;
   chatScopeDisclosure.classList.toggle("notice-error", Boolean(selection.error));
-  if (!hasExplicitScope) {
+  discardMismatchedProposalButton.hidden = !proposalPending || proposalMatches;
+  discardMismatchedProposalButton.disabled = chatBusy;
+  if (!hasExplicitScope && !proposalPending) {
     chatScopeDisclosure.textContent = "";
     return;
   }
@@ -3306,11 +3472,26 @@ function renderChatScopeDisclosure(selection = getChatSelection()): void {
       : `${name} — saved notes as text; context only`;
   });
   const model = modelChoices.find((choice) => choice.id === selectedModelId)?.name ?? "No model selected";
+  if (proposalPending && !proposalMatches) {
+    chatScopeDisclosure.textContent =
+      "The pending proposal belongs to another target scope. Return to its targets or discard the proposal before sending.";
+    return;
+  }
   chatScopeDisclosure.textContent = [
     `Model: ${model}.`,
     `Update targets: ${targets.join("; ")}.`,
-    references.length ? `Selected References: ${references.join("; ")}.` : ""
+    references.length ? `Selected References: ${references.join("; ")}.` : "",
+    proposalPending ? "Pending proposal included." : ""
   ].filter(Boolean).join(" ");
+}
+
+function isPendingChatProposalStale(): boolean {
+  return Boolean(
+    (chatCandidate && (chatCandidate.projectId !== project?.id ||
+      chatCandidate.projectVersion !== version)) ||
+    (chatBatchCandidate && (chatBatchCandidate.projectId !== project?.id ||
+      chatBatchCandidate.projectVersion !== version))
+  );
 }
 
 function openMentionPicker(start: number, end: number): void {
@@ -3809,12 +3990,19 @@ function positionChatContextMenu(): void {
 function renderChatHistory(): void {
   const previousScrollTop = chatHistory.scrollTop;
   const scrollToEnd = chatHistory.scrollHeight - chatHistory.scrollTop <= chatHistory.clientHeight + 20;
-  chatHistory.replaceChildren();
   if (!project) {
+    chatHistory.replaceChildren();
     renderWelcomeChatHistory(previousScrollTop, scrollToEnd);
     return;
   }
-  if (!chatState?.messages.length && !chatBusy && !generating) {
+  syncCurrentChatSession();
+  chatHistory.setAttribute("aria-busy", String(chatRequestActive || chatTranscriptQuiet));
+  chatHistory.setAttribute("aria-live", chatTranscriptQuiet ? "off" : "polite");
+  const entries = chatState?.messages.filter((message) =>
+    currentChatSessionId && message.sessionId === currentChatSessionId
+  ) ?? [];
+  const nodes: HTMLElement[] = [];
+  if (!entries.length && !chatStream?.text && !chatBusy && !generating) {
     const selection = getChatSelection();
     const target = selection.editionIds.length === 1
       ? project?.editions.find((edition) => edition.id === selection.editionIds[0]) : undefined;
@@ -3825,48 +4013,104 @@ function renderChatHistory(): void {
         : "Create or open a project, then use Chat to refine an edition.");
     empty.classList.add("chat-empty");
     if (target) empty.append(descriptionDraftAction(target), storyPromptExamples());
-    chatHistory.append(empty);
-    return;
+    nodes.push(empty);
   }
-  for (const entry of chatState?.messages ?? []) {
-    const item = document.createElement("article");
-    item.className = `chat-message chat-message-${entry.role}`;
-    item.setAttribute("aria-label", entry.role === "user" ? "Your message" : "Assistant message");
-    item.title = formatChatTime(entry.createdAt);
-    const body = document.createElement("div");
-    body.className = "chat-message-body";
-    const disclosure = "\n\nSent: project description only";
-    if (entry.role === "assistant" && entry.outcome === "failed") {
-      const failure = chatFailure?.messageId === entry.id ? chatFailure : null;
-      body.append(fluentChatError(entry.text, failure?.requestId ?? "",
+  for (const entry of entries) {
+    let cached = chatRenderedMessageNodes.get(entry.id);
+    if (!cached) {
+        cached = { node: document.createElement("article"), signature: "" };
+        chatRenderedMessageNodes.set(entry.id, cached);
+    }
+    const proposal = chatProposalHistory.get(entry.id);
+    const signature = JSON.stringify([
+        entry.role, entry.text,
+        proposal && (entry.outcome === "applied" || entry.outcome === "discarded") ? "candidate" : entry.outcome,
+        entry.cardKind,
+        proposal && "candidateId" in proposal ? proposal.candidateId : "",
+        chatFailure?.messageId === entry.id ? chatFailure.requestId : ""
+    ]);
+    if (cached.signature !== signature) {
+        renderChatHistoryEntry(entry, cached.node, proposal);
+        cached.signature = signature;
+    }
+    for (const control of Array.from(cached.node.querySelectorAll<HTMLButtonElement>("[data-chat-busy-lock]"))) {
+        control.disabled = isWorkspaceBusy() || control.dataset.chatBaseDisabled === "true";
+    }
+    if (proposal && (entry.outcome !== "candidate" ||
+        (chatCandidate?.candidateId !== proposal.candidateId && chatBatchCandidate?.candidateId !== proposal.candidateId))) {
+      for (const control of Array.from(cached.node.querySelectorAll<HTMLButtonElement>("button"))) {
+        control.disabled = true;
+      }
+    }
+    nodes.push(cached.node);
+  }
+  if (chatStream && (chatStream.text || !chatStream.incomplete)) {
+    updateChatStreamNode(chatStream);
+    nodes.push(chatStream.node);
+  }
+  const pendingLabel = chatPendingLabel();
+  if (pendingLabel || (generating && !chatStream?.terminal)) {
+    let progress = document.getElementById("chat-progress-message");
+    if (!progress) {
+        progress = document.createElement("article");
+        progress.id = "chat-progress-message";
+        progress.className = "chat-message chat-message-assistant chat-progress";
+        progress.setAttribute("role", "status");
+    }
+    progress.replaceChildren(fluentChatProgress(pendingLabel ?? "Drafting the story…"));
+    nodes.push(progress);
+  }
+  const desired = new Set(nodes);
+  for (const child of Array.from(chatHistory.children)) {
+    if (!desired.has(child as HTMLElement)) child.remove();
+  }
+  nodes.forEach((node, index) => {
+    const current = chatHistory.children[index];
+    if (current !== node) chatHistory.insertBefore(node, current ?? null);
+  });
+  if (scrollToEnd) {
+    chatHistory.scrollTop = chatHistory.scrollHeight;
+  } else chatHistory.scrollTop = previousScrollTop;
+}
+
+function renderChatHistoryEntry(
+  entry: ChatHistoryEntry,
+  item: HTMLElement,
+  proposal?: ChatCandidate | ChatBatchCandidate
+): void {
+  item.className = `chat-message chat-message-${entry.role}`;
+  item.setAttribute("aria-label", entry.role === "user" ? "Your message" : "Assistant message");
+  item.title = formatChatTime(entry.createdAt);
+  const body = document.createElement("div");
+  body.className = "chat-message-body";
+  const disclosure = "\n\nSent: project description only";
+  if (entry.role === "assistant" && entry.outcome === "failed") {
+    const failure = chatFailure?.messageId === entry.id ? chatFailure : null;
+    body.append(fluentChatError(entry.text, failure?.requestId ?? "",
         () => { if (failure) run(failure.retry); }, !failure || isWorkspaceBusy()));
-    } else if (entry.role === "assistant") body.append(renderChatMarkdown(entry.text, url => run(() => window.demoCreator.openExternalLink(url))));
-    else body.append(textElement("p", entry.text.endsWith(disclosure) ? entry.text.slice(0, -disclosure.length) : entry.text, "chat-message-text"));
-    if (entry.text.endsWith(disclosure)) body.append(textElement("p", "Sent: project description only", "chat-card-context"));
-    if (entry.outcome === "candidate" && chatCandidate &&
-        entry.id === chatState?.messages.filter(message => message.outcome === "candidate").slice(-1)[0]?.id) {
-      const candidate = chatCandidate;
-      const candidateId = candidate.candidateId;
-      const candidateProjectId = candidate.projectId;
-      const candidateVersion = candidate.projectVersion;
-      const editionId = candidate.editionId;
-      body.classList.add("chat-proposal-summary");
-      body.prepend(textElement("p", `${candidate.story.cues.length} cues · ${candidate.diff.length} changes · ${project?.editions.find(edition => edition.id === editionId)?.name ?? "Edition"}`, "chat-card-context"));
-      const reviewDisabled = candidateProjectId !== project?.id ||
-        candidateVersion !== version ||
-        isDirty() ||
-        projectConflict ||
-        isWorkspaceBusy();
-      const reviewChanges = button("Review changes", () => {
-        if (chatCandidate !== candidate ||
-            candidate.candidateId !== candidateId ||
+  } else if (entry.role === "assistant") {
+    body.append(renderChatMarkdown(entry.text, url => run(() => window.demoCreator.openExternalLink(url))));
+  } else {
+    body.append(textElement("p", entry.text.endsWith(disclosure) ? entry.text.slice(0, -disclosure.length) : entry.text, "chat-message-text"));
+  }
+  if (entry.text.endsWith(disclosure)) body.append(textElement("p", "Sent: project description only", "chat-card-context"));
+  if (proposal && entry.outcome === "candidate" && "editionId" in proposal) {
+    const candidate = proposal;
+    const candidateId = candidate.candidateId;
+    const candidateProjectId = candidate.projectId;
+    const candidateVersion = candidate.projectVersion;
+    const editionId = candidate.editionId;
+    body.classList.add("chat-proposal-summary");
+    body.prepend(textElement("p", `${candidate.story.cues.length} cues · ${candidate.diff.length} changes · ${project?.editions.find(edition => edition.id === editionId)?.name ?? "Edition"}`, "chat-card-context"));
+    const proposalStale = candidateProjectId !== project?.id ||
+        candidateVersion !== version || isDirty() || projectConflict;
+    const reviewDisabled = proposalStale || isWorkspaceBusy();
+    const reviewChanges = button("Review changes", () => {
+        if (chatCandidate?.candidateId !== candidateId || candidate.candidateId !== candidateId ||
             candidate.projectId !== candidateProjectId ||
             candidate.projectVersion !== candidateVersion ||
             candidateProjectId !== project?.id ||
-            candidateVersion !== version ||
-            isDirty() ||
-            projectConflict ||
-            isWorkspaceBusy()) {
+            candidateVersion !== version || isDirty() || projectConflict || isWorkspaceBusy()) {
           setNotice("This proposal is out of date or the project has unsaved changes. Save the project if needed, then refresh or discard the proposal in Chat before review.", true);
           return;
         }
@@ -3881,68 +4125,161 @@ function renderChatHistory(): void {
         };
         if (candidate.diff[0]) {
           cursorOwner.rendererReviewCursor = {
-            candidateId,
-            projectId: candidateProjectId,
-            editionId,
-            projectVersion: candidateVersion,
-            changeId: candidate.diff[0].id
+            candidateId, projectId: candidateProjectId, editionId,
+            projectVersion: candidateVersion, changeId: candidate.diff[0].id
           };
         }
         editionCanvasPanes.set(editionId, "editor");
         openCanvas("edition", editionId, undefined, undefined, "chat-review-changes");
-      }, {
-        disabled: reviewDisabled
-      });
-      reviewChanges.id = "chat-review-changes";
-      body.append(reviewChanges);
-      if (candidateProjectId === project?.id &&
+    }, { disabled: reviewDisabled });
+    reviewChanges.id = "chat-review-changes";
+    reviewChanges.dataset.chatBusyLock = "true";
+    reviewChanges.dataset.chatBaseDisabled = String(proposalStale);
+    body.append(reviewChanges);
+    if (candidateProjectId === project?.id &&
           (candidateVersion !== version || isDirty() || projectConflict)) {
-        body.append(button("Refresh comparison", () => refreshChatProposal(), {
+        const refresh = button("Refresh comparison", () => {
+          if (chatCandidate?.candidateId === candidateId) return refreshChatProposal();
+        }, {
           disabled: isDirty() || projectConflict || isWorkspaceBusy()
-        }));
-      }
-      if (reviewDisabled) {
+        });
+        refresh.dataset.chatBusyLock = "true";
+        refresh.dataset.chatBaseDisabled = String(isDirty() || projectConflict);
+        body.append(refresh);
+    }
+    if (proposalStale) {
         body.append(textElement(
           "p",
           "This proposal is out of date or the project has unsaved changes. Save the project if needed, then refresh or discard the proposal before review.",
           "chat-card-context chat-proposal-stale"
         ));
-      }
-      if (chatCandidate.a2uiSurface) {
-        try { body.append(renderA2UIChatSurface(chatCandidate.a2uiSurface)); }
-        catch { body.append(textElement("p", "Interactive content is unavailable.", "chat-card-context")); }
-      }
     }
-    if (["not-sent", "interrupted", "historical"].includes(entry.outcome)) body.append(textElement("span", chatOutcomeLabel(entry.outcome), "chat-message-outcome"));
-    if (entry.cardKind && entry.outcome === "historical") {
-      const cardNote = textElement(
+    const actions = document.createElement("div");
+    actions.className = "chat-card-actions";
+    const discard = button("Discard proposal", () => {
+        if (chatCandidate?.candidateId === candidateId) run(discardChatCandidate);
+    }, {
+        className: "button button-quiet",
+        disabled: chatBusy
+    });
+    discard.dataset.chatBusyLock = "true";
+    const apply = button("Apply changes", () => {
+        if (chatCandidate?.candidateId === candidateId) run(applyChatProposal);
+    }, {
+        className: "button button-primary",
+        disabled: reviewDisabled || !candidate.diff.length
+    });
+    apply.dataset.chatBusyLock = "true";
+    apply.dataset.chatBaseDisabled = String(proposalStale || !candidate.diff.length);
+    actions.append(discard, apply);
+    body.append(actions);
+    if (candidate.a2uiSurface && entry.outcome === "candidate") {
+        try { body.append(renderA2UIChatSurface(candidate.a2uiSurface)); }
+        catch { body.append(textElement("p", "Interactive content is unavailable.", "chat-card-context")); }
+    }
+  } else if (proposal && entry.outcome === "superseded") {
+    const diffs = "editionId" in proposal
+        ? [{ label: proposal.editionId, diff: proposal.diff }]
+        : proposal.editions.map((edition) => ({ label: edition.editionName, diff: edition.diff }));
+    body.append(textElement("p", "Superseded proposal. Controls are inactive.", "chat-message-outcome"));
+    const details = document.createElement("details");
+    details.append(textElement("summary", "View superseded diff"));
+    for (const edition of diffs) {
+        if ("editionId" in proposal || diffs.length > 1) details.append(textElement("h4", edition.label));
+        for (const change of edition.diff) {
+          const values = change.kind === "added" ? `Added: ${change.after}`
+            : change.kind === "removed" ? `Removed: ${change.before}`
+            : `Before: ${change.before} · After: ${change.after}`;
+          details.append(textElement("p", `${change.label} — ${values}`, "chat-card-context"));
+        }
+    }
+    body.append(details);
+  }
+  if (["not-sent", "interrupted", "historical", "superseded"].includes(entry.outcome)) {
+    body.append(textElement("span", chatOutcomeLabel(entry.outcome), "chat-message-outcome"));
+  }
+  if (entry.role === "assistant" && entry.outcome === "interrupted") {
+    body.append(textElement("p", "Incomplete response.", "chat-card-context"));
+  }
+  if (entry.cardKind && entry.outcome === "historical") {
+    body.append(textElement(
         "p",
         `Historical ${entry.cardKind.replaceAll("-", " ")}. Controls are inactive.`,
         "historical-card-note"
-      );
-      body.append(cardNote);
+    ));
+  }
+  item.replaceChildren(body);
+}
+
+function updateChatProposalAfterSend(
+  returnedCandidate: ChatCandidate | ChatBatchCandidate,
+  priorCandidate: ChatCandidate | null,
+  priorBatchCandidate: ChatBatchCandidate | null,
+  priorProposalEntry?: ChatHistoryEntry
+): { hasStoryChanges: boolean; keepPriorProposal: boolean } {
+  const hasStoryChanges = "editionId" in returnedCandidate
+    ? returnedCandidate.diff.length > 0
+    : returnedCandidate.editions.some((edition) => edition.diff.length > 0);
+  const hadPriorProposal = Boolean(priorCandidate || priorBatchCandidate);
+  const keepPriorProposal = hadPriorProposal && !hasStoryChanges;
+  if (keepPriorProposal) {
+    chatCandidate = priorCandidate;
+    chatBatchCandidate = priorBatchCandidate;
+  } else {
+    if (hadPriorProposal && hasStoryChanges && priorProposalEntry) {
+      priorProposalEntry.outcome = "superseded";
     }
-    item.append(body);
-    chatHistory.append(item);
+    if ("editionId" in returnedCandidate) {
+      chatCandidate = returnedCandidate;
+      chatBatchCandidate = null;
+      chatAppliedChange = null;
+      chatEditorDiffIndex = 0;
+      if (!hadPriorProposal) chatUndoId = null;
+    } else {
+      chatBatchCandidate = returnedCandidate;
+      chatCandidate = null;
+      chatBatchAppliedChange = null;
+      if (!hadPriorProposal) chatBatchUndoId = null;
+    }
   }
-  if (chatStream?.text) {
-    const partial = document.createElement("article");
-    partial.className = `chat-message chat-message-assistant chat-streaming${chatStream.incomplete ? " chat-stream-incomplete" : ""}${chatStream.terminal && !chatStream.incomplete ? " chat-stream-complete" : ""}`;
-    partial.append(renderChatMarkdown(chatStream.text, url => run(() => window.demoCreator.openExternalLink(url))));
-    if (chatStream.incomplete) partial.append(textElement("p", "Incomplete response.", "chat-card-context"));
-    chatHistory.append(partial);
+  return { hasStoryChanges, keepPriorProposal };
+}
+
+function retireChatProposal(candidateId: string, outcome: "applied" | "discarded"): void {
+  for (const entry of chatState?.messages ?? []) {
+    if (chatProposalHistory.get(entry.id)?.candidateId !== candidateId) continue;
+    entry.outcome = outcome;
+    const node = chatRenderedMessageNodes.get(entry.id)?.node;
+    if (!node) continue;
+    for (const control of Array.from(node.querySelectorAll<HTMLButtonElement>("button"))) {
+      control.disabled = true;
+      control.dataset.chatBaseDisabled = "true";
+    }
+    node.append(textElement("p", outcome === "applied" ? "Proposal applied." : "Proposal discarded.", "chat-message-outcome"));
   }
-  const pendingLabel = chatPendingLabel();
-  if (pendingLabel || (generating && !chatStream?.terminal)) {
-    const progress = document.createElement("article");
-    progress.className = "chat-message chat-message-assistant chat-progress";
-    progress.setAttribute("role", "status");
-    progress.append(fluentChatProgress(pendingLabel ?? "Drafting the story…"));
-    chatHistory.append(progress);
+}
+
+function retainChatMetadataError(message: string): void {
+  metadataNeedsRetry = true;
+  retryChatStateButton.classList.remove("hidden");
+  setChatStateMessage(message);
+  setNotice(message, true);
+}
+
+function updateChatStreamNode(stream: NonNullable<typeof chatStream>): void {
+  stream.node.className = `chat-message chat-message-assistant chat-streaming${stream.incomplete ? " chat-stream-incomplete" : ""}${stream.terminal && !stream.incomplete ? " chat-stream-complete" : ""}`;
+  stream.node.setAttribute("aria-label", "Assistant response");
+  if (stream.body.dataset.renderedText !== stream.text) {
+    stream.body.replaceChildren(renderChatMarkdown(stream.text, url =>
+        run(() => window.demoCreator.openExternalLink(url))));
+    stream.body.dataset.renderedText = stream.text;
   }
-  if (scrollToEnd) {
-    chatHistory.scrollTop = chatHistory.scrollHeight;
-  } else chatHistory.scrollTop = previousScrollTop;
+  if (stream.body.parentElement !== stream.node) stream.node.prepend(stream.body);
+  let note = stream.node.querySelector<HTMLElement>(".chat-stream-incomplete-note");
+  if (stream.incomplete && !note) {
+    note = textElement("p", "Incomplete response.", "chat-card-context chat-stream-incomplete-note");
+    stream.node.append(note);
+  } else if (!stream.incomplete) note?.remove();
 }
 
 function renderWelcomeChatHistory(previousScrollTop: number, scrollToEnd: boolean): void {
@@ -4165,7 +4502,20 @@ function beginChatStream(
 ): () => void {
   const projectId = project?.id;
   const projectVersion = version;
-  const stream = { requestId: "", sequence: 0, text: "", terminal: false, incomplete: false };
+  const node = document.createElement("article");
+  node.className = "chat-message chat-message-assistant chat-streaming";
+  const body = document.createElement("div");
+  body.className = "chat-message-body";
+  const stream = {
+    requestId: "",
+    sequence: 0,
+    text: "",
+    terminal: false,
+    incomplete: false,
+    messageId: newId(),
+    node,
+    body
+  };
   chatStream = stream;
   renderChatHistory();
   return window.demoCreator.onChatStream(event => {
@@ -4185,6 +4535,17 @@ function beginChatStream(
     }
     renderChatHistory();
   });
+}
+
+function getActiveChatStream(): typeof chatStream {
+  return chatStream;
+}
+
+function bindChatStreamNode(messageId: string): void {
+  if (!chatStream) return;
+  chatRenderedMessageNodes.delete(chatStream.messageId);
+  chatRenderedMessageNodes.set(messageId, { node: chatStream.node, signature: "" });
+  chatStream.node.dataset.messageId = messageId;
 }
 
 function descriptionDraftDisabledReason(): string {
@@ -4250,6 +4611,7 @@ function renderChatLiveCard(): void {
   chatLiveCard.hidden = false;
   if (chatBatchCandidate) {
     const candidate = chatBatchCandidate;
+    const scopeMatches = proposalMatchesChatScope();
     const batchIsStale = candidate.projectId === project?.id &&
       (candidate.projectVersion !== version || isDirty() || projectConflict);
     const changedEditions = candidate.editions.filter((edition) => edition.diff.length > 0);
@@ -4264,6 +4626,13 @@ function renderChatLiveCard(): void {
         "chat-card-context"
       )
     );
+    if (!scopeMatches) {
+      chatLiveCard.append(textElement(
+        "p",
+        "The pending batch belongs to another target scope. Discard it before sending to the selected targets.",
+        "chat-card-context"
+      ));
+    }
     if (batchIsStale) {
       chatLiveCard.append(textElement(
         "p",
@@ -4311,6 +4680,22 @@ function renderChatLiveCard(): void {
     return;
   }
   if (chatCandidate) {
+    if (!proposalMatchesChatScope()) {
+      const target = project?.editions.find((edition) => edition.id === chatCandidate?.editionId);
+      chatLiveCard.append(
+        textElement("h3", "Pending proposal"),
+        textElement(
+          "p",
+          `This proposal belongs to ${target?.name ?? "another target"}. Return to that target or discard the proposal before sending.`,
+          "chat-card-context"
+        ),
+        button("Discard proposal", () => run(discardChatCandidate), {
+          className: "button button-quiet",
+          disabled: chatBusy
+        })
+      );
+      return;
+    }
     chatLiveCard.hidden = true;
     return;
   }
@@ -4522,7 +4907,7 @@ async function activateA2UIAction(
       action
     );
     if (
-      !project ||
+      !isA2UIChatSurfaceCurrent(surface) || !project ||
       authorization.projectId !== project.id ||
       !project.editions.some((edition) => edition.id === authorization.editionId)
     ) {
@@ -5496,6 +5881,7 @@ function chatOutcomeLabel(outcome: ChatHistoryEntry["outcome"]): string {
     sent: "Request sent",
     "not-sent": "Not sent",
     candidate: "Proposal ready",
+    superseded: "Superseded by a newer proposal",
     applied: "Applied",
     discarded: "Discarded",
     undone: "Undone",
@@ -5531,8 +5917,21 @@ function renderChatPreview(): void {
   if (summary) summary.textContent = "Request details";
   const preview = chatRequestDetails ?? chatBatchRequestDetails!;
   const isBatch = Boolean(chatBatchRequestDetails);
+  let promptContext: { history?: unknown; proposal?: unknown } = {};
+  try {
+    const parsed: unknown = JSON.parse(preview.prompt);
+    if (parsed && typeof parsed === "object") promptContext = parsed as typeof promptContext;
+  } catch {
+    promptContext = {};
+  }
+  const historyTurnCount = Array.isArray(promptContext.history) ? promptContext.history.length : 0;
+  const contextLabel = isBatch ? "Message + saved stories" : "Message + saved story";
+  const requestContext = historyTurnCount
+    ? `${contextLabel} + earlier chat turns (${historyTurnCount})`
+    : contextLabel;
   mustGet<HTMLElement>("#chat-preview-context").textContent = isBatch
-    ? `Mode: Interactive · Target editions: ${chatBatchRequestDetails!.editions.map((edition) =>
+    ? `Context: ${requestContext}${promptContext.proposal ? " · Pending proposal included" : ""} · ` +
+      `Mode: Interactive · Target editions: ${chatBatchRequestDetails!.editions.map((edition) =>
       getMentionDisplayLabel("edition", edition.editionId) ?? edition.editionName
     ).join(", ")} · ` +
       `References: ${chatBatchRequestDetails!.references?.length ?? 0} · Model: ${preview.modelId} · ` +
@@ -5540,7 +5939,8 @@ function renderChatPreview(): void {
       `Context window: ${preview.contextWindowTokens
         ? `${preview.contextWindowTokens.toLocaleString()} tokens`
         : "Not reported"}`
-    : `Mode: Interactive · Edition: ${(preview as ChatRequestDetails).editionName} · Model: ${preview.modelId} · ` +
+    : `Context: ${requestContext}${promptContext.proposal ? " · Pending proposal included" : ""} · ` +
+    `Mode: Interactive · Edition: ${(preview as ChatRequestDetails).editionName} · Model: ${preview.modelId} · ` +
     `Reasoning: ${preview.reasoningEffort ?? "Default"} · ` +
     `Context window: ${preview.contextWindowTokens
       ? `${preview.contextWindowTokens.toLocaleString()} tokens`
@@ -5587,19 +5987,22 @@ function appendChatMessage(
   text: string,
   outcome: ChatHistoryEntry["outcome"],
   cardKind?: ChatHistoryEntry["cardKind"],
-  persist = true
+  persist = true,
+  id?: string,
+  binding?: Pick<ChatHistoryEntry, "sessionId" | "targetEditionIds" | "requestId" | "deliveryOutcome">
 ): string | undefined {
   if (!chatState) {
     return undefined;
   }
-  const id = newId();
+  const messageId = id ?? newId();
   chatState.messages.push({
-    id,
+    id: messageId,
     role,
     text: text.slice(0, role === "user" ? 12000 : 16000),
     createdAt: new Date().toISOString(),
     outcome,
-    ...(cardKind ? { cardKind } : {})
+    ...(cardKind ? { cardKind } : {}),
+    ...binding
   });
   if (chatState.messages.length > 200) {
     chatState.messages.splice(0, chatState.messages.length - 200);
@@ -5608,13 +6011,19 @@ function appendChatMessage(
   if (persist) {
     void persistChatState();
   }
-  return id;
+  return messageId;
 }
 
 function updateChatOutcome(id: string, outcome: ChatHistoryEntry["outcome"]): void {
   const entry = chatState?.messages.find((message) => message.id === id);
   if (entry) {
     entry.outcome = outcome;
+    if (entry.role === "user") {
+      if (outcome === "sent") entry.deliveryOutcome = "sent";
+      else if (outcome === "failed") entry.deliveryOutcome = "failed";
+      else if (outcome === "interrupted") entry.deliveryOutcome = "interrupted";
+      else if (outcome === "not-sent") entry.deliveryOutcome = "not-sent";
+    }
     renderChatHistory();
   }
 }
@@ -5641,7 +6050,8 @@ function persistChatState(sourceCommitted = false): Promise<boolean> {
     return true;
   });
   metadataSaveQueue = operation.then(() => undefined, () => undefined);
-  return operation.catch((error: unknown) => {
+  metadataSavePendingCount += 1;
+  const result = operation.catch((error: unknown) => {
     metadataNeedsRetry = true;
     retryChatStateButton.classList.remove("hidden");
     setChatStateMessage(sourceCommitted
@@ -5655,6 +6065,10 @@ function persistChatState(sourceCommitted = false): Promise<boolean> {
       updateHeader();
     }
     return false;
+  });
+  return result.finally(() => {
+    metadataSavePendingCount = Math.max(0, metadataSavePendingCount - 1);
+    renderChatPanel();
   });
 }
 
@@ -5682,6 +6096,7 @@ async function loadChatState(): Promise<string> {
   chatBatchRequestDetails = null;
   metadataNeedsRetry = false;
   chatSelectedEditionId = restored.state.selectedEditionId ?? project.editions[0]?.id ?? "";
+  chatSessionScopeOverride = null;
   const active = restored.state.canvases.find((canvas) =>
     canvas.instanceId === restored.state.activeCanvasInstanceId
   );
@@ -5732,6 +6147,7 @@ function restoreChatStateAfterReload(state: ChatUiState, projectVersion: string)
   }
   chatState = restored;
   chatSelectedEditionId = restored.selectedEditionId ?? project.editions[0]?.id ?? "";
+  chatSessionScopeOverride = null;
   const active = restored.canvases.find((canvas) =>
     canvas.instanceId === restored.activeCanvasInstanceId
   );
@@ -6128,11 +6544,23 @@ async function sendChatRequest(): Promise<void> {
     return;
   }
   const message = chatMessageInput.value;
-  if (!project || !chatState || isWorkspaceBusy() || chatCandidate || chatBatchCandidate || !copilotReady) {
+  if (!project || !chatState || isWorkspaceBusy() || !copilotReady || metadataNeedsRetry) {
     return;
   }
   if (!message.trim()) {
     throw new Error("Enter a message before you send.");
+  }
+  let selection = getChatSelection();
+  if (selection.error) {
+    setNotice(selection.error, true);
+    return;
+  }
+  if ((chatCandidate || chatBatchCandidate) &&
+      (!proposalMatchesChatScope(selection) || isPendingChatProposalStale())) {
+    setNotice(!proposalMatchesChatScope(selection)
+      ? "Return to the pending proposal’s targets or discard it before sending."
+      : "Refresh or discard the stale proposal before sending.", true);
+    return;
   }
   if (isDirty()) {
     try { await flushProjectEdits(); } catch { updateHeader(); return; }
@@ -6140,12 +6568,12 @@ async function sendChatRequest(): Promise<void> {
   if (projectConflict) {
     throw new Error("Reload the project before you send.");
   }
-  const selection = getChatSelection();
+  selection = getChatSelection();
   if (selection.error) {
     setNotice(selection.error, true);
     return;
   }
-  const editionIds = selection.editionIds;
+  const editionIds = [...selection.editionIds];
   const editionId = editionIds[0];
   const modelId = selectedModelId;
   const currentProject = project;
@@ -6153,22 +6581,55 @@ async function sendChatRequest(): Promise<void> {
     currentProject.editions.filter((edition) => edition.id === id).length !== 1)) {
     throw new Error("Choose an edition and an available model before you send.");
   }
+  if ((chatCandidate || chatBatchCandidate) &&
+      (!proposalMatchesChatScope(selection) || isPendingChatProposalStale() || isDirty() || projectConflict)) {
+    setNotice("Refresh or discard the pending proposal before sending.", true);
+    return;
+  }
   const isBatch = editionIds.length > 1 || selection.referenceContexts.length > 0;
+  const priorCandidate = chatCandidate;
+  const priorBatchCandidate = chatBatchCandidate;
+  const hadPriorProposal = Boolean(priorCandidate || priorBatchCandidate);
   const generation = ++chatRequestGeneration;
+  let sessionId = "";
+  chatBusy = true;
+  renderChatPanel();
+  try {
+    sessionId = await window.demoCreator.ensureChatSession(editionIds);
+  } catch (error) {
+    chatBusy = false;
+    renderChatPanel();
+    throw error;
+  }
+  const targetEditionIds = [...editionIds].sort();
+  if (!chatState.sessions.some((session) => session.id === sessionId)) {
+    chatState.sessions.push({ id: sessionId, editionIds: targetEditionIds, archived: false });
+  }
+  currentChatSessionId = sessionId;
+  const priorProposalEntry = chatState.messages
+    .filter((entry) => entry.sessionId === sessionId && entry.outcome === "candidate")
+    .at(-1);
+  if (priorProposalEntry && priorCandidate) {
+    chatProposalHistory.set(priorProposalEntry.id, priorCandidate);
+  } else if (priorProposalEntry && priorBatchCandidate) {
+    chatProposalHistory.set(priorProposalEntry.id, priorBatchCandidate);
+  }
   chatStream = null;
   let unsubscribeStream = (): void => {};
-  let applyReturnedProposal = false;
   chatFailure = null;
   chatRequestActive = true;
   chatRequestDispatched = false;
-  chatBusy = true;
   clearChatRequestDetails();
   updateHeader();
   renderChatPanel();
   setNotice(isBatch
     ? `Sending one update to ${editionIds.length} ${editionIds.length === 1 ? "edition" : "editions"}…`
     : "Sending the message and saved story…");
-  activeChatMessageId = appendChatMessage("user", message, "pending", undefined, false) ?? "";
+  activeChatMessageId = appendChatMessage("user", message, "pending", undefined, false, undefined, {
+    sessionId,
+    targetEditionIds,
+    deliveryOutcome: "pending"
+  }) ?? "";
   if (!activeChatMessageId || !(await persistChatState())) {
     if (activeChatMessageId) {
       updateChatOutcome(activeChatMessageId, "not-sent");
@@ -6176,6 +6637,7 @@ async function sendChatRequest(): Promise<void> {
     }
     chatBusy = false;
     chatRequestActive = false;
+    chatTranscriptQuiet = false;
     render();
     throw new Error("The request was not sent because chat state could not be saved. Retry saving chat state and send again.");
   }
@@ -6189,7 +6651,15 @@ async function sendChatRequest(): Promise<void> {
       throw new Error("Plan mode is not available; select Interactive.");
     }
     chatRequestDispatched = true;
+    chatTranscriptQuiet = true;
+    chatHistory.setAttribute("aria-live", "off");
+    chatHistory.setAttribute("aria-busy", "true");
+    chatRequestStatus.textContent = "Sending message";
     unsubscribeStream = beginChatStream(editionIds, generation);
+    let returnedCandidate: ChatCandidate | ChatBatchCandidate;
+    let assistantMessageId = "";
+    let requestId = "";
+    let metadataError: string | undefined;
     if (isBatch) {
       const result = await window.demoCreator.sendChatBatchRequest(
         message,
@@ -6197,14 +6667,17 @@ async function sendChatRequest(): Promise<void> {
         modelId,
         version,
         selectedReasoningEffort || undefined,
-        selection.referenceContexts.length ? selection.referenceContexts : undefined
+        selection.referenceContexts.length ? selection.referenceContexts : undefined,
+        sessionId,
+        activeChatMessageId
       );
       if (generation !== chatRequestGeneration) {
         return;
       }
-      chatBatchCandidate = result.candidate;
-      chatBatchAppliedChange = null;
-      chatBatchUndoId = null;
+      returnedCandidate = result.candidate;
+      assistantMessageId = result.assistantMessageId;
+      requestId = result.candidate.requestId;
+      metadataError = result.metadataError;
       chatBatchRequestDetails = result.details;
       chatRequestDetails = null;
       ensureBatchEditionCanvases(editionIds);
@@ -6213,15 +6686,17 @@ async function sendChatRequest(): Promise<void> {
         message,
         editionId,
         modelId,
-        selectedReasoningEffort || undefined
+        selectedReasoningEffort || undefined,
+        sessionId,
+        activeChatMessageId
       );
       if (generation !== chatRequestGeneration) {
         return;
       }
-      chatCandidate = result.candidate;
-      chatAppliedChange = null;
-      chatEditorDiffIndex = 0;
-      chatUndoId = null;
+      returnedCandidate = result.candidate;
+      assistantMessageId = result.assistantMessageId;
+      requestId = result.candidate.requestId;
+      metadataError = result.metadataError;
       chatRequestDetails = result.details;
       chatBatchRequestDetails = null;
       openCanvas("edition", editionId, undefined, undefined, "", true, false);
@@ -6229,46 +6704,86 @@ async function sendChatRequest(): Promise<void> {
     if (generation !== chatRequestGeneration) {
       return;
     }
+    const { hasStoryChanges, keepPriorProposal } = updateChatProposalAfterSend(
+      returnedCandidate,
+      priorCandidate,
+      priorBatchCandidate,
+      priorProposalEntry
+    );
+    bindChatStreamNode(assistantMessageId);
     chatStream = null;
     updateChatOutcome(activeChatMessageId, "sent");
-    appendChatMessage(
+    const assistantOutcome: ChatHistoryEntry["outcome"] =
+      keepPriorProposal ? "sent" : "candidate";
+    const assistantText = returnedCandidate.message ||
+      `Proposed ${"editionId" in returnedCandidate ? returnedCandidate.diff.length :
+        returnedCandidate.editions.reduce((total, edition) => total + edition.diff.length, 0)} changes.`;
+    const newAssistantId = appendChatMessage(
       "assistant",
-      (isBatch ? chatBatchCandidate?.message : chatCandidate?.message) ||
-        `Proposed ${chatCandidate?.diff.length ?? 0} changes to “${findEdition(editionId).name}”.`,
-      "candidate",
-      "candidate-diff"
+      assistantText,
+      assistantOutcome,
+      assistantOutcome === "candidate" ? "candidate-diff" : undefined,
+      false,
+      assistantMessageId,
+      {
+        sessionId,
+        targetEditionIds,
+        requestId,
+        deliveryOutcome: "sent"
+      }
     );
+    if (assistantOutcome === "candidate" && newAssistantId) {
+      chatProposalHistory.set(newAssistantId, returnedCandidate);
+    }
+    chatRequestStatus.textContent = "Response complete";
     markComposerDraftChange(chatMessageInput.value, "");
     chatMessageInput.value = "";
     composerValueBeforeInput = "";
     chatMentions.splice(0);
+    chatSessionScopeOverride = targetEditionIds;
     chatRequestActive = false;
     renderChatPanel();
-    const hasStoryChanges = isBatch
-      ? Boolean(chatBatchCandidate?.editions.some((edition) => edition.diff.length))
-      : Boolean(chatCandidate?.diff.length);
-    void persistChatState();
-    applyReturnedProposal = hasStoryChanges;
-    if (!hasStoryChanges) {
+    const metadataSaved = metadataError ? false : await persistChatState();
+    if (!hasStoryChanges && hadPriorProposal) {
+      setNotice("No changes to the pending proposal. It remains available for review.");
+    } else if (!hasStoryChanges) {
       setNotice("No story changes. Discard the proposal to continue.");
+    } else if (hadPriorProposal) {
+      setNotice("The replacement proposal is ready. Review and apply it to accept these changes.");
     } else if (isBatch) {
-      setNotice("The app is checking permission and the current target revisions before it applies the batch.");
+      setNotice("The proposal is ready. Review and apply the batch to accept these changes.");
     } else {
-      setNotice("The app is checking permission and the current revision before it applies the proposal.");
+      setNotice("The proposal is ready. Review and apply it to accept these changes.");
     }
+    if (metadataError) retainChatMetadataError(metadataError);
+    else if (!metadataSaved) setNotice("Response complete. Retry saving chat metadata before another Send.", true);
   } catch (error) {
     if (generation === chatRequestGeneration) {
       markChatStreamIncomplete();
       updateChatOutcome(activeChatMessageId, chatRequestDispatched ? "failed" : "not-sent");
       const errorText = error instanceof Error ? error.message : String(error);
       setNotice(errorText, true);
-      const id = appendChatMessage("assistant", errorText, "failed");
-      const requestId = (chatStream as { requestId: string } | null)?.requestId ||
+      chatRequestStatus.textContent = errorText;
+      const failedStream = getActiveChatStream();
+      const requestId = failedStream?.requestId ||
         (isBatch ? chatBatchRequestDetails?.requestId : chatRequestDetails?.requestId) || "";
+      const streamText = failedStream?.text ?? "";
+      const streamMessageId = failedStream?.messageId ?? newId();
+      bindChatStreamNode(streamMessageId);
+      chatStream = null;
+      const id = appendChatMessage("assistant", streamText || errorText,
+        streamText ? "interrupted" : "failed", undefined, false, streamMessageId, {
+          sessionId,
+          targetEditionIds,
+          ...(requestId ? { requestId } : {}),
+          deliveryOutcome: streamText ? "interrupted" : "failed"
+        });
       if (id) chatFailure = { messageId: id, requestId, retry: async () => {
         if (chatMessageInput.value !== message) { chatMessageInput.focus(); return; }
         await sendChatRequest();
       } };
+      renderChatHistory();
+      await persistChatState();
     }
   } finally {
     unsubscribeStream();
@@ -6277,11 +6792,11 @@ async function sendChatRequest(): Promise<void> {
       chatRequestActive = false;
       activeChatMessageId = "";
       render();
+      chatTranscriptQuiet = false;
+      chatHistory.setAttribute("aria-busy", "false");
+      chatHistory.setAttribute("aria-live", "polite");
       if (chatRequestDispatched) void refreshCopilotUsage(true);
     }
-  }
-  if (applyReturnedProposal) {
-    await applyReturnedChatProposal(generation, isBatch);
   }
 }
 
@@ -6292,25 +6807,47 @@ async function stopChatRequest(): Promise<void> {
   const generation = chatRequestGeneration;
   chatRequestGeneration += 1;
   chatRequestActive = false;
-  if (chatStream) { chatStream.terminal = true; chatStream.incomplete = true; }
+  const dispatched = chatRequestDispatched;
+  if (chatStream) {
+    chatStream.terminal = true;
+    chatStream.incomplete = Boolean(chatStream.text);
+  }
   setNotice("Stopping the response. Data already sent cannot be recalled.");
   if (activeChatMessageId) {
-    updateChatOutcome(activeChatMessageId, chatRequestDispatched ? "interrupted" : "not-sent");
-    void persistChatState();
+    updateChatOutcome(activeChatMessageId, dispatched ? "interrupted" : "not-sent");
   }
   renderChatPanel();
   try {
     await window.demoCreator.cancelChatRequest();
-    setNotice(chatRequestDispatched
+    setNotice(dispatched
       ? "Response stopped. Data already sent cannot be recalled."
       : "Send stopped before the request was dispatched.");
   } finally {
     if (chatRequestGeneration !== generation) {
+      if (chatStream?.text) {
+        const partial = chatStream;
+        bindChatStreamNode(partial.messageId);
+        chatStream = null;
+        appendChatMessage("assistant", partial.text, "interrupted", undefined, false,
+          partial.messageId, {
+            sessionId: currentChatSessionId,
+            targetEditionIds: currentChatEditionIds(),
+            requestId: partial.requestId,
+            deliveryOutcome: "interrupted"
+          });
+      } else {
+        chatStream = null;
+      }
+      chatRequestStatus.textContent = "Response stopped";
       chatBusy = false;
       generating = false;
       chatRequestDispatched = false;
       activeChatMessageId = "";
+      await persistChatState();
       render();
+      chatTranscriptQuiet = false;
+      chatHistory.setAttribute("aria-busy", "false");
+      chatHistory.setAttribute("aria-live", "polite");
     }
   }
 }
@@ -6458,6 +6995,7 @@ async function discardChatCandidate(): Promise<void> {
       return;
     }
     chatCandidate = null;
+    retireChatProposal(candidateId, "discarded");
     appendChatMessage("assistant", "Proposal discarded. The saved story was not changed.", "discarded");
     if (version !== projectVersion || candidate.projectVersion !== projectVersion) {
       setNotice("The proposal was discarded. The project changed while the request was in progress.", true);
@@ -6493,6 +7031,7 @@ async function discardChatBatchCandidate(): Promise<void> {
       return;
     }
     chatBatchCandidate = null;
+    retireChatProposal(candidateId, "discarded");
     chatBatchRequestDetails = null;
     appendChatMessage("assistant", "Batch proposal discarded. The saved project was not changed.", "discarded");
     if (version !== projectVersion || candidate.projectVersion !== projectVersion) {
@@ -6665,6 +7204,7 @@ async function applyChatProposal(): Promise<void> {
       changes: structuredClone(candidate.diff)
     };
     chatCandidate = null;
+    retireChatProposal(candidateId, "applied");
     chatUndoId = applied.undoId;
     applySnapshot({
       project: applied.snapshot.project,
@@ -6751,6 +7291,7 @@ async function applyChatBatchProposal(): Promise<void> {
       }))
     };
     chatBatchCandidate = null;
+    retireChatProposal(candidateId, "applied");
     chatBatchUndoId = applied.undoId;
     applySnapshot({
       project: applied.snapshot.project,
@@ -9527,9 +10068,18 @@ async function sendM1dReviewedPage(): Promise<void> {
       await cancelM1dPageRequest();
       throw new Error("The chat message, selected references, target, model, or project changed. Prepare and review again.");
     }
-    if (chatBusy || chatRequestActive || chatModeSelect.value !== "interactive") {
+    if (!chatState || chatBusy || chatRequestActive || metadataNeedsRetry || chatModeSelect.value !== "interactive") {
       throw new Error("Finish the current chat operation and select Interactive before sending.");
     }
+    if ((chatCandidate || chatBatchCandidate) &&
+        (!proposalMatchesChatScope(selection) || isPendingChatProposalStale())) {
+      throw new Error(!proposalMatchesChatScope(selection)
+        ? "Return to the pending proposal’s targets or discard it before sending."
+        : "Refresh or discard the stale proposal before sending.");
+    }
+    const priorCandidate = chatCandidate;
+    const priorBatchCandidate = chatBatchCandidate;
+    const hadPriorProposal = Boolean(priorCandidate || priorBatchCandidate);
     const generation = ++chatRequestGeneration;
     chatBusy = true;
     chatRequestActive = true;
@@ -9538,14 +10088,50 @@ async function sendM1dReviewedPage(): Promise<void> {
     clearChatRequestDetails();
     updateHeader();
     renderChatPanel();
-    activeChatMessageId = appendChatMessage("user", frozen.message, "pending", undefined, false) ?? "";
+    const targetEditionIds = [...frozen.targetEditionIds].sort();
+    if (!chatState.sessions.some((session) => session.id === frozen.sessionId)) {
+      chatState.sessions.push({
+        id: frozen.sessionId,
+        editionIds: targetEditionIds,
+        archived: false
+      });
+    }
+    currentChatSessionId = frozen.sessionId;
+    chatSessionScopeOverride = targetEditionIds;
+    const priorProposalEntry = chatState.messages
+      .filter((entry) => entry.sessionId === frozen.sessionId && entry.outcome === "candidate")
+      .at(-1);
+    if (priorProposalEntry && priorCandidate) {
+      chatProposalHistory.set(priorProposalEntry.id, priorCandidate);
+    } else if (priorProposalEntry && priorBatchCandidate) {
+      chatProposalHistory.set(priorProposalEntry.id, priorBatchCandidate);
+    }
+    activeChatMessageId = appendChatMessage(
+      "user",
+      frozen.message,
+      "pending",
+      undefined,
+      false,
+      frozen.userMessageId,
+      {
+        sessionId: frozen.sessionId,
+        targetEditionIds,
+        deliveryOutcome: "pending"
+      }
+    ) ?? "";
     if (!activeChatMessageId || !(await persistChatState())) {
       chatBusy = false;
       chatRequestActive = false;
+      if (activeChatMessageId) updateChatOutcome(activeChatMessageId, "not-sent");
+      renderChatPanel();
       throw new Error("The request was not sent because chat state could not be saved.");
     }
+    chatFailure = null;
+    chatTranscriptQuiet = true;
+    chatHistory.setAttribute("aria-live", "off");
+    chatHistory.setAttribute("aria-busy", "true");
+    chatRequestStatus.textContent = "Sending message";
     const unsubscribe = beginChatStream(frozen.targetEditionIds, generation);
-    let applyReturnedProposal = false;
     try {
       chatRequestDispatched = true;
       const result = await window.demoCreator.referenceBrowser.sendWithReviewedPage({
@@ -9555,27 +10141,91 @@ async function sendM1dReviewedPage(): Promise<void> {
         expectedPayloadSha256: review.payloadSha256
       });
       if (generation !== chatRequestGeneration) return;
-      chatBatchCandidate = result.candidate;
-      chatBatchAppliedChange = null;
-      chatBatchUndoId = null;
+      if (!result.assistantMessageId || result.sessionId !== frozen.sessionId) {
+        throw new Error("The reviewed-page response did not match its saved chat turn.");
+      }
+      const { hasStoryChanges, keepPriorProposal } = updateChatProposalAfterSend(
+        result.candidate,
+        priorCandidate,
+        priorBatchCandidate,
+        priorProposalEntry
+      );
       chatBatchRequestDetails = result.details;
       chatRequestDetails = null;
+      bindChatStreamNode(result.assistantMessageId);
+      chatStream = null;
       updateChatOutcome(activeChatMessageId, "sent");
-      appendChatMessage("assistant", result.candidate.message, "candidate", "candidate-diff");
+      const assistantOutcome: ChatHistoryEntry["outcome"] =
+        keepPriorProposal ? "sent" : "candidate";
+      const assistantId = appendChatMessage(
+        "assistant",
+        result.candidate.message ||
+          `Proposed ${result.candidate.editions.reduce((total, edition) => total + edition.diff.length, 0)} changes.`,
+        assistantOutcome,
+        assistantOutcome === "candidate" ? "candidate-diff" : undefined,
+        false,
+        result.assistantMessageId,
+        {
+          sessionId: frozen.sessionId,
+          targetEditionIds,
+          requestId: result.candidate.requestId,
+          deliveryOutcome: "sent"
+        }
+      );
+      if (assistantOutcome === "candidate" && assistantId) {
+        chatProposalHistory.set(assistantId, result.candidate);
+      }
+      chatRequestStatus.textContent = "Response complete";
       markComposerDraftChange(chatMessageInput.value, "");
       chatMessageInput.value = "";
       composerValueBeforeInput = "";
       chatMentions.splice(0);
       clearM1dPageData();
       m1dBrowserNotice = "The selected page was sent with Chat.";
-      void persistChatState();
-      applyReturnedProposal = result.candidate.editions.some((edition) => edition.diff.length > 0);
+      chatRequestActive = false;
       renderChatPanel();
+      const metadataSaved = result.metadataError ? false : await persistChatState();
+      if (keepPriorProposal) {
+        setNotice("No changes to the pending proposal. It remains available for review.");
+      } else if (hadPriorProposal) {
+        setNotice("The replacement proposal is ready. Review and apply it to accept these changes.");
+      } else {
+        setNotice("The proposal is ready. Review and apply it to accept these changes.");
+      }
+      if (result.metadataError) retainChatMetadataError(result.metadataError);
+      else if (!metadataSaved) setNotice("Response complete. Retry saving chat metadata before another Send.", true);
     } catch (error) {
       if (generation === chatRequestGeneration) {
+        markChatStreamIncomplete();
         updateChatOutcome(activeChatMessageId, chatRequestDispatched ? "failed" : "not-sent");
         const message = error instanceof Error ? error.message : String(error);
-        appendChatMessage("assistant", message, "failed");
+        const failedStream = getActiveChatStream();
+        const streamText = failedStream?.text ?? "";
+        const streamMessageId = failedStream?.messageId ?? newId();
+        bindChatStreamNode(streamMessageId);
+        chatStream = null;
+        const errorMessageId = appendChatMessage(
+          "assistant",
+          streamText || message,
+          streamText ? "interrupted" : "failed",
+          undefined,
+          false,
+          streamMessageId,
+          {
+            sessionId: frozen.sessionId,
+            targetEditionIds,
+            ...(failedStream?.requestId ? { requestId: failedStream.requestId } : {}),
+            deliveryOutcome: streamText ? "interrupted" : "failed"
+          }
+        );
+        if (errorMessageId) chatFailure = {
+          messageId: errorMessageId,
+          requestId: failedStream?.requestId ?? "",
+          retry: () => sendM1dReviewedPage()
+        };
+        chatRequestStatus.textContent = message;
+        setNotice(message, true);
+        await persistChatState();
         throw error;
       }
     } finally {
@@ -9583,14 +10233,9 @@ async function sendM1dReviewedPage(): Promise<void> {
       if (generation === chatRequestGeneration) {
         chatBusy = false;
         chatRequestActive = false;
+        chatTranscriptQuiet = false;
         activeChatMessageId = "";
         render();
-      }
-    }
-    if (applyReturnedProposal) {
-      await applyReturnedChatProposal(generation, true);
-      if (generation === chatRequestGeneration) {
-        m1dBrowserNotice = "Check Chat for the candidate's apply status.";
       }
     }
   });
@@ -11388,7 +12033,7 @@ async function requestDraft(editionId?: string): Promise<void> {
 }
 
 async function generateDraft(): Promise<void> {
-  if (!project || view.kind !== "edition" || !copilotReady || !selectedModelId || isWorkspaceBusy()) {
+  if (!project || !chatState || view.kind !== "edition" || !copilotReady || !selectedModelId || isWorkspaceBusy() || metadataNeedsRetry) {
     return;
   }
   const edition = findEdition(view.id);
@@ -11403,19 +12048,36 @@ async function generateDraft(): Promise<void> {
   let unsubscribeStream = (): void => {};
   let applyReturnedProposal = false;
   chatFailure = null;
-  const messageId = appendChatMessage("user", `Draft the story for “${edition.name}” from the project description.\n\nSent: project description only`, "pending", undefined, false);
-  activeChatMessageId = messageId ?? "";
+  let messageId = "";
+  let sessionId = "";
+  const targetEditionIds = [edition.id];
   generating = true;
   chatRequestActive = true;
-  chatRequestDispatched = true;
+  chatRequestDispatched = false;
   updateHeader();
   renderContent();
   renderChatPanel();
   setNotice("Generating a draft from the project description…");
   try {
+    sessionId = await window.demoCreator.ensureChatSession(targetEditionIds);
+    if (generation !== chatRequestGeneration) return;
+    if (!chatState.sessions.some((session) => session.id === sessionId)) {
+      chatState.sessions.push({ id: sessionId, editionIds: targetEditionIds, archived: false });
+    }
+    currentChatSessionId = sessionId;
+    chatSessionScopeOverride = targetEditionIds;
+    messageId = appendChatMessage("user", `Draft the story for “${edition.name}” from the project description.\n\nSent: project description only`, "pending", undefined, false, undefined, {
+      sessionId, targetEditionIds, deliveryOutcome: "pending"
+    }) ?? "";
+    activeChatMessageId = messageId;
     if (!messageId || !(await persistChatState())) throw new Error("The draft request was not sent because chat could not be saved. Retry saving chat, then try again.");
+    chatRequestDispatched = true;
+    chatTranscriptQuiet = true;
+    chatHistory.setAttribute("aria-live", "off");
+    chatHistory.setAttribute("aria-busy", "true");
+    chatRequestStatus.textContent = "Sending message";
     unsubscribeStream = beginChatStream([edition.id], generation);
-    const result = await window.demoCreator.generateDescriptionDraft(edition.id, modelId, version);
+    const result = await window.demoCreator.generateDescriptionDraft(edition.id, modelId, version, sessionId, messageId);
     if (generation !== chatRequestGeneration) return;
     if (
       !project ||
@@ -11431,23 +12093,31 @@ async function generateDraft(): Promise<void> {
     chatAppliedChange = null;
     chatUndoId = null;
     chatEditorDiffIndex = 0;
+    bindChatStreamNode(result.assistantMessageId);
     chatStream = null;
-    void persistChatState();
-    applyReturnedProposal = result.candidate.diff.length > 0;
-    const message = chatState?.messages.find(item => item.id === messageId);
-    if (message) message.outcome = "sent";
-    appendChatMessage("assistant", result.candidate.message ||
-      `Proposed ${result.candidate.story.cues.length} cues for “${edition.name}”. The app is checking permission and the current revision before it applies the changes.`, "candidate");
+    updateChatOutcome(messageId, "sent");
+    const assistantId = appendChatMessage("assistant", result.candidate.message ||
+      `Proposed ${result.candidate.story.cues.length} cues for “${edition.name}”.`, "candidate", "candidate-diff", false, result.assistantMessageId, {
+        sessionId, targetEditionIds, requestId: result.candidate.requestId, deliveryOutcome: "sent"
+      });
+    if (assistantId) chatProposalHistory.set(assistantId, result.candidate);
+    chatRequestStatus.textContent = "Response complete";
     setNotice("The app is checking permission and the current revision before it applies the draft.");
+    const metadataSaved = result.metadataError ? false : await persistChatState();
+    if (result.metadataError) retainChatMetadataError(result.metadataError);
+    applyReturnedProposal = metadataSaved && result.candidate.diff.length > 0;
   } catch (error) {
     if (generation !== chatRequestGeneration) return;
     markChatStreamIncomplete();
-    const message = chatState?.messages.find(item => item.id === messageId);
-    if (message) message.outcome = "failed";
+    updateChatOutcome(messageId, chatRequestDispatched ? "failed" : "not-sent");
     const errorText = error instanceof Error ? error.message : String(error);
     setNotice(errorText, true);
-    const errorMessageId = appendChatMessage("assistant", errorText, "failed");
+    chatRequestStatus.textContent = errorText;
+    const errorMessageId = sessionId ? appendChatMessage("assistant", errorText, "failed", undefined, false, undefined, {
+      sessionId, targetEditionIds, deliveryOutcome: "failed"
+    }) : undefined;
     if (errorMessageId) chatFailure = { messageId: errorMessageId, requestId: "", retry: () => requestDraft(edition.id) };
+    if (sessionId) await persistChatState();
   } finally {
     unsubscribeStream();
     if (generation === chatRequestGeneration) {
@@ -11456,6 +12126,9 @@ async function generateDraft(): Promise<void> {
       activeChatMessageId = "";
       updateHeader();
       render();
+      chatTranscriptQuiet = false;
+      chatHistory.setAttribute("aria-busy", "false");
+      chatHistory.setAttribute("aria-live", "polite");
     }
   }
   if (applyReturnedProposal) {
@@ -11985,6 +12658,19 @@ migrationCompleteDialog.addEventListener("cancel", () => {
 migrationCompleteOpen.addEventListener("click", () => run(openMigratedProject));
 mustGet<HTMLButtonElement>("#cancel-new-project").addEventListener("click", () => newProjectDialog.close());
 mustGet<HTMLButtonElement>("#close-canvas").addEventListener("click", closeActiveCanvas);
+newChatButton.addEventListener("click", openNewChatConfirmation);
+newChatConfirmButton.addEventListener("click", () => { void startNewStoryChat(); });
+newChatCancelButton.addEventListener("click", () => {
+  newChatDialog.close();
+  newChatButton.focus();
+});
+newChatDialog.addEventListener("cancel", () => {
+  queueMicrotask(() => newChatButton.focus());
+});
+discardMismatchedProposalButton.addEventListener("click", () => {
+  if (chatCandidate) void run(discardChatCandidate);
+  else if (chatBatchCandidate) void run(discardChatBatchCandidate);
+});
 newProjectForm.addEventListener("submit", (event) => {
   event.preventDefault();
   run(() => createProject(event));
@@ -12162,6 +12848,7 @@ function handleChatMessageKeydown(event: KeyboardEvent): void {
 chatMessageInput.addEventListener("keydown", handleChatMessageKeydown);
 chatEditionSelect.addEventListener("change", () => {
   chatSelectedEditionId = chatEditionSelect.value;
+  chatSessionScopeOverride = null;
   if (chatState) {
     chatState.selectedEditionId = chatSelectedEditionId || null;
   }

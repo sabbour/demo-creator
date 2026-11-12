@@ -9,6 +9,7 @@ export const chatOutcomes = [
   "sent",
   "not-sent",
   "candidate",
+  "superseded",
   "applied",
   "discarded",
   "undone",
@@ -16,6 +17,7 @@ export const chatOutcomes = [
   "interrupted",
   "historical"
 ] as const;
+export const chatDeliveryOutcomes = ["pending", "sent", "not-sent", "failed", "interrupted", "historical"] as const;
 export const chatCardKinds = ["suggestion", "choice", "send-consent", "candidate-diff", "deep-link"] as const;
 export const canvasTypes = ["project", "references", "edition"] as const;
 
@@ -28,6 +30,16 @@ export interface ChatHistoryEntry {
   createdAt: string;
   outcome: (typeof chatOutcomes)[number];
   cardKind?: (typeof chatCardKinds)[number] | undefined;
+  sessionId?: string | undefined;
+  targetEditionIds?: string[] | undefined;
+  requestId?: string | undefined;
+  deliveryOutcome?: (typeof chatDeliveryOutcomes)[number] | undefined;
+}
+
+export interface ChatSession {
+  id: string;
+  editionIds: string[];
+  archived: boolean;
 }
 
 export interface CanvasContext {
@@ -40,10 +52,11 @@ export interface CanvasContext {
 }
 
 export interface ChatUiState {
-  schemaVersion: 1;
+  schemaVersion: 2;
   projectId: string;
   projectVersion: string;
   messages: ChatHistoryEntry[];
+  sessions: ChatSession[];
   canvases: CanvasContext[];
   activeCanvasInstanceId: string | null;
   selectedEditionId: string | null;
@@ -69,6 +82,7 @@ export type ChatRequestDetails = Omit<ChatRequestPreview, "consentId">;
 export interface ChatSendResult {
   candidate: ChatCandidate;
   details: ChatRequestDetails;
+  metadataError?: string;
 }
 
 export interface ChatCandidate {
@@ -116,6 +130,20 @@ export interface ChatBatchPromptPayload {
   message: string;
   editions: Array<{ editionId: string; story: Story }>;
   references?: ChatReferenceContext[];
+  history?: ChatConversationTurn[];
+  proposal?: { editions: Array<{ editionId: string; story: Story }> };
+}
+
+export interface ChatConversationTurn {
+  role: (typeof chatRoles)[number];
+  text: string;
+}
+
+export interface ChatSinglePromptPayload {
+  message: string;
+  story: Story;
+  history?: ChatConversationTurn[];
+  proposal?: { story: Story };
 }
 
 export interface ReviewedPageChatContextV3 {
@@ -189,6 +217,9 @@ export interface ChatBatchCandidate {
 export interface ChatBatchSendResult {
   candidate: ChatBatchCandidate;
   details: ChatBatchRequestDetails;
+  sessionId?: string;
+  assistantMessageId?: string;
+  metadataError?: string;
 }
 
 const referenceRepresentationSchema = z.discriminatedUnion("type", [
@@ -214,6 +245,16 @@ const chatBatchPromptShape = {
     editionId: nonBlank,
     story: z.unknown()
   }).strict()).min(1),
+  history: z.array(z.object({
+    role: z.enum(chatRoles),
+    text: z.string().min(1).max(16_000)
+  }).strict()).max(40).optional(),
+  proposal: z.object({
+    editions: z.array(z.object({
+      editionId: nonBlank,
+      story: z.unknown()
+    }).strict()).min(1)
+  }).strict().optional(),
   references: z.array(z.object({
     referenceId: nonBlank,
     representation: referenceRepresentationSchema
@@ -275,6 +316,35 @@ export function validateChatBatchPrompt(value: unknown): ChatBatchPromptPayload 
   return normalizeChatBatchPrompt(chatBatchPromptSchema.parse(value));
 }
 
+const chatSinglePromptSchema = z.object({
+  message: z.string().min(1).max(12_000),
+  story: z.unknown(),
+  history: z.array(z.object({
+    role: z.enum(chatRoles),
+    text: z.string().min(1).max(16_000)
+  }).strict()).max(40).optional(),
+  proposal: z.object({ story: z.unknown() }).strict().optional()
+}).strict();
+
+export function validateChatSinglePrompt(value: unknown): ChatSinglePromptPayload {
+  const parsed = chatSinglePromptSchema.parse(value);
+  return {
+    message: parsed.message,
+    story: validateStory(parsed.story),
+    ...(parsed.history ? { history: validateConversationHistory(parsed.history) } : {}),
+    ...(parsed.proposal ? { proposal: { story: validateStory(parsed.proposal.story) } } : {})
+  };
+}
+
+function validateConversationHistory(history: ChatConversationTurn[]): ChatConversationTurn[] {
+  let characters = 0;
+  for (const turn of history) characters += turn.text.length;
+  if (characters > 48_000) {
+    throw new Error("Chat history cannot exceed 48,000 characters.");
+  }
+  return history.map(({ role, text }) => ({ role, text }));
+}
+
 export function validateReviewedPagePreparationPrompt(value: unknown): ChatBatchPromptPayload {
   return normalizeChatBatchPrompt(chatBatchPromptBaseSchema.parse(value));
 }
@@ -293,6 +363,21 @@ function normalizeChatBatchPrompt(
     editionIds.add(editionId);
     return { editionId, story: validateStory(story) };
   });
+  const history = parsed.history ? validateConversationHistory(parsed.history) : undefined;
+  const proposal = parsed.proposal ? {
+    editions: parsed.proposal.editions.map(({ editionId, story }) => ({
+      editionId,
+      story: validateStory(story)
+    }))
+  } : undefined;
+  if (proposal) {
+    const targetIds = new Set(editions.map(({ editionId }) => editionId));
+    if (proposal.editions.length !== editions.length ||
+        proposal.editions.some(({ editionId }) => !targetIds.has(editionId)) ||
+        new Set(proposal.editions.map(({ editionId }) => editionId)).size !== targetIds.size) {
+      throw new Error("The pending proposal must match the exact target editions.");
+    }
+  }
   const referenceIds = new Set<string>();
   for (const reference of parsed.references ?? []) {
     if (referenceIds.has(reference.referenceId)) {
@@ -303,7 +388,9 @@ function normalizeChatBatchPrompt(
   return {
     message: parsed.message,
     editions,
-    ...(parsed.references ? { references: parsed.references } : {})
+    ...(parsed.references ? { references: parsed.references } : {}),
+    ...(history ? { history } : {}),
+    ...(proposal ? { proposal } : {})
   };
 }
 
@@ -398,7 +485,11 @@ const chatHistoryEntrySchema = z.object({
   text: z.string().max(16_000),
   createdAt: z.string().datetime(),
   outcome: z.enum(chatOutcomes),
-  cardKind: z.enum(chatCardKinds).optional()
+  cardKind: z.enum(chatCardKinds).optional(),
+  sessionId: z.string().uuid().optional(),
+  targetEditionIds: z.array(nonBlank).optional(),
+  requestId: z.string().uuid().optional(),
+  deliveryOutcome: z.enum(chatDeliveryOutcomes).optional()
 }).strict().superRefine((entry, context) => {
   if (entry.role === "user" && entry.text.length > 12_000) {
     context.addIssue({
@@ -406,6 +497,12 @@ const chatHistoryEntrySchema = z.object({
       path: ["text"],
       message: "User chat messages cannot exceed 12,000 characters."
     });
+  }
+  if ((entry.sessionId === undefined) !== (entry.targetEditionIds === undefined)) {
+    context.addIssue({ code: "custom", message: "A chat session binding needs its exact target editions." });
+  }
+  if (entry.targetEditionIds && new Set(entry.targetEditionIds).size !== entry.targetEditionIds.length) {
+    context.addIssue({ code: "custom", message: "Chat target edition IDs must be unique." });
   }
 });
 
@@ -425,17 +522,68 @@ const canvasContextSchema = z.object({
   }
 });
 
-const chatUiStateSchema = z.object({
+const chatUiStateV1Schema = z.object({
   schemaVersion: z.literal(1),
   projectId: nonBlank,
   projectVersion: z.string().regex(/^[a-f0-9]{64}$/),
+  messages: z.array(z.object({
+    id: nonBlank,
+    role: z.enum(chatRoles),
+    text: z.string().max(16_000),
+    createdAt: z.string().datetime(),
+    outcome: z.enum(chatOutcomes),
+    cardKind: z.enum(chatCardKinds).optional()
+  }).strict()).max(200),
+  canvases: z.array(canvasContextSchema),
+  activeCanvasInstanceId: nonBlank.nullable(),
+  selectedEditionId: nonBlank.nullable()
+}).strict();
+
+const chatSessionSchema = z.object({
+  id: z.string().uuid(),
+  editionIds: z.array(nonBlank).min(1),
+  archived: z.boolean()
+}).strict().superRefine((session, context) => {
+  if (new Set(session.editionIds).size !== session.editionIds.length ||
+      session.editionIds.some((id, index) => index > 0 && session.editionIds[index - 1]! > id)) {
+    context.addIssue({ code: "custom", message: "Chat session edition IDs must be unique and sorted." });
+  }
+});
+
+const chatUiStateSchema = z.object({
+  schemaVersion: z.literal(2),
+  projectId: nonBlank,
+  projectVersion: z.string().regex(/^[a-f0-9]{64}$/),
   messages: z.array(chatHistoryEntrySchema).max(200),
+  sessions: z.array(chatSessionSchema).max(200),
   canvases: z.array(canvasContextSchema),
   activeCanvasInstanceId: nonBlank.nullable(),
   selectedEditionId: nonBlank.nullable()
 }).strict().superRefine((state, context) => {
   const instanceIds = new Set<string>();
   const canvasKeys = new Set<string>();
+  const sessionIds = new Set<string>();
+  const activeScopes = new Set<string>();
+  const sessions = new Map<string, ChatSession>();
+  for (const session of state.sessions) {
+    if (sessionIds.has(session.id)) {
+      context.addIssue({ code: "custom", message: `Duplicate chat session "${session.id}".` });
+    }
+    sessionIds.add(session.id);
+    sessions.set(session.id, session);
+    const scope = JSON.stringify(session.editionIds);
+    if (!session.archived && activeScopes.has(scope)) {
+      context.addIssue({ code: "custom", message: "A target scope cannot have more than one current chat session." });
+    }
+    if (!session.archived) activeScopes.add(scope);
+  }
+  for (const message of state.messages) {
+    if (!message.sessionId) continue;
+    const session = sessions.get(message.sessionId);
+    if (!session || JSON.stringify(session.editionIds) !== JSON.stringify(message.targetEditionIds)) {
+      context.addIssue({ code: "custom", message: "A chat message does not match its saved session." });
+    }
+  }
   for (const canvas of state.canvases) {
     if (instanceIds.has(canvas.instanceId)) {
       context.addIssue({ code: "custom", message: `Duplicate canvas instance "${canvas.instanceId}".` });
@@ -467,6 +615,19 @@ export interface StoryDiffEntry {
 }
 
 export function validateChatUiState(value: unknown): ChatUiState {
+  const legacy = chatUiStateV1Schema.safeParse(value);
+  if (legacy.success) {
+    return chatUiStateSchema.parse({
+      ...legacy.data,
+      schemaVersion: 2,
+      messages: legacy.data.messages.map((message) => ({
+        ...message,
+        outcome: "historical",
+        deliveryOutcome: "historical"
+      })),
+      sessions: []
+    });
+  }
   return chatUiStateSchema.parse(value);
 }
 
@@ -515,10 +676,11 @@ export function validateCanvasState(state: ChatUiState, project: DemoProject): C
 
 export function defaultChatUiState(projectId: string, projectVersion: string, instanceId: string): ChatUiState {
   return validateChatUiState({
-    schemaVersion: 1,
+    schemaVersion: 2,
     projectId,
     projectVersion,
     messages: [],
+    sessions: [],
     canvases: [{ instanceId, type: "project", projectId }],
     activeCanvasInstanceId: instanceId,
     selectedEditionId: null

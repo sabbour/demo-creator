@@ -56,7 +56,7 @@ import { registerReviewScriptClipboardHandler } from "./review-script-clipboard.
 import { resourceTransferInputs, windowsCopiedFiles } from "./resource-transfer.js";
 import type { ResourceIntakeInput } from "./resource-intake.js";
 import { ChatMetadataStore } from "./chat-metadata-store.js";
-import { registerChatBatchIpcHandlers } from "./chat-ipc.js";
+import { registerChatBatchIpcHandlers, sendAndRecordChatTurn } from "./chat-ipc.js";
 import { ChatService } from "./chat-service.js";
 import { chatStreamChannel } from "../shared/chat-stream.js";
 import {
@@ -361,6 +361,12 @@ const chat = new ChatService(
   }, undefined, stillCurrent)
 );
 function projectOperationBusy(): boolean { return chat.isBusy || resources.isBusy; }
+const reviewedPageChatBindings = new Map<string, {
+  sessionId: string;
+  userMessageId: string;
+  message: string;
+  editionIds: string[];
+}>();
 const autosave = new ProjectAutosave(projectStore, {
   beforeSave: async () => {
     if (projectOperationBusy()) {
@@ -504,10 +510,43 @@ const referenceBrowser = new ReferenceBrowserController({
   packOwners,
   openPackReference: (binding, referenceId) => packWorkspaces.resolveReference(binding, referenceId),
   openProjectReference: (referenceId) => projectStore.openReference(referenceId),
-  prepareReviewedPageRequest: (input, owner) => chat.prepareReviewedPageRequest(input, owner),
+  prepareReviewedPageRequest: async (input, owner) => {
+    const context = projectStore.getOpenProjectContext();
+    const sessionId = await chatMetadata.ensureSession(context, input.targetEditionIds);
+    const history = await chatMetadata.history(context, sessionId);
+    const userMessageId = randomUUID();
+    const frozen = await chat.prepareReviewedPageRequest(input, owner, {
+      sessionId,
+      userMessageId,
+      history
+    });
+    reviewedPageChatBindings.set(frozen.requestId, {
+      sessionId,
+      userMessageId,
+      message: frozen.message,
+      editionIds: [...frozen.targetEditionIds]
+    });
+    return frozen;
+  },
   assertReviewedPageReady: (requestId) => chat.assertReviewedPageReady(requestId),
-  sendReviewedPage: (envelope, fence) => chat.sendReviewedPage(envelope, fence),
-  cancelReviewedPageRequest: (requestId) => chat.cancelReviewedPageRequest(requestId),
+  sendReviewedPage: async (envelope, fence) => {
+    const binding = reviewedPageChatBindings.get(envelope.requestId);
+    if (!binding) throw new Error("The reviewed-page chat session is no longer available.");
+    try {
+      return await sendAndRecordChatTurn(
+        () => chat.sendReviewedPage(envelope, fence),
+        chatMetadata,
+        projectStore.getOpenProjectContext(),
+        binding
+      );
+    } finally {
+      reviewedPageChatBindings.delete(envelope.requestId);
+    }
+  },
+  cancelReviewedPageRequest: (requestId) => {
+    reviewedPageChatBindings.delete(requestId);
+    chat.cancelReviewedPageRequest(requestId);
+  },
   getScaleFactor: (window) => screen.getDisplayMatching(window.getBounds()).scaleFactor,
   allocateAgentControlPort: allocateLoopbackPort
 });
@@ -1446,10 +1485,47 @@ ipcMain.handle("chat-state:load", (event) => {
   return chatMetadata.load(projectStore.getOpenProjectContext());
 });
 
-ipcMain.handle("copilot:generate-description-draft", async (event, editionId: unknown, modelId: unknown, expectedVersion: unknown) => {
+ipcMain.handle("chat-state:session", async (event, editionIds: unknown) => {
+  requireTrustedAppWindow(event);
+  if (chat.isBusy) throw new Error("Wait for the current chat operation to finish.");
+  const targets = z.array(z.string().min(1)).min(1).max(100).parse(editionIds);
+  return chatMetadata.ensureSession(projectStore.getOpenProjectContext(), targets);
+});
+
+ipcMain.handle("chat-state:new", async (event, editionIds: unknown) => {
+  requireTrustedAppWindow(event);
+  const targets = z.array(z.string().min(1)).min(1).max(100).parse(editionIds);
+  chat.beginSessionReset();
+  try {
+    await chat.retireOwnerForSessionReset();
+    const state = await chatMetadata.resetSession(projectStore.getOpenProjectContext(), targets);
+    await chat.clearProposalForTargets(targets);
+    return state;
+  } finally {
+    chat.endSessionReset();
+  }
+});
+
+ipcMain.handle("copilot:generate-description-draft", async (event, editionId: unknown, modelId: unknown, expectedVersion: unknown, sessionId: unknown, userMessageId: unknown) => {
   requireTrustedAppWindow(event);
   if (projectOperationBusy()) throw new Error("Wait for the current project operation to finish.");
-  return chat.generateDescriptionDraft(editionId, modelId, expectedVersion);
+  const context = projectStore.getOpenProjectContext();
+  const targetId = requiredString(editionId, "Edition ID");
+  const session = requiredString(sessionId, "Chat session ID");
+  const userId = z.string().uuid().parse(userMessageId);
+  if (await chatMetadata.ensureSession(context, [targetId]) !== session) {
+    throw new Error("The target chat session changed. Review the conversation and send again.");
+  }
+  const edition = context.project.editions.find((item) => item.id === targetId)!;
+  return sendAndRecordChatTurn(
+    () => chat.generateDescriptionDraft(targetId, modelId, expectedVersion),
+    chatMetadata,
+    context,
+    {
+      sessionId: session, userMessageId: userId, editionIds: [targetId],
+      message: `Draft the story for “${edition.name}” from the project description.\n\nSent: project description only`
+    }
+  );
 });
 
 ipcMain.handle("chat-state:save", async (event, state: unknown) => {
@@ -1463,10 +1539,31 @@ ipcMain.handle("chat-state:save", async (event, state: unknown) => {
 
 ipcMain.handle(
   "chat:send-message",
-  async (event, messageText: unknown, editionId: unknown, modelId: unknown, reasoningEffort: unknown) => {
+  async (
+    event,
+    messageText: unknown,
+    editionId: unknown,
+    modelId: unknown,
+    reasoningEffort: unknown,
+    sessionId: unknown,
+    userMessageId: unknown
+  ) => {
   requireTrustedAppWindow(event);
   if (resources.isBusy) throw new Error("Wait for resource enrichment to finish.");
-  return chat.sendMessage(messageText, editionId, modelId, reasoningEffort);
+  const targetId = requiredString(editionId, "Edition ID");
+  const session = requiredString(sessionId, "Chat session ID");
+  const userId = z.string().uuid().parse(userMessageId);
+  const context = projectStore.getOpenProjectContext();
+  if (await chatMetadata.ensureSession(context, [targetId]) !== session) {
+    throw new Error("The target chat session changed. Review the conversation and send again.");
+  }
+  const history = await chatMetadata.history(context, session);
+  return sendAndRecordChatTurn(
+    () => chat.sendMessage(messageText, targetId, modelId, reasoningEffort, history),
+    chatMetadata,
+    context,
+    { sessionId: session, userMessageId: userId, editionIds: [targetId], message: requiredString(messageText, "Message") }
+  );
 });
 
 ipcMain.handle("chat:cancel-current", async (event) => {
@@ -1554,7 +1651,23 @@ registerChatBatchIpcHandlers(
   chat,
   requireTrustedAppWindow,
   waitForSmokeSave,
-  beforeGuardedProjectWrite
+  beforeGuardedProjectWrite,
+  async (message, editionIds, modelId, expectedVersion, reasoningEffort, references, sessionId, userMessageId) => {
+    const targets = z.array(z.string().min(1)).min(1).max(100).parse(editionIds);
+    const session = requiredString(sessionId, "Chat session ID");
+    const userId = z.string().uuid().parse(userMessageId);
+    const context = projectStore.getOpenProjectContext();
+    if (await chatMetadata.ensureSession(context, targets) !== session) {
+      throw new Error("The target chat session changed. Review the conversation and send again.");
+    }
+    const history = await chatMetadata.history(context, session);
+    return sendAndRecordChatTurn(
+      () => chat.sendBatchMessage(message, targets, modelId, expectedVersion, reasoningEffort, references, history),
+      chatMetadata,
+      context,
+      { sessionId: session, userMessageId: userId, editionIds: targets, message: requiredString(message, "Message") }
+    );
+  }
 );
 
 if (hasSingleInstanceLock) {

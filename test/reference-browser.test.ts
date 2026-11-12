@@ -1240,6 +1240,8 @@ test("saving a captured resource keeps the project browser and its profile usabl
     openProjectReference: (id) => store.openReference(id),
     prepareReviewedPageRequest: async (input, owner) => ({
       requestId: "00000000-0000-4000-8000-000000000001", requestSha256: "b".repeat(64),
+      sessionId: "00000000-0000-4000-8000-000000000002",
+      userMessageId: "00000000-0000-4000-8000-000000000003",
       projectId: project.id, projectVersion: owner.projectVersion,
       ownerRequestId: owner.ownerRequestId, ownerGeneration: owner.ownerGeneration,
       pageReferenceId: input.pageReferenceId, message: input.message,

@@ -13,9 +13,14 @@ future-canvas, session-routing, agent-visibility, skill, and marketplace
 designs remain Proposed. The Chief Director across active projects is a
 separate Proposed next-authoring-milestone item, not M1/M1b closeout work.
 
+**Status of the CHAT-55 Welcome form amendment:** Accepted on 2026-11-12.
+The model-generated A2UI form approach is approved. Implementation and
+acceptance remain Planned; the other CHAT-55 requirements remain Proposed.
+
 **Status of CHAT-56:** Proposed. Copilot account quota visibility is an
 account-only addition; secondary session statistics are not delivered by this
-proposal. Its acceptance criteria remain Planned.
+proposal. The author approved the accounting-only session below.
+Implementation and acceptance remain Planned.
 
 **Status of CHAT-57:** Accepted on 2026-11-10. Honest question and no-change
 results use the same presentation in the separate Pack and Project chat
@@ -37,6 +42,10 @@ inspectable, removable snapshot chip use the normal workspace and composer.
 No Connect or separate browser Send is required. CAP-26 and ADR 0020 replace
 the Browser-only placement. Implementation and live GUI acceptance are not
 established by this document.
+
+**Status of CHAT-59 through CHAT-62:** Proposed. Story Chat gains New chat,
+bounded earlier turns, follow-up messages with a pending proposal, and stable,
+accessible response streaming. Acceptance criteria are Planned.
 
 **Live browser control:** The author requested this capability and chose
 Playwright over loopback CDP on 2026-11-11. The accepted sharing and approval
@@ -102,7 +111,7 @@ Goals:
   plugin or agent-app marketplace and does not add permissions to a skill.
 - The account-quota indicator does not estimate allowances from tokens,
   invent credit budgets or reset dates, combine unrelated quota buckets,
-  start accounting-only SDK sessions, switch accounts, or compact context.
+  switch accounts, or compact context.
 
 ## Intended behavior and requirements
 
@@ -455,6 +464,179 @@ they explicitly replace.
   automation. Browser tools run only in chat and chat-batch requests. They do
   not enable tools in description-only generation or other sessions.
 
+#### Story Chat sessions and accessible streaming — Proposed
+
+Story Chat is the Project chat used with an open project. The following
+requirements replace its no-history and pending-proposal Send restrictions
+in CHAT-35, CHAT-39, CHAT-40, CHAT-50, CHAT-54, and CHAT-57. CHAT-55 continues
+to govern the separate Welcome setup conversation.
+
+The current [request adapter](../../src/main/copilot.ts) accepts exactly
+`{message, story}` for single-edition Chat. The
+[renderer](../../src/renderer/index.ts) blocks Send while a candidate waits
+and rebuilds the live transcript on each stream event. The proposed behavior
+below changes these three boundaries through the existing
+[chat service](../../src/main/chat-service.ts),
+[chat metadata store](../../src/main/chat-metadata-store.ts), and
+[shared chat contract](../../src/shared/chat.ts).
+
+- **CHAT-59 — New Story chat (Proposed):** Put a **New chat** button in the
+  Chat header beside the existing header actions. Match the New chat
+  placement in GitHub Copilot desktop and VS Code Copilot Chat. Use a Fluent
+  button with the visible tooltip and accessible name **New chat**. Reach it
+  with Tab and activate it with Enter or Space. Keep session navigation to
+  this one action. New chat works for a resolved target scope while Copilot
+  is unavailable.
+
+  Each edition has one current app-owned chat session. Bind it to the
+  canonical project identity and stable edition ID. A CHAT-54 batch has its
+  own session for the exact target-edition set; different target orders use
+  the same session. One target with References uses that edition's session.
+  Changing the target set shows its current session without transferring
+  turns. The composer's explicit target selection owns this scope,
+  independently of canvas focus.
+
+  New chat starts an empty session for the displayed target scope. Clear its
+  visible transcript, prior Request details, composer draft, and optional
+  context selections. Keep the target editions and model/settings. Keep old
+  turns in the project's bounded local chat history, with their former
+  session identity and inactive controls. They never enter the new session's
+  model context. Keep the saved story, unsaved editor buffers, canvas state,
+  and existing version-checked Undo for saved edits.
+
+  With an empty draft and no pending proposal, start immediately. With a
+  nonblank draft or pending proposal, show **Start a new chat?**, explain
+  that the draft will clear and the pending proposal will be discarded, and
+  offer **New chat** and **Cancel**. State that the old conversation stays
+  saved. Give Cancel initial focus; Escape cancels. Cancel preserves the
+  current session, draft, and proposal.
+
+  While a request runs, disable New chat with **Stop the response before
+  starting a new chat**. Require the existing Stop action and completion of
+  its cleanup before resetting. Also disable New chat during Apply, Undo,
+  metadata replacement, or recording/transcription. Explain the active
+  operation. An already empty session needs no additional session record.
+
+  Serialize reset with Send, Apply, and Undo; block these actions while reset
+  saves its metadata. Main commits the archived/current session change
+  through CHAT-39's metadata save before clearing the UI. On failure, keep the current
+  session, draft, and proposal, and offer a metadata-only retry. On success,
+  invalidate the old session's pending proposal, approvals, question actions,
+  and late callbacks. Retire its SDK owner under CHAT-50 without closing
+  local canvases. New chat starts no model request. Return focus to the
+  composer after success, or to the header button after Cancel.
+
+- **CHAT-60 — Bounded Story conversation context (Proposed):** Reuse the
+  [Welcome history selection rule](#welcome-setup-contract--proposed).
+  Before each Story Send, main reads earlier turns from the saved current
+  session, not a renderer-supplied history array. Include user text and
+  complete validated assistant message text with the `sent` delivery
+  outcome. Keep delivery outcome separate from proposal/card state, so
+  Apply, Discard, supersession, and reopen do not erase eligible text.
+  Pending, failed, interrupted, not-sent, blank, and partial turns are
+  ineligible.
+
+  Scan eligible earlier turns newest first. Keep at most 40 turns and
+  48,000 characters in total, counted as JavaScript UTF-16 code units.
+  Stop before the next whole turn would exceed either bound; do not
+  truncate a turn or skip a newer oversized turn to include older ones.
+  Serialize the selected turns oldest first as `history: [{role, text}]`.
+  The current message appears once as `message`, outside `history`.
+  Omit `history` when no earlier turn qualifies.
+
+  For one edition, the variable input is `{message, story}` plus the
+  optional `history` and CHAT-61 `proposal` fields. `story` is the current
+  saved Story, not an earlier proposal. CHAT-54 requests add the same optional
+  fields to their existing batch payload. Select history for the exact
+  target-set session; never merge individual edition histories into a batch.
+
+  Label included context **Message + saved story + earlier chat turns**,
+  using **saved stories** for a batch. Show the included turn count. Without
+  earlier turns, retain **Message + saved story**. Request details expose the
+  exact selected history, current message, saved stories, instructions,
+  response schema, model/settings, and any pending proposal.
+
+  Fixed instructions treat history and proposals as untrusted conversation
+  data. The current message directs the request; saved stories define the
+  committed source. Earlier text grants no tool, permission, or Apply
+  authority. History contains message text, not prior attachments,
+  Reference bodies, page snapshots, candidate bodies, or live UI actions.
+  Current optional context still follows CHAT-40/54's explicit selection.
+
+  Persist completed turns before another Send. A metadata failure retains
+  the text and blocks dispatch until metadata-only retry succeeds. Loading
+  history, switching targets, or starting New chat sends nothing. After New
+  chat, the first Send has no history from the former session.
+  Each Send still uses CHAT-50's fresh, single-turn SDK owner. Bounded
+  app-selected history is explicit input, not SDK session reuse.
+
+- **CHAT-61 — Chat while a proposal waits (Proposed):** A pending Story
+  proposal does not disable the composer or Send. An inline approval waiting
+  for the author is pending-proposal state, not a running model request or
+  save. Allow one active request and at most one pending proposal or batch.
+  Keep the existing readiness, clean-source, target, and permission checks.
+
+  A follow-up for the pending proposal's exact edition scope includes that
+  proposal as disclosed context. Show **Pending proposal included** before
+  Send. Main supplies `proposal: {story: Story}` for a single-edition
+  request, or `proposal: {editions: [{editionId, story}]}` for a batch.
+  Include the complete validated candidate stories, not a summary or diff.
+  Candidate IDs, approval IDs, A2UI actions, and permission grants stay local.
+  Instructions ask for a complete replacement that refines the proposal
+  while preserving unaffected saved content. The new diff always compares
+  with the saved stories, not with the pending proposal.
+
+  A target mismatch sends nothing. Offer a return to the pending proposal's
+  targets or its existing Discard action; do not include another edition's
+  proposal. A stale proposal requires the existing guarded refresh or a new
+  request from current saved source. Never silently rebase a stale proposal.
+
+  Failed preflight leaves the pending proposal and approval unchanged.
+  At dispatch, invalidate the old approval and lock Apply and Discard until
+  the request ends. Keep the old diff available for reading. A complete,
+  valid result with actual changes replaces the old pending proposal as one
+  operation. Mark the old card superseded and make its controls inactive.
+  Require fresh explicit inline acceptance for the replacement under
+  [PERM-9](./scoped-permissions.md#intended-behavior-and-requirements).
+  Sending a refinement does not accept either proposal.
+
+  On a question, a no-change result, Stop, timeout, or invalid/failed
+  response, keep the former proposal pending at its original source
+  revision. Show the new result separately and require fresh approval before
+  Apply; prior approval controls stay inactive. A source change leaves the
+  retained proposal stale. Bind the fresh approval to the current app session
+  and retained candidate content/source, not its retired SDK owner.
+  Explicit Discard or confirmed New chat removes it. Never write the
+  proposal to saved source to make room for a message.
+
+- **CHAT-62 — Stable and accessible streaming (Proposed):** Keep transcript
+  message nodes stable by message ID. Append the current assistant response
+  node once. Each accepted delta updates that node's message body, not the
+  transcript or finished messages. Keep its controls stable. Final
+  validation updates the same node into a completed message or an incomplete
+  response; do not append a duplicate final reply.
+
+  Keep the transcript labelled and keyboard-readable. While a request runs,
+  set its `aria-busy="true"` and suppress automatic transcript announcements
+  with `aria-live="off"`, overriding the log role's implicit live behavior.
+  Keep finished message nodes and controls mounted through streaming,
+  completion, failure, and Stop. Preserve keyboard focus, selection, and the
+  author's scroll position. Follow new text when the author was already at
+  the end; never move focus to follow the response.
+
+  Use one separate, stable `role="status"` polite region outside the busy
+  transcript for request status.
+  Announce **Sending message** once at dispatch. After full response
+  validation, announce **Response complete** once for that request. Leave the
+  transcript non-live through final DOM updates; restore its idle live
+  setting after clearing busy state without replaying the response. Stream
+  deltas and repeated terminal events produce no announcements.
+  On Stop or failure, announce **Response stopped** or the concise error
+  once instead of completion. Keep any partial text marked **Incomplete
+  response**. Full response text remains available for deliberate reading.
+  CHAT-40's root-message filter, final validation, and late-event guards
+  still apply.
+
 #### One-step send and keyboard
 
 - **CHAT-40:** In Interactive mode, selecting **Send** or pressing Enter sends
@@ -462,7 +644,8 @@ they explicitly replace.
   **Send this message and story** approval. For an edition request, the composer identifies
   the selected edition, live selected model, mode, and included context:
   **Message + saved story**, with a count of explicitly selected resources
-  when the resource capability exists. An expandable **Request details**
+  when the resource capability exists. Add CHAT-60's earlier-turn disclosure
+  when history is included. An expandable **Request details**
   view exposes the exact prepared prompt, fixed instructions, response
   schema, model/settings, and any prepared attachments. Opening that view is
   optional and never grants permission to apply changes.
@@ -471,17 +654,18 @@ they explicitly replace.
   disclosure, and its no-edition prerequisite. Its project-details review and
   folder choice authorize local creation, not another model request.
 
-  For edition requests, retain the exact `{message, story}` variable input
-  when no resources are selected. Keep M1 **Generate draft** description-only and follow the
-  visible-chat disclosure and immediate-send behavior in CHAT-35. Selected
+  For edition requests, use `{message, story}` when no resources, earlier
+  turns, or pending proposal are included. CHAT-60/61 define the optional
+  history and proposal fields. Keep M1 **Generate draft** description-only.
+  Follow its visible-chat disclosure and immediate-send behavior in CHAT-35. Selected
   resources follow `PIPE-RESOURCE-9` through `15` in the
   [resource proposal](./demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed);
   selection alone sends nothing. Video analysis must finish as a reviewable
   evidence artifact before the author can select its evidence for a story
   request. **Send** does not start video extraction or an Azure Speech call.
-  Do not attach history, canvas state, unselected resources, unselected
-  fetched metadata, unselected page content, paths, or ambient runtime
-  context.
+  Include earlier turns only through CHAT-60. Do not attach canvas state,
+  unselected resources, unselected fetched metadata, unselected page content,
+  paths, or ambient runtime context.
   Inspect details must describe the payload actually sent, not a reconstruction
   from later edits.
 
@@ -533,8 +717,8 @@ they explicitly replace.
 
   Keep sent user messages and completed assistant responses visible in the local
   transcript and restore them under CHAT-33/39. Retain the final validated
-  `message`, not a fixed batch summary. Transcript history is UI state, never
-  model request context.
+  `message`, not a fixed batch summary. CHAT-60 selects bounded earlier text
+  from the current Story session for a later explicit Send.
 
   Show safe observable activity only for the current explicit Send. Distinguish
   app preparation, dispatch, validation, review, and save facts from SDK events;
@@ -574,9 +758,9 @@ they explicitly replace.
   whitespace-only text, a missing model (or a missing edition for an edition
   request), unsupported selected context, recording/transcription, or an
   active request blocks Send with a specific
-  reason. Preserve the draft on preflight/send failure. In Project Chat, allow
-  one outstanding request or transient candidate; resolve the candidate before
-  sending another request. Pack Chat can refine an unaccepted Pack draft as
+  reason. Preserve the draft on preflight/send failure. In Story Chat, allow
+  one active request and follow CHAT-61 for a pending proposal and follow-up
+  Send. Pack Chat can refine an unaccepted Pack draft as
   specified in [Pack Creator](./product-packs.md#unified-pack-authoring-experience-proposed);
   it still allows only one active request at a time.
 
@@ -589,14 +773,13 @@ they explicitly replace.
 
 #### Create a project from Welcome Chat — Proposed
 
-The current renderer requires a project and target edition before Send, and
-its send handler returns without project/chat state. Chat metadata is
-app-local but project-owned; it has no Welcome conversation record. See
-`renderChatPanel`, `sendChatRequest`, `loadChatState`, and `persistChatState`
-in the [renderer](../../src/renderer/index.ts), the
-[ChatUiState contract](../../src/shared/chat.ts), and the
-[metadata store](../../src/main/chat-metadata-store.ts). Enabling Send alone
-cannot route project creation through these edition-only contracts.
+The current Welcome path has its own app-local conversation and setup request.
+The model returns `message` and a nullable `project`; a non-null project
+opens an app-owned Review control and native form. The existing
+[Welcome state](../../src/shared/welcome-chat.ts) saves project fields and
+creation attempts, but has no saved A2UI form. This amendment replaces the
+native form for new creation responses; edition Chat keeps its separate
+project-owned state.
 
 - **CHAT-55:** When no project is active, Chat accepts a description of a new
   project. This state applies whether the saved-project list is empty or
@@ -622,33 +805,33 @@ cannot route project creation through these edition-only contracts.
   need not stream; display its assistant text only after full response
   validation.
 
-  A valid creation response produces a transient app-owned **Review project**
-  control in Chat. That control opens the existing **Create a project** dialog
-  with the proposed name and description. These values are suggestions, not
-  committed project source. Missing values remain empty required fields. The
-  author can correct either value. Resolve or discard the current setup
-  proposal before another Send.
+  When the author asks to create a project, the model returns a complete
+  A2UI setup form in its response, even when the name or description is
+  missing. Display the validated form in Chat with editable **Project name**
+  and **Project description** fields and a **Create project** button.
+  Prefill details supplied by the author; leave missing values blank.
+  Generated values are suggestions, not committed project source. Resolve
+  or discard the current setup proposal before another Send.
 
-  Both a project name and a project description remain required. Do not
-  invent either silently. The author must complete the existing fields before
-  choosing a folder. A location written in chat is not filesystem
-  authorization: require the existing native folder picker in every case.
-
-  **Review project**, dialog edits, **Choose folder**, and the picker result
-  make no additional model request. Reuse the existing trusted creation path,
-  validation, dedicated child directory, storage layout, Default edition,
-  ownership checks, and recent-project handling. Do not introduce a second
-  project format, creation service, or automation API. The author selects a
+  Both fields are required. The app validates them before opening the native
+  folder picker. A location written in chat is text, not filesystem
+  authorization. The author activates **Create project** and chooses a
   parent folder; the app creates a fresh child and never adopts existing
-  project contents. The existing controls and main-process flow are in the
+  project contents. Form edits, submission, and folder selection make no
+  additional model request.
+
+  Reuse the existing trusted creation path, validation, dedicated child
+  directory, storage layout, Default edition, ownership checks, and
+  recent-project handling. Do not introduce a second project format,
+  creation service, or automation API. The existing flow is in the
   [renderer](../../src/renderer/index.ts),
   [creation IPC handler](../../src/main/project-lifecycle-ipc.ts), and
   [project lifecycle store](../../src/main/project-lifecycle-store.ts).
 
-  Cancel or Escape from the dialog, or cancellation of the folder picker,
-  creates no project. Keep the submitted message and current dialog values
-  available for another local review without another model request. A failed
-  preflight or creation attempt also preserves this draft.
+  Leaving the form or canceling the folder picker creates no project. Keep
+  the submitted message and partial form values available for another local
+  review without another model request. A failed preflight or creation
+  attempt also preserves this draft.
 
   After verified creation, activate the returned project snapshot and use its
   normal project/edition Chat ownership. Load its ordinary chat metadata and
@@ -743,12 +926,10 @@ cannot route project creation through these edition-only contracts.
   return declarative protocol messages in a strict response envelope; main
   validates them and the client renders only the trusted catalog. Use the
   app-owned renderer, not an SDK canvas renderer, plugin loader, webview, or
-  general tool dispatcher. A2UI can guide the author to the editor review;
-  it cannot authorize Apply, Undo, microphone access, or an external effect.
-  The accepted CHAT-57 question-answer control is the narrow exception for
-  an explicit author-initiated model request, not an autonomous send. A valid
-  story candidate remains reviewable if its optional A2UI surface fails
-  validation.
+  general tool dispatcher. A2UI messages alone cannot authorize Apply, Undo,
+  microphone access, or an external effect. The accepted CHAT-57 answer and
+  CHAT-55 project form use separate host-bound author actions. A valid Story
+  candidate remains reviewable if its optional A2UI surface fails validation.
 
 **Pack authoring extension — Accepted.** Pack and Project each have their own
 chat surface and conversation, with separate session ownership, history,
@@ -905,32 +1086,37 @@ Normal Send sends the disclosed request without a second approval.
   Keep snapshots in memory only. A cache-only read makes no SDK or external
   request. Request a refresh after the existing startup check, once after a
   dispatched model request ends, on explicit **Refresh**, or when opening the
-  popover after its last check is more than 60 seconds old. Each trigger must
-  first satisfy the safe account-binding prerequisite; without an existing
-  eligible SDK owner, show unavailable instead of creating or retaining a
-  session for accounting. Coalesce concurrent refreshes. Do not poll, retry
-  automatically after failure, or send project content for a quota read.
+  popover after its last check is more than 60 seconds old. Reuse an eligible
+  SDK owner when one exists. If none exists and the client is ready, use the
+  short-lived accounting-only session in the account-quota contract. Without
+  a ready client or a safe account binding, show unavailable. Coalesce
+  concurrent refreshes. Do not poll, retry automatically after failure, or
+  send project content for a quota read.
   Label the receipt time **Last checked**; it is not the service's charge
   timestamp or proof that the latest charge has settled.
 
-  Bound the complete identity/read/recheck sequence with the existing
-  120-second request-deadline policy, using its injected deadline in fixtures
-  and no new user setting. On timeout, invalidate the refresh generation,
-  leave checking, and release the coalesced-refresh slot without waiting for
-  the unresolved RPC. Ignore any later completion or rejection from that
-  generation. A later explicit refresh can start a new generation. This does
-  not claim that timeout cancels the underlying SDK RPC and must not abort
+  Bound session creation, identity/read/recheck, disconnect, and attempted
+  path cleanup with the existing 120-second request-deadline policy, using
+  its injected deadline in fixtures and no new user setting. On timeout,
+  invalidate the refresh generation, leave checking, and release the
+  coalesced-refresh slot without waiting for an unresolved RPC. Ignore its
+  late result, apart from disconnecting the exact accounting session if it
+  is created late and attempting its permitted path cleanup. A later explicit
+  refresh can start a new generation. If the quota was already verified and
+  published, a cleanup timeout keeps that snapshot. Timeout must not abort
   generation or reset a working client.
 
   On refresh failure or expiry, remove the current percentage ring. Retain
   old values only as a clearly labelled last check for the same verified
-  account. Clear them on a known account change or sign-out. Owner retirement,
-  client reset, or a superseding refresh invalidates pending work and removes
-  current-account presentation until binding is verified again. Reopening
-  Chat can show an eligible cached last check; reopening the app starts
-  unknown and never restores a supposedly live quota from project or chat
-  metadata. Out-of-app account changes are detected at the next identity
-  check, not continuously.
+  account. Clear them on a known account change or sign-out. Chat-owner
+  retirement, client reset, or a superseding refresh invalidates pending work
+  and removes current-account presentation until main verifies the binding
+  again.
+  Closing a successfully checked accounting-only session does not itself
+  invalidate its verified snapshot. Reopening Chat can show an eligible cached
+  last check; reopening the app starts unknown and never restores a supposedly
+  live quota from project or chat metadata. Out-of-app account changes are
+  detected at the next identity check, not continuously.
 
   Session AI credits, call tokens, and context occupancy remain outside this
   first slice. Do not fill the supplied reference's secondary rows with
@@ -1349,8 +1535,10 @@ Normal Send sends the disclosed request without a second approval.
   activation, or an invalid control makes the old action inert. Failed
   preflight sends nothing and preserves the answer for a deliberate retry.
   Do not silently include prior messages, selected evidence, or canvas state;
-  only context selected and disclosed under the normal request contract is
-  sent. The explicit answer is the Send gesture; do not add another
+  only context selected   and disclosed under the normal request contract is
+  sent. The Proposed CHAT-60/61 amendment includes bounded current-session
+  history and a matching pending proposal in Story answers through that same
+  disclosed request path. The explicit answer is the Send gesture; do not add another
   model-Send approval. A reply can produce a change proposal, but normal mode
   still requires separate inline acceptance of that change set.
 
@@ -1368,8 +1556,8 @@ Normal Send sends the disclosed request without a second approval.
   overwriting existing text. Label the description as current; do not claim it
   is the original request snapshot if it changed. The author can edit or
   remove the inserted text and add an answer before normal Send. The included
-  text is part of `message` and is visible in Request details; no other chat
-  history is included. Bind a Project action to the result's project and
+  text is part of `message` and is visible in Request details. The Proposed
+  CHAT-60 amendment also selects bounded earlier Story turns. Bind a Project action to the result's project and
   edition; if they are no longer current, explain the mismatch and insert
   nothing.
   If the text cannot fit the composer limit, explain that and insert nothing
@@ -1388,6 +1576,8 @@ Normal Send sends the disclosed request without a second approval.
   earlier description. In Project Chat, a pending transient candidate blocks
   another request under CHAT-40; preserve it and the composer text when a
   Send is blocked. The author must resolve that candidate before sending.
+  Proposed CHAT-61 replaces this Project guard with the disclosed refinement
+  flow; Pack's existing refinement behavior stays unchanged.
   This guard does not block refinement of an unaccepted Pack draft. A valid
   no-change result creates no candidate and does not change the saved story
   or review state.
@@ -1507,8 +1697,9 @@ implementation checks remain Planned.
   context, or future skills, agents, Packs, or other types that have no
   implemented capability and stable identity.
 
-  Keep the existing single-edition request unchanged when no References are
-  selected. One target with selected, supported References remains one target;
+  Keep the single-edition request shape when no References are selected,
+  adding history or proposal fields under CHAT-60/61 when needed.
+  One target with selected, supported References remains one target;
   use the batch request with one edition entry and the selected References.
   Do not require an unrelated second edition. A resource-free batch still
   requires at least two targets. For a multi-edition request, or one target
@@ -1528,7 +1719,8 @@ implementation checks remain Planned.
   ```
 
   The story objects in the shape above stand for the full validated saved
-  Stories, not empty objects. Use a strict `representation` union:
+  Stories, not empty objects. CHAT-60/61 add optional `history` and `proposal`
+  fields to this payload. Use a strict `representation` union:
 
   - `{ "type": "text", "content": "..." }` for extracted text.
   - `{ "type": "url", "url": "...", "metadata": {} }` for the URL and
@@ -1570,10 +1762,11 @@ implementation checks remain Planned.
   One deliberate **Send** authorizes one use of the immutable prepared
   request. A changed project path/version, target, Reference, content digest,
   model, instruction/schema version, or message invalidates it and requires a
-  fresh disclosure and Send. Do not include other projects, editions,
-  references, history, paths, files, or ambient context. M1 generation remains
-  description-only; a single-edition request without resources remains exactly
-  `{message, story}`.
+  fresh disclosure and Send. Keep history and proposals within CHAT-60/61's
+  session and target boundaries. Do not include other projects, editions,
+  references, paths, files, or ambient context. M1 generation remains
+  description-only. Without resources, history, or a pending proposal, a
+  single-edition request remains exactly `{message, story}`.
 
   Require this exact result shape with a bounded Markdown `message` and one
   strict generated Story per target:
@@ -1600,8 +1793,8 @@ implementation checks remain Planned.
   request ID, project path/ID, source version, model, target IDs, selected
   Reference IDs/digests, and validated result hash. The app builds the
   affected-scope summary and per-edition diffs. Review each target in its own
-  Editor/Changes instance. Keep one outstanding request or candidate batch in
-  the workspace.
+  Editor/Changes instance. Keep one active request and at most one pending
+  proposal or batch; CHAT-61 governs refinement and replacement.
 
   The accepted PERM-9 amendment requires the author to accept the complete
   batch inline in normal mode, even with a matching grant. Apply uses one
@@ -1817,10 +2010,10 @@ unavailable; it must not grant an unbound fallback.
 
   After a successful response, retain the connected owner for local canvas
   RPC actions and recovery only. Never call `send` or `sendAndWait` again on
-  that owner, including after resume. After the candidate is resolved and
-  another Send passes preflight, retire the previous owner before creating
-  its replacement or dispatching the new request. A failed preflight does
-  not retire the owner.
+  that owner, including after resume.   After another Send passes preflight, retire the previous owner before
+  creating its replacement or dispatching the new request. CHAT-61 retains
+  a pending proposal in app state during refinement; it does not retain
+  that proposal's SDK owner. A failed preflight does not retire the owner.
   Retire on Stop, timeout, request failure, project switch, or close. Mark
   the owner invalid and advance an app-owned epoch before attempting abort,
   disconnect, or cleanup; cleanup failure cannot restore its authority.
@@ -1829,7 +2022,9 @@ unavailable; it must not grant an unbound fallback.
   instance IDs, unsaved buffers, selection, and scroll when retiring an owner.
   Mark their SDK binding unavailable until main explicitly rebinds eligible
   instances to the new owner with a new epoch. Do not transfer a pending
-  action, candidate, approval, transcript, or old request input. Only panels
+  action, candidate authority, approval, or old request input. CHAT-60/61
+  supply only the new request's explicitly prepared history and proposal
+  data. Only panels
   within the new request's authorized project/edition scope can be rebound;
   other panels remain local. Rebinding itself sends no model message.
   On final retirement, disconnect and clean up owned isolation directories;
@@ -2439,8 +2634,8 @@ new orchestration runtime.
 - **CHAT-28:** Every mutating action needs an approved ApprovalCard before it
   runs (CHAT-6).
   The Proposed CHAT-55 project-creation flow is a narrow exception: it uses
-  the existing trusted project-details dialog and native folder picker
-  confirmation, not a model-generated ApprovalCard. A response or card alone
+  explicit author submission through the trusted creation flow and native
+  folder picker, not a model-generated ApprovalCard. A response or form alone
   cannot authorize creation.
 - **CHAT-29:** The app writes an audit log entry for every chat-initiated
   action: the message, the triage decision record, the change set or job, and
@@ -2490,7 +2685,8 @@ Extend those boundaries for chat rather than changing the M1 generation input.
   must match one requested target exactly once, and each Story must pass the
   existing Story schema. The Markdown `message` also has a 16,000-character
   limit. Reject unrequested fields. The single-edition, no-resource prompt
-  stays exactly `{message, story}`. Under CHAT-57, M1 **Generate draft**
+  uses `{message, story}` plus CHAT-60/61's optional `history` and `proposal`.
+  Under CHAT-57, M1 **Generate draft**
   keeps its description-only input and bounded Markdown stream, but uses a
   strict discriminated response instead: `{ "kind": "question", "message":
   string, "a2uiMessages": string[] }` for a question with no Story, or
@@ -2540,6 +2736,55 @@ Extend those boundaries for chat rather than changing the M1 generation input.
   protocol validation, and action authorization. The Fluent renderer owns
   only presentation and user gestures. The canvas host owns instances and
   selection; `ProjectStore` remains the only source write boundary.
+
+### Story session metadata and request binding — Proposed
+
+CHAT-59/60 extend CHAT-39's existing app-local record to `schemaVersion: 2`.
+Keep the canonical project-path/project-ID key and serialized atomic metadata
+replacement. Preserve its canvas fields. Add app-owned session identity,
+the exact stable target-edition set, current/former session state, and
+per-message session, request, and delivery bindings. App chat session IDs
+are distinct from the fresh SDK session ID created for each Send.
+
+Main assigns session bindings and delivery outcomes. Store only completed
+eligible user/assistant text as `sent`; store request failure and interruption
+separately. Card outcomes such as applied, discarded, or superseded do not
+change that delivery fact. Preserve completed text across project saves,
+but restore all proposal, approval, and question controls inactive.
+Candidate bodies, live approvals, and undo records remain transient under
+CHAT-39. A pending proposal enters a follow-up only from main's live,
+validated candidate record under CHAT-61.
+
+Retain at most 200 message entries across current and former Story sessions
+in the project record, preserving the existing message-count ceiling.
+Prune oldest former-session messages first, then oldest current-session
+messages. Remove empty former-session records. This local retention bound is
+separate from CHAT-60's smaller outbound-history bound.
+
+Load valid version-1 messages as former, unscoped history with inactive
+controls. Version 1 has no per-message edition binding; do not infer one
+from the selected edition, display text, or canvas. Start each target scope
+with an empty current session. Preserve legacy text within the same retention
+bound. Migrate through the metadata-only save path; a migration failure
+preserves the prior record and blocks new session writes and Sends pending
+explicit retry.
+
+Bind each prepared request, stream, candidate, question action, and metadata
+write to the current app session and its generation. The immutable request
+also binds the saved history revision and pending candidate ID/content
+digest, when present. Recheck these with the existing project/source/target
+checks before dispatch and after asynchronous preparation. A changed
+binding sends nothing and requires refreshed disclosure and another Send.
+Main rejects old-session callbacks and queued metadata snapshots after
+New chat; they cannot restore the former current session or append to its
+replacement.
+
+The strict single-edition and batch input validators accept the optional
+`history` and matching `proposal` shapes in CHAT-60/61. Empty history is
+omitted. Request details retain the actual immutable input; response shapes
+and Story validation stay unchanged. These app-owned metadata and payload
+extensions reuse the existing main/preload/renderer boundary and CHAT-50's
+one-turn SDK ownership.
 
 ### Copilot readiness and connection card contract — Proposed
 
@@ -2668,15 +2913,15 @@ planned [account-quota contract](#copilot-account-quota-contract--proposed).
 Do not introduce a second account transport, selector store, quota cache, or
 usage refresh loop. Any future usage presentation consumes that contract's
 snapshot and availability rules. This readiness amendment neither changes
-its API, reader, selector, cache, units, nor eligible-owner prerequisite.
+its API, reader, selector, cache, units, nor account-binding checks.
 Unknown quota must not downgrade an otherwise ready connection, and a
 successful readiness check does not establish available quota.
 
 ### Copilot account-quota contract — Proposed
 
 CHAT-56 is a narrow read-only exception to the request-adapter wrapper's
-method limit above. It grants no additional model, tool, or session-lifecycle
-capability.
+method limit above. It also permits the accounting-only session described
+below. It grants no additional model-turn or tool capability.
 
 The installed public SDK 1.0.28 exposes the experimental
 `client.rpc.account.getQuota({ selectionId })` surface. Its
@@ -2700,11 +2945,29 @@ In `dist/generated/rpc.d.ts`, `AuthReadQuery` declares `activeAccount`,
 `AuthReadValue` returns optional `account: AccountStatus` and
 `authInfo: AuthIdentity`, and `AccountStatus` includes `host`, `login`,
 `active`, and `selectionId`. `AuthIdentity` is explicitly credential-free.
-No accounting-only session, new turn, cold resume, or session retention is
-authorized to obtain this reading.
 
-Main must use the following order when a genuine eligible Chat SDK owner
-already exists:
+An Integrations native diagnostic read the bound account and quota from a
+zero-turn session. `listSessions` and metadata lookup did not expose that
+session, and `deleteSession` returned not found. While connected, the
+app's session-config `session-state\<id>` directory held two lock files.
+After disconnect and client stop, that directory was empty and
+`session-state\.session-operation-locks\<id>.lock` remained.
+
+Main reuses a genuine eligible Chat SDK owner when one exists. If none exists
+and the client is ready, create one accounting-only session for the coalesced
+refresh. A missing or unready client produces unavailable; a quota refresh
+does not construct or start a replacement client. If a model request is
+active, defer an ownerless refresh until it is idle.
+
+The accounting session uses an app-generated unique session ID and an empty,
+app-owned non-project work/config directory. Disable tools, discovery,
+canvases, attachments, and project context. Send no model turn. Do not make
+the session the active generation or canvas owner, cold-resume it, or retain
+it for another refresh. Before creating it, capture the client, account, and
+refresh generations and verify the existing stored-user authentication gate.
+Recheck those generations and the gate after creation.
+
+Main must use the following order for either eligible owner:
 
 1. Capture the client, owner, account, and refresh generations. Verify the
    existing stored-user authentication gate and read the credential-free
@@ -2717,15 +2980,49 @@ already exists:
    the selector or fall back to the default current account. The quota
    response has no identity with which to repair a misbound read.
 3. Before publishing, re-read the credential-free active account and verify
-   the same selector, identity, stored-user gate, client, owner, and
+   the same selector, identity, stored-user gate, client, session, and
    generations. Reject a changed, missing, retired, or superseded binding.
    Pinning acquisition to the selector prevents an A-to-B-to-A account
    change during the read from substituting B's quota for A's quota; matching
    before/after login strings alone does not establish that.
 
-The entire sequence shares CHAT-56's deadline. A missing owner, unsupported
-safe reader, rejected selector, or inability to enforce selected-account
-acquisition produces unavailable/unknown, not a guessed account reading.
+After the final recheck, publish the verified quota without waiting for
+accounting-session cleanup. A cleanup failure or timeout does not erase or
+mark that snapshot stale. Account changes, client reset, expiry, and
+superseding work retain their existing invalidation rules.
+
+The complete creation, read, recheck, disconnect, and attempted path cleanup
+share CHAT-56's deadline. Disconnect the app-created session, including one
+created after timeout or supersession. The deadline ignores a late RPC
+result; it does not cancel the RPC or the cleanup continuation. Do not depend
+on `deleteSession` succeeding for this zero-turn session. Fence late
+disconnect and cleanup by the captured session ID, client, and config root.
+Use the refresh generation to reject late publication, not to skip the old
+session's disconnect. Never stop a working client, abort a model request,
+touch another session, or replace a newer snapshot.
+
+After disconnect, remove only that ID's empty `session-state\<id>` directory
+and its `session-state\.session-operation-locks\<id>.lock` file, when the
+app owns the config root and those paths are not in use. Leave in-use paths
+and nonempty directories untouched. Do not follow links or remove other file
+types. Do not recursively remove other files or stop the client to make
+cleanup possible.
+
+On timeout, release the refresh slot and ignore the old read. If creation is
+pending or a returned session's disconnect has not succeeded, a later refresh
+reports unavailable instead of starting another accounting-only session.
+After a disconnect failure, an explicit refresh can retry disconnect for
+that captured session. Do not retry automatically or while the call is
+pending.
+Once creation fails without returning a session or disconnect succeeds, a
+later explicit refresh can create a new session. An eligible Chat owner
+remains usable independently. Closing the accounting session does not
+invalidate a successfully verified snapshot; account changes, client reset,
+expiry, and superseding work retain their existing invalidation rules.
+
+An unsupported safe reader, rejected selector, or inability to enforce
+selected-account acquisition produces unavailable/unknown, not a guessed
+account reading.
 Do not call the legacy `account.getAllUsers` or `account.getCurrentAuth`
 surfaces: their response contracts can carry credentials. Do not acquire,
 read, forward, or log credentials, enumerate accounts, switch accounts, or
@@ -2745,10 +3042,11 @@ validated boolean through trusted app-window IPC. The renderer cannot supply
 an account selector or token. `false` reads main's memory only; `true`
 requests the bounded refresh. Keep the first slice on the existing injected
 SDK client boundary; a missing capability must not construct an alternate
-client or start a session. Main owns normalization, identity checks, cache
-lifetime, the deadline, and late-result rejection. The renderer owns the
-Fluent control and popover, including labelled states, keyboard activation,
-Escape close, focus return, and readable values without relying on color.
+client. Main owns normalization, identity checks, cache lifetime, the
+deadline, exact-session cleanup, and late-result rejection. The renderer owns
+the Fluent control and popover, including labelled states, keyboard
+activation, Escape close, focus return, and readable values without relying on
+color.
 
 Integrations is the accountable implementation owner. Experience owns the
 renderer contribution, and Quality owns the offline fixtures. Extend
@@ -2800,30 +3098,59 @@ recent-project metadata, another project's content, edition chat history,
 files, references, canvas state, or app-added filesystem paths. Literal paths
 already typed by the author remain message text only; never resolve them.
 
-The proposed strict response is:
+The proposed strict response is `{message, a2uiMessages}`, with `message`
+bounded to 16,000 characters and `a2uiMessages` an array of JSON-encoded
+A2UI 1.0 message strings. Reject unknown response fields. For a creation
+request, fixed instructions require one complete project form in the array,
+even when either detail is missing. Other replies use an empty array and
+grant no operation. Preserve only details supplied by the author; do not
+silently invent a name or description.
 
-```json
-{
-  "message": "Assistant explanation",
-  "project": {
-    "name": null,
-    "description": null
-  }
-}
-```
+Main decodes and validates the whole array against the pinned upstream
+schemas, the Welcome-specific app catalog, lifecycle, tree, and bounds before
+display. Apply the common limits in the
+[bounded A2UI profile](#bounded-a2ui-10-profile--accepted): 32 messages,
+64 KiB per message, 256 KiB per batch, 64 components, and depth 8. A creation
+form must end as one live rooted surface. Reject malformed, incomplete,
+deleted, oversized, stale, or unknown content as a whole; show an app-owned
+error and preserve the draft. Do not render a partial form.
 
-`message` is required and bounded to 16,000 characters. `project` is either
-`null` or the displayed object. A non-null name is nonblank and at most
-120 characters. A non-null description is nonblank and at most 12,000
-characters. Reject unknown fields. `project: null` offers clarification or
-directs the author to the existing manual Open action; it grants no operation.
+The Welcome-only profile extends the app catalog and renderer with:
 
-Model output supplies no project IDs, paths, file bodies, shell commands,
-approvals, Story, or A2UI actions. Main and the existing creation flow assign
-domain identity and filesystem effects after trusted author actions.
-**Review project** is a trusted app-owned control using the existing native
-card pattern; it requires no A2UI catalog change. Do not make it an SDK canvas
-callback or let model output claim a user gesture.
+- Exactly one `TextField` labelled **Project name**, with `shortText` and
+  `value: {"@path": "/project/name"}`.
+- Exactly one `TextField` labelled **Project description**, with `longText`
+  and `value: {"@path": "/project/description"}`.
+- Exactly one Button labelled **Create project**, with the local
+  `submitProjectSetup` function call and empty arguments.
+
+The surface uses `demo-creator.chat.v1` and `sendDataModel: false`. Its
+optional initial data model contains only `project.name` and
+`project.description`; missing values become empty strings. Updates address
+only `/project/name` or `/project/description` with string values. Each
+`TextField` permits only its ID, component type, fixed label, value binding,
+and specified variant. Allow empty values, bound them to 120 and 12,000
+UTF-16 code units respectively, and reject other data paths, properties,
+bindings, functions, and actions. The common Text, Row, Column, and Button
+structure rules apply; the Welcome Button calls only `submitProjectSetup`
+instead of the Story and question actions. Text is escaped, not markup or
+code. Keep the existing app-owned explanation that the author chooses a
+folder. The initial Story and CHAT-57 profiles do not gain these fields,
+bindings, or actions.
+
+The app binds the validated surface to its current request and Welcome
+context. Only an explicit author activation of the live **Create project**
+button invokes the trusted app action; an A2UI message, model output, or
+data binding alone grants no authority. Main rechecks the context, live
+intent, saved values, and trusted app window. It rejects blank or
+over-limit values and shows accessible field errors without clearing the
+form. Field edits use the existing bounded Welcome save path. Flush pending
+saves before submission and compare the latest edited values with the saved
+values. If saving fails or the values differ, retain the edits, show an
+app-owned error, and do not open the picker or create a project. The app
+assigns project IDs and owns filesystem effects. The model supplies no
+project IDs, paths, file bodies, shell commands, approvals, or Story. This
+action is not an SDK canvas callback, and submission sends no model request.
 
 Use the existing isolated, tool-free SDK configuration. Keep canvas
 registration, skills, discovery, MCP, filesystem tools, shell tools, ambient
@@ -2834,24 +3161,35 @@ resume. Extend the existing structured-response helper in
 [CopilotService](../../src/main/copilot.ts), not the edition Story schema or
 its exact request/result envelopes.
 
-Store Welcome messages, the composer draft, the reviewed project name and
-description, and any in-progress creation marker in one separately validated
-app-local metadata record, outside project source and SDK directories. Reuse
-the existing serialized, validated replacement mechanism. Do not loosen the
-project-owned `ChatUiState` contract. Restore pending outcomes as interrupted
-and controls as inactive; do not restore a live proposal or approval.
+Store Welcome messages, the composer draft, the project name and description,
+the validated form definition, and any in-progress creation marker in one
+separately validated app-local metadata record, outside project source and
+SDK directories. Reuse the existing serialized, validated replacement
+mechanism. The form definition is bounded inert data, not a saved intent or
+approval. Do not loosen the project-owned `ChatUiState` contract. Restore
+pending outcomes as interrupted and controls as inactive; do not restore a
+live proposal or approval.
 Welcome history stays Welcome-owned and is not copied into an unrelated
 project. It is sent only as the bounded `history` input of a later Welcome
 setup request. Extend the existing trusted main/preload/shared
 IPC boundary only for bounded Welcome send/load/save operations; do not add
 a generic model action dispatcher.
 
-When saved project details exist without an active project proposal, show
-**Continue project setup**. The author must choose it to restore the details
-for review. Loading the Welcome record never creates a project or opens the
-folder picker. **Review project** and **Continue project setup** move keyboard
-focus to **Project name**. **Back** returns focus to the control that opened
-the review.
+When a saved form exists without an active proposal, show **Continue project
+setup**, including when both fields are blank. The author must choose it.
+Main revalidates the saved definition and current context, binds a fresh
+intent, and overlays the saved field values before enabling the form.
+Loading alone never creates a project, opens the folder picker, or restores
+action authority. Continue moves keyboard focus to **Project name**;
+**Back** returns focus to its opener.
+
+Read existing version-1 Welcome records without a saved form. They already
+contain `projectName`, `projectDescription`, an optional `proposalMessageId`,
+and an optional creation attempt. Preserve these values and use the existing
+app-owned Continue/Review flow for those legacy proposals; do not invent a
+model-generated form or send a request during restoration. Allow Continue
+for a saved proposal marker or either saved field, even when details are
+partial. A pending creation attempt keeps its existing recovery path.
 
 Bind each creation attempt to a main-held, single-use operation identity.
 Save a creation marker with the attempt ID, project ID, name, and description
@@ -2909,7 +3247,8 @@ that Demo Creator has implemented canvas routing.
 ### Bounded A2UI 1.0 profile — Accepted
 
 The bounded profile and CHAT-57 answer extension were accepted on 2026-11-10.
-Implementation and validation remain Planned.
+The Welcome-only form extension was accepted on 2026-11-12. Implementation
+and validation remain Planned.
 
 The upstream A2UI 1.0 schemas, catalog, and fixtures are vendored at the
 immutable commit in CHAT-7. The source manifest records SHA-256 digests.
@@ -2926,17 +3265,22 @@ The renderer does not send raw A2UI actions to the model. The accepted
 CHAT-57 answer control is a host-validated explicit user Send, not a raw
 protocol action or a general action channel.
 
-Main validates the full batch before it attaches a host-owned surface to the
-candidate. A question-kind result instead has its own app-held question
-binding and requires no candidate. The host projection contains the active request ID, saved project
-version, a host-generated surface ID, the fixed `root` component ID, and the
-validated catalog components. These fields are not model authority. The
-surface remains active only while its relevant candidate or question binding,
-request, owner, and saved version remain current. Stop, discard, Apply,
-source invalidation, or project switch removes affected actions. A completed
-question's app-held binding can survive its SDK owner's cleanup, subject to
-CHAT-57. Reopen restores inert text history, not live protocol messages or
-bindings.
+Main validates the full batch before it attaches a host-owned surface to a
+Story candidate. A question-kind result instead has its own app-held question
+binding and requires no candidate. The host projection contains the active
+request ID, saved project version, a host-generated surface ID, the fixed
+`root` component ID, and the validated catalog components. These fields are
+not model authority. The surface remains active only while its relevant
+candidate or question binding, request, owner, and saved version remain
+current. Stop, discard, Apply, source invalidation, or project switch removes
+affected actions. A completed question's app-held binding can survive its SDK
+owner's cleanup, subject to CHAT-57. Reopen restores inert text history, not
+live bindings. CHAT-55 defines the separate Welcome context and inert saved
+form.
+
+The following message and component rules apply to Story candidates and
+CHAT-57 question surfaces. The Welcome form extension follows the action
+table.
 
 | Wire message | Accepted shape and lifecycle |
 | --- | --- |
@@ -2960,14 +3304,14 @@ to depth 8. The app accepts one surface only.
 
 IDs are 1–64 ASCII letters, digits, underscores, or hyphens. The tree has one
 `root`, maximum depth 8, no cycles, dangling references, shared children, or
-unreachable components. Unknown properties/types and all dynamic bindings
-are rejected. Main enforces limits before rendering the component tree. An
-over-limit or invalid batch shows an app-owned **Interactive content is
-unavailable** notice with a content-free diagnostic. A valid Story remains
-available for review. Text is escaped and is never interpreted as HTML,
-Markdown actions, or a command.
+unreachable components. The Story and question profiles reject unknown
+properties/types and all dynamic bindings. Main enforces limits before
+rendering the component tree. An over-limit or invalid batch shows an
+app-owned **Interactive content is unavailable** notice with a content-free
+diagnostic. A valid Story remains available for review. Text is escaped and
+is never interpreted as HTML, Markdown actions, or a command.
 
-Only these actions are enabled:
+Only these actions are enabled for Story candidates and question surfaces:
 
 | Action name | App-held prerequisites and effect |
 | --- | --- |
@@ -2975,14 +3319,20 @@ Only these actions are enabled:
 | `openCurrentEditor` | Exact Button label **Open edition editor**. Main checks the active candidate, request, saved revision, and current Button binding. Opens the existing edition canvas at its retained selection; it does not read or write project content. |
 | `answerQuestion` | Only on a validated question surface. The host binds each displayed answer to its own button and exact text; no model-supplied target or renderer-supplied arbitrary payload is authority. A trusted explicit activation sends that answer through CHAT-57's disclosed, owner-bound new-request path, without requiring a proposal. |
 
+The [Welcome setup contract](#welcome-setup-contract--proposed) separately
+adds two `TextField` components, their two project-detail data paths, and
+the host-bound `submitProjectSetup` action. It retains the common size,
+lifecycle, tree, and error rules, and requires a live form at the end of the
+batch. It does not expand the Story or question profiles.
+
 An accessible Button activation asks main to authorize the declared action.
-Main resolves the Project/edition or Pack owner from current app state, never
-from model-supplied parameters. The question answer is passed as a normal
-disclosed model message, not as an A2UI renderer-to-agent `action` message.
-Remote function calls are not sent. Forged, stale,
-deleted, historical, unknown, or invalid bindings dispatch nothing.
-Apply/Discard/Undo remain trusted editor controls. Do not register the wider
-CHAT-13 function list.
+For Story and question actions, main resolves the Project/edition or Pack
+owner from current app state, never from model-supplied parameters. The
+question answer is passed as a normal disclosed model message, not as an
+A2UI renderer-to-agent `action` message. Remote function calls are not sent.
+Forged, stale, deleted, historical, unknown, or invalid bindings dispatch
+nothing. Apply/Discard/Undo remain trusted editor controls. Do not register
+the wider CHAT-13 function list.
 
 ### Unchanged and later boundaries
 
@@ -2991,14 +3341,22 @@ CHAT-13 function list.
   types and actions; future registered types must not appear as callable
   actions before their capabilities exist. The proposed session integration
   is not implemented.
-- **Edit operations.** The story model's typed edit operations are the only
-  write path for chat, canvases, and editors. The project store owns them.
+- **Edit operations.** For Story changes, the story model's typed edit
+  operations are the only write path for chat, canvases, and editors. The
+  project store owns them. CHAT-55 project creation uses its separate trusted
+  creation flow.
 - **Later ownership.** A future triage service owns triage results and a future
   job monitor owns job status/stall detection. Neither is required for the
   bounded request, editor, protocol, composer, Fluent, or dictation revision.
 
 ## Failure and recovery
 
+- Story session reset or metadata failure preserves the current conversation,
+  draft, and pending proposal until metadata-only retry succeeds (CHAT-59/60).
+  A failed or stopped refinement preserves its prior proposal, with stale
+  approval controls inactive and current source checks still required
+  (CHAT-61). CHAT-62 ends the busy state and announces the terminal outcome
+  once while keeping partial text readable.
 - In the proposed revision, preflight or dispatch failure leaves the message
   editable and sends no automatic retry. Stop abandons the request and all
   late results. A failed A2UI batch cannot hide a valid candidate or enable an
@@ -3078,18 +3436,15 @@ read. Any retained last-check values remain stale and account-labelled.
   or automatic retry after restart. An interrupted creation requires outcome
   reconciliation, not replay.
 
-**Source gap, not an implemented guarantee.** The current `createDedicated`
-in the [project lifecycle store](../../src/main/project-lifecycle-store.ts)
-creates its child directory before awaiting `ProjectStore.create`, with no
-catch/recovery around that call. A failed physical-layout commit can leave
-recoverable files. Existing
-[transaction recovery](../../src/main/project-transaction.ts) deliberately
-preserves unknown or changed bytes. The requirements above therefore need
-creation-attempt deduplication and outcome recovery through the existing
-storage boundary. They do not establish that every failure currently leaves
-no directory or partial files. This is an implementation gate; no code,
-native SDK bootstrap, or filesystem-failure execution is verified by this
-specification.
+The [project lifecycle store](../../src/main/project-lifecycle-store.ts)
+saves an attempt's target before creating its child directory. For an
+attempt, if `ProjectStore.create` fails, it opens a matching project when one
+exists; otherwise it reports an uncertain outcome with the recovery directory.
+The [Welcome creation path](../../src/main/welcome-chat-ipc.ts) supplies the
+attempt and retains that directory for retry. Existing
+[transaction recovery](../../src/main/project-transaction.ts) preserves
+unknown or changed bytes. The A2UI integration must preserve these guards.
+Failure and recovery checks remain Planned.
 
 ## Acceptance and validation
 
@@ -3100,8 +3455,20 @@ protocol, device, and engine fixtures first. A future real microphone,
 network request, engine/model provisioning, or package change needs its own
 authorized implementation/validation task; none occurs during this design.
 
+Exact first-turn request assertions below use an empty current Story session
+with no pending proposal. CHAT-60/61 define follow-up payload assertions.
+
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| New chat clears the current Story session and preserves saved work (CHAT-59). | In offline renderer/main fixtures, activate the header button with pointer, Tab/Enter, and Tab/Space. Exercise immediate reset, nonblank draft, pending single/batch proposal, Cancel, and Escape. Assert archived turns, an empty new visible/model session, cleared draft/optional context, stable target/model, preserved source/editor buffers/canvases/guarded Undo, and composer or opener focus. A repeated action on an empty session creates no extra record or model call. | Planned |
+| Reset respects running work and metadata failure (CHAT-59). | Hold a request, Stop cleanup, Apply/Undo, metadata replacement, and voice work. Assert New chat is disabled with the relevant reason until safe. Fail the atomic reset save; retain the session, draft, and proposal. Retry metadata only; then deliver old callbacks, question/approval gestures, and queued saves. Assert no old-session restoration, new-session append, mutation, or model dispatch. | Planned |
+| Story history follows the saved session and Welcome bounds (CHAT-60). | Use main/store and recording-SDK fixtures with sent user/assistant turns plus blank, pending, failed, interrupted, and not-sent entries. Test 40/41 turns, exactly 48,000 and over-limit UTF-16 code units, an oversized newest turn, and whole-turn oldest-first output. Assert the current message occurs once, Request details match exact input, and only bounded role/text fields leave the saved current session. Apply/Discard/reopen must preserve delivery eligibility. | Planned |
+| Edition and batch sessions do not share context implicitly (CHAT-59/60). | Give editions A and B distinct sessions and an A+B batch its own session. Reverse batch target order, add References to a single target, switch targets and canvas focus, then reset A and reopen. Assert exact-set selection, no A/B/batch/Welcome/Pack history transfer, no old-A turns after reset, and no prior attachments or candidate bodies in history. Current saved stories remain authoritative. | Planned |
+| Pending proposals support safe follow-up messages (CHAT-61). | With single, batch, and question-answer fixtures, keep a proposal pending and Send a refinement. Assert enabled composer/Send, full disclosed proposal context from main, one active request, and a diff against saved source. A valid changed result atomically supersedes the old proposal; stale controls stay inert and the replacement needs fresh inline acceptance even with Remember. Wrong target scope or stale source sends nothing until resolved. | Planned |
+| Refinement failures preserve a reviewable proposal (CHAT-61). | Fail preflight and assert unchanged approval. After dispatch, deliver a question, no-change result, invalid response, Stop, timeout, or SDK failure. Assert the prior candidate remains at its original revision, old approval is inactive, and a fresh approval/source check is needed before Apply. Deliver duplicate/late results and attempt Apply/Discard during the request; assert no second candidate or saved-source mutation. | Planned |
+| Streaming keeps message nodes and focus stable (CHAT-62). | In renderer fixtures, retain references to earlier message nodes, controls, the streaming article, focused control, selection, and scroll position across many deltas, final validation, error, and Stop. Assert only the active response body changes, final text uses the same article without duplication, controls stay mounted, focus/selection remain, and a scrolled-up reader is not moved to the end. | Planned |
+| Streaming announces status once, not tokens or the transcript (CHAT-62). | Use accessibility fixtures and a screen reader with a synthetic stream. Assert a busy, non-live transcript, an external stable polite status region, one dispatch announcement, and one validated completion or stopped/error announcement. Repeated deltas/terminal events and idle restoration must not replay text. Verify deliberate reading of complete/incomplete responses and unchanged keyboard focus. | Planned |
+| Version-2 metadata preserves legacy text without inventing scope (CHAT-59/60). | Load valid version-1 and version-2 records, fail migration, hit the 200-message retention bound, and restart during reset or a request. Assert inactive unscoped legacy text, empty new scoped sessions, archived-first pruning, interrupted pending outcomes, unchanged source/canvas metadata, no restored candidate body or authority, and explicit metadata-only retry. | Planned |
 | Browser capture uses the shared pane and composer where supported (CHAT-58/CAP-26). | Verify the pane stays beside active Project work and all five CAP-26 tasks. In a supported Chat context, verify history/address controls and one Add page to Chat action without Connect. Add, inspect, edit, remove, refresh and Send a timestamped chip; assert preserved message, exact selected bytes, no extra Send/approval or implicit live sharing, and correct native overlay acknowledgement. A later authorized live GUI check is separate from fixtures. | Planned |
 | The task-default model is clear and controllable before Send or Create. | With injected inventories, exercise both tiers, pending and unavailable resolution, manual override and return to task default, stale task context, and an account change. Check the displayed model matches the request, the draft survives, and no second approval or hidden model request occurs. | Planned |
 | Pack and Project use separate chat surfaces with shared controls and scoped Canvas authority. | Verify distinct conversations, session ownership, histories, prompts, and tools, without implicit cross-context transfer. Exercise the shared composer, messages, inline approvals, A2UI renderer, and Canvas actions in both surfaces. Fake SDK and protocol tests open the three Pack tabs from validated actions; reject foreign, stale and forged bindings, unavailable SDK, unauthorized Send or acceptance through A2UI, and all answer actions without explicit author activation. Confirm untrusted gallery code cannot invoke SDK canvas or host actions. | Planned |
@@ -3116,26 +3483,28 @@ authorized implementation/validation task; none occurs during this design.
 | Account quota uses reported request units and separate buckets (CHAT-56). | Inject finite, fractional, zero, unlimited, overage, and multiple-bucket responses. Verify named rows, valid `100 - remainingPercentage` used rings only for one eligible bucket, preserved additional-usage policy, and optional ISO reset handling. No bucket is presented as the whole plan or as AI credits. | Planned |
 | Missing or invalid quota cannot become invented usage (CHAT-56). | Supply empty snapshots, absent reset dates, invalid numbers/percentages, unknown keys, and unsupported methods. Assert Not reported or a specific unavailable state, no zero substitution, no silent clamping, and no token/context/credit fallback. Secondary session statistics remain omitted or Not reported. | Planned |
 | Quota acquisition stays bound to the selected stored-user account (CHAT-56). | Deferred fake SDK: resolve credential-free active account A, assert `account.getQuota` receives A's main-held `selectionId`, switch to B during acquisition and back to A before recheck, and verify only selected-A data can publish. Also leave B active, remove/change the selector or safe identity, retire the owner, reset the client, and supersede the refresh; assert rejection. Fail if a selector is omitted or supplied by the renderer, or a legacy credential-bearing/account-switch surface is called. | Planned |
-| A never-settling quota RPC cannot leave checking stuck (CHAT-56). | Use the injected existing request deadline with a never-resolving identity or quota RPC at each step. Advance the clock; assert checking ends, the coalesced slot is released, no automatic retry occurs, and a later explicit refresh can run. Resolve or reject the old RPC after timeout; it cannot change the new snapshot, readiness, or request lifecycle. | Planned |
-| Quota cache, refresh, and reopening remain honest (CHAT-56). | Inject the clock and account/owner generations. Verify cache-only reads make no SDK call, stale popover opening refreshes once after more than 60 seconds, concurrent triggers coalesce, failed/expired readings lose the current ring, and same-account old data is labelled Last checked. Sign-out/account change clears old values; app reopen starts unknown. No project/chat metadata contains quota or selectors. | Planned |
-| Account-quota fixtures have no implicit external effects (CHAT-56). | Inject SDK, IPC, and clock fixtures and fail on real-client construction. With no existing eligible owner, assert unavailable and zero session creation/resume/retention, model calls, account enumeration/switching, credential reads, external requests, or source writes. Exercise startup/end-of-request/explicit refresh triggers through the fake boundary only. | Planned |
+| A stalled quota read or disconnect cannot leave checking stuck (CHAT-56). | With the injected deadline, stall session creation, each identity/quota read, disconnect, and path cleanup. Assert checking ends, the refresh slot is released, and no automatic retry occurs. While creation or disconnect remains unresolved, an explicit refresh creates no second accounting session. After a disconnect failure, an explicit refresh retries only that session. If creation resolves late, assert the exact session disconnects and cannot change a newer snapshot, readiness, or request lifecycle. | Planned |
+| Quota cache, refresh, and reopening remain honest (CHAT-56). | Inject the clock and account/owner generations. Verify cache-only reads make no SDK call, stale popover opening refreshes once after more than 60 seconds, concurrent triggers coalesce, failed/expired readings lose the current ring, and same-account old data is labelled Last checked. A verified snapshot remains current when accounting-session disconnect or path cleanup fails or times out. Sign-out/account change clears old values; app reopen starts unknown. No project/chat metadata contains quota or selectors. | Planned |
+| Accounting-only quota reads use one owned session (CHAT-56). | Inject SDK, IPC, and clock fixtures and fail on real-client construction. Without a ready client or stored-user authentication, assert unavailable and zero session creation. With a ready client and no eligible owner, assert one coalesced session in an isolated non-project directory, no model turn or tools, the existing account-binding checks, and exact-session disconnect. Remove only its empty state directory and unused operation lock under an app-owned config root; leave unowned, foreign, nonempty, in-use, and linked paths untouched. Do not depend on `deleteSession`. A genuine eligible owner needs no new session. Reject cold resume, account enumeration/switching, credential reads, and source writes. | Planned |
+| Native accounting-session behavior supports the read (CHAT-56). | In an authorized isolated native SDK check, create a no-turn accounting session, read its credential-free active account, request quota with its selected ID, and disconnect it. Inspect the exact app-owned session-state directory and operation lock without stopping a working client or requiring `deleteSession` success. | Planned |
 | The quota control preserves readiness and accessible Chat controls (CHAT-56). | Renderer fixtures: checking, ready quota, unlimited, stale, missing binding, failure, and timeout. Verify labelled Fluent control/popover, keyboard activation, Escape, focus return, readable non-color status, narrow layout, unchanged readiness/Settings, and usable Send/Stop and editing when quota is unavailable. | Planned |
 | Welcome Chat works without an active project, regardless of saved-project count (CHAT-55). | Renderer fixtures with zero and two saved entries. Assert a usable composer, correct disclosure, no edition requirement, and no project-file reads. Keep manual creation usable without Copilot readiness. | Planned |
-| Only deliberate Send dispatches one setup request (CHAT-55). | Fake SDK: exercise typing, startup, settings, button/Enter, repeat, IME, Stop, and timeout. Assert the exact `{message}` input for the first request, `{history, message}` with only earlier sent Welcome turns for a follow-up, selected model/settings, one call, and no tools, edition chat history, or other-project data. Reject malformed, oversized, and unknown-field responses before any setup control appears. | Planned |
-| Project setup reuses the existing controls and storage (CHAT-55). | Renderer and IPC fixtures: validate the response, activate Review project, edit name/description, choose a parent, and inspect the saved layout, Default edition, ownership, active snapshot, and catalog entry. Assert no second model call and no adoption of existing contents. | Planned |
-| Saved setup resumes only after an explicit action (CHAT-55). | Restore a Welcome record with saved proposal details. Assert **Continue project setup** appears, the saved values remain available, and load performs no project creation, folder pick, or active-proposal restoration. Activate Continue and **Review project**; assert focus moves to **Project name**. Press **Back** and assert focus returns to the opener. | Planned |
+| Only deliberate Send dispatches one setup request (CHAT-55). | Fake SDK: exercise typing, startup, settings, button/Enter, repeat, IME, Stop, and timeout. Assert the exact `{message}` input for the first request, `{history, message}` with only earlier sent Welcome turns for a follow-up, selected model/settings, one call, and no tools, edition chat history, or other-project data. A creation request returns a complete model-generated form even with missing details. | Planned |
+| Welcome A2UI validates the whole bounded form (CHAT-55). | Supply valid blank, partial, and populated model-generated forms. Assert exact field labels, paths, local action, displayed values, and `sendDataModel: false`. Reject malformed JSON, unknown fields/actions/paths, extra or duplicate controls, wrong labels, cycles, deleted surfaces, stale context, and each size/tree limit before display. Verify the Story and question profiles still reject Welcome fields and bindings. | Planned |
+| Project setup reuses the trusted creation flow (CHAT-55). | Renderer and IPC fixtures: edit the validated form, activate **Create project**, choose a parent, and inspect the saved layout, Default edition, ownership, active snapshot, and catalog entry. Defer or fail the latest field save; assert no stale submission or picker, and retain visible edits on failure. Assert no project write before author activation and folder choice, no second model call, and no adoption of existing contents. | Planned |
+| Saved setup resumes only after an explicit action (CHAT-55). | Restore valid forms with both fields blank, one field, and edited values; restore version-1 records with no form and a saved partial proposal or attempt. Assert inactive controls, preserved values, no model call or folder pick, and the legacy Continue/Review flow without a synthetic model form. Continue revalidates the saved definition, overlays edited values, binds a fresh intent, and focuses **Project name**. Reject corrupt or stale forms; **Back** returns focus to the opener. Verify that the strict version-1 reader's IPC update path preserves an unreadable new-form record. | Planned |
 | Retry creation checks the saved attempt before another write (CHAT-55). | Interrupt creation before and after the target is saved. Assert the retry uses the same creation and project IDs and target, opens a matching project already on disk without another create, rejects a different project at that target, and requests a folder choice when no target was saved. Run duplicate retry gestures concurrently and assert one operation. Edit the later proposal details and assert the retry still uses its saved attempt values. | Planned |
-| Missing details and cancellation preserve the draft (CHAT-55). | Test null name/description, empty fields, dialog Cancel/Escape, and picker cancellation. Assert required fields, zero project writes, retained composer/form text, and local reopening without another model call. | Planned |
-| Late or foreign work cannot create a project (CHAT-55). | Change active context during model preparation, response, dialog, and picker waits. Deliver old results and repeated gestures. Assert no stale controls, retargeting, second directory, or active-project overwrite. | Planned |
+| Missing details and cancellation preserve the draft (CHAT-55). | Test empty and whitespace-only fields, both length limits and over-limit values, field errors, leaving the form, and picker cancellation. Assert no project writes, retained composer/form values, and local reopening without another model call. | Planned |
+| Late or foreign work cannot create a project (CHAT-55). | Change active context during model preparation, response, form activation, and picker waits. Deliver old results, forged actions, and repeated gestures. Assert no stale controls, retargeting, second directory, or active-project overwrite. | Planned |
 | Creation failures do not become duplicate or falsely successful projects (CHAT-55). | Inject staging/commit failures and uncertain effects. Inspect actual files, transaction state, active context, operation identity, and catalog. Verify safe recovery, a retained draft, preserved unknown bytes, and blocked replay. | Planned |
 | Post-commit warnings cannot replay creation (CHAT-55). | Fail catalog, ownership, and chat-metadata writes independently after source commit. Assert one valid project, the correct active snapshot, accurate warnings, Delete disabled on ownership failure, and metadata-only retry. | Planned |
 | Normal edition Chat resumes without bootstrap leakage (CHAT-55). | After creation, explicitly send an edition request. Assert its existing exact payload, fresh request/session ownership, unchanged Apply/Undo guards, and no Welcome history or automatic Story generation. | Planned |
-| Welcome persistence restores text, not authority (CHAT-55). | Save/reload Welcome metadata, corrupt it, and interrupt a request. Assert bounded inert history, retained draft where saved, inactive controls, no SDK bootstrap, no project adoption, and no automatic resend. Fail metadata saving before Send and during close; assert zero dispatch, retained text, and the pending-metadata close guard. | Planned |
+| Welcome persistence restores data, not authority (CHAT-55). | Save/reload Welcome metadata, corrupt it, and interrupt a request. Assert bounded inert history and form data, retained partial fields, inactive controls, no SDK bootstrap, no project adoption, and no automatic resend. Fail metadata saving before Send and during close; assert zero dispatch, retained text, and the pending-metadata close guard. | Planned |
 | Send is one deliberate action with exact, disclosed context (CHAT-40). | Fake SDK: Enter and Send each dispatch once with exact no-resource `{message, story}`, displayed instructions/schema/model/effort, and no ambient data. Opening Request details never gates Send. For selected resources, compare prompt and attachment bytes/digests with the disclosed snapshot. For the bounded page flow, local capture and text redaction precede normal Send; the PNG is sent as captured unless the author explicitly makes a manual redaction edit. No separate page approval is required. M1 Generate draft stays description-only. | Planned |
 | M1 Generate draft posts its disclosure and runs without a confirmation dialog (CHAT-35, PERM-9). | In Electron with a fake SDK, click **Generate draft** and verify one visible chat message with a separate `project description only` disclosure line, one request, and no modal. Check the request includes only `project.description`; exercise matching and missing grants and confirm the candidate follows PERM-9, validation, and save guards. | Planned |
 | Description-only draft streams only its bounded Markdown field (CHAT-35, 40). | With a deferred fake SDK response, click **Generate draft**. Confirm that the request remains description-only and that only matching root `message` deltas appear as Markdown. Invalid or canceled results show no candidate; no Story or A2UI data appears in the stream. Verify that the separate legacy Story-only generation API remains unchanged. | Planned |
 | Interactive streaming shows only bounded Markdown and never previews unvalidated output (CHAT-40). | Exercise single-edition, multi-edition, and one-target Reference/resource requests with deferred final responses; assert incremental `message` deltas appear before final completion. Feed valid, split, malformed, oversized, truncated, and reordered root-message deltas plus tool, subagent, and reasoning events. Confirm only the matching root `message` field appears as Markdown; no raw JSON, Story, or A2UI data appears. Confirm no candidate becomes active before the final response schema and Story validation pass. Validate A2UI messages separately: suppress invalid surfaces without rejecting a valid Story. Verify the 16,000-character message limit and exact single-edition and batch response shapes. | Planned |
-| Current requests show pending feedback and retain completed replies (CHAT-33, 39–40, 54). | With a deferred fake SDK in Electron, send each supported request shape. Before any delta, assert a visible pending indicator. Complete, error, and Stop; assert the indicator ends, any remaining partial text is labelled incomplete, late events are ignored, and the next request has no earlier partial text. Complete a batch, reopen, and verify the sent user message and full validated assistant Markdown remain visible, including a response at the message length limit, not only a fixed summary. Assert restored transcript never enters a model request. | Planned |
+| Current requests show pending feedback and retain completed replies (CHAT-33, 39–40, 54, 60). | With a deferred fake SDK in Electron, send each supported request shape. Before any delta, assert a visible pending indicator. Complete, error, and Stop; assert the indicator ends, any remaining partial text is labelled incomplete, late events are ignored, and the next request has no earlier partial text. Complete a batch, reopen, and verify the sent user message and full validated assistant Markdown remain visible, including a response at the message length limit, not only a fixed summary. A later explicit Send selects restored text only through CHAT-60's current-session rules. | Planned |
 | Current-request activity reports only observed safe facts (CHAT-40). | Supply app facts and public SDK events bound to one explicit Send; verify distinct provenance and request scope. With no safe SDK events, show only known app facts. With tools unconfigured, show no tool activity. Do not invent model progress. Verify that hidden reasoning, raw tool arguments/results, prompts, reference content, paths, and sensitive diagnostics do not appear. Confirm no Activity canvas, retained session, tool framework, or agent runtime is enabled. | Planned |
 | URL references are read before normal Send (CHAT-40, PIPE-RESOURCE-15). | Use a fake WebView2 reader and fake model. Confirm a selected read shows **Reading Azure portal page…** or a public-page status, emits no model call, and can be canceled. Verify local text redaction, preview and normal Send of the PNG as captured unless the author explicitly makes a manual redaction edit, timestamped cache reuse, stale refresh, and no automatic capture when the model suggests another reference. No separate page approval is required. | Planned |
 | Stream events remain bound to one request and stop safely (CHAT-40). | Test event sequence starting at 1, project/version/edition binding, unsubscribe, Stop, the 120-second deadline, stale project changes, duplicate terminal events, and late deltas after every terminal state. Confirm no late candidate, surface, or source write. | Planned |
@@ -3147,7 +3516,7 @@ authorized implementation/validation task; none occurs during this design.
 | The editor uses a document-first reading state with keyboard-accessible controls (CHAT-41). | Check the resting editor with no row controls obscuring story content. Reveal row controls with pointer hover and keyboard focus; tab to each control, verify visible focus, and perform each action without a pointer. Confirm essential review actions remain visible. | Planned |
 | Review controls preserve save and selection safety (CHAT-41). | Apply/Discard/Undo from the editor, including duplicate gestures, dirty buffers, external version changes, failed YAML and metadata saves, removed selection, refresh, and reload. Assert one whole-set save, Draft state, other-edition preservation, source-first metadata, guarded Undo, and stable canvas/selection/focus. | Planned |
 | Genuine pinned A2UI messages render through the bounded catalog (CHAT-7–13, 42). | Verify the pinned 1.0 schema/catalog/fixture digests; validate the app catalog and official fixture against upstream schemas. Feed supported `createSurface`/`updateComponents`/`updateDataModel`/`deleteSurface` batches through the strict response and host candidate boundary. Verify Fluent components and main-authorized accessible Button actions. | Planned |
-| Invalid A2UI cannot render executable content or act (CHAT-42). | Test wrong version/catalog/request/revision/sequence, unknown fields/types/actions, raw markup, dynamic paths, cycles, missing/duplicate/shared/unreachable nodes, invalid lifecycle, hostile action context, and limits at/over each ceiling. Verify inert notice and content-free diagnostics; a valid Story still opens in the editor. | Planned |
+| Invalid A2UI cannot render executable content or act (CHAT-42). | Test wrong version/catalog/request/revision/sequence, unknown fields/types/actions, raw markup, dynamic paths outside the active profile, cycles, missing/duplicate/shared/unreachable nodes, invalid lifecycle, hostile action context, and limits at/over each ceiling. Verify inert notice and content-free diagnostics; a valid Story still opens in the editor. | Planned |
 | UI actions cannot cross request or approval boundaries (CHAT-42). | Forge/replay action IPC requests, change source or Button bindings, delete the surface, Stop, Apply, Discard, switch project, and reopen. Assert no dispatch, send, mic access, external effect, or implicit Apply/Undo. Valid navigation actions affect only the bound existing canvas. | Planned |
 | Modes and model/settings use only delivered capabilities (CHAT-43–44). | Fake live lists with effort support/value variations, absent limits, disabled models, empty/error/refresh states, and an `Auto` entry. Check local search, real IDs/names, `Auto` is never offered, accurate context-window units, no fake large-window switch, effort passed to SDK, and incompatible effort reset. Plan cannot produce a candidate; Autopilot is disabled. | Planned |
 | Chat matches the supplied reference without showing the agent name (CHAT-36, 43). | Compare the transcript and composer with the supplied reference. Verify flat assistant prose with no visible agent-name header, chip, or per-message Copilot mark; verify the chat's Copilot mark appears only in the chat status. This placement rule does not restrict icons in validated A2UI content or other Copilot-specific app surfaces. Verify pale right-aligned user bubbles, generous spacing, compact collapsed summaries backed by real events, context chips above the broad rounded composer, and its compact plus/mode/model/mic/dark Send toolbar. Check the slightly overlapping green/yellow logo badge. Verify accessible role/status names remain present, and no fabricated identity, activity, count, or progress appears. | Planned |
@@ -3163,7 +3532,7 @@ authorized implementation/validation task; none occurs during this design.
 | All three panels collapse, reopen, and resize without losing work (CHAT-47). | In Electron, collapse and reopen Projects, canvas workspace, and Chat. Resize each splitter by pointer and keyboard; check bounds, accessible values, minimum sizes, focus, recoverability, and no overflow at 640/720/800/1280 CSS pixels and 200% zoom. Confirm editor and composer state remains intact. | Planned |
 | The tabbed canvas host preserves editor state and exposes only delivered types (CHAT-48). | Switch between Editor and Changes while unsaved edits and selections exist. Confirm Activity is marked Proposed until implemented; Preview and Renders do not appear as inactive controls. | Planned |
 | Changes shows real Demo Creator diffs and safe actions (CHAT-49). | Use a real candidate with added, changed, removed, and moved story items. Verify filtering, hierarchy, counts, before/proposed and before/saved labels, changed-item navigation, and guarded Apply/Discard/Undo. Follow **Review changes** in Chat to the affected edition's Changes view, then **Open in editor** to its Editor view. Verify saved-item or surviving-parent selection, preserved candidate/unsaved work/source, and focus return to the live Chat review control after closing the edition. Do not count this navigation check as evidence for CHAT-41's Planned inline diffs or Next/Previous navigation. For the proposed project-history extension, verify named local checkpoints, committed-versus-working-tree state, compare, and restore through the guarded project-store path; confirm no arbitrary file staging or history rewrite appears. | Planned |
-| Question and no-change responses are honest and actionable across Project and Pack Chat (CHAT-57). | For description-only generation, test the question variant without a Story, a replacement identical to the saved Story, and an empty replacement that removes every cue. Reject mixed, malformed, and incomplete variants; verify the saved Story is not sent. Show no review action for a question or no-op. For deletion with and without a matching grant, verify the actual pending diff is reviewable and no Apply occurs before explicit inline acceptance. Verify Remember does not accept a later change, denial causes no mutation, and stale revision, cancellation, and guarded Undo remain safe. Autopilot remains disabled until separately delivered; test that only its future explicit enablement can permit automatic Apply and does not imply review. With a pending Project candidate, block a new request and preserve it and unsent text; resolve it before a later Send. With an unaccepted Pack draft, send a refinement after the prior request ends and check owner, revision, and acceptance safeguards. Use **Use reply context**, edit the inserted text, and Send; compare the exact `{message, story}` input with the visible message and verify no other history or undisclosed context. Change or remove the saved description, switch project or edition, exceed the composer limit, and test existing unsent text. Exercise the action for a Pack brief without evidence; switch Packs before and during delayed insertion, including switching back, and verify no stale content is inserted. Confirm context insertion causes no request or mutation, and no extra Send approval occurs. Check keyboard access and screen-reader status without moving focus. | Planned |
+| Question and no-change responses are honest and actionable across Project and Pack Chat (CHAT-57, 60–61). | For description-only generation, test the question variant without a Story, a replacement identical to the saved Story, and an empty replacement that removes every cue. Reject mixed, malformed, and incomplete variants; verify the saved Story is not sent. Show no review action for a question or no-op. For deletion with and without a matching grant, verify the actual pending diff is reviewable and no Apply occurs before explicit inline acceptance. Verify Remember does not accept a later change, denial causes no mutation, and stale revision, cancellation, and guarded Undo remain safe. Autopilot remains disabled until separately delivered; test that only its future explicit enablement can permit automatic Apply and does not imply review. With a pending Story candidate, send a disclosed CHAT-61 refinement and assert its replacement/retention rules. With an unaccepted Pack draft, send a refinement after the prior request ends and check owner, revision, and acceptance safeguards. Use **Use reply context**, edit the inserted text, and Send; compare the exact input with the visible message and CHAT-60/61's disclosed history/proposal fields. Change or remove the saved description, switch project or edition, exceed the composer limit, and test existing unsent text. Exercise the action for a Pack brief without evidence; switch Packs before and during delayed insertion, including switching back, and verify no stale content is inserted. Confirm context insertion causes no request or mutation, and no extra Send approval occurs. Check keyboard access and screen-reader status without moving focus. | Planned |
 | Question-only A2UI answers are explicit, scoped, and safe (CHAT-57). | Exercise Project draft, single and batch Chat, and Pack question variants with no Story, editions, or Pack candidate. Validate question/answer controls and reject mixed, malformed, oversized, empty, unsupported, or executable content; show no `0 cues · 0 changes` or review action. Activate a valid answer without a candidate and assert one disclosed request with a fresh owner, exact answer, no extra Send approval, and no implicit history or evidence. Reject forged, stale, switched-owner, changed-revision, stopped, superseded, reopened, and replayed controls; preserve the answer on preflight failure. Verify a resulting proposal still needs separate inline acceptance. | Planned |
 | Normal-mode changes require inline acceptance even with remembered permission (CHAT-37 / PERM-9). | Test single and batch changes with no grant and with a matching remembered grant; require a fresh inline acceptance for each change set. Check Remember scope, denial, stale and replayed approvals, cancellation, and guarded Undo. Verify Autopilot is disabled until delivered and that only its future explicit enablement can permit automatic Apply under the same permission and validation checks. | Planned |
 | No-change diagnostics contain only approved safe facts (CHAT-57). | After event schema and privacy approval, test question and unchanged results with synthetic prompt, answer, and secret canaries. Assert only the fixed event, validated request ID, timestamp, and fixed outcome are recorded; reject extra fields and malformed IDs. Confirm no request failure is claimed and no prompt, answer, model output, or secret reaches diagnostics. | Planned |
@@ -3172,7 +3541,7 @@ authorized implementation/validation task; none occurs during this design.
 | Selected image References show real thumbnails before Send (CHAT-54). | Offline renderer and recording-model fixtures: retain a synthetic clipboard PNG, select it through a mention and Add to Chat, and assert that the rendered image source matches the trusted preview result. Verify one tile per ID, readable duplicate-name context, uncropped fitting, wrapping, concise scope, loading/error states, and no document/video preview generation. With Copilot unavailable or an incompatible-image model selected, assert that the local image still appears, existing Send capability checks remain unchanged, and selection/preview causes zero model requests. | Planned |
 | Image tiles preserve selection, representation, and shared-viewer behavior (CHAT-54). | Offline behavioral fixtures: distinguish saved-notes mentions from explicit image-content selection; select the same Reference through both paths and duplicate mentions, then remove its tile. Assert cleared matching selections/tokens, preserved unrelated text, other targets, library bytes and links, and composer focus. Open both library and composer thumbnails by pointer and keyboard into the shared viewer. Delay preview responses across removal, rename, version/identity change, rerender, and a same-version project-path switch; assert no stale image or wrong-owner result. Reuse the expanded-viewer checks under PIPE-RESOURCE-6/14. | Planned |
 | Chat updates explicit targets across inactive editions safely (CHAT-54). | Fake SDK plus Electron: target A and B while C is active. Assert the exact `{message, editions}` request and strict `{message, editions}` result; reject missing, duplicate, extra, or invalid results as a whole, a missing or oversized `message`, and unknown top-level fields. Also target only A with one selected Reference; assert the one-item request and result, unchanged non-targets, one guarded Apply, and one guarded Undo. Verify that one target with no References keeps the exact legacy `{message, story}` request shape. Review each target in its edition-owned canvas. Test ambiguity, dirty work, stale source, failed save/Undo, duplicate Apply, tab switches, restart, and unchanged C. Assert no implicit send, partial save, or replay. | Planned |
-| Each explicit Send has a fresh one-turn owner and stable app panels (CHAT-50). | Fake SDK: complete two deliberate Sends with the candidate resolved between them. Assert different session/request IDs, exactly one structured send per owner, old-owner retirement before replacement, explicit eligible-panel rebinding, stable instance/buffer/selection/scroll, and no transcript or canvas-state input. Reject old-owner callbacks and out-of-scope panel bindings. Failed preflight leaves the current owner intact. M1 Generate draft stays isolated. | Planned |
+| Each explicit Send has a fresh one-turn owner and stable app panels (CHAT-50, 60–61). | Fake SDK: complete two deliberate Sends, both after resolving a candidate and while refining a pending candidate. Assert different SDK session/request IDs, exactly one structured send per owner, old-owner retirement before replacement, explicit eligible-panel rebinding, and stable instance/buffer/selection/scroll. Include only CHAT-60/61's disclosed history/proposal fields and no canvas-state input. Reject old-owner callbacks and out-of-scope panel bindings. Failed preflight leaves the current owner intact. M1 Generate draft stays isolated. | Planned |
 | Native canvas registration and one editor action use the real installed surface (CHAT-15–21, 33, 50). | Installed-SDK transport fixture: exercise declarations, list/listOpen/open/close/action.invoke, same-instance focus, permitted multiple instances, and one editor open/select round trip. Assert separate provider/type/instance/owner/request/domain identities, raw JSON results without a `{result}` wrapper, and zero `send`/`sendAndWait` calls for user actions or local edits after the response. A synthetic transport result alone is not native-runtime acceptance. | Planned |
 | Canvas callbacks cannot claim authority or overwrite stale work (CHAT-50). | Pass malformed/oversized inputs, unknown fields/actions, forged user/approval claims, foreign provider/session/project/edition/item IDs, deleted targets, stale saved versions, and changed local draft revisions. Recheck after deferred asynchronous work. Assert no navigation/write/success for rejected input, no Apply/Discard/Undo through SDK callbacks, no unsent content in model-visible results, and no changed dirty buffers. | Planned |
 | Cancellation and rebinding reject late canvas work (CHAT-50). | Hold creation, open, action, and result validation across Stop, timeout, failure, project switch, close, and owner replacement. Include failed abort/disconnect/cleanup. Release callbacks from the old registration epoch; assert no late candidate, state change, success, rebind, or resend. Local panels remain usable without an owner. | Planned |
@@ -3226,7 +3595,7 @@ initial helper failure and the completed verification results.
 | Metadata failures and interrupted saves never undo or falsely repeat a source commit (CHAT-39). | Fail YAML replacement, then fail metadata replacement after a successful YAML save. Confirm distinct outcomes and metadata-only retry. Test close while metadata is pending; verify Cancel keeps the app open and Reload recovers metadata without overwriting externally changed YAML. Restart between writes and with corrupt metadata; verify current YAML wins, historical controls stay inactive, and no SDK call or source write is replayed. | Partial: unit tests cover failed YAML replacement, metadata replacement recovery, interrupted requests, and stale project versions. The Electron smoke injects metadata failure after YAML commit, verifies a metadata-only retry does not resave source or send another request, and checks external YAML edit → metadata save failure → close Cancel → Reload recovery. The live M1b run verified saved chat/canvas metadata after Apply and Undo, then restored it after a full process restart and renderer reload without replaying a request or changing source. It also checked that metadata contained no consent, candidate, apply-approval, or undo IDs. A process restart between writes and corrupt-metadata recovery remain untested. |
 | Invalid A2UI 1.0 content cannot render or dispatch an action (CHAT-7–13, 42). | Feed an unknown component, invalid property, or executable-looking value through the pinned schema and app catalog. Assert an inert app-owned notice, no raw-payload logging, and no action; a valid Story remains reviewable. | Planned |
 | An A2UI action outside the bounded catalog cannot run (CHAT-42). | Test unknown function names, non-empty arguments, invalid bindings, stale surfaces, and replayed actions. Assert no dispatch and an inert notice. | Planned |
-| A future external action requires a current, action-bound approval. | Only after a capability-specific catalog and approval contract are approved, test resource creation, publish, delivery, or capture changes. The current bounded A2UI catalog exposes no external action. | Planned |
+| A future external action requires a current, action-bound approval. | Apart from CHAT-55's explicit project-creation flow, only after a capability-specific catalog and approval contract are approved, test resource creation, publish, delivery, or capture changes. The Story-candidate A2UI profile exposes no external action. | Planned |
 | A stale approval cannot authorize a changed action. | Only after an external action is approved for implementation, change its target or details after display and assert that it does not run. | Planned |
 | Each chat-driven story change is shown as a diff and can be undone in one step, restoring the previous story hash. | Test that applies and undoes a change set. | Planned |
 | A registered canvas action and local edit use the owning session contract. | With a fake SDK, round-trip typed values through `action.invoke`; update the app-owned canvas state locally and confirm that the edit does not start an LLM turn. Confirm the next explicit turn receives only its disclosed input. | Planned |
@@ -3238,28 +3607,43 @@ initial helper failure and the completed verification results.
 
 ## Rollout and compatibility
 
+**Story conversation revision — Proposed.** CHAT-59 through CHAT-62 change
+Story Chat's app-local metadata, disclosed request context, pending-proposal
+flow, and transcript updates. The version-2 migration preserves former
+turns without guessing edition ownership. Keep Welcome setup under CHAT-55,
+Pack conversations separate, and M1 **Generate draft** description-only.
+The history and proposal fields are explicit additions to the single-edition
+and CHAT-54 batch inputs; their empty first-turn shapes remain unchanged.
+Use the existing metadata store, strict request adapter, and fresh SDK owner
+per Send. These changes need no additional ADR or SDK session-resume design.
+The CHAT-59–62 Planned checks replace older Planned assertions that Story
+history never enters a request or that every pending proposal blocks Send.
+Historical M1b evidence below remains tied to its original behavior.
+
 **Copilot account quota — Proposed.** CHAT-56 adds an account-only indicator
-and transient app IPC/state; it changes no project schema, request payload,
-session-retention policy, model approval, or account-switch behavior. The
-credential-free reader is session-scoped, so without an existing eligible
-owner the honest first-slice state is unavailable. Do not create a session to
-make the meter appear ready. Ship no secondary session statistics until their
+and transient app IPC/state. A ready client without an eligible owner uses
+the bounded accounting-only session and exact-session cleanup above. The
+change adds no project schema, model turn, persistent session, approval, or
+account-switch behavior. Ship no secondary session statistics until their
 separate typed data path and owner-lifetime checks exist. Integrations owns
-the coordinated implementation handoff after the canonical document review;
-Experience and Quality supply the UI and fixture work. All acceptance remains
-Planned. The installed experimental API declarations do not establish this
-account's live quota, selector compatibility, billing mode, reset availability,
-aggregation delay, native runtime behavior, implementation, or release.
-Any live validation needs a separate authorized task. This bounded extension
+the implementation handoff; Experience and Quality supply the UI and
+fixture work. All acceptance remains Planned. Before enabling the accounting
+path, verify its integrated no-turn account read, selected quota read, and
+disconnect in an authorized isolated native runtime. This bounded extension
 uses the existing main/preload/renderer ownership and needs no new ADR.
 
 **Welcome project creation — Proposed.** CHAT-55 changes Welcome Chat routing
 and app-local UI metadata only. It does not change the project schema,
 physical-layout decision, existing-project opening behavior, model-selection
 persistence, or edition request/result contracts. Keep manual creation
-available without Copilot readiness. Require the targeted offline checks
-before enablement; native, packaged, and live-model checks remain separate
-evidence. The accepted existing
+available without Copilot readiness. Existing version-1 Welcome records with
+no saved A2UI form keep their existing Continue/Review path and creation
+attempts; no synthetic form or automatic model request is needed. A saved
+form is an optional addition to the Welcome record. The current strict
+version-1 reader cannot read a record containing that new field; its IPC
+update path preserves an unreadable record. Require the targeted offline
+checks before enablement; native, packaged, and live-model checks remain
+separate evidence. The accepted existing
 [source/metadata boundary in ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md)
 and the storage/recovery rules linked above remain in force. This revision
 does not claim implementation, native SDK bootstrap verification, milestone
@@ -3320,8 +3704,9 @@ Resolve these items before enabling their features:
    filtering and cold-resume/no-replay recovery remain validation
    prerequisites; declarations and the synthetic transport probe do not
    establish either. Private host/iframe behavior remains unknown. A shared
-   conversational session across Sends is outside F1 and would need a new
-   disclosure decision, not an assumed history-free SDK option.
+   SDK conversational owner across Sends is outside F1 and would need a new
+   disclosure decision, not an assumed history-free SDK option. Proposed
+   CHAT-60 instead supplies bounded app-selected history to fresh owners.
 3. **A2UI conformance — implementation owner:** Verify the vendored A2UI 1.0
    Release Candidate schemas, catalog, fixture revision, and recorded digests
    against CHAT-7. Resolve any mismatch before enabling the adapter. Do not

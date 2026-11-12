@@ -3,8 +3,8 @@
 **Status:** Accepted for the bounded M1b decision below, under the author's
 instruction to proceed with implementation. The wider triage, job
 monitoring, and future-canvas proposal remains Proposed. The bounded A2UI
-profile and CHAT-57 question amendment are Accepted, with implementation and
-validation Planned. The D1 detailed
+profile, CHAT-57 question amendment, and Welcome setup form amendment are
+Accepted, with implementation and validation Planned. The D1 detailed
 contract below is accepted for its bounded C1 scope; the wider user-directed
 chat revision remains Proposed. The chat specification retains the
 implemented baseline's evidence separately from planned revision checks.
@@ -106,6 +106,22 @@ apply or accept changes and does not add another Send approval. The
 [CHAT-57 contract](../../specs/chat-and-agent-ui.md#three-panel-workspace-and-canvases)
 defines stale bindings, response validation, and safe diagnostics.
 
+**Accepted Welcome setup amendment:** When the author asks Welcome Chat to
+create a project, the model returns an A2UI project setup form. The app
+validates the form before display and renders it in the existing Fluent-based
+A2UI surface. Extend the app-owned catalog and renderer with bounded
+`TextField` components for the project name and description, their local data
+bindings, and an app-bound submit action for this form only. The fields remain
+editable; missing values stay empty. The author explicitly submits the form
+and chooses a parent folder before the app creates project files. Main
+validates the values and current Welcome context and preserves the existing
+creation, ownership, and recovery guards. Model output, A2UI messages, and
+data bindings grant no project, filesystem, or SDK tool authority. Submitting
+the form sends no model request. The
+[CHAT-55 contract](../../specs/chat-and-agent-ui.md#welcome-setup-contract--proposed)
+defines the details. This accepts the form approach only; implementation and
+validation remain Planned.
+
 The author now requests one-step Send, Enter to send, Ctrl+Enter for a
 newline, editor-local structured diffs, a Copilot-style composer, local voice
 input, and Fluent UI 2 throughout the app. This amendment proposes replacing
@@ -129,15 +145,17 @@ upstream message schema. Do not fetch schemas or catalogs at runtime.
 
 The app accepts `createSurface`, `updateComponents`, `updateDataModel`, and
 `deleteSurface` messages for one bounded surface. It rejects other A2UI
-message types, data bindings, executable code, and remote actions. The app maps
-only Text, Row, Column, and Button components to Fluent UI 2. Main binds each
-surface to the current request, candidate, project, and saved revision. It
-authorizes only the user-activated `reviewStory` and `openCurrentEditor`
-navigation actions from their live Button bindings. A2UI cannot authorize
-Apply, Undo, sending, recording, or external effects. Model-generated
-declarative messages are data, never code. Native cards alone do not satisfy
-this amendment. The concrete message lifecycle, catalog, actions, and failure
-rules are in
+message types, executable code, and remote actions. The initial Story-candidate
+profile rejects data bindings and maps only Text, Row, Column, and Button
+components to Fluent UI 2. Main binds each candidate surface to the current
+request, candidate, project, and saved revision. It authorizes only the
+user-activated `reviewStory` and `openCurrentEditor` navigation actions from
+their live Button bindings. The CHAT-57 answer and Welcome setup actions above
+are separate, scoped author actions. A2UI messages alone cannot authorize
+Apply, Undo, sending, recording, filesystem writes, or external effects.
+Model-generated declarative messages are data, never code. Native cards alone
+do not satisfy this amendment. The concrete message lifecycle, catalog,
+actions, and failure rules are in
 [CHAT-40 through CHAT-46 and Contracts and boundaries](../../specs/chat-and-agent-ui.md#proposed-chat-revision).
 
 For app-wide Fluent UI 2, propose migrating the existing vanilla TypeScript
@@ -510,6 +528,9 @@ reports. Details are in the
 - The proposed bounded profile is pinned to A2UI 1.0 Release Candidate
   schemas. The app owns the catalog and renderer; conformance checks do not
   change the upstream release status.
+- The Welcome form extends the bounded catalog, renderer, and validation while
+  reusing the trusted project creation path. It gives the model no filesystem
+  access.
 - The app owns the bounded renderer and Fluent migration. Exposing the agent
   through MCP or A2A remains a later open question.
 - The three-panel shell, Changes canvas, activity visibility, dynamic

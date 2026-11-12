@@ -282,23 +282,29 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   retryCopilotCheck(): Promise<CopilotStatus>;
   getCopilotUsage(refresh: boolean): Promise<CopilotUsageSnapshot>;
   generateDraft(modelId: string): Promise<Story>;
-  generateDescriptionDraft(editionId: string, modelId: string, expectedVersion: string): Promise<ChatSendResult>;
-  loadChatState(): Promise<{ state: ChatUiState; notice: string }>;
+  generateDescriptionDraft(editionId: string, modelId: string, expectedVersion: string, sessionId: string, userMessageId: string): Promise<ChatSendResult & { sessionId: string; assistantMessageId: string }>;
+  loadChatState(): Promise<{ state: ChatUiState; notice: string; needsRetry: boolean }>;
+  ensureChatSession(editionIds: string[]): Promise<string>;
+  startNewChat(editionIds: string[]): Promise<ChatUiState>;
   saveChatState(state: ChatUiState): Promise<ChatUiState>;
   sendChatRequest(
     message: string,
     editionId: string,
     modelId: string,
-    reasoningEffort?: string
-  ): Promise<ChatSendResult>;
+    reasoningEffort?: string,
+    sessionId?: string,
+    userMessageId?: string
+  ): Promise<ChatSendResult & { sessionId: string; assistantMessageId: string }>;
   sendChatBatchRequest(
     message: string,
     editionIds: string[],
     modelId: string,
     expectedProjectVersion: string,
     reasoningEffort?: string,
-    references?: ChatReferenceContext[]
-  ): Promise<ChatBatchSendResult>;
+    references?: ChatReferenceContext[],
+    sessionId?: string,
+    userMessageId?: string
+  ): Promise<ChatBatchSendResult & { sessionId: string; assistantMessageId: string }>;
   cancelChatRequest(): Promise<void>;
   refreshChatCandidate(candidateId: string): Promise<ChatCandidate>;
   refreshChatBatchCandidate(candidateId: string): Promise<ChatBatchCandidate>;

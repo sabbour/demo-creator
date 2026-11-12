@@ -267,6 +267,8 @@ export interface PrepareReviewedPageRequestV3 {
 export interface FrozenPageRequestV3 {
   requestId: string;
   requestSha256: string;
+  sessionId: string;
+  userMessageId: string;
   projectId: string;
   projectVersion: string;
   ownerRequestId: string;

@@ -38,8 +38,8 @@ test("real preload maps Copilot IPC errors and forwards the description-only dra
       };
     }
   });
-  assert.equal(await api.generateDescriptionDraft("edition-1", "gpt-6.1-sol", "version"), response);
-  assert.deepEqual(calls.pop(), ["copilot:generate-description-draft", "edition-1", "gpt-6.1-sol", "version"]);
+  assert.equal(await api.generateDescriptionDraft("edition-1", "gpt-6.1-sol", "version", "session", "user"), response);
+  assert.deepEqual(calls.pop(), ["copilot:generate-description-draft", "edition-1", "gpt-6.1-sol", "version", "session", "user"]);
   const received: ChatStreamEvent[] = [];
   const unsubscribe = api.onChatStream((event) => received.push(event));
   const streamEvent: ChatStreamEvent = { type: "delta", requestId: "request", projectId: "project",
@@ -66,7 +66,7 @@ test("real preload maps Copilot IPC errors and forwards the description-only dra
   assert.deepEqual(calls.pop(), ["resource:enrich", "batch", "gpt-6.1-sol", "a".repeat(64), true]);
   const operations = [
     () => api.generateDraft("auto"),
-    () => api.generateDescriptionDraft("edition-1", "auto", "version"),
+    () => api.generateDescriptionDraft("edition-1", "auto", "version", "session", "user"),
     () => api.sendChatRequest("message", "edition-1", "auto"),
     () => api.sendChatBatchRequest("message", ["edition-1"], "auto", "version"),
     () => api.enrichResources("batch", "auto", "version")

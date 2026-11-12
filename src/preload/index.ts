@@ -254,13 +254,15 @@ const api: DesktopApi = {
   retryCopilotCheck: () => invokeCopilot("copilot:check-retry"),
   getCopilotUsage: (refresh) => invokeCopilot("copilot:usage", refresh),
   generateDraft: (modelId) => invokeCopilot("copilot:generate", modelId),
-  generateDescriptionDraft: (editionId, modelId, expectedVersion) =>
-    invokeCopilot("copilot:generate-description-draft", editionId, modelId, expectedVersion),
+  generateDescriptionDraft: (editionId, modelId, expectedVersion, sessionId, userMessageId) =>
+    invokeCopilot("copilot:generate-description-draft", editionId, modelId, expectedVersion, sessionId, userMessageId),
   loadChatState: () => ipcRenderer.invoke("chat-state:load"),
+  ensureChatSession: (editionIds) => ipcRenderer.invoke("chat-state:session", editionIds),
+  startNewChat: (editionIds) => ipcRenderer.invoke("chat-state:new", editionIds),
   saveChatState: (state) => ipcRenderer.invoke("chat-state:save", state),
-  sendChatRequest: (message, editionId, modelId, reasoningEffort) =>
-    invokeCopilot("chat:send-message", message, editionId, modelId, reasoningEffort),
-  sendChatBatchRequest: (message, editionIds, modelId, expectedProjectVersion, reasoningEffort, references) =>
+  sendChatRequest: (message, editionId, modelId, reasoningEffort, sessionId, userMessageId) =>
+    invokeCopilot("chat:send-message", message, editionId, modelId, reasoningEffort, sessionId, userMessageId),
+  sendChatBatchRequest: (message, editionIds, modelId, expectedProjectVersion, reasoningEffort, references, sessionId, userMessageId) =>
     invokeCopilot(
       chatBatchIpcChannels.send,
       message,
@@ -268,7 +270,9 @@ const api: DesktopApi = {
       modelId,
       expectedProjectVersion,
       reasoningEffort,
-      references
+      references,
+      sessionId,
+      userMessageId
     ),
   cancelChatRequest: () => ipcRenderer.invoke("chat:cancel-current"),
   refreshChatCandidate: (candidateId) => ipcRenderer.invoke("chat:candidate-refresh", candidateId),

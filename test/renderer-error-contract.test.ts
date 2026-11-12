@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
+import { defaultChatUiState, validateChatUiState, type ChatHistoryEntry } from "../src/shared/chat.js";
 
 type TestContext = Record<string, unknown>;
 type TestFunction = (...args: unknown[]) => unknown;
@@ -22,6 +23,9 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 }
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
+  if (["sendChatRequest", "sendM1dReviewedPage"].includes(name)) {
+    loadFunction(source, "updateChatProposalAfterSend", context);
+  }
   const declaration = findFunction(source, name);
   const javascript = ts.transpileModule(declaration.getText(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
@@ -47,6 +51,7 @@ function makeDraftContext(
       project: { id: "project-1", editions: [edition] },
       view: { kind: "edition", id: edition.id },
       copilotReady: true,
+      metadataNeedsRetry: false,
       selectedModelId: "model-1",
       isWorkspaceBusy: () => false,
       findEdition: () => edition,
@@ -69,9 +74,21 @@ function makeDraftContext(
       persistChatState: async () => true,
       beginChatStream: () => () => {},
       markChatStreamIncomplete: () => {},
-      window: { demoCreator: { generateDescriptionDraft } },
+      window: { demoCreator: {
+        generateDescriptionDraft,
+        ensureChatSession: async () => "00000000-0000-4000-8000-000000000101"
+      } },
       version: "version-1",
-      chatState: { messages },
+      chatState: { messages, sessions: [] },
+      chatProposalHistory: new Map(),
+      bindChatStreamNode: () => {},
+      updateChatOutcome: (id: string, outcome: ChatHistoryEntry["outcome"]) => {
+        const message = messages.find((entry) => entry.id === id);
+        if (message) message.outcome = outcome;
+      },
+      chatRequestStatus: { textContent: "" },
+      chatHistory: { setAttribute() {} },
+      chatTranscriptQuiet: false,
       chatCandidate: null,
       chatRequestDetails: null,
       chatBatchRequestDetails: null,
@@ -96,12 +113,12 @@ function makeChatRequestContext(
   } = {}
 ): {
   context: TestContext;
-  messages: Array<{ id: string; role: string; text: string; outcome: string }>;
+  messages: ChatHistoryEntry[];
   notices: Array<[string, boolean]>;
   input: { value: string };
   mentions: unknown[];
 } {
-  const messages: Array<{ id: string; role: string; text: string; outcome: string }> = [];
+  const messages: ChatHistoryEntry[] = [];
   const notices: Array<[string, boolean]> = [];
   const input = { value: "Keep this message." };
   const mentions: unknown[] = [];
@@ -109,6 +126,7 @@ function makeChatRequestContext(
   const project = { id: "project-1", editions: [{ id: "edition-1", name: "Launch", story: { cues: [] } }] };
   const demoCreator: Record<string, unknown> = {
     sendChatRequest,
+    ensureChatSession: async () => "00000000-0000-4000-8000-000000000101",
     cancelChatRequest: async () => {}
   };
   if (options.sendChatBatchRequest) {
@@ -117,7 +135,16 @@ function makeChatRequestContext(
   const context: TestContext = {
     Error,
     project,
-    chatState: { messages },
+    chatState: { ...defaultChatUiState("project-1", "a".repeat(64), "canvas"), messages },
+    metadataNeedsRetry: false,
+    chatProposalHistory: new Map(),
+    chatRenderedMessageNodes: new Map(),
+    chatRequestStatus: { textContent: "" },
+    chatHistory: { setAttribute() {} },
+    chatTranscriptQuiet: false,
+    bindChatStreamNode: () => {},
+    getActiveChatStream: () => context.chatStream,
+    newId: () => `message-${++messageNumber}`,
     chatMessageInput: input,
     chatModeSelect: { value: "interactive" },
     chatRequestActive: false,
@@ -157,12 +184,12 @@ function makeChatRequestContext(
     renderChatHistory: () => {},
     markComposerDraftChange: () => {},
     setNotice: (text: string, isError = false) => notices.push([text, isError]),
-    appendChatMessage: (role: string, text: string, outcome: string) => {
-      const id = `${role}-${++messageNumber}`;
-      messages.push({ id, role, text, outcome });
+    appendChatMessage: (role: ChatHistoryEntry["role"], text: string, outcome: ChatHistoryEntry["outcome"], cardKind?: ChatHistoryEntry["cardKind"], _persist?: boolean, messageId?: string, binding?: Partial<ChatHistoryEntry>) => {
+      const id = messageId ?? `${role}-${++messageNumber}`;
+      messages.push({ id, role, text, outcome, createdAt: new Date().toISOString(), ...(cardKind ? { cardKind } : {}), ...binding });
       return id;
     },
-    updateChatOutcome: (id: string, outcome: string) => {
+    updateChatOutcome: (id: string, outcome: ChatHistoryEntry["outcome"]) => {
       const message = messages.find((entry) => entry.id === id);
       if (message) message.outcome = outcome;
     },
@@ -187,6 +214,7 @@ function makeChatRequestContext(
 function connectChatStream(context: TestContext, source: string): (requestId: string) => void {
   const listeners: Array<(event: Record<string, unknown>) => void> = [];
   const window = context.window as { demoCreator: Record<string, unknown> };
+  context.document = { createElement: () => ({ className: "", dataset: {}, setAttribute() {} }) };
   window.demoCreator.onChatStream = (listener: (event: Record<string, unknown>) => void) => {
     listeners.push(listener);
     return () => {};
@@ -204,6 +232,97 @@ function connectChatStream(context: TestContext, source: string): (requestId: st
       requestId
     });
   };
+}
+
+function makeReviewedPageContext(sendWithReviewedPage: () => Promise<unknown>) {
+  const fixture = makeChatRequestContext(async () => { throw new Error("Use the reviewed-page path."); });
+  Object.assign(fixture.context, {
+    m1dPageReview: { maySend: true, requestId: "review", reviewId: "review", reviewRevision: "revision", payloadSha256: "digest" },
+    m1dPageEvidence: { requestId: "review" },
+    m1dPageReviewDirty: false, m1dReferenceId: "", m1dBrowserNotice: "",
+    m1dFrozenPageRequest: {
+      message: fixture.input.value, modelId: "model-1", reasoningEffort: "balanced",
+      targetEditionIds: ["edition-1"], selectedReferenceIds: [], projectVersion: "version-1",
+      sessionId: "00000000-0000-4000-8000-000000000101", userMessageId: "page-user"
+    },
+    runM1dBrowserOperation: async (action: () => Promise<void>) => action(),
+    clearM1dPageData: () => {}
+  });
+  (fixture.context.window as { demoCreator: Record<string, unknown> }).demoCreator.referenceBrowser = { sendWithReviewedPage };
+  return fixture;
+}
+
+for (const path of ["single", "batch", "reviewed"] as const) {
+  test(`CHAT-60 ${path} preflight failures persist a valid retryable turn without an empty request ID`, async () => {
+    const source = await readRendererSource();
+    const fail = async () => { throw new Error("Save the current source before sending."); };
+    const fixture = path === "reviewed" ? makeReviewedPageContext(fail)
+      : makeChatRequestContext(fail, path === "batch" ? {
+          selection: { editionIds: ["edition-1"], referenceContexts: [{}], error: null },
+          sendChatBatchRequest: fail
+        } : {});
+    let saves = 0;
+    fixture.context.persistChatState = async () => {
+      validateChatUiState(fixture.context.chatState);
+      saves++;
+      return true;
+    };
+    const send = loadFunction(source, path === "reviewed" ? "sendM1dReviewedPage" : "sendChatRequest", fixture.context);
+    if (path === "reviewed") await assert.rejects(async () => send(), /Save the current source/);
+    else await send();
+    assert.equal(saves, 2);
+    const failure = fixture.messages.find((entry) => entry.role === "assistant")!;
+    assert.equal(failure.text, "Save the current source before sending.");
+    assert.equal(failure.deliveryOutcome, "failed");
+    assert.equal(Object.hasOwn(failure, "requestId"), false);
+    assert.equal(typeof (fixture.context.chatFailure as { retry: unknown }).retry, "function");
+    assert.equal(fixture.context.metadataNeedsRetry, false);
+    assert.equal(fixture.context.chatBusy, false);
+    assert.equal(fixture.input.value, "Keep this message.");
+  });
+
+  test(`CHAT-60 ${path} retains a completed proposal and blocks Send until metadata retry`, async () => {
+    const source = await readRendererSource();
+    const requestId = "00000000-0000-4000-8000-000000000102";
+    const candidate = {
+      candidateId: "replacement", requestId, projectId: "project-1", projectVersion: "version-1",
+      message: "Completed replacement.", story: { cues: [] }, diff: [{}], editionId: "edition-1"
+    };
+    const returnedCandidate = path === "single" ? candidate : {
+      candidateId: candidate.candidateId, requestId, projectId: "project-1", projectVersion: "version-1",
+      message: candidate.message, editions: [{ editionId: "edition-1", editionName: "Launch", diff: [{}] }]
+    };
+    let sends = 0;
+    const sendResult = async () => {
+      sends++;
+      return {
+        candidate: returnedCandidate, details: { requestId },
+        sessionId: "00000000-0000-4000-8000-000000000101", assistantMessageId: "completed-reply",
+        metadataError: "Response complete. Retry saving chat metadata."
+      };
+    };
+    const fixture = path === "reviewed" ? makeReviewedPageContext(sendResult)
+      : makeChatRequestContext(sendResult, path === "batch" ? {
+          selection: { editionIds: ["edition-1"], referenceContexts: [{}], error: null },
+          sendChatBatchRequest: sendResult
+        } : {});
+    const { context } = fixture;
+    context.retryChatStateButton = { classList: { remove() {} } };
+    context.setChatStateMessage = () => {};
+    loadFunction(source, "retainChatMetadataError", context);
+    const send = loadFunction(source, path === "reviewed" ? "sendM1dReviewedPage" : "sendChatRequest", context);
+    await send();
+    assert.equal(context.chatCandidate ?? context.chatBatchCandidate, returnedCandidate);
+    assert.equal(fixture.messages.find((entry) => entry.id === "completed-reply")?.deliveryOutcome, "sent");
+    assert.equal(fixture.messages.some((entry) => entry.outcome === "failed"), false);
+    assert.equal(context.metadataNeedsRetry, true);
+    fixture.input.value = "Another message.";
+    if (path === "reviewed") {
+      (context.m1dFrozenPageRequest as { message: string }).message = fixture.input.value;
+      await assert.rejects(async () => send(), /Finish the current chat operation/);
+    } else await send();
+    assert.equal(sends, 1);
+  });
 }
 
 test("draft failures reach workspace status only for the current generation", async () => {
@@ -312,7 +431,7 @@ test("chat send failures reach workspace status with the failed card text", asyn
 
   assert.deepEqual(failed.notices.filter(([, isError]) => isError), [[errorText, true]]);
   const failedCard = failed.messages.find((message) =>
-    message.id.startsWith("assistant-") && message.outcome === "failed"
+    message.role === "assistant" && message.outcome === "failed"
   );
   assert.ok(failedCard, "Expected a failed assistant card.");
   assert.equal(failedCard.text, errorText);
@@ -351,7 +470,7 @@ test("chat send failures reach workspace status with the failed card text", asyn
   failed.context.isWorkspaceBusy = () => false;
   failed.context.run = () => {};
   failed.context.window = { demoCreator: { openExternalLink: () => {} } };
-  loadFunction(source, "renderChatHistory", failed.context)();
+  loadFunction(source, "renderChatHistoryEntry", failed.context)(failedCard, makeNode());
   assert.deepEqual(renderedFailure, { text: errorText, requestId: "stream-request-1" });
 });
 
@@ -478,7 +597,7 @@ test("no-change single and batch replies keep the exact response and clear the s
     start: 5,
     end: 11
   });
-  const previousMessage = { id: "earlier", role: "assistant", text: "Earlier reply.", outcome: "sent" };
+  const previousMessage: ChatHistoryEntry = { id: "earlier", role: "assistant", text: "Earlier reply.", outcome: "sent", createdAt: new Date().toISOString() };
   batch.messages.push(previousMessage);
   const originalProject = structuredClone(batch.context.project);
   const sendBatch = loadFunction(source, "sendChatRequest", batch.context);
@@ -490,13 +609,15 @@ test("no-change single and batch replies keep the exact response and clear the s
     (batch.context.chatBatchCandidate as { editions: Array<{ diff: unknown[] }> }).editions[0]?.diff,
     []
   );
-  assert.deepEqual(batchCalls, [[
+  assert.deepEqual(  JSON.parse(JSON.stringify(batchCalls)), [[
     "Keep @Notes unchanged.",
     ["edition-1"],
     "model-1",
     "version-1",
     "balanced",
-    batchSelection.referenceContexts
+    batchSelection.referenceContexts,
+    "00000000-0000-4000-8000-000000000101",
+    "user-1"
   ]]);
   assert.equal(batch.input.value, "");
   assert.equal(batch.context.composerValueBeforeInput, "");
@@ -536,6 +657,7 @@ test("no-change single and batch replies keep the exact response and clear the s
   batch.context.openBatchEditionReview = () => {};
   batch.context.discardChatBatchCandidate = () => {};
   batch.context.applyChatBatchProposal = () => {};
+  batch.context.proposalMatchesChatScope = () => true;
   loadFunction(source, "renderChatLiveCard", batch.context)();
   assert.equal(renderedButtons.find((button) => button.text === "Apply changes")?.disabled, true);
   assert.equal(renderedButtons.some((button) => button.text === "Discard batch"), true);
@@ -562,7 +684,7 @@ test("no-change single and batch replies keep the exact response and clear the s
   assert.equal(single.notices.at(-1)?.[0], "No story changes. Discard the proposal to continue.");
 });
 
-test("single and batch proposals auto-apply after chat request state clears", async () => {
+test("single and batch proposals wait for acceptance and permit a follow-up", async () => {
   const source = await readRendererSource();
   const calls: string[] = [];
   const single = makeChatRequestContext(async () => ({
@@ -612,7 +734,15 @@ test("single and batch proposals auto-apply after chat request state clears", as
   loadFunction(source, "applyReturnedChatProposal", batch.context);
   await (loadFunction(source, "sendChatRequest", batch.context)() as Promise<void>);
 
-  assert.deepEqual(calls, ["single", "batch"]);
+  assert.deepEqual(calls, []);
+  assert.equal(single.context.chatBusy, false);
+  assert.equal(batch.context.chatBusy, false);
+  single.context.proposalMatchesChatScope = () => true;
+  single.context.isPendingChatProposalStale = () => false;
+  single.input.value = "Refine the proposal.";
+  await (loadFunction(source, "sendChatRequest", single.context)() as Promise<void>);
+  assert.equal(single.messages.filter((entry) => entry.role === "user").length, 2);
+  assert.deepEqual(calls, []);
 });
 
 test("description drafts auto-apply after generation state clears", async () => {
@@ -641,7 +771,7 @@ test("description drafts auto-apply after generation state clears", async () => 
   assert.equal(applyCalls, 1);
 });
 
-test("reviewed-page batch candidates auto-apply after send state clears", async () => {
+test("reviewed-page batch candidates wait for explicit acceptance", async () => {
   const source = await readRendererSource();
   let applyCalls = 0;
   const context: TestContext = {
@@ -662,7 +792,9 @@ test("reviewed-page batch candidates auto-apply after send state clears", async 
       reasoningEffort: undefined,
       targetEditionIds: ["edition-1"],
       selectedReferenceIds: [],
-      projectVersion: "version-1"
+      projectVersion: "version-1",
+      sessionId: "00000000-0000-4000-8000-000000000101",
+      userMessageId: "page-user"
     },
     m1dBrowserNotice: "",
     chatMessageInput: { value: "Use the reviewed page." },
@@ -676,6 +808,14 @@ test("reviewed-page batch candidates auto-apply after send state clears", async 
     chatStream: null,
     activeChatMessageId: "",
     chatBatchCandidate: null,
+    chatCandidate: null,
+    metadataNeedsRetry: false,
+    chatState: { sessions: [], messages: [] },
+    chatProposalHistory: new Map(),
+    chatHistory: { setAttribute() {} },
+    chatRequestStatus: { textContent: "" },
+    bindChatStreamNode: () => {},
+    setNotice: () => {},
     chatBatchAppliedChange: null,
     chatBatchUndoId: null,
     chatBatchRequestDetails: null,
@@ -703,6 +843,8 @@ test("reviewed-page batch candidates auto-apply after send state clears", async 
       demoCreator: {
         referenceBrowser: {
           sendWithReviewedPage: async () => ({
+            sessionId: "00000000-0000-4000-8000-000000000101",
+            assistantMessageId: "page-assistant",
             candidate: {
               candidateId: "reviewed-page-candidate",
               projectId: "project-1",
@@ -719,7 +861,7 @@ test("reviewed-page batch candidates auto-apply after send state clears", async 
   loadFunction(source, "applyReturnedChatProposal", context);
   await (loadFunction(source, "sendM1dReviewedPage", context)() as Promise<void>);
 
-  assert.equal(applyCalls, 1);
+  assert.equal(applyCalls, 0);
 });
 
 test("pre-dispatch save failure keeps the draft and mention tags", async () => {
@@ -765,7 +907,7 @@ test("stopping a dispatched request keeps its draft, mentions, and stream reques
   await started;
   await loadFunction(source, "stopChatRequest", stopped.context)();
 
-  assert.equal((stopped.context.chatStream as { requestId: string }).requestId, "stopped-request-1");
+  assert.equal(stopped.context.chatStream, null);
   assert.equal(stopped.input.value, "Keep @Notes after stop.");
   assert.equal(stopped.context.composerValueBeforeInput, "Keep @Notes after stop.");
   assert.deepEqual(stopped.mentions, [mention]);

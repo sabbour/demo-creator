@@ -1,6 +1,42 @@
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
 import { chatBatchIpcChannels } from "../shared/ipc.js";
 import type { ChatService } from "./chat-service.js";
+import type { ChatBatchSendResult } from "../shared/chat.js";
+import type { ChatMetadataStore } from "./chat-metadata-store.js";
+import type { OpenProjectContext } from "./project-store.js";
+
+export async function sendAndRecordChatTurn<T extends {
+  candidate: { message: string; requestId: string };
+}>(
+  send: () => Promise<T>,
+  metadata: ChatMetadataStore,
+  context: OpenProjectContext,
+  binding: { sessionId: string; userMessageId: string; message: string; editionIds: string[] }
+): Promise<T & { sessionId: string; assistantMessageId: string; metadataError?: string }> {
+  let result: T;
+  try {
+    result = await send();
+  } catch (error) {
+    try {
+      await metadata.markFailedTurn(
+        context, binding.userMessageId, binding.sessionId, binding.message, binding.editionIds
+      );
+    } catch (metadataError) {
+      throw new Error(`${error instanceof Error ? error.message : String(error)} Chat failure metadata was not saved: ${metadataError instanceof Error ? metadataError.message : String(metadataError)}`);
+    }
+    throw error;
+  }
+  const recorded = await metadata.recordCompletedTurn(
+    context, binding.sessionId, binding.editionIds, binding.userMessageId,
+    binding.message, result.candidate.message, result.candidate.requestId
+  );
+  return {
+    ...result,
+    sessionId: binding.sessionId,
+    assistantMessageId: recorded.assistantMessageId,
+    ...(recorded.metadataError ? { metadataError: recorded.metadataError } : {})
+  };
+}
 
 type BatchChatService = Pick<
   ChatService,
@@ -16,7 +52,17 @@ export function registerChatBatchIpcHandlers(
   chat: BatchChatService,
   requireTrustedAppWindow: (event: IpcMainInvokeEvent) => unknown,
   beforeApply: () => Promise<void>,
-  beforeUndo: () => Promise<void> = beforeApply
+  beforeUndo: () => Promise<void> = beforeApply,
+  sendWithSession?: (
+    message: unknown,
+    editionIds: unknown,
+    modelId: unknown,
+    expectedProjectVersion: unknown,
+    reasoningEffort: unknown,
+    references: unknown,
+    sessionId: unknown,
+    userMessageId: unknown
+  ) => Promise<ChatBatchSendResult & { sessionId: string; assistantMessageId: string }>
 ): void {
   ipcMain.handle(
     chatBatchIpcChannels.send,
@@ -27,9 +73,23 @@ export function registerChatBatchIpcHandlers(
       modelId: unknown,
       expectedProjectVersion: unknown,
       reasoningEffort: unknown,
-      references: unknown
+      references: unknown,
+      sessionId: unknown,
+      userMessageId: unknown
     ) => {
       requireTrustedAppWindow(event);
+      if (sendWithSession) {
+        return sendWithSession(
+          message,
+          editionIds,
+          modelId,
+          expectedProjectVersion,
+          reasoningEffort,
+          references,
+          sessionId,
+          userMessageId
+        );
+      }
       return chat.sendBatchMessage(
         message,
         editionIds,

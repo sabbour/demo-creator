@@ -8,12 +8,14 @@ import {
   type ChatBatchRequestPreview,
   type ChatBatchSendResult,
   type ChatCandidate,
+  type ChatConversationTurn,
   type ChatRequestPreview,
   type ChatReferenceContext,
   type ReviewedPageChatContextV3,
   type ChatSendResult,
   type ChatUndoResult,
   validateChatBatchPrompt,
+  validateChatSinglePrompt,
   validateReviewedPagePreparationPrompt,
   validateChatBatchResult
 } from "../shared/chat.js";
@@ -45,6 +47,7 @@ interface PreparedRequest extends ChatRequestPreview {
   sourceStory: Story;
   sourceFilePath: string;
   descriptionOnly?: true;
+  refinement?: { candidate?: CandidateRecord; batchCandidate?: BatchCandidateRecord };
 }
 
 interface PreparedBatchRequest extends ChatBatchRequestPreview {
@@ -62,6 +65,9 @@ interface PreparedBatchRequest extends ChatBatchRequestPreview {
     beforeDispatch(): void;
   };
   reviewedPagePrompt?: ReviewedPageChatContextV3;
+  history?: ChatConversationTurn[];
+  proposal?: { editions: Array<{ editionId: string; story: Story }> };
+  refinement?: { candidate?: CandidateRecord; batchCandidate?: BatchCandidateRecord };
 }
 
 interface CandidateRecord extends ChatCandidate {
@@ -140,6 +146,7 @@ export class ChatService {
   private batchUndo: BatchUndoRecord | undefined;
   private busy = false;
   private sendPreparing = false;
+  private sessionResetPending = false;
   private activeRequestId: string | undefined;
   private abandonedRequestId: string | undefined;
   private activeSendGeneration: number | undefined;
@@ -166,20 +173,34 @@ export class ChatService {
   ) {}
 
   get isBusy(): boolean {
-    return this.busy || this.sendPreparing;
+    return this.busy || this.sendPreparing || this.sessionResetPending;
+  }
+
+  beginSessionReset(): void {
+    if (this.busy || this.sendPreparing || this.sessionResetPending) {
+      throw new Error("Wait for the current chat operation to finish.");
+    }
+    this.sessionResetPending = true;
+  }
+
+  async retireOwnerForSessionReset(): Promise<void> {
+    if (!this.sessionResetPending) throw new Error("A chat reset is not active.");
+    await this.copilot.retireCanvasOwner();
+  }
+
+  endSessionReset(): void {
+    this.sessionResetPending = false;
   }
 
   async prepareRequest(
     message: unknown,
     editionId: unknown,
     modelId: unknown,
-    reasoningEffort?: unknown
+    reasoningEffort?: unknown,
+    history?: ChatConversationTurn[]
   ): Promise<ChatRequestPreview> {
-    if (this.busy || this.resourceBusy() || this.reviewedPagePreparationPending) {
+    if (this.busy || this.sessionResetPending || this.resourceBusy() || this.reviewedPagePreparationPending) {
       throw new Error("Wait for the current chat request to finish.");
-    }
-    if (this.candidate || this.batchCandidate) {
-      throw new Error("Discard the current change proposal before starting another request.");
     }
     if (typeof message !== "string" || message.trim().length === 0 || message.length > 12000) {
       throw new Error("Enter a chat message of 1 to 12,000 characters.");
@@ -203,7 +224,20 @@ export class ChatService {
       throw new Error("The selected edition no longer exists. Reload the project.");
     }
     const sourceStory = validateStory(edition.story);
-    const prompt = JSON.stringify({ message, story: sourceStory });
+    const scope = [editionId];
+    if (this.candidate && this.candidate.editionId !== editionId ||
+        this.batchCandidate && !sameEditionScope(
+          this.batchCandidate.editions.map(({ editionId: id }) => id), scope)) {
+      throw new Error("The current proposal belongs to another target scope. Return to its target or discard it before sending.");
+    }
+    const promptPayload = validateChatSinglePrompt({
+      message,
+      story: sourceStory,
+      ...(history?.length ? { history } : {}),
+      ...(this.candidate ? { proposal: { story: this.candidate.story } } :
+        this.batchCandidate ? { proposal: { story: this.batchCandidate.editions[0]!.story } } : {})
+    });
+    const prompt = JSON.stringify(promptPayload);
     const contextWindowTokens = this.copilot.getModelChoice(modelId)?.maxContextWindowTokens;
     const prepared: PreparedRequest = {
       requestId: randomUUID(),
@@ -219,11 +253,34 @@ export class ChatService {
       ...(typeof reasoningEffort === "string" ? { reasoningEffort } : {}),
       ...(typeof contextWindowTokens === "number" ? { contextWindowTokens } : {}),
       sourceStory,
-      sourceFilePath: context.filePath
+      sourceFilePath: context.filePath,
+      ...(this.candidate || this.batchCandidate ? {
+        refinement: {
+          ...(this.candidate ? { candidate: this.candidate } : {}),
+          ...(this.batchCandidate ? { batchCandidate: this.batchCandidate } : {})
+        }
+      } : {})
     };
     this.preparedBatch = undefined;
     this.prepared = prepared;
     return withoutSourceStory(prepared);
+  }
+
+  async clearProposalForTargets(editionIds: string[]): Promise<void> {
+    if (this.busy || this.sendPreparing || !this.sessionResetPending) {
+      throw new Error("Wait for the current chat request to finish.");
+    }
+    const scope = [...editionIds].sort();
+    const matchesCandidate = this.candidate &&
+      sameEditionScope([this.candidate.editionId], scope);
+    const matchesBatch = this.batchCandidate &&
+      sameEditionScope(this.batchCandidate.editions.map(({ editionId }) => editionId), scope);
+    if (matchesCandidate || matchesBatch) {
+      this.candidate = undefined;
+      this.batchCandidate = undefined;
+      this.prepared = undefined;
+      this.preparedBatch = undefined;
+    }
   }
 
   async prepareBatchRequest(
@@ -233,14 +290,12 @@ export class ChatService {
     expectedProjectVersion: unknown,
     reasoningEffort?: unknown,
     references?: unknown,
-    reviewedPagePending = false
+    reviewedPagePending = false,
+    history?: ChatConversationTurn[]
   ): Promise<ChatBatchRequestPreview> {
-    if (this.busy || this.resourceBusy() ||
+    if (this.busy || this.sessionResetPending || this.resourceBusy() ||
         (this.reviewedPagePreparationPending && !reviewedPagePending)) {
       throw new Error("Wait for the current chat request to finish.");
-    }
-    if (this.candidate || this.batchCandidate) {
-      throw new Error("Discard the current change proposal before starting another request.");
     }
     if (typeof message !== "string" || message.trim().length === 0 || message.length > 12000) {
       throw new Error("Enter a chat message of 1 to 12,000 characters.");
@@ -279,10 +334,23 @@ export class ChatService {
         story: validateStory(edition.story)
       };
     });
+    const scope = [...(editionIds as string[])].sort();
+    if (this.candidate && !sameEditionScope([this.candidate.editionId], scope) ||
+        this.batchCandidate && !sameEditionScope(
+          this.batchCandidate.editions.map(({ editionId }) => editionId), scope)) {
+      throw new Error("The current proposal belongs to another target scope. Return to its targets or discard it before sending.");
+    }
+    const proposal = this.candidate
+      ? { editions: [{ editionId: this.candidate.editionId, story: this.candidate.story }] }
+      : this.batchCandidate
+        ? { editions: this.batchCandidate.editions.map(({ editionId, story }) => ({ editionId, story })) }
+        : undefined;
     const promptInput = {
       message,
       editions: targets.map(({ editionId, story }) => ({ editionId, story })),
-      ...(references === undefined ? {} : { references })
+      ...(references === undefined ? {} : { references }),
+      ...(history?.length ? { history } : {}),
+      ...(proposal ? { proposal } : {})
     };
     const payload = reviewedPagePending
       ? validateReviewedPagePreparationPrompt(promptInput)
@@ -332,6 +400,14 @@ export class ChatService {
       message: payload.message,
       editions: targets.map((target) => structuredClone(target)),
       ...(payload.references ? { references: structuredClone(payload.references) } : {}),
+      ...(payload.history ? { history: structuredClone(payload.history) } : {}),
+      ...(payload.proposal ? { proposal: structuredClone(payload.proposal) } : {}),
+      ...(this.candidate || this.batchCandidate ? {
+        refinement: {
+          ...(this.candidate ? { candidate: this.candidate } : {}),
+          ...(this.batchCandidate ? { batchCandidate: this.batchCandidate } : {})
+        }
+      } : {}),
       prompt: JSON.stringify(payload),
       instructions: chatBatchInstructions,
       responseSchema: generatedChatBatchResponseSchema.toJSONSchema() as Record<string, unknown>,
@@ -351,9 +427,10 @@ export class ChatService {
 
   async prepareReviewedPageRequest(
     input: PrepareReviewedPageRequestV3,
-    owner: { ownerRequestId: string; ownerGeneration: number; projectVersion: string }
+    owner: { ownerRequestId: string; ownerGeneration: number; projectVersion: string },
+    chatSession?: { sessionId: string; userMessageId: string; history: ChatConversationTurn[] }
   ): Promise<FrozenPageRequestV3> {
-    if (this.reviewedPagePreparationPending) {
+    if (this.reviewedPagePreparationPending || this.sessionResetPending) {
       throw new Error("A reviewed-page request is already being prepared.");
     }
     const previous = this.preparedReviewedPage &&
@@ -392,7 +469,8 @@ export class ChatService {
         owner.projectVersion,
         input.reasoningEffort,
         input.references.filter((reference) => reference.referenceId !== input.pageReferenceId),
-        true
+        true,
+        chatSession?.history
       );
       const prepared = this.preparedBatch;
       if (!prepared || prepared.requestId !== preview.requestId ||
@@ -403,6 +481,8 @@ export class ChatService {
       }
       const frozenFields = {
         requestId: prepared.requestId,
+        sessionId: chatSession?.sessionId ?? randomUUID(),
+        userMessageId: chatSession?.userMessageId ?? randomUUID(),
         projectId: prepared.projectId,
         projectVersion: prepared.projectVersion,
         ownerRequestId: owner.ownerRequestId,
@@ -457,7 +537,7 @@ export class ChatService {
     }
     await this.assertReviewedPageReady(envelope.requestId);
     await fence.assertCurrent();
-    if (this.busy || this.sendPreparing || this.candidate || this.batchCandidate) {
+    if (this.busy || this.sendPreparing || this.sessionResetPending) {
       throw new Error("Wait for the current chat operation to finish before sending the reviewed page.");
     }
     const payload = JSON.parse(prepared.prompt) as {
@@ -564,9 +644,10 @@ export class ChatService {
     message: unknown,
     editionId: unknown,
     modelId: unknown,
-    reasoningEffort?: unknown
+    reasoningEffort?: unknown,
+    history?: ChatConversationTurn[]
   ): Promise<ChatSendResult> {
-    return this.sendSingleMessage(message, editionId, modelId, reasoningEffort);
+    return this.sendSingleMessage(message, editionId, modelId, reasoningEffort, undefined, history);
   }
 
   async generateDescriptionDraft(
@@ -585,19 +666,17 @@ export class ChatService {
     editionId: unknown,
     modelId: unknown,
     reasoningEffort?: unknown,
-    descriptionVersion?: string
+    descriptionVersion?: string,
+    history?: ChatConversationTurn[]
   ): Promise<ChatSendResult> {
-    if (this.busy || this.sendPreparing) {
+    if (this.busy || this.sendPreparing || this.sessionResetPending) {
       throw new Error("Wait for the current chat request to finish.");
-    }
-    if (this.candidate || this.batchCandidate) {
-      throw new Error("Discard the current change proposal before starting another request.");
     }
     const generation = ++this.sendGeneration;
     this.activeSendGeneration = generation;
     this.sendPreparing = true;
     try {
-      let prepared = await this.prepareRequest(message, editionId, modelId, reasoningEffort);
+      let prepared = await this.prepareRequest(message, editionId, modelId, reasoningEffort, history);
       if (descriptionVersion !== undefined) {
         const context = this.projectStore.getOpenProjectContext();
         if (context.version !== descriptionVersion || prepared.projectVersion !== descriptionVersion) {
@@ -639,13 +718,11 @@ export class ChatService {
     modelId: unknown,
     expectedProjectVersion: unknown,
     reasoningEffort?: unknown,
-    references?: unknown
+    references?: unknown,
+    history?: ChatConversationTurn[]
   ): Promise<ChatBatchSendResult> {
-    if (this.busy || this.sendPreparing) {
+    if (this.busy || this.sendPreparing || this.sessionResetPending) {
       throw new Error("Wait for the current chat request to finish.");
-    }
-    if (this.candidate || this.batchCandidate) {
-      throw new Error("Discard the current change proposal before starting another request.");
     }
     const generation = ++this.sendGeneration;
     this.activeSendGeneration = generation;
@@ -657,7 +734,9 @@ export class ChatService {
         modelId,
         expectedProjectVersion,
         reasoningEffort,
-        references
+        references,
+        false,
+        history
       );
       if (this.activeSendGeneration !== generation) {
         this.cancelPreparedBatchRequest(prepared.consentId);
@@ -677,7 +756,7 @@ export class ChatService {
 
   async sendPreparedBatchRequest(consentId: unknown): Promise<ChatBatchCandidate> {
     const request = this.preparedBatch;
-    if (this.busy || this.resourceBusy()) {
+    if (this.busy || this.sessionResetPending || this.resourceBusy()) {
       throw new Error("The chat request is already running.");
     }
     if (!request || consentId !== request.consentId) {
@@ -694,6 +773,10 @@ export class ChatService {
       assertBatchRequestCurrent(request, current, this.copilot.isModelAvailable(request.modelId));
       await this.assertResourceBytesCurrent(request, current, Boolean(request.reviewedPage));
       await request.reviewedPage?.assertCurrent();
+      if (request.refinement) {
+        this.candidate = undefined;
+        this.batchCandidate = undefined;
+      }
 
       const generated = await this.copilot.generateChatBatch(
         request.prompt,
@@ -780,10 +863,20 @@ export class ChatService {
         diffDigest: digest(editions.map(({ editionId, diff }) => ({ editionId, diff }))),
         before
       };
-      this.batchCandidate = record;
+      const hasChanges = editions.some(({ diff }) => diff.length > 0);
+      if (!request.refinement || hasChanges) {
+        this.batchCandidate = record;
+      } else {
+        this.candidate = request.refinement.candidate;
+        this.batchCandidate = request.refinement.batchCandidate;
+      }
       stream.complete(result.message);
       return publicBatchCandidate(record);
     } catch (error) {
+      if (request.refinement) {
+        this.candidate = request.refinement.candidate;
+        this.batchCandidate = request.refinement.batchCandidate;
+      }
       stream.fail(error);
       throw error;
     } finally {
@@ -829,7 +922,7 @@ export class ChatService {
 
   async sendPreparedRequest(consentId: unknown): Promise<ChatCandidate> {
     const request = this.prepared;
-    if (this.busy || this.resourceBusy()) {
+    if (this.busy || this.sessionResetPending || this.resourceBusy()) {
       throw new Error("The chat request is already running.");
     }
     if (!request || consentId !== request.consentId) {
@@ -899,6 +992,10 @@ export class ChatService {
         throw new Error("The selected story changed while the proposal was being generated.");
       }
 
+      if (request.refinement) {
+        this.candidate = undefined;
+        this.batchCandidate = undefined;
+      }
       const diff = buildStoryDiff(request.sourceStory, story);
       const candidateId = randomUUID();
       const record: CandidateRecord = {
@@ -920,10 +1017,19 @@ export class ChatService {
           descriptionOnly: { description: request.prompt }
         } : {})
       };
-      this.candidate = record;
+      if (!request.refinement || diff.length > 0) {
+        this.candidate = record;
+      } else {
+        this.candidate = request.refinement.candidate;
+        this.batchCandidate = request.refinement.batchCandidate;
+      }
       stream.complete(record.message);
       return publicCandidate(record);
     } catch (error) {
+      if (request.refinement) {
+        this.candidate = request.refinement.candidate;
+        this.batchCandidate = request.refinement.batchCandidate;
+      }
       if (canvasOwnerCreated) {
         try {
           await this.copilot.retireCanvasOwner();
@@ -1166,6 +1272,9 @@ export class ChatService {
   }
 
   discardCandidate(candidateId: unknown): void {
+    if (this.busy || this.sendPreparing) {
+      throw new Error("Wait for the current chat request to finish.");
+    }
     if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current chat request or save to finish.");
     }
@@ -1174,6 +1283,9 @@ export class ChatService {
   }
 
   discardBatchCandidate(candidateId: unknown): void {
+    if (this.busy || this.sendPreparing) {
+      throw new Error("Wait for the current chat request to finish.");
+    }
     if (this.busy || this.resourceBusy()) {
       throw new Error("Wait for the current chat request or save to finish.");
     }
@@ -1188,7 +1300,7 @@ export class ChatService {
   }
 
   async applyCandidate(candidateId: unknown): Promise<ChatApplyResult> {
-    if (this.busy || this.resourceBusy()) {
+    if (this.busy || this.sendPreparing || this.sessionResetPending || this.resourceBusy()) {
       throw new Error("Wait for the current save to finish.");
     }
     const candidate = this.requireCandidate(candidateId);
@@ -1285,7 +1397,7 @@ export class ChatService {
   }
 
   async applyBatchCandidate(candidateId: unknown): Promise<ChatApplyResult> {
-    if (this.busy || this.resourceBusy()) {
+    if (this.busy || this.sendPreparing || this.sessionResetPending || this.resourceBusy()) {
       throw new Error("Wait for the current save to finish.");
     }
     const candidate = this.requireBatchCandidate(candidateId);
@@ -1394,7 +1506,7 @@ export class ChatService {
   }
 
   async undoChange(undoId: unknown): Promise<ChatUndoResult> {
-    if (this.busy || this.resourceBusy()) {
+    if (this.busy || this.sendPreparing || this.sessionResetPending || this.resourceBusy()) {
       throw new Error("Wait for the current save to finish.");
     }
     const undo = this.undo;
@@ -1437,7 +1549,7 @@ export class ChatService {
   }
 
   async undoBatchChange(undoId: unknown): Promise<ChatUndoResult> {
-    if (this.busy || this.resourceBusy()) {
+    if (this.busy || this.sendPreparing || this.sessionResetPending || this.resourceBusy()) {
       throw new Error("Wait for the current save to finish.");
     }
     const undo = this.batchUndo;
@@ -1626,6 +1738,8 @@ function assertBatchRequestCurrent(
     message: request.message,
     editions: request.editions.map(({ editionId, story }) => ({ editionId, story })),
     ...(request.references ? { references: request.references } : {}),
+    ...(request.history?.length ? { history: request.history } : {}),
+    ...(request.proposal ? { proposal: request.proposal } : {}),
     ...(request.reviewedPagePrompt ? { reviewedPage: request.reviewedPagePrompt } : {})
   };
   const referenceDigests = (request.references ?? []).map((reference) => digest(reference));
@@ -1635,6 +1749,12 @@ function assertBatchRequestCurrent(
   ) {
     throw new Error("The prepared batch request changed. Review and prepare it again.");
   }
+}
+
+function sameEditionScope(left: readonly string[], right: readonly string[]): boolean {
+  const first = [...left].sort();
+  const second = [...right].sort();
+  return first.length === second.length && first.every((id, index) => id === second[index]);
 }
 
 function assertReferenceContextAvailable(project: DemoProject, references: ChatReferenceContext[]): void {

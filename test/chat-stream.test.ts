@@ -359,13 +359,14 @@ test("batch chat accepts a no-change reply without changing the saved project", 
       references
     });
 
-    await assert.rejects(
-      () => context.chat.sendBatchMessage(
-        "Send another request.", targetIds, "gpt-6.1-sol", saved.version, undefined, references
-      ),
-      /Discard the current change proposal/
+    const followup = await context.chat.sendBatchMessage(
+      "Send another request.", targetIds, "gpt-6.1-sol", saved.version, undefined, references
     );
-    assert.equal(context.client.prompts.length, 1);
+    assert.equal(context.client.prompts.length, 2);
+    assert.deepEqual(JSON.parse(context.client.prompts[1]!).proposal.editions.map(
+      ({ editionId }: { editionId: string }) => editionId
+    ), targetIds);
+    assert.deepEqual(followup.candidate.editions.map(({ diff }) => diff), [[], []]);
     await assert.rejects(
       () => context.chat.applyBatchCandidate(
         result.candidate.candidateId
@@ -374,7 +375,7 @@ test("batch chat accepts a no-change reply without changing the saved project", 
     );
     assert.deepEqual(context.store.getSavedProject(), before);
     assert.deepEqual(await readFile(projectFile), beforeBytes);
-    assert.equal(context.client.prompts.length, 1);
+    assert.equal(context.client.prompts.length, 2);
   } finally { await context.copilot.stop(); await context.directory.cleanup(); }
 });
 
