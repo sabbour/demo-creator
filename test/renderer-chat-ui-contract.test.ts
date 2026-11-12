@@ -1125,6 +1125,9 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
     canvasReturnFocusId: "",
     chatSelectedEditionId: "",
     packScreen: false,
+    m1dBrowserTabActive: false,
+    m1dReferenceBrowserState: null,
+    m1dBrowserAgentState: { browserId: null, sharing: false, error: null },
     view: { kind: "project" },
     isWorkspaceBusy: () => false,
     isDirty: () => false,
@@ -1161,6 +1164,7 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
     }
   };
   loadFunction(source, "openCanvas", context);
+  loadFunction(source, "leaveBrowserBeforeCanvasChange", context);
   loadFunction(source, "selectEditionCanvasPane", context);
   loadFunction(source, "selectCanvasItem", context);
   loadFunction(source, "closeCanvasInstance", context);

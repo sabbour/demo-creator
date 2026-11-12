@@ -161,8 +161,23 @@ test("the browser share control exposes its acknowledged state", async () => {
     className = "";
     label = "";
     disabled = false;
+    hidden = false;
+    id = "";
+    classes = new Set<string>();
+    classList = {
+      add: (...names: string[]) => { for (const name of names) this.classes.add(name); },
+      remove: (...names: string[]) => { for (const name of names) this.classes.delete(name); },
+      toggle: (name: string, force?: boolean) => {
+        const enabled = force ?? !this.classes.has(name);
+        if (enabled) this.classes.add(name);
+        else this.classes.delete(name);
+        return enabled;
+      },
+      contains: (name: string) => this.classes.has(name)
+    };
     append(...children: Element[]) { this.children.push(...children); }
     setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+    addEventListener() {}
   }
   const context = {
     m1dBrowserAgentState: { browserId: "browser", sharing: false, error: null },
@@ -172,6 +187,11 @@ test("the browser share control exposes its acknowledged state", async () => {
     browserSafetyDialog: { showModal: () => {} },
     browserIconButton: (label: string, _icon: string, _action: () => void,
       disabled = false) => Object.assign(new Element(), { label, disabled }),
+    button: (label: string, _action: () => void, options: { disabled?: boolean } = {}) =>
+      Object.assign(new Element(), { label, disabled: options.disabled ?? false }),
+    updateFluentButton: () => {},
+    fluentIconContainerElement: () => new Element(),
+    fluentTextElement: (_tag: string, label: string) => Object.assign(new Element(), { label }),
     textElement: (_tag: string, label: string) => Object.assign(new Element(), { label })
   };
   const code = ts.transpileModule(declaration.getText(), {
@@ -197,4 +217,6 @@ test("the browser share control exposes its acknowledged state", async () => {
   const packShare = renderState();
   assert.equal(packShare?.attributes.get("aria-pressed"), "false");
   assert.equal(packShare?.disabled, true);
+  assert.equal(packShare?.label, "Share page with agent");
+  assert.equal(packShare?.classList.contains("is-shared"), false);
 });

@@ -8627,9 +8627,9 @@ function appendBrowserAgentControls(
   toolbar: HTMLElement,
   browserState: ReferenceBrowserStateV3 | null
 ): void {
-  const sharedHere = m1dBrowserAgentState.sharing &&
+  const sharedHere = !packScreen && m1dBrowserAgentState.sharing &&
     m1dBrowserAgentState.browserId === browserState?.browserId;
-  const sharedElsewhere = m1dBrowserAgentState.sharing && !sharedHere;
+  const sharedElsewhere = !packScreen && m1dBrowserAgentState.sharing && !sharedHere;
   const controls = document.createElement("div");
   controls.className = "reference-browser-controls";
   controls.setAttribute("role", "group");

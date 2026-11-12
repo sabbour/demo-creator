@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
 import { ReferenceBrowserCleanup } from "../src/renderer/reference-browser-cleanup.js";
+import { normalizeBrowserAddress } from "../src/renderer/browser-address.js";
 
 test("cleanup retains each browser until its own confirmed close", async () => {
   const cleanup = new ReferenceBrowserCleanup();
@@ -172,6 +173,7 @@ test("open retains cleanup when the owner changes before the open completes", as
     clearM1dPageData: () => {}, render: () => {}, requestAnimationFrame: () => {},
     window: { demoCreator: { referenceBrowser: {
       projectOwner: async () => ({ projectVersion: "v1", ownerGeneration: 7 }),
+      openOwned: async () => ({ kind: "ready", browserId: "old", ownerGeneration: 7 }),
       openProjectReference: async () => state,
       stateV3: async () => { entered(); return check; },
       close: async () => { closes++; return { kind: "cleanup-pending" }; }
@@ -233,6 +235,7 @@ test("failed open exposes retry until cleanup is confirmed without reviving a st
       render: () => {}, setNotice: () => {},
       window: { demoCreator: { referenceBrowser: {
         projectOwner: async () => ({ projectVersion: "v1", ownerGeneration: 7 }),
+        openOwned: async () => ({ kind: "ready", browserId: "old-browser", ownerGeneration: 7 }),
         openProjectReference: async () => { entered(); return opening; },
         retryCleanup: async (id: string) => {
           assert.equal(id, "old-browser");
@@ -362,6 +365,7 @@ test("unacknowledged close of a stale opening can be retried", async () => {
     updateM1dReferenceBrowserPanel: () => {}, render: () => {},
     window: { demoCreator: { referenceBrowser: {
       projectOwner: async () => ({ projectVersion: "v1", ownerGeneration: 7 }),
+      openOwned: async () => ({ kind: "ready", browserId: "old", ownerGeneration: 7 }),
       openProjectReference: async () => ({ kind: "ready", browserId: "old", ownerGeneration: 7 }),
       stateV3: async () => { throw new Error("state unavailable"); },
       close: async (id: string) => {
@@ -455,6 +459,7 @@ test("late navigation replies cannot revive a stopped or replaced browser", asyn
       m1dReferenceBrowserState: initial,
       m1dAddressValue: "",
       m1dBrowserNotice: "",
+      normalizeBrowserAddress,
       runM1dBrowserOperation: async (action: () => Promise<void>) => action(),
       updateM1dReferenceBrowserPanel: () => {},
       window: { demoCreator: { referenceBrowser: {
