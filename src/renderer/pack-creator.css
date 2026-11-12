@@ -18,8 +18,11 @@
 
 .workspace.pack-creator-open #chat-panel,
 .workspace.pack-creator-open .panel-splitter-chat,
-.workspace.pack-creator-open #canvas-tabs,
 .workspace.pack-creator-open #canvas-header {
+  display: none !important;
+}
+
+.workspace.pack-creator-open #canvas-tabs:not(.has-browser-tab) {
   display: none !important;
 }
 

@@ -5,6 +5,7 @@ import { visibleBrowserBounds } from "./reference-browser-layout.js";
 import { ReferenceBrowserCleanup } from "./reference-browser-cleanup.js";
 import { ReferenceBrowserDialogs } from "./reference-browser-dialogs.js";
 import { navigationNotice } from "./reference-browser-navigation.js";
+import { normalizeBrowserAddress } from "./browser-address.js";
 import { videoToolsSettings } from "./video-tools-settings.js";
 import { permissionsSettings } from "./permissions-settings.js";
 import type { SandboxStatus } from "../shared/sandbox-status.js";
@@ -208,18 +209,6 @@ root.innerHTML = `
               </header>
               <section id="content" class="content"></section>
             </div>
-            <div
-              id="browser-splitter"
-              class="panel-splitter panel-splitter-browser"
-              role="separator"
-              tabindex="0"
-              aria-label="Resize browser pane"
-              aria-orientation="vertical"
-              aria-valuemin="320"
-              aria-valuemax="560"
-              aria-valuenow="360"
-              hidden
-            ></div>
             <aside id="browser-host" class="browser-host" aria-label="Shared browser" hidden></aside>
           </section>
           <div id="canvas-rail" class="panel-rail canvas-rail" aria-label="Canvas panel" hidden>
@@ -310,20 +299,6 @@ root.innerHTML = `
                     </div>
                   </div>
                   <div id="chat-settings-controls"></div>
-                  <div class="copilot-usage-control">
-                    <button id="copilot-usage-button" class="button button-quiet composer-text-trigger" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="copilot-usage-popover">Copilot usage</button>
-                    <span id="copilot-usage-ring" class="copilot-usage-ring" role="img" aria-label="Copilot usage not checked" hidden></span>
-                    <section id="copilot-usage-popover" class="copilot-usage-popover" role="dialog" aria-labelledby="copilot-usage-title" hidden>
-                      <header class="copilot-usage-header">
-                        <h2 id="copilot-usage-title">Copilot usage</h2>
-                        <button id="copilot-usage-close" class="button button-quiet composer-text-trigger copilot-usage-close" type="button">Close</button>
-                      </header>
-                      <p id="copilot-usage-status" class="copilot-usage-status" role="status" aria-live="polite"></p>
-                      <p id="copilot-usage-last-checked" class="copilot-usage-last-checked" hidden></p>
-                      <div id="copilot-usage-buckets" class="copilot-usage-buckets"></div>
-                      <button id="copilot-usage-refresh" class="button button-quiet" type="button">Refresh</button>
-                    </section>
-                  </div>
                   <div class="chat-legacy-controls" hidden>
                   <label class="chat-toolbar-control chat-mode-control" for="chat-mode"><span class="visually-hidden">Mode</span><select id="chat-mode">
                     <option value="interactive">Interactive</option>
@@ -332,6 +307,20 @@ root.innerHTML = `
                   </select></label>
                   <label class="chat-toolbar-control chat-model-control" for="chat-model"><span class="visually-hidden">Copilot model</span><select id="chat-model"></select></label>
                   <label id="chat-effort-field" class="chat-toolbar-control chat-effort-control" for="chat-effort"><span class="visually-hidden">Reasoning effort</span><select id="chat-effort"></select></label>
+                  </div>
+                  <div class="copilot-usage-control">
+                    <button id="copilot-usage-button" class="button button-quiet icon-button copilot-usage-trigger" type="button" aria-label="Premium requests" title="Premium requests" aria-haspopup="dialog" aria-expanded="false" aria-controls="copilot-usage-popover"></button>
+                    <span id="copilot-usage-ring" class="copilot-usage-ring" aria-hidden="true"></span>
+                    <section id="copilot-usage-popover" class="copilot-usage-popover" role="dialog" aria-labelledby="copilot-usage-title" hidden>
+                      <header class="copilot-usage-header">
+                        <h2 id="copilot-usage-title">Premium requests</h2>
+                        <button id="copilot-usage-close" class="button button-quiet composer-text-trigger copilot-usage-close" type="button">Close</button>
+                      </header>
+                      <p id="copilot-usage-status" class="copilot-usage-status" role="status" aria-live="polite"></p>
+                      <div id="copilot-usage-buckets" class="copilot-usage-buckets"></div>
+                      <p id="copilot-usage-last-checked" class="copilot-usage-last-checked" hidden></p>
+                      <button id="copilot-usage-refresh" class="button button-quiet" type="button">Refresh</button>
+                    </section>
                   </div>
                   <button id="chat-microphone" class="button button-quiet icon-button" type="button" aria-label="Set up local voice input" title="Set up local voice input">Mic</button>
                   <button id="chat-voice-cancel" class="button button-quiet" type="button" hidden>Cancel voice input</button>
@@ -534,7 +523,7 @@ const workspace = mustGet<HTMLElement>("#workspace");
 const workspaceBody = mustGet<HTMLElement>(".workspace-body");
 const canvasHost = mustGet<HTMLElement>("#canvas-host");
 const browserHost = mustGet<HTMLElement>("#browser-host");
-const browserSplitter = mustGet<HTMLElement>("#browser-splitter");
+const canvasWorkArea = mustGet<HTMLElement>(".canvas-work-area");
 const content = mustGet<HTMLElement>("#content");
 const chatPanel = mustGet<HTMLElement>("#chat-panel");
 const projectsSplitter = mustGet<HTMLElement>("#projects-splitter");
@@ -725,7 +714,7 @@ let m1dReviewImageRedactionValue = "";
 let m1dBrowserNotice = "";
 let m1dBrowserOperationPending = false;
 let m1dBrowserPaneOpen = false;
-let m1dBrowserPaneExtent = 360;
+let m1dBrowserTabActive = false;
 let m1dPageAcquisitionPending = false;
 let m1dLayoutSequence = 0;
 let packScreen = false;
@@ -1903,28 +1892,8 @@ function syncPanelLayout(): void {
   workspace.style.setProperty("--projects-height", `${Math.min(projectsPanelHeight, projectsMax)}px`);
   workspaceBody.style.setProperty("--chat-width", `${Math.min(chatPanelWidth, chatMax)}px`);
   workspaceBody.style.setProperty("--chat-height", `${Math.min(chatPanelHeight, chatMax)}px`);
-  const browserPaneOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null;
-  canvasHost.classList.toggle("browser-open", browserPaneOpen);
-  browserHost.hidden = !browserPaneOpen;
-  browserSplitter.hidden = !browserPaneOpen;
-  const browserStacked = canvasHost.getBoundingClientRect().width < 720;
-  canvasHost.classList.toggle("browser-stacked", browserStacked);
-  canvasHost.style.setProperty("--browser-pane-size", `${m1dBrowserPaneExtent}px`);
-  const browserBounds = browserStacked
-    ? { axis: "y" as const, min: 180, max: Math.max(180, canvasHost.clientHeight - 206) }
-    : { axis: "x" as const, min: 320, max: Math.max(320, canvasHost.clientWidth - 326) };
-  m1dBrowserPaneExtent = boundedSize(m1dBrowserPaneExtent, browserBounds.min,
-    Math.min(560, browserBounds.max));
-  canvasHost.style.setProperty("--browser-pane-size", `${m1dBrowserPaneExtent}px`);
-  browserSplitter.setAttribute("aria-orientation", browserBounds.axis === "x" ? "vertical" : "horizontal");
-  updateSplitterValue(
-    browserSplitter,
-    m1dBrowserPaneExtent,
-    browserBounds.min,
-    Math.min(560, browserBounds.max)
-  );
   const openBrowserButton = mustGet<HTMLButtonElement>("#open-browser-button");
-  openBrowserButton.setAttribute("aria-pressed", String(browserPaneOpen));
+  openBrowserButton.setAttribute("aria-pressed", String(m1dBrowserTabActive));
   workspace.classList.toggle("projects-collapsed", projectsPanelCollapsed);
   workspaceBody.classList.toggle("canvas-collapsed", canvasPanelCollapsed);
   workspaceBody.classList.toggle("chat-collapsed", chatPanelCollapsed || packScreen);
@@ -2142,63 +2111,6 @@ function configurePanelSplitter(splitter: HTMLElement, panel: "projects" | "chat
   });
 }
 
-function configureBrowserPaneSplitter(): void {
-  const currentConfig = () => {
-    const stacked = canvasHost.getBoundingClientRect().width < 720;
-    return {
-      axis: stacked ? "y" as const : "x" as const,
-      direction: -1,
-      min: stacked ? 180 : 320,
-      max: Math.min(560, Math.max(stacked ? 180 : 320,
-        stacked ? canvasHost.clientHeight - 206 : canvasHost.clientWidth - 326)),
-      get: () => m1dBrowserPaneExtent,
-      set: (value: number) => { m1dBrowserPaneExtent = value; }
-    };
-  };
-  let drag: { pointerId: number; coordinate: number; size: number; config: ReturnType<typeof currentConfig> } | null = null;
-  browserSplitter.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0 || !event.isPrimary) return;
-    const config = currentConfig();
-    drag = {
-      pointerId: event.pointerId,
-      coordinate: config.axis === "x" ? event.clientX : event.clientY,
-      size: config.get(),
-      config
-    };
-    browserSplitter.setPointerCapture(event.pointerId);
-    event.preventDefault();
-  });
-  browserSplitter.addEventListener("pointermove", (event) => {
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const coordinate = drag.config.axis === "x" ? event.clientX : event.clientY;
-    drag.config.set(boundedSize(
-      drag.size + (coordinate - drag.coordinate) * drag.config.direction,
-      drag.config.min,
-      drag.config.max
-    ));
-    syncPanelLayout();
-    event.preventDefault();
-  });
-  const stopDrag = (event: PointerEvent) => {
-    if (drag?.pointerId === event.pointerId) drag = null;
-  };
-  browserSplitter.addEventListener("pointerup", stopDrag);
-  browserSplitter.addEventListener("pointercancel", stopDrag);
-  browserSplitter.addEventListener("keydown", (event) => {
-    const config = currentConfig();
-    const expandKey = config.axis === "x" ? "ArrowLeft" : "ArrowUp";
-    const shrinkKey = config.axis === "x" ? "ArrowRight" : "ArrowDown";
-    const next = event.key === expandKey ? config.get() + 16
-      : event.key === shrinkKey ? config.get() - 16
-        : event.key === "Home" ? config.min
-          : event.key === "End" ? config.max : null;
-    if (next === null) return;
-    event.preventDefault();
-    config.set(boundedSize(next, config.min, config.max));
-    syncPanelLayout();
-  });
-}
-
 function renderCanvasHost(): void {
   const active = chatState?.canvases.find((canvas) =>
     canvas.instanceId === chatState?.activeCanvasInstanceId
@@ -2208,18 +2120,21 @@ function renderCanvasHost(): void {
   const selectedEdition = project && selectedEditionId
     ? project.editions.find((edition) => edition.id === selectedEditionId)
     : undefined;
+  const browserOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null;
   const ownsActiveCanvas = Boolean(
     selectedEdition &&
     active?.type === "edition" &&
     active.editionId === selectedEdition.id
   );
-  if (selectedEdition && ownsActiveCanvas) {
+  const showEditionTabs = Boolean(selectedEdition && ownsActiveCanvas && !packScreen);
+  if (showEditionTabs && selectedEdition) {
     const selectedEditionId = selectedEdition.id;
     const activePane = editionCanvasPanes.get(selectedEditionId) ?? "editor";
     for (const pane of ["editor", "changes"] as const) {
+      const selected = !m1dBrowserTabActive && pane === activePane;
       const tab = button(pane === "editor" ? "Editor" : "Changes", () =>
         selectEditionCanvasPane(selectedEditionId, pane), {
-          className: `canvas-tab${pane === activePane ? " active" : ""}`
+          className: `canvas-tab${selected ? " active" : ""}`
         });
       const tabLabel = fluentTextElement("span", pane === "editor" ? "Editor" : "Changes", "canvas-tab-label");
       updateFluentButton(tab, { children: tabLabel });
@@ -2232,16 +2147,60 @@ function renderCanvasHost(): void {
       }
       tab.id = `canvas-tab-${pane}`;
       tab.setAttribute("role", "tab");
-      tab.setAttribute("aria-selected", String(pane === activePane));
-      tab.setAttribute("tabindex", pane === activePane ? "0" : "-1");
+      tab.setAttribute("aria-selected", String(selected));
+      tab.setAttribute("tabindex", selected ? "0" : "-1");
       tab.setAttribute("aria-controls", "content");
-      if (pane === activePane) {
+      if (selected) {
         tab.setAttribute("aria-current", "page");
       }
       canvasTabs.append(tab);
     }
+  } else if (browserOpen) {
+    const workspaceLabel = packScreen ? "Pack workspace"
+      : active ? canvasLabel(active)
+        : "Workspace";
+    const tab = button(workspaceLabel, selectWorkspaceCanvasTab, {
+      className: `canvas-tab${m1dBrowserTabActive ? "" : " active"}`
+    });
+    updateFluentButton(tab, {
+      children: fluentTextElement("span", workspaceLabel, "canvas-tab-label")
+    });
+    tab.id = "canvas-tab-workspace";
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(!m1dBrowserTabActive));
+    tab.setAttribute("tabindex", m1dBrowserTabActive ? "-1" : "0");
+    tab.setAttribute("aria-controls", "content");
+    if (!m1dBrowserTabActive) tab.setAttribute("aria-current", "page");
   }
-  canvasTabs.hidden = !ownsActiveCanvas;
+  if (browserOpen) {
+    const tab = button("Browser", selectBrowserCanvasTab, {
+      className: `canvas-tab${m1dBrowserTabActive ? " active" : ""}`
+    });
+    updateFluentButton(tab, { children: fluentTextElement("span", "Browser", "canvas-tab-label") });
+    tab.id = "canvas-tab-browser";
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(m1dBrowserTabActive));
+    tab.setAttribute("tabindex", m1dBrowserTabActive ? "0" : "-1");
+    tab.setAttribute("aria-controls", "browser-host");
+    if (m1dBrowserTabActive) tab.setAttribute("aria-current", "page");
+
+    const close = browserIconButton(
+      "Close browser",
+      "dismiss",
+      () => { void closeM1dReferenceBrowser(); },
+      m1dBrowserOperationPending,
+      "close-browser-tab"
+    );
+    close.classList.add("canvas-tab-close");
+    const group = document.createElement("div");
+    group.className = "canvas-tab-group";
+    group.append(tab, close);
+    canvasTabs.append(group);
+  }
+  canvasTabs.hidden = !showEditionTabs && !browserOpen;
+  canvasTabs.classList.toggle("has-browser-tab", browserOpen);
+  canvasWorkArea.hidden = browserOpen && m1dBrowserTabActive;
+  browserHost.hidden = !browserOpen || !m1dBrowserTabActive;
   const title = packScreen ? "Pack workspace" : !project ? "Welcome" : selectedEdition
     ? getMentionDisplayLabel("edition", selectedEdition.id) ?? selectedEdition.name
     : active ? canvasLabel(active) : "No editor open";
@@ -2252,7 +2211,7 @@ function renderCanvasHost(): void {
   mustGet<HTMLButtonElement>("#close-canvas").disabled = (chatState?.canvases.length ?? 0) === 0;
   mustGet<HTMLElement>("#canvas-host").setAttribute(
     "aria-label",
-    selectedEdition ? `${canvasTitle.textContent} canvases` : `${canvasTitle.textContent} view`
+    showEditionTabs ? `${canvasTitle.textContent} canvases` : `${canvasTitle.textContent} view`
   );
 }
 
@@ -2260,30 +2219,64 @@ function selectEditionCanvasPane(editionId: string, pane: EditionCanvasPane): vo
   if (!project?.editions.some((edition) => edition.id === editionId)) {
     return;
   }
-  editionCanvasPanes.set(editionId, pane);
-  renderCanvasHost();
-  renderContent();
-  document.getElementById(`canvas-tab-${pane}`)?.focus();
+  leaveBrowserBeforeCanvasChange(() => {
+    m1dBrowserTabActive = false;
+    editionCanvasPanes.set(editionId, pane);
+    render();
+    document.getElementById(`canvas-tab-${pane}`)?.focus();
+  });
+}
+
+function selectBrowserCanvasTab(): void {
+  m1dBrowserTabActive = true;
+  render();
+  document.getElementById("canvas-tab-browser")?.focus();
+}
+
+function selectWorkspaceCanvasTab(): void {
+  leaveBrowserBeforeCanvasChange(() => {
+    m1dBrowserTabActive = false;
+    render();
+    document.getElementById("canvas-tab-workspace")?.focus();
+  });
+}
+
+function leaveBrowserBeforeCanvasChange(changeCanvas: () => void): void {
+  const browserId = m1dReferenceBrowserState?.browserId;
+  if (!m1dBrowserTabActive || !browserId || !m1dBrowserAgentState.sharing ||
+      m1dBrowserAgentState.browserId !== browserId) {
+    changeCanvas();
+    return;
+  }
+  void stopSharingBrowserAgent(browserId).then(() => {
+    if (!m1dBrowserAgentState.sharing) changeCanvas();
+  });
 }
 
 function handleEditionCanvasTabKeydown(event: KeyboardEvent): void {
-  const activeView = view;
-  if (activeView.kind !== "edition" || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+  if (!(event.target instanceof HTMLElement) || event.target.getAttribute("role") !== "tab" ||
+      !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
     return;
   }
   const tabs = Array.from(canvasTabs.querySelectorAll<HTMLElement>('[role="tab"]'));
-  if (tabs.length < 2) {
-    return;
-  }
   const current = tabs.findIndex((tab) => tab.getAttribute("aria-selected") === "true");
+  if (tabs.length < 2 || current < 0) return;
   const next = event.key === "Home"
     ? 0
     : event.key === "End"
       ? tabs.length - 1
       : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
-  const pane = next === 0 ? "editor" : "changes";
   event.preventDefault();
-  selectEditionCanvasPane(activeView.id, pane);
+  const selectedTab = tabs[next];
+  if (selectedTab?.id === "canvas-tab-browser") {
+    selectBrowserCanvasTab();
+  } else if (selectedTab?.id === "canvas-tab-workspace") {
+    selectWorkspaceCanvasTab();
+  } else if (view.kind === "edition" && selectedTab?.id === "canvas-tab-changes") {
+    selectEditionCanvasPane(view.id, "changes");
+  } else if (view.kind === "edition" && selectedTab?.id === "canvas-tab-editor") {
+    selectEditionCanvasPane(view.id, "editor");
+  }
 }
 
 function canvasLabel(canvas: CanvasContext): string {
@@ -2387,10 +2380,6 @@ function openCanvas(
   }
 }
 
-function openBrowserTab(): void {
-  void openSharedBrowser();
-}
-
 function renderSharedBrowserPane(): void {
   const isOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null;
   const active = browserHost.contains(document.activeElement)
@@ -2400,13 +2389,13 @@ function renderSharedBrowserPane(): void {
   const selection = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement
     ? [active.selectionStart, active.selectionEnd] as const
     : null;
-  browserHost.hidden = !isOpen;
-  browserSplitter.hidden = !isOpen;
+  browserHost.hidden = !isOpen || !m1dBrowserTabActive;
   if (!isOpen) {
     browserHost.replaceChildren();
     return;
   }
   browserHost.replaceChildren(createM1dReferenceBrowserPanel());
+  updateM1dReferenceBrowserPanel();
   if (activeId) {
     const replacement = document.getElementById(activeId);
     if (replacement instanceof HTMLElement) {
@@ -2420,6 +2409,7 @@ function renderSharedBrowserPane(): void {
 
 async function openSharedBrowser(): Promise<void> {
   m1dBrowserPaneOpen = true;
+  m1dBrowserTabActive = true;
   if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
   if (m1dBrowserOperationPending || m1dBrowserOpening || m1dBrowserCleanup.size ||
       m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError || m1dDialogs.busy) {
@@ -3723,76 +3713,74 @@ function renderCopilotConnectionCard(): void {
 }
 
 function renderCopilotUsage(): void {
-  copilotUsageStatus.textContent = copilotUsageRefreshing
-    ? "Checking Copilot usage."
-    : copilotUsageRefreshError || copilotUsage.message;
+  const hasValues = !copilotUsageRefreshError &&
+    (copilotUsage.state === "available" || copilotUsage.state === "stale");
+  const premium = hasValues ? premiumQuotaBucket(copilotUsage.buckets) : undefined;
+  const used = premiumUsedPercentage(premium);
+  const status = copilotUsageRefreshing
+    ? "Checking premium requests."
+    : copilotUsageRefreshError ||
+      (copilotUsage.state === "available"
+        ? premium ? "" : "This account does not report premium requests."
+        : copilotUsage.message);
+  copilotUsageStatus.textContent = status;
+  copilotUsageStatus.hidden = !status;
   copilotUsageRefreshButton.disabled = copilotUsageRefreshing;
-  copilotUsageRing.hidden = copilotUsageRefreshing || Boolean(copilotUsageRefreshError) ||
-    copilotUsage.state !== "available" ||
-    (!copilotUsage.ring && !copilotUsage.buckets.some((bucket) => bucket.unlimited));
-  copilotUsageRing.textContent = copilotUsage.ring
-    ? `${Math.round(copilotUsage.ring.usedPercentage)}%`
-    : copilotUsage.buckets.some((bucket) => bucket.unlimited)
-      ? "∞"
-      : "•";
-  copilotUsageRing.setAttribute(
-    "aria-label",
-    copilotUsage.ring
-      ? `${copilotUsage.ring.name}: ${copilotUsage.ring.usedPercentage}% used`
-      : copilotUsage.buckets.some((bucket) => bucket.unlimited)
-        ? "Copilot usage includes an unlimited quota bucket."
-        : "Copilot usage has multiple or unreported quota buckets."
-  );
-  copilotUsageRing.style.setProperty(
-    "--copilot-usage-used",
-    `${copilotUsage.ring?.usedPercentage ?? 0}%`
-  );
-  copilotUsageButton.setAttribute(
-    "aria-label",
-    `Copilot usage: ${copilotUsageRefreshing ? "checking" : copilotUsageRefreshError ? "unavailable" : copilotUsage.state}. Open usage details.`
-  );
+  copilotUsageRing.classList.toggle("is-unknown", used === null);
+  copilotUsageRing.classList.toggle("is-high", used !== null && used >= 90);
+  copilotUsageRing.style.setProperty("--copilot-usage-used", `${used ?? 0}%`);
+  const summary = used !== null
+    ? `${Math.round(used)}% used`
+    : premium?.unlimited ? "unlimited" : "not available";
+  copilotUsageButton.setAttribute("aria-label", `Premium requests: ${summary}. Open details.`);
+  copilotUsageButton.setAttribute("title", `Premium requests: ${summary}`);
   copilotUsageLastChecked.textContent = copilotUsage.checkedAt
     ? `Last checked ${new Date(copilotUsage.checkedAt).toLocaleString()}.`
     : "";
   copilotUsageLastChecked.hidden = !copilotUsage.checkedAt;
-  copilotUsageBuckets.replaceChildren(
-    ...(copilotUsageRefreshError ? [] : copilotUsage.buckets.map(renderCopilotQuotaBucket))
-  );
+  copilotUsageBuckets.replaceChildren(...(premium ? [renderPremiumUsage(premium, used)] : []));
 }
 
-function renderCopilotQuotaBucket(bucket: CopilotQuotaBucket): HTMLElement {
+function premiumQuotaBucket(buckets: CopilotQuotaBucket[]): CopilotQuotaBucket | undefined {
+  return buckets.find((bucket) => /premium/i.test(bucket.name));
+}
+
+function premiumUsedPercentage(bucket: CopilotQuotaBucket | undefined): number | null {
+  if (!bucket || bucket.unlimited !== false || bucket.remainingPercentage === null) return null;
+  return Math.min(100, Math.max(0, 100 - bucket.remainingPercentage));
+}
+
+function renderPremiumUsage(bucket: CopilotQuotaBucket, used: number | null): HTMLElement {
   const section = document.createElement("section");
-  section.className = "copilot-usage-bucket";
-  const title = document.createElement("h3");
-  title.textContent = bucket.name;
-  section.append(title);
-  const values: Array<[string, string]> = [
-    ["Entitlement", bucket.unlimited
-      ? "Unlimited"
-      : bucket.entitlementRequests === null
-        ? "Not reported"
-        : `${bucket.entitlementRequests} requests`],
-    ["Used", bucket.usedRequests === null ? "Not reported" : `${bucket.usedRequests} requests`],
-    ["Remaining", bucket.remainingPercentage === null
-      ? "Not reported"
-      : `${bucket.remainingPercentage}%`],
-    ["Additional requests", bucket.overage === null ? "Not reported" : `${bucket.overage} requests`],
-    ["Usage after quota", quotaPolicyLabel(bucket.usageAllowedWithExhaustedQuota)],
-    ["Additional usage after quota", quotaPolicyLabel(bucket.overageAllowedWithExhaustedQuota)],
-    ["Reset date", bucket.resetDate ? new Date(bucket.resetDate).toLocaleString() : "Not reported"]
-  ];
-  for (const [label, value] of values) {
+  section.className = "copilot-usage-premium";
+  const headline = document.createElement("p");
+  headline.className = "copilot-usage-percent";
+  headline.textContent = used !== null
+    ? `${Math.round(used)}% used`
+    : bucket.unlimited ? "Unlimited" : "Usage not reported";
+  section.append(headline);
+  if (used !== null) {
+    const meter = document.createElement("div");
+    meter.className = `copilot-usage-meter${used >= 90 ? " is-high" : ""}`;
+    meter.setAttribute("aria-hidden", "true");
+    meter.style.setProperty("--copilot-usage-used", `${used}%`);
+    section.append(meter);
+  }
+  const requests = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  const details = [
+    bucket.usedRequests !== null && bucket.entitlementRequests !== null
+      ? `${requests(bucket.usedRequests)} of ${requests(bucket.entitlementRequests)} requests used`
+      : bucket.usedRequests !== null ? `${requests(bucket.usedRequests)} requests used` : "",
+    bucket.overage ? `${requests(bucket.overage)} additional requests` : "",
+    bucket.resetDate ? `Resets ${new Date(bucket.resetDate).toLocaleDateString()}` : ""
+  ].filter(Boolean);
+  for (const detail of details) {
     const row = document.createElement("p");
-    const name = document.createElement("strong");
-    name.textContent = `${label}: `;
-    row.append(name, document.createTextNode(value));
+    row.className = "copilot-usage-detail";
+    row.textContent = detail;
     section.append(row);
   }
   return section;
-}
-
-function quotaPolicyLabel(value: boolean | null): string {
-  return value === null ? "Not reported" : value ? "Allowed" : "Not allowed";
 }
 
 function positionChatContextMenu(): void {
@@ -7676,20 +7664,6 @@ function renderSidebar(): void {
   const details = navButton("Project details", { kind: "project" }, "project");
   explainTreeLabel(details, "Project details", "Set the project name and description. Copilot uses the description to draft a story.");
   projectChildren.append(details);
-  const browser = button("Browser", openBrowserTab, {
-    className: `nav-item${m1dBrowserPaneOpen || m1dReferenceBrowserState ? " active" : ""}`,
-    ariaLabel: "Browser"
-  });
-  updateFluentButton(browser, { children: [
-    fluentIconContainerElement(navIconNames.browser, "nav-icon"),
-    fluentTextElement("span", "Browser", "nav-label")
-  ] });
-  if (m1dBrowserPaneOpen || m1dReferenceBrowserState) {
-    browser.setAttribute("aria-current", "page");
-  }
-  browser.id = "nav-browser";
-  explainTreeLabel(browser, "Browser", "Browse a saved web page. Add a local snapshot to Chat when you want to send it.");
-  projectChildren.append(browser);
   const referenceRow = document.createElement("div");
   referenceRow.className = "project-nav-row project-reference-group";
   const referenceList = document.createElement("div");
@@ -7878,6 +7852,7 @@ async function openPackReference(referenceId: string): Promise<void> {
     throw new Error("Finish browser cleanup before opening the saved page.");
   }
   m1dBrowserPaneOpen = true;
+  m1dBrowserTabActive = true;
   if (canvasPanelCollapsed) setPanelCollapsed("canvas", false);
   const existingBrowserId = m1dReferenceBrowserState?.browserId;
   m1dBrowserOperationPending = true;
@@ -8061,12 +8036,6 @@ function renderContent(): void {
         packTabs.push(tab);
         tabs.append(tab);
       }
-      const browserButton = button("Browser", openBrowserTab);
-      browserButton.dataset.packView = "browser";
-      browserButton.setAttribute("aria-controls", "browser-host");
-      browserButton.setAttribute("aria-pressed", "false");
-      packTabs.push(browserButton);
-      tabs.append(browserButton);
       packCreatorHost.append(back, tabs, host, packReferencePanel);
       disposePackCreator = mountPackCreator(host, {
         api: window.demoCreator,
@@ -8094,13 +8063,8 @@ function renderContent(): void {
     }
     if (packCreatorHost.parentElement !== content) content.replaceChildren(packCreatorHost);
     for (const tab of packTabs) {
-      const browserButton = tab.dataset.packView === "browser";
-      const active = browserButton
-        ? m1dBrowserPaneOpen || m1dReferenceBrowserState !== null
-        : tab.dataset.packView === packView;
-      if (browserButton) {
-        tab.setAttribute("aria-pressed", String(active));
-      } else if (active) {
+      const active = tab.dataset.packView === packView;
+      if (active) {
         tab.setAttribute("aria-current", "page");
       } else {
         tab.removeAttribute("aria-current");
@@ -8383,6 +8347,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
   }
   m1dBrowserOperationPending = true;
   m1dBrowserPaneOpen = true;
+  m1dBrowserTabActive = true;
   let finishOpening!: () => void;
   m1dBrowserOpening = new Promise<void>((resolve) => { finishOpening = resolve; });
   m1dBrowserNotice = "Opening the app browser…";
@@ -8510,33 +8475,19 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   toolbar.setAttribute("role", "group");
   toolbar.setAttribute("aria-label", "Browser controls");
 
-  if (!state) {
-    toolbar.append(browserIconButton("Close browser pane", "dismiss", () => {
-      m1dBrowserPaneOpen = false;
-      render();
-    }));
-    status.textContent = m1dBrowserNotice || (m1dBrowserOpening
-      ? "Opening the app browser…"
-      : packScreen
-        ? packOwner ? "Choose Open browser to start." : "Create or open a Pack workspace first."
-        : project ? "Choose Open browser to start." : "Open or create a Project first.");
-    panel.append(toolbar, status);
-    return panel;
-  }
-
   const history = document.createElement("div");
   history.className = "reference-browser-history";
   history.setAttribute("role", "group");
   history.setAttribute("aria-label", "Page history");
-  const navigationDisabled = state.kind !== "ready" ||
+  const navigationDisabled = state?.kind !== "ready" ||
     state.navigationStatus === "loading" || m1dBrowserOperationPending;
   history.append(
     browserIconButton("Back", "arrow-left", () => { void navigateM1dBrowserHistory("back"); },
-      navigationDisabled || !state.canGoBack, "m1d-browser-back", { title: "Back to the previous page." }),
+      navigationDisabled || !state?.canGoBack, "m1d-browser-back", { title: "Back to the previous page." }),
     browserIconButton("Forward", "arrow-right", () => { void navigateM1dBrowserHistory("forward"); },
-      navigationDisabled || !state.canGoForward, "m1d-browser-forward", { title: "Forward to the next page." }),
+      navigationDisabled || !state?.canGoForward, "m1d-browser-forward", { title: "Forward to the next page." }),
     browserIconButton("Reload", "sync", () => { void navigateM1dBrowserHistory("reload"); },
-      state.kind !== "ready" || state.navigationStatus !== "loaded" || m1dBrowserOperationPending,
+      state?.kind !== "ready" || state.navigationStatus !== "loaded" || m1dBrowserOperationPending,
       "m1d-browser-reload", { title: "Reload this page." })
   );
   toolbar.append(history);
@@ -8544,42 +8495,26 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   addressForm.className = "reference-browser-address";
   addressForm.setAttribute("role", "group");
   addressForm.setAttribute("aria-label", "Address and navigation");
-  const address = inputField(m1dAddressValue || state.address || "", (value) => {
+  const address = inputField(m1dAddressValue || state?.address || "", (value) => {
     m1dAddressValue = value;
-  }, { placeholder: "https://example.com" });
+  }, { placeholder: "Enter a URL" });
   address.id = "m1d-reference-browser-address";
   address.setAttribute("aria-label", "Website address");
-  addressForm.append(address, browserIconButton("Go", "arrow-right", () => {
-    void navigateM1dReferenceBrowser(address.value);
-  }, state.kind !== "ready" || m1dBrowserOperationPending, "m1d-browser-go"));
+  address.disabled = m1dBrowserOperationPending;
   addressForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    void navigateM1dReferenceBrowser(address.value);
+    void submitM1dBrowserAddress(address.value);
+  });
+  address.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    m1dAddressValue = state?.address ?? "";
+    address.value = m1dAddressValue;
+    address.setSelectionRange(address.value.length, address.value.length);
   });
   toolbar.append(addressForm);
 
-  if (state.popupStatus && state.popupStatus !== "none") {
-    const popupBar = document.createElement("div");
-    popupBar.className = "reference-browser-popup-bar";
-    popupBar.setAttribute("role", "group");
-    popupBar.setAttribute("aria-label", "Sign-in window");
-    popupBar.append(
-      textElement("span", "Sign-in window"),
-      browserIconButton("Close sign-in window", "dismiss", () => {
-        void closeM1dPopup(state.browserId, state.popupGeneration);
-      }, m1dBrowserOperationPending || !state.popupGeneration, "m1d-browser-close-popup")
-    );
-    toolbar.append(popupBar);
-  }
-
-  toolbar.append(browserIconButton(
-    "Close browser",
-    "dismiss",
-    () => { void closeM1dReferenceBrowser(); },
-    m1dBrowserOperationPending,
-    "m1d-browser-close"
-  ));
-  panel.append(toolbar, status);
+  panel.append(toolbar);
   appendBrowserAgentControls(panel, toolbar, state);
   panel.append(textElement(
     "p",
@@ -8592,6 +8527,13 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   viewport.className = "reference-browser-viewport";
   viewport.setAttribute("role", "region");
   viewport.setAttribute("aria-label", "Website viewport");
+  if (state?.kind !== "ready" || !state.address || state.address === "about:blank") {
+    viewport.append(emptyState(
+      "globe",
+      "Open a website",
+      "Enter a URL above and press Enter to open it."
+    ));
+  }
   panel.append(viewport);
 
   if (m1dReferenceId && !packScreen) {
@@ -8609,15 +8551,17 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
     representations.className = "reference-browser-representations";
     representations.setAttribute("role", "group");
     representations.setAttribute("aria-label", "Page content to add to Chat");
-    const availableToAdd = state.kind === "ready" && state.visible && !state.overlayHidden &&
+    const availableToAdd = state?.kind === "ready" && state.visible && !state.overlayHidden &&
       !m1dBrowserOperationPending && !isWorkspaceBusy();
     for (const [value, label] of [
       ["text-and-viewport", "Visible text and viewport"],
       ["text", "Visible text"],
       ["viewport", "Viewport image"]
     ] as const) {
-      const textAvailable = state.collectorCapabilities.textVisibility === "supported";
-      const imageAvailable = state.collectorCapabilities.viewportRevision === "supported";
+      const textAvailable = state?.kind === "ready" &&
+        state.collectorCapabilities.textVisibility === "supported";
+      const imageAvailable = state?.kind === "ready" &&
+        state.collectorCapabilities.viewportRevision === "supported";
       const representationAvailable = value === "text"
         ? textAvailable
         : value === "viewport"
@@ -8626,6 +8570,13 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
       const option = button(label, () => {
         m1dPageRepresentation = value;
         addPageMenu.open = false;
+        const moreMenu = toolbar.querySelector<HTMLElement>("#m1d-browser-overflow-menu");
+        const more = document.getElementById("m1d-browser-more");
+        if (moreMenu instanceof HTMLElement && more instanceof HTMLButtonElement) {
+          moreMenu.hidden = true;
+          more.setAttribute("aria-expanded", "false");
+          more.focus();
+        }
         void readM1dPage();
       }, { disabled: !availableToAdd || !representationAvailable || m1dPageReviewDirty });
       option.setAttribute("aria-pressed", String(m1dPageRepresentation === value));
@@ -8635,8 +8586,19 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
       representations.append(option);
     }
     addPageMenu.append(representations);
-    panel.append(addPageMenu);
+    const moreMenu = toolbar.querySelector<HTMLElement>("#m1d-browser-overflow-menu");
+    moreMenu?.append(addPageMenu);
   }
+  status.textContent = m1dBrowserNotice || (m1dBrowserOpening
+    ? "Opening the app browser…"
+    : state?.kind === "ready"
+      ? state.navigationStatus === "loaded"
+        ? "Page content stays local until you add a snapshot to Chat."
+        : "Enter a URL above and press Enter to open it."
+      : packScreen
+        ? packOwner ? "Enter a URL above to open a website." : "Create or open a Pack workspace first."
+        : project ? "Enter a URL above to open a website." : "Open or create a Project first.");
+  panel.append(status);
   updateM1dReferenceBrowserPanel();
   return panel;
 }
@@ -8663,72 +8625,115 @@ function browserIconButton(
 function appendBrowserAgentControls(
   panel: HTMLElement,
   toolbar: HTMLElement,
-  browserState: ReferenceBrowserStateV3
+  browserState: ReferenceBrowserStateV3 | null
 ): void {
   const sharedHere = m1dBrowserAgentState.sharing &&
-    m1dBrowserAgentState.browserId === browserState.browserId;
+    m1dBrowserAgentState.browserId === browserState?.browserId;
   const sharedElsewhere = m1dBrowserAgentState.sharing && !sharedHere;
   const controls = document.createElement("div");
-  controls.className = "reference-browser-toolbar-group";
+  controls.className = "reference-browser-controls";
   controls.setAttribute("role", "group");
   controls.setAttribute("aria-label", "Browser access");
-  if (packScreen) {
-    const share = browserIconButton(
-      "Share page with agent",
-      "share",
-      () => {},
-      true,
-      "m1d-browser-share",
-      { title: "Agent browser control is not available in Pack mode." }
-    );
-    share.setAttribute("aria-pressed", "false");
-    controls.append(share);
-  } else {
-    const buttonLabel = sharedHere
-      ? "Stop sharing"
-      : sharedElsewhere ? "Share this page instead" : "Share page with agent";
-    const share = browserIconButton(
-      buttonLabel,
-      sharedHere ? "stop" : "share",
-      () => {
-        if (sharedHere) void stopSharingBrowserAgent(browserState.browserId);
-        else if (browserState.kind === "ready") void shareBrowserWithAgent(browserState.browserId);
-      },
-      m1dBrowserOperationPending || (!sharedHere &&
-        (browserState.kind !== "ready" || browserState.navigationStatus === "loading")),
-      "m1d-browser-share"
-    );
-    share.setAttribute("aria-pressed", String(sharedHere));
-    controls.append(share);
-  }
+  const share = browserIconButton(
+    sharedHere ? "Stop sharing" : sharedElsewhere ? "Share this page instead" : "Share page with agent",
+    "share-screen",
+    () => {
+      if (sharedHere && browserState) void stopSharingBrowserAgent(browserState.browserId);
+      else if (browserState?.kind === "ready") void shareBrowserWithAgent(browserState.browserId);
+    },
+    packScreen || m1dBrowserOperationPending || !browserState ||
+      (!sharedHere && (browserState.kind !== "ready" || browserState.navigationStatus === "loading")),
+    "m1d-browser-share",
+    packScreen ? { title: "Agent browser control is not available in Pack mode." } : {}
+  );
+  share.setAttribute("aria-pressed", String(sharedHere));
   if (sharedHere) {
-    controls.append(browserIconButton(
+    share.classList.add("reference-browser-share-button", "is-shared");
+    updateFluentButton(share, { children: [
+      fluentIconContainerElement("share-screen"),
+      fluentTextElement("span", "Shared", "reference-browser-share-label")
+    ] });
+  } else {
+    share.classList.add("reference-browser-share-button");
+  }
+  controls.append(share);
+
+  const overflow = document.createElement("div");
+  overflow.className = "reference-browser-overflow";
+  const more = browserIconButton("More browser actions", "more", () => {
+    menu.hidden = !menu.hidden;
+    more.setAttribute("aria-expanded", String(!menu.hidden));
+    if (!menu.hidden) {
+      menu.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+    }
+  }, false, "m1d-browser-more");
+  more.setAttribute("aria-haspopup", "true");
+  more.setAttribute("aria-expanded", "false");
+  more.setAttribute("aria-controls", "m1d-browser-overflow-menu");
+  const menu = document.createElement("div");
+  menu.id = "m1d-browser-overflow-menu";
+  menu.className = "reference-browser-overflow-menu";
+  menu.setAttribute("role", "group");
+  menu.setAttribute("aria-label", "More browser actions");
+  menu.hidden = true;
+  menu.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    menu.hidden = true;
+    more.setAttribute("aria-expanded", "false");
+    more.focus();
+  });
+  const addMenuAction = (
+    label: string,
+    action: () => void | Promise<void>,
+    disabled: boolean,
+    id: string
+  ): void => {
+    const item = button(label, () => {
+      menu.hidden = true;
+      more.setAttribute("aria-expanded", "false");
+      void action();
+    }, { className: "button button-quiet reference-browser-overflow-item", disabled });
+    item.id = id;
+    menu.append(item);
+  };
+  if (browserState && sharedHere) {
+    addMenuAction(
       "Take control",
-      "dismiss",
-      () => { void stopSharingBrowserAgent(browserState.browserId); },
+      () => stopSharingBrowserAgent(browserState.browserId),
       m1dBrowserOperationPending,
-      "m1d-browser-take-control",
-      { title: "Stop sharing and take control of the browser." }
-    ));
-  } else if (browserState.controlState === "app" || browserState.controlState === "manual") {
+      "m1d-browser-take-control"
+    );
+  } else if (browserState &&
+      (browserState.controlState === "app" || browserState.controlState === "manual")) {
     const takingControl = browserState.controlState === "app";
-    controls.append(browserIconButton(
+    addMenuAction(
       takingControl ? "Take control" : "Return control",
-      takingControl ? "stop" : "arrow-redo",
-      () => { void handoffM1dBrowser(takingControl); },
+      () => handoffM1dBrowser(takingControl),
       browserState.kind !== "ready" || !browserState.visible || browserState.overlayHidden ||
         m1dBrowserOperationPending,
       takingControl ? "m1d-browser-take-control" : "m1d-browser-return-control"
-    ));
+    );
   }
-  controls.append(browserIconButton(
-    "Browser access information",
-    "info",
-    () => browserSafetyDialog.showModal(),
-    false,
-    "m1d-browser-safety"
-  ));
+  addMenuAction("Browser access information", () => browserSafetyDialog.showModal(), false, "m1d-browser-safety");
+  if (browserState?.popupStatus && browserState.popupStatus !== "none") {
+    addMenuAction(
+      "Close sign-in window",
+      () => closeM1dPopup(browserState.browserId, browserState.popupGeneration),
+      m1dBrowserOperationPending || !browserState.popupGeneration,
+      "m1d-browser-close-popup"
+    );
+  }
+  addMenuAction(
+    "Close browser",
+    () => closeM1dReferenceBrowser(),
+    m1dBrowserOperationPending,
+    "m1d-browser-close"
+  );
+  overflow.append(more, menu);
+  controls.append(share, overflow);
   toolbar.append(controls);
+
   const notice = textElement(
     "p",
     m1dBrowserAgentState.error ??
@@ -8737,7 +8742,7 @@ function appendBrowserAgentControls(
         : sharedHere
           ? "The agent can read and act on this page without asking while sharing is on."
           : "Sharing is off. The agent cannot read or control this page."),
-    "reference-browser-agent-status"
+    `reference-browser-agent-status${m1dBrowserAgentState.error ? "" : " visually-hidden"}`
   );
   notice.setAttribute("role", "status");
   notice.setAttribute("aria-live", "polite");
@@ -8956,7 +8961,6 @@ function updateM1dReferenceBrowserPanel(): void {
   const sharedHere = m1dBrowserAgentState.sharing &&
     m1dBrowserAgentState.browserId === state.browserId;
   for (const [id, disabled] of [
-    ["m1d-browser-go", state.kind !== "ready" || m1dBrowserOperationPending],
     ["m1d-browser-back", state.kind !== "ready" || state.navigationStatus === "loading" ||
       m1dBrowserOperationPending || !state.canGoBack],
     ["m1d-browser-forward", state.kind !== "ready" || state.navigationStatus === "loading" ||
@@ -9043,15 +9047,17 @@ async function handoffM1dBrowser(takeOver: boolean): Promise<void> {
 }
 
 async function navigateM1dReferenceBrowser(value: string): Promise<void> {
+  const address = normalizeBrowserAddress(value);
+  if (!address) return;
   await runM1dBrowserOperation(async () => {
     const state = m1dReferenceBrowserState;
     if (!state || state.kind !== "ready") throw new Error("The reference browser is not available.");
-    m1dAddressValue = value;
+    m1dAddressValue = address;
     m1dBrowserNotice = "Opening the page…";
     updateM1dReferenceBrowserPanel();
     const result = await window.demoCreator.referenceBrowser.navigateReference(
       state.browserId,
-      value
+      address
     );
     const current = m1dReferenceBrowserState;
     if (!current || current.kind !== "ready" || current.browserId !== state.browserId ||
@@ -9061,8 +9067,18 @@ async function navigateM1dReferenceBrowser(value: string): Promise<void> {
         current.pageRevision >= result.pageRevision &&
         current.navigationStatus !== "loading" && result.navigationStatus === "loading");
     if (!newerCompletion) m1dReferenceBrowserState = result;
-    m1dAddressValue = result.address ?? value;
+    m1dAddressValue = result.address ?? address;
   });
+}
+
+async function submitM1dBrowserAddress(value: string): Promise<void> {
+  if (!normalizeBrowserAddress(value) || m1dBrowserOperationPending) return;
+  if (m1dReferenceBrowserState?.kind !== "ready") {
+    await openSharedBrowser();
+  }
+  if (m1dReferenceBrowserState?.kind === "ready") {
+    await navigateM1dReferenceBrowser(value);
+  }
 }
 
 async function navigateM1dBrowserHistory(action: "back" | "forward" | "reload"): Promise<void> {
@@ -9402,6 +9418,7 @@ async function closeM1dReferenceBrowser(): Promise<void> {
     const state = m1dReferenceBrowserState;
     if (!state) {
       m1dBrowserPaneOpen = false;
+      m1dBrowserTabActive = false;
       return;
     }
     m1dBrowserCleanup.remember(state.browserId);
@@ -9414,11 +9431,20 @@ async function closeM1dReferenceBrowser(): Promise<void> {
       m1dReferenceBrowserState = null;
     }
     m1dBrowserPaneOpen = false;
+    m1dBrowserTabActive = false;
     m1dBrowserNotice = result.kind === "cleanup-pending"
       ? "Browser cleanup is still pending."
       : "Browser closed.";
     render();
   });
+  if (!m1dBrowserPaneOpen && !m1dReferenceBrowserState) {
+    const canvasTab = canvasTabs.querySelector<HTMLElement>('[role="tab"]');
+    if (canvasTab) canvasTab.focus();
+    else {
+      canvasTitle.tabIndex = -1;
+      canvasTitle.focus();
+    }
+  }
 }
 
 function updateM1dCleanupButton(): void {
@@ -11828,7 +11854,6 @@ mustGet<HTMLButtonElement>("#show-chat").addEventListener("click", () =>
 canvasTabs.addEventListener("keydown", handleEditionCanvasTabKeydown);
 configurePanelSplitter(projectsSplitter, "projects");
 configurePanelSplitter(chatSplitter, "chat");
-configureBrowserPaneSplitter();
 window.addEventListener("resize", syncPanelLayout);
 window.demoCreator.onProjectAutosaveState(receiveAutosaveState);
 window.demoCreator.onSdkCanvasNavigation(receiveSdkCanvasNavigation);

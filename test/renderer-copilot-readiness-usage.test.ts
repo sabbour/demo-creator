@@ -16,7 +16,7 @@ type MockElement = {
   focusCount: number;
   parentElement: { getBoundingClientRect(): LayoutBounds } | null;
   getBoundingClientRect(): LayoutBounds;
-  classList: { toggle(name: string, force: boolean): void };
+  classList: { toggle(name: string, force?: boolean): void; contains(name: string): boolean };
   style: {
     left: string;
     top: string;
@@ -52,7 +52,16 @@ function mockElement(textContent = ""): MockElement {
     focusCount: 0,
     parentElement: null,
     getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 }),
-    classList: { toggle() {} },
+    classList: (() => {
+      const names = new Set<string>();
+      return {
+        toggle(name: string, force?: boolean) {
+          if (force ?? !names.has(name)) names.add(name);
+          else names.delete(name);
+        },
+        contains: (name: string) => names.has(name),
+      };
+    })(),
     style: {
       left: "",
       top: "",
@@ -160,7 +169,7 @@ test("Settings Copilot card shows checking state and the reported account identi
   assert.equal(account.textContent, "Provided by the GitHub account on https://github.example.");
 });
 
-test("Copilot usage renders request counts, unknown values, and an accessible ring", async () => {
+test("Copilot usage shows only premium requests in the ring and popover", async () => {
   const source = await readRendererSource();
   const ring = mockElement();
   const button = mockElement();
@@ -177,16 +186,6 @@ test("Copilot usage renders request counts, unknown values, and an accessible ri
     buckets: [
       {
         name: "Chat",
-        unlimited: false,
-        entitlementRequests: 120.5,
-        usedRequests: 12.25,
-        remainingPercentage: 89.8,
-        overage: 0,
-        usageAllowedWithExhaustedQuota: null,
-        overageAllowedWithExhaustedQuota: null
-      },
-      {
-        name: "Premium Requests",
         unlimited: true,
         entitlementRequests: null,
         usedRequests: null,
@@ -194,9 +193,19 @@ test("Copilot usage renders request counts, unknown values, and an accessible ri
         overage: null,
         usageAllowedWithExhaustedQuota: null,
         overageAllowedWithExhaustedQuota: null
+      },
+      {
+        name: "Premium Interactions",
+        unlimited: false,
+        entitlementRequests: 300,
+        usedRequests: 279,
+        remainingPercentage: 7,
+        overage: 0,
+        usageAllowedWithExhaustedQuota: null,
+        overageAllowedWithExhaustedQuota: null,
+        resetDate: "2026-12-01T00:00:00.000Z"
       }
-    ],
-    ring: { name: "Chat", usedPercentage: 10.2 }
+    ]
   };
   const context = {
     copilotUsage: usage,
@@ -213,36 +222,30 @@ test("Copilot usage renders request counts, unknown values, and an accessible ri
       createTextNode: (text: string) => mockElement(text)
     }
   } as unknown as TestContext;
-  context.quotaPolicyLabel = loadFunction(source, "quotaPolicyLabel", context);
-  context.renderCopilotQuotaBucket = loadFunction(source, "renderCopilotQuotaBucket", context);
+  context.premiumQuotaBucket = loadFunction(source, "premiumQuotaBucket", context);
+  context.premiumUsedPercentage = loadFunction(source, "premiumUsedPercentage", context);
+  context.renderPremiumUsage = loadFunction(source, "renderPremiumUsage", context);
   const render = loadFunction(source, "renderCopilotUsage", context);
 
   render();
-  assert.equal(status.textContent, "Copilot account usage is available.");
-  assert.equal(button.attributes.get("aria-label"), "Copilot usage: available. Open usage details.");
-  assert.equal(ring.hidden, false);
-  assert.equal(ring.textContent, "10%");
-  assert.equal(ring.attributes.get("aria-label"), "Chat: 10.2% used");
-  assert.equal(ring.styleValues.get("--copilot-usage-used"), "10.2%");
+  assert.equal(status.hidden, true);
+  assert.equal(button.attributes.get("aria-label"), "Premium requests: 93% used. Open details.");
+  assert.equal(ring.styleValues.get("--copilot-usage-used"), "93%");
+  assert.equal(ring.classList.contains("is-high"), true);
   assert.equal(lastChecked.hidden, false);
-  assert.match(lastChecked.textContent, /^Last checked /);
   const rendered = buckets.children.map(textContent).join("\n");
-  assert.match(rendered, /Entitlement: 120.5 requests/);
-  assert.match(rendered, /Used: 12.25 requests/);
-  assert.match(rendered, /Additional requests: 0 requests/);
-  assert.match(rendered, /Premium Requests/);
-  assert.match(rendered, /Entitlement: Unlimited/);
-  assert.match(rendered, /Remaining: Not reported/);
+  assert.match(rendered, /93% used/);
+  assert.match(rendered, /279 of 300 requests used/);
+  assert.match(rendered, /Resets /);
+  assert.doesNotMatch(rendered, /Chat|Unlimited/);
 
-  Object.assign(usage, {
-    state: "stale",
-    message: "The last checked values are shown."
-  });
+  usage.buckets = [usage.buckets[0]!];
   render();
-  assert.equal(ring.hidden, true);
-  assert.equal(status.textContent, "The last checked values are shown.");
+  assert.equal(status.textContent, "This account does not report premium requests.");
+  assert.equal(button.attributes.get("aria-label"), "Premium requests: not available. Open details.");
+  assert.equal(ring.classList.contains("is-unknown"), true);
+  assert.equal(buckets.children.length, 0);
 });
-
 test("usage popover returns focus and refreshes stale data on open", async () => {
   const source = await readRendererSource();
   const popover = mockElement();
@@ -388,14 +391,16 @@ test("usage refresh shows checking and ignores old responses, failures, and acco
   } as unknown as TestContext;
   const render = loadFunction(source, "renderCopilotUsage", context);
   context.renderCopilotUsage = render;
-  context.renderCopilotQuotaBucket = () => mockElement();
+  context.premiumQuotaBucket = loadFunction(source, "premiumQuotaBucket", context);
+  context.premiumUsedPercentage = loadFunction(source, "premiumUsedPercentage", context);
+  context.renderPremiumUsage = loadFunction(source, "renderPremiumUsage", context);
   context.isCurrentCopilotUsageSnapshot = loadFunction(source, "isCurrentCopilotUsageSnapshot", context);
   const refresh = loadFunction(source, "refreshCopilotUsage", context);
 
   const olderResponse = refresh(true) as Promise<void>;
-  assert.equal(status.textContent, "Checking Copilot usage.");
+  assert.equal(status.textContent, "Checking premium requests.");
   assert.equal(refreshButton.disabled, true);
-  assert.equal(ring.hidden, true);
+  assert.equal(ring.classList.contains("is-unknown"), true);
   const olderFailure = refresh(true) as Promise<void>;
   const newest = refresh(true) as Promise<void>;
   newestResponse.resolve({
@@ -419,11 +424,11 @@ test("usage refresh shows checking and ignores old responses, failures, and acco
   oldFailure.reject(new Error("Old refresh failed."));
   await Promise.all([olderResponse, olderFailure]);
   assert.equal((context.copilotUsage as { message: string }).message, "Newest result.");
-  assert.equal(status.textContent, "Newest result.");
+  assert.equal(status.textContent, "This account does not report premium requests.");
 
   const staleAccount = refresh(true) as Promise<void>;
   await staleAccount;
   assert.equal((context.copilotUsage as { message: string }).message, "Newest result.");
   assert.match(status.textContent, /newer Copilot usage result/i);
-  assert.equal(ring.hidden, true);
+  assert.equal(ring.classList.contains("is-unknown"), true);
 });

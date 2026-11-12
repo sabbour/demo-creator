@@ -26,5 +26,5 @@ export function navigationNotice(state: ReferenceBrowserStateV3): string | null 
   if (state.navigationStatus === "loaded") return "Page loaded. Read it again before review.";
   if (state.navigationStatus !== "failed") return null;
   const reason = state.navigationError === undefined ? undefined : errors[state.navigationError];
-  return `${reason ?? "The browser could not load the page."} Enter an address and choose Go to retry.`;
+  return `${reason ?? "The browser could not load the page."} Enter an address and press Enter to retry.`;
 }

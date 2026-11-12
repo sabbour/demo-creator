@@ -29,11 +29,11 @@ automatic text redaction does not remove it from pixels. This direction adds
 no approval or confirmation.
 
 **Browser workspace scope change — approved on 2026-11-11.** Ahmed Sabbour
-approved the shared browser pane, familiar navigation controls, one **Add
+approved the shared browser, familiar navigation controls, one **Add
 page to Chat** control, and a timestamped, inspectable, removable snapshot
 chip in the normal Chat composer. CAP-24 remains the canonical capture and
-snapshot contract; CAP-26 and ADR 0020 define pane placement. No Connect step
-or separate browser Send is required. This approval does not establish
+snapshot contract; CAP-26 and ADR 0020 record the earlier pane placement. No
+Connect step or separate browser Send is required. This approval does not establish
 implementation or live GUI acceptance.
 
 **Live agent control — approach accepted on 2026-11-11.** The author requested
@@ -55,6 +55,14 @@ Send rules and CAP-25 sharing rules remain unchanged.
 records the accepted placement decision. Approval does not establish
 implementation, acceptance, release, or deployment. CAP-26 acceptance
 criteria remain **Planned**.
+
+**Browser tab presentation — user directed on 2026-11-12.** Show the shared
+browser in the canvas as a **Browser** tab instead of a separate pane. Keep
+the current workspace tab beside it. In Pack mode, label that tab
+**Pack workspace**. The top-bar globe opens or activates the Browser tab. The
+tab's close control closes the browser. This direction changes placement,
+toolbar, and address entry. The existing capture, sharing, and owner rules
+still apply.
 
 **Approval record:** The parent Coordinator reports that Ahmed Sabbour chose
 **Approve the revised M1d plan (Recommended)** on **2026-11-08**. The approved
@@ -118,9 +126,9 @@ Goals:
   access. The author completes them.
 - The capture browser doesn't make changes in a real tenant without explicit
   approval.
-- CAP-26 adds no browser tabs, detached browser window, stored split layout,
-  or new navigation or keyboard commands. It does not add Pack Chat or merge
-  Project and Pack conversations.
+- CAP-26 adds one Browser tab in the canvas. It adds no detached browser
+  window, stored split layout, or new navigation or keyboard commands. It
+  does not add Pack Chat or merge Project and Pack conversations.
 
 ## Intended behavior and requirements
 
@@ -622,7 +630,8 @@ policy remains outside this extension.
 
 This section records the accepted snapshot and normal Send rules. CAP-26
 supersedes only its Browser-only placement and text-control toolbar with a
-shared pane and icon controls. The other CAP-24 rules below remain unchanged.
+shared Browser tab and icon controls. The other CAP-24 rules below remain
+unchanged.
 
 Keep the existing WebView2 browser from ADR 0014. Open it as a normal tab in
 the middle canvas, beside the other workspace tabs, with Chat still available.
@@ -717,7 +726,7 @@ the author's WebView2 page open. Revoking live sharing does not delete an
 independent CAP-23 snapshot or change its normal Send checks. An action that
 has already run cannot be recalled or undone.
 
-### CAP-26: Shared browser pane and icon controls — Approved on 2026-11-11
+### CAP-26: Shared browser tab and icon controls — Approved on 2026-11-11
 
 **Status:** Approved on 2026-11-11. Acceptance evidence: **Planned**.
 
@@ -753,11 +762,11 @@ design targets, not measurements from a running prototype.
 
 | Current task | Required browser placement and behavior |
 | --- | --- |
-| Pack creation | Open the pane beside the creation workspace. Keep the creation draft intact. Support manual browsing without a Demo project or generated Pack. |
-| Pack editing | Open the same pane beside the Pack editor. Keep unsaved edits and the selected component intact. |
-| Pack preview | Keep the browser beside the interactive gallery. Do not navigate the gallery to the live website. |
-| Resources (references) | Keep the resource list or resource details beside the browser. **Open in Browser** uses this pane. |
-| Recording preview | Keep the local recording player beside the browser. Keep the recording, playhead, and playback controls intact. Do not load the recording into the live browser. |
+| Pack creation | Open the Browser tab from the canvas. Keep the creation draft intact. Support manual browsing without a Demo project or generated Pack. |
+| Pack editing | Open the Browser tab from the canvas. Keep unsaved edits and the selected component intact. |
+| Pack preview | Open the Browser tab from the canvas. Do not navigate the interactive gallery to the live website. |
+| Resources (references) | Keep the resource list or details intact when the Browser tab is active. **Open in Browser** activates that tab. |
+| Recording preview | Keep the local recording player intact when the Browser tab is active. Keep the recording, playhead, and playback controls intact. Do not load the recording into the live browser. |
 
 Keep Chat available only where the current workspace already supports it.
 Do not show Pack Chat or give Pack generation browser tools.
@@ -766,10 +775,9 @@ In Pack mode, disable **Share page with agent** with this explanation:
 Enable **Add page to Chat** only for an existing supported snapshot consumer.
 Keep native navigation and manual control available for the Pack owner.
 
-Provide one **Open browser** icon in the shared workspace command area.
-Use the same placement and accessible name in all five views. Keep
-`nav-browser` as an entry point that opens or focuses this pane. It no longer
-requires a separate Browser-only view after approval.
+Provide one **Open browser** globe in the shared workspace command area.
+Use it in all five views to open or activate the Browser tab. Do not add a
+Browser item to the sidebar.
 
 The `openProjectReference` and `openPackReference` routes in
 `src\main\reference-browser.ts` open saved references. CAP-26 adds the typed
@@ -782,7 +790,9 @@ Main rechecks that binding after asynchronous startup.
 If cleanup is pending or the binding changes, no browser becomes available.
 
 If no browser exists, the request opens one owned WebView2 host at
-`about:blank`. Show an empty address field named **Website address**.
+`about:blank`. Show an address field named **Website address** with the
+placeholder **Enter a URL**. Show an empty state with a browser icon, the
+heading **Open a website**, and one line of help text.
 Do not save a synthetic reference or navigate to an external site.
 Sharing remains off and unavailable until the current page meets CAP-25's
 HTTP or HTTPS and single-page checks.
@@ -797,7 +807,7 @@ before generation. `PackCreatorBrowserOwnerRegistry` supplies its current
 not a generated Pack ID, saved reference, or Demo project.
 Do not create a second owner registry.
 
-Before a Pack workspace exists, the pane can show its empty local UI.
+Before a Pack workspace exists, the Browser tab can show its empty local UI.
 Do not start a native host or permit navigation. Explain:
 **Create or open a Pack workspace first.**
 The existing workspace action validates the brief and establishes the owner.
@@ -805,46 +815,35 @@ It does not need a generated candidate or saved reference.
 After that action completes, **Open browser** uses the reference-free request.
 Do not create or save a workspace implicitly from a browser action.
 
-If the browser already exists, **Open browser** focuses it without a reload.
+If the browser already exists, **Open browser** activates its tab without a
+reload.
 An explicit **Open in Browser** action navigates that same browser to the
 selected reference. It does not create a second instance.
 
 #### Layout and lifetime
 
-Use one app-level pane within each trusted app window. Main binds the browser
-to that window's current Project or Pack owner. This is shared presentation,
-not one browser shared across owners or windows.
+Use one app-owned browser tab in each trusted app window. Main binds the
+browser to that window's current Project or Pack owner. This is one browser
+per window and owner, not one browser shared across owners or windows.
 
-Place the browser to the right of the active work area, inside the center
-workspace. Keep existing Chat placement and Pack-mode visibility unchanged.
-At a center-workspace width of at least 720 CSS pixels, use a side-by-side
-split. Start with a 360-pixel browser pane. Keep at least 320 pixels for the
-work area.
+Place the Browser tab beside the current canvas tab. Selecting it fills the
+canvas with the browser. Keep the current workspace tab beside it. In Pack
+mode, label that tab **Pack workspace**. Keep the current task state intact
+while the author switches between the Browser and workspace tabs. Keep Chat
+placement and Pack-mode visibility unchanged.
 
-Provide a keyboard-accessible splitter. Its accessible name is **Resize
-browser pane**. Arrow keys change the split within those bounds.
-
-Below 720 CSS pixels, place the browser below the work area. Use a vertical
-splitter with the same accessible name. Keep both regions available through
-their own scroll areas. Do not silently close the browser or hide its sharing
-controls.
-
-The native viewport fills the pane below its controls. Remove the fixed
-480-pixel viewport minimum for this presentation. At small heights, let the
-surrounding work area scroll. Keep the toolbar and close action reachable.
-Use the existing native bounds, clipping, overlay, and focus acknowledgements.
-Do not draw native content above app controls or recording controls.
+The native viewport fills the canvas below the compact toolbar and safety
+line. Keep the toolbar and browser close action reachable. Use the existing
+native bounds, clipping, overlay, and focus acknowledgements. Do not draw
+native content above app controls or recording controls.
 
 Keep one browser instance while the author switches between the five views
 under the same owner. Keep its page, history, address draft, scroll position,
 and current sign-in state. Do not reload the page on a view change.
 Keep the native manual-control state and main-owned sharing generation.
-Within a Project owner, view selection alone does not stop sharing or cancel
-a supported browser Chat request. Pack mode does not gain agent control.
-
-Keep the pane and its sharing badge visible during those view changes.
-If a layout must hide the browser, revoke agent access before hiding it.
-Existing overlay gates still apply during a temporary native hide.
+Revoke sharing before the author switches from the Browser tab to another
+canvas tab. Do not switch tabs if main cannot confirm revocation. Pack mode
+does not gain agent control.
 
 **Close browser** revokes sharing before browser teardown. It cancels affected
 Chat work under CAP-25. It then closes the owned host under its cleanup
@@ -860,60 +859,63 @@ profile, page observation, or conversation to another owner.
 
 #### Compact icon toolbar
 
-Group controls by purpose: navigation, address, page actions, and pane actions.
-Keep one row when the pane has enough space. Otherwise use two ordered rows:
-navigation and address first, then page and pane actions. Allow further
-reflow for large text. Do not clip the address or hide revocation controls.
-Remove the text **Go** button. Enter in the address field performs navigation.
+Use one compact toolbar row. Put Back, Forward, and Reload at the left. Put
+the address field after them, then the sharing toggle and the **More** button.
+Keep the address field usable on narrow canvases. Keep less common actions in
+the **More** menu. Do not hide revocation controls.
+
+Use **Enter a URL** as the address placeholder. Enter in the address field
+performs navigation. Escape restores the current address if the author has not
+submitted an edit. If the address has no scheme, prepend `https://`. For
+`localhost`, `127.0.0.1`, and `[::1]`, with an optional port, prepend
+`http://`. Leave explicit schemes unchanged so existing main-process
+validation can reject unsupported schemes and credentials.
 
 Use regular Fluent glyphs with a consistent 20-pixel visible size.
 Use at least 32 × 32 CSS-pixel button targets. Keep 4-pixel gaps within groups
-with `--size40`. Keep 8-pixel group gaps with `--size80`.
-Use `--borderRadiusMedium`, the existing body font, and neutral surfaces.
-Use brand color only for active sharing and selected pane actions.
+with `--size40`. Use `--borderRadiusMedium`, the existing body font, and
+neutral surfaces. Use brand color only for active sharing and selected tabs.
 
-| Order | Icon intent | Accessible name and tooltip | State and effect |
-| --- | --- | --- | --- |
-| 1 | Left arrow | **Back** — Back to the previous page. | Reflect native history availability. |
-| 2 | Right arrow | **Forward** — Forward to the next page. | Reflect native history availability. |
-| 3 | `sync` | **Reload page** — Reload this page. | Keep the existing native reload action. Disable it during loading or an unavailable native transition. |
-| 4 | Address field | **Website address** | Show the actual address after navigation. Preserve an unfinished address edit until submit or cancel. |
-| 5 | Page with add mark | **Add page to Chat** — Add a local page snapshot to Chat. | Keep CAP-24's representation menu and snapshot rules for an existing supported consumer. Disable unsupported consumers or representations with an explanation. |
-| 6 | App Copilot mark | **Share page with agent** / **Stop sharing** — Allow agent access. / End agent access. | Use one toggle with `aria-pressed`. Main acknowledgement sets the active state. Disable sharing in Pack mode. |
-| 7 | Hand / return arrow | **Take control** / **Return control** — Stop agent actions and use the page. / Return browser control to the app. | Use one handoff slot. Apply the state rules below. |
-| 8 | Information | **Browser access information** — Read the browser access limits. | Open the accessible information popover. |
-| 9 | Window with dismiss mark | **Close sign-in window** — Close this sign-in window. | Show only while the owned sign-in popup exists. Use its current browser ID and popup generation. Preserve the existing popup-close checks. |
-| 10 | `dismiss` | **Close browser** — Close this browser and end agent access. | Revoke access before close. Keep this action reachable during loading and agent work. |
+| Location | Icon or control | Accessible name and behavior |
+| --- | --- | --- |
+| Toolbar | Left arrow | **Back** — Back to the previous page. Reflect native history availability. |
+| Toolbar | Right arrow | **Forward** — Forward to the next page. Reflect native history availability. |
+| Toolbar | `sync` | **Reload** — Reload this page. Disable it during loading or an unavailable native transition. |
+| Toolbar | Address field | **Website address** — Show the actual address after navigation. Preserve an unfinished edit until submit or Escape. |
+| Toolbar | Screen with arrow | **Share page with agent** / **Stop sharing** — Use one toggle with `aria-pressed`. Disable sharing in Pack mode. |
+| More | Page with add mark | **Add page to Chat** — Keep CAP-24's representation menu and snapshot rules for an existing supported consumer. |
+| More | Hand / return arrow | **Take control** / **Return control** — Use one handoff slot. Apply the state rules below. |
+| More | Information | **Browser access information** — Open the accessible information popover. |
+| More | Window with dismiss mark | **Close sign-in window** — Show only while the owned sign-in popup exists. Keep its current browser ID and popup generation checks. |
+| More | `dismiss` | **Close browser** — Revoke access before close. Keep this action reachable during loading and agent work. |
 
 Use the existing `sync` and `dismiss` aliases where applicable.
-Reuse the app's Copilot mark for sharing.
+Use the installed Fluent share-screen glyph for the sharing toggle.
 Add missing glyphs from the installed Fluent icon set through the existing
 helper. Do not use emoji, text arrows, or unrelated symbols as icons.
 
 While a sign-in popup exists, the current native navigation contract rejects
-main-page navigation. Keep the conditional close icon reachable.
+main-page navigation. Keep the conditional close action in **More**.
 Disable main-page navigation controls until the popup closes.
 Do not replace popup close with browser close.
 
-Tab order follows the table and visual row order. Skip disabled actions.
+Tab order follows the toolbar and menu order. Skip disabled actions.
 Show tooltips on hover and keyboard focus. Give every icon button a name
 independent of its tooltip. Hide decorative glyphs from assistive technology.
 Use `--colorFocusRing` for visible focus. Keep focus on a control when its
 icon or accessible name changes.
 
-Enter submits the address. Escape restores the current address if an edit
-has not been submitted. Native focus transfers require acknowledgement.
-Escape closes a menu or popover and returns focus to its trigger.
+Escape closes the **More** menu and returns focus to its trigger. Native
+focus transfers require acknowledgement.
 
 #### Sharing and control feedback
 
-Show a visible badge beside the sharing toggle. Its text is **Not shared**
-when sharing is off and **Shared with agent** after main grants access.
-In Pack mode, show **Not shared** beside the disabled sharing toggle.
-Use `--colorBrandBackground2` and `--colorBrandForeground1` for the shared
-badge. Do not rely on color alone. Expose the text through a polite status
-region. The existing badge helper hides its content from assistive technology,
-so provide equivalent accessible status text.
+When sharing is off, show only the sharing icon. After main grants access,
+show the icon in a green-tinted pill with the label **Shared**. Give the
+toggle the accessible name **Stop sharing** and set `aria-pressed` to true.
+Use `--colorBrandBackground2` and `--colorBrandForeground1` for the pill.
+Expose **Not shared** or **Shared with agent** through a polite status region.
+In Pack mode, disable the sharing icon and expose **Not shared**.
 
 Show **Connecting…** while main establishes a share. Show **Stopping…** while
 revocation drains pending work. Do not report successful sharing or completed
@@ -1063,22 +1065,23 @@ values are rejected. These checks cannot identify every possible secret field.
   controller and SDK wiring. These tests do not establish packaged GUI or
   live-site acceptance.
 
-### Accepted shared-pane boundary (CAP-26)
+### Accepted shared-browser boundary (CAP-26)
 
 [ADR 0020](../architecture/decisions/0020-shared-browser-workspace-pane.md)
-records app-level presentation independent of the selected canvas.
+records the earlier pane placement. The 2026-11-12 user direction changes
+that placement to a canvas tab.
 The existing main-owned browser and Playwright boundaries remain in force.
-The pane does not own or invent a second browser identity.
+The Browser tab does not own or invent a second browser identity.
 
 | Owner or boundary | Requirement |
 | --- | --- |
-| Trusted renderer | One shared pane renders navigation, sharing, status, and layout for all five views. View selection changes layout, not browser authority. |
+| Trusted renderer | One shared Browser tab presents navigation and sharing controls when selected. Tab selection does not change browser authority. |
 | Main browser owner | Resolve the current window and Project or draft Pack binding. The reference-free request opens a blank owned host without a reference ID. Reject foreign or stale requests. Revoke and complete cleanup before an owner replacement. |
-| Native WebView2 host | Reuse the owned page and profile. Apply current bounds, visibility, focus, input, and overlay checks after each split or view change. Preserve the conditional popup-close operation and its generation checks. |
+| Native WebView2 host | Reuse the owned page and profile. Apply current bounds, visibility, focus, input, and overlay checks after each tab or view change. Preserve the conditional popup-close operation and its generation checks. |
 | Project Chat and Chat-batch | Keep CAP-25's six tools and request-scoped sharing generation. Instructions must permit explicit browser requests within that share without requiring a story edit. Keep observed page content untrusted. Use the existing reply message with unchanged story data for a browser-only answer. |
-| Pack mode and other request types | Browser placement does not enable Pack Chat. Keep the current hidden Chat panel and tool-free Pack generation. Description-only requests remain tool-free. |
+| Pack mode and other request types | Browser-tab placement does not enable Pack Chat. Keep the current hidden Chat panel and tool-free Pack generation. Description-only requests remain tool-free. |
 | Pack gallery | Keep ADR 0017's separate helper, isolation policy, and preview-mode rules. Generated Pack code receives no browser control or debugging endpoint. |
-| Resources and recording preview | Keep their existing file, media, capture, and Send boundaries. Pane access does not upload a recording or resource, grant evidence rights, or save a new reference. |
+| Resources and recording preview | Keep their existing file, media, capture, and Send boundaries. Browser-tab access does not upload a recording or resource, grant evidence rights, or save a new reference. |
 
 CAP-23 snapshot selection and normal Send remain independent of sharing.
 An icon-only **Add page to Chat** action changes presentation, not authority
@@ -1743,7 +1746,7 @@ The existing response timeout and candidate validation remain unchanged.
 
 For CAP-26, preserve the active draft and resource or recording selection when
 browser opening, navigation, sharing, or layout fails. Show the actual error
-in the pane's status area. A share failure must not appear as successful
+in the Browser tab's status area. A share failure must not appear as successful
 agent access.
 
 If native bounds, focus, ownership, or cleanup are uncertain, block new
@@ -1785,19 +1788,20 @@ The following cases belong to the wider Proposed M2 flow:
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| The browser is available beside all five tasks (CAP-26). | In the real app, open the pane during Pack creation, Pack editing, Pack preview, Resources, and recording preview. Verify that no view change is required. Check Pack creation without a Demo project or generated candidate. Check retained drafts, selected resources, gallery state, and recording playhead. Verify hidden Chat and disabled agent sharing in Pack mode. Confirm Pack generation receives no browser tools. | Planned |
-| One browser survives same-owner view and layout changes (CAP-26). | Use host spies to count one browser creation. Navigate and scroll a local page. Type an unfinished address. Switch applicable views and resize. Verify the same browser ID, history, page, address draft, and control state. Under a Project owner, verify the same sharing generation. Confirm no reload or implicit capture. Verify native behavior separately. | Planned |
+| The Browser tab is available for all five tasks (CAP-26). | In the real app, open the Browser tab during Pack creation, Pack editing, Pack preview, Resources, and recording preview. Verify that each task remains available from its Workspace tab. Check Pack creation without a Demo project or generated candidate. Check retained drafts, selected resources, gallery state, and recording playhead. Verify hidden Chat and disabled agent sharing in Pack mode. Confirm Pack generation receives no browser tools. | Planned |
+| Address entry adds the required scheme (CAP-26). | Submit `google.com` and `www.example.com/path`; verify that the browser opens them with `https://`. Submit `localhost`, `127.0.0.1`, and `[::1]` with and without ports; verify that the browser opens them with `http://`. Verify that explicit unsupported schemes and credentials remain rejected by main-process validation. | Planned |
+| One browser survives same-owner tab and view changes (CAP-26). | Use host spies to count one browser creation. Navigate and scroll a local page. Type an unfinished address. Change views while Browser stays active and verify the same browser ID, history, page, address draft, and share. Switch to Workspace and verify sharing is revoked before the Browser tab is hidden. Confirm no reload or implicit capture. Verify native behavior separately. | Planned |
 | Reference-free opening uses a valid draft owner (CAP-26). | Start Pack creation with no workspace, saved reference, generated candidate, or Demo project. Verify no native host or navigation before the existing workspace action establishes ownership. Create the workspace from a valid brief. Open a blank host bound to its returned workspace ID, revision, and owner generation. Verify empty address, sharing off, no synthetic reference, and no generation request. Race startup with owner invalidation and pending cleanup. Verify that no stale host becomes available. Repeat reference-free opening under a Project owner. | Planned |
 | Opening and closing have distinct effects (CAP-26). | Submit a valid address with Enter. Reopen to focus without navigation. Open a saved reference in the same instance. Under a Project owner, close while shared. Verify cancellation, confirmed host cleanup, retained draft and snapshot, and sharing off after a new open. | Planned |
 | Owner changes do not transfer browser access (CAP-26). | Switch between Project and Pack owners while a tool is pending. Race owner replacement, revision invalidation, and late results. Verify old-share revocation, cleanup before replacement, rejected old-generation calls, and no cross-owner page or profile access. | Planned |
-| The toolbar has compact, accessible Fluent icon controls (CAP-26). | Check the defined order, icon names, tooltips, pressed state, native history availability, and Reload availability during loading. Use keyboard-only navigation and a screen reader. Verify Tab, Enter, Escape, focus retention, and splitter keys in the native app. Check that only one handoff control appears. Open an owned synthetic sign-in popup. Verify its conditional close icon, navigation blocking, generation-checked close, and the main browser staying open. | Planned |
-| Layout remains usable at small sizes and large text (CAP-26). | Test wide and narrow center workspaces on both sides of 720 CSS pixels. Test light and dark themes, Windows high contrast, 100% and 200% scale, and long addresses. Verify grouped rows, reachable revocation controls, visible focus, readable status, and no native overlap with Chat or recording controls. | Planned |
+| The toolbar has compact, accessible Fluent icon controls (CAP-26). | Check the defined order, icon names, tooltips, pressed state, native history availability, and Reload availability during loading. Use keyboard-only navigation and a screen reader. Verify tab arrow keys, Enter, Escape, focus retention, and More-menu dismissal in the native app. Check that only one handoff control appears. Open an owned synthetic sign-in popup. Verify its conditional close action, navigation blocking, generation-checked close, and the main browser staying open. | Planned |
+| The canvas and toolbar remain usable at small sizes and large text (CAP-26). | Test wide and narrow canvases. Test light and dark themes, Windows high contrast, 100% and 200% scale, and long addresses. Verify the address field, reachable revocation controls, visible focus, readable status, and no native overlap with Chat or recording controls. | Planned |
 | Sharing status follows main acknowledgement (CAP-26). | Delay sharing and revocation. Inject connection and native handoff failures. Verify Connecting/Stopping states, no premature shared badge, correct manual/app control, and immediate rejection of new actions after revocation. Verify that Return control does not restore a share or resume cancelled work. | Planned |
 | Safety information is compact but not hidden (CAP-26). | Verify the persistent local-debug line before sharing and while unshared. Verify no automatic popover on opening. Open the information popover with its icon. Verify keyboard dismissal and reopening. Check all six safety facts, accessible status text, and no extra confirmation or per-action prompt. | Planned |
 | Real Project Chat acts on the shared page without a story edit (CAP-26 and CAP-25). | With an approved synthetic setup and connected model, use the normal Project Chat composer. Share the owned browser. Send **Use the shared browser: navigate to https://example.com and report the page title.** Run through real Chat, not a direct controller call. Verify a recorded `browser_navigate` call, the same visible WebView2 page at the requested address, a `browser_snapshot` observation, and the actual page title in the reply. Verify unchanged story data and no required story-edit proposal. Keep the reported bug open until this check passes. | Planned |
-| Real Project Chat still uses the browser after a view switch (CAP-26). | Share a local synthetic page under a Project owner. Switch between Resources and recording preview. Send a browser-only request from normal Project Chat to inspect a unique fixture heading. Verify the tool event, matching visible page and reply, and unchanged share. Repeat after Stop sharing, Take control, and browser close. Verify tool access ends without a fabricated result. Use the connected SDK and record its version and request events. | Planned |
+| Real Project Chat uses the browser while its tab is active (CAP-26). | Share a local synthetic page under a Project owner. Switch between Resources and recording preview while Browser remains active. Send a browser-only request from normal Project Chat to inspect a unique fixture heading. Verify the tool event, matching visible page and reply. Switch from Browser to Workspace and verify that sharing is revoked before the browser is hidden. Repeat after Stop sharing, Take control, and browser close. Verify tool access ends without a fabricated result. Use the connected SDK and record its version and request events. | Planned |
 | The browser does not become the preview runtime (CAP-26). | Show a live website beside the Pack gallery and beside a recording. Verify separate hosts and input bounds. Check that gallery code cannot reach the browser bridge or CDP endpoint in isolated mode. Verify unchanged preview-mode warnings and no automatic mode change. Confirm no implicit media upload or snapshot Send. | Planned |
-| Historical: Browser navigation and capture use the normal workspace (CAP-24; placement superseded by CAP-26). | This placement criterion is historical. Use the CAP-26 cross-view criterion for pane placement. Keep the remaining CAP-24 navigation, capture, and snapshot requirements. | Superseded by CAP-26 |
+| Historical: Browser navigation and capture use the normal workspace (CAP-24; placement superseded by CAP-26). | This placement criterion is historical. Use the CAP-26 canvas-tab criterion for placement. Keep the remaining CAP-24 navigation, capture, and snapshot requirements. | Superseded by CAP-26 |
 | The snapshot is an inspectable, removable composer chip (CAP-24). | Add a local page, inspect exact text/PNG/source/time/digest, remove without losing the message, refresh, and Send once. Race edits, acquisition failure, cancellation, navigation and real authority change. Assert no implicit supply/sharing, no extra approval, unchanged PNG unless manually edited, and existing memory bounds. | Planned |
 | Live tools are scoped to explicit page sharing (CAP-25, Accepted). | Test unshared, wrong-browser, cross-origin, and stale-generation calls. Revoke during connection. Verify no late tool result, and confirm selected-snapshot Send remains independent. | Planned |
 | Shared-page actions need no per-action prompt (CAP-25, Accepted). | On synthetic pages, verify click, text entry, key press, scroll, and navigation run while sharing is on. Test cross-origin navigation and continued tool use, ambiguous pages, unsafe navigation URLs, and credential-marked fields. Verify Stop sharing, Take control, and browser close end access. Validate actual WebView2 input and packaged GUI behavior separately. | Planned |
@@ -1831,19 +1835,18 @@ The following cases belong to the wider Proposed M2 flow:
 ## Rollout and compatibility
 
 CAP-26 and ADR 0020 were **Approved on 2026-11-11**. CAP-26 replaces only
-the Browser-only placement and text-control presentation. Keep the existing
-navigation entry as a pane opener. The CAP-24 Browser-tab placement criterion
-is historical. Use the CAP-26 cross-view criterion for the new placement.
+the Browser-only placement and text-control presentation. The top-bar globe
+opens or activates the Browser tab. The CAP-24 Browser-tab placement criterion
+is historical. Use the CAP-26 canvas-tab criterion for the new placement.
 The other CAP-24 and CAP-25 approvals remain unchanged. ADR 0020 supersedes
 ADR 0018's browser-canvas placement only.
 
 Approval does not establish implementation or acceptance. No project or Pack
-data migration is proposed. Browser and pane state remain local to the current
+data migration is proposed. Browser and tab state remain local to the current
 window session. Complete the native layout checks and real-Chat checks above.
 A layout change alone cannot close the known Chat defect or establish tool
 acceptance.
-If the new pane is disabled, revoke its share and close its host before
-returning to the existing browser placement.
+If the Browser tab is disabled, revoke its share and close its host.
 This document does not authorize an app run, network request, or model call.
 
 CAP-24 is approved UI behavior, not release evidence. Deliver it independently
@@ -1911,8 +1914,9 @@ Controller unit tests alone cannot close this issue.
 ### CAP-26 decision scope
 
 The design assumes one browser per current owner and trusted window.
-In Project mode, sharing survives view-only changes while the pane stays
-visible. Pack mode provides manual browsing, not Pack Chat control.
+In Project mode, sharing survives view-only changes while the Browser tab
+stays active. Hiding the Browser tab revokes sharing. Pack mode provides
+manual browsing, not Pack Chat control.
 Owner changes still revoke access.
 [ADR 0020](../architecture/decisions/0020-shared-browser-workspace-pane.md)
 records the accepted placement decision. Reconcile the browser placement
