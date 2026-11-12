@@ -7,8 +7,14 @@ import appCatalog from "../shared/a2ui/v1_0/catalog.json";
 import {
   a2uiCatalogId,
   a2uiChatMessagesSchema,
+  a2uiWelcomeFormSchema,
+  a2uiWelcomeMessagesSchema,
   type A2UIChatComponent,
-  type A2UIChatSurface
+  type A2UIChatSurface,
+  type A2UIWelcomeComponent,
+  type A2UIWelcomeForm,
+  type A2UIWelcomeMessage,
+  type A2UIWelcomeSurface
 } from "../shared/a2ui.js";
 
 const schemaBase = "https://demo-creator.invalid/a2ui/v1_0/";
@@ -24,6 +30,13 @@ const validator = createMessageValidator();
 export interface A2UIBatchResult {
   surface?: A2UIChatSurface;
   deleted: boolean;
+}
+
+export interface WelcomeA2UIBatchResult {
+  form?: A2UIWelcomeForm;
+  surface?: A2UIWelcomeSurface;
+  name: string;
+  description: string;
 }
 
 export function validateA2UIBatch(
@@ -107,6 +120,120 @@ export function validateA2UIBatch(
   };
 }
 
+export function validateWelcomeA2UIBatch(
+  value: unknown,
+  requestId: string,
+  contextId: string
+): WelcomeA2UIBatchResult {
+  if (!Array.isArray(value) || value.length > maximumMessages ||
+      value.some((message) => typeof message !== "string")) {
+    throw new Error("Welcome A2UI batch validation failed.");
+  }
+  const messagesText = value as string[];
+  const encoded = JSON.stringify(messagesText);
+  if (new TextEncoder().encode(encoded).byteLength > maximumBatchBytes) {
+    throw new Error("Welcome A2UI batch validation failed.");
+  }
+  const messages: A2UIWelcomeMessage[] = messagesText.map((text) => {
+    if (new TextEncoder().encode(text).byteLength > maximumMessageBytes) {
+      throw new Error("Welcome A2UI message validation failed.");
+    }
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(text);
+    } catch {
+      throw new Error("Welcome A2UI message validation failed.");
+    }
+    const parsed = a2uiWelcomeMessagesSchema.element.safeParse(decoded);
+    if (!parsed.success || !validator(parsed.data)) {
+      throw new Error("Welcome A2UI message validation failed.");
+    }
+    return parsed.data;
+  });
+  if (!messages.length) {
+    return { name: "", description: "" };
+  }
+
+  const components = new Map<string, A2UIWelcomeComponent>();
+  let modelSurfaceId: string | undefined;
+  let created = false;
+  let deleted = false;
+  let name = "";
+  let description = "";
+  for (const message of messages) {
+    if (deleted) throw new Error("Welcome A2UI lifecycle validation failed.");
+    if ("createSurface" in message) {
+      if (created) throw new Error("Welcome A2UI lifecycle validation failed.");
+      created = true;
+      modelSurfaceId = message.createSurface.surfaceId;
+      if (message.createSurface.components) {
+        addWelcomeComponents(components, message.createSurface.components, false);
+      }
+      name = message.createSurface.dataModel?.project?.name ?? "";
+      description = message.createSurface.dataModel?.project?.description ?? "";
+    } else if ("updateComponents" in message) {
+      if (!created || message.updateComponents.surfaceId !== modelSurfaceId) {
+        throw new Error("Welcome A2UI lifecycle validation failed.");
+      }
+      addWelcomeComponents(components, message.updateComponents.components, true);
+    } else if ("updateDataModel" in message) {
+      if (!created || message.updateDataModel.surfaceId !== modelSurfaceId) {
+        throw new Error("Welcome A2UI lifecycle validation failed.");
+      }
+      if (message.updateDataModel.path === "/project/name") {
+        name = message.updateDataModel.value;
+      } else {
+        description = message.updateDataModel.value;
+      }
+    } else if ("deleteSurface" in message) {
+      if (!created || message.deleteSurface.surfaceId !== modelSurfaceId) {
+        throw new Error("Welcome A2UI lifecycle validation failed.");
+      }
+      deleted = true;
+    }
+  }
+  if (!created || deleted || !modelSurfaceId) {
+    throw new Error("Welcome A2UI form must end with one live surface.");
+  }
+
+  validateWelcomeComponentTree(components);
+  const form = validateWelcomeA2UIForm({ components: Array.from(components.values()) });
+  return {
+    form,
+    name,
+    description,
+    surface: bindWelcomeA2UIForm(form, requestId, contextId, name, description, messages.length)
+  };
+}
+
+export function validateWelcomeA2UIForm(value: unknown): A2UIWelcomeForm {
+  const parsed = a2uiWelcomeFormSchema.parse(value);
+  const components = new Map<string, A2UIWelcomeComponent>();
+  addWelcomeComponents(components, parsed.components, false);
+  validateWelcomeComponentTree(components);
+  return { components: Array.from(components.values(), (component) => structuredClone(component)) };
+}
+
+export function bindWelcomeA2UIForm(
+  value: unknown,
+  requestId: string,
+  contextId: string,
+  name: string,
+  description: string,
+  sequence = 1
+): A2UIWelcomeSurface {
+  const form = validateWelcomeA2UIForm(value);
+  return {
+    requestId,
+    contextId,
+    sequence,
+    surfaceId: `dc_${requestId.replaceAll("-", "")}`,
+    root: "root",
+    components: form.components,
+    dataModel: { project: { name, description } }
+  };
+}
+
 function addComponents(
   target: Map<string, A2UIChatComponent>,
   additions: A2UIChatComponent[],
@@ -125,14 +252,54 @@ function addComponents(
   }
 }
 
-function validateComponentTree(components: Map<string, A2UIChatComponent>): void {
+function addWelcomeComponents(
+  target: Map<string, A2UIWelcomeComponent>,
+  additions: A2UIWelcomeComponent[],
+  allowUpdates: boolean
+): void {
+  const updatedIds = new Set<string>();
+  for (const component of additions) {
+    if (updatedIds.has(component.id) || (!allowUpdates && target.has(component.id))) {
+      throw new Error("Welcome A2UI component IDs are invalid.");
+    }
+    updatedIds.add(component.id);
+    target.set(component.id, component);
+  }
+  if (target.size > maximumComponents) {
+    throw new Error("Welcome A2UI component limit exceeded.");
+  }
+}
+
+function validateWelcomeComponentTree(components: Map<string, A2UIWelcomeComponent>): void {
+  const counts = { name: 0, description: 0, submit: 0 };
+  for (const component of components.values()) {
+    if (component.component === "TextField") {
+      if (component.label === "Project name") counts.name += 1;
+      else counts.description += 1;
+    } else if (component.component === "Button") {
+      counts.submit += 1;
+    }
+  }
+  if (counts.name !== 1 || counts.description !== 1 || counts.submit !== 1) {
+    throw new Error("Welcome A2UI form fields or action are incomplete.");
+  }
+  validateComponentTree(components);
+}
+
+function validateComponentTree(
+  components: Map<string, A2UIChatComponent | A2UIWelcomeComponent>
+): void {
   if (!components.has("root") || components.size === 0) {
     throw new Error("A2UI root component is missing.");
   }
   const visited = new Set<string>();
   const active = new Set<string>();
 
-  const visit = (id: string, depth: number, parent?: A2UIChatComponent): void => {
+  const visit = (
+    id: string,
+    depth: number,
+    parent?: A2UIChatComponent | A2UIWelcomeComponent
+  ): void => {
     if (depth > maximumDepth || active.has(id) || visited.has(id)) {
       throw new Error("A2UI component tree is invalid.");
     }
@@ -158,7 +325,9 @@ function validateComponentTree(components: Map<string, A2UIChatComponent>): void
       const actionName = component.action.functionCall["@call"];
       const expectedLabel = actionName === "reviewStory"
         ? "Review in editor"
-        : "Open edition editor";
+        : actionName === "submitProjectSetup"
+          ? "Create project"
+          : "Open edition editor";
       if (label?.component !== "Text" || label.text !== expectedLabel) {
         throw new Error("A2UI action label is invalid.");
       }

@@ -3,7 +3,7 @@
   "$id": "https://demo-creator.invalid/a2ui/v1_0/catalog.json",
   "protocolVersion": "1.0",
   "title": "Demo Creator Chat Catalog",
-  "description": "A bounded catalog for story review and editor navigation.",
+  "description": "A bounded catalog for story review, editor navigation, and Welcome project setup.",
   "catalogId": "demo-creator.chat.v1",
   "components": {
     "Text": {
@@ -14,6 +14,22 @@
         "variant": { "enum": ["caption", "body"] }
       },
       "required": ["component", "text"]
+    },
+    "TextField": {
+      "type": "object",
+      "allOf": [
+        { "$ref": "common_types.json#/$defs/Checkable" },
+        {
+          "type": "object",
+          "properties": {
+            "component": { "const": "TextField" },
+            "label": { "$ref": "common_types.json#/$defs/DynamicString" },
+            "value": { "$ref": "common_types.json#/$defs/DynamicString" },
+            "variant": { "enum": ["shortText", "longText"] }
+          },
+          "required": ["component", "label", "value", "variant"]
+        }
+      ]
     },
     "Row": {
       "type": "object",
@@ -76,12 +92,25 @@
         "args": { "type": "object", "properties": {}, "additionalProperties": false }
       },
       "required": ["@call", "args"]
+    },
+    "submitProjectSetup": {
+      "type": "object",
+      "description": "Submit the current Welcome project setup form for app-owned validation and project creation.",
+      "returnType": "void",
+      "allowedCallers": "rendererOnly",
+      "requiresUserActivation": true,
+      "properties": {
+        "@call": { "const": "submitProjectSetup" },
+        "args": { "type": "object", "properties": {}, "additionalProperties": false }
+      },
+      "required": ["@call", "args"]
     }
   },
   "$defs": {
     "anyComponent": {
       "oneOf": [
         { "$ref": "#/components/Text" },
+        { "$ref": "#/components/TextField" },
         { "$ref": "#/components/Row" },
         { "$ref": "#/components/Column" },
         { "$ref": "#/components/Button" }
@@ -90,7 +119,8 @@
     "anyFunction": {
       "oneOf": [
         { "$ref": "#/functions/reviewStory" },
-        { "$ref": "#/functions/openCurrentEditor" }
+        { "$ref": "#/functions/openCurrentEditor" },
+        { "$ref": "#/functions/submitProjectSetup" }
       ]
     }
   }

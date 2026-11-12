@@ -64,7 +64,12 @@ import {
   type FluentDialogElement,
   type FluentIconName
 } from "./fluent.js";
-import type { A2UIChatAction } from "../shared/a2ui.js";
+import type {
+  A2UIChatAction,
+  A2UIChatComponent,
+  A2UIWelcomeComponent,
+  A2UIWelcomeSurface
+} from "../shared/a2ui.js";
 import type { ResourceBatch, ResourceRequestDetails, ResourceTransfer } from "../shared/resources.js";
 import type {
   ReferenceBrowserStateV3,
@@ -1016,7 +1021,13 @@ let welcomeProposal: {
   messageId: string;
   reviewing: boolean;
   fromSaved?: boolean;
+  surface?: A2UIWelcomeSurface;
 } | null = null;
+let welcomeProjectFieldErrors: { name: string; description: string } = {
+  name: "",
+  description: ""
+};
+let welcomeSetupSubmissionInFlight = false;
 let welcomeSetupContinuationInFlight = false;
 let welcomeSetupReviewExitInFlight = false;
 let welcomeRequestDetails: WelcomeChatRequestDetails | null = null;
@@ -4322,8 +4333,8 @@ function renderWelcomeChatHistory(previousScrollTop: number, scrollToEnd: boolea
     chatHistory.append(renderWelcomeCreationAttemptCard());
   }
   if (!welcomeProposal &&
-      welcomeChatState.projectName.trim() &&
-      welcomeChatState.projectDescription.trim()) {
+      (welcomeChatState.a2uiForm || welcomeChatState.proposalMessageId ||
+        welcomeChatState.projectName.trim() || welcomeChatState.projectDescription.trim())) {
     chatHistory.append(renderWelcomeSetupContinuation());
   }
   if (welcomeRequestActive || welcomeStopping) {
@@ -4386,6 +4397,17 @@ function renderWelcomeProposalCard(): HTMLElement {
     "Review these details before you create the project. Choose a folder when asked. Nothing is created if you cancel.",
     "chat-card-context"
   ));
+  if (welcomeProposal?.surface) {
+    card.append(renderWelcomeChatSurface(welcomeProposal.surface));
+    const actions = document.createElement("div");
+    actions.className = "welcome-project-proposal-actions";
+    actions.append(button("Discard proposal", () => run(discardWelcomeProposal), {
+      className: "button button-quiet",
+      disabled: Boolean(welcomeChatState.creationAttempt)
+    }));
+    card.append(actions);
+    return card;
+  }
   if (!welcomeProposal?.reviewing) {
     const review = button("Review project", () => {
       if (welcomeProposal) welcomeProposal.reviewing = true;
@@ -4759,11 +4781,73 @@ function ensureBatchEditionCanvases(editionIds: string[]): void {
 }
 
 function renderA2UIChatSurface(surface: NonNullable<ChatCandidate["a2uiSurface"]>): HTMLElement {
-  const components = new Map(surface.components.map((component) => [component.id, component]));
+  return renderA2UISurface(surface.root, surface.components, {
+    ariaLabel: "Interactive response",
+    isActionCurrent: (action) =>
+      action !== "submitProjectSetup" && isA2UIChatSurfaceCurrent(surface),
+    onAction: (action) => {
+      if (action !== "submitProjectSetup") void activateA2UIAction(surface, action);
+    }
+  });
+}
+
+function renderWelcomeChatSurface(surface: A2UIWelcomeSurface): HTMLElement {
+  return renderA2UISurface(surface.root, surface.components, {
+    ariaLabel: "Project setup form",
+    isActionCurrent: (action) =>
+      action === "submitProjectSetup" && isWelcomeA2UIFormCurrent(surface),
+    onAction: (action) => {
+      if (action === "submitProjectSetup") run(createWelcomeProjectFromProposal);
+    },
+    isFieldCurrent: () => isWelcomeA2UIFormCurrent(surface),
+    fieldValue: (component) => component.label === "Project name"
+      ? welcomeChatState.projectName
+      : welcomeChatState.projectDescription,
+    fieldError: (component) => component.label === "Project name"
+      ? welcomeProjectFieldErrors.name
+      : welcomeProjectFieldErrors.description,
+    onFieldInput: (component, value, control) => {
+      const nameField = component.label === "Project name";
+      if (nameField) {
+        welcomeChatState.projectName = value;
+        welcomeProjectFieldErrors.name = "";
+      } else {
+        welcomeChatState.projectDescription = value;
+        welcomeProjectFieldErrors.description = "";
+      }
+      control.removeAttribute("aria-invalid");
+      control.removeAttribute("aria-describedby");
+      control.closest(".field")?.querySelector(".a2ui-field-error")?.remove();
+      scheduleWelcomeChatSave();
+    }
+  });
+}
+
+type RenderableA2UIComponent = A2UIChatComponent | A2UIWelcomeComponent;
+type RenderableA2UIAction = A2UIChatAction | "submitProjectSetup";
+
+function renderA2UISurface(
+  rootId: string,
+  componentList: RenderableA2UIComponent[],
+  options: {
+    ariaLabel: string;
+    isActionCurrent(action: RenderableA2UIAction): boolean;
+    onAction(action: RenderableA2UIAction): void;
+    isFieldCurrent?(): boolean;
+    fieldValue?(component: Extract<A2UIWelcomeComponent, { component: "TextField" }>): string;
+    fieldError?(component: Extract<A2UIWelcomeComponent, { component: "TextField" }>): string;
+    onFieldInput?(
+      component: Extract<A2UIWelcomeComponent, { component: "TextField" }>,
+      value: string,
+      control: HTMLInputElement | HTMLTextAreaElement
+    ): void;
+  }
+): HTMLElement {
+  const components = new Map(componentList.map((component) => [component.id, component]));
   const host = document.createElement("section");
   host.className = "a2ui-surface";
   host.setAttribute("role", "group");
-  host.setAttribute("aria-label", "Interactive response");
+  host.setAttribute("aria-label", options.ariaLabel);
 
   const renderComponent = (id: string): HTMLElement => {
     const component = components.get(id);
@@ -4777,6 +4861,33 @@ function renderA2UIChatSurface(surface: NonNullable<ChatCandidate["a2uiSurface"]
         `a2ui-text a2ui-text-${component.variant ?? "body"}`
       );
     }
+    if (component.component === "TextField") {
+      const nameField = component.label === "Project name";
+      const control = component.variant === "longText"
+        ? document.createElement("textarea")
+        : document.createElement("input");
+      control.name = nameField ? "projectName" : "projectDescription";
+      if (control instanceof HTMLInputElement) control.type = "text";
+      control.maxLength = nameField ? 120 : 12_000;
+      if (control instanceof HTMLTextAreaElement) control.rows = 5;
+      control.value = options.fieldValue?.(component) ?? "";
+      control.setAttribute("aria-required", "true");
+      control.disabled = options.isFieldCurrent?.() === false;
+      const field = document.createElement("label");
+      field.className = "field";
+      field.append(textElement("span", component.label), control);
+      const errorText = options.fieldError?.(component);
+      if (errorText) {
+        const error = textElement("span", errorText, "a2ui-field-error chat-card-context");
+        error.id = `${component.id}-error`;
+        error.setAttribute("role", "alert");
+        control.setAttribute("aria-invalid", "true");
+        control.setAttribute("aria-describedby", error.id);
+        field.append(error);
+      }
+      control.addEventListener("input", () => options.onFieldInput?.(component, control.value, control));
+      return field;
+    }
     if (component.component === "Button") {
       const label = components.get(component.child);
       if (label?.component !== "Text") {
@@ -4787,10 +4898,10 @@ function renderA2UIChatSurface(surface: NonNullable<ChatCandidate["a2uiSurface"]
         : component.variant === "borderless"
           ? "subtle"
           : "outline";
-      const action = component.action.functionCall["@call"] as A2UIChatAction;
+      const action = component.action.functionCall["@call"] as RenderableA2UIAction;
       const button = fluentButton(label.text, { appearance, type: "button" });
-      button.disabled = !isA2UIChatSurfaceCurrent(surface);
-      button.addEventListener("click", () => void activateA2UIAction(surface, action));
+      button.disabled = !options.isActionCurrent(action);
+      button.addEventListener("click", () => options.onAction(action));
       return button;
     }
 
@@ -4808,7 +4919,7 @@ function renderA2UIChatSurface(surface: NonNullable<ChatCandidate["a2uiSurface"]
     return container;
   };
 
-  host.append(renderComponent(surface.root));
+  host.append(renderComponent(rootId));
   return host;
 }
 
@@ -4890,6 +5001,18 @@ function isA2UIChatSurfaceCurrent(
     chatCandidate.projectId === project.id &&
     version === surface.projectVersion &&
     project.editions.some((edition) => edition.id === chatCandidate?.editionId)
+  );
+}
+
+function isWelcomeA2UIFormCurrent(surface: A2UIWelcomeSurface): boolean {
+  return Boolean(
+    !project &&
+    surface.contextId === welcomeChatContextId &&
+    welcomeProposal?.creationIntentId &&
+    welcomeProposal.surface?.requestId === surface.requestId &&
+    !welcomeChatState.creationAttempt &&
+    !welcomeSetupSubmissionInFlight &&
+    !isWorkspaceBusy()
   );
 }
 
@@ -6293,6 +6416,10 @@ async function sendWelcomeChatMessage(): Promise<void> {
   if (welcomeProposal) {
     throw new Error("Review or discard the current project proposal before sending another message.");
   }
+  if (welcomeChatState.a2uiForm || welcomeChatState.proposalMessageId ||
+      welcomeChatState.projectName.trim() || welcomeChatState.projectDescription.trim()) {
+    throw new Error("Continue, create, or discard the saved project setup before sending another message.");
+  }
   const message = chatMessageInput.value;
   if (!message.trim() || message.length > 12_000) {
     throw new Error("Enter a message of 1 to 12,000 characters.");
@@ -6331,18 +6458,21 @@ async function sendWelcomeChatMessage(): Promise<void> {
     const responseMessageId = appendWelcomeMessage("assistant", result.response.message, "sent");
     welcomeRequestDetails = result.details;
     delete welcomeChatState.proposalMessageId;
-    if (result.response.project && result.creationIntentId) {
-      welcomeChatState.projectName = result.response.project.name ?? "";
-      welcomeChatState.projectDescription = result.response.project.description ?? "";
-      welcomeChatState.proposalMessageId = responseMessageId;
+    welcomeProjectFieldErrors = { name: "", description: "" };
+    if (result.surface && result.creationIntentId) {
+      welcomeChatState.a2uiForm = { components: result.surface.components };
+      welcomeChatState.projectName = result.surface.dataModel.project.name;
+      welcomeChatState.projectDescription = result.surface.dataModel.project.description;
       welcomeProposal = {
         creationIntentId: result.creationIntentId,
         messageId: responseMessageId,
-        reviewing: false
+        reviewing: false,
+        surface: result.surface
       };
     } else {
       welcomeChatState.projectName = "";
       welcomeChatState.projectDescription = "";
+      delete welcomeChatState.a2uiForm;
     }
     if (welcomeChatState.draft === message) {
       welcomeChatState.draft = "";
@@ -6380,7 +6510,9 @@ async function discardWelcomeProposal(): Promise<void> {
     welcomeProposal = null;
     welcomeChatState.projectName = "";
     welcomeChatState.projectDescription = "";
+    delete welcomeChatState.a2uiForm;
     delete welcomeChatState.proposalMessageId;
+    welcomeProjectFieldErrors = { name: "", description: "" };
     await persistWelcomeChatState();
     setNotice("Project proposal discarded. Your Welcome chat remains saved.");
     renderChatPanel();
@@ -6398,7 +6530,8 @@ async function continueWelcomeProjectSetup(): Promise<void> {
       creationIntentId: resumed.creationIntentId,
       messageId: resumed.messageId,
       reviewing: true,
-      fromSaved: true
+      fromSaved: true,
+      ...(resumed.surface ? { surface: resumed.surface } : {})
     };
     renderChatHistory();
     focusWelcomeProjectName();
@@ -6435,42 +6568,76 @@ async function createWelcomeProjectFromProposal(): Promise<void> {
   const name = welcomeChatState.projectName.trim();
   const description = welcomeChatState.projectDescription.trim();
   if (!proposal || !contextId) throw new Error("Review a current project proposal first.");
-  if (!name || !description) throw new Error("Enter a project name and description.");
   if (welcomeChatState.creationAttempt) {
     throw new Error("Retry or resolve the saved project creation before starting another.");
   }
   if (isWorkspaceBusy()) return;
-  await flushWelcomeChatBeforeProjectSwitch();
-  await withProjectTransition(async () => {
-    const creationId = newId();
-    const projectId = newId();
-    const savedAttempt = await window.demoCreator.beginWelcomeProjectCreation(
-      contextId,
-      proposal.creationIntentId,
-      creationId,
-      projectId,
-      name,
-      description
-    );
-    if (!savedAttempt) throw new Error("The project creation attempt was not saved.");
-    welcomeChatState.creationAttempt = savedAttempt;
-    renderChatHistory();
-    const result = await window.demoCreator.createWelcomeProject(
-      contextId,
-      proposal.creationIntentId,
-      creationId,
-      name,
-      description
-    );
-    if (!result) {
-      delete welcomeChatState.creationAttempt;
-      await persistWelcomeChatState();
-      setNotice("Folder selection cancelled. Your project details are saved.");
-      renderChatPanel();
+  if (proposal.surface) {
+    if (welcomeSetupSubmissionInFlight) return;
+    welcomeProjectFieldErrors = {
+      name: !name
+        ? "Enter a project name."
+        : welcomeChatState.projectName.length > 120
+          ? "Use 120 characters or fewer."
+          : "",
+      description: !description
+        ? "Enter a project description."
+        : welcomeChatState.projectDescription.length > 12_000
+          ? "Use 12,000 characters or fewer."
+          : ""
+    };
+    if (welcomeProjectFieldErrors.name || welcomeProjectFieldErrors.description) {
+      renderChatHistory();
+      const invalidField = welcomeProjectFieldErrors.name
+        ? 'input[name="projectName"]'
+        : 'textarea[name="projectDescription"]';
+      chatHistory.querySelector<HTMLInputElement | HTMLTextAreaElement>(invalidField)?.focus();
       return;
     }
-    await finishWelcomeProjectCreation(result, savedAttempt);
-  });
+    welcomeSetupSubmissionInFlight = true;
+    renderChatHistory();
+  }
+  if (!name || !description) throw new Error("Enter a project name and description.");
+  try {
+    await flushWelcomeChatBeforeProjectSwitch();
+    await withProjectTransition(async () => {
+      const creationId = newId();
+      const projectId = newId();
+      const savedAttempt = await window.demoCreator.beginWelcomeProjectCreation(
+        contextId,
+        proposal.creationIntentId,
+        creationId,
+        projectId,
+        name,
+        description
+      );
+      if (!savedAttempt) throw new Error("The project creation attempt was not saved.");
+      welcomeChatState.creationAttempt = savedAttempt;
+      renderChatHistory();
+      const result = await window.demoCreator.createWelcomeProject(
+        contextId,
+        proposal.creationIntentId,
+        creationId,
+        name,
+        description
+      );
+      if (!result) {
+        delete welcomeChatState.creationAttempt;
+        await persistWelcomeChatState();
+        setNotice("Folder selection cancelled. Your project details are saved.");
+        renderChatPanel();
+        return;
+      }
+      await finishWelcomeProjectCreation(result, savedAttempt);
+    });
+  } finally {
+    if (proposal.surface) {
+      welcomeSetupSubmissionInFlight = false;
+      if (!project && welcomeProposal?.creationIntentId === proposal.creationIntentId) {
+        renderChatHistory();
+      }
+    }
+  }
 }
 
 async function retryWelcomeProjectCreation(): Promise<void> {
@@ -6505,8 +6672,10 @@ async function finishWelcomeProjectCreation(
       welcomeChatState.projectDescription.trim() === attempt.projectDescription) {
     welcomeChatState.projectName = "";
     welcomeChatState.projectDescription = "";
+    delete welcomeChatState.a2uiForm;
     delete welcomeChatState.proposalMessageId;
   }
+  welcomeProjectFieldErrors = { name: "", description: "" };
   welcomeProposal = null;
   chatState = null;
   chatCandidate = null;
@@ -9086,6 +9255,8 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
   const projectPath = activeProjectFilePath;
   const projectId = project?.id;
   const projectVersion = version;
+  const isProjectCurrent = (): boolean =>
+    project?.id === projectId && activeProjectFilePath === projectPath && version === projectVersion;
   const existingBrowserId = m1dReferenceBrowserState?.browserId;
   let openingBrowserId: string | null = null;
   const retireOpening = async (browserId: string): Promise<void> => {
@@ -9100,7 +9271,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
   try {
     const api = window.demoCreator.referenceBrowser;
     const owner = await api.projectOwner();
-    if (owner.projectVersion !== projectVersion) {
+    if (!isProjectCurrent() || owner.projectVersion !== projectVersion) {
       throw new Error("The project browser owner changed.");
     }
     const owned = await api.openOwned({
@@ -9109,18 +9280,24 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
       expectedOwnerGeneration: owner.ownerGeneration
     });
     if (owned.kind === "cleanup-pending") {
+      m1dBrowserCleanup.remember(owned.browserId);
+      updateM1dCleanupButton();
+      if (!isProjectCurrent()) return;
       if (m1dReferenceBrowserState?.browserId === owned.browserId) {
         m1dReferenceBrowserState = null;
         clearM1dPageData();
       }
-      m1dBrowserCleanup.remember(owned.browserId);
-      updateM1dCleanupButton();
       m1dBrowserNotice = "Browser cleanup is still pending.";
       resourceNotice = m1dBrowserNotice;
       return;
     }
     openingBrowserId = owned.browserId;
     m1dBrowserCleanup.remember(owned.browserId);
+    updateM1dCleanupButton();
+    if (!isProjectCurrent()) {
+      await retireOpening(owned.browserId);
+      return;
+    }
     m1dReferenceBrowserState = owned;
     const state = await api.openProjectReference({
       protocolVersion: 3,
@@ -9129,25 +9306,30 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
       expectedOwnerGeneration: owner.ownerGeneration
     });
     if (state.kind === "cleanup-pending") {
+      m1dBrowserCleanup.remember(state.browserId);
+      updateM1dCleanupButton();
+      if (!isProjectCurrent()) {
+        if (m1dReferenceBrowserState?.browserId === openingBrowserId) {
+          m1dReferenceBrowserState = null;
+        }
+        return;
+      }
       if (m1dReferenceBrowserState?.browserId === state.browserId) {
         m1dReferenceBrowserState = null;
         clearM1dPageData();
       }
-      m1dBrowserCleanup.remember(state.browserId);
       m1dBrowserNotice = "Browser cleanup is still pending.";
       resourceNotice = m1dBrowserNotice;
       return;
     }
     updateM1dCleanupButton();
-    if (project?.id !== projectId || activeProjectFilePath !== projectPath ||
-        version !== projectVersion) {
+    if (!isProjectCurrent()) {
       await retireOpening(state.browserId);
       return;
     }
     m1dReferenceBrowserState = state;
     const current = await window.demoCreator.referenceBrowser.stateV3(state.browserId);
-    if (project?.id !== projectId || activeProjectFilePath !== projectPath ||
-        version !== projectVersion || m1dReferenceBrowserState?.kind !== "ready" ||
+    if (!isProjectCurrent() || m1dReferenceBrowserState?.kind !== "ready" ||
         m1dReferenceBrowserState.browserId !== state.browserId ||
         current.kind !== "ready" || current.ownerGeneration !== owner.ownerGeneration) {
       if (m1dReferenceBrowserState?.browserId === state.browserId) {
@@ -9175,8 +9357,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
       m1dReferenceBrowserState = null;
       clearM1dPageData();
     }
-    if (project?.id === projectId && activeProjectFilePath === projectPath &&
-        version === projectVersion) {
+    if (isProjectCurrent()) {
       m1dBrowserNotice = error instanceof Error ? error.message : String(error);
       resourceNotice = m1dBrowserNotice;
       if (m1dBrowserPaneOpen || view.kind === "references") render();

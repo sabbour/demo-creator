@@ -9,9 +9,16 @@ import {
   welcomeSetupHistory,
   welcomeSetupPrompt,
   type WelcomeChatRequestDetails,
-  type WelcomeChatSendResult
+  type WelcomeChatSendResult,
+  type WelcomeProjectSetupForm,
+  type WelcomeProjectSetupContinuation
 } from "../shared/welcome-chat.js";
 import { welcomeProjectSetupInstructions, type CopilotService } from "./copilot.js";
+import {
+  bindWelcomeA2UIForm,
+  validateWelcomeA2UIBatch,
+  validateWelcomeA2UIForm
+} from "./a2ui.js";
 import { ProjectCreationOutcomeError } from "./project-lifecycle-store.js";
 import type { ProjectStore } from "./project-store.js";
 import type { ProjectCreationAttempt } from "./project-lifecycle-ipc.js";
@@ -31,6 +38,7 @@ interface CreationIntent {
   contextId: string;
   status: "ready" | "creating" | "uncertain" | "created";
   resumed?: boolean;
+  form?: WelcomeProjectSetupForm;
   attempt?: CreationAttemptState;
   invalidated?: boolean;
 }
@@ -94,6 +102,7 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
           state.projectDescription.trim() === savedAttempt.projectDescription) {
         withoutAttempt.projectName = "";
         withoutAttempt.projectDescription = "";
+        delete withoutAttempt.a2uiForm;
         delete withoutAttempt.proposalMessageId;
       }
       return withoutAttempt;
@@ -174,6 +183,7 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
     options.requireTrustedWindow(event);
     const expected = requireCurrent(expectedContextId);
     const state = validateWelcomeChatState(value);
+    if (state.a2uiForm) validateWelcomeA2UIForm(state.a2uiForm);
     const saved = await options.store.update((currentState) => {
       requireCurrent(expected);
       const { creationAttempt: _creationAttempt, ...rendererState } = state;
@@ -204,6 +214,10 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
       if (savedState.creationAttempt) {
         throw new Error("Retry or resolve the saved project creation before sending another message.");
       }
+      if (savedState.a2uiForm || savedState.proposalMessageId ||
+          savedState.projectName.trim() || savedState.projectDescription.trim()) {
+        throw new Error("Continue, create, or discard the saved project setup before sending another message.");
+      }
       if ([...intents.values()].some((intent) =>
         intent.contextId === expected && intent.status !== "created")) {
         throw new Error("Review or discard the current project proposal before sending another message.");
@@ -228,12 +242,13 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
           requestId
         });
         const history = welcomeSetupHistory(savedState.messages);
-        const response = await options.copilot.generateWelcomeProject(
+        const generated = await options.copilot.generateWelcomeProject(
           message,
           modelId,
           typeof reasoningEffort === "string" ? reasoningEffort : undefined,
           history
         );
+        const response = welcomeProjectSetupResponseSchema.parse(generated);
         if (activeRequest?.requestId !== requestId || activeRequest.cancelled) {
           throw new Error("The Welcome Chat request was stopped.");
         }
@@ -247,9 +262,18 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
           ...(typeof reasoningEffort === "string" ? { reasoningEffort } : {})
         };
         const result: WelcomeChatSendResult = { requestId, response, details };
-        if (response.project) {
+        const a2ui = validateWelcomeA2UIBatch(response.a2uiMessages, requestId, expected);
+        if (response.a2uiMessages.length && (!a2ui.form || !a2ui.surface)) {
+          throw new Error("The project setup form is incomplete.");
+        }
+        if (a2ui.form && a2ui.surface) {
           const creationIntentId = randomUUID();
-          intents.set(creationIntentId, { contextId: expected, status: "ready" });
+          intents.set(creationIntentId, {
+            contextId: expected,
+            status: "ready",
+            form: a2ui.form
+          });
+          result.surface = a2ui.surface;
           result.creationIntentId = creationIntentId;
         }
         return result;
@@ -275,16 +299,17 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
 
   options.ipcMain.handle(
     welcomeChatChannels.continueProposal,
-    async (event, expectedContextId: unknown): Promise<{ creationIntentId: string; messageId: string }> => {
+    async (event, expectedContextId: unknown): Promise<WelcomeProjectSetupContinuation> => {
       options.requireTrustedWindow(event);
       const expected = requireCurrent(expectedContextId);
       if (options.isProjectBusy()) throw new Error("Wait for the current operation to finish.");
       const { state } = await options.store.load();
       requireCurrent(expected);
-      if (!state.projectName.trim() || !state.projectDescription.trim()) {
+      if (!state.a2uiForm && !state.proposalMessageId &&
+          !state.projectName.trim() && !state.projectDescription.trim()) {
         throw new Error("Saved project details are not ready to review.");
       }
-      const intentId = randomUUID();
+      const form = state.a2uiForm ? validateWelcomeA2UIForm(state.a2uiForm) : undefined;
       const messageId = state.proposalMessageId ??
         [...state.messages].reverse().find((message) => message.role === "assistant")?.id ?? "";
       const existing = [...intents.entries()].find(([, intent]) =>
@@ -294,10 +319,36 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
         if (existing[1].status === "creating") {
           throw new Error("Wait for the current operation to finish.");
         }
-        return { creationIntentId: existing[0], messageId };
+        const surface = existing[1].form
+          ? bindWelcomeA2UIForm(
+            existing[1].form,
+            randomUUID(),
+            expected,
+            state.projectName,
+            state.projectDescription
+          )
+          : undefined;
+        return {
+          creationIntentId: existing[0],
+          messageId,
+          ...(surface ? { surface } : {})
+        };
       }
-      intents.set(intentId, { contextId: expected, status: "ready", resumed: true });
-      return { creationIntentId: intentId, messageId };
+      const intentId = randomUUID();
+      intents.set(intentId, {
+        contextId: expected,
+        status: "ready",
+        resumed: true,
+        ...(form ? { form } : {})
+      });
+      const surface = form
+        ? bindWelcomeA2UIForm(form, randomUUID(), expected, state.projectName, state.projectDescription)
+        : undefined;
+      return {
+        creationIntentId: intentId,
+        messageId,
+        ...(surface ? { surface } : {})
+      };
     }
   );
 
@@ -360,6 +411,11 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
         if (state.projectName.trim() !== name.trim() ||
             state.projectDescription.trim() !== description.trim()) {
           throw new Error("Save the reviewed project details before creation.");
+        }
+        if (intent.form &&
+            (!state.a2uiForm ||
+              JSON.stringify(validateWelcomeA2UIForm(state.a2uiForm)) !== JSON.stringify(intent.form))) {
+          throw new Error("Continue project setup again before creating this project.");
         }
         return validateWelcomeChatState({ ...state, creationAttempt });
       });
@@ -428,6 +484,11 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
           savedAttempt.projectName !== normalizedName ||
           savedAttempt.projectDescription !== normalizedDescription) {
         throw new Error("The saved project creation attempt does not match these details.");
+      }
+      if (intent.form &&
+          (!state.a2uiForm ||
+            JSON.stringify(validateWelcomeA2UIForm(state.a2uiForm)) !== JSON.stringify(intent.form))) {
+        throw new Error("Continue project setup again before creating this project.");
       }
       const attempt = intent.attempt;
       if (attempt?.status === "uncertain" &&

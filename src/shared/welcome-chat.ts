@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  a2uiWelcomeFormSchema,
+  type A2UIWelcomeForm,
+  type A2UIWelcomeSurface
+} from "./a2ui.js";
 
 export const welcomeChatChannels = {
   load: "welcome-chat:load",
@@ -16,10 +21,7 @@ export const welcomeChatChannels = {
 
 export const welcomeProjectSetupResponseSchema = z.object({
   message: z.string().max(16_000),
-  project: z.object({
-    name: z.string().max(120).refine((value) => value.trim().length > 0).nullable(),
-    description: z.string().max(12_000).refine((value) => value.trim().length > 0).nullable()
-  }).strict().nullable()
+  a2uiMessages: z.array(z.string().max(64 * 1024))
 }).strict();
 
 export type WelcomeProjectSetupResponse = z.infer<typeof welcomeProjectSetupResponseSchema>;
@@ -38,6 +40,7 @@ export const welcomeChatStateSchema = z.object({
   draft: z.string().max(12_000),
   projectName: z.string().max(120),
   projectDescription: z.string().max(12_000),
+  a2uiForm: a2uiWelcomeFormSchema.optional(),
   proposalMessageId: z.string().min(1).max(128).optional(),
   creationAttempt: z.object({
     creationId: z.string().uuid(),
@@ -70,7 +73,16 @@ export interface WelcomeChatSendResult {
   requestId: string;
   response: WelcomeProjectSetupResponse;
   details: WelcomeChatRequestDetails;
+  surface?: A2UIWelcomeSurface;
   creationIntentId?: string;
+}
+
+export type WelcomeProjectSetupForm = A2UIWelcomeForm;
+
+export interface WelcomeProjectSetupContinuation {
+  creationIntentId: string;
+  messageId: string;
+  surface?: A2UIWelcomeSurface;
 }
 
 export interface WelcomeChatRequestStarted {

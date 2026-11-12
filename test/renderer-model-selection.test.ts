@@ -434,14 +434,21 @@ test("window close keeps the latest model save result while metadata is pending"
 
 function makeSendContext(modelId: string, effort: string, calls: unknown[][]): TestContext {
   const edition = { id: "edition-1", name: "Launch" };
+  const sessionId = "00000000-0000-4000-8000-000000000101";
   let messageNumber = 0;
   return {
     Error,
     chatRequestActive: false,
     localVoiceController: null,
     chatMessageInput: { value: "Make a change." },
-    project: { editions: [edition] },
-    chatState: { messages: [] },
+    project: { id: "project-1", editions: [edition] },
+    chatState: { messages: [], sessions: [] },
+    metadataNeedsRetry: false,
+    chatTranscriptQuiet: false,
+    chatHistory: { setAttribute() {} },
+    chatRequestStatus: { textContent: "" },
+    chatProposalHistory: new Map(),
+    bindChatStreamNode: () => {},
     isWorkspaceBusy: () => false,
     chatCandidate: null,
     chatBatchCandidate: null,
@@ -463,7 +470,7 @@ function makeSendContext(modelId: string, effort: string, calls: unknown[][]): T
     refreshCopilotUsage: async () => {},
     markComposerDraftChange: () => {},
     markChatStreamIncomplete: () => {},
-    setNotice: () => {},
+    setNotice: (text: string, isError = false) => { if (isError) assert.fail(text); },
     appendChatMessage: () => `message-${++messageNumber}`,
     persistChatState: async () => true,
     chatModeSelect: { value: "interactive" },
@@ -471,9 +478,24 @@ function makeSendContext(modelId: string, effort: string, calls: unknown[][]): T
     version: "version-1",
     window: {
       demoCreator: {
+        ensureChatSession: async () => sessionId,
         sendChatRequest: async (...args: unknown[]) => {
           calls.push(args);
-          return { candidate: { message: "Proposed.", diff: [] }, details: {} };
+          return {
+            candidate: {
+              candidateId: "candidate-1",
+              requestId: "00000000-0000-4000-8000-000000000102",
+              projectId: "project-1",
+              projectVersion: "version-1",
+              editionId: edition.id,
+              message: "Proposed.",
+              story: { cues: [] },
+              diff: []
+            },
+            details: {},
+            sessionId,
+            assistantMessageId: "assistant-1"
+          };
         }
       }
     },
@@ -521,13 +543,21 @@ test("a successful Copilot re-check keeps the selected model and effort for Send
   );
 
   const calls: unknown[][] = [];
-  const send = loadFunction(source, "sendChatRequest", makeSendContext(
+  const sendContext = makeSendContext(
     context.selectedModelId as string,
     context.selectedReasoningEffort as string,
     calls
-  ));
+  );
+  loadFunction(source, "updateChatProposalAfterSend", sendContext);
+  const send = loadFunction(source, "sendChatRequest", sendContext);
   await send();
-  assert.deepEqual(calls, [["Make a change.", "edition-1", "model-2", "high"]]);
+  assert.deepEqual(calls, [[
+    "Make a change.", "edition-1", "model-2", "high",
+    "00000000-0000-4000-8000-000000000101", "message-1"
+  ]]);
+  assert.equal((sendContext.chatRequestStatus as { textContent: string }).textContent, "Response complete");
+  assert.equal(sendContext.chatFailure, null);
+  assert.equal(sendContext.chatBusy, false);
 });
 
 test("a removed model follows the existing first-model fallback and clears its effort", async () => {

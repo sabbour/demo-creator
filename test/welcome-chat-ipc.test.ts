@@ -7,6 +7,7 @@ import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
 import type { DemoProject } from "../src/shared/model.js";
+import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import type { CreateProjectResult } from "../src/shared/ipc.js";
 import {
   defaultWelcomeChatState,
@@ -21,6 +22,11 @@ import {
   type WelcomeChatState
 } from "../src/shared/welcome-chat.js";
 import type { WelcomeChatIpcOptions } from "../src/main/welcome-chat-ipc.js";
+import {
+  bindWelcomeA2UIForm,
+  validateWelcomeA2UIBatch,
+  validateWelcomeA2UIForm
+} from "../src/main/a2ui.js";
 import type { ProjectCreationAttempt } from "../src/main/project-lifecycle-ipc.js";
 import type { ProjectStore } from "../src/main/project-store.js";
 import { WelcomeChatStore } from "../src/main/welcome-chat-store.js";
@@ -32,6 +38,51 @@ type ProjectCreationOutcomeErrorConstructor = new (recoveryDirectory: string, ca
 
 let registerWelcomeChatIpcHandlers: (options: WelcomeChatIpcOptions) => void;
 let ProjectCreationOutcomeError: ProjectCreationOutcomeErrorConstructor;
+
+function projectSetupMessages(
+  name = "Feature demo",
+  description = "Show the feature."
+): string[] {
+  return [JSON.stringify({
+    version: "1.0",
+    createSurface: {
+      surfaceId: "setup",
+      catalogId: a2uiCatalogId,
+      sendDataModel: false,
+      components: [
+        { id: "root", component: "Column", children: ["name", "description", "submit"] },
+        {
+          id: "name",
+          component: "TextField",
+          label: "Project name",
+          value: { "@path": "/project/name" },
+          variant: "shortText"
+        },
+        {
+          id: "description",
+          component: "TextField",
+          label: "Project description",
+          value: { "@path": "/project/description" },
+          variant: "longText"
+        },
+        {
+          id: "submit",
+          component: "Button",
+          child: "submit-label",
+          action: {
+            functionCall: {
+              "@call": "submitProjectSetup",
+              catalogId: a2uiCatalogId,
+              args: {}
+            }
+          }
+        },
+        { id: "submit-label", component: "Text", text: "Create project" }
+      ],
+      dataModel: { project: { name, description } }
+    }
+  })];
+}
 
 function findFunctionSource(source: string, name: string): string {
   const file = ts.createSourceFile("source.ts", source, ts.ScriptTarget.Latest, true);
@@ -85,6 +136,9 @@ test.before(async () => {
     validateWelcomeChatState,
     welcomeSetupHistory,
     welcomeSetupPrompt,
+    bindWelcomeA2UIForm,
+    validateWelcomeA2UIBatch,
+    validateWelcomeA2UIForm,
     isTrustedAppWindow,
     console
   };
@@ -177,7 +231,7 @@ function createHarness(options: {
   const histories: WelcomeSetupTurn[][] = [];
   let response: WelcomeProjectSetupResponse = {
     message: "I have enough detail to set up the project.",
-    project: { name: "Feature demo", description: "Show the feature." }
+    a2uiMessages: projectSetupMessages()
   };
   let generationError: Error | undefined;
   let abortCount = 0;
@@ -286,10 +340,10 @@ async function requestProposal(
     "Create a feature demo.",
     "model-live"
   ) as WelcomeChatSendResult;
-  if (proposal.response.project) {
-    harness.storedState.projectName = proposal.response.project.name ?? "";
-    harness.storedState.projectDescription = proposal.response.project.description ?? "";
-    harness.storedState.proposalMessageId = "proposal-message";
+  if (proposal.surface) {
+    harness.storedState.projectName = proposal.surface.dataModel.project.name;
+    harness.storedState.projectDescription = proposal.surface.dataModel.project.description;
+    harness.storedState.a2uiForm = { components: proposal.surface.components };
   }
   return proposal;
 }
@@ -326,6 +380,11 @@ test("Welcome setup sends one message and requires an explicit, validated creati
   assert.equal(harness.startedEvents.length, 1);
   assert.equal(harness.startedEvents[0]?.channel, welcomeChatChannels.requestStarted);
   assert.ok(proposal.creationIntentId);
+  assert.equal(proposal.surface?.components.filter((component) => component.component === "TextField").length, 2);
+  assert.deepEqual(proposal.surface?.dataModel.project, {
+    name: "Feature demo",
+    description: "Show the feature."
+  });
   assert.equal(harness.createCount(), 0, "A model response must not create a project.");
 
   await assert.rejects(
@@ -375,6 +434,83 @@ test("Welcome setup sends one message and requires an explicit, validated creati
   );
   assert.deepEqual(duplicate, createdResult);
   assert.equal(harness.createCount(), 1);
+});
+
+test("Welcome rejects invalid forms and keeps partial project values without creating", async () => {
+  const invalidHarness = createHarness();
+  const invalidContext = await loadContext(invalidHarness);
+  const invalid = JSON.parse(projectSetupMessages()[0]!) as {
+    createSurface: { components: Array<Record<string, unknown>> };
+  };
+  invalid.createSurface.components[1]!.placeholder = "Invented property";
+  invalidHarness.setResponse({
+    message: "Ready.",
+    a2uiMessages: [JSON.stringify(invalid)]
+  });
+  await assert.rejects(requestProposal(invalidHarness, invalidContext), /Welcome A2UI/);
+  assert.equal(invalidHarness.createCount(), 0);
+  assert.equal(invalidHarness.storedState.projectName, "");
+  assert.equal(invalidHarness.storedState.projectDescription, "");
+
+  const partialHarness = createHarness({
+    generateProject: async () => ({
+      message: "Ready.",
+      a2uiMessages: projectSetupMessages("", "")
+    })
+  });
+  const partialContext = await loadContext(partialHarness);
+  const partial = await requestProposal(partialHarness, partialContext);
+  assert.equal(partial.surface?.dataModel.project.name, "");
+  assert.equal(partial.surface?.dataModel.project.description, "");
+  assert.equal(partialHarness.storedState.projectName, "");
+  assert.equal(partialHarness.storedState.projectDescription, "");
+  await assert.rejects(
+    beginCreation(partialHarness, partialContext, partial, "", ""),
+    /project name/
+  );
+  assert.equal(partialHarness.createCount(), 0);
+  assert.equal(partialHarness.calls.length, 1);
+});
+
+test("a restored Welcome form stays inert until Continue revalidates and rebinds it", async () => {
+  const harness = createHarness();
+  const contextId = await loadContext(harness);
+  const generated = JSON.parse(projectSetupMessages("Model suggestion", "Model description")[0]!) as {
+    createSurface: { components: unknown[] };
+  };
+  await harness.invoke(welcomeChatChannels.save, contextId, {
+    ...defaultWelcomeChatState(),
+    projectName: "Saved edit",
+    projectDescription: "",
+    a2uiForm: { components: generated.createSurface.components }
+  });
+
+  const loaded = await harness.invoke(welcomeChatChannels.load) as {
+    state: WelcomeChatState;
+    contextId: string;
+  };
+  assert.equal(loaded.state.projectName, "Saved edit");
+  assert.equal(loaded.state.projectDescription, "");
+  assert.equal(harness.createCount(), 0);
+  await assert.rejects(
+    harness.invoke(welcomeChatChannels.send, contextId, "Continue this setup.", "model-live"),
+    /Continue, create, or discard the saved project setup/
+  );
+  await assert.rejects(
+    harness.invoke(welcomeChatChannels.createProject, contextId, randomUUID(), randomUUID(),
+      randomUUID(), "Saved edit", ""),
+    /current project proposal/
+  );
+
+  const continued = await harness.invoke(welcomeChatChannels.continueProposal, contextId) as {
+    surface?: { dataModel: { project: { name: string; description: string } } };
+  };
+  assert.deepEqual(continued.surface?.dataModel.project, {
+    name: "Saved edit",
+    description: ""
+  });
+  assert.equal(harness.calls.length, 0, "Continue must not call the model.");
+  assert.equal(harness.createCount(), 0, "Continue must not create a project.");
 });
 
 test("saved setup resumes explicitly and retry keeps its captured attempt separate from later edits", async () => {
@@ -480,12 +616,21 @@ test("continued setup reuses and retires its review intent before Send", async (
   assert.equal(harness.storedState.projectDescription, "Saved description.");
   assert.equal(harness.storedState.draft, "Keep this draft.");
 
-  const sent = await harness.invoke(
-    welcomeChatChannels.send,
-    contextId,
-    "Continue the saved setup.",
-    "model-live"
-  ) as WelcomeChatSendResult;
+  await assert.rejects(
+    harness.invoke(welcomeChatChannels.send, contextId, "Continue the saved setup.", "model-live"),
+    /Continue, create, or discard the saved project setup/
+  );
+  const resumed = await harness.invoke(welcomeChatChannels.continueProposal, contextId) as {
+    creationIntentId: string;
+  };
+  await harness.invoke(welcomeChatChannels.discardProposal, contextId, resumed.creationIntentId);
+  await harness.invoke(welcomeChatChannels.save, contextId, {
+    ...harness.storedState,
+    projectName: "",
+    projectDescription: "",
+    proposalMessageId: undefined
+  });
+  const sent = await harness.invoke(welcomeChatChannels.send, contextId, "Continue the saved setup.", "model-live") as WelcomeChatSendResult;
   assert.equal(sent.response.message, "I have enough detail to set up the project.");
   assert.deepEqual(harness.calls, [{
     message: "Continue the saved setup.",
@@ -724,7 +869,7 @@ test("Welcome cancellation allows a new attempt, and stale contexts cannot accep
   staleHarness.notifyProjectChange();
   resolveResponse({
     message: "Ready.",
-    project: { name: "Feature demo", description: "Show the feature." }
+    a2uiMessages: projectSetupMessages()
   });
   await assert.rejects(staleRequest, /no longer available in this project context/);
   assert.equal(staleHarness.calls.length, 1);
@@ -771,7 +916,7 @@ test("Welcome Stop fences a successful response during abort cleanup and permits
       generation += 1;
       return generation === 1
         ? firstResponse
-        : { message: "The fresh request succeeded.", project: null };
+        : { message: "The fresh request succeeded.", a2uiMessages: [] };
     },
     onAbort: () => abortGate
   });
@@ -784,7 +929,7 @@ test("Welcome Stop fences a successful response during abort cleanup and permits
   const cancellation = harness.invoke(welcomeChatChannels.cancel, contextId, started.requestId);
   resolveFirstResponse({
     message: "The stopped request must not be accepted.",
-    project: { name: "Feature demo", description: "Show the feature." }
+    a2uiMessages: projectSetupMessages()
   });
   const outcome = await pendingRequest.then(
     (value) => ({ accepted: true as const, value }),
@@ -841,7 +986,7 @@ test("Welcome IPC rejects untrusted, malformed, and stale operations without cha
 
 test("Welcome follow-up includes the earlier setup conversation and skips incomplete turns", async () => {
   const harness = createHarness();
-  harness.setResponse({ message: "Which audience is this for?", project: null });
+  harness.setResponse({ message: "Which audience is this for?", a2uiMessages: [] });
   const contextId = await loadContext(harness);
   const now = new Date().toISOString();
   await harness.invoke(welcomeChatChannels.save, contextId, {

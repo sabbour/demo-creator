@@ -31,6 +31,10 @@ test("every SDK response schema has typed nodes and closed objects with all prop
   for (const schema of [generatedStorySchema, generatedChatResponseSchema, generatedChatBatchResponseSchema, resourceMetadataSchema]) {
     assertStrictSchema(schema.toJSONSchema() as JsonSchema);
   }
+  assertStrictSchema(welcomeProjectSetupResponseSchema.toJSONSchema() as JsonSchema);
+  const welcomeProperties = welcomeProjectSetupResponseSchema.toJSONSchema().properties as Record<string, JsonSchema>;
+  assert.deepEqual(Object.keys(welcomeProperties).sort(), ["a2uiMessages", "message"]);
+  assert.equal((welcomeProperties.a2uiMessages!.items as JsonSchema).type, "string");
   const emitted = generatedChatResponseSchema.toJSONSchema() as JsonSchema;
   const properties = emitted.properties as Record<string, JsonSchema>;
   assert.deepEqual(Object.keys(properties).sort(), ["a2uiMessages", "message", "story"]);

@@ -261,7 +261,7 @@ test("failed open exposes retry until cleanup is confirmed without reviving a st
     assert.equal(button.disabled, false);
     assert.equal(cleanup.has("old-browser"), true);
     if (stale) assert.equal(context.resourceNotice, "new project notice");
-    else assert.match(context.resourceNotice, /could not open/);
+    else assert.equal(context.resourceNotice, "Browser cleanup is still pending.");
     context.m1dReferenceBrowserState = { browserId: "new-browser" };
     click();
     await finishedClose;
@@ -271,6 +271,59 @@ test("failed open exposes retry until cleanup is confirmed without reviving a st
     assert.equal(button.hidden, true);
     assert.equal(context.m1dReferenceBrowserState.browserId, "new-browser");
   }
+});
+
+test("stale cleanup from openOwned keeps retry state without replacing the new project state", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declarations = file.statements.filter((item) =>
+    ts.isFunctionDeclaration(item) && item.name &&
+    ["openM1dReferenceBrowser", "updateM1dCleanupButton"].includes(item.name.text));
+  assert.equal(declarations.length, 2);
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  const cleanup = new ReferenceBrowserCleanup();
+  let resolve!: (value: object) => void;
+  let entered!: () => void;
+  const opening = new Promise<object>((done) => { resolve = done; });
+  const enteredOpen = new Promise<void>((done) => { entered = done; });
+  const button = { hidden: true, disabled: false };
+  const context = {
+    project: { id: "old" }, activeProjectFilePath: "old", version: "v1",
+    m1dReferenceBrowserState: null as { browserId: string } | null,
+    m1dBrowserOperationPending: false, m1dBrowserOpening: null,
+    m1dBrowserCleanupRestoring: false, m1dBrowserCleanupRestoreError: false,
+    m1dOpeningClosePending: new Set<string>(),
+    m1dBrowserCleanup: cleanup, m1dDialogs: { busy: false },
+    m1dBrowserNotice: "", resourceNotice: "", packScreen: false, view: { kind: "references" },
+    document: { querySelector: () => button },
+    updateM1dReferenceBrowserPanel: () => {}, clearM1dPageData: () => {},
+    render: () => {}, requestAnimationFrame: () => {},
+    window: { demoCreator: { referenceBrowser: {
+      projectOwner: async () => ({ projectVersion: "v1", ownerGeneration: 7 }),
+      openOwned: async () => { entered(); return opening; },
+      openProjectReference: async () => { throw new Error("Must not open a stale project reference."); }
+    } } }
+  };
+  const open = runInNewContext(`${code}; openM1dReferenceBrowser`, context) as
+    (referenceId: string) => Promise<void>;
+  const operation = open("reference");
+  await enteredOpen;
+  context.project = { id: "new" };
+  context.activeProjectFilePath = "new";
+  context.m1dReferenceBrowserState = { browserId: "new-browser" };
+  context.m1dBrowserNotice = "New project browser notice.";
+  context.resourceNotice = "New project resource notice.";
+  resolve({ kind: "cleanup-pending", browserId: "old-browser" });
+  await operation;
+
+  assert.equal(context.m1dReferenceBrowserState.browserId, "new-browser");
+  assert.equal(context.m1dBrowserNotice, "New project browser notice.");
+  assert.equal(context.resourceNotice, "New project resource notice.");
+  assert.equal(cleanup.has("old-browser"), true);
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, false);
 });
 
 test("renderer reload recovers same-window cleanup and retries without browser control", async () => {

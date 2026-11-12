@@ -67,6 +67,7 @@ test("Welcome Stop keeps a late response stale and preserves the message as inte
     welcomeChatLoading: false,
     welcomeRequestActive: false,
     welcomeStopping: false,
+    welcomeSetupContinuationInFlight: false,
     welcomeRequestGeneration: 0,
     activeWelcomeRequest: null,
     welcomeProposal: null,
@@ -107,7 +108,7 @@ test("Welcome Stop keeps a late response stale and preserves the message as inte
   await api.stopWelcomeChatRequest();
   resolveResponse({
     message: "The stopped response.",
-    project: { name: "Feature demo", description: "Show the feature." }
+    a2uiMessages: []
   });
   await pendingSend;
 
@@ -164,4 +165,281 @@ test("A failed Welcome save keeps local metadata and enables retry", async () =>
   assert.equal(buttonUpdates[0]?.disabled, true);
   assert.match(stateMessages[0] ?? "", /Fixture write failure/);
   assert.deepEqual(notices, []);
+});
+
+test("the Welcome form uses the shared A2UI renderer and submits only its local action", () => {
+  class MockNode {
+    constructor(readonly tag: string) {}
+
+    className = "";
+    id = "";
+    name = "";
+    type = "";
+    value = "";
+    textContent = "";
+    maxLength = 0;
+    rows = 0;
+    disabled = false;
+    dataset: Record<string, string> = {};
+    attributes = new Map<string, string>();
+    children: MockNode[] = [];
+    parentElement: MockNode | null = null;
+    listeners = new Map<string, Array<() => void>>();
+
+    append(...children: MockNode[]): void {
+      for (const child of children) child.parentElement = this;
+      this.children.push(...children);
+    }
+
+    setAttribute(name: string, value: string): void {
+      this.attributes.set(name, value);
+    }
+
+    removeAttribute(name: string): void {
+      this.attributes.delete(name);
+    }
+
+    addEventListener(type: string, listener: () => void): void {
+      const listeners = this.listeners.get(type) ?? [];
+      listeners.push(listener);
+      this.listeners.set(type, listeners);
+    }
+
+    dispatch(type: string): void {
+      for (const listener of this.listeners.get(type) ?? []) listener();
+    }
+
+    closest(selector: string): MockNode | null {
+      let node: MockNode | null = this;
+      while (node) {
+        if (selector === ".field" && node.className.split(/\s+/u).includes("field")) return node;
+        node = node.parentElement;
+      }
+      return null;
+    }
+
+    querySelector(selector: string): MockNode | null {
+      return this.descendants().find((node) =>
+        selector.startsWith(".") && node.className.split(/\s+/u).includes(selector.slice(1))
+      ) ?? null;
+    }
+
+    descendants(): MockNode[] {
+      return this.children.flatMap((child) => [child, ...child.descendants()]);
+    }
+
+    remove(): void {
+      if (!this.parentElement) return;
+      this.parentElement.children = this.parentElement.children.filter((child) => child !== this);
+      this.parentElement = null;
+    }
+  }
+  class MockInput extends MockNode {}
+  class MockTextarea extends MockNode {}
+
+  const projectName = {
+    id: "name",
+    component: "TextField",
+    label: "Project name",
+    value: { "@path": "/project/name" },
+    variant: "shortText"
+  } as const;
+  const projectDescription = {
+    id: "description",
+    component: "TextField",
+    label: "Project description",
+    value: { "@path": "/project/description" },
+    variant: "longText"
+  } as const;
+  const components = [
+    { id: "root", component: "Column", children: ["name", "description", "submit"] },
+    projectName,
+    projectDescription,
+    {
+      id: "submit",
+      component: "Button",
+      child: "submit-label",
+      action: { functionCall: { "@call": "submitProjectSetup", args: {} } }
+    },
+    { id: "submit-label", component: "Text", text: "Create project" }
+  ];
+  const surface = {
+    requestId: "request",
+    contextId: "context",
+    sequence: 1,
+    surfaceId: "dc_request",
+    root: "root",
+    components,
+    dataModel: { project: { name: "Suggested name", description: "" } }
+  };
+  const state = {
+    ...defaultWelcomeChatState(),
+    projectName: "Suggested name",
+    projectDescription: ""
+  };
+  let projectCreateCalls = 0;
+  let saveCalls = 0;
+  const context: TestContext = {
+    document: {
+      createElement(tag: string) {
+        if (tag === "input") return new MockInput(tag);
+        if (tag === "textarea") return new MockTextarea(tag);
+        return new MockNode(tag);
+      }
+    },
+    HTMLInputElement: MockInput,
+    HTMLTextAreaElement: MockTextarea,
+    fluentText(_tag: string, text: string, className = "") {
+      const node = new MockNode(_tag);
+      node.textContent = text;
+      node.className = className;
+      return node;
+    },
+    fluentButton(text: string) {
+      const node = new MockNode("button");
+      node.textContent = text;
+      return node;
+    },
+    textElement(_tag: string, text: string, className = "") {
+      const node = new MockNode(_tag);
+      node.textContent = text;
+      node.className = className;
+      return node;
+    },
+    project: null,
+    welcomeChatContextId: "context",
+    welcomeProposal: { creationIntentId: "intent", messageId: "message", reviewing: false, surface },
+    welcomeChatState: state,
+    welcomeProjectFieldErrors: { name: "", description: "Enter a project description." },
+    welcomeSetupSubmissionInFlight: false,
+    isWorkspaceBusy: () => false,
+    scheduleWelcomeChatSave: () => { saveCalls += 1; },
+    createWelcomeProjectFromProposal: () => { projectCreateCalls += 1; },
+    run: (action: () => void) => action()
+  };
+  const api = loadFunctions(rendererSource, [
+    "isWelcomeA2UIFormCurrent",
+    "renderA2UISurface",
+    "renderWelcomeChatSurface"
+  ], context) as unknown as {
+    renderWelcomeChatSurface(value: typeof surface): MockNode;
+  };
+
+  const rendered = api.renderWelcomeChatSurface(surface);
+  assert.equal(rendered.className, "a2ui-surface");
+  assert.equal(rendered.attributes.get("aria-label"), "Project setup form");
+  const controls = rendered.descendants().filter((node) =>
+    node instanceof MockInput || node instanceof MockTextarea
+  );
+  assert.equal(controls.length, 2);
+  assert.equal(controls[0]?.name, "projectName");
+  assert.equal(controls[0]?.value, "Suggested name");
+  assert.equal(controls[0]?.maxLength, 120);
+  assert.equal(controls[1]?.name, "projectDescription");
+  assert.equal(controls[1]?.maxLength, 12_000);
+  assert.equal(controls[1]?.attributes.get("aria-invalid"), "true");
+
+  controls[1]!.value = "A description";
+  controls[1]!.dispatch("input");
+  assert.equal(state.projectDescription, "A description");
+  assert.equal(saveCalls, 1);
+  assert.equal(controls[1]!.attributes.has("aria-invalid"), false);
+  assert.equal(controls[1]!.closest(".field")?.querySelector(".a2ui-field-error"), null);
+
+  const create = rendered.descendants().find((node) =>
+    node.tag === "button" && node.textContent === "Create project"
+  );
+  assert.ok(create);
+  create.dispatch("click");
+  assert.equal(projectCreateCalls, 1);
+  assert.equal(saveCalls, 1, "The submit action must not start another save or model request.");
+});
+
+test("the Welcome form locks during save and unlocks after folder cancellation", async () => {
+  const surface = {
+    requestId: "request",
+    contextId: "context",
+    sequence: 1,
+    surfaceId: "dc_request",
+    root: "root",
+    components: [],
+    dataModel: { project: { name: "Original name", description: "Original description" } }
+  };
+  const state = {
+    ...defaultWelcomeChatState(),
+    projectName: "Original name",
+    projectDescription: "Original description"
+  };
+  let releaseSave!: () => void;
+  const saveGate = new Promise<void>((resolve) => { releaseSave = resolve; });
+  let beginCalls = 0;
+  let createCalls = 0;
+  const submitted: string[][] = [];
+  const context: TestContext = {
+    Error,
+    project: null,
+    welcomeChatContextId: "context",
+    welcomeChatState: state,
+    welcomeProposal: { creationIntentId: "intent", messageId: "message", reviewing: true, surface },
+    welcomeSetupSubmissionInFlight: false,
+    welcomeProjectFieldErrors: { name: "", description: "" },
+    isWorkspaceBusy: () => false,
+    flushWelcomeChatBeforeProjectSwitch: () => saveGate,
+    withProjectTransition: async (action: () => Promise<void>) => action(),
+    newId: () => "id",
+    window: {
+      demoCreator: {
+        beginWelcomeProjectCreation: async (
+          _contextId: string,
+          _intentId: string,
+          _creationId: string,
+          _projectId: string,
+          name: string,
+          description: string
+        ) => {
+          beginCalls += 1;
+          submitted.push([name, description]);
+          return { creationId: "id" };
+        },
+        createWelcomeProject: async (
+          _contextId: string,
+          _intentId: string,
+          _creationId: string,
+          name: string,
+          description: string
+        ) => {
+          createCalls += 1;
+          submitted.push([name, description]);
+          return null;
+        }
+      }
+    },
+    renderChatHistory: () => {},
+    renderChatPanel: () => {},
+    persistWelcomeChatState: async () => true,
+    setNotice: () => {}
+  };
+  const api = loadFunctions(rendererSource, [
+    "isWelcomeA2UIFormCurrent",
+    "createWelcomeProjectFromProposal"
+  ], context) as unknown as {
+    isWelcomeA2UIFormCurrent(value: typeof surface): boolean;
+    createWelcomeProjectFromProposal(): Promise<void>;
+  };
+
+  const submission = api.createWelcomeProjectFromProposal();
+  assert.equal(api.isWelcomeA2UIFormCurrent(surface), false);
+  await api.createWelcomeProjectFromProposal();
+  assert.equal(beginCalls, 0, "A second submit must wait for the first save.");
+
+  releaseSave();
+  await submission;
+
+  assert.equal(beginCalls, 1);
+  assert.equal(createCalls, 1);
+  assert.deepEqual(submitted, [
+    ["Original name", "Original description"],
+    ["Original name", "Original description"]
+  ]);
+  assert.equal(api.isWelcomeA2UIFormCurrent(surface), true);
 });

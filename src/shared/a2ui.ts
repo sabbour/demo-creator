@@ -43,6 +43,36 @@ const buttonComponent = z.object({
   }).strict()
 }).strict();
 
+const projectNameField = z.object({
+  id,
+  component: z.literal("TextField"),
+  label: z.literal("Project name"),
+  value: z.object({ "@path": z.literal("/project/name") }).strict(),
+  variant: z.literal("shortText")
+}).strict();
+
+const projectDescriptionField = z.object({
+  id,
+  component: z.literal("TextField"),
+  label: z.literal("Project description"),
+  value: z.object({ "@path": z.literal("/project/description") }).strict(),
+  variant: z.literal("longText")
+}).strict();
+
+const welcomeButtonComponent = z.object({
+  id,
+  component: z.literal("Button"),
+  child: id,
+  variant: z.enum(["default", "primary", "borderless"]).optional(),
+  action: z.object({
+    functionCall: z.object({
+      "@call": z.literal("submitProjectSetup"),
+      catalogId: z.literal(a2uiCatalogId).optional(),
+      args: emptyArguments
+    }).strict()
+  }).strict()
+}).strict();
+
 export const a2uiChatComponentSchema = z.discriminatedUnion("component", [
   textComponent,
   rowComponent,
@@ -50,7 +80,28 @@ export const a2uiChatComponentSchema = z.discriminatedUnion("component", [
   buttonComponent
 ]);
 
+export const a2uiWelcomeComponentSchema = z.union([
+  textComponent,
+  rowComponent,
+  columnComponent,
+  projectNameField,
+  projectDescriptionField,
+  welcomeButtonComponent
+]);
+
+export const a2uiWelcomeFormSchema = z.object({
+  components: z.array(a2uiWelcomeComponentSchema).min(1).max(64)
+}).strict();
+
+const welcomeProjectDataModel = z.object({
+  project: z.object({
+    name: z.string().max(120).optional(),
+    description: z.string().max(12_000).optional()
+  }).strict().optional()
+}).strict();
+
 const componentList = z.array(a2uiChatComponentSchema).min(1).max(64);
+const welcomeComponentList = z.array(a2uiWelcomeComponentSchema).min(1).max(64);
 const surfaceId = id;
 
 const createSurface = z.object({
@@ -86,6 +137,48 @@ const deleteSurface = z.object({
   deleteSurface: z.object({ surfaceId }).strict()
 }).strict();
 
+const welcomeCreateSurface = z.object({
+  version: z.literal("1.0"),
+  createSurface: z.object({
+    surfaceId,
+    catalogId: z.literal(a2uiCatalogId),
+    sendDataModel: z.literal(false),
+    components: welcomeComponentList.optional(),
+    dataModel: welcomeProjectDataModel.optional()
+  }).strict()
+}).strict();
+
+const welcomeUpdateComponents = z.object({
+  version: z.literal("1.0"),
+  updateComponents: z.object({
+    surfaceId,
+    components: welcomeComponentList
+  }).strict()
+}).strict();
+
+const welcomeUpdateName = z.object({
+  version: z.literal("1.0"),
+  updateDataModel: z.object({
+    surfaceId,
+    path: z.literal("/project/name"),
+    value: z.string().max(120)
+  }).strict()
+}).strict();
+
+const welcomeUpdateDescription = z.object({
+  version: z.literal("1.0"),
+  updateDataModel: z.object({
+    surfaceId,
+    path: z.literal("/project/description"),
+    value: z.string().max(12_000)
+  }).strict()
+}).strict();
+
+const welcomeDeleteSurface = z.object({
+  version: z.literal("1.0"),
+  deleteSurface: z.object({ surfaceId }).strict()
+}).strict();
+
 export const a2uiChatMessageSchema = z.union([
   createSurface,
   updateComponents,
@@ -93,12 +186,26 @@ export const a2uiChatMessageSchema = z.union([
   deleteSurface
 ]);
 
+export const a2uiWelcomeMessageSchema = z.union([
+  welcomeCreateSurface,
+  welcomeUpdateComponents,
+  welcomeUpdateName,
+  welcomeUpdateDescription,
+  welcomeDeleteSurface
+]);
+
 export const a2uiChatMessagesSchema = z.array(a2uiChatMessageSchema).max(32);
+export const a2uiWelcomeMessagesSchema = z.array(a2uiWelcomeMessageSchema).max(32);
 
 export type A2UIChatComponent = z.infer<typeof a2uiChatComponentSchema>;
 export type A2UIChatMessage = z.infer<typeof a2uiChatMessageSchema>;
 export type A2UIChatMessages = z.infer<typeof a2uiChatMessagesSchema>;
 export type A2UIChatAction = "reviewStory" | "openCurrentEditor";
+export type A2UIWelcomeComponent = z.infer<typeof a2uiWelcomeComponentSchema>;
+export type A2UIWelcomeMessage = z.infer<typeof a2uiWelcomeMessageSchema>;
+export type A2UIWelcomeForm = {
+  components: A2UIWelcomeComponent[];
+};
 
 export interface A2UIChatSurface {
   requestId: string;
@@ -107,4 +214,19 @@ export interface A2UIChatSurface {
   surfaceId: string;
   root: "root";
   components: A2UIChatComponent[];
+}
+
+export interface A2UIWelcomeSurface {
+  requestId: string;
+  contextId: string;
+  sequence: number;
+  surfaceId: string;
+  root: "root";
+  components: A2UIWelcomeComponent[];
+  dataModel: {
+    project: {
+      name: string;
+      description: string;
+    };
+  };
 }

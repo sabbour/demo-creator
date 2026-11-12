@@ -583,6 +583,8 @@ test("the viewer starts in Select mode and stages a completed pointer gesture, n
 });
 
 class MockNode {
+  id = "";
+  hidden = false;
   className = "";
   style: Record<string, string> = {};
   title = "";
@@ -644,6 +646,7 @@ class MockNode {
   focus(): void {}
 
   querySelector(selector: string): MockNode | null {
+    if (selector.startsWith("#")) return findNode(this, node => node.id === selector.slice(1)) ?? null;
     if (selector === "input") return this.children.find(child => child.tagName === "input") ?? null;
     return this;
   }
@@ -713,6 +716,7 @@ function makeRendererContext(reference = makeReference()) {
     selectedResourceContent: new Set<string>(),
     chatMentions: [],
     chatSelectedEditionId: "edition-1",
+    chatSessionScopeOverride: null,
     selectedModelId: "unsupported-model",
     referencePreviews: new Map<string, Promise<unknown>>(),
     chatImageTiles: new MockNode("div"),
@@ -833,6 +837,7 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
     selectedResourceContent: new Set<string>(),
     m1dReferenceBrowserState: {
       kind: "ready", browserId: "browser-1", visible: true, overlayHidden: false,
+      address: "https://example.test/page",
       controlState: "app", ownerGeneration: 1, navigationGeneration: 1, pageRevision: 1, controlEpoch: 1,
       navigationStatus: "loaded",
       collectorCapabilities: { viewportRevision: "supported", textVisibility: "supported" }
@@ -844,6 +849,7 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
     m1dPageReview: null,
     m1dFrozenPageRequest: null,
     m1dReferenceId: "page",
+    m1dBrowserOpening: null,
     m1dPageReviewDirty: false,
     m1dPageAcquisitionPending: false,
     m1dPageAcquisitionRequest: null,
@@ -856,17 +862,24 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
     packScreen: false,
     structuredClone,
     Error,
-    document: { createElement: (tag: string) => new MockNode(tag) },
+    document: {
+      createElement: (tag: string) => new MockNode(tag),
+      getElementById: (id: string) => findNode(panel, node => node.id === id) ?? null
+    },
+    HTMLElement: MockNode,
+    HTMLButtonElement: MockNode,
+    fluentIcon: () => new MockNode("span"),
     textElement: (tag: string, text: string) => {
       const node = new MockNode(tag);
       node.textContent = text;
       return node;
     },
     inputField: () => new MockNode("input"),
-    button: (label: string, action: () => void, options?: { disabled?: boolean }) => {
+    button: (label: string, action: () => void, options?: { disabled?: boolean; ariaLabel?: string }) => {
       const node = new MockNode("button");
       node.textContent = label;
       node.disabled = options?.disabled ?? false;
+      if (options?.ariaLabel) node.setAttribute("aria-label", options.ariaLabel);
       node.action = action;
       return node;
     },
@@ -888,6 +901,7 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
       }
     } } }
   };
+  loadFunction(source, "browserIconButton", context);
   loadFunction(source, "appendBrowserAgentControls", context);
   const createPanel = loadFunction(source, "createM1dReferenceBrowserPanel", context);
   context.render = () => { panel = createPanel() as MockNode; };
@@ -895,7 +909,8 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
   context.runM1dBrowserOperation = loadFunction(source, "runM1dBrowserOperation", context);
   (context.render as () => void)();
   const control = (label: string) => {
-    const node = findNode(panel, item => item.tagName === "button" && item.textContent === label);
+    const node = findNode(panel, item => item.tagName === "button" &&
+      (item.textContent === label || item.attributes.get("aria-label") === label));
     assert.ok(node, `Missing ${label}`);
     return node;
   };
@@ -904,14 +919,19 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
     assert.equal(findNode(panel, item => item.tagName === "button" && item.textContent === label), undefined);
   }
   assert.equal(findNode(panel, item => item.tagName === "select"), undefined);
+  control("More browser actions").click();
+  assert.equal(panel.querySelector("#m1d-browser-overflow-menu")?.hidden, false);
   control("Visible text and viewport").click();
   await waitFor(() => attempts === 1 && context.m1dBrowserOperationPending === false, "Capture did not fail.");
   assert.equal(context.m1dBrowserNotice, "Capture failed");
   assert.equal(control("Visible text and viewport").disabled, false);
   assert.equal(control("Close browser").disabled, false);
+  control("More browser actions").click();
+  assert.equal(panel.querySelector("#m1d-browser-overflow-menu")?.hidden, false);
   control("Visible text and viewport").click();
   await waitFor(() => attempts === 2 && context.m1dBrowserOperationPending === false, "Retry did not finish.");
   assert.equal(control("Close browser").disabled, false);
+  control("More browser actions").click();
   control("Close browser").click();
   assert.equal(closes, 1);
 });
@@ -1002,7 +1022,8 @@ test("library and composer image buttons open the same viewer without Send or mo
   const getRepresentation = loadFunction(source, "getReferenceRepresentation", ui.context);
   const getSelection = loadFunction(source, "getChatSelection", ui.context);
   (ui.context.selectedResourceContent as Set<string>).add("image-1");
-  const selection = getSelection() as { referenceContexts: Array<{ referenceId: string; representation: { type: string } }> };
+  const selection = getSelection() as { editionIds: string[]; referenceContexts: Array<{ referenceId: string; representation: { type: string } }> };
+  assert.deepEqual(Array.from(selection.editionIds), ["edition-1"]);
   assert.deepEqual(JSON.parse(JSON.stringify(selection.referenceContexts)), [
     { referenceId: "image-1", representation: { type: "resource" } }
   ]);

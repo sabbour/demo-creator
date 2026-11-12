@@ -119,13 +119,18 @@ test("all application dialog constructors use the browser handoff", async () => 
 test("the author can stop sharing while the browser is loading", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const declaration = file.statements.find((item) =>
-    ts.isFunctionDeclaration(item) && item.name?.text === "appendBrowserAgentControls");
-  assert.ok(declaration);
-  const code = ts.transpileModule(declaration.getText(), {
+  const declarations = ["browserIconButton", "appendBrowserAgentControls"].map(name => {
+    const declaration = file.statements.find(item =>
+      ts.isFunctionDeclaration(item) && item.name?.text === name);
+    assert.ok(declaration, `Missing ${name}.`);
+    return declaration.getText();
+  });
+  const code = ts.transpileModule(declarations.join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
-  const buttons: Array<{ label: string; onClick: () => void; disabled?: boolean }> = [];
+  const buttons: Array<{
+    label: string; onClick: () => void; disabled?: boolean; attributes: Map<string, string>
+  }> = [];
   const stops: string[] = [];
   const appendBrowserAgentControls = runInNewContext(
     `${code}; appendBrowserAgentControls`,
@@ -133,8 +138,13 @@ test("the author can stop sharing while the browser is loading", async () => {
       m1dBrowserAgentState: { sharing: true, browserId: "browser" },
       m1dBrowserOperationPending: false,
       packScreen: false,
-      button: (label: string, onClick: () => void, options?: { disabled?: boolean }) => {
-        const value = { label, onClick, ...options };
+      document: { createElement: () => ({ append() {}, setAttribute() {}, addEventListener() {} }) },
+      button: (text: string, onClick: () => void, options?: { disabled?: boolean; ariaLabel?: string }) => {
+        const attributes = new Map<string, string>();
+        const value = {
+          ...options, label: options?.ariaLabel ?? text, onClick, attributes,
+          setAttribute: (name: string, value: string) => { attributes.set(name, value); }
+        };
         buttons.push(value);
         return value;
       },
@@ -150,6 +160,7 @@ test("the author can stop sharing while the browser is loading", async () => {
   const stopButton = buttons.find(({ label }) => label === "Stop sharing");
   assert.ok(stopButton);
   assert.equal(stopButton.disabled, false);
+  assert.equal(stopButton.attributes.get("aria-pressed"), "true");
   stopButton.onClick();
   assert.deepEqual(stops, ["browser"]);
 });

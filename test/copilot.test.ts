@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { access, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import test from "node:test";
+import { ZodError } from "zod";
 import type { Browser, Page } from "playwright-core";
 import type {
   CopilotClientOptions,
@@ -309,7 +310,7 @@ class FakeClient implements DraftClient {
           return { message: "Review the proposed changes.", ...(this.chatResponse as object ?? { story: generatedStory, a2uiMessages: [] }) };
         }
         if (schema === welcomeProjectSetupResponseSchema) {
-          return this.chatResponse ?? { message: "Tell me more about the project.", project: null };
+          return this.chatResponse ?? { message: "Tell me more about the project.", a2uiMessages: [] };
         }
         if (schema === generatedChatBatchResponseSchema) {
           return this.chatResponse ?? { message: "No changes.", editions: [] };
@@ -522,7 +523,13 @@ test("session settings isolate generation to one description and a fixed schema"
           await assert.rejects(() => service.generateChat(
             JSON.stringify({ message: "Extra context.", story, references: [] }),
             "model-live"
-          ), /only a message and story/);
+          ), (error: unknown) => {
+            assert.ok(error instanceof ZodError);
+            assert.deepEqual(error.issues.map(issue =>
+              issue.code === "unrecognized_keys" ? issue.keys : []
+            ), [["references"]]);
+            return true;
+          });
           assert.equal(fake.createdSessions, 2);
         } finally {
           await service.stop();
@@ -902,7 +909,7 @@ test("Welcome setup sends the message and earlier turns in a tool-free session a
   const fake = new FakeClient();
   fake.chatResponse = {
     message: "I have enough detail to set up the project.",
-    project: { name: "Feature demo", description: "Show the feature." }
+    a2uiMessages: []
   };
   const service = new CopilotService(directory.path, () => fake);
   try {
@@ -912,10 +919,7 @@ test("Welcome setup sends the message and earlier turns in a tool-free session a
 
     assert.deepEqual(JSON.parse(fake.prompt!), { message });
     assert.equal(fake.schema, welcomeProjectSetupResponseSchema);
-    assert.deepEqual(result.project, {
-      name: "Feature demo",
-      description: "Show the feature."
-    });
+    assert.deepEqual(result.a2uiMessages, []);
     assert.equal(result.message, "I have enough detail to set up the project.");
     assert.equal(fake.sessionConfig?.model, "model-live");
     assert.equal(fake.sessionConfig?.systemMessage?.content, welcomeProjectSetupInstructions);
@@ -935,7 +939,7 @@ test("Welcome setup sends the message and earlier turns in a tool-free session a
 
     fake.chatResponse = {
       message: "Unexpected field.",
-      project: null,
+      a2uiMessages: [],
       extra: "not allowed"
     };
     await assert.rejects(
@@ -944,7 +948,7 @@ test("Welcome setup sends the message and earlier turns in a tool-free session a
     );
     assert.equal(fake.sendCount, 2, "A malformed response must not trigger an automatic retry.");
 
-    fake.chatResponse = { message: "Who is the audience?", project: null };
+    fake.chatResponse = { message: "Who is the audience?", a2uiMessages: [] };
     const history = [
       { role: "user" as const, text: "Demo the billing export feature." },
       { role: "assistant" as const, text: "Who is the audience?" }
@@ -1639,7 +1643,33 @@ test("readiness rejects an account change between auth and the final identity ch
   }
 });
 
-test("usage refresh does not create an owner or a session", async () => {
+class AccountingFixtureClient extends FakeClient {
+  accountingStarted: (() => void) | undefined;
+  accountingGate: Promise<void> | undefined;
+  accountingCalls = 0;
+  onAccountingSession: ((config: SessionConfig) => Promise<void>) | undefined;
+
+  override async createSession(config: SessionConfig): Promise<DraftSession> {
+    if (config.sessionId) {
+      this.accountingCalls += 1;
+      this.accountingStarted?.();
+      await this.accountingGate;
+    }
+    const session = await super.createSession(config);
+    if (config.sessionId) await this.onAccountingSession?.(config);
+    return session;
+  }
+}
+
+async function waitForUsageCleanup(check: () => boolean | Promise<boolean>): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (!await check()) {
+    if (Date.now() >= deadline) throw new Error("Usage cleanup did not finish.");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test("usage refresh does not create an owner or a session without readiness", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
   const service = new CopilotService(directory.path, () => fake);
@@ -1650,6 +1680,413 @@ test("usage refresh does not create an owner or a session", async () => {
     await assert.rejects(() => service.getUsage("yes" as unknown as boolean), /must be true or false/i);
     assert.equal(fake.createdSessions, 0);
     assert.equal(fake.quotaCalls.length, 0);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("ready Welcome usage creates one bound zero-turn session and cleans only its paths", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new AccountingFixtureClient();
+  const creationStarted = deferred();
+  const creationGate = deferred();
+  const disconnectGate = deferred();
+  fake.accountingStarted = creationStarted.resolve;
+  fake.accountingGate = creationGate.promise;
+  fake.disconnectGate = disconnectGate.promise;
+  fake.activeAccount = activeAccount("selection-A");
+  fake.quotaResponse = { quotaSnapshots: { premium_requests: {
+    isUnlimitedEntitlement: false, entitlementRequests: 100, remainingPercentage: 70
+  } } };
+  let stateDirectory = "";
+  let lock = "";
+  let otherDirectory = "";
+  let otherLock = "";
+  fake.onAccountingSession = async (config) => {
+    assert.deepEqual(await readdir(config.configDirectory!), []);
+    const stateRoot = path.join(config.configDirectory!, "session-state");
+    const lockRoot = path.join(stateRoot, ".session-operation-locks");
+    stateDirectory = path.join(stateRoot, config.sessionId!);
+    lock = path.join(lockRoot, `${config.sessionId}.lock`);
+    otherDirectory = path.join(stateRoot, "another-session");
+    otherLock = path.join(lockRoot, "another-session.lock");
+    await mkdir(stateDirectory, { recursive: true });
+    await mkdir(otherDirectory, { recursive: true });
+    await mkdir(lockRoot, { recursive: true });
+    await writeFile(lock, "");
+    await writeFile(otherLock, "other");
+  };
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    assert.equal((await service.check()).ready, true);
+    const first = service.getUsage(true);
+    await creationStarted.promise;
+    assert.strictEqual(service.getUsage(true), first);
+    creationGate.resolve();
+    const snapshot = await first;
+    assert.equal(snapshot.state, "available");
+    assert.deepEqual(fake.quotaCalls, ["selection-A"]);
+    assert.equal(fake.accountingCalls, 1);
+    assert.equal(fake.sendCount, 0);
+    const config = fake.sessionConfig!;
+    assert.match(config.sessionId!, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(config.tools, []);
+    assert.deepEqual(config.availableTools, []);
+    assert.equal(config.enableConfigDiscovery, false);
+    assert.equal(config.enableSessionStore, false);
+    assert.equal(config.requestCanvasRenderer, false);
+    assert.deepEqual(fake.workEntries, []);
+    assert.equal(path.dirname(path.dirname(config.configDirectory!)), path.dirname(config.workingDirectory!));
+    assert.equal(path.basename(config.configDirectory!), config.sessionId);
+    await access(stateDirectory);
+    disconnectGate.resolve();
+    await waitForUsageCleanup(async () => {
+      try { await access(lock); return false; } catch { return true; }
+    });
+    await assert.rejects(access(stateDirectory));
+    await access(otherDirectory);
+    assert.equal(await readFile(otherLock, "utf8"), "other");
+    assert.equal((await service.getUsage(false)).state, "available");
+    assert.equal(fake.disconnectCount, 1);
+    assert.equal((await service.getUsage(true)).state, "available");
+    assert.notEqual(fake.sessionConfig!.configDirectory, config.configDirectory);
+    assert.equal(fake.accountingCalls, 2);
+    await waitForUsageCleanup(async () => {
+      try { await access(lock); return false; } catch { return true; }
+    });
+  } finally {
+    creationGate.resolve();
+    disconnectGate.resolve();
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("accounting refresh removes empty config trees after disconnect or creation failure", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new AccountingFixtureClient();
+  fake.activeAccount = activeAccount("selection-A");
+  fake.quotaResponse = { quotaSnapshots: { chat: { entitlementRequests: 20, remainingPercentage: 50 } } };
+  const configRoots: string[] = [];
+  fake.onAccountingSession = async (config) => {
+    configRoots.push(config.configDirectory!);
+    const stateRoot = path.join(config.configDirectory!, "session-state");
+    const lockRoot = path.join(stateRoot, ".session-operation-locks");
+    await mkdir(path.join(stateRoot, config.sessionId!), { recursive: true });
+    await mkdir(lockRoot, { recursive: true });
+    await writeFile(path.join(lockRoot, `${config.sessionId}.lock`), "");
+  };
+  const createSession = fake.createSession.bind(fake);
+  let failCreation = false;
+  fake.createSession = async (config) => {
+    if (failCreation && config.sessionId) {
+      configRoots.push(config.configDirectory!);
+      throw new Error("Accounting session creation failed.");
+    }
+    return createSession(config);
+  };
+  const service = new CopilotService(directory.path, () => fake);
+  const accountingRoot = path.join(directory.path, "copilot-m1", "accounting");
+  const configParent = path.join(accountingRoot, "config");
+  try {
+    assert.equal((await service.check()).ready, true);
+    for (let i = 0; i < 2; i++) {
+      assert.equal((await service.getUsage(true)).state, "available");
+      await waitForUsageCleanup(async () => (await readdir(configParent)).length === 0);
+    }
+    failCreation = true;
+    assert.notEqual((await service.getUsage(true)).state, "available");
+    assert.equal(configRoots.length, 3);
+    assert.equal(new Set(configRoots).size, 3);
+    assert.deepEqual(await readdir(configParent), []);
+    await access(accountingRoot);
+    await access(path.join(accountingRoot, "work"));
+    await access(configParent);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("accounting usage rejects a mismatched account before requesting quota", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new AccountingFixtureClient();
+  fake.activeAccount = activeAccount("selection-B", "bob");
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    await service.check();
+    const result = await service.getUsage(true);
+    assert.equal(result.state, "unavailable");
+    assert.match(result.message, /account changed/i);
+    assert.deepEqual(fake.quotaCalls, []);
+    await waitForUsageCleanup(() => fake.disconnectCount === 1);
+    assert.equal(fake.sendCount, 0);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("ownerless usage does not create a session after sign-out", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new AccountingFixtureClient();
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    await service.check();
+    fake.auth = { isAuthenticated: false };
+    const result = await service.getUsage(true);
+    assert.equal(result.state, "unavailable");
+    assert.match(result.message, /sign in/i);
+    assert.equal(fake.accountingCalls, 0);
+    assert.deepEqual(fake.quotaCalls, []);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("accounting usage rejects an account change during quota retrieval", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new AccountingFixtureClient();
+  fake.activeAccounts = [activeAccount("selection-A"), activeAccount("selection-B", "bob")];
+  fake.quotaResponse = { quotaSnapshots: { chat: { entitlementRequests: 20, remainingPercentage: 50 } } };
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    await service.check();
+    const result = await service.getUsage(true);
+    assert.equal(result.state, "unavailable");
+    assert.match(result.message, /account changed/i);
+    assert.deepEqual(fake.quotaCalls, ["selection-A"]);
+    assert.equal(fake.activeAccountCalls, 2);
+    await waitForUsageCleanup(() => fake.disconnectCount === 1);
+  } finally {
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("ownerless usage waits for an active model request to finish", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new AccountingFixtureClient();
+  const sendStarted = deferred();
+  const sendGate = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = sendGate.promise;
+  fake.activeAccount = activeAccount("selection-A");
+  fake.quotaResponse = { quotaSnapshots: { chat: { entitlementRequests: 20, remainingPercentage: 50 } } };
+  const service = new CopilotService(directory.path, () => fake);
+  let sending: Promise<unknown> | undefined;
+  try {
+    await service.check();
+    sending = service.generate("Description.", "model-live");
+    await sendStarted.promise;
+    const usage = service.getUsage(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(fake.accountingCalls, 0);
+    assert.deepEqual(fake.quotaCalls, []);
+    sendGate.resolve();
+    await sending;
+    assert.equal((await usage).state, "available");
+    assert.equal(fake.accountingCalls, 1);
+    assert.equal(fake.sendCount, 1);
+  } finally {
+    sendGate.resolve();
+    await sending?.catch(() => {});
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("a late accounting session disconnects after the usage deadline", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new AccountingFixtureClient();
+  const creationStarted = deferred();
+  const creationGate = deferred();
+  fake.accountingStarted = creationStarted.resolve;
+  fake.accountingGate = creationGate.promise;
+  fake.activeAccount = activeAccount("selection-A");
+  fake.quotaResponse = { quotaSnapshots: { chat: { entitlementRequests: 20, remainingPercentage: 50 } } };
+  const service = new CopilotService(directory.path, () => fake, undefined, undefined, 80);
+  try {
+    await service.check();
+    const first = service.getUsage(true);
+    await creationStarted.promise;
+    assert.match((await first).message, /too long/i);
+    assert.equal((await service.getUsage(true)).state, "unavailable");
+    assert.equal(fake.accountingCalls, 1);
+    creationGate.resolve();
+    await waitForUsageCleanup(() => fake.disconnectCount === 1);
+    assert.deepEqual(fake.quotaCalls, []);
+    assert.equal((await service.getUsage(false)).state, "unavailable");
+    fake.accountingGate = undefined;
+    await waitForUsageCleanup(async () => (await service.getUsage(true)).state === "available");
+    assert.deepEqual(fake.quotaCalls, ["selection-A"]);
+  } finally {
+    creationGate.resolve();
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("a late accounting session cannot replace an eligible Chat owner's newer quota", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new AccountingFixtureClient();
+  const creationStarted = deferred();
+  const creationGate = deferred();
+  const sendStarted = deferred();
+  const sendGate = deferred();
+  fake.accountingStarted = creationStarted.resolve;
+  fake.accountingGate = creationGate.promise;
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = sendGate.promise;
+  fake.activeAccount = activeAccount("selection-A");
+  fake.quotaResponse = { quotaSnapshots: { chat: { entitlementRequests: 20, remainingPercentage: 50 } } };
+  const service = new CopilotService(directory.path, () => fake, undefined, undefined, 80);
+  let sending: Promise<unknown> | undefined;
+  try {
+    await service.check();
+    const first = service.getUsage(true);
+    await creationStarted.promise;
+    assert.match((await first).message, /too long/i);
+    sending = service.generateDescriptionChat("Description.", "model-live");
+    await sendStarted.promise;
+    const newer = await service.getUsage(true);
+    assert.equal(newer.state, "available");
+    creationGate.resolve();
+    await waitForUsageCleanup(() => fake.disconnectCount === 1);
+    const current = await service.getUsage(false);
+    assert.equal(current.state, "available");
+    assert.equal(current.generation, newer.generation);
+    assert.deepEqual(fake.quotaCalls, ["selection-A"]);
+  } finally {
+    creationGate.resolve();
+    sendGate.resolve();
+    await sending?.catch(() => {});
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("accounting quota timeout disconnects without waiting for the late quota RPC", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new AccountingFixtureClient();
+  const quotaStarted = deferred();
+  const quotaGate = deferred();
+  fake.quotaStarted = quotaStarted.resolve;
+  fake.quotaGate = quotaGate.promise;
+  fake.activeAccount = activeAccount("selection-A");
+  fake.quotaResponse = { quotaSnapshots: { chat: { entitlementRequests: 20, remainingPercentage: 50 } } };
+  let stateDirectory = "";
+  let lock = "";
+  fake.onAccountingSession = async (config) => {
+    const stateRoot = path.join(config.configDirectory!, "session-state");
+    const lockRoot = path.join(stateRoot, ".session-operation-locks");
+    stateDirectory = path.join(stateRoot, config.sessionId!);
+    lock = path.join(lockRoot, `${config.sessionId}.lock`);
+    await mkdir(stateDirectory, { recursive: true });
+    await mkdir(lockRoot, { recursive: true });
+    await writeFile(lock, "");
+  };
+  const service = new CopilotService(directory.path, () => fake, undefined, undefined, 80);
+  try {
+    await service.check();
+    const result = service.getUsage(true);
+    await quotaStarted.promise;
+    assert.match((await result).message, /too long/i);
+    await waitForUsageCleanup(() => fake.disconnectCount === 1);
+    await access(stateDirectory);
+    await access(lock);
+    quotaGate.resolve();
+    await waitForUsageCleanup(async () => {
+      try { await access(lock); return false; } catch { return true; }
+    });
+    assert.equal((await service.getUsage(false)).state, "unavailable");
+  } finally {
+    quotaGate.resolve();
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("verified accounting usage survives disconnect timeout and failure", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new AccountingFixtureClient();
+  const disconnectStarted = deferred();
+  const disconnectGate = deferred();
+  fake.disconnectStarted = disconnectStarted.resolve;
+  fake.disconnectGate = disconnectGate.promise;
+  fake.disconnectError = new Error("disconnect failed");
+  fake.activeAccount = activeAccount("selection-A");
+  fake.quotaResponse = { quotaSnapshots: { chat: { entitlementRequests: 20, remainingPercentage: 50 } } };
+  const service = new CopilotService(directory.path, () => fake, undefined, undefined, 80);
+  try {
+    await service.check();
+    assert.equal((await service.getUsage(true)).state, "available");
+    await disconnectStarted.promise;
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal((await service.getUsage(false)).state, "available");
+    assert.equal((await service.getUsage(true)).state, "unavailable");
+    assert.equal(fake.accountingCalls, 1);
+    assert.equal((await service.getUsage(false)).state, "available");
+    disconnectGate.resolve();
+    await waitForUsageCleanup(() => fake.disconnected);
+    fake.disconnectError = undefined;
+    assert.equal((await service.getUsage(true)).state, "available");
+    assert.equal(fake.disconnectCount, 2);
+    assert.equal(fake.accountingCalls, 1);
+  } finally {
+    disconnectGate.resolve();
+    fake.disconnectError = undefined;
+    await service.stop();
+    await directory.cleanup();
+  }
+});
+
+test("accounting cleanup leaves nonempty and linked session paths untouched", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new AccountingFixtureClient();
+  fake.activeAccount = activeAccount("selection-A");
+  fake.quotaResponse = { quotaSnapshots: { chat: { entitlementRequests: 20, remainingPercentage: 50 } } };
+  const paths: Array<{ own: string; lock: string; target: string }> = [];
+  fake.onAccountingSession = async (config) => {
+    const stateRoot = path.join(config.configDirectory!, "session-state");
+    const lockRoot = path.join(stateRoot, ".session-operation-locks");
+    const own = path.join(stateRoot, config.sessionId!);
+    const target = path.join(stateRoot, `other-${paths.length}`);
+    const lock = path.join(lockRoot, `${config.sessionId}.lock`);
+    await mkdir(target, { recursive: true });
+    await mkdir(lockRoot, { recursive: true });
+    if (paths.length === 0) {
+      await mkdir(own);
+      await writeFile(path.join(own, "in-use"), "keep");
+    } else if (paths.length === 1) {
+      await symlink(target, own, "junction");
+    } else {
+      await mkdir(own);
+    }
+    await writeFile(lock, paths.length === 2 ? "keep" : "");
+    paths.push({ own, lock, target });
+  };
+  const service = new CopilotService(directory.path, () => fake);
+  try {
+    await service.check();
+    assert.equal((await service.getUsage(true)).state, "available");
+    await waitForUsageCleanup(() => fake.disconnectCount === 1);
+    await new Promise<void>((resolve) => setTimeout(resolve, 40));
+    assert.equal(await readFile(path.join(paths[0]!.own, "in-use"), "utf8"), "keep");
+    assert.equal(await readFile(paths[0]!.lock, "utf8"), "");
+    assert.equal((await service.getUsage(true)).state, "available");
+    await waitForUsageCleanup(() => fake.disconnectCount === 2);
+    await new Promise<void>((resolve) => setTimeout(resolve, 40));
+    await access(paths[1]!.own);
+    await access(paths[1]!.target);
+    assert.equal(await readFile(paths[1]!.lock, "utf8"), "");
+    assert.equal((await service.getUsage(true)).state, "available");
+    await waitForUsageCleanup(() => fake.disconnectCount === 3);
+    await new Promise<void>((resolve) => setTimeout(resolve, 40));
+    await access(paths[2]!.own);
+    assert.equal(await readFile(paths[2]!.lock, "utf8"), "keep");
   } finally {
     await service.stop();
     await directory.cleanup();

@@ -33,7 +33,8 @@ import type {
   WelcomeChatLoad,
   WelcomeChatRequestStarted,
   WelcomeChatSendResult,
-  WelcomeChatState
+  WelcomeChatState,
+  WelcomeProjectSetupContinuation
 } from "./welcome-chat.js";
 
 export const chatBatchIpcChannels = {
@@ -241,7 +242,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   onWelcomeChatRequestStarted(listener: (request: WelcomeChatRequestStarted) => void): () => void;
   cancelWelcomeChat(contextId: string, requestId: string): Promise<void>;
   discardWelcomeProposal(contextId: string, creationIntentId: string): Promise<void>;
-  continueWelcomeProjectSetup(contextId: string): Promise<{ creationIntentId: string; messageId: string }>;
+  continueWelcomeProjectSetup(contextId: string): Promise<WelcomeProjectSetupContinuation>;
   retireWelcomeProposal(contextId: string, creationIntentId: string): Promise<void>;
   beginWelcomeProjectCreation(
     contextId: string,

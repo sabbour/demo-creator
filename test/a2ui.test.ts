@@ -11,7 +11,7 @@ import catalogDefinition from "../src/shared/a2ui/upstream/v1_0/catalog_definiti
 import commonTypes from "../src/shared/a2ui/upstream/v1_0/common_types.json";
 import manifest from "../src/shared/a2ui/upstream/v1_0/manifest.json";
 import appCatalog from "../src/shared/a2ui/v1_0/catalog.json";
-import { validateA2UIBatch } from "../src/main/a2ui.js";
+import { validateA2UIBatch, validateWelcomeA2UIBatch } from "../src/main/a2ui.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
 
 const upstreamSchemaBase = "https://a2ui.org/specification/v1_0/";
@@ -174,4 +174,145 @@ test("A2UI 1.0 lifecycle updates and deletion stay bound to one surface", () => 
       }
     }
   ], "request-4", projectVersion));
+});
+
+test("Welcome A2UI accepts one bounded project form and preserves the Story profile", () => {
+  const formMessage = {
+    version: "1.0",
+    createSurface: {
+      surfaceId: "setup",
+      catalogId: a2uiCatalogId,
+      sendDataModel: false,
+      components: [
+        { id: "root", component: "Column", children: ["name", "description", "submit"] },
+        {
+          id: "name",
+          component: "TextField",
+          label: "Project name",
+          value: { "@path": "/project/name" },
+          variant: "shortText"
+        },
+        {
+          id: "description",
+          component: "TextField",
+          label: "Project description",
+          value: { "@path": "/project/description" },
+          variant: "longText"
+        },
+        {
+          id: "submit",
+          component: "Button",
+          child: "submit-label",
+          action: {
+            functionCall: {
+              "@call": "submitProjectSetup",
+              catalogId: a2uiCatalogId,
+              args: {}
+            }
+          }
+        },
+        { id: "submit-label", component: "Text", text: "Create project" }
+      ],
+      dataModel: { project: { name: "Feature demo", description: "" } }
+    }
+  };
+  const result = validateWelcomeA2UIBatch(
+    [JSON.stringify(formMessage)],
+    "welcome-request",
+    "welcome-context"
+  );
+  assert.equal(result.surface?.requestId, "welcome-request");
+  assert.equal(result.surface?.contextId, "welcome-context");
+  assert.deepEqual(result.surface?.dataModel.project, {
+    name: "Feature demo",
+    description: ""
+  });
+  assert.equal(result.form?.components.filter((component) => component.component === "TextField").length, 2);
+
+  assert.throws(() => validateA2UIBatch([formMessage], "story-request", "version"));
+  const withExtra = structuredClone(formMessage);
+  (withExtra.createSurface.components[1] as unknown as Record<string, unknown>).placeholder =
+    "Not in the Welcome profile";
+  assert.throws(() => validateWelcomeA2UIBatch(
+    [JSON.stringify(withExtra)],
+    "welcome-request",
+    "welcome-context"
+  ));
+  const incomplete = structuredClone(formMessage);
+  incomplete.createSurface.components = incomplete.createSurface.components.filter(
+    (component) => component.id !== "description"
+  );
+  assert.throws(() => validateWelcomeA2UIBatch(
+    [JSON.stringify(incomplete)],
+    "welcome-request",
+    "welcome-context"
+  ));
+});
+
+test("Welcome A2UI applies only the two project data bindings and rejects deleted surfaces", () => {
+  const create = {
+    version: "1.0",
+    createSurface: { surfaceId: "setup", catalogId: a2uiCatalogId, sendDataModel: false }
+  };
+  const updates = {
+    version: "1.0",
+    updateComponents: {
+      surfaceId: "setup",
+      components: [
+        { id: "root", component: "Column", children: ["name", "description", "submit"] },
+        {
+          id: "name",
+          component: "TextField",
+          label: "Project name",
+          value: { "@path": "/project/name" },
+          variant: "shortText"
+        },
+        {
+          id: "description",
+          component: "TextField",
+          label: "Project description",
+          value: { "@path": "/project/description" },
+          variant: "longText"
+        },
+        {
+          id: "submit",
+          component: "Button",
+          child: "submit-label",
+          action: { functionCall: { "@call": "submitProjectSetup", args: {} } }
+        },
+        { id: "submit-label", component: "Text", text: "Create project" }
+      ]
+    }
+  };
+  const messages = [
+    JSON.stringify(create),
+    JSON.stringify({ version: "1.0", updateDataModel: {
+      surfaceId: "setup",
+      path: "/project/name",
+      value: "Author's name"
+    } }),
+    JSON.stringify({ version: "1.0", updateDataModel: {
+      surfaceId: "setup",
+      path: "/project/description",
+      value: "Author's description"
+    } }),
+    JSON.stringify(updates)
+  ];
+  const result = validateWelcomeA2UIBatch(messages, "request", "context");
+  assert.deepEqual(result.surface?.dataModel.project, {
+    name: "Author's name",
+    description: "Author's description"
+  });
+  assert.throws(() => validateWelcomeA2UIBatch([
+    ...messages,
+    JSON.stringify({ version: "1.0", deleteSurface: { surfaceId: "setup" } })
+  ], "request", "context"));
+  assert.throws(() => validateWelcomeA2UIBatch([
+    JSON.stringify(create),
+    JSON.stringify({ version: "1.0", updateDataModel: {
+      surfaceId: "setup",
+      path: "/project/other",
+      value: "not allowed"
+    } })
+  ], "request", "context"));
 });
