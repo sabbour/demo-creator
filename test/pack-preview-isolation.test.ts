@@ -1,0 +1,484 @@
+import assert from "node:assert/strict";
+import { PassThrough } from "node:stream";
+import test from "node:test";
+import {
+  createMxcPackPreviewRequestV1,
+  MxcPackPreviewIsolation,
+  MxcSdkPackPreviewBackend,
+  PackPreviewIsolationUnavailableError,
+  packPreviewHelperIdentityV1,
+  type MxcOwnedHelperProcessPortV1,
+  type MxcRequestedPolicyV1,
+  type MxcReviewedBackendPortV1,
+  type MxcSdkPackPreviewBackendOptionsV1,
+} from "../src/main/mxc-pack-preview-isolation.js";
+import type { PackPreviewBindingV1 } from "../src/shared/pack-runtime.js";
+import type { ContainerRequest, ProbeOutput } from "@microsoft/mxc-sdk/v1";
+
+const binding: PackPreviewBindingV1 = {
+  workspaceId: "workspace-main",
+  workspaceRevision: 4,
+  requestId: "request-main",
+  candidateId: "candidate-main",
+  candidateRevision: 2,
+  candidateHash: "a".repeat(64),
+  buildHash: "b".repeat(64),
+  epoch: 4,
+};
+
+const runtimePaths = {
+  appRuntimePaths: ["C:\\app\\resources\\app.asar", "C:\\app"],
+  helperScriptPath: "C:\\app\\resources\\app.asar\\dist\\main\\pack-preview-helper.js",
+  executablePath: "C:\\app\\DemoCreator.exe",
+  tempDirectory: "C:\\Users\\test\\AppData\\Local\\Temp",
+  systemRoot: "C:\\Windows",
+};
+const scratchDirectory = `${runtimePaths.tempDirectory}\\demo-creator-pack-preview-test`;
+const probe: ProbeOutput = {
+  tier: "base-container",
+  warnings: [],
+  probes: {} as ProbeOutput["probes"],
+};
+
+function request(command = '"C:\\app\\DemoCreator.exe" "C:\\app\\resources\\app.asar\\dist\\main\\pack-preview-helper.js"'): ContainerRequest {
+  return createMxcPackPreviewRequestV1(command, runtimePaths, scratchDirectory);
+}
+
+function policy(overrides: Partial<MxcRequestedPolicyV1> = {}): MxcRequestedPolicyV1 {
+  return {
+    basis: "sdk-request-and-platform-probe",
+    platform: "win32",
+    request: request(),
+    probe,
+    spawnOptions: { telemetry: { enabled: false } },
+    appRuntimePaths: runtimePaths.appRuntimePaths,
+    executablePath: runtimePaths.executablePath,
+    processId: 42,
+    identity: "helper-42",
+    ...overrides,
+  };
+}
+
+function makeProcess(review = policy()): MxcOwnedHelperProcessPortV1 {
+  return {
+    processId: 42,
+    identity: "helper-42",
+    policy: review,
+    pipe: {
+      read: async () => null,
+      write: async () => undefined,
+      close: async () => undefined,
+    },
+  };
+}
+
+function backendFor(options: {
+  policy?: MxcRequestedPolicyV1;
+  terminate?: () => Promise<boolean>;
+} = {}): MxcReviewedBackendPortV1 & { terminated: number } {
+  let terminated = 0;
+  return {
+    terminated,
+    async launchHelper() { return makeProcess(options.policy); },
+    async inspectRequestedPolicy(process) { return process.policy; },
+    async terminateTreeAndWait() {
+      terminated += 1;
+      return options.terminate ? options.terminate() : true;
+    },
+  } as MxcReviewedBackendPortV1 & { terminated: number };
+}
+
+function errorWithCode(code: string) {
+  return (error: unknown) =>
+    error instanceof PackPreviewIsolationUnavailableError && error.code === code;
+}
+
+test("production caller stays disabled until MXC runtime acceptance", async () => {
+  let loaded = false;
+  const backend = new MxcSdkPackPreviewBackend({
+    getRuntimePaths: () => runtimePaths,
+    runtimeAcceptance: "pending",
+    loadSdk: async () => {
+      loaded = true;
+      throw new Error("The native SDK must not load before acceptance.");
+    },
+  });
+  await assert.rejects(backend.launchHelper({
+    helperIdentity: packPreviewHelperIdentityV1,
+    signal: new AbortController().signal,
+  }), errorWithCode("runtime-acceptance-pending"));
+  assert.equal(loaded, false);
+
+  await assert.rejects(new MxcPackPreviewIsolation().launch({
+    binding,
+    generation: 1,
+    signal: new AbortController().signal,
+  }), (error: unknown) => {
+    assert.ok(error instanceof PackPreviewIsolationUnavailableError);
+    assert.equal(error.code, "enforcement-unverifiable");
+    assert.match(error.message, /verified MXC Windows process-container backend is unavailable/i);
+    assert.doesNotMatch(error.message, /installed|1\.0\.1/i);
+    return true;
+  });
+});
+
+test("MXC does not load on the Electron Node 20 runtime", async () => {
+  let loaded = false;
+  const backend = new MxcSdkPackPreviewBackend({
+    getRuntimePaths: () => runtimePaths,
+    runtimeAcceptance: "accepted",
+    platform: "win32",
+    nodeVersion: "20.19.0",
+    loadSdk: async () => {
+      loaded = true;
+      throw new Error("Unsupported Node versions must not load native MXC.");
+    },
+  });
+  await assert.rejects(backend.launchHelper({
+    helperIdentity: packPreviewHelperIdentityV1,
+    signal: new AbortController().signal,
+  }), errorWithCode("sdk-runtime-unsupported"));
+  assert.equal(loaded, false);
+});
+
+test("Node 24 runtime boundaries preserve pending acceptance", async () => {
+  for (const nodeVersion of ["24.19.0", "24.20.0"]) {
+    let loaded = false;
+    const backend = new MxcSdkPackPreviewBackend({
+      getRuntimePaths: () => runtimePaths,
+      runtimeAcceptance: "accepted",
+      platform: "win32",
+      nodeVersion,
+      loadSdk: async () => {
+        loaded = true;
+        throw new Error("Unsupported Node versions must not load native MXC.");
+      },
+    });
+    await assert.rejects(backend.launchHelper({
+      helperIdentity: packPreviewHelperIdentityV1,
+      signal: new AbortController().signal,
+    }), errorWithCode("sdk-runtime-unsupported"));
+    assert.equal(loaded, false);
+  }
+
+  for (const nodeVersion of ["24.21.0", "24.22.1"]) {
+    let probes = 0;
+    let spawns = 0;
+    let removed = 0;
+    const backend = new MxcSdkPackPreviewBackend({
+      getRuntimePaths: () => runtimePaths,
+      runtimeAcceptance: "pending",
+      platform: "win32",
+      nodeVersion,
+      makeScratchDirectory: async () => scratchDirectory,
+      removeScratchDirectory: async (directory) => {
+        assert.equal(directory, scratchDirectory);
+        removed += 1;
+      },
+      loadSdk: async () => ({
+        getPlatformSupport: () => ({ isSupported: true }),
+        probe(requestValue) {
+          probes += 1;
+          assert.equal(requestValue.containment?.type, "processcontainer");
+          return probe;
+        },
+        async spawn() {
+          spawns += 1;
+          throw new Error("Capability checks must not spawn.");
+        },
+      }),
+    });
+    assert.deepEqual(await backend.checkCapability(), {
+      state: "supported",
+      reason: "MXC requested; capability checked. Runtime acceptance is pending.",
+    });
+    assert.equal(probes, 1);
+    assert.equal(spawns, 0);
+    assert.equal(removed, 1);
+
+    if (nodeVersion === "24.22.1") {
+      let loaded = false;
+      const launchBackend = new MxcSdkPackPreviewBackend({
+        getRuntimePaths: () => runtimePaths,
+        runtimeAcceptance: "pending",
+        platform: "win32",
+        nodeVersion,
+        loadSdk: async () => {
+          loaded = true;
+          throw new Error("Pending acceptance must block SDK loading.");
+        },
+      });
+      await assert.rejects(launchBackend.launchHelper({
+        helperIdentity: packPreviewHelperIdentityV1,
+        signal: new AbortController().signal,
+      }), errorWithCode("runtime-acceptance-pending"));
+      assert.equal(loaded, false);
+    }
+  }
+});
+
+test("MXC capability status probes the requested policy without spawning a helper", async () => {
+  let probes = 0;
+  let spawns = 0;
+  let removed = 0;
+  const backend = new MxcSdkPackPreviewBackend({
+    getRuntimePaths: () => runtimePaths,
+    runtimeAcceptance: "pending",
+    platform: "win32",
+    nodeVersion: "v26.13.0",
+    makeScratchDirectory: async () => scratchDirectory,
+    removeScratchDirectory: async (directory) => {
+      assert.equal(directory, scratchDirectory);
+      removed += 1;
+    },
+    loadSdk: async () => ({
+      getPlatformSupport: () => ({ isSupported: true }),
+      probe(requestValue) {
+        probes += 1;
+        assert.equal(requestValue.containment?.type, "processcontainer");
+        return probe;
+      },
+      async spawn() { spawns += 1; throw new Error("Capability checks must not spawn."); },
+    }),
+  });
+  assert.deepEqual(await backend.checkCapability(), {
+    state: "supported",
+    reason: "MXC requested; capability checked. Runtime acceptance is pending.",
+  });
+  assert.equal(probes, 1);
+  assert.equal(spawns, 0);
+  assert.equal(removed, 1);
+});
+
+test("request selects processcontainer, denies external and host-loopback access, and scopes files", () => {
+  const built = request();
+  assert.equal(built.containment?.type, "processcontainer");
+  assert.equal(built.containment?.type === "processcontainer" && built.containment.config?.learningMode, false);
+  assert.deepEqual(built.containment?.type === "processcontainer" && built.containment.config?.capabilities, []);
+  assert.deepEqual(built.network, {
+    egress: { default: "deny" },
+    ingress: { default: "deny", hostLoopback: "deny" },
+  });
+  assert.deepEqual(built.filesystem?.readwritePaths, [scratchDirectory]);
+  assert.deepEqual(built.filesystem?.readonlyPaths, [
+    ...runtimePaths.appRuntimePaths,
+    runtimePaths.executablePath,
+  ]);
+  assert.equal(built.filesystem?.clearPolicyOnExit, true);
+  assert.equal(built.inheritDefaultEnvironment, false);
+  assert.deepEqual(built.environment, {
+    SystemRoot: runtimePaths.systemRoot,
+    TEMP: scratchDirectory,
+    TMP: scratchDirectory,
+    USERPROFILE: scratchDirectory,
+    APPDATA: scratchDirectory,
+    LOCALAPPDATA: scratchDirectory,
+  });
+  assert.equal(built.ui?.disable, false);
+  assert.equal(built.ui?.clipboard, "none");
+  assert.equal(built.ui?.allowInputInjection, false);
+});
+
+test("adapter binds a requested-policy review to the preview identity and generation", async () => {
+  const backend = backendFor();
+  const lease = await new MxcPackPreviewIsolation(backend).launch({
+    binding,
+    generation: 9,
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(lease.binding, binding);
+  assert.equal(lease.generation, 9);
+  assert.ok(lease.identity.length > 0);
+  assert.equal(await lease.terminateAndWait(), true);
+});
+
+test("adapter rejects unsupported request policy and cleans the process tree", async () => {
+  const cases: Array<[string, (value: MxcRequestedPolicyV1) => MxcRequestedPolicyV1]> = [
+    ["unsupported-backend", (value) => ({
+      ...value,
+      request: { ...value.request, containment: { type: "process" } },
+    })],
+    ["unsupported-mode", (value) => ({
+      ...value,
+      request: { ...value.request, containment: { type: "processcontainer", config: { learningMode: true, capabilities: [] } } },
+    })],
+    ["telemetry-required", (value) => ({ ...value, spawnOptions: {} })],
+    ["network-not-denied", (value) => ({
+      ...value,
+      request: { ...value.request, network: { egress: { default: "allow" } } },
+    })],
+    ["loopback-not-denied", (value) => ({
+      ...value,
+      request: {
+        ...value.request,
+        network: {
+          egress: { default: "deny" },
+          ingress: { default: "deny", hostLoopback: "allow" },
+        },
+      },
+    })],
+    ["filesystem-not-confined", (value) => ({
+      ...value,
+      request: { ...value.request, filesystem: { readwritePaths: [runtimePaths.tempDirectory] } },
+    })],
+    ["tree-not-owned", (value) => ({
+      ...value,
+      request: { ...value.request, timeoutMs: 60_000 },
+    })],
+    ["probe-failed", (value) => {
+      const { tier: _tier, ...withoutTier } = value.probe;
+      return { ...value, probe: withoutTier };
+    }],
+    ["probe-failed", (value) => ({
+      ...value,
+      probe: { ...value.probe, tier: "appcontainer-dacl", needsDaclAugmentation: true },
+    })],
+    ["unsupported-backend", (value) => ({ ...value, platform: "linux" })],
+  ];
+  for (const [code, change] of cases) {
+    let terminated = 0;
+    const backend = backendFor({ policy: change(policy()) });
+    const original = backend.terminateTreeAndWait;
+    backend.terminateTreeAndWait = async (process) => {
+      terminated += 1;
+      return original.call(backend, process);
+    };
+    const isolation = new MxcPackPreviewIsolation(backend);
+    await assert.rejects(isolation.launch({
+      binding,
+      generation: 1,
+      signal: new AbortController().signal,
+    }), errorWithCode(code));
+    assert.equal(terminated, 1, `${code} must terminate the rejected process tree`);
+  }
+});
+
+test("adapter retries unconfirmed tree cleanup before it permits another launch", async () => {
+  let attempts = 0;
+  let launches = 0;
+  const backend: MxcReviewedBackendPortV1 = {
+    async launchHelper() { launches += 1; return makeProcess(); },
+    async inspectRequestedPolicy(process) { return process.policy; },
+    async terminateTreeAndWait() { attempts += 1; return attempts > 1; },
+  };
+  const isolation = new MxcPackPreviewIsolation(backend);
+  const lease = await isolation.launch({ binding, generation: 1, signal: new AbortController().signal });
+  assert.equal(await lease.terminateAndWait(), false);
+  assert.equal(launches, 1);
+  const next = await isolation.launch({ binding, generation: 2, signal: new AbortController().signal });
+  assert.equal(attempts, 2);
+  assert.equal(launches, 2);
+  assert.equal(await next.terminateAndWait(), true);
+});
+
+test("adapter rejects a cancelled launch before starting the helper", async () => {
+  let launched = false;
+  const backend: MxcReviewedBackendPortV1 = {
+    async launchHelper() { launched = true; return makeProcess(); },
+    async inspectRequestedPolicy(process) { return process.policy; },
+    async terminateTreeAndWait() { return true; },
+  };
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(new MxcPackPreviewIsolation(backend).launch({
+    binding,
+    generation: 1,
+    signal: controller.signal,
+  }), errorWithCode("cancelled"));
+  assert.equal(launched, false);
+});
+
+test("concrete backend probes before spawning and owns scratch until confirmed cleanup", async () => {
+  const order: string[] = [];
+  let receivedRequest: ContainerRequest | undefined;
+  let receivedOptions: unknown;
+  let killed = 0;
+  let waited = 0;
+  let disposed = 0;
+  let removed = 0;
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const fakeProcess = {
+    id: 64,
+    standardInput: input,
+    standardOutput: output,
+    warnings: [],
+    kill() { killed += 1; },
+    async wait() { waited += 1; return { exitCode: 1, timedOut: false }; },
+    dispose() { disposed += 1; },
+  };
+  const options: MxcSdkPackPreviewBackendOptionsV1 = {
+    getRuntimePaths: () => runtimePaths,
+    runtimeAcceptance: "accepted",
+    platform: "win32",
+    nodeVersion: "v26.13.0",
+    makeScratchDirectory: async () => scratchDirectory,
+    removeScratchDirectory: async (path) => {
+      assert.equal(path, scratchDirectory);
+      removed += 1;
+    },
+    loadSdk: async () => ({
+      getPlatformSupport: () => ({ isSupported: true }),
+      probe(requestValue) {
+        order.push("probe");
+        receivedRequest = requestValue;
+        return probe;
+      },
+      async spawn(requestValue, spawnOptions) {
+        order.push("spawn");
+        assert.equal(requestValue, receivedRequest);
+        receivedOptions = spawnOptions;
+        return fakeProcess as never;
+      },
+    }),
+  };
+  const backend = new MxcSdkPackPreviewBackend(options);
+  const process = await backend.launchHelper({
+    helperIdentity: packPreviewHelperIdentityV1,
+    signal: new AbortController().signal,
+  });
+  assert.deepEqual(order, ["probe", "spawn"]);
+  assert.equal(receivedRequest?.containment?.type, "processcontainer");
+  assert.deepEqual(receivedRequest?.network, {
+    egress: { default: "deny" },
+    ingress: { default: "deny", hostLoopback: "deny" },
+  });
+  assert.deepEqual(receivedRequest?.filesystem?.readwritePaths, [scratchDirectory]);
+  assert.deepEqual(receivedOptions, { telemetry: { enabled: false } });
+  assert.equal(process.policy.basis, "sdk-request-and-platform-probe");
+  assert.equal(await backend.terminateTreeAndWait(process), true);
+  assert.equal(killed, 1);
+  assert.equal(waited, 1);
+  assert.equal(disposed, 1);
+  assert.equal(removed, 1);
+});
+
+test("concrete backend rejects a failed probe before spawn and removes its scratch directory", async () => {
+  let spawned = false;
+  let removed = 0;
+  const backend = new MxcSdkPackPreviewBackend({
+    getRuntimePaths: () => runtimePaths,
+    runtimeAcceptance: "accepted",
+    platform: "win32",
+    nodeVersion: "v26.13.0",
+    makeScratchDirectory: async () => scratchDirectory,
+    removeScratchDirectory: async () => { removed += 1; },
+    loadSdk: async () => ({
+      getPlatformSupport: () => ({ isSupported: true }),
+      probe: () => {
+        const { tier: _tier, ...withoutTier } = probe;
+        return withoutTier;
+      },
+      async spawn() {
+        spawned = true;
+        throw new Error("A failed probe must not spawn.");
+      },
+    }),
+  });
+  await assert.rejects(backend.launchHelper({
+    helperIdentity: packPreviewHelperIdentityV1,
+    signal: new AbortController().signal,
+  }), errorWithCode("probe-failed"));
+  assert.equal(spawned, false);
+  assert.equal(removed, 1);
+});

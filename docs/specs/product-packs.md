@@ -599,25 +599,24 @@ so. Do not display invented components or imply that controls can be tried.
 
 ### Preview mode source facts (2026-11-11 WIP)
 
-The recovered source holds one app-wide preview mode and revision in memory
-in `src/main/pack-preview-settings-store.ts`. Each new store session starts
-in isolated mode. The store does not load or update saved preferences, so an
-existing saved `enabled:false` cannot select non-isolated mode at app start.
-Failed or unknown capability blocks isolated preview, not the author's
-explicit current-session choice of non-isolated mode.
+The recovered WIP stores an app-level preview preference and revision in
+`src/main/pack-preview-settings-store.ts`. A valid persisted `enabled:false`
+selects `non-sandboxed` mode without a native MXC capability check. Without
+a valid `enabled:false`, a missing or enabled preference requires supported
+capability for isolated mode; an invalid preference or failed/unknown
+capability blocks preview rather than selecting non-isolated mode.
 Trusted IPC in `src/main/pack-preview-settings-ipc.ts` and the preload API in
-`src/preload/index.ts` expose mode changes. The Pack preview panel and app
-Settings both use `createPackPreviewSettingsControl` in
-`src/renderer/pack-preview.ts` to show and change the same value. Both show a
-persistent warning while non-isolated mode is selected, without a confirmation
-step.
+`src/preload/index.ts` expose preference changes. No renderer Settings control
+for selecting the mode was found. This is a source fact, not a decision to
+omit that control.
 
 `src/main/pack-preview-launcher.ts` routes the selected non-isolated mode to
 an ordinary Windows process. In `src/main/index.ts`, MXC
 `runtimeAcceptance` remains `pending`; the ordinary-process path bypasses
-that gate. Controlled fixture tests cover mode selection, shared controls,
-and session reset. These checks do not prove a working native gallery,
-containment, safety, or native acceptance. Native acceptance remains Planned.
+that gate. These source facts do not prove a working gallery, containment,
+safety, or native acceptance. PACK-28's decided session-only reset rule
+replaces the persisted preference behavior described above. Implementation
+is in progress and has not yet been verified.
 
 ### Bounded implementation handoff (Proposed)
 

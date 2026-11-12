@@ -1124,6 +1124,7 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
     sdkCanvasEpochs: new Map([["canvas-1", 1]]),
     canvasReturnFocusId: "",
     chatSelectedEditionId: "",
+    packScreen: false,
     view: { kind: "project" },
     isWorkspaceBusy: () => false,
     isDirty: () => false,

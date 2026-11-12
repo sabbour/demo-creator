@@ -1151,6 +1151,9 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       InstanceMethod("loadFixture", &WebView2Host::LoadFixture),
       InstanceMethod("loadReferenceUrl", &WebView2Host::LoadReferenceUrl),
       InstanceMethod("navigateReferenceUrl", &WebView2Host::NavigateReferenceUrl),
+      InstanceMethod("goBack", &WebView2Host::GoBack),
+      InstanceMethod("goForward", &WebView2Host::GoForward),
+      InstanceMethod("reloadReference", &WebView2Host::ReloadReference),
       InstanceMethod("setBounds", &WebView2Host::SetBounds),
       InstanceMethod("setVisible", &WebView2Host::SetVisible),
       InstanceMethod("setManualInput", &WebView2Host::SetManualInput),
@@ -1213,18 +1216,36 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       }
       const auto options = info[2].As<Napi::Object>();
       const auto optionKeys = options.GetPropertyNames();
-      if (optionKeys.Length() != 1 || !optionKeys.Get(uint32_t{0}).IsString()) {
+      const bool agentControlOption =
+          optionKeys.Length() == 2 && options.HasOwnProperty("authorReference") &&
+          options.HasOwnProperty("agentControlPort");
+      if ((optionKeys.Length() != 1 && !agentControlOption) ||
+          !optionKeys.Get(uint32_t{0}).IsString()) {
         Napi::TypeError::New(env, "The fixture debugging option is invalid.")
             .ThrowAsJavaScriptException();
         return;
       }
-      const std::string optionName = optionKeys.Get(uint32_t{0}).As<Napi::String>().Utf8Value();
+      const std::string optionName = agentControlOption
+          ? std::string("authorReference")
+          : optionKeys.Get(uint32_t{0}).As<Napi::String>().Utf8Value();
       if (optionName == "authorReference") {
         const Napi::Value authorValue = options.Get("authorReference");
         if (!authorValue.IsBoolean() || !authorValue.As<Napi::Boolean>().Value()) {
           Napi::TypeError::New(env, "The author reference option is invalid.")
               .ThrowAsJavaScriptException();
           return;
+        }
+        if (agentControlOption) {
+          const Napi::Value portValue = options.Get("agentControlPort");
+          const double port = portValue.IsNumber()
+              ? portValue.As<Napi::Number>().DoubleValue()
+              : -1;
+          if (!std::isfinite(port) || std::floor(port) != port || port < 1 || port > 65535) {
+            Napi::RangeError::New(env, "The agent control port is invalid.")
+                .ThrowAsJavaScriptException();
+            return;
+          }
+          agentControlPort_ = static_cast<UINT16>(port);
         }
         authorReferenceEnabled_ = true;
       } else if (optionName == "fixtureDebugging") {
@@ -1272,6 +1293,43 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   }
 
  private:
+  Napi::Value NavigateHistory(const Napi::CallbackInfo& info, int action) {
+    Napi::Env env = info.Env();
+    if (info.Length() != 0) {
+      Napi::TypeError::New(env, "The browser navigation action has invalid arguments.")
+          .ThrowAsJavaScriptException();
+      return env.Undefined();
+    }
+    if (!authorReferenceEnabled_ || !webView_ || closed_ || processFailed_ ||
+        loadPending_ || navigationPending_ || popupPending_ || popupController_) {
+      return Napi::Boolean::New(env, false);
+    }
+    if (action == 0 || action == 1) {
+      BOOL available = FALSE;
+      const HRESULT result = action == 0
+          ? webView_->get_CanGoBack(&available)
+          : webView_->get_CanGoForward(&available);
+      if (FAILED(result)) return ThrowNative(env, "navigate", "read-history-state", result);
+      if (!available) return Napi::Boolean::New(env, false);
+    } else if (!loaded_) {
+      return Napi::Boolean::New(env, false);
+    }
+
+    navigationRequested_ = true;
+    navigationPending_ = true;
+    navigationError_ = -1;
+    const HRESULT result = action == 0
+        ? webView_->GoBack()
+        : action == 1 ? webView_->GoForward() : webView_->Reload();
+    if (FAILED(result)) {
+      navigationRequested_ = false;
+      navigationPending_ = false;
+      navigationError_ = 0;
+      return ThrowNative(env, "navigate", "start-history-navigation", result);
+    }
+    return Napi::Boolean::New(env, true);
+  }
+
   void EmitDiagnostic(const char* phase, const char* step, std::optional<HRESULT> result,
                       const std::string& uriScheme = "", const std::string& mimePrefix = "",
                       int webErrorStatus = -1, int httpStatus = -1,
@@ -1429,9 +1487,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     const Napi::Promise promise = initPending_->deferred.Promise();
     auto options = Make<CoreWebView2EnvironmentOptions>();
     options->put_AllowSingleSignOnUsingOSPrimaryAccount(FALSE);
-    if (fixtureDebuggingEnabled_) {
+    if (fixtureDebuggingEnabled_ || agentControlPort_ != 0) {
+      // Chromium binds the debugging port to loopback. Main connects Playwright
+      // to it only while the author shares the page with the agent.
       const std::wstring browserArguments = L"--remote-debugging-port=" +
-          std::to_wstring(fixtureDebugPort_);
+          std::to_wstring(fixtureDebuggingEnabled_ ? fixtureDebugPort_ : agentControlPort_) +
+          L" --remote-debugging-address=127.0.0.1";
       const HRESULT argumentResult =
           options->put_AdditionalBrowserArguments(browserArguments.c_str());
       if (FAILED(argumentResult)) {
@@ -2007,6 +2068,18 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
       PopupCreationFailed(nullptr);
     }
     return Napi::Boolean::New(env, SUCCEEDED(result));
+  }
+
+  Napi::Value GoBack(const Napi::CallbackInfo& info) {
+    return NavigateHistory(info, 0);
+  }
+
+  Napi::Value GoForward(const Napi::CallbackInfo& info) {
+    return NavigateHistory(info, 1);
+  }
+
+  Napi::Value ReloadReference(const Napi::CallbackInfo& info) {
+    return NavigateHistory(info, 2);
   }
 
   HRESULT HandleMoveFocusRequested(ICoreWebView2MoveFocusRequestedEventArgs* args) {
@@ -2992,6 +3065,12 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
 
   Napi::Object StateObject(Napi::Env env) {
     auto state = Napi::Object::New(env);
+    BOOL canGoBack = FALSE;
+    BOOL canGoForward = FALSE;
+    if (webView_ && !closed_) {
+      webView_->get_CanGoBack(&canGoBack);
+      webView_->get_CanGoForward(&canGoForward);
+    }
     state.Set("ready", Napi::Boolean::New(env, webView_ && controller_ && !closed_));
     state.Set("loaded", Napi::Boolean::New(env, loaded_));
     state.Set("processFailed", Napi::Boolean::New(env, processFailed_));
@@ -3001,6 +3080,8 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
         env, static_cast<double>(navigationGeneration_)));
     state.Set("navigationPending", Napi::Boolean::New(env, navigationPending_));
     state.Set("navigationError", Napi::Number::New(env, navigationError_));
+    state.Set("canGoBack", Napi::Boolean::New(env, canGoBack));
+    state.Set("canGoForward", Napi::Boolean::New(env, canGoForward));
     state.Set("popupStatus", Napi::String::New(env,
         popupPending_ ? "initializing" : popupController_ ? "open" : "none"));
     state.Set("popupGeneration", Napi::String::New(env, std::to_string(popupGeneration_)));
@@ -3414,6 +3495,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   bool processFailed_ = false;
   bool fixtureDebuggingEnabled_ = false;
   bool authorReferenceEnabled_ = false;
+  UINT16 agentControlPort_ = 0;
   uint64_t navigationGeneration_ = 0;
   uint64_t pageRevision_ = 0;
   uint64_t pageReadRevision_ = 0;

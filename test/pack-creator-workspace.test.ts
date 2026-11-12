@@ -99,7 +99,7 @@ function makeBrowserCapture(
     pixelHeight: 1,
     capturedAt: "2026-11-06T12:00:00.000Z",
     sha256: sha256(png),
-    ownerGeneration: 2,
+    ownerGeneration: 1,
     navigationGeneration: 1,
     supplyState: "unreviewed",
     maySend: false,
@@ -777,13 +777,36 @@ test("public web rights review grants model context only after explicit consent"
     workspaceRevision: created.revision,
     workspaceGeneration: 1,
     browserId,
-    browserOwnerGeneration: 2,
+    browserOwnerGeneration: 1,
     navigationGeneration: 1,
   });
   assert.equal(item.receipt.sourceId, "public-web");
   assert.equal(item.receipt.productBuild, "Web reference capture");
   assert.deepEqual(item.receipt.supplyPurposes, ["local-review", "model-context"]);
   assert.equal(item.modelEligible, true);
+});
+
+test("close with an empty-owner expectation cannot close an open workspace", () => {
+  const harness = createHarness(async () => null);
+  const created = harness.service.create(harness.window, makeBrief());
+  assert.equal(harness.service.close(harness.window, null), false);
+  assert.equal(harness.service.currentSnapshot(harness.window)?.workspaceId, created.workspaceId);
+  assert.equal(harness.browserOwners.getBinding(harness.window)?.workspaceId, created.workspaceId);
+  harness.service.close(harness.window);
+});
+
+test("browser capture rejects a different owner generation and clears its bytes", async () => {
+  const browserId = "11111111-1111-4111-8111-111111111111";
+  const captured = { ...makeBrowserCapture(browserId), ownerGeneration: 2 };
+  const harness = createHarness(async () => null, true, async () => captured);
+  const created = harness.service.create(harness.window, makeBrief());
+  await assert.rejects(harness.service.captureBrowserEvidence(harness.window, {
+    schemaVersion: 1,
+    binding: makeBinding(created),
+    browserId,
+  }), /capture changed or is not from an allowed source/i);
+  assert.deepEqual(captured.png, new Uint8Array(captured.png.length));
+  assert.deepEqual(harness.service.listEvidence(harness.window), []);
 });
 
 test("late browser capture after workspace close is discarded and its bytes are cleared", async () => {
@@ -833,14 +856,5 @@ test("pending browser capture bytes have a fixed aggregate memory limit", async 
     harness.service.captureBrowserEvidence(harness.window, request),
     /too much unreviewed browser capture data/i,
   );
-  harness.service.close(harness.window);
-});
-
-test("close with an empty-owner expectation cannot close an open workspace", () => {
-  const harness = createHarness(async () => null);
-  const created = harness.service.create(harness.window, makeBrief());
-  assert.equal(harness.service.close(harness.window, null), false);
-  assert.equal(harness.service.currentSnapshot(harness.window)?.workspaceId, created.workspaceId);
-  assert.equal(harness.browserOwners.getBinding(harness.window)?.workspaceId, created.workspaceId);
   harness.service.close(harness.window);
 });

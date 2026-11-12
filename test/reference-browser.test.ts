@@ -108,6 +108,8 @@ class FakeHost {
   nativeReentries: string[] = [];
   referenceUrl: string | null = null;
   uri = "";
+  canGoBack = false;
+  canGoForward = false;
   navigationGeneration = 1;
   navigationPending = false;
   navigationError = -1;
@@ -163,6 +165,36 @@ class FakeHost {
     this.recordNativeCall("navigateReferenceUrl");
     this.referenceUrl = value;
     this.uri = value;
+    this.navigationGeneration++;
+    this.nativePageRevision++;
+    return true;
+  }
+
+  goBack() {
+    this.recordNativeCall("goBack");
+    if (!this.canGoBack) return false;
+    this.canGoBack = false;
+    this.canGoForward = true;
+    this.uri = "https://author.example.test/previous";
+    this.navigationGeneration++;
+    this.nativePageRevision++;
+    return true;
+  }
+
+  goForward() {
+    this.recordNativeCall("goForward");
+    if (!this.canGoForward) return false;
+    this.canGoBack = true;
+    this.canGoForward = false;
+    this.uri = this.referenceUrl ?? this.uri;
+    this.navigationGeneration++;
+    this.nativePageRevision++;
+    return true;
+  }
+
+  reloadReference() {
+    this.recordNativeCall("reloadReference");
+    if (!this.loaded) return false;
     this.navigationGeneration++;
     this.nativePageRevision++;
     return true;
@@ -302,6 +334,8 @@ class FakeHost {
       navigationGeneration: this.navigationGeneration,
       navigationPending: this.navigationPending,
       navigationError: this.navigationError,
+      canGoBack: this.canGoBack,
+      canGoForward: this.canGoForward,
       popupStatus: this.popupStatus,
       popupGeneration: this.popupGeneration,
       popupPhase: this.popupPhase,
@@ -1298,6 +1332,191 @@ async function prepareConnectedPage(
   });
   return { connecting, connected, frozen, evidence };
 }
+
+test("public project pages can be reviewed and sent without an optional site sign-in", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, action, savedUrl, transport } = harness;
+  const frozen = await controller.prepareReviewedPageRequest(window, {
+    message: "Summarize this public page.",
+    targetEditionIds: ["edition-1"],
+    selectedReferenceIds: ["saved-page"],
+    references: [{
+      referenceId: "saved-page",
+      representation: { type: "url", url: savedUrl }
+    }],
+    pageReferenceId: "saved-page",
+    modelId: "model-without-readiness-metadata"
+  });
+  const state = await controller.stateV3(window, browserId);
+  assert.equal(state.pageMode, "public");
+  assert.equal(state.connection, null);
+  const evidence = await controller.readPageLocal(window, {
+    protocolVersion: 3,
+    browserId,
+    requestId: frozen.requestId,
+    referenceId: action.referenceId,
+    expectedOwnerGeneration: state.ownerGeneration,
+    expectedNavigationGeneration: state.navigationGeneration,
+    expectedPageRevision: state.pageRevision,
+    expectedControlEpoch: state.controlEpoch,
+    representation: "text-and-viewport"
+  });
+  const review = await controller.beginPageReview(window, {
+    requestId: frozen.requestId,
+    evidenceId: evidence.evidenceId,
+    expectedEvidenceRevision: evidence.evidenceRevision,
+    expectedPayloadSha256: evidence.payloadSha256,
+    selection: { text: true, png: true }
+  });
+
+  await controller.sendWithReviewedPage(window, {
+    requestId: review.requestId,
+    reviewId: review.reviewId,
+    expectedReviewRevision: review.reviewRevision,
+    expectedPayloadSha256: review.payloadSha256
+  });
+
+  assert.equal(transport.calls, 1);
+});
+
+test("a failed refresh keeps the current page snapshot available for Send", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, action, savedUrl, host, transport } = harness;
+  const prepare = (message: string) => controller.prepareReviewedPageRequest(window, {
+    message,
+    targetEditionIds: ["edition-1"],
+    selectedReferenceIds: ["saved-page"],
+    references: [{
+      referenceId: "saved-page",
+      representation: { type: "url", url: savedUrl }
+    }],
+    pageReferenceId: "saved-page",
+    modelId: "model-without-readiness-metadata"
+  });
+
+  const original = await prepare("Use the existing page snapshot.");
+  const state = await controller.stateV3(window, browserId);
+  const originalEvidence = await controller.readPageLocal(window, {
+    protocolVersion: 3,
+    browserId,
+    requestId: original.requestId,
+    referenceId: action.referenceId,
+    expectedOwnerGeneration: state.ownerGeneration,
+    expectedNavigationGeneration: state.navigationGeneration,
+    expectedPageRevision: state.pageRevision,
+    expectedControlEpoch: state.controlEpoch,
+    representation: "text"
+  });
+  const originalReview = await controller.beginPageReview(window, {
+    requestId: original.requestId,
+    evidenceId: originalEvidence.evidenceId,
+    expectedEvidenceRevision: originalEvidence.evidenceRevision,
+    expectedPayloadSha256: originalEvidence.payloadSha256,
+    selection: { text: true, png: false }
+  });
+
+  const replacement = await prepare("Replace the page snapshot.");
+  const replacementState = await controller.stateV3(window, browserId);
+  host.captureFailure = {
+    error: new Error("The local browser capture failed."),
+    diagnostic: { phase: "capture", step: "capture-preview", hresult: "0x80004005" }
+  };
+  await assert.rejects(controller.readPageLocal(window, {
+    protocolVersion: 3,
+    browserId,
+    requestId: replacement.requestId,
+    referenceId: action.referenceId,
+    expectedOwnerGeneration: replacementState.ownerGeneration,
+    expectedNavigationGeneration: replacementState.navigationGeneration,
+    expectedPageRevision: replacementState.pageRevision,
+    expectedControlEpoch: replacementState.controlEpoch,
+    representation: "text"
+  }), /local browser capture failed/);
+
+  host.captureFailure = null;
+  await controller.sendWithReviewedPage(window, {
+    requestId: originalReview.requestId,
+    reviewId: originalReview.reviewId,
+    expectedReviewRevision: originalReview.reviewRevision,
+    expectedPayloadSha256: originalReview.payloadSha256
+  });
+  assert.equal(transport.calls, 1);
+});
+
+test("a successful refresh replaces the previous snapshot before Send", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, action, savedUrl, host, transport } = harness;
+  const prepare = (message: string) => controller.prepareReviewedPageRequest(window, {
+    message,
+    targetEditionIds: ["edition-1"],
+    selectedReferenceIds: ["saved-page"],
+    references: [{
+      referenceId: "saved-page",
+      representation: { type: "url", url: savedUrl }
+    }],
+    pageReferenceId: "saved-page",
+    modelId: "model-without-readiness-metadata"
+  });
+  const captureAndReview = async (requestId: string) => {
+    const state = await controller.stateV3(window, browserId);
+    const evidence = await controller.readPageLocal(window, {
+      protocolVersion: 3,
+      browserId,
+      requestId,
+      referenceId: action.referenceId,
+      expectedOwnerGeneration: state.ownerGeneration,
+      expectedNavigationGeneration: state.navigationGeneration,
+      expectedPageRevision: state.pageRevision,
+      expectedControlEpoch: state.controlEpoch,
+      representation: "text"
+    });
+    const review = await controller.beginPageReview(window, {
+      requestId,
+      evidenceId: evidence.evidenceId,
+      expectedEvidenceRevision: evidence.evidenceRevision,
+      expectedPayloadSha256: evidence.payloadSha256,
+      selection: { text: true, png: false }
+    });
+    return review;
+  };
+
+  const original = await prepare("Use the existing page snapshot.");
+  const originalReview = await captureAndReview(original.requestId);
+  const replacement = await prepare("Use the replacement page snapshot.");
+  host.visiblePageText = "Replacement page content";
+  const replacementReview = await captureAndReview(replacement.requestId);
+  await controller.cancelPageRead(window, original.requestId);
+  await assert.rejects(controller.sendWithReviewedPage(window, {
+    requestId: originalReview.requestId,
+    reviewId: originalReview.reviewId,
+    expectedReviewRevision: originalReview.reviewRevision,
+    expectedPayloadSha256: originalReview.payloadSha256
+  }), /not eligible for Send/);
+  await controller.sendWithReviewedPage(window, {
+    requestId: replacementReview.requestId,
+    reviewId: replacementReview.reviewId,
+    expectedReviewRevision: replacementReview.reviewRevision,
+    expectedPayloadSha256: replacementReview.payloadSha256
+  });
+  assert.equal(transport.calls, 1);
+  assert.match(transport.prompt ?? "", /Replacement page content/);
+});
+
+test("project browser history reports safe address and state", async (t) => {
+  const harness = await makeM1dProjectHarness(t);
+  const { controller, window, browserId, host } = harness;
+  host.canGoBack = true;
+  host.uri = "https://author.example.test/current?token=private#section";
+
+  const current = await controller.stateV3(window, browserId);
+  assert.equal(current.address, "https://author.example.test/current");
+  assert.equal(current.canGoBack, true);
+
+  const previous = await controller.goBack(window, browserId);
+  assert.equal(host.nativeCalls.includes("goBack"), true);
+  assert.equal(previous.address, "https://author.example.test/previous");
+  assert.equal(previous.canGoForward, true);
+});
 
 test("project takeover and Return use the owned page without a fixture task", async (t) => {
   const { controller, window, browserId, host, transport } = await makeM1dProjectHarness(t);

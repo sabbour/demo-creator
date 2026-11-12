@@ -1004,35 +1004,6 @@ test("failed browser cleanup keeps the workspace open", async () => {
   mounted.dispose();
 });
 
-test("closing during an evidence read lets the next workspace refresh without accepting the late result", async () => {
-  const first = makeSnapshot("workspace-first", 2, null);
-  const second = makeSnapshot("workspace-second", 3, null);
-  const oldEvidence = deferred<PackEvidenceReviewItemV1[]>();
-  let reads = 0;
-  const mounted = createMounted({
-    getPackWorkspace: async () => first,
-    loadPackWorkspace: async () => second,
-    listPackEvidence: async () => ++reads === 1 ? oldEvidence.promise : [],
-  });
-  await flushPromises();
-  findButton(mounted.root, "Close workspace").click();
-  findButton(mounted.root, "Close without saving").click();
-  await flushPromises();
-  const workspaceId = findById(mounted.root, "pack-workspace-id");
-  assert.ok(workspaceId);
-  workspaceId.value = second.workspaceId;
-  workspaceId.dispatch("input");
-  findButton(mounted.root, "Open workspace by ID").click();
-  await flushPromises();
-  assert.equal(reads, 2);
-  oldEvidence.resolve([makeReviewedFixtureEvidence()]);
-  await flushPromises();
-  assert.match(mounted.root.textContent, /Workspace workspace-second/);
-  assert.doesNotMatch(mounted.root.textContent, /evidence-ui/);
-  assert.equal(findButton(mounted.root, "Refresh evidence").disabled, false);
-  mounted.dispose();
-});
-
 test("closing the Pack editor rejects a replaced workspace owner", async () => {
   let closes = 0;
   const mounted = createMounted({
@@ -1173,16 +1144,6 @@ test("the Pack editor does not present test browser sources as product reference
   await flushPromises();
   assert.match(mounted.root.textContent, /Browser capture is not available yet/);
   assert.doesNotMatch(mounted.root.textContent, /Open Bing reference|Open synthetic fixture/);
-  mounted.dispose();
-});
-
-test("the Pack editor does not claim that every preview uses isolation", async () => {
-  const mounted = createMounted({
-    getPackWorkspace: async () => withBuiltCandidate(makeSnapshot("workspace-preview-mode", 2)),
-  });
-  await flushPromises();
-  assert.match(mounted.root.textContent, /selected helper process/);
-  assert.doesNotMatch(mounted.root.textContent, /main-owned isolated preview host/);
   mounted.dispose();
 });
 

@@ -8,6 +8,11 @@ distribution includes the SDK license and notices in
 The SDK package is available from
 [NuGet](https://www.nuget.org/packages/Microsoft.Web.WebView2/).
 
+## Playwright Core
+
+The app uses `playwright-core` version 1.64.1 under the Apache License 2.0.
+The package and its license file are included with the application.
+
 ## External video decoders
 
 FFmpeg and FFprobe are separate, user-installed tools. Demo Creator does not

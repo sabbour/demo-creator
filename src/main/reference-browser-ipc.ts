@@ -71,6 +71,12 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
       requireBrowserId(args[0]),
       requireWebsiteAddress(args[1])
     ));
+  handle(referenceBrowserChannels.goBack, 1, (window, args) =>
+    options.controller.goBack(window, requireBrowserId(args[0])));
+  handle(referenceBrowserChannels.goForward, 1, (window, args) =>
+    options.controller.goForward(window, requireBrowserId(args[0])));
+  handle(referenceBrowserChannels.reloadReference, 1, (window, args) =>
+    options.controller.reloadReference(window, requireBrowserId(args[0])));
   handle(referenceBrowserChannels.closePopup, 2, (window, args) => {
     if (typeof args[1] !== "string" || !/^[1-9][0-9]{0,19}$/u.test(args[1])) {
       throw new Error("The sign-in window request is invalid.");
@@ -211,9 +217,11 @@ function requireBeginPageReview(value: unknown): BeginPageReviewV3 {
 
 function requireUpdatePageReview(value: unknown): UpdatePageReviewV3 {
   const record = requireRecord(value, "expectedReviewRevision,reviewId", [
-    "reviewId", "expectedReviewRevision", "textRanges", "imageRedactions"
+    "reviewId", "expectedReviewRevision", "selection", "textRanges", "imageRedactions"
   ]);
   if (typeof record.reviewId !== "string" || typeof record.expectedReviewRevision !== "number" ||
+      (record.selection !== undefined &&
+        (!record.selection || typeof record.selection !== "object" || Array.isArray(record.selection))) ||
       (record.textRanges !== undefined && !Array.isArray(record.textRanges)) ||
       (record.imageRedactions !== undefined && !Array.isArray(record.imageRedactions))) {
     throw new Error("The page review update is invalid.");

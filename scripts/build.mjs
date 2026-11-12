@@ -93,7 +93,7 @@ await build({
   platform: "node",
   format: "cjs",
   target: "node20.19",
-  external: ["electron", "@github/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js"],
+  external: ["electron", "@github/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js", "playwright-core"],
   outfile: "dist/main/index.js"
 });
 

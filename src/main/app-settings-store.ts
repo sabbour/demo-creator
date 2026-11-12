@@ -18,6 +18,7 @@ interface DocumentV2 {
   copilot?: unknown;
   videoTools?: unknown;
   projects?: Record<string, unknown>;
+  packPreview?: unknown;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -56,7 +57,7 @@ export class AppSettingsStore {
         const raw: unknown = JSON.parse(bytes.toString("utf8"));
         if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) throw new Error();
         const allowed = raw.schemaVersion === 1
-          ? ["schemaVersion", "copilot"] : ["schemaVersion", "copilot", "videoTools", "projects"];
+          ? ["schemaVersion", "copilot"] : ["schemaVersion", "copilot", "videoTools", "projects", "packPreview"];
         if (Object.keys(raw).some(key => !allowed.includes(key)) ||
             (raw.copilot !== undefined && !isRecord(raw.copilot)) ||
             (raw.videoTools !== undefined && !isRecord(raw.videoTools)) ||
@@ -69,6 +70,7 @@ export class AppSettingsStore {
           schemaVersion: 2,
           ...(raw.copilot === undefined ? {} : { copilot: raw.copilot }),
           ...(raw.videoTools === undefined ? {} : { videoTools: raw.videoTools }),
+          ...(raw.packPreview === undefined ? {} : { packPreview: raw.packPreview }),
           ...(isRecord(raw.projects) ? { projects: raw.projects } : {})
         };
         if (raw.schemaVersion === 2) {
@@ -183,6 +185,16 @@ export class AppSettingsStore {
   async getVideoTools(): Promise<unknown> {
     await this.ensureLoaded();
     return structuredClone(this.document.videoTools);
+  }
+
+  async getPackPreview(): Promise<unknown> {
+    await this.ensureLoaded();
+    return structuredClone(this.document.packPreview);
+  }
+
+  setPackPreview(value: unknown): Promise<void> {
+    if (!isRecord(value)) throw new Error("Pack preview settings are invalid.");
+    return this.update(document => { document.packPreview = structuredClone(value); });
   }
 
   setVideoTools(value: unknown): Promise<void> {

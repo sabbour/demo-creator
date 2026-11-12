@@ -147,6 +147,10 @@ export class ChatService {
   private reviewedPageSettingsRevision = 0;
   private reviewedPagePreparationPending = false;
   private preparedReviewedPage: FrozenPageRequestV3 | undefined;
+  private readonly reviewedPageFallbacks = new Map<string, {
+    frozen: FrozenPageRequestV3;
+    prepared: PreparedBatchRequest;
+  }>();
   private activeReviewedPageRequestId: string | undefined;
 
   constructor(
@@ -352,6 +356,10 @@ export class ChatService {
     if (this.reviewedPagePreparationPending) {
       throw new Error("A reviewed-page request is already being prepared.");
     }
+    const previous = this.preparedReviewedPage &&
+      this.preparedBatch?.requestId === this.preparedReviewedPage.requestId
+      ? { frozen: this.preparedReviewedPage, prepared: this.preparedBatch }
+      : undefined;
     this.reviewedPagePreparationPending = true;
     try {
       if (!input.references ||
@@ -417,7 +425,14 @@ export class ChatService {
         requestSha256: sha256(canonicalJson(frozenFields))
       };
       this.preparedReviewedPage = frozen;
+      if (previous) this.reviewedPageFallbacks.set(frozen.requestId, previous);
       return structuredClone(frozen);
+    } catch (error) {
+      if (previous && this.preparedBatch?.requestId !== previous.frozen.requestId) {
+        this.preparedBatch = previous.prepared;
+        this.preparedReviewedPage = previous.frozen;
+      }
+      throw error;
     } finally {
       this.reviewedPagePreparationPending = false;
     }
@@ -495,6 +510,7 @@ export class ChatService {
       reviewedPagePrompt
     };
     delete pageRequest.reviewedPagePending;
+    this.reviewedPageFallbacks.delete(envelope.requestId);
     this.preparedReviewedPage = undefined;
     this.preparedBatch = pageRequest;
     try {
@@ -522,10 +538,22 @@ export class ChatService {
   }
 
   cancelReviewedPageRequest(requestId: string): void {
-    if (this.preparedReviewedPage?.requestId === requestId) this.preparedReviewedPage = undefined;
+    const isCurrent = this.preparedReviewedPage?.requestId === requestId;
+    const fallback = isCurrent ? this.reviewedPageFallbacks.get(requestId) : undefined;
+    if (isCurrent) {
+      this.preparedReviewedPage = undefined;
+      this.reviewedPageFallbacks.delete(requestId);
+    }
     if (this.preparedBatch?.requestId === requestId) {
       const consentId = this.preparedBatch.consentId;
       this.cancelPreparedBatchRequest(consentId);
+    }
+    if (fallback) {
+      this.preparedReviewedPage = fallback.frozen;
+      this.preparedBatch = fallback.prepared;
+    }
+    for (const [replacementId, fallback] of this.reviewedPageFallbacks) {
+      if (fallback.frozen.requestId === requestId) this.reviewedPageFallbacks.delete(replacementId);
     }
     if (this.activeReviewedPageRequestId === requestId) {
       void this.cancelCurrentRequest();

@@ -26,6 +26,7 @@ import type {
 } from "./sdk-canvas.js";
 import type { AuthenticatedReferenceReadResult, ImageAnnotationBinding, ResourcePreview } from "./reference-preview.js";
 import type { ReferenceBrowserApi } from "./reference-browser.js";
+import type { BrowserAgentApi } from "./browser-agent.js";
 import type { ImageAnnotationMark, ImageAnnotationSnapshot, StagedImageAnnotations } from "./image-annotations.js";
 import type { VoiceDictationApi, VoiceSetupStatus } from "./voice.js";
 import type {
@@ -190,6 +191,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   onPackWorkspaceChanged(listener: (snapshot: import("./pack-creator.js").PackWorkspaceSnapshotV1) => void): () => void;
   packWorkspace: import("./pack-workspace-ipc.js").PackWorkspaceApi;
   referenceBrowser: ReferenceBrowserApi;
+  browserAgent: BrowserAgentApi;
   getPermissionGrants(): Promise<PermissionGrant[]>;
   revokePermissionGrant(id: string): Promise<void>;
   getSandboxStatus(): Promise<SandboxStatus>;

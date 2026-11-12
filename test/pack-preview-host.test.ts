@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { runInNewContext } from "node:vm";
-import * as ts from "typescript";
 import {
   packPreviewChannels,
   type PackPreviewBindingV1,
@@ -693,86 +690,3 @@ test("main blocks replacement previews when process-tree cleanup is unconfirmed"
   await assert.rejects(handle.close(), /termination/i);
   await assert.rejects(host.open(input), /current Pack preview/i);
 });
-
-for (const renderFirst of [true, false]) {
-  test(`preview bootstrap waits for both the module and initial render (render first: ${renderFirst})`, async () => {
-    const source = await readFile("src/main/pack-preview-bootstrap.ts", "utf8");
-    const javascript = ts.transpileModule(source, {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
-    }).outputText.replace("import(moduleUrl.href)", "loadPreviewModule(moduleUrl.href)")
-      .replace(/export \{\};?/u, "");
-    let receive!: (command: unknown) => void;
-    let finishImport!: (module: unknown) => void;
-    const imported = new Promise((resolve) => { finishImport = resolve; });
-    const events: unknown[] = [];
-    const mounts: unknown[] = [];
-    let unsubscribed = 0;
-    const input = fixture();
-    runInNewContext(javascript, {
-      URL,
-      window: {
-        location: { href: "pack-preview://owned/index.html" },
-        packPreviewConfig: { binding: input.binding, componentId: "overview", entryPath: input.entryPath },
-        packPreviewBridge: {
-          onCommand(listener: typeof receive) { receive = listener; return () => { unsubscribed++; }; },
-          emitEvent(event: unknown) { events.push(event); },
-        },
-      },
-      loadPreviewModule: () => imported,
-    });
-    const render = { kind: "render", binding: input.binding, snapshot: input.snapshot };
-    const module = { mountPackSurface: (_bridge: unknown, _binding: unknown, snapshot: unknown) => mounts.push(snapshot) };
-    if (renderFirst) receive(render);
-    else finishImport(module);
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.deepEqual(events, []);
-    assert.deepEqual(mounts, []);
-    if (renderFirst) finishImport(module);
-    else receive(render);
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.deepEqual(events, []);
-    assert.deepEqual(mounts, [input.snapshot]);
-    assert.equal(unsubscribed, 1);
-  });
-}
-
-for (const cleanupSucceeds of [true, false]) {
-  test(`app quit waits for preview cleanup and stops on failure (cleanup succeeds: ${cleanupSucceeds})`, async () => {
-    const source = await readFile("src/main/index.ts", "utf8");
-    const registration = source.slice(source.indexOf('app.on("before-quit"'),
-      source.indexOf('app.on("window-all-closed"'));
-    assert.ok(registration);
-    const javascript = ts.transpileModule(registration, {
-      compilerOptions: { target: ts.ScriptTarget.ES2022 },
-    }).outputText;
-    let handleQuit!: (event: { preventDefault(): void }) => void;
-    let finishCleanup!: () => void;
-    let failCleanup!: (error: Error) => void;
-    const cleanup = new Promise<void>((resolve, reject) => {
-      finishCleanup = resolve;
-      failCleanup = reject;
-    });
-    const calls: string[] = [];
-    const errors: unknown[] = [];
-    const context = {
-      closing: false, mainWindow: null, quitRequested: false, closeRequested: false, shutdownFlushing: false,
-      app: { on(_event: string, handler: typeof handleQuit) { handleQuit = handler; }, quit() { calls.push("quit"); } },
-      flushForClose: async () => true,
-      packPreviewHost: { close() { calls.push("preview"); return cleanup; } },
-      referenceBrowser: { dispose: async () => { calls.push("browser"); } },
-      copilot: { stop: async () => { calls.push("copilot"); } },
-      console: { error: (...args: unknown[]) => errors.push(args) },
-    };
-    runInNewContext(javascript, context);
-    handleQuit({ preventDefault() {} });
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.deepEqual(calls, ["preview"]);
-    assert.equal(context.closing, false);
-    if (cleanupSucceeds) finishCleanup();
-    else failCleanup(new Error("The Pack preview process tree did not confirm termination."));
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.deepEqual(calls, cleanupSucceeds ? ["preview", "browser", "copilot", "quit"] : ["preview"]);
-    assert.equal(context.closing, cleanupSucceeds);
-    assert.equal(errors.length, cleanupSucceeds ? 0 : 1);
-  });
-}

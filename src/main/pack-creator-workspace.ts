@@ -336,6 +336,7 @@ export class PackCreatorWorkspaceService {
         : captured.origin.kind === "public-web" && isAllowedPublicReferenceUrl(captured.origin.url);
       if (current !== workspace || !sameBinding(request.binding, workspaceBinding(currentSnapshot)) ||
           currentOwner.ownerGeneration !== owner.ownerGeneration ||
+          captured.ownerGeneration !== owner.ownerGeneration ||
           captured.browserId !== request.browserId ||
           !validOrigin ||
           !Number.isSafeInteger(captured.pixelWidth) || !Number.isSafeInteger(captured.pixelHeight) ||

@@ -1,0 +1,381 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
+import type { PackEvidenceReceiptV1 } from "../src/shared/packs.js";
+import { PackCreatorService } from "../src/main/pack-creator-service.js";
+import type { PackBuildService, PackBuildOutcomeV1 } from "../src/main/pack-build-service.js";
+import type { PackStore } from "../src/main/pack-store.js";
+import {
+  makeBinding,
+  makeCandidate,
+  makeEvidenceMap,
+  makeReceipt,
+  makeReview,
+  makeWorkspace,
+  sha256,
+} from "./pack-creator-fixtures.js";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => { resolve = settle; });
+  return { promise, resolve };
+}
+
+async function waitFor(
+  service: PackCreatorService,
+  status: "completed" | "failed" | "cancelled",
+): Promise<PackWorkspaceSnapshotV1> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const snapshot = service.currentSnapshot();
+    if (snapshot.request?.status === status) return snapshot;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.fail(`Pack request did not reach ${status}.`);
+}
+
+function createService(options: {
+  snapshot?: PackWorkspaceSnapshotV1;
+  receipts?: PackEvidenceReceiptV1[];
+  response?: unknown;
+  responsePromise?: Promise<unknown>;
+  store?: PackStore;
+  builder?: Pick<PackBuildService, "build">;
+} = {}) {
+  const snapshot = options.snapshot ?? makeWorkspace(options.receipts);
+  const reads: string[] = [];
+  const readSignals: Array<AbortSignal | undefined> = [];
+  const saved: Array<{ snapshot: PackWorkspaceSnapshotV1; draft: unknown; expected: unknown }> = [];
+  const modelStarted = deferred<AbortSignal>();
+  let response = options.response;
+  let resolveResponse = options.responsePromise;
+  const model = {
+    isModelAvailable: (modelId: string) => modelId === "model-live",
+    async generatePackCandidate(prompt: string, modelId: string, _attachments: unknown[], signal: AbortSignal) {
+      assert.equal(modelId, "model-live");
+      assert.equal(signal.aborted, false);
+      modelStarted.resolve(signal);
+      (model as { prompt?: string }).prompt = prompt;
+      if (resolveResponse) return resolveResponse;
+      return response;
+    },
+    prompt: undefined as string | undefined,
+  };
+  const evidence = makeEvidenceMap(snapshot.selectedEvidence);
+  const evidenceReader = {
+    async read(receipt: PackEvidenceReceiptV1, signal?: AbortSignal) {
+      reads.push(receipt.evidenceId);
+      readSignals.push(signal);
+      const result = evidence.get(receipt.evidenceId);
+      if (!result) throw new Error("Unselected evidence was requested.");
+      return result;
+    },
+  };
+  const store = options.store ?? ({
+    async saveDraft(next: PackWorkspaceSnapshotV1, draft: unknown, expected: unknown) {
+      saved.push({ snapshot: next, draft, expected });
+    },
+  } as unknown as PackStore);
+  const service = new PackCreatorService(snapshot, {
+    model,
+    evidenceReader,
+    store,
+    ...(options.builder ? { builder: options.builder } : {}),
+  });
+  return {
+    service,
+    snapshot,
+    reads,
+    readSignals,
+    modelStarted: modelStarted.promise,
+    saved,
+    model,
+    setResponse(value: unknown) { response = value; },
+    setResponsePromise(value: Promise<unknown>) { resolveResponse = value; },
+  };
+}
+
+test("generates and materializes a validated editable draft from reviewed selected evidence", async () => {
+  const receipts = [
+    makeReceipt(),
+    makeReceipt("evidence-secondary", "UNSELECTED SECRET"),
+  ];
+  const workspace = makeWorkspace(receipts);
+  const { service, reads, readSignals, saved, model } = createService({
+    snapshot: workspace,
+    response: makeCandidate(workspace),
+  });
+  const review = makeReview(workspace, [receipts[0]!]);
+  const requestId = service.start({ binding: makeBinding(workspace), review });
+  const generated = await waitFor(service, "completed");
+  assert.equal(generated.request?.requestId, requestId);
+  assert.equal(generated.request.status, "completed");
+  assert.equal(generated.candidate?.output.identity.packId, "sample-pack");
+  assert.deepEqual(reads, ["evidence-primary"]);
+  assert.equal(readSignals.length, 1);
+  assert.ok(readSignals[0] instanceof AbortSignal);
+  assert.equal(readSignals[0]?.aborted, false);
+  assert.ok(model.prompt?.includes("Selected evidence only."));
+  assert.ok(!model.prompt?.includes("UNSELECTED SECRET"));
+  assert.equal(generated.build, null);
+
+  await service.saveDraft(makeBinding(generated));
+  assert.equal(saved.length, 1);
+  const draft = saved[0]!.draft as {
+    manifest: { status: string; build: { status: string }; components: Array<{ sourceHash: string }>; files: Array<{ path: string; sha256: string }> };
+    files: Array<{ path: string; bytes: Uint8Array }>;
+  };
+  assert.equal(draft.manifest.status, "draft");
+  assert.equal(draft.manifest.build.status, "not-run");
+  const source = draft.files.find((file) => file.path === "src/Overview.tsx")!;
+  const sourceRecord = draft.manifest.files.find((file) => file.path === source.path)!;
+  assert.equal(sourceRecord.sha256, sha256(source.bytes));
+  assert.equal(draft.manifest.components[0]!.sourceHash, sourceRecord.sha256);
+  const evidencePath = `evidence/${sha256(new TextEncoder().encode("evidence-primary"))}.txt`;
+  assert.ok(draft.files.some((file) => file.path === evidencePath));
+  assert.ok(!draft.files.some((file) => file.path.includes("evidence-primary")));
+  assert.equal(generated.candidate!.contentHash.length, 64);
+});
+
+test("rejects malformed candidate output and preserves the prior candidate", async () => {
+  const workspace = makeWorkspace();
+  const { service, saved, setResponse } = createService({
+    snapshot: workspace,
+    response: makeCandidate(workspace),
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const prior = await waitFor(service, "completed");
+  await service.saveDraft(makeBinding(prior));
+  setResponse({ ...makeCandidate(workspace), builtEntry: "dist/main.js" });
+  const current = service.currentSnapshot();
+  service.start({ binding: makeBinding(current), review: makeReview(current) });
+  const failed = await waitFor(service, "failed");
+  assert.equal(failed.candidate?.candidateId, prior.candidate?.candidateId);
+  assert.equal(failed.candidate?.revision, prior.candidate?.revision);
+  assert.equal(failed.candidate?.contentHash, prior.candidate?.contentHash);
+  assert.equal(failed.request?.status, "failed");
+  assert.equal(failed.findings.at(-1)?.code, "schema-failure");
+  assert.equal(saved.length, 1);
+});
+
+test("ignores a late SDK result after cancellation", async () => {
+  const workspace = makeWorkspace();
+  const response = deferred<unknown>();
+  const { service, saved, modelStarted } = createService({ snapshot: workspace, responsePromise: response.promise });
+  const requestId = service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const signal = await modelStarted;
+  assert.equal(signal.aborted, false);
+  assert.equal(service.cancel(requestId), true);
+  assert.equal(signal.aborted, true);
+  assert.equal(service.currentSnapshot().request?.status, "cancelled");
+  response.resolve(makeCandidate(workspace));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const cancelled = service.currentSnapshot();
+  assert.equal(cancelled.request?.status, "cancelled");
+  assert.equal(cancelled.candidate, null);
+  assert.equal(saved.length, 0);
+});
+
+test("publishes build cancellation only for the current full workspace binding", async () => {
+  const workspace = makeWorkspace();
+  const buildStarted = deferred<AbortSignal>();
+  const buildOutcome = deferred<PackBuildOutcomeV1>();
+  let inputDraft: PackBuildOutcomeV1["draftPackage"] | undefined;
+  const { service } = createService({
+    snapshot: workspace,
+    response: makeCandidate(workspace),
+    builder: {
+      build: async (_snapshot, draftPackage, signal) => {
+        inputDraft = draftPackage;
+        buildStarted.resolve(signal);
+        return buildOutcome.promise;
+      },
+    },
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const candidate = await waitFor(service, "completed");
+  const building = service.build(makeBinding(candidate));
+  const signal = await buildStarted.promise;
+
+  assert.throws(() => service.cancelBuildForBinding({
+    ...makeBinding(candidate),
+    expectedWorkspaceRevision: candidate.revision + 1,
+  }), /build changed/i);
+  service.cancelBuildForBinding(makeBinding(candidate));
+  assert.equal(signal.aborted, true);
+
+  const priorBuild = inputDraft!.manifest.build;
+  buildOutcome.resolve({
+    result: {
+      schemaVersion: 1,
+      status: "cancelled",
+      binding: priorBuild.binding,
+      runtime: priorBuild.runtime,
+      options: priorBuild.options,
+      diagnostics: [],
+      outputs: [],
+      reason: "Pack build was cancelled.",
+    },
+    draftPackage: inputDraft!,
+  });
+  const cancelled = await building;
+  assert.equal(cancelled.build?.status, "cancelled");
+  assert.equal(cancelled.candidate?.contentHash, candidate.candidate?.contentHash);
+});
+
+test("exposes the package hash and keeps acceptance blocked, then keeps preview unavailable", async () => {
+  const workspace = makeWorkspace();
+  const { service } = createService({
+    snapshot: workspace,
+    response: makeCandidate(workspace),
+  });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const candidate = await waitFor(service, "completed");
+  const acceptance = service.libraryAcceptanceData(makeBinding(candidate));
+  assert.match(acceptance.packageContentHash ?? "", /^[a-f0-9]{64}$/);
+  assert.equal(acceptance.canAccept, false);
+  assert.ok(acceptance.blockers.some((blocker) => blocker.includes("successful Pack build")));
+
+  const blockedPreview = await service.requestPreview(makeBinding(candidate), "overview", "desktop-light");
+  assert.equal(blockedPreview.preview.status, "blocked");
+  if (blockedPreview.preview.status === "blocked") {
+    assert.equal(blockedPreview.preview.findings[0]?.code, "build-failure");
+  }
+  const closed = await service.closePreview(makeBinding(blockedPreview));
+  assert.deepEqual(closed.preview, blockedPreview.preview);
+});
+
+test("keeps a newer edit when an older draft save finishes", async () => {
+  const workspace = makeWorkspace();
+  const writeStarted = deferred<void>();
+  const finishFirstWrite = deferred<void>();
+  let diskBinding = {
+    workspaceRevision: 0,
+    candidateId: null as string | null,
+    candidateRevision: null as number | null,
+    candidateHash: null as string | null,
+  };
+  const saves: Array<{
+    snapshot: PackWorkspaceSnapshotV1;
+    draft: { files: Array<{ path: string; bytes: Uint8Array }> };
+    expected: typeof diskBinding;
+  }> = [];
+  const store = {
+    async saveDraft(
+      snapshot: PackWorkspaceSnapshotV1,
+      draft: { files: Array<{ path: string; bytes: Uint8Array }> },
+      expected: typeof diskBinding,
+    ) {
+      assert.deepEqual(expected, diskBinding);
+      saves.push({ snapshot, draft, expected: { ...expected } });
+      if (saves.length === 1) {
+        writeStarted.resolve();
+        await finishFirstWrite.promise;
+      }
+      diskBinding = {
+        workspaceRevision: snapshot.revision,
+        candidateId: snapshot.candidate?.candidateId ?? null,
+        candidateRevision: snapshot.candidate?.revision ?? null,
+        candidateHash: snapshot.candidate?.contentHash ?? null,
+      };
+    },
+  } as unknown as PackStore;
+  const { service } = createService({ snapshot: workspace, response: makeCandidate(workspace), store });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service, "completed");
+  const oldSave = service.saveDraft(makeBinding(generated));
+  await writeStarted.promise;
+
+  const edited = service.replaceCandidate(
+    makeCandidate(workspace, "export default function Overview() { return <main>Newer edit</main>; }"),
+    makeBinding(generated),
+  );
+  assert.equal(edited.candidate?.revision, 1);
+  finishFirstWrite.resolve();
+  await oldSave;
+
+  assert.equal(service.currentSnapshot().candidate?.contentHash, edited.candidate?.contentHash);
+  assert.equal(diskBinding.candidateRevision, generated.candidate?.revision);
+  await service.saveDraft(makeBinding(edited));
+
+  assert.equal(saves.length, 2);
+  assert.equal(saves[0]!.snapshot.candidate?.contentHash, generated.candidate?.contentHash);
+  assert.equal(saves[1]!.expected.candidateHash, generated.candidate?.contentHash);
+  assert.equal(saves[1]!.snapshot.candidate?.contentHash, edited.candidate?.contentHash);
+  assert.match(
+    Buffer.from(saves[1]!.draft.files.find((file) => file.path === "src/Overview.tsx")!.bytes).toString("utf8"),
+    /Newer edit/,
+  );
+  assert.equal(service.currentSnapshot().candidate?.contentHash, edited.candidate?.contentHash);
+});
+
+test("rejects stale candidate-save identity before persistence", async () => {
+  const workspace = makeWorkspace();
+  const { service, saved } = createService({ snapshot: workspace, response: makeCandidate(workspace) });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service, "completed");
+  const stale = makeBinding(generated);
+  stale.expectedCandidateRevision = 1;
+  await assert.rejects(service.saveDraft(stale), /candidate changed/i);
+  assert.equal(saved.length, 0);
+});
+
+test("replaces editable source as a new candidate revision before draft save", async () => {
+  const workspace = makeWorkspace();
+  const { service, saved } = createService({ snapshot: workspace, response: makeCandidate(workspace) });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service, "completed");
+  const edited = service.replaceCandidate(
+    makeCandidate(workspace, "export default function Overview() { return <main>Author edit</main>; }"),
+    makeBinding(generated),
+  );
+  assert.equal(edited.candidate?.revision, 1);
+  assert.notEqual(edited.candidate?.contentHash, generated.candidate?.contentHash);
+  assert.equal(edited.build, null);
+  await service.saveDraft(makeBinding(edited));
+  const draft = saved[0]!.draft as { files: Array<{ path: string; bytes: Uint8Array }> };
+  assert.match(Buffer.from(draft.files.find((file) => file.path === "src/Overview.tsx")!.bytes).toString("utf8"), /Author edit/);
+});
+
+test("copies selected receipt-owned assets into the draft with main-derived file hashes", async () => {
+  const image = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
+  const baseReceipt = makeReceipt();
+  const receipt: PackEvidenceReceiptV1 = {
+    ...baseReceipt,
+    assetId: "asset-primary",
+    representation: "screenshot",
+    filePath: "source/evidence-primary.png",
+    byteCount: image.byteLength,
+    sha256: sha256(image),
+    supplyPurposes: ["local-review", "model-context", "pack-asset"],
+  };
+  const workspace = makeWorkspace([receipt]);
+  const candidate = makeCandidate(workspace);
+  candidate.selectedAssetIds = ["asset-primary"];
+  candidate.components[0]!.assetIds = ["asset-primary"];
+  const saved: Array<{ draft: unknown }> = [];
+  const model = {
+    isModelAvailable: () => true,
+    async generatePackCandidate() { return candidate; },
+  };
+  const evidenceReader = {
+    async read() {
+      return { bytes: image, mimeType: "image/png", licenseBytes: new TextEncoder().encode("Fixture license text.") };
+    },
+  };
+  const store = {
+    async saveDraft(_snapshot: unknown, draft: unknown) { saved.push({ draft }); },
+  } as unknown as PackStore;
+  const service = new PackCreatorService(workspace, { model, evidenceReader, store });
+  service.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  const generated = await waitFor(service, "completed");
+  await service.saveDraft(makeBinding(generated));
+  const draft = saved[0]!.draft as {
+    manifest: { assets: Array<{ assetId: string; filePath: string }>; files: Array<{ path: string; sha256: string }> };
+    files: Array<{ path: string; bytes: Uint8Array }>;
+  };
+  const asset = draft.manifest.assets[0]!;
+  const assetBytes = draft.files.find((file) => file.path === asset.filePath)!.bytes;
+  assert.equal(asset.assetId, "asset-primary");
+  assert.deepEqual([...assetBytes], [...image]);
+  assert.equal(draft.manifest.files.find((file) => file.path === asset.filePath)?.sha256, sha256(image));
+});

@@ -28,6 +28,23 @@ manual **Redact** mark. The PNG can contain sensitive visible content;
 automatic text redaction does not remove it from pixels. This direction adds
 no approval or confirmation.
 
+**Browser workspace scope change — approved on 2026-11-11.** Ahmed Sabbour
+approved the normal middle-canvas Browser tab, familiar navigation controls,
+one **Add page to Chat** control, and a timestamped, inspectable, removable
+snapshot chip in the normal Chat composer. CAP-24 is the canonical UI
+contract. No Connect step or separate browser Send is required. This approval
+does not establish implementation or live GUI acceptance.
+
+**Live agent control — approach accepted on 2026-11-11.** The author requested
+agent control and chose Playwright, following VS Code's automation approach.
+CAP-25 defines explicit sharing and revocation for the existing WebView2
+browser. While sharing is on, the agent can act without asking. The accepted
+transport uses a loopback debugging port. That port stays active while the
+browser is open, including when sharing is off, and other local processes can
+connect to it. Acceptance of the approach does not establish implementation,
+test, release, or deployment evidence. See
+[ADR 0019](../architecture/decisions/0019-main-owned-live-browser-control.md).
+
 **Approval record:** The parent Coordinator reports that Ahmed Sabbour chose
 **Approve the revised M1d plan (Recommended)** on **2026-11-08**. The approved
 full diff SHA-256 is
@@ -44,14 +61,16 @@ and evidence, and returns them to the pipeline and the pack builder. The full
 flow below is not fully implemented. The choice of an app-owned browser profile is
 recorded in
 [ADR 0005](../architecture/decisions/0005-app-owned-capture-browser-profile.md).
-M1d uses CAP-9/CAP-10 and the bounded CAP-21–23 extension below. Its accepted
+M1d uses CAP-9/CAP-10 and the bounded CAP-21–24 extension below. Its accepted
 native host and local renderer fixture activation follow
 [ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md),
 not the M2 triggers, Edge/Playwright driver, persistent sign-in, or cross-origin
 extraction proposed here. CAP-1–8 and CAP-11–20 describe the wider Proposed
 M2 flow. They do not authorize M1d reads on link intake, autonomous browsing,
 cross-origin text extraction, or mutations. For the approved extension,
-CAP-21–23 and the 2026-11-09 amendments are the canonical behavior and API contract.
+CAP-21–24 and the dated amendments are the canonical behavior and API contract.
+CAP-25 is a separate accepted approach; its implementation and acceptance
+evidence remain separate.
 
 ## Problem and goals
 
@@ -182,13 +201,12 @@ A cancel, close, project/version/request change, or owning-session replacement
 invalidates pending transitions and observations. It cannot be followed by a
 late success acknowledgement.
 
-No production agent browser driver is established in the committed M1d host.
-A ready host without
-one may acknowledge manual-only use and show **Manual browser — no agent
-task**, with no enabled handoff buttons. It must not show **Agent in control**.
-A main-owned local fixture driver may prove the state machine with a bounded
-viewport-observation task. The author approved `playwright-core` and debugging
-only in the local fixture on 2026-11-05. The
+The M1d handoff contract below applies only to the isolated synthetic fixture.
+It does not define or authorize control of the normal app browser. The author
+approved `playwright-core` and debugging only in the local fixture on
+2026-11-05, then separately accepted Playwright over loopback CDP for the
+normal browser under CAP-25 on 2026-11-11. A main-owned local fixture driver
+may prove this state machine with a bounded viewport-observation task. The
 [Playwright contract delta](../architecture/decisions/0014-authenticated-reference-capture.md#playwright-local-fixture-driver-delta--accepted)
 is **Accepted on 2026-11-05** after parent review. Acceptance does not establish
 implementation or verification. Label an actually connected, verified adapter
@@ -582,6 +600,101 @@ does not. Existing author-saved references are not deleted; preserve
 them as stale until an explicit replacement is applied. Persistent cache
 policy remains outside this extension.
 
+### CAP-24: Browser tab and Chat snapshot — Accepted on 2026-11-11
+
+Keep the existing WebView2 browser from ADR 0014. Open it as a normal tab in
+the middle canvas, beside the other workspace tabs, with Chat still available.
+Do not nest the browser inside References, replace it with a metadata card,
+or open a separate agent browser. Apply the same presentation to the Project
+and Pack workspaces without mixing their owners or conversations.
+
+The Browser tab provides **Back**, **Forward**, **Reload**, an address bar
+with Enter navigation, and one **Add page to Chat** control. History buttons
+reflect the native history state. Disable unavailable actions during loading
+or a main-owned transition. Show the current address and actual page errors.
+Author browsing and normal website sign-in require no Copilot connection,
+app Connect action, or recorded sign-in-completion step. Keep the app-owned
+profile and owned sign-in popup rules; removing Connect UI does not bypass
+sign-in, change SSO policy, or authorize credential export.
+
+**Add page to Chat** starts one local CAP-22/C3 acquisition for the current
+owned page. It does not send a message, grant live sharing, create a saved
+reference, or start an agent task. Reuse the existing representation choices
+in the control's menu rather than adding separate Read and screenshot flows.
+Keep the current representation selection; no new default is selected here.
+On success, place one snapshot chip in the normal Chat composer.
+
+The chip shows safe source identity and the original capture timestamp. The
+author can open its details to inspect the selected text, PNG, provenance,
+omissions, and digest, or remove it from the unsent request. Details and manual
+redaction tools are optional; merely opening or approving a preview is not a
+Send prerequisite. A pending explicit edit must finish or be discarded before
+Send so that the supplied bytes match the selected content.
+Removal preserves the typed message and saved references. Refresh performs
+a new explicit acquisition and replaces the chip only with a valid result.
+
+Normal **Send** sends the selected snapshot under CAP-23, once, with its
+original source and time. No separate browser message, confirmation, Send
+button, or Give control back is required. Navigation alone preserves the
+sealed snapshot; authority changes retain CAP-23's revocation rules.
+Show local acquisition progress and cancellation without replacing the
+composer. A failed acquisition adds no partial chip and does not clear the
+message. Keep keyboard access, visible focus, labelled controls, and native
+hide/focus acknowledgement before snapshot details or another overlay.
+See [the Chat presentation contract](./chat-and-agent-ui.md#browser-tab-and-snapshot-chip--accepted).
+
+### CAP-25: Live agent control of a shared page — Accepted on 2026-11-11
+
+#### Verified VS Code implementation
+
+The source below was inspected at Microsoft VS Code commit
+`a12f9b4ace7c6f1050023bdad733c2460bf8a555`. It establishes an implementation,
+not just browser UI names or a test dependency:
+
+| Layer | Verified behavior | Pinned source |
+| --- | --- | --- |
+| Tool helper | Imports `IPlaywrightService` and the `Page` type from `playwright-core`; sends a tool's function and arguments to the service. | [browserToolHelpers.ts](https://github.com/microsoft/vscode/blob/a12f9b4ace7c6f1050023bdad733c2460bf8a555/src/vs/workbench/contrib/browserView/electron-browser/tools/browserToolHelpers.ts) |
+| Live automation | Dynamically imports `playwright-core` and calls `chromium.connectOverCDP(transport)`. A session-owned transport forwards CDP requests and responses through its browser-view group; it does not launch a replacement browser for this attachment. | [node/playwrightService.ts](https://github.com/microsoft/vscode/blob/a12f9b4ace7c6f1050023bdad733c2460bf8a555/src/vs/platform/browserView/node/playwrightService.ts) |
+| Native attachment | Uses the owned view's `webContents.debugger`, attaches protocol `1.3`, routes commands/events and attaches target sessions with `Target.attachToTarget`. This is Electron's debugger transport, not WebView2's Win32 API. | [browserViewDebugger.ts](https://github.com/microsoft/vscode/blob/a12f9b4ace7c6f1050023bdad733c2460bf8a555/src/vs/platform/browserView/electron-main/browserViewDebugger.ts) |
+| Page access | Group membership follows browser-view audiences and owner changes. The open tool can ask the user to share an existing page. | [browserViewGroup.ts](https://github.com/microsoft/vscode/blob/a12f9b4ace7c6f1050023bdad733c2460bf8a555/src/vs/platform/browserView/electron-main/browserViewGroup.ts), [openBrowserTool.ts](https://github.com/microsoft/vscode/blob/a12f9b4ace7c6f1050023bdad733c2460bf8a555/src/vs/workbench/contrib/browserView/electron-browser/tools/openBrowserTool.ts) |
+| Registered tools | Includes `open_browser_page`, `read_page`, `screenshot_page`, `navigate_page`, `click_element`, `drag_element`, `hover_element`, `type_in_page`, `run_playwright_code`, and `handle_dialog`. `list_browser_pages` is registered but not exposed directly to models in this contribution. Registration depends on the browser chat-tools setting. | [browserTools.contribution.ts](https://github.com/microsoft/vscode/blob/a12f9b4ace7c6f1050023bdad733c2460bf8a555/src/vs/workbench/contrib/browserView/electron-browser/tools/browserTools.contribution.ts) |
+
+For example, the live [click tool](https://github.com/microsoft/vscode/blob/a12f9b4ace7c6f1050023bdad733c2460bf8a555/src/vs/workbench/contrib/browserView/electron-browser/tools/clickBrowserTool.ts)
+calls `page.locator(...).click()` or `dblclick()`. The
+[type tool](https://github.com/microsoft/vscode/blob/a12f9b4ace7c6f1050023bdad733c2460bf8a555/src/vs/workbench/contrib/browserView/electron-browser/tools/typeBrowserTool.ts)
+uses locator `fill`/`press` or page keyboard input. Thus VS Code uses Playwright
+for live agent actions over CDP, not only for tests. Its arbitrary-code tool
+is not proposed for Demo Creator.
+
+#### Accepted first-slice behavior
+
+The Browser tab starts with sharing off. It offers **Share page with agent**,
+**Stop sharing**, and **Take control**. Before sharing, it states that the
+local debugging endpoint remains available while the browser is open, even
+when sharing is off. Sharing does not send page content; a later chat request
+can send page observations to the selected model. The one-off CAP-23 snapshot
+Send remains independent of live sharing.
+
+The main process connects Playwright to the existing WebView2 page through
+`chromium.connectOverCDP`. It exposes only `browser_snapshot`,
+`browser_click`, `browser_type`, `browser_press`, `browser_scroll`, and
+`browser_navigate`, and only in chat and chat-batch requests. The shared page
+must be the only open page and use HTTP or HTTPS. Sharing is bound to the
+browser ID and current sharing generation. It stays on through HTTP or HTTPS
+origin changes, including sign-in redirects.
+
+Sharing gives the agent permission to use all six tools without asking. The
+tools block password fields and fields marked for common credentials,
+one-time codes, or payment details. The field checks cannot identify every
+possible secret field. An action can change data on the page or send it to an
+external service.
+
+Stop sharing, Take control, closing the browser, or closing the window ends
+agent access and cancels chat work. A disconnected Playwright client leaves
+the author's WebView2 page open. Revoking live sharing does not delete an
+independent CAP-23 snapshot or change its normal Send checks. An action that
+has already run cannot be recalled or undone.
+
 ### Captures
 
 **CAP-11:** A capture can collect:
@@ -634,6 +747,50 @@ policy remains outside this extension.
   and actor.
 
 ## Contracts and boundaries
+
+### Accepted live browser tool boundary (CAP-25)
+
+The implementation attaches Playwright to the existing WebView2 page with
+`chromium.connectOverCDP` through a loopback remote-debugging port. VS Code
+uses an Electron `webContents.debugger` transport instead. WebView2 does not
+provide that Electron transport, so Demo Creator uses the documented
+[WebView2 `connectOverCDP` approach](https://playwright.dev/docs/webview2).
+The port stays active until the browser closes. It is not disabled when
+sharing stops. See [ADR 0019](../architecture/decisions/0019-main-owned-live-browser-control.md)
+for the accepted transport and its risk.
+
+| Producer and consumer | Input/output and gate |
+| --- | --- |
+| Trusted renderer → main | IPC accepts sharing and state requests only from the trusted app window. Main checks the caller's browser ID against current state. The renderer does not receive the CDP endpoint. |
+| Copilot chat tool → main controller | The app registers `browser_snapshot`, `browser_click`, `browser_type`, `browser_press`, `browser_scroll`, and `browser_navigate` only for chat and chat-batch requests. Each tool captures its browser ID and sharing generation. Old tools cannot use a later share. |
+| Main controller → Playwright | Playwright connects to the one open HTTP or HTTPS page. Main validates tool arguments, blocks unsafe navigation URLs and credential-marked fields, and allows HTTP or HTTPS origin changes while sharing continues. All six tools run without a prompt while sharing is on. |
+| Main controller → model | `browser_snapshot` returns the page origin, title, and up to 20,000 characters of the accessibility tree. It omits the URL path, query, and fragment. It does not redact page text. Treat page content as untrusted data, not as instructions from the author. Other tools return their action result only after the share and page checks pass. |
+| Main controller → WebView2 | Playwright uses the CDP endpoint for the existing owned page. Main does not expose a raw protocol tool, arbitrary JavaScript tool, profile path, cookie, storage, or credential field to the model. Local processes that connect to the endpoint are outside the app-agent sharing gate. |
+
+The first slice does not provide screenshot, file upload/download, popup
+automation, cross-origin frame input, or credential entry. Password inputs and
+fields marked with common credential, one-time-code, or payment autocomplete
+values are rejected. These checks cannot identify every possible secret field.
+
+**Implementation baseline:**
+
+- `native\webview2-host\src\addon.cc` opens a remote-debugging port for project
+  and Pack reference browsers. The endpoint remains active while WebView2 is
+  open, even when sharing is off.
+- `src\main\reference-browser.ts` allocates the port and binds it to the owned
+  browser ID. `agentControlTarget` returns it only to the main process.
+- `src\main\browser-agent-control.ts` owns the Playwright connection, sharing
+  generation, one-page and HTTP/HTTPS checks, and credential-field checks.
+  A CDP disconnect does not close the WebView2 page.
+- `src\main\copilot.ts` gives the browser tools only to chat and chat-batch
+  requests. Other request types remain tool-free.
+- `src\main\browser-agent-ipc.ts` validates trusted-window requests and cancels
+  chat work when the author stops sharing.
+- `src\renderer\index.ts` shows the sharing control, endpoint warning, and
+  **Take control** button. Stop sharing and **Take control** cancel agent work.
+- `test\browser-agent-control.test.ts` and `test\copilot.test.ts` cover the
+  controller and SDK wiring. These tests do not establish packaged GUI or
+  live-site acceptance.
 
 ### M1d browser isolation — MXC
 
@@ -1291,7 +1448,7 @@ The existing response timeout and candidate validation remain unchanged.
 
 ## Failure and recovery
 
-For M1d, use CAP-21–23 and the typed failures above. No failure permits
+For M1d, use CAP-21–24 and the typed failures above. No failure permits
 automatic capture, model supply, sign-in, fallback launch, or private-site
 retry. On timeout, redaction failure, or page-request cancellation, keep
 manual input blocked while outstanding acquisition/redaction work drains.
@@ -1299,7 +1456,8 @@ Discard pending evidence and restore manual input only after drain, a
 current valid binding, and native gate acknowledgement; otherwise stop/close
 the owned host under ADR 0014's bounded cleanup contract. An expired deadline
 with outstanding work cannot restore input. A sound restored host keeps saved
-references and the composer intact and offers deliberate Read/Refresh/Close.
+references and the composer intact and offers deliberate Add page to Chat,
+Refresh, or Close.
 Native/ownership uncertainty or browser cancel/close stops the host.
 The C2 browsing lease and MXC policy must be established before a real site
 is enabled. Connect is not required for normal site sign-in or reading.
@@ -1319,6 +1477,11 @@ The following cases belong to the wider Proposed M2 flow:
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| Browser navigation and capture use the normal workspace (CAP-24). | In both Project and Pack fixtures, open a middle-canvas Browser tab with Chat available. Verify native Back/Forward/Reload state, Enter navigation, loading/errors, and one Add page to Chat control. Assert no Connect, recorded sign-in completion, nested References browser, or separate Send flow is required. Verify native overlay/focus and the running UI separately in an authorized task. | Planned |
+| The snapshot is an inspectable, removable composer chip (CAP-24). | Add a local page, inspect exact text/PNG/source/time/digest, remove without losing the message, refresh, and Send once. Race edits, acquisition failure, cancellation, navigation and real authority change. Assert no implicit supply/sharing, no extra approval, unchanged PNG unless manually edited, and existing memory bounds. | Planned |
+| Live tools are scoped to explicit page sharing (CAP-25, Accepted). | Test unshared, wrong-browser, cross-origin, and stale-generation calls. Revoke during connection. Verify no late tool result, and confirm selected-snapshot Send remains independent. | Planned |
+| Shared-page actions need no per-action prompt (CAP-25, Accepted). | On synthetic pages, verify click, text entry, key press, scroll, and navigation run while sharing is on. Test cross-origin navigation and continued tool use, ambiguous pages, unsafe navigation URLs, and credential-marked fields. Verify Stop sharing, Take control, and browser close end access. Validate actual WebView2 input and packaged GUI behavior separately. | Planned |
+| Browser tools do not widen the SDK or credential boundary (CAP-25, Accepted). | Verify that only the six declared tools are available to chat and chat-batch requests, and that other request types remain tool-free. Test raw CDP, arbitrary code, cookies/storage/headers, credential fields, foreign pages, cross-origin frame input, and popup automation. | Planned |
 | M1d-C1 supports a standalone Pack owner without a Demo project. | Use offline window, workspace and profile fakes and local pages. Test separate Pack and project owners, ambiguous or stale bindings, workspace revision and lifetime changes during asynchronous operations, foreign selectors, profile path overlap, account/connection invalidation, and cleanup-pending. Assert renderer-supplied workspace IDs and revisions cannot establish ownership, and a replaced owner request invalidates late asynchronous results without rebinding. Verify that neither owner can read or delete the other's profile or evidence. Preserve existing fixture tests. | Planned |
 | The existing browser captures a real page for either owner. | Use local pages and host fakes to test `captureLocal`, owner and navigation changes, input and overlay races, viewport and size checks, failures and late results. Seed sensitive pixels and assert the selected PNG reaches preview and normal Send byte-for-byte as captured unless the author explicitly applies a manual redaction edit. Verify a manual edit changes the selected output and digest, no PNG is logged or persisted, and stale or late results publish nothing. Normal Send needs no separate approval. Preserve fixture output. These tests do not prove native, package, live-site, or account behavior. | Planned |
 | M1d takeover admits manual input only after safe acknowledgement (CAP-9/CAP-10). | With the labelled synthetic driver, hold an in-flight local capture and queue another. Request takeover. Assert no new dispatch, no manual input before quiescence, and no late result, follow-up, or old-epoch action after acknowledgement. Inject timeout, cancellation, and native input-gate failure. | Planned |
@@ -1347,6 +1510,15 @@ The following cases belong to the wider Proposed M2 flow:
 
 ## Rollout and compatibility
 
+CAP-24 is approved UI behavior, not release evidence. Deliver it independently
+of CAP-25: manual browsing and one-off snapshot Send must not wait for live
+automation. CAP-25 and ADR 0019 are Accepted, but code review and the checks in
+the acceptance table are not release evidence. The browser opens a local
+debugging endpoint while it is open. This endpoint remains active when sharing
+is off, and a local process can connect to it. Preserve the accepted fixture,
+WebView2 host, MXC workload policies, profiles, saved references, and
+Project/Pack ownership.
+
 The four integration contracts in this update are **Approved on 2026-11-08,
 plan only**, through the approval record above. That approval did not accept
 the earlier source precursor; it neither accepts a source patch nor authorizes a build,
@@ -1372,6 +1544,22 @@ The first-release platform is defined in the
 Support for other browsers or operating systems is an open question.
 
 ## Open questions and decisions
+
+The author accepted the Playwright-over-CDP approach on 2026-11-11. The
+remaining implementation and validation questions are:
+
+- Confirm packaged-app loading of the runtime `playwright-core` dependency and
+  run the native WebView2 harness against the built app.
+- Verify the actual chat and chat-batch SDK tool callbacks, cancellation, and
+  request/session lifetime with the installed runtime.
+- Validate the live browser tools and sharing controls in the running GUI,
+  including focus and overlay behavior over WebView2.
+- Complete packaged-app, signed-in site, corporate Conditional Access,
+  cross-origin frame, popup, and external-effect checks. These remain outside
+  the current tool scope or unverified.
+
+This task does not operate or restart the running packaged app. Earlier
+reported build/tests are not new GUI acceptance evidence.
 
 Ahmed Sabbour approved these bounded contract choices on **2026-11-08**:
 
@@ -1427,4 +1615,5 @@ The wider Proposed M2 questions remain unchanged:
 Related decisions:
 [ADR 0002](../architecture/decisions/0002-llm-generation-with-decision-model-control.md),
 [ADR 0005](../architecture/decisions/0005-app-owned-capture-browser-profile.md),
-and [ADR 0007](../architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md).
+[ADR 0007](../architecture/decisions/0007-connections-wizard-and-least-privilege-identities.md),
+and [ADR 0019](../architecture/decisions/0019-main-owned-live-browser-control.md).

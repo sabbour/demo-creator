@@ -31,6 +31,20 @@ checking and the connection card below extend the existing startup check.
 Their acceptance criteria remain Planned; this amendment does not change
 CHAT-56's account-quota contract.
 
+**Status of CHAT-58:** Accepted on 2026-11-11. The Browser tab, familiar
+navigation controls, one **Add page to Chat** control, and a timestamped,
+inspectable, removable snapshot chip use the normal workspace and composer.
+No Connect or separate browser Send is required. Implementation and live GUI
+acceptance are not established by this document.
+
+**Live browser control:** The author requested this capability and chose
+Playwright over loopback CDP on 2026-11-11. The accepted sharing and approval
+contract is in
+[CAP-25](./live-capture-browser.md#cap-25-live-agent-control-of-a-shared-page--accepted-on-2026-11-11)
+and [ADR 0019](../architecture/decisions/0019-main-owned-live-browser-control.md).
+The loopback debug endpoint stays active while the browser is open, including
+when sharing is off. Implementation and packaged-app acceptance remain Planned.
+
 This specification is for contributors who build Demo Creator's chat
 interface: the conversation with the Demo Creator agent, the agent-generated
 UI inside the conversation, the canvases beside it, and the visibility of
@@ -406,10 +420,38 @@ it does not make A2UI itself a canvas-session protocol.
 ### Proposed chat revision
 
 Requirements in this section are **Proposed**, except the accepted bounded
-A2UI profile, Pack extension, CHAT-57, model-default amendment, and PERM-9
-approval amendment identified below. Their acceptance checks
+A2UI profile, Pack extension, CHAT-57, model-default amendment, PERM-9
+approval amendment, and CHAT-58 identified below. Their acceptance checks
 are **Planned**. They take precedence over the baseline only for the behaviors
 they explicitly replace.
+
+#### Browser tab and snapshot chip — Accepted
+
+- **CHAT-58:** Keep the existing WebView2 browser as a normal tab in the
+  middle canvas, with Chat available. Project and Pack use the same controls
+  but retain separate owners and conversations. The tab has Back, Forward,
+  Reload, an address bar with Enter navigation, and one **Add page to Chat**
+  control. Author browsing and site sign-in require no Copilot connection,
+  Connect action, or recorded sign-in completion.
+  [CAP-24](./live-capture-browser.md#cap-24-browser-tab-and-chat-snapshot--accepted-on-2026-11-11)
+  defines capture, history, sign-in popup and native overlay behavior.
+
+  **Add page to Chat** performs one local capture and adds a snapshot chip
+  to the normal composer. The chip shows safe source identity and capture
+  time, opens optional inspection/redaction details, and has a remove action.
+  Keep the existing representation choices in the capture control's menu.
+  Capture/removal must preserve the typed message. Normal Send supplies the
+  selected bytes once under CAP-23, without a preview approval, separate
+  browser Send, or control-return step. Navigation alone does not replace
+  the fixed snapshot. No page content or chip is persisted as live authority.
+
+  This accepted UI requirement supersedes conflicting nested browser and
+  separate page-read/review presentation only. It does not change the
+  fixture's permissions, one-off snapshot supply boundary or saved references.
+  it does not grant live sharing. CAP-25 provides explicit page sharing/revoke
+  and app-owned custom tools; current SDK canvas actions do not provide browser
+  automation. Browser tools run only in chat and chat-batch requests. They do
+  not enable tools in description-only generation or other sessions.
 
 #### One-step send and keyboard
 
@@ -2244,21 +2286,26 @@ validated actions.
   | Storyboard | Cues by chapter and persona, with the total-time meter | `open(cueId)`, `select(cueId)` |
   | Choreography timeline | Actions over the narration waveform and words, with warnings | `open(cueId)`, `select(actionId)`, `seek(t)`, `runGate()` |
   | Live preview | The edition in narrated, stage, or record mode | `setMode(mode)`, `seek(t)` |
-  | Capture browser | Live view with **Take over** and explicit **Give control back**; show only the acknowledged owner | M1d local fixture contract, Accepted on 2026-11-05: `open(fixtureId)`, `takeOver(browserId, expectedControlEpoch)`, `giveControlBack(browserId, expectedControlEpoch)`. Real-URL open and mutation approvals remain later proposals. |
+  | Capture browser | Normal middle-canvas Browser tab with navigation and Add page to Chat; show sharing and action approval for live agent control | CHAT-58/CAP-24 UI Accepted on 2026-11-11. CAP-25 Playwright control of an explicitly shared WebView2 page Accepted on 2026-11-11; implementation and packaged-app acceptance remain Planned. |
   | Surface studio | A surface beside its reference, with diff | `open(surfaceId)`, `compare(reference)` |
   | Film player | A film with chapters and captions | `open(filmId)`, `seek(t)` |
   | Publish | Versions, deploy progress, and rollback | `open(edition)` |
   | Document | The speaker script or the brief | `open(documentId)` |
 
-  The Capture browser row follows the shared
+  The Capture browser row follows CHAT-58 for the approved normal UI. Its
+  fixture handoff follows the shared
   [CAP-9/CAP-10 handoff contract](./live-capture-browser.md#m1d-control-handoff-contract--accepted)
   and the accepted local
   [ADR 0014 fixture entrypoint](../architecture/decisions/0014-authenticated-reference-capture.md#renderer-fixture-and-control-handoff-amendment--accepted).
   These are typed local browser operations, not additions to the enabled SDK
-  canvas RPC catalog. The current M1d host has no agent browser driver.
-  Without one, show manual-only use with no enabled handoff controls; a
-  connected, verified Playwright local fixture driver must be labelled
-  **Playwright fixture driver**. Keep transition
+  canvas RPC catalog. CAP-25 live control is separate from the M1d fixture
+  handoff: the main process connects Playwright to the existing WebView2 page
+  only after the author shares it. The loopback debug endpoint stays active
+  while the browser is open, even when sharing is off. Do not expose the
+  endpoint or raw CDP through renderer or model tools. For the isolated fixture,
+  show manual-only use with no enabled handoff controls unless a connected,
+  verified Playwright fixture driver is labelled **Playwright fixture
+  driver**. Keep transition
   buttons disabled until main acknowledges the result. Takeover pauses agent
   actions before manual input; explicit return reevaluates the current visible
   page for the same valid task and never replays old actions. Neither button
@@ -3031,6 +3078,7 @@ authorized implementation/validation task; none occurs during this design.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| Browser capture uses the normal canvas and composer (CHAT-58). | Project and Pack UI fixtures verify the middle Browser tab, history/address controls and one Add page to Chat action without Connect. Add, inspect, edit, remove, refresh and Send a timestamped chip; assert preserved message, exact selected bytes, no extra Send/approval or implicit live sharing, and correct native overlay acknowledgement. A later authorized live GUI check is separate from fixtures. | Planned |
 | The task-default model is clear and controllable before Send or Create. | With injected inventories, exercise both tiers, pending and unavailable resolution, manual override and return to task default, stale task context, and an account change. Check the displayed model matches the request, the draft survives, and no second approval or hidden model request occurs. | Planned |
 | Pack and Project use separate chat surfaces with shared controls and scoped Canvas authority. | Verify distinct conversations, session ownership, histories, prompts, and tools, without implicit cross-context transfer. Exercise the shared composer, messages, inline approvals, A2UI renderer, and Canvas actions in both surfaces. Fake SDK and protocol tests open the three Pack tabs from validated actions; reject foreign, stale and forged bindings, unavailable SDK, unauthorized Send or acceptance through A2UI, and all answer actions without explicit author activation. Confirm untrusted gallery code cannot invoke SDK canvas or host actions. | Planned |
 | Copilot checks automatically without a manual-first row (CHAT-36/44 readiness amendment). | With a deferred fake SDK, exercise startup and Copilot Settings entry together. Assert one owned check, a visible labelled Fluent spinner and polite status while pending, no manual-first Check button, and Ready only after authentication, model validation, and identity recheck. Reopen, search, select, and render Settings repeatedly; assert no extra settled checks or automatic failure retry. Explicit Retry starts one new attempt. | Planned |

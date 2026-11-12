@@ -15,6 +15,7 @@ import { appSettingsChannels, chatModelPreferenceResultSchema } from "../shared/
 import { chatStreamChannel, type ChatStreamEvent } from "../shared/chat-stream.js";
 import { resourcePreviewChannels } from "../shared/reference-preview.js";
 import { createReferenceBrowserApi } from "./reference-browser.js";
+import { createBrowserAgentApi } from "./browser-agent.js";
 import { voiceIpcChannels } from "../shared/voice.js";
 import { welcomeChatChannels } from "../shared/welcome-chat.js";
 import { packCreatorIpcChannels as packChannels } from "../shared/pack-creator-ipc.js";
@@ -85,6 +86,7 @@ const api: DesktopApi = {
     openReference: (referenceId, owner) => ipcRenderer.invoke("pack-workspace:open-reference", referenceId, owner)
   },
   referenceBrowser: createReferenceBrowserApi(ipcRenderer),
+  browserAgent: createBrowserAgentApi(ipcRenderer),
   getPermissionGrants: () => ipcRenderer.invoke(permissionChannels.list),
   revokePermissionGrant: (id) => ipcRenderer.invoke(permissionChannels.revoke, id),
   getSandboxStatus: () => ipcRenderer.invoke(sandboxStatusChannels.get),

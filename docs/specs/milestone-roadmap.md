@@ -786,7 +786,16 @@ metadata. Stage 2 reads page content only when the author includes a reference
 in a request or explicitly accepts a model suggestion to read it.
 
 ADR 0014 accepts the Windows native host boundary and the fixture-only first
-implementation slice. The bounded Playwright contract is Accepted after parent review. The C5 row above records the historical 2026-11-06 fixture failure, native diagnosis, and source-only corrections. The earlier native run below verified Open and Takeover, but Return failed before the first CDP operation; the full native handoff and GUI acceptance remain unverified. Normal-app activation, real-web access, and model access remain disabled. All M1d acceptance criteria remain Planned.
+implementation slice. The bounded Playwright fixture contract is Accepted
+after parent review. The C5 row above records the historical 2026-11-06
+fixture failure, native diagnosis, and source-only corrections. The earlier
+native run below verified Open and Takeover, but Return failed before the first
+CDP operation; the full native handoff and GUI acceptance remain unverified.
+The author separately accepted the live-browser Playwright tool path in
+[CAP-25](live-capture-browser.md#cap-25-live-agent-control-of-a-shared-page--accepted-on-2026-11-11).
+CAP-25 allows live page reads and approved actions only after explicit sharing.
+It does not accept or enable the broader M1d reference-reading and Send flow.
+All M1d acceptance criteria remain Planned.
 
 The 2026-11-06 failed Return check is historical. The 2026-11-11 synthetic-fixture native self-test passed under the user's bounded authorization; see the native evidence below. That run is not M1d acceptance. Physical-input testing, the screenshot-fixture evidence, the full reference-reading/Send flow, and explicit M1d acceptance remain open.
 

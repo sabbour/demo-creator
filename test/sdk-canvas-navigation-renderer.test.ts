@@ -57,6 +57,7 @@ test("SDK canvas navigation acknowledges guarded local application only", async 
     view: { kind: "project" },
     chatSelectedEditionId: "",
     canvasReturnFocusId: "",
+    packScreen: false,
     canvasOpeners: new Map(),
     document: { getElementById: () => null },
     isWorkspaceBusy: () => busy,

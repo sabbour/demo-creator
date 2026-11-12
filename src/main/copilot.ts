@@ -3,7 +3,8 @@ import type {
   CopilotClientOptions,
   GetAuthStatusResponse,
   ModelInfo,
-  SessionConfig
+  SessionConfig,
+  Tool
 } from "@github/copilot-sdk";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, rm } from "node:fs/promises";
@@ -264,7 +265,8 @@ export function sessionOptions(
   configDirectory: string,
   instructions = draftInstructions,
   reasoningEffort?: ReasoningEffort,
-  canvasOptions?: Pick<SessionConfig, "canvases" | "canvasProvider" | "onEvent">
+  canvasOptions?: Pick<SessionConfig, "canvases" | "canvasProvider" | "onEvent">,
+  browserTools: Tool[] = []
 ): SessionConfig {
   return {
     model: modelId,
@@ -279,9 +281,11 @@ export function sessionOptions(
       sections: { environment_context: { action: "remove" } },
       content: instructions
     },
-    availableTools: [],
-    excludedTools: ["builtin:*", "mcp:*", "custom:*"],
-    tools: [],
+    availableTools: browserTools.map(({ name }) => name),
+    excludedTools: browserTools.length
+      ? ["builtin:*", "mcp:*"]
+      : ["builtin:*", "mcp:*", "custom:*"],
+    tools: browserTools,
     mcpServers: {},
     disabledMcpServers: ["github-mcp-server"],
     enableMcpApps: false,
@@ -370,6 +374,8 @@ export class CopilotService {
   private abortRequested = false;
   private rejectActiveRequest: (() => void) | undefined;
   private requestInFlight = false;
+  private activeRequestUsesBrowserTools = false;
+  private browserToolsProvider: (() => Tool[]) | undefined;
 
   constructor(
     private readonly userDataDirectory: string,
@@ -409,6 +415,16 @@ export class CopilotService {
 
   setDiagnosticLoggingFailureListener(listener: () => void): void {
     this.diagnosticLoggingFailureListener = listener;
+  }
+
+  setBrowserToolsProvider(provider: () => Tool[]): void {
+    this.browserToolsProvider = provider;
+  }
+
+  async abortBrowserToolRequest(): Promise<void> {
+    if (this.activeRequestUsesBrowserTools && !this.abortRequested) {
+      await this.abortCurrentRequest();
+    }
   }
 
   setSdkCanvasListeners(listeners: {
@@ -1088,7 +1104,8 @@ export class CopilotService {
       generatedChatResponseSchema,
       normalizeGeneratedChatResponse,
       reasoningEffort as ReasoningEffort | undefined,
-      [], undefined, onMessageDelta, canvasOwner, true
+      [], undefined, onMessageDelta, canvasOwner, true,
+      undefined, false, undefined, true
     );
   }
 
@@ -1171,7 +1188,8 @@ export class CopilotService {
       true,
       undefined,
       Boolean(reviewedPageOptions),
-      reviewedPageOptions?.beforeDispatch
+      reviewedPageOptions?.beforeDispatch,
+      true
     );
   }
 
@@ -1374,7 +1392,8 @@ export class CopilotService {
     quotaEligible = false,
     signal?: AbortSignal,
     skipReviewedImagePreflight = false,
-    beforeDispatch?: () => void
+    beforeDispatch?: () => void,
+    includeBrowserTools = false
   ): Promise<T> {
     if (!skipReviewedImagePreflight && isRouterModel(modelId)) {
       throw new Error(unsupportedModelMessage);
@@ -1386,8 +1405,10 @@ export class CopilotService {
     }
     if (signal?.aborted) throw new Error("The Copilot request was stopped.");
     if (this.requestInFlight) throw new Error("Wait for the current Copilot request to finish.");
+    const browserTools = includeBrowserTools ? this.browserToolsProvider?.() ?? [] : [];
     this.requestInFlight = true;
     this.abortRequested = false;
+    this.activeRequestUsesBrowserTools = browserTools.length > 0;
 
     const client = this.client;
     const runId = randomUUID();
@@ -1444,7 +1465,9 @@ export class CopilotService {
       }
       if (this.abortRequested) throw new Error("The Copilot request was stopped.");
       const creating = this.sdkRequest(runId, "create-session", logging, () => client.createSession(
-        { ...sessionOptions(modelId, workDirectory, configDirectory, instructions, reasoningEffort),
+        { ...sessionOptions(
+          modelId, workDirectory, configDirectory, instructions, reasoningEffort, undefined, browserTools
+        ),
           ...(canvasRegistration ? {
             canvases: [canvasRegistration.canvas],
             canvasProvider: sdkCanvasProvider,
@@ -1539,6 +1562,7 @@ export class CopilotService {
         }
       }
       this.requestInFlight = false;
+      this.activeRequestUsesBrowserTools = false;
       if (this.deferredReadinessCheck) {
         const forceFreshClient = this.deferredFreshReadinessCheck;
         this.deferredReadinessCheck = false;

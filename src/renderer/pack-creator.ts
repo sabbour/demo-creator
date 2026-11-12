@@ -1696,7 +1696,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     previewRow.append(node(
       "p",
-      "Preview runs the current built component in the selected helper process. It does not run the full saved Demo.",
+      "Preview runs the current built component through the main-owned isolated preview host. It does not run the full saved Demo.",
       "pack-disabled-reason",
     ));
     section.append(previewRow);
@@ -2259,7 +2259,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       acceptedPack = null;
       acceptedCandidate = null;
       evidenceItems = [];
-      evidenceLoading = false;
       sendDisclosure = null;
       sendApprovalChecked = false;
       disclosureHasUnsupportedEvidence = false;

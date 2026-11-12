@@ -35,14 +35,13 @@ service emits React/TSX JavaScript. The normal app does not supply a Pack
 preview host or build a helper entry point. Host and framed process-protocol
 source exists, but does not establish a working gallery or native isolation.
 
-The recovered source keeps preview mode and its revision in memory for the
-current app session. The Pack preview panel and app Settings use the same
-trusted IPC and preload API to change that value. Existing saved
-`enabled:false` preferences do not select non-isolated mode. The
+The recovered WIP has a persisted `enabled:false` preference, trusted IPC,
+and a preload API for non-isolated dispatch, but no renderer Settings control
+for selecting it was found. The
 [Pack specification](../../specs/product-packs.md#preview-mode-source-facts-2026-11-11-wip)
-records these source facts separately from native runtime proof. Controlled
-fixture tests cover the session reset and shared controls; they do not prove
-a working native gallery or containment. Native acceptance remains Planned.
+records those source facts separately from the intended UX and runtime proof.
+The decided session-only reset rule replaces that persisted preference
+behavior. Implementation is in progress and has not yet been verified.
 
 This proposal does not change M1d browser behavior, Demo recording or Demo
 Preview, or Pack evidence and rights checks.

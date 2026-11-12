@@ -52,33 +52,28 @@ async function startPackPreview(): Promise<void> {
     `./${config.entryPath.split("/").map(encodeURIComponent).join("/")}`,
     window.location.href,
   );
-  let acceptRender!: (snapshot: unknown) => void;
-  const initialRender = new Promise<unknown>((resolve) => { acceptRender = resolve; });
-  const unsubscribe = bridge.onCommand((value) => {
-    if (!value || typeof value !== "object") return;
-    const command = value as { kind?: unknown; binding?: unknown; snapshot?: unknown };
-    if (command.kind === "render" &&
-        JSON.stringify(command.binding) === JSON.stringify(config.binding) &&
-        command.snapshot !== undefined) acceptRender(command.snapshot);
-  });
-  try {
-    const [module, snapshot] = await Promise.all([
-      import(moduleUrl.href) as Promise<{
-        mountPackSurface?: (
-          previewBridge: unknown,
-          binding: PackPreviewBinding,
-          snapshot: unknown,
-        ) => void;
-      }>,
-      initialRender,
-    ]);
-    if (typeof module.mountPackSurface !== "function") {
-      throw new Error("The Pack preview entry does not expose its app-owned mount.");
-    }
-    module.mountPackSurface(bridge, config.binding, snapshot);
-  } finally {
-    unsubscribe();
+  const pendingCommands: unknown[] = [];
+  const unsubscribe = bridge.onCommand((command) => pendingCommands.push(command));
+  const module = await import(moduleUrl.href) as {
+    mountPackSurface?: (
+      previewBridge: unknown,
+      binding: PackPreviewBinding,
+      snapshot: unknown,
+    ) => void;
+  };
+  if (typeof module.mountPackSurface !== "function") {
+    throw new Error("The Pack preview entry does not expose its app-owned mount.");
   }
+  const render = pendingCommands.find((value) => {
+    if (!value || typeof value !== "object") return false;
+    const command = value as { kind?: unknown; binding?: unknown; snapshot?: unknown };
+    return command.kind === "render" &&
+      JSON.stringify(command.binding) === JSON.stringify(config.binding) &&
+      command.snapshot !== undefined;
+  }) as { snapshot: unknown } | undefined;
+  if (!render) throw new Error("The Pack preview did not receive its initial render data.");
+  module.mountPackSurface(bridge, config.binding, render.snapshot);
+  unsubscribe();
 }
 
 void startPackPreview().catch(() => {

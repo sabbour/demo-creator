@@ -1,6 +1,7 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, screen, shell } from "electron";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
+import { createServer } from "node:net";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -26,6 +27,9 @@ import {
   type ReferenceBrowserWindow
 } from "./reference-browser.js";
 import { registerReferenceBrowserIpc } from "./reference-browser-ipc.js";
+import { BrowserAgentControl } from "./browser-agent-control.js";
+import { registerBrowserAgentIpc } from "./browser-agent-ipc.js";
+import { browserAgentChannels } from "../shared/browser-agent.js";
 import { ProjectReferenceOwnerResolverV3 } from "./project-reference-owner.js";
 import { PackCreatorBrowserOwnerRegistry } from "./pack-creator-owner.js";
 import { PackCreatorWorkspaceService } from "./pack-creator-workspace.js";
@@ -386,6 +390,35 @@ const chatMetadata = new ChatMetadataStore(app.getPath("userData"), async (sourc
 });
 const welcomeChatStore = new WelcomeChatStore(app.getPath("userData"));
 let mainWindow: BrowserWindow | null = null;
+const browserAgentControls = new Map<number, BrowserAgentControl>();
+copilot.setBrowserToolsProvider(() =>
+  mainWindow ? browserAgentControls.get(mainWindow.id)?.tools() ?? [] : []
+);
+
+function getBrowserAgentControl(window: BrowserWindow): BrowserAgentControl {
+  const control = browserAgentControls.get(window.id);
+  if (!control) throw new Error("The browser agent is not available in this window.");
+  return control;
+}
+
+async function allocateLoopbackPort(): Promise<number> {
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => error ? reject(error) : resolve()));
+    throw new Error("A browser debugging port is not available.");
+  }
+  const port = address.port;
+  await new Promise<void>((resolve, reject) =>
+    server.close((error) => error ? reject(error) : resolve()));
+  return port;
+}
+
 const projectReferenceOwners = new ProjectReferenceOwnerResolverV3(projectStore);
 const packOwners = new PackCreatorBrowserOwnerRegistry();
 const packStore = new PackStore(app.getPath("userData"));
@@ -451,6 +484,7 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
     const directory = packStore.workspaceDirectory(workspaceId);
     return existsSync(directory) ? directory : app.getPath("userData");
   },
+  captureBrowser: (window, browserId) => referenceBrowser.captureLocal(window, browserId),
   builder: packBuilder,
   library: packLibrary,
   previewHost: packPreviewHost,
@@ -474,12 +508,33 @@ const referenceBrowser = new ReferenceBrowserController({
   assertReviewedPageReady: (requestId) => chat.assertReviewedPageReady(requestId),
   sendReviewedPage: (envelope, fence) => chat.sendReviewedPage(envelope, fence),
   cancelReviewedPageRequest: (requestId) => chat.cancelReviewedPageRequest(requestId),
-  getScaleFactor: (window) => screen.getDisplayMatching(window.getBounds()).scaleFactor
+  getScaleFactor: (window) => screen.getDisplayMatching(window.getBounds()).scaleFactor,
+  allocateAgentControlPort: allocateLoopbackPort
 });
 registerReferenceBrowserIpc({
   ipcMain,
   controller: referenceBrowser,
   requireTrustedWindow: requireTrustedAppWindow
+});
+registerBrowserAgentIpc({
+  ipcMain,
+  requireTrustedWindow: requireTrustedAppWindow,
+  getControl: getBrowserAgentControl,
+  cancelChatWork: async (window) => {
+    if (mainWindow === window) await copilot.abortBrowserToolRequest();
+  }
+});
+referenceBrowser.onStateChangedV3((window, state) => {
+  const control = browserAgentControls.get(window.id);
+  if (!control?.state().sharing || control.state().browserId !== state.browserId) return;
+  if (state.kind === "stopped" || state.controlState === "taking-over") {
+    void Promise.all([
+      control.stop(state.kind === "stopped" ? "The browser closed." : "The author took control."),
+      copilot.abortBrowserToolRequest()
+    ]).catch((error: unknown) =>
+      console.error("Browser agent cleanup after browser state change failed:", error)
+    );
+  }
 });
 registerPackWorkspaceIpc({
   ipcMain,
@@ -804,6 +859,22 @@ function createWindow(): void {
     sdkCanvasNavigationBroker.cancelWindow(mainWindow.webContents);
   }
   mainWindow = window;
+  let browserWasShared = false;
+  const browserAgentControl = new BrowserAgentControl({
+    getTarget: () => referenceBrowser.agentControlTarget(window as ReferenceBrowserWindow),
+    onStateChanged: (state) => {
+      if (browserWasShared && !state.sharing) {
+        void copilot.abortBrowserToolRequest().catch((error: unknown) =>
+          console.error("Browser agent request cleanup failed:", error)
+        );
+      }
+      browserWasShared = state.sharing;
+      if (mainWindow === window && !window.isDestroyed() && !window.webContents.isDestroyed()) {
+        window.webContents.send(browserAgentChannels.stateChanged, state);
+      }
+    }
+  });
+  browserAgentControls.set(window.id, browserAgentControl);
   if (projectStore.hasOpenProject()) {
     projectReferenceOwners.associate(window as ReferenceBrowserWindow, projectStore.getOpenProjectContext());
   } else {
@@ -863,6 +934,13 @@ function createWindow(): void {
     }
   });
   window.on("closed", () => {
+    browserAgentControls.delete(window.id);
+    void Promise.all([
+      browserAgentControl.stop("The browser window closed."),
+      copilot.abortBrowserToolRequest()
+    ]).catch((error: unknown) =>
+      console.error("Browser agent cleanup after window close failed:", error)
+    );
     projectReferenceOwners.invalidate(window as ReferenceBrowserWindow);
     void localVoiceService.releaseOwner(voiceOwner).then((released) => {
       if (!released) {
@@ -1509,7 +1587,6 @@ if (hasSingleInstanceLock) {
     shutdownFlushing = true;
     void flushForClose(null).then(async (canClose) => {
       if (!canClose) { quitRequested = false; return; }
-      await packPreviewHost.close("closed");
       closing = true;
       await referenceBrowser.dispose().catch((error: unknown) =>
         console.error("Reference browser cleanup failed during shutdown:", error)

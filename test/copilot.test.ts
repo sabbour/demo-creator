@@ -6,7 +6,8 @@ import type {
   CopilotClientOptions,
   GetAuthStatusResponse,
   ModelInfo,
-  SessionConfig
+  SessionConfig,
+  Tool
 } from "@github/copilot-sdk";
 import {
   CopilotService,
@@ -510,6 +511,55 @@ test("session settings isolate generation to one description and a fixed schema"
           await testDirectory.cleanup();
         }
       });
+
+      test("only explicit browser-enabled chat sessions receive the declared browser tools", async () => {
+        const testDirectory = await makeTestDirectory();
+        const fake = new FakeClient();
+        const service = new CopilotService(testDirectory.path, () => fake);
+        const browserTool: Tool = {
+          name: "browser_snapshot",
+          description: "Read the shared browser page.",
+          parameters: { type: "object", properties: {}, required: [] },
+          handler: async () => "Page snapshot"
+        };
+        service.setBrowserToolsProvider(() => [browserTool]);
+        const prompt = JSON.stringify({ message: "Simplify the opening.", story });
+        const batchPrompt = JSON.stringify({
+          message: "Update the edition.",
+          editions: [{ editionId: "edition-1", story }],
+          references: [{
+            referenceId: "reference-1",
+            representation: { type: "url", url: "https://example.test/guide" }
+          }]
+        });
+        try {
+          assert.equal((await service.check()).ready, true);
+
+          await service.generateDescriptionChat("Draft a chat.", "model-live");
+          assert.deepEqual(fake.sessionConfigs[0]?.tools, []);
+          assert.deepEqual(fake.sessionConfigs[0]?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
+
+          await service.generateChat(prompt, "model-live");
+          assert.deepEqual(fake.sessionConfigs[1]?.tools, [browserTool]);
+          assert.deepEqual(fake.sessionConfigs[1]?.availableTools, ["browser_snapshot"]);
+          assert.deepEqual(fake.sessionConfigs[1]?.excludedTools, ["builtin:*", "mcp:*"]);
+
+          fake.chatResponse = {
+            message: "Updated.",
+            editions: [{ editionId: "edition-1", story: generatedStory }]
+          };
+          await service.generateChatBatch(batchPrompt, "model-live");
+          assert.deepEqual(fake.sessionConfigs[2]?.availableTools, ["browser_snapshot"]);
+
+          await service.generate("A project description.", "model-live");
+          assert.deepEqual(fake.sessionConfigs[3]?.tools, []);
+          assert.deepEqual(fake.sessionConfigs[3]?.excludedTools, ["builtin:*", "mcp:*", "custom:*"]);
+        } finally {
+          await service.stop();
+          await testDirectory.cleanup();
+        }
+      });
+
       test("batch chat sends only explicit editions and Reference representations with a strict result", async () => {
         const testDirectory = await makeTestDirectory();
         const fake = new FakeClient();

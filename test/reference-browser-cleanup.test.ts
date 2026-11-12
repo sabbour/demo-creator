@@ -44,13 +44,13 @@ test("cleanup retries for the same browser do not overlap", async () => {
   assert.equal(cleanup.size, 0);
 });
 
-test("close and disconnect retain cleanup across stopped and project replacement events", async () => {
+test("close retains cleanup across project replacement", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const names = ["closeM1dReferenceBrowser", "disconnectM1dSite"];
+  const names = ["closeM1dReferenceBrowser"];
   const declarations = file.statements.filter((item) =>
     ts.isFunctionDeclaration(item) && item.name && names.includes(item.name.text));
-  assert.equal(declarations.length, 2);
+  assert.equal(declarations.length, 1);
   const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
@@ -71,8 +71,7 @@ test("close and disconnect retain cleanup across stopped and project replacement
       updateM1dCleanupButton: () => {},
       render: () => {},
       window: { demoCreator: { referenceBrowser: {
-        close: async () => pending,
-        disconnectSite: async () => pending
+        close: async () => pending
       } } }
     };
     const action = runInNewContext(`${code}; ${name}`, context) as () => Promise<void>;
@@ -87,6 +86,58 @@ test("close and disconnect retain cleanup across stopped and project replacement
     assert.equal(cleanup.has("old"), false, name);
     assert.equal(context.m1dReferenceBrowserState.browserId, "new", name);
   }
+});
+
+test("stopped browser events retain cleanup and ignore a replaced browser", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const statement = file.statements.find((item) =>
+    ts.isExpressionStatement(item) && ts.isCallExpression(item.expression) &&
+    ts.isPropertyAccessExpression(item.expression.expression) &&
+    item.expression.expression.name.text === "onStateChangedV3");
+  assert.ok(statement && ts.isExpressionStatement(statement));
+  assert.ok(ts.isCallExpression(statement.expression));
+  const listener = statement.expression.arguments[0];
+  assert.ok(listener && ts.isArrowFunction(listener));
+  const code = ts.transpileModule(`const receiveState = ${listener.getText()};`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  const cleanup = new ReferenceBrowserCleanup();
+  const old = {
+    kind: "ready", browserId: "old", ownerGeneration: 1,
+    navigationGeneration: 1, pageRevision: 1, controlEpoch: 1, overlayEpoch: 1,
+    visible: true, overlayHidden: false, navigationStatus: "loaded",
+    connection: { connectionRevision: 1 }, popupStatus: "none"
+  };
+  let cleanupUpdates = 0;
+  let renders = 0;
+  const context = {
+    m1dReferenceBrowserState: old,
+    m1dBrowserCleanup: cleanup,
+    m1dBrowserNotice: "",
+    m1dAddressValue: "",
+    packScreen: false,
+    clearM1dPageData: () => {},
+    updateM1dCleanupButton: () => { cleanupUpdates++; },
+    updateM1dReferenceBrowserPanel: () => {},
+    navigationNotice: () => null,
+    render: () => { renders++; }
+  };
+  const receiveState = runInNewContext(`${code}; receiveState`, context) as
+    (state: typeof old & { kind: "ready" | "stopped" }) => void;
+  const stopped = { ...old, kind: "stopped" as const, navigationGeneration: 2, visible: false };
+  receiveState(stopped);
+  assert.equal(cleanup.has("old"), true);
+  assert.equal(cleanupUpdates, 1);
+  assert.equal(context.m1dReferenceBrowserState, stopped);
+  assert.equal(renders, 1);
+
+  const replacement = { ...old, browserId: "new", ownerGeneration: 2 };
+  context.m1dReferenceBrowserState = replacement;
+  receiveState(stopped);
+  assert.equal(cleanup.has("old"), true);
+  assert.equal(context.m1dReferenceBrowserState, replacement);
+  assert.equal(renders, 1);
 });
 
 test("open retains cleanup when the owner changes before the open completes", async () => {
@@ -381,38 +432,41 @@ test("fixture failed-open cleanup remains retryable after reload", async () => {
   }
 });
 
-test("late connect replies cannot revive a stopped or replaced browser", async () => {
+test("late navigation replies cannot revive a stopped or replaced browser", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const names = ["connectM1dSite", "completeM1dSiteConnect"];
-  const declarations = file.statements.filter((item) =>
-    ts.isFunctionDeclaration(item) && item.name && names.includes(item.name.text));
-  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "navigateM1dReferenceBrowser");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
-  for (const name of names) {
+  const initial = {
+    kind: "ready", browserId: "old", ownerGeneration: 1,
+    navigationGeneration: 1, pageRevision: 1, navigationStatus: "loaded"
+  };
+  for (const replacement of [
+    { ...initial, kind: "stopped" },
+    { ...initial, browserId: "new", ownerGeneration: 2 }
+  ]) {
     let resolve!: (value: object) => void;
     const pending = new Promise<object>((done) => { resolve = done; });
-    const connection = { connectionId: "connection", connectionRevision: 1 };
     const context = {
-      m1dReferenceBrowserState: {
-        kind: "ready", browserId: "old", ownerGeneration: 1, connection
-      },
-      m1dReferenceId: "reference", version: "v1", m1dBrowserNotice: "",
+      m1dReferenceBrowserState: initial,
+      m1dAddressValue: "",
+      m1dBrowserNotice: "",
       runM1dBrowserOperation: async (action: () => Promise<void>) => action(),
-      render: () => {},
+      updateM1dReferenceBrowserPanel: () => {},
       window: { demoCreator: { referenceBrowser: {
-        connectSite: async () => pending,
-        completeSiteConnect: async () => pending
+        navigateReference: async () => pending
       } } }
     };
-    const action = runInNewContext(`${code}; ${name}`, context) as () => Promise<void>;
-    const operation = action();
-    context.m1dReferenceBrowserState = {
-      kind: "stopped", browserId: "old", ownerGeneration: 1, connection
-    };
-    resolve({ ...connection, connectionRevision: 2 });
+    const navigate = runInNewContext(`${code}; navigateM1dReferenceBrowser`, context) as
+      (url: string) => Promise<void>;
+    const operation = navigate("https://example.test");
+    context.m1dReferenceBrowserState = replacement;
+    resolve({ ...initial, navigationGeneration: 2, pageRevision: 2 });
     await operation;
-    assert.equal(context.m1dReferenceBrowserState.kind, "stopped", name);
+    assert.equal(context.m1dReferenceBrowserState, replacement);
   }
 });

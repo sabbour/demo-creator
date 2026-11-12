@@ -36,6 +36,12 @@ export function createReferenceBrowserApi(
       ipcRenderer.invoke(referenceBrowserChannels.projectOwner) as Promise<ProjectReferenceOwnerSnapshotV3>,
     navigateReference: (browserId: string, url: string) =>
       ipcRenderer.invoke(referenceBrowserChannels.navigateReference, browserId, url) as Promise<ReferenceBrowserStateV3>,
+    goBack: (browserId: string) =>
+      ipcRenderer.invoke(referenceBrowserChannels.goBack, browserId) as Promise<ReferenceBrowserStateV3>,
+    goForward: (browserId: string) =>
+      ipcRenderer.invoke(referenceBrowserChannels.goForward, browserId) as Promise<ReferenceBrowserStateV3>,
+    reloadReference: (browserId: string) =>
+      ipcRenderer.invoke(referenceBrowserChannels.reloadReference, browserId) as Promise<ReferenceBrowserStateV3>,
     closePopup: (browserId: string, generation: string) =>
       ipcRenderer.invoke(referenceBrowserChannels.closePopup, browserId, generation) as Promise<void>,
     connectSite: (input: ReferenceSiteActionV3) =>

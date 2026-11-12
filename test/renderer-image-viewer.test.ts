@@ -820,7 +820,7 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
   let attempts = 0;
   let closes = 0;
   const context: TestContext = {
-    project: { references: [] },
+    project: { references: [makeReference("page")] },
     activeProjectFilePath: "C:\\project\\demo.yaml",
     version: projectVersion,
     resourcePolicy: {},
@@ -833,15 +833,26 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
     selectedResourceContent: new Set<string>(),
     m1dReferenceBrowserState: {
       kind: "ready", browserId: "browser-1", visible: true, overlayHidden: false,
-      controlState: "app", collectorCapabilities: { viewportRevision: "unsupported" }
+      controlState: "app", ownerGeneration: 1, navigationGeneration: 1, pageRevision: 1, controlEpoch: 1,
+      navigationStatus: "loaded",
+      collectorCapabilities: { viewportRevision: "supported", textVisibility: "supported" }
     },
-    m1dBrowserOperationPending: false,
     m1dBrowserNotice: "",
     m1dAddressValue: "",
-    m1dPageRepresentation: "text",
+    m1dPageRepresentation: "text-and-viewport",
     m1dPageEvidence: null,
     m1dPageReview: null,
     m1dFrozenPageRequest: null,
+    m1dReferenceId: "page",
+    m1dPageReviewDirty: false,
+    m1dPageAcquisitionPending: false,
+    m1dPageAcquisitionRequest: null,
+    m1dCancelledPageRequestId: null,
+    chatMessageInput: { value: "Review this page." },
+    selectedModelId: "model",
+    selectedReasoningEffort: "",
+    m1dBrowserAgentState: { browserId: null, sharing: false, error: null },
+    m1dBrowserOperationPending: false,
     packScreen: false,
     structuredClone,
     Error,
@@ -867,15 +878,20 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
     flushChatMetadataBeforeProjectSwitch: async () => {},
     setNotice: () => {},
     closeM1dReferenceBrowser: () => { closes++; },
-    window: { demoCreator: { acquireResources: async () => {
-      attempts++;
-      if (attempts === 1) throw new Error("Capture failed");
-      return { references: [makeReference("retry")], failures: [], notice: "" };
+    getChatSelection: () => ({ error: null, editionIds: ["edition-1"], referenceContexts: [] }),
+    getReferenceRepresentation: () => ({ type: "text", content: "Saved reference." }),
+    renderChatPanel: () => {},
+    window: { demoCreator: { referenceBrowser: {
+      prepareReviewedPageRequest: async () => {
+        attempts++;
+        throw new Error("Capture failed");
+      }
     } } }
   };
+  loadFunction(source, "appendBrowserAgentControls", context);
   const createPanel = loadFunction(source, "createM1dReferenceBrowserPanel", context);
   context.render = () => { panel = createPanel() as MockNode; };
-  context.acquireResources = loadFunction(source, "acquireResources", context);
+  context.readM1dPage = loadFunction(source, "readM1dPage", context);
   context.runM1dBrowserOperation = loadFunction(source, "runM1dBrowserOperation", context);
   (context.render as () => void)();
   const control = (label: string) => {
@@ -888,12 +904,12 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
     assert.equal(findNode(panel, item => item.tagName === "button" && item.textContent === label), undefined);
   }
   assert.equal(findNode(panel, item => item.tagName === "select"), undefined);
-  control("Capture screenshot").click();
+  control("Visible text and viewport").click();
   await waitFor(() => attempts === 1 && context.m1dBrowserOperationPending === false, "Capture did not fail.");
   assert.equal(context.m1dBrowserNotice, "Capture failed");
-  assert.equal(control("Capture screenshot").disabled, false);
+  assert.equal(control("Visible text and viewport").disabled, false);
   assert.equal(control("Close browser").disabled, false);
-  control("Capture screenshot").click();
+  control("Visible text and viewport").click();
   await waitFor(() => attempts === 2 && context.m1dBrowserOperationPending === false, "Retry did not finish.");
   assert.equal(control("Close browser").disabled, false);
   control("Close browser").click();

@@ -320,10 +320,10 @@ test("preload exposes only typed operations through its factory", async () => {
   assert.deepEqual(Object.keys(api).sort(), [
     "beginPageReview", "canShowOverlay", "cancel", "cancelPageRead", "captureLocal", "close", "closePopup",
     "completeSiteConnect", "connectSite", "disconnectSite",
-    "focus", "giveControlBack", "hideForOverlay", "layout", "navigateReference",
+    "focus", "giveControlBack", "goBack", "goForward", "hideForOverlay", "layout", "navigateReference",
     "onPageEvidenceStateChanged", "onStateChanged", "onStateChangedV3", "onTabOut",
     "open", "openProjectReference", "pendingCleanup", "prepareReviewedPageRequest", "projectOwner",
-    "readPageLocal", "releaseOverlay", "retryCleanup", "sendWithReviewedPage", "state", "stateV3",
+    "readPageLocal", "releaseOverlay", "reloadReference", "retryCleanup", "sendWithReviewedPage", "state", "stateV3",
     "takeOver", "updatePageReview"
   ]);
   await api.open("synthetic-reference");

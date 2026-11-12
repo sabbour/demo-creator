@@ -8,6 +8,7 @@ import { navigationNotice } from "./reference-browser-navigation.js";
 import { videoToolsSettings } from "./video-tools-settings.js";
 import { permissionsSettings } from "./permissions-settings.js";
 import type { SandboxStatus } from "../shared/sandbox-status.js";
+import type { BrowserAgentState } from "../shared/browser-agent.js";
 import { BrowserVoiceCaptureProvider } from "./voice-capture.js";
 import {
   LocalVoiceController,
@@ -68,7 +69,6 @@ import type {
   ReferenceBrowserStateV3,
   ReferencePageEvidenceV3,
   PageReviewPreviewV3,
-  ReferenceSiteConnectionV3,
   FrozenPageRequestV3
 } from "../shared/reference-browser.js";
 import type { ImageAnnotationBinding, ResourcePreview } from "../shared/reference-preview.js";
@@ -133,6 +133,7 @@ import {
 type View =
   | { kind: "project" }
   | { kind: "references" }
+  | { kind: "browser" }
   | { kind: "edition"; id: string };
 
 const root = document.querySelector<HTMLElement>("#app");
@@ -195,7 +196,7 @@ root.innerHTML = `
         </div>
         <div class="workspace-body">
           <section id="canvas-host" class="canvas-host" aria-label="Project canvases">
-            <div id="canvas-tabs" class="canvas-tabs" role="tablist" aria-label="Edition views"></div>
+            <div id="canvas-tabs" class="canvas-tabs" role="tablist" aria-label="Workspace tabs"></div>
             <header id="canvas-header" class="canvas-header">
               <h2 id="canvas-title">Project details</h2>
               <div class="canvas-header-actions">
@@ -262,6 +263,7 @@ root.innerHTML = `
                 <p id="chat-scope-disclosure" class="chat-scope-disclosure" role="status" aria-live="polite" hidden></p>
                 <div id="chat-mention-tokens" class="chat-mention-tokens" role="list" aria-label="Selected mentions"></div>
                 <div id="chat-image-tiles" class="chat-image-tiles" role="list" aria-label="Selected image References"></div>
+                <div id="chat-page-snapshot"></div>
                 <label class="field" for="chat-message">
                   <span class="visually-hidden">Message</span>
                   <textarea id="chat-message" name="message" rows="2" maxlength="12000" placeholder="Write a message…" required></textarea>
@@ -666,6 +668,9 @@ let activeProjectLayoutVersion: 1 | 2 | undefined;
 let savedFingerprint = "";
 let version = "";
 let m1dReferenceBrowserState: ReferenceBrowserStateV3 | null = null;
+let m1dBrowserAgentState: BrowserAgentState = {
+  browserId: null, sharing: false, error: null
+};
 const m1dBrowserCleanup = new ReferenceBrowserCleanup();
 const m1dOpeningClosePending = new Set<string>();
 let m1dBrowserCleanupRestoring = true;
@@ -676,14 +681,18 @@ let m1dAddressValue = "";
 let m1dPageEvidence: ReferencePageEvidenceV3 | null = null;
 let m1dPageReview: PageReviewPreviewV3 | null = null;
 let m1dFrozenPageRequest: FrozenPageRequestV3 | null = null;
+let m1dPageAcquisitionRequest: FrozenPageRequestV3 | null = null;
+let m1dCancelledPageRequestId: string | null = null;
 let m1dReviewImageUrl: { payloadSha256: string; url: string } | null = null;
 let m1dPageRepresentation: "text" | "viewport" | "text-and-viewport" = "text-and-viewport";
 let m1dReviewTextSelected = true;
 let m1dReviewImageSelected = true;
+let m1dPageReviewDirty = false;
 let m1dTextRangesValue = "";
 let m1dReviewImageRedactionValue = "";
 let m1dBrowserNotice = "";
 let m1dBrowserOperationPending = false;
+let m1dPageAcquisitionPending = false;
 let m1dLayoutSequence = 0;
 let packScreen = false;
 let packCreatorHost: HTMLElement | null = null;
@@ -773,6 +782,16 @@ for (const dialog of [
   migrationCompleteDialog, previewDialog
 ]) m1dDialogs.guard(dialog);
 
+function receiveBrowserAgentState(state: BrowserAgentState): void {
+  m1dBrowserAgentState = state;
+  if (view.kind === "browser" || (packScreen && packView === "browser")) render();
+}
+
+window.demoCreator.browserAgent.onStateChanged(receiveBrowserAgentState);
+void window.demoCreator.browserAgent.state().then(receiveBrowserAgentState).catch((error: unknown) => {
+  console.error("Could not read browser agent state:", error);
+});
+
 window.demoCreator.referenceBrowser.onStateChangedV3((state) => {
   const previous = m1dReferenceBrowserState;
   if (!previous || state.browserId !== previous.browserId ||
@@ -786,13 +805,16 @@ window.demoCreator.referenceBrowser.onStateChangedV3((state) => {
   const pageChanged = state.navigationGeneration !== previous.navigationGeneration ||
     state.pageRevision !== previous.pageRevision ||
     state.connection?.connectionRevision !== previous.connection?.connectionRevision;
+  const authorityChanged = state.connection?.connectionRevision !== previous.connection?.connectionRevision;
   const popupChanged = state.popupStatus !== previous.popupStatus ||
     state.popupGeneration !== previous.popupGeneration;
   const visibilityChanged = state.kind === "ready" && previous.kind === "ready" &&
     (state.visible !== previous.visible || state.overlayHidden !== previous.overlayHidden);
   m1dReferenceBrowserState = state;
-  if (state.kind === "stopped" || pageChanged ||
-      (popupChanged && state.popupStatus && state.popupStatus !== "none")) {
+  if (state.kind === "ready" && state.navigationStatus === "loaded" && state.address) {
+    m1dAddressValue = state.address;
+  }
+  if (state.kind === "stopped" || authorityChanged) {
     clearM1dPageData();
   }
   if (state.kind === "stopped") {
@@ -808,7 +830,8 @@ window.demoCreator.referenceBrowser.onStateChangedV3((state) => {
   } else if (state.popupNotice === "failed") {
     m1dBrowserNotice = "The sign-in window could not open or load. Try again.";
   }
-  if (state.kind === "stopped" || pageChanged || popupChanged || (!packScreen && visibilityChanged)) render();
+  if (state.kind === "stopped" || pageChanged || authorityChanged || popupChanged ||
+      (!packScreen && visibilityChanged)) render();
   else updateM1dReferenceBrowserPanel();
 });
 window.demoCreator.referenceBrowser.onPageEvidenceStateChanged((event) => {
@@ -2101,8 +2124,19 @@ function renderCanvasHost(): void {
       canvasTabs.append(tab);
     }
   }
-  canvasTabs.hidden = !ownsActiveCanvas;
-  const title = packScreen ? "Pack workspace" : !project ? "Welcome" : selectedEdition
+  if (view.kind === "browser") {
+    const tab = button("Browser", openBrowserTab, { className: "canvas-tab active" });
+    tab.id = "canvas-tab-browser";
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", "true");
+    tab.setAttribute("tabindex", "0");
+    tab.setAttribute("aria-controls", "content");
+    tab.setAttribute("aria-current", "page");
+    canvasTabs.append(tab);
+  }
+  canvasTabs.hidden = !ownsActiveCanvas && view.kind !== "browser";
+  const title = packScreen ? "Pack workspace" : !project ? "Welcome"
+    : view.kind === "browser" ? "Browser" : selectedEdition
     ? getMentionDisplayLabel("edition", selectedEdition.id) ?? selectedEdition.name
     : active ? canvasLabel(active) : "No editor open";
   canvasTitle.textContent = active && sdkCanvasAvailability.get(active.instanceId)?.status === "unavailable"
@@ -2112,7 +2146,8 @@ function renderCanvasHost(): void {
   mustGet<HTMLButtonElement>("#close-canvas").disabled = (chatState?.canvases.length ?? 0) === 0;
   mustGet<HTMLElement>("#canvas-host").setAttribute(
     "aria-label",
-    selectedEdition ? `${canvasTitle.textContent} canvases` : `${canvasTitle.textContent} view`
+    view.kind === "browser" ? "Browser view"
+      : selectedEdition ? `${canvasTitle.textContent} canvases` : `${canvasTitle.textContent} view`
   );
 }
 
@@ -2168,6 +2203,23 @@ function openCanvas(
   rememberOpener = true,
   instanceIdOverride?: string
 ): void {
+  if (packScreen) {
+    void runPackOperation(async () => {
+      await closePackWorkspace();
+      openCanvas(
+        type,
+        editionId,
+        selectedCueId,
+        selectedActionId,
+        returnFocusId,
+        allowWhileBusy,
+        persist,
+        rememberOpener,
+        instanceIdOverride
+      );
+    });
+    return;
+  }
   if (!project || !chatState || (isWorkspaceBusy() && !allowWhileBusy)) {
     return;
   }
@@ -2228,6 +2280,17 @@ function openCanvas(
     document.getElementById(canvasReturnFocusId)?.focus();
     canvasReturnFocusId = "";
   }
+}
+
+function openBrowserTab(): void {
+  if (!project || !chatState || packScreen || isWorkspaceBusy()) return;
+  if (!chatState.activeCanvasInstanceId) {
+    openCanvas("references", undefined, undefined, undefined, "nav-browser", false, false);
+  }
+  if (!chatState.activeCanvasInstanceId) return;
+  view = { kind: "browser" };
+  render();
+  void persistChatState();
 }
 
 function closeActiveCanvas(): void {
@@ -2471,6 +2534,7 @@ function renderVoiceControllerUi(): void {
 function renderChatPanel(): void {
   const isWelcome = !project;
   chatPanel.classList.toggle("chat-panel-welcome", isWelcome);
+  renderM1dPageSnapshotChip();
   const messageLabel = chatMessageInput.closest("label")?.querySelector("span");
   if (messageLabel) messageLabel.textContent = isWelcome
     ? "Message to help set up a project"
@@ -2637,6 +2701,7 @@ function renderChatPanel(): void {
     selectedModelId &&
     chatMessageInput.value.trim() &&
     !chatBusy &&
+    !m1dBrowserOperationPending &&
     !localVoiceController?.sendBlocked &&
     !imageMarkupOpen &&
     !projectConflict
@@ -2648,7 +2713,7 @@ function renderChatPanel(): void {
     ariaLabel: chatRequestActive ? "Stop response" : "Send message",
     tooltip: chatRequestActive ? "Stop response" : getSendDisabledReason(canSend)
   });
-  chatMessageInput.disabled = chatRequestActive;
+  chatMessageInput.disabled = chatRequestActive || m1dPageAcquisitionPending;
   chatModeSelect.disabled = chatBusy;
   if (metadataNeedsRetry) {
     retryChatStateButton.classList.remove("hidden");
@@ -2666,6 +2731,9 @@ function renderChatPanel(): void {
 function getSendDisabledReason(canSend: boolean): string {
   if (canSend) {
     return "Send message";
+  }
+  if (m1dBrowserOperationPending) {
+    return "Wait for the browser operation to finish";
   }
   if (localVoiceController?.sendBlocked) {
     return "Stop local voice input before sending";
@@ -7270,6 +7338,7 @@ function renderSidebar(): void {
   const navIconNames = {
     project: "document",
     references: "link",
+    browser: "link",
     edition: "edit"
   } as const;
   const navButton = (
@@ -7279,13 +7348,19 @@ function renderSidebar(): void {
   ): HTMLButtonElement => {
     const active = view.kind === target.kind &&
       (target.kind !== "edition" || (view.kind === "edition" && view.id === target.id));
-    const element = button(label, () => openCanvas(
-      target.kind === "edition" ? "edition" : target.kind,
-      target.kind === "edition" ? target.id : undefined,
-      undefined,
-      undefined,
-      target.kind === "edition" ? `nav-edition-${target.id}` : `nav-${target.kind}`
-    ), {
+    const element = button(label, () => {
+      if (target.kind === "browser") {
+        openBrowserTab();
+        return;
+      }
+      openCanvas(
+        target.kind === "edition" ? "edition" : target.kind,
+        target.kind === "edition" ? target.id : undefined,
+        undefined,
+        undefined,
+        target.kind === "edition" ? `nav-edition-${target.id}` : `nav-${target.kind}`
+      );
+    }, {
       className: `nav-item${active ? " active" : ""}`,
       ariaLabel: label
     });
@@ -7356,6 +7431,10 @@ function renderSidebar(): void {
   const details = navButton("Project details", { kind: "project" }, "project");
   explainTreeLabel(details, "Project details", "Set the project name and description. Copilot uses the description to draft a story.");
   projectChildren.append(details);
+  const browser = navButton("Browser", { kind: "browser" }, "browser");
+  explainTreeLabel(browser, "Browser", "Browse a saved web page. Add a local snapshot to Chat when you want to send it.");
+  browser.id = "nav-browser";
+  projectChildren.append(browser);
   const referenceRow = document.createElement("div");
   referenceRow.className = "project-nav-row project-reference-group";
   const referenceList = document.createElement("div");
@@ -7550,7 +7629,8 @@ async function openPackReference(referenceId: string): Promise<void> {
     if (!packOwner || !packSnapshot || packOwner.workspaceId !== packSnapshot.workspaceId) {
       throw new Error("The Pack workspace owner changed.");
     }
-    const state = await window.demoCreator.packWorkspace.openReference(referenceId, packOwner);
+    const openingOwner = packOwner;
+    const state = await window.demoCreator.packWorkspace.openReference(referenceId, openingOwner);
     openedId = state.browserId;
     m1dBrowserCleanup.remember(state.browserId);
     updateM1dCleanupButton();
@@ -7560,7 +7640,13 @@ async function openPackReference(referenceId: string): Promise<void> {
     m1dReferenceBrowserState = state;
     const current = await window.demoCreator.referenceBrowser.stateV3(state.browserId);
     if (current.kind !== "ready" || current.ownerGeneration !== state.ownerGeneration ||
-        !packScreen || !packSnapshot || m1dReferenceBrowserState?.browserId !== state.browserId) {
+        current.ownerGeneration !== openingOwner.ownerGeneration ||
+        !packScreen || !packSnapshot || packSnapshot.workspaceId !== openingOwner.workspaceId ||
+        packSnapshot.revision !== openingOwner.revision ||
+        !packOwner || packOwner.workspaceId !== openingOwner.workspaceId ||
+        packOwner.revision !== openingOwner.revision ||
+        packOwner.ownerGeneration !== openingOwner.ownerGeneration ||
+        m1dReferenceBrowserState?.browserId !== state.browserId) {
       throw new Error("The Pack workspace changed while the browser was opening.");
     }
     m1dReferenceBrowserState = current;
@@ -7630,14 +7716,39 @@ function renderPackBrowser(): HTMLElement {
   panel.append(status);
   const toolbar = document.createElement("div");
   toolbar.className = "reference-browser-toolbar";
+  const history = document.createElement("div");
+  history.className = "reference-browser-history";
+  const historyDisabled = state.kind !== "ready" ||
+    state.navigationStatus === "loading" || m1dBrowserOperationPending;
+  for (const [label, action, unavailable] of [
+    ["Back", "back", !state.canGoBack],
+    ["Forward", "forward", !state.canGoForward],
+    ["Reload", "reload", state.navigationStatus !== "loaded"]
+  ] as const) {
+    const control = button(label, () => { void navigateM1dBrowserHistory(action); }, {
+      disabled: historyDisabled || unavailable,
+      title: label === "Back" ? "Back to the previous page."
+        : label === "Forward" ? "Forward to the next page." : "Reload this page."
+    });
+    control.id = `pack-browser-${label.toLowerCase()}`;
+    history.append(control);
+  }
+  toolbar.append(history);
+  const addressForm = document.createElement("form");
+  addressForm.className = "reference-browser-address";
   const address = inputField(m1dAddressValue, (value) => { m1dAddressValue = value; }, {
     placeholder: "https://example.com"
   });
   address.setAttribute("aria-label", "Website address");
-  const go = button("Go", () => navigateM1dReferenceBrowser(address.value), {
+  const go = button("Go", () => { void navigateM1dReferenceBrowser(address.value); }, {
     disabled: state.kind !== "ready" || m1dBrowserOperationPending
   });
   go.id = "pack-browser-go";
+  addressForm.append(address, go);
+  addressForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void navigateM1dReferenceBrowser(address.value);
+  });
   const takeOver = button("Take over", () => handoffM1dBrowser(true), {
     disabled: state.kind !== "ready" || state.controlState !== "app" ||
       !state.visible || state.overlayHidden || m1dBrowserOperationPending
@@ -7648,7 +7759,9 @@ function renderPackBrowser(): HTMLElement {
       !state.visible || state.overlayHidden || m1dBrowserOperationPending
   });
   giveBack.id = "pack-browser-give-back";
-  toolbar.append(address, go, takeOver, giveBack);
+  toolbar.append(addressForm);
+  if (state.controlState === "app") toolbar.append(takeOver);
+  if (state.controlState === "manual") toolbar.append(giveBack);
   if (state.popupStatus && state.popupStatus !== "none") {
     const closePopup = button("Close sign-in window", () => closeM1dPopup(state.browserId, state.popupGeneration), {
       disabled: m1dBrowserOperationPending || !state.popupGeneration
@@ -7660,6 +7773,7 @@ function renderPackBrowser(): HTMLElement {
   close.id = "pack-browser-close";
   toolbar.append(close);
   panel.append(toolbar);
+  appendBrowserAgentControls(panel, toolbar, state);
   const viewport = document.createElement("div");
   viewport.id = "m1d-reference-browser-viewport";
   viewport.className = "reference-browser-viewport";
@@ -7726,6 +7840,7 @@ function renderPackReferencePanel(page: HTMLElement): void {
 }
 
 function renderContent(): void {
+  content.classList.remove("browser-focused");
   if (packScreen) {
     if (!packCreatorHost) {
       packCreatorHost = document.createElement("div");
@@ -7787,7 +7902,7 @@ function renderContent(): void {
     return;
   }
   content.replaceChildren();
-  if (chatState && !chatState.activeCanvasInstanceId) {
+  if (chatState && !chatState.activeCanvasInstanceId && view.kind !== "browser") {
     const empty = emptyState("document", "Choose what to work on",
       "Open an edition, project details, or references from Projects. Your chat stays here.");
     empty.append(button("Open project details", () => openCanvas("project"), {
@@ -7820,6 +7935,8 @@ function renderContent(): void {
     renderProject();
   } else if (view.kind === "references") {
     renderReferences();
+  } else if (view.kind === "browser") {
+    renderBrowser();
   } else {
     const edition = findEdition(view.id);
     if ((editionCanvasPanes.get(edition.id) ?? "editor") === "changes") {
@@ -7940,7 +8057,7 @@ function renderReferences(): void {
     void window.demoCreator.getProjectSettings(filePath).then((state) => {
       if (activeProjectFilePath !== filePath) return;
       resourcePolicy = state;
-      if (view.kind === "references") render();
+      if (view.kind === "references" || view.kind === "browser") render();
     }).catch((error: unknown) => {
       resourceNotice = error instanceof Error ? error.message : String(error);
       if (view.kind === "references") render();
@@ -8048,6 +8165,58 @@ function renderReferences(): void {
   content.append(page);
 }
 
+function renderBrowser(): void {
+  if (!project) return;
+  content.classList.add("browser-focused");
+  const page = document.createElement("div");
+  page.className = "page reference-browser-page";
+  page.append(
+    textElement("h1", "Browser"),
+    textElement(
+      "p",
+      "Browse a saved web page. Page content stays local until you add a snapshot to Chat.",
+      "page-description"
+    )
+  );
+  if (m1dReferenceBrowserState) {
+    page.append(createM1dReferenceBrowserPanel());
+  } else {
+    const status = textElement("p", m1dBrowserNotice, "reference-browser-status");
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+    page.append(status);
+    const links = project.references.filter((reference) =>
+      reference.kind === "webPage" || reference.kind === "figma"
+    );
+    if (links.length) {
+      const list = document.createElement("div");
+      list.className = "reference-list";
+      for (const reference of links) {
+        const row = document.createElement("article");
+        row.className = "reference-row";
+        const title = reference.title?.trim() || reference.uri;
+        row.append(textElement("p", title, "reference-title"));
+        const open = button("Open in Browser", () => {
+          void openM1dReferenceBrowser(reference.id);
+        }, { disabled: isWorkspaceBusy() || projectConflict });
+        open.title = "Open this saved page in the app-owned browser.";
+        open.setAttribute("aria-label", `Open ${title} in Browser`);
+        row.append(open);
+        list.append(row);
+      }
+      page.append(list);
+    } else {
+      const empty = emptyState("link", "Add a web page to References",
+        "Open a saved web page here. You can then browse and add a local snapshot to Chat.");
+      empty.append(button("Open References", () => openCanvas("references"), {
+        className: "button button-quiet"
+      }));
+      page.append(empty);
+    }
+  }
+  content.append(page);
+}
+
 async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
   if (m1dBrowserOperationPending || m1dBrowserCleanup.size || m1dBrowserCleanupRestoring ||
       m1dBrowserCleanupRestoreError || m1dReferenceBrowserState ||
@@ -8117,10 +8286,10 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     m1dBrowserCleanup.activate(state.browserId);
     updateM1dCleanupButton();
     m1dReferenceId = referenceId;
-    m1dAddressValue = "";
+    m1dAddressValue = m1dReferenceBrowserState.address ?? "";
     clearM1dPageData();
-    m1dBrowserNotice = navigationNotice(m1dReferenceBrowserState) ??
-      "Browser opened. You can navigate to any website.";
+    m1dBrowserNotice = navigationNotice(m1dReferenceBrowserState) ?? "Browser opened.";
+    view = { kind: "browser" };
     render();
     requestAnimationFrame(() => { void layoutM1dReferenceBrowser(); });
   } catch (error) {
@@ -8133,7 +8302,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
         version === projectVersion) {
       m1dBrowserNotice = error instanceof Error ? error.message : String(error);
       resourceNotice = m1dBrowserNotice;
-      if (view.kind === "references") render();
+      if (view.kind === "references" || view.kind === "browser") render();
     }
   } finally {
     m1dBrowserOperationPending = false;
@@ -8141,7 +8310,7 @@ async function openM1dReferenceBrowser(referenceId: string): Promise<void> {
     m1dBrowserOpening = null;
     updateM1dCleanupButton();
     if (packScreen) updateM1dReferenceBrowserPanel();
-    else if (view.kind === "references") render();
+    else if (view.kind === "references" || view.kind === "browser") render();
   }
 }
 
@@ -8151,18 +8320,34 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   const panel = document.createElement("section");
   panel.className = "reference-browser-panel";
   panel.setAttribute("aria-label", "App-owned reference browser");
-  panel.append(textElement("h2", "App browser"));
   const status = textElement("p", "", "reference-browser-status");
   status.id = "m1d-reference-browser-status";
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
-  panel.append(status);
-
   const toolbar = document.createElement("div");
   toolbar.className = "reference-browser-toolbar";
+  const history = document.createElement("div");
+  history.className = "reference-browser-history";
+  const navigationDisabled = state.kind !== "ready" ||
+    state.navigationStatus === "loading" || m1dBrowserOperationPending;
+  history.append(
+    button("Back", () => { void navigateM1dBrowserHistory("back"); }, {
+      disabled: navigationDisabled || !state.canGoBack,
+      title: "Back to the previous page."
+    }),
+    button("Forward", () => { void navigateM1dBrowserHistory("forward"); }, {
+      disabled: navigationDisabled || !state.canGoForward,
+      title: "Forward to the next page."
+    }),
+    button("Reload", () => { void navigateM1dBrowserHistory("reload"); }, {
+      disabled: navigationDisabled || state.navigationStatus !== "loaded",
+      title: "Reload this page."
+    })
+  );
+  toolbar.append(history);
   const addressForm = document.createElement("form");
   addressForm.className = "reference-browser-address";
-  const address = inputField(m1dAddressValue, (value) => { m1dAddressValue = value; }, {
+  const address = inputField(m1dAddressValue || state.address || "", (value) => { m1dAddressValue = value; }, {
     placeholder: "https://example.com"
   });
   address.setAttribute("aria-label", "Website address");
@@ -8175,47 +8360,31 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   });
   toolbar.append(addressForm);
 
-  toolbar.append(button("Take over", () => { void handoffM1dBrowser(true); }, {
-    disabled: state.kind !== "ready" || state.controlState !== "app" ||
-      !state.visible || state.overlayHidden || m1dBrowserOperationPending
-  }));
-  toolbar.append(button("Give control back", () => { void handoffM1dBrowser(false); }, {
-    disabled: state.kind !== "ready" || state.controlState !== "manual" ||
-      !state.visible || state.overlayHidden || m1dBrowserOperationPending
-  }));
-
-  if (state.connection?.state === "connecting") {
-    toolbar.append(button("I finished signing in", () => {
-      void completeM1dSiteConnect();
-    }, { disabled: m1dBrowserOperationPending }));
-  } else if (state.connection?.state === "connected") {
-    toolbar.append(button("Disconnect", () => {
-      void disconnectM1dSite();
-    }, { disabled: m1dBrowserOperationPending }));
-  } else {
-    toolbar.append(button("Connect", () => { void connectM1dSite(); }, {
-      disabled: state.kind !== "ready" || m1dBrowserOperationPending
+  if (state.controlState === "app" || state.controlState === "manual") {
+    const takingControl = state.controlState === "app";
+    toolbar.append(button(takingControl ? "Take control" : "Return control", () => {
+      void handoffM1dBrowser(takingControl);
+    }, {
+      disabled: state.kind !== "ready" || !state.visible || state.overlayHidden ||
+        m1dBrowserOperationPending
     }));
   }
-  toolbar.append(button("Capture screenshot", () => {
-    void runM1dBrowserOperation(() => acquireResources({ browserId: state.browserId }, "browser"));
-  }, {
-    disabled: state.kind !== "ready" || !state.visible || state.overlayHidden ||
-      m1dBrowserOperationPending || isWorkspaceBusy()
-  }));
+
+  panel.append(toolbar, status);
+  appendBrowserAgentControls(panel, toolbar, state);
   toolbar.append(button("Close browser", () => { void closeM1dReferenceBrowser(); }, {
     disabled: m1dBrowserOperationPending
   }));
-  panel.append(toolbar);
 
   const popupBar = document.createElement("div");
   popupBar.className = "reference-browser-popup-bar";
-  popupBar.style.visibility = state.popupStatus && state.popupStatus !== "none" ? "visible" : "hidden";
-  popupBar.append(textElement("span", "Sign-in window"));
-  popupBar.append(button("Close sign-in window", () => {
-    void closeM1dPopup(state.browserId, state.popupGeneration);
-  }, { disabled: m1dBrowserOperationPending || !state.popupGeneration }));
-  panel.append(popupBar);
+  if (state.popupStatus && state.popupStatus !== "none") {
+    popupBar.append(textElement("span", "Sign-in window"));
+    popupBar.append(button("Close sign-in window", () => {
+      void closeM1dPopup(state.browserId, state.popupGeneration);
+    }, { disabled: m1dBrowserOperationPending || !state.popupGeneration }));
+    panel.append(popupBar);
+  }
 
   const viewport = document.createElement("div");
   viewport.id = "m1d-reference-browser-viewport";
@@ -8223,12 +8392,257 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   viewport.setAttribute("role", "region");
   viewport.setAttribute("aria-label", "Website viewport");
   viewport.style.minHeight = "480px";
-  viewport.style.border = "1px solid #8a8886";
   viewport.style.position = "relative";
   panel.append(viewport);
 
+  const addPageMenu = document.createElement("details");
+  addPageMenu.className = "reference-browser-add-page";
+  const addSummary = textElement("summary", "Add page to Chat");
+  addSummary.title = "Choose a page representation to add a local snapshot to Chat.";
+  addPageMenu.append(
+    addSummary,
+    textElement("p", "Choose what to capture. The snapshot stays local until you use Chat Send.")
+  );
+  const representations = document.createElement("div");
+  representations.className = "reference-browser-representations";
+  representations.setAttribute("role", "group");
+  representations.setAttribute("aria-label", "Page content to add to Chat");
+  const availableToAdd = state.kind === "ready" && state.visible && !state.overlayHidden &&
+    !m1dBrowserOperationPending && !isWorkspaceBusy();
+  for (const [value, label] of [
+    ["text-and-viewport", "Visible text and viewport"],
+    ["text", "Visible text"],
+    ["viewport", "Viewport image"]
+  ] as const) {
+    const textAvailable = state.collectorCapabilities.textVisibility === "supported";
+    const imageAvailable = state.collectorCapabilities.viewportRevision === "supported";
+    const representationAvailable = value === "text"
+      ? textAvailable
+      : value === "viewport"
+        ? imageAvailable
+        : textAvailable && imageAvailable;
+    const option = button(label, () => {
+      m1dPageRepresentation = value;
+      addPageMenu.open = false;
+      void readM1dPage();
+    }, { disabled: !availableToAdd || !representationAvailable || m1dPageReviewDirty });
+    option.setAttribute("aria-pressed", String(m1dPageRepresentation === value));
+    option.title = representationAvailable
+      ? `Add the page as ${label.toLowerCase()}.`
+      : "This host does not support this page representation.";
+    representations.append(option);
+  }
+  addPageMenu.append(representations);
+  panel.append(addPageMenu);
   updateM1dReferenceBrowserPanel();
   return panel;
+}
+
+function appendBrowserAgentControls(
+  panel: HTMLElement,
+  toolbar: HTMLElement,
+  browserState: ReferenceBrowserStateV3
+): void {
+  const sharedHere = m1dBrowserAgentState.sharing &&
+    m1dBrowserAgentState.browserId === browserState.browserId;
+  const sharedElsewhere = m1dBrowserAgentState.sharing && !sharedHere;
+  const buttonLabel = sharedHere
+    ? "Stop sharing"
+    : sharedElsewhere ? "Share this page instead" : "Share page with agent";
+  toolbar.append(button(buttonLabel, () => {
+    if (sharedHere) void stopSharingBrowserAgent(browserState.browserId);
+    else if (browserState.kind === "ready") void shareBrowserWithAgent(browserState.browserId);
+  }, {
+    disabled: m1dBrowserOperationPending || (!sharedHere &&
+      (browserState.kind !== "ready" || browserState.navigationStatus === "loading"))
+  }));
+  if (sharedHere) {
+    toolbar.append(button("Take control", () => {
+      void stopSharingBrowserAgent(browserState.browserId);
+    }, { disabled: m1dBrowserOperationPending }));
+  }
+  const notice = textElement(
+    "p",
+    m1dBrowserAgentState.error ??
+      (sharedHere
+        ? "The agent can read and act on this page during Chat. It acts without asking while sharing is on, including after HTTP or HTTPS redirects. Stop sharing, Take control, or close the browser to end access. Password fields and fields marked for credentials, sign-in codes, or payment details are blocked."
+        : "Sharing is off. Share this page before the agent can read or control it."),
+    "reference-browser-agent-status"
+  );
+  notice.setAttribute("role", "status");
+  notice.setAttribute("aria-live", "polite");
+  panel.append(notice);
+  panel.append(textElement("p",
+    "Local debugging stays available while this browser is open, even when sharing is off. Other local processes may connect.",
+    "reference-browser-agent-risk"));
+}
+
+async function shareBrowserWithAgent(browserId: string): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    m1dBrowserAgentState = await window.demoCreator.browserAgent.share(browserId, true);
+    m1dBrowserNotice = "The page is shared with the agent.";
+  });
+}
+
+async function stopSharingBrowserAgent(browserId: string): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    m1dBrowserAgentState = await window.demoCreator.browserAgent.share(browserId, false);
+    m1dBrowserNotice = "The agent stopped. You can control the browser.";
+  });
+}
+
+function createM1dPageSnapshotPanel(): HTMLElement {
+  const evidence = m1dPageEvidence!;
+  const review = m1dPageReview;
+  const payload = review?.payload ?? {
+    provenance: evidence.provenance,
+    representations: evidence.representations
+  };
+  const snapshot = makeSection("Selected snapshot");
+  snapshot.classList.add("reference-page-snapshot");
+  snapshot.append(textElement(
+    "p",
+    `Captured at ${evidence.capturedAt}. This fixed snapshot may not show the current page.`
+  ));
+  snapshot.append(textElement(
+    "p",
+    `Source: ${payload.provenance.source.origin}${payload.provenance.source.path}`
+  ));
+  snapshot.append(textElement(
+    "p",
+    `Capture interval: ${payload.provenance.captureStartedAt} to ${payload.provenance.capturedAt}`
+  ));
+  snapshot.append(textElement(
+    "p",
+    `Viewport: ${payload.provenance.viewport.widthCss} × ${payload.provenance.viewport.heightCss} CSS pixels at ${payload.provenance.viewport.dpr}×`
+  ));
+  if (payload.provenance.omissions.length) {
+    snapshot.append(textElement("p", `Not included: ${payload.provenance.omissions.join(", ")}`));
+  }
+  if (payload.provenance.contextLabel) {
+    snapshot.append(textElement("p", `Page title: ${payload.provenance.contextLabel}`));
+  }
+  snapshot.append(textElement("p", `Selected content SHA-256: ${review?.payloadSha256 ?? evidence.payloadSha256}`));
+  const pendingPreview = textElement(
+    "p",
+    "Your edits are not in the preview yet. Update the preview before Chat Send.",
+    "reference-page-pending"
+  );
+  pendingPreview.id = "m1d-page-review-pending";
+  pendingPreview.hidden = !m1dPageReviewDirty;
+  snapshot.append(pendingPreview);
+  if (payload.representations.text !== undefined) {
+    snapshot.append(textElement("h3", "Visible text"));
+    snapshot.append(textElement("pre", payload.representations.text, "reference-page-text-preview"));
+  }
+  const png = payload.representations.png;
+  if (png) {
+    snapshot.append(textElement("h3", `Viewport image · ${png.pixelWidth} × ${png.pixelHeight} pixels`));
+    if (review && (!m1dReviewImageUrl || m1dReviewImageUrl.payloadSha256 !== review.payloadSha256)) {
+      if (m1dReviewImageUrl) URL.revokeObjectURL(m1dReviewImageUrl.url);
+      const bytes = Uint8Array.from(png.data);
+      m1dReviewImageUrl = {
+        payloadSha256: review.payloadSha256,
+        url: URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: "image/png" }))
+      };
+    }
+    if (m1dReviewImageUrl) {
+      const image = document.createElement("img");
+      image.className = "reference-page-image-preview";
+      image.alt = `Captured page viewport, ${png.pixelWidth} by ${png.pixelHeight} pixels`;
+      image.src = m1dReviewImageUrl.url;
+      snapshot.append(image);
+    }
+  }
+
+  const edits = document.createElement("details");
+  edits.className = "reference-page-edits";
+  edits.append(textElement("summary", "Choose or redact content"));
+  const includeText = fluentCheckbox("Include visible text", m1dReviewTextSelected, "resource-content-choice");
+  const includeTextInput = includeText.querySelector<HTMLInputElement>("input")!;
+  includeTextInput.disabled = evidence.representations.text === undefined;
+  includeTextInput.addEventListener("change", () => {
+    m1dReviewTextSelected = includeTextInput.checked;
+    markM1dPageReviewDirty();
+  });
+  edits.append(includeText);
+  const includeImage = fluentCheckbox("Include viewport image", m1dReviewImageSelected, "resource-content-choice");
+  const includeImageInput = includeImage.querySelector<HTMLInputElement>("input")!;
+  includeImageInput.disabled = !evidence.representations.png;
+  includeImageInput.addEventListener("change", () => {
+    m1dReviewImageSelected = includeImageInput.checked;
+    markM1dPageReviewDirty();
+  });
+  edits.append(includeImage);
+  if (evidence.representations.text !== undefined) {
+    const textRanges = inputField(m1dTextRangesValue, (value) => {
+      m1dTextRangesValue = value;
+      markM1dPageReviewDirty();
+    }, { multiline: true, rows: 2, placeholder: "0-20; 42-58" });
+    edits.append(labelFor(
+      "Replace text ranges (0-based, end not included)",
+      textRanges,
+      "Use start-end values separated by semicolons. Replacements use [REDACTED]."
+    ));
+  }
+  if (evidence.representations.png) {
+    const imageRedactions = inputField(m1dReviewImageRedactionValue, (value) => {
+      m1dReviewImageRedactionValue = value;
+      markM1dPageReviewDirty();
+    }, { multiline: true, rows: 2, placeholder: "10,20,120,40" });
+    edits.append(labelFor(
+      "Redact image areas (x,y,width,height in pixels)",
+      imageRedactions,
+      "Use semicolon-separated rectangles. Redactions are solid and opaque."
+    ));
+  }
+  edits.append(button("Update preview", () => { void updateM1dPageReview(); }, {
+    disabled: m1dBrowserOperationPending
+  }));
+  snapshot.append(edits);
+  return snapshot;
+}
+
+function renderM1dPageSnapshotChip(): void {
+  const host = mustGet<HTMLElement>("#chat-page-snapshot");
+  host.replaceChildren();
+  const evidence = m1dPageEvidence;
+  host.hidden = !evidence;
+  if (!evidence) return;
+
+  const source = evidence.provenance.source;
+  const capturedAt = new Date(evidence.capturedAt);
+  const localTime = Number.isNaN(capturedAt.getTime())
+    ? evidence.capturedAt
+    : capturedAt.toLocaleString();
+  const chip = document.createElement("section");
+  chip.className = "chat-page-snapshot-chip";
+  chip.setAttribute("aria-label", "Page snapshot attached to this message");
+  const header = document.createElement("div");
+  header.className = "chat-page-snapshot-header";
+  const label = textElement(
+    "span",
+    `Page snapshot · ${localTime} · ${source.origin}`,
+    "chat-page-snapshot-label"
+  );
+  label.title = evidence.capturedAt;
+  const remove = button("Remove", () => { void removeM1dPageSnapshot(); }, {
+    disabled: m1dBrowserOperationPending
+  });
+  remove.setAttribute("aria-label", "Remove page snapshot from Chat");
+  remove.title = "Remove this snapshot without changing the message.";
+  header.append(label, remove);
+  const inspection = document.createElement("details");
+  inspection.append(textElement("summary", "Inspect snapshot"));
+  inspection.append(createM1dPageSnapshotPanel());
+  chip.append(header, inspection);
+  host.append(chip);
+}
+
+function markM1dPageReviewDirty(): void {
+  m1dPageReviewDirty = true;
+  const pendingPreview = document.getElementById("m1d-page-review-pending");
+  if (pendingPreview) pendingPreview.hidden = false;
 }
 
 async function closeM1dPopup(browserId: string, generation: string | undefined): Promise<void> {
@@ -8246,12 +8660,27 @@ async function closeM1dPopup(browserId: string, generation: string | undefined):
 
 function updateM1dReferenceBrowserPanel(): void {
   const status = document.querySelector<HTMLElement>("#m1d-reference-browser-status");
+  let cancelSnapshot = document.querySelector<HTMLButtonElement>("#m1d-cancel-page-snapshot");
+  if (m1dPageAcquisitionRequest && status?.parentElement) {
+    if (!cancelSnapshot) {
+      cancelSnapshot = button("Cancel snapshot", () => {
+        void cancelM1dPageRequest(m1dPageAcquisitionRequest?.requestId);
+      });
+      cancelSnapshot.id = "m1d-cancel-page-snapshot";
+      status.insertAdjacentElement("afterend", cancelSnapshot);
+    }
+    updateFluentButton(cancelSnapshot, {
+      disabled: m1dCancelledPageRequestId === m1dPageAcquisitionRequest.requestId
+    });
+  } else {
+    cancelSnapshot?.remove();
+  }
   if (status) {
     const state = m1dReferenceBrowserState;
     status.textContent = m1dBrowserNotice || (state?.kind === "stopped"
       ? "The reference browser stopped."
       : state
-          ? packScreen ? "The browser is open." : "Screenshots stay local until you choose Send."
+          ? packScreen ? "The browser is open." : "Page content stays local until you add a snapshot to Chat."
           : "No page content is shared.");
   }
   if (packScreen && m1dReferenceBrowserState) {
@@ -8259,6 +8688,12 @@ function updateM1dReferenceBrowserPanel(): void {
     const available = state.kind === "ready" && state.visible && !state.overlayHidden;
     for (const [id, disabled] of [
       ["pack-browser-go", state.kind !== "ready" || m1dBrowserOperationPending],
+      ["pack-browser-back", state.kind !== "ready" || state.navigationStatus === "loading" ||
+        m1dBrowserOperationPending || !state.canGoBack],
+      ["pack-browser-forward", state.kind !== "ready" || state.navigationStatus === "loading" ||
+        m1dBrowserOperationPending || !state.canGoForward],
+      ["pack-browser-reload", state.kind !== "ready" || state.navigationStatus !== "loaded" ||
+        m1dBrowserOperationPending],
       ["pack-browser-take-over", !available || state.controlState !== "app" || m1dBrowserOperationPending],
       ["pack-browser-give-back", !available || state.controlState !== "manual" || m1dBrowserOperationPending],
       ["pack-browser-close-popup", m1dBrowserOperationPending || !state.popupGeneration],
@@ -8293,6 +8728,7 @@ function clearM1dPageData(): void {
   m1dPageEvidence = null;
   m1dPageReview = null;
   m1dFrozenPageRequest = null;
+  m1dPageReviewDirty = false;
   m1dTextRangesValue = "";
   m1dReviewImageRedactionValue = "";
   m1dReviewTextSelected = true;
@@ -8306,6 +8742,7 @@ async function runM1dBrowserOperation(action: () => Promise<void>): Promise<void
   m1dBrowserOperationPending = true;
   m1dBrowserNotice = "";
   updateM1dReferenceBrowserPanel();
+  if (!packScreen) renderChatPanel();
   try {
     await action();
   } catch (error) {
@@ -8352,81 +8789,35 @@ async function navigateM1dReferenceBrowser(value: string): Promise<void> {
         current.pageRevision >= result.pageRevision &&
         current.navigationStatus !== "loading" && result.navigationStatus === "loading");
     if (!newerCompletion) m1dReferenceBrowserState = result;
-    clearM1dPageData();
+    m1dAddressValue = result.address ?? value;
   });
 }
 
-async function connectM1dSite(): Promise<void> {
+async function navigateM1dBrowserHistory(action: "back" | "forward" | "reload"): Promise<void> {
   await runM1dBrowserOperation(async () => {
     const state = m1dReferenceBrowserState;
-    if (!state || state.kind !== "ready" || !m1dReferenceId || !version) {
-      throw new Error("The saved-reference browser is not available.");
-    }
-    const connection = await window.demoCreator.referenceBrowser.connectSite({
-      protocolVersion: 3,
-      referenceId: m1dReferenceId,
-      expectedOwnerVersion: version,
-      expectedOwnerGeneration: state.ownerGeneration
-    });
+    if (!state || state.kind !== "ready") throw new Error("The reference browser is not available.");
+    const api = window.demoCreator.referenceBrowser;
+    const result = action === "back"
+      ? await api.goBack(state.browserId)
+      : action === "forward"
+        ? await api.goForward(state.browserId)
+        : await api.reloadReference(state.browserId);
     const current = m1dReferenceBrowserState;
     if (!current || current.kind !== "ready" || current.browserId !== state.browserId ||
         current.ownerGeneration !== state.ownerGeneration) return;
-    m1dBrowserNotice = "Sign in in the browser, then choose I finished signing in.";
-    m1dReferenceBrowserState = { ...current, connection };
-    render();
-  });
-}
-
-async function completeM1dSiteConnect(): Promise<void> {
-  await runM1dBrowserOperation(async () => {
-    const state = m1dReferenceBrowserState;
-    const connection = state?.connection;
-    if (!state || state.kind !== "ready" || !connection) {
-      throw new Error("The site connection is not waiting for confirmation.");
+    if (result.navigationGeneration >= current.navigationGeneration) {
+      m1dReferenceBrowserState = result;
+      m1dAddressValue = result.address ?? m1dAddressValue;
     }
-    const completed = await window.demoCreator.referenceBrowser.completeSiteConnect({
-      protocolVersion: 3,
-      connectionId: connection.connectionId,
-      expectedConnectionRevision: connection.connectionRevision
-    });
-    const current = m1dReferenceBrowserState;
-    if (!current || current.kind !== "ready" || current.browserId !== state.browserId ||
-        current.ownerGeneration !== state.ownerGeneration ||
-        current.connection?.connectionId !== connection.connectionId ||
-        current.connection.connectionRevision > completed.connectionRevision) return;
-    m1dReferenceBrowserState = { ...current, connection: completed, pageMode: "authenticated" };
-    m1dBrowserNotice = "Sign-in completion recorded. The app has not verified the account or site access.";
-    render();
-  });
-}
-
-async function disconnectM1dSite(): Promise<void> {
-  await runM1dBrowserOperation(async () => {
-    const state = m1dReferenceBrowserState;
-    const connection = state?.connection;
-    if (!state || !connection) throw new Error("There is no active site connection.");
-    m1dBrowserCleanup.remember(state.browserId);
-    updateM1dCleanupButton();
-    const result = await window.demoCreator.referenceBrowser.disconnectSite({
-      protocolVersion: 3,
-      connectionId: connection.connectionId,
-      expectedConnectionRevision: connection.connectionRevision
-    });
-    m1dBrowserCleanup.complete(state.browserId, result);
-    updateM1dCleanupButton();
-    if (m1dReferenceBrowserState?.browserId === state.browserId) {
-      clearM1dPageData();
-      m1dReferenceBrowserState = null;
-    }
-    m1dBrowserNotice = result.kind === "cleanup-pending"
-      ? "Browser cleanup is still pending. The connection is not available."
-      : "Disconnected and closed the app-owned browser.";
-    render();
   });
 }
 
 async function readM1dPage(): Promise<void> {
   await runM1dBrowserOperation(async () => {
+    if (m1dPageReviewDirty) {
+      throw new Error("Update or remove the current snapshot edits before adding a replacement.");
+    }
     const state = m1dReferenceBrowserState;
     const referenceId = m1dReferenceId;
     if (!state || state.kind !== "ready" || !referenceId) {
@@ -8452,58 +8843,153 @@ async function readM1dPage(): Promise<void> {
     if (!references.some((item) => item.referenceId === referenceId)) {
       references.push({ referenceId, representation: pageRepresentation });
     }
-    const prepared = await window.demoCreator.referenceBrowser.prepareReviewedPageRequest({
-      message: chatMessageInput.value,
-      targetEditionIds: selection.editionIds,
-      selectedReferenceIds,
-      references,
-      pageReferenceId: referenceId,
-      modelId: selectedModelId,
-      ...(selectedReasoningEffort ? { reasoningEffort: selectedReasoningEffort } : {})
-    });
-    m1dFrozenPageRequest = prepared;
-    const evidence = await window.demoCreator.referenceBrowser.readPageLocal({
-      protocolVersion: 3,
-      browserId: state.browserId,
-      requestId: prepared.requestId,
-      referenceId,
-      expectedOwnerGeneration: state.ownerGeneration,
-      expectedNavigationGeneration: state.navigationGeneration,
-      expectedPageRevision: state.pageRevision,
-      expectedControlEpoch: state.controlEpoch,
-      representation: m1dPageRepresentation
-    });
-    m1dPageEvidence = evidence;
-    m1dPageReview = null;
-    if (m1dReviewImageUrl) URL.revokeObjectURL(m1dReviewImageUrl.url);
-    m1dReviewImageUrl = null;
-    m1dBrowserNotice = "Page content was read locally.";
-    render();
+    let prepared: FrozenPageRequestV3 | null = null;
+    m1dPageAcquisitionPending = true;
+    renderChatPanel();
+    m1dBrowserNotice = "Adding a page snapshot to Chat…";
+    updateM1dReferenceBrowserPanel();
+    try {
+      const api = window.demoCreator.referenceBrowser;
+      prepared = await api.prepareReviewedPageRequest({
+        message: chatMessageInput.value,
+        targetEditionIds: selection.editionIds,
+        selectedReferenceIds,
+        references,
+        pageReferenceId: referenceId,
+        modelId: selectedModelId,
+        ...(selectedReasoningEffort ? { reasoningEffort: selectedReasoningEffort } : {})
+      });
+      m1dPageAcquisitionRequest = prepared;
+      updateM1dReferenceBrowserPanel();
+      const evidence = await api.readPageLocal({
+        protocolVersion: 3,
+        browserId: state.browserId,
+        requestId: prepared.requestId,
+        referenceId,
+        expectedOwnerGeneration: state.ownerGeneration,
+        expectedNavigationGeneration: state.navigationGeneration,
+        expectedPageRevision: state.pageRevision,
+        expectedControlEpoch: state.controlEpoch,
+        representation: m1dPageRepresentation
+      });
+      const review = await api.beginPageReview({
+        requestId: evidence.requestId,
+        evidenceId: evidence.evidenceId,
+        expectedEvidenceRevision: evidence.evidenceRevision,
+        expectedPayloadSha256: evidence.payloadSha256,
+        selection: {
+          text: evidence.representations.text !== undefined,
+          png: Boolean(evidence.representations.png)
+        }
+      });
+      if (m1dCancelledPageRequestId === prepared.requestId) return;
+      const previousRequestId = m1dPageEvidence?.requestId;
+      m1dPageEvidence = evidence;
+      m1dPageReview = review;
+      m1dFrozenPageRequest = prepared;
+      m1dReviewTextSelected = evidence.representations.text !== undefined;
+      m1dReviewImageSelected = Boolean(evidence.representations.png);
+      m1dTextRangesValue = "";
+      m1dReviewImageRedactionValue = "";
+      m1dPageReviewDirty = false;
+      if (m1dReviewImageUrl) URL.revokeObjectURL(m1dReviewImageUrl.url);
+      m1dReviewImageUrl = null;
+      if (previousRequestId && previousRequestId !== evidence.requestId) {
+        await api.cancelPageRead({ requestId: previousRequestId });
+      }
+      m1dBrowserNotice = "Snapshot added to Chat. Open its details to inspect it.";
+    } catch (error) {
+      if (prepared) {
+        try { await window.demoCreator.referenceBrowser.cancelPageRead({ requestId: prepared.requestId }); }
+        catch { /* The browser may already have closed during cancellation. */ }
+      }
+      if (m1dCancelledPageRequestId !== prepared?.requestId) throw error;
+      m1dBrowserNotice = "Snapshot capture cancelled.";
+    } finally {
+      m1dPageAcquisitionPending = false;
+      m1dPageAcquisitionRequest = null;
+      m1dCancelledPageRequestId = null;
+      updateM1dReferenceBrowserPanel();
+    }
   });
 }
 
 async function updateM1dPageReview(): Promise<void> {
   await runM1dBrowserOperation(async () => {
-    const review = m1dPageReview;
-    if (!review) throw new Error("There is no page review to update.");
-    const textRanges = parseTextRedactionRanges(m1dTextRangesValue);
-    const imageRedactions = parseRedactionRectangles(m1dReviewImageRedactionValue, 1);
-    m1dPageReview = await window.demoCreator.referenceBrowser.updatePageReview({
-      reviewId: review.reviewId,
-      expectedReviewRevision: review.reviewRevision,
-      ...(review.payload.representations.text !== undefined ? { textRanges } : {}),
-      ...(review.payload.representations.png ? { imageRedactions } : {})
-    });
-    if (m1dReviewImageUrl) URL.revokeObjectURL(m1dReviewImageUrl.url);
-    m1dReviewImageUrl = null;
-    m1dBrowserNotice = "Redactions changed. Review the exact replacement preview before confirming.";
+    await refreshM1dPageReviewNow();
+    m1dBrowserNotice = "Preview updated. Use Chat Send to send this snapshot.";
     render();
   });
 }
 
-async function cancelM1dPageRequest(): Promise<void> {
-  const requestId = m1dPageEvidence?.requestId ?? m1dPageReview?.requestId;
+async function refreshM1dPageReviewNow(): Promise<void> {
+  const evidence = m1dPageEvidence;
+  if (!evidence) throw new Error("Read the page before updating its preview.");
+  if (!m1dReviewTextSelected && !m1dReviewImageSelected) {
+    throw new Error("Choose visible text, the viewport image, or both.");
+  }
+  const selection = {
+    text: m1dReviewTextSelected && evidence.representations.text !== undefined,
+    png: m1dReviewImageSelected && Boolean(evidence.representations.png)
+  };
+  const textRanges = selection.text ? parseTextRedactionRanges(m1dTextRangesValue) : undefined;
+  const imageRedactions = selection.png ? parseRedactionRectangles(m1dReviewImageRedactionValue, 1) : undefined;
+  const api = window.demoCreator.referenceBrowser;
+  if (m1dPageReview) {
+    m1dPageReview = await api.updatePageReview({
+      reviewId: m1dPageReview.reviewId,
+      expectedReviewRevision: m1dPageReview.reviewRevision,
+      selection,
+      ...(textRanges ? { textRanges } : {}),
+      ...(imageRedactions ? { imageRedactions } : {})
+    });
+  } else {
+    let review = await api.beginPageReview({
+      requestId: evidence.requestId,
+      evidenceId: evidence.evidenceId,
+      expectedEvidenceRevision: evidence.evidenceRevision,
+      expectedPayloadSha256: evidence.payloadSha256,
+      selection
+    });
+    if (textRanges?.length || imageRedactions?.length) {
+      review = await api.updatePageReview({
+        reviewId: review.reviewId,
+        expectedReviewRevision: review.reviewRevision,
+        selection,
+        ...(textRanges ? { textRanges } : {}),
+        ...(imageRedactions ? { imageRedactions } : {})
+      });
+    }
+    m1dPageReview = review;
+  }
+  m1dPageReviewDirty = false;
+}
+
+async function removeM1dPageSnapshot(): Promise<void> {
+  await runM1dBrowserOperation(async () => {
+    const requestId = m1dPageEvidence?.requestId;
+    if (requestId) await window.demoCreator.referenceBrowser.cancelPageRead({ requestId });
+    clearM1dPageData();
+    m1dBrowserNotice = "The page snapshot was removed from Chat.";
+    render();
+  });
+}
+
+async function cancelM1dPageRequest(requestId = m1dPageEvidence?.requestId ?? m1dPageReview?.requestId): Promise<void> {
   if (!requestId) return;
+  if (m1dPageAcquisitionRequest?.requestId === requestId) {
+    m1dCancelledPageRequestId = requestId;
+    updateM1dReferenceBrowserPanel();
+    try {
+      await window.demoCreator.referenceBrowser.cancelPageRead({ requestId });
+      m1dBrowserNotice = "Snapshot capture cancelled.";
+    } catch (error) {
+      if (m1dCancelledPageRequestId === requestId) m1dCancelledPageRequestId = null;
+      m1dBrowserNotice = error instanceof Error ? error.message : "The snapshot capture could not be cancelled.";
+    }
+    updateM1dReferenceBrowserPanel();
+    return;
+  }
   try {
     await window.demoCreator.referenceBrowser.cancelPageRead({ requestId });
     clearM1dPageData();
@@ -8548,36 +9034,13 @@ function parseTextRedactionRanges(value: string): Array<{ start: number; end: nu
   });
 }
 
-async function beginM1dPageReview(): Promise<void> {
-  await runM1dBrowserOperation(async () => {
-    const evidence = m1dPageEvidence;
-    if (!evidence) throw new Error("Read the page before Review.");
-    if (!m1dReviewTextSelected && !m1dReviewImageSelected) {
-      throw new Error("Select visible text, the viewport image, or both before Review.");
-    }
-    const review = await window.demoCreator.referenceBrowser.beginPageReview({
-      requestId: evidence.requestId,
-      evidenceId: evidence.evidenceId,
-      expectedEvidenceRevision: evidence.evidenceRevision,
-      expectedPayloadSha256: evidence.payloadSha256,
-      selection: {
-        text: m1dReviewTextSelected && evidence.representations.text !== undefined,
-        png: m1dReviewImageSelected && Boolean(evidence.representations.png)
-      }
-    });
-    m1dPageReview = review;
-    m1dBrowserNotice = "Review the exact redacted content below.";
-    render();
-  });
-}
-
 async function sendM1dReviewedPage(): Promise<void> {
   await runM1dBrowserOperation(async () => {
     const review = m1dPageReview;
     const evidence = m1dPageEvidence;
     const frozen = m1dFrozenPageRequest;
-    if (!review || !evidence || !review.maySend) {
-      throw new Error("Review the current page before Send.");
+    if (!review || !evidence || !review.maySend || m1dPageReviewDirty) {
+      throw new Error("Update the selected page preview before Chat Send.");
     }
     const selection = getChatSelection();
     const currentReferenceIds = [...new Set([
@@ -8632,7 +9095,8 @@ async function sendM1dReviewedPage(): Promise<void> {
       chatMessageInput.value = "";
       composerValueBeforeInput = "";
       chatMentions.splice(0);
-      m1dBrowserNotice = "The app is checking permission and the current target revisions before it applies the candidate.";
+      clearM1dPageData();
+      m1dBrowserNotice = "The selected page was sent with Chat.";
       void persistChatState();
       applyReturnedProposal = result.candidate.editions.some((edition) => edition.diff.length > 0);
       renderChatPanel();
@@ -10313,6 +10777,28 @@ async function openProject(): Promise<void> {
   await openProjectWith(() => window.demoCreator.openProject());
 }
 
+async function sendCurrentChatRequest(): Promise<void> {
+  if (chatRequestActive) {
+    await stopChatRequest();
+    return;
+  }
+  if (!project) {
+    await sendWelcomeChatMessage();
+    return;
+  }
+  if (m1dPageEvidence) {
+    if (!m1dPageReview?.maySend || m1dPageReviewDirty) {
+      m1dBrowserNotice = "Update the selected page preview before Chat Send.";
+      setNotice(m1dBrowserNotice, true);
+      render();
+      return;
+    }
+    await sendM1dReviewedPage();
+    return;
+  }
+  await sendChatRequest();
+}
+
 async function openRecentProject(projectFilePath: string): Promise<void> {
   await openProjectWith(() => window.demoCreator.openRecentProject(projectFilePath));
 }
@@ -10758,7 +11244,7 @@ mustGet<HTMLButtonElement>("#generate-description-draft").addEventListener("clic
 const chatForm = mustGet<HTMLFormElement>("#chat-form");
 chatForm.addEventListener("submit", (event) => {
   event.preventDefault();
-  run(project ? sendChatRequest : sendWelcomeChatMessage);
+  run(sendCurrentChatRequest);
 });
 chatMessageInput.addEventListener("input", (event) => {
   const previous = composerValueBeforeInput;
@@ -10919,7 +11405,7 @@ function handleChatMessageKeydown(event: KeyboardEvent): void {
     return;
   }
   event.preventDefault();
-  run(project ? sendChatRequest : sendWelcomeChatMessage);
+  run(sendCurrentChatRequest);
 }
 chatMessageInput.addEventListener("keydown", handleChatMessageKeydown);
 chatEditionSelect.addEventListener("change", () => {

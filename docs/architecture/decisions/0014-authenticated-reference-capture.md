@@ -519,12 +519,14 @@ valid owner's browser.
 | Cancellation and privacy | Cancel each pending transition; force stop/input/hide/reevaluation failure and timeout. Verify no late success/action, one terminal outcome, safe teardown/cleanup-pending, 8 MiB local-only unreviewed capture, `maySend: false`, no egress/SSO/SDK/model calls, and no authenticated-read or Send enablement. | Planned |
 
 A synthetic capture driver proves arbitration, acknowledgement, stale-work
-rejection, and local current-view reevaluation only. Production agent handoff
-is not feasible with the current source: it has no actual agent browser driver.
-A later real runtime must supply a valid existing task/session, a stop barrier
-for in-flight effects, and current-page reevaluation under these same checks
-before the UI can claim agent control. This amendment does not commission that
-runtime or approve live sites or model calls.
+rejection, and local current-view reevaluation only. At the time of this
+amendment, the source had no agent browser driver. ADR 0019 later accepted a
+separate Playwright tool path for the normal WebView2 browser. That path does
+not use this fixture's handoff states and does not prove a stop barrier for
+in-flight effects. Its own implementation and validation remain in
+[CAP-25](../../specs/live-capture-browser.md#cap-25-live-agent-control-of-a-shared-page--accepted-on-2026-11-11).
+This amendment still does not authorize the fixture driver to control live
+pages or approve broader capture behavior.
 
 Parent direct review passed. On 2026-11-05, the author selected **Build and
 verify the local handoff first (Recommended)**. This accepts only the bounded

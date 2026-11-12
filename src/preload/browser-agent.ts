@@ -1,0 +1,21 @@
+import type { IpcRenderer, IpcRendererEvent } from "electron";
+import {
+  browserAgentChannels,
+  type BrowserAgentApi,
+  type BrowserAgentState
+} from "../shared/browser-agent.js";
+
+export function createBrowserAgentApi(
+  ipcRenderer: Pick<IpcRenderer, "invoke" | "on" | "removeListener">
+): BrowserAgentApi {
+  return Object.freeze({
+    share: (browserId: string, enabled: boolean) =>
+      ipcRenderer.invoke(browserAgentChannels.share, browserId, enabled) as Promise<BrowserAgentState>,
+    state: () => ipcRenderer.invoke(browserAgentChannels.state) as Promise<BrowserAgentState>,
+    onStateChanged: (listener: (state: BrowserAgentState) => void) => {
+      const handler = (_event: IpcRendererEvent, state: BrowserAgentState) => listener(state);
+      ipcRenderer.on(browserAgentChannels.stateChanged, handler);
+      return () => ipcRenderer.removeListener(browserAgentChannels.stateChanged, handler);
+    }
+  });
+}

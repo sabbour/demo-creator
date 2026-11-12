@@ -655,6 +655,7 @@ test("reviewed-page batch candidates auto-apply after send state clears", async 
     },
     m1dPageEvidence: { requestId: "page-request" },
     m1dReferenceId: "",
+    m1dPageReviewDirty: false,
     m1dFrozenPageRequest: {
       message: "Use the reviewed page.",
       modelId: "model-1",
@@ -683,6 +684,7 @@ test("reviewed-page batch candidates auto-apply after send state clears", async 
     chatModeSelect: { value: "interactive" },
     version: "version-1",
     runM1dBrowserOperation: async (action: () => Promise<void>) => action(),
+    clearM1dPageData: () => {},
     clearChatRequestDetails: () => {},
     updateHeader: () => {},
     renderChatPanel: () => {},
@@ -816,4 +818,80 @@ test("stale chat send failures do not replace newer request state", async () => 
   assert.equal(stale.context.chatFailure, newerFailure);
   assert.equal(stale.context.chatStream, newerStream);
   assert.deepEqual(stale.mentions, [{ kind: "reference", referenceId: "newer-reference" }]);
+});
+
+test("normal Chat Send uses the reviewed page snapshot and blocks unreviewed edits", async () => {
+  const source = await readRendererSource();
+  const calls: string[] = [];
+  const notices: string[] = [];
+  const context: TestContext = {
+    Error,
+    project: { id: "project-1" },
+    chatRequestActive: false,
+    m1dPageEvidence: { requestId: "page-request" },
+    m1dPageReview: { maySend: true },
+    m1dPageReviewDirty: false,
+    sendM1dReviewedPage: async () => { calls.push("reviewed-page"); },
+    sendChatRequest: async () => { calls.push("chat"); },
+    sendWelcomeChatMessage: async () => { calls.push("welcome"); },
+    stopChatRequest: async () => { calls.push("stop"); },
+    setNotice: (message: string) => notices.push(message),
+    render: () => { calls.push("render"); }
+  };
+  const send = loadFunction(source, "sendCurrentChatRequest", context);
+
+  await send();
+  assert.deepEqual(calls, ["reviewed-page"]);
+
+  context.m1dPageReviewDirty = true;
+  await send();
+  assert.deepEqual(calls, ["reviewed-page", "render"]);
+  assert.match(notices[0]!, /Update the selected page preview/);
+
+  context.m1dPageEvidence = null;
+  context.m1dPageReviewDirty = false;
+  await send();
+  assert.deepEqual(calls, ["reviewed-page", "render", "chat"]);
+});
+
+test("ordinary reference navigation closes Pack before opening the project canvas", async () => {
+  const source = await readRendererSource();
+  const project = { id: "project-1", editions: [] };
+  const chatState = { canvases: [], activeCanvasInstanceId: "" };
+  let closedPack = false;
+  let rendered = 0;
+  let packOperation = Promise.resolve();
+  const context: TestContext = {
+    Error,
+    packScreen: true,
+    project,
+    chatState,
+    isWorkspaceBusy: () => false,
+    runPackOperation: (action: () => Promise<void>) => {
+      packOperation = action();
+      return packOperation;
+    },
+    closePackWorkspace: async () => {
+      closedPack = true;
+      context.packScreen = false;
+    },
+    clearChatRequestDetails: () => {},
+    newId: () => "reference-canvas",
+    render: () => { rendered += 1; },
+    persistChatState: async () => true,
+    canvasReturnFocusId: "",
+    canvasOpeners: new Map(),
+    view: { kind: "project" },
+    chatSelectedEditionId: ""
+  };
+  const openCanvas = loadFunction(source, "openCanvas", context);
+
+  openCanvas("references");
+  await packOperation;
+
+  assert.equal(closedPack, true);
+  assert.equal(context.packScreen, false);
+  assert.equal((context.view as { kind: string }).kind, "references");
+  assert.equal(chatState.activeCanvasInstanceId, "reference-canvas");
+  assert.equal(rendered, 1);
 });

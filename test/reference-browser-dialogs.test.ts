@@ -116,6 +116,43 @@ test("all application dialog constructors use the browser handoff", async () => 
   assert.match(fluent, /if \(surface === element\) \{\s*setPortalVisibility\(open\);\s*return;/);
 });
 
+test("the author can stop sharing while the browser is loading", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "appendBrowserAgentControls");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  const buttons: Array<{ label: string; onClick: () => void; disabled?: boolean }> = [];
+  const stops: string[] = [];
+  const appendBrowserAgentControls = runInNewContext(
+    `${code}; appendBrowserAgentControls`,
+    {
+      m1dBrowserAgentState: { sharing: true, browserId: "browser" },
+      m1dBrowserOperationPending: false,
+      button: (label: string, onClick: () => void, options?: { disabled?: boolean }) => {
+        const value = { label, onClick, ...options };
+        buttons.push(value);
+        return value;
+      },
+      textElement: () => ({ setAttribute: () => {} }),
+      stopSharingBrowserAgent: (browserId: string) => { stops.push(browserId); }
+    }
+  ) as (panel: { append(...elements: unknown[]): void },
+    toolbar: { append(...elements: unknown[]): void },
+    state: { browserId: string; kind: string; navigationStatus: string }) => void;
+  appendBrowserAgentControls({ append: () => {} }, { append: () => {} }, {
+    browserId: "browser", kind: "ready", navigationStatus: "loading"
+  });
+  const stopButton = buttons.find(({ label }) => label === "Stop sharing");
+  assert.ok(stopButton);
+  assert.equal(stopButton.disabled, false);
+  stopButton.onClick();
+  assert.deepEqual(stops, ["browser"]);
+});
+
 test("an opening waits unless its stopped browser is safe and only cleanup remains", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const start = source.indexOf("const m1dDialogs = new ReferenceBrowserDialogs<");

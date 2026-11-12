@@ -12,6 +12,9 @@ export const referenceBrowserChannels = {
   stateV3: "reference-browser:state-v3",
   projectOwner: "reference-browser:project-owner",
   navigateReference: "reference-browser:navigate-reference",
+  goBack: "reference-browser:go-back",
+  goForward: "reference-browser:go-forward",
+  reloadReference: "reference-browser:reload-reference",
   closePopup: "reference-browser:close-popup",
   tabOut: "reference-browser:tab-out",
   takeOver: "reference-browser:take-over",
@@ -181,6 +184,9 @@ export interface ReferenceBrowserStateV3 {
   pageRevision: number;
   navigationStatus?: "loading" | "loaded" | "failed";
   navigationError?: number;
+  address?: string;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
   popupStatus?: "none" | "initializing" | "open";
   popupGeneration?: string;
   popupNotice?: "failed" | "limit";
@@ -326,6 +332,7 @@ export interface PageReviewPreviewV3 {
 export interface UpdatePageReviewV3 {
   reviewId: string;
   expectedReviewRevision: number;
+  selection?: { text: boolean; png: boolean };
   textRanges?: Array<{ start: number; end: number }>;
   imageRedactions?: Array<{ x: number; y: number; width: number; height: number }>;
 }
@@ -372,6 +379,9 @@ export interface ReferenceBrowserApi {
   openProjectReference(input: ReferenceSiteActionV3): Promise<ProjectReferenceOpenResultV3>;
   projectOwner(): Promise<ProjectReferenceOwnerSnapshotV3>;
   navigateReference(browserId: string, url: string): Promise<ReferenceBrowserStateV3>;
+  goBack(browserId: string): Promise<ReferenceBrowserStateV3>;
+  goForward(browserId: string): Promise<ReferenceBrowserStateV3>;
+  reloadReference(browserId: string): Promise<ReferenceBrowserStateV3>;
   closePopup(browserId: string, generation: string): Promise<void>;
   connectSite(input: ReferenceSiteActionV3): Promise<ReferenceSiteConnectionV3>;
   completeSiteConnect(input: {
