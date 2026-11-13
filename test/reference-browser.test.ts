@@ -806,7 +806,8 @@ test("closing a Pack owner uses retained webContents after window destruction", 
 async function makePackBrowserHarness(
   t: { after(callback: () => void | Promise<void>): void },
   resolveReference?: () => Promise<string>,
-  profileInsideWorkspace = false
+  profileInsideWorkspace = false,
+  agentControlPort?: number
 ) {
   await mkdir(tempRoot, { recursive: true });
   const root = await mkdtemp(path.join(tempRoot, "pack-browser-"));
@@ -819,6 +820,7 @@ async function makePackBrowserHarness(
   const binding = owners.bind(window, "workspace-real", 1, await realpath(workspace));
   const host = new FakeHost();
   let profile = "";
+  let nativeOptions: unknown;
   const controller = new ReferenceBrowserController({
     tempDirectory: root,
     fixtures: new Map([["synthetic-reference", fixture]]),
@@ -829,6 +831,7 @@ async function makePackBrowserHarness(
       return resolveReference ? resolveReference() : "https://author.example.test/";
     },
     getScaleFactor: () => 1,
+    ...(agentControlPort ? { allocateAgentControlPort: async () => agentControlPort } : {}),
     createProfile: async (parent, prefix) => {
       profile = await mkdtemp(path.join(profileInsideWorkspace ? workspace : parent, prefix));
       return profile;
@@ -836,7 +839,12 @@ async function makePackBrowserHarness(
     removeProfile: (directory) => rm(directory, { recursive: true, force: true }),
     loadNativeAddon: () => ({
       runtimeVersion: () => "local-fixture",
-      WebView2Host: class { constructor() { return host; } } as unknown as new () => FakeHost
+      WebView2Host: class {
+        constructor(_handle: Buffer, _profile: string, options: unknown) {
+          nativeOptions = options;
+          return host;
+        }
+      } as unknown as new () => FakeHost
     })
   });
   t.after(() => controller.dispose());
@@ -845,8 +853,24 @@ async function makePackBrowserHarness(
     expectedRevision: binding.revision,
     expectedOwnerGeneration: binding.ownerGeneration
   };
-  return { root, workspace, window, owners, binding, host, controller, action, get profile() { return profile; } };
+  return {
+    root, workspace, window, owners, binding, host, controller, action,
+    get profile() { return profile; },
+    get nativeOptions() { return nativeOptions; }
+  };
 }
+
+test("Pack startup selects native author sign-in with and without agent control", async (t) => {
+  for (const agentControlPort of [undefined, 43210]) {
+    const h = await makePackBrowserHarness(t, undefined, false, agentControlPort);
+    const opened = await h.controller.openPackReference(h.window, h.action);
+    assert.equal(opened.kind, "ready");
+    assert.deepEqual(h.nativeOptions, {
+      authorReference: true,
+      ...(agentControlPort ? { agentControlPort } : {})
+    });
+  }
+});
 
 test("Pack reference uses its own owner, browser controls, and isolated profile", async (t) => {
   const h = await makePackBrowserHarness(t);
@@ -893,6 +917,7 @@ test("reference-free browser opens only for the current Pack owner", async (t) =
   assert.equal(opened.pageMode, "unreferenced");
   assert.equal(opened.supplyState, "unreviewed");
   assert.equal(h.host.uri, "about:blank");
+  assert.deepEqual(h.nativeOptions, { authorReference: true });
   assert.equal(h.host.nativeCalls.filter((call) => call === "loadReferenceBlank").length, 1);
   await h.controller.close(h.window, opened.browserId);
 });
@@ -1066,6 +1091,7 @@ async function makeM1dProjectHarness(
     beforeOwnerCheck?: () => Promise<void>;
     createCaptureImage?: (png: Uint8Array) => TestCaptureImage;
     scaleFactor?: number;
+    agentControlPort?: number;
   } = {}
 ) {
   await mkdir(tempRoot, { recursive: true });
@@ -1153,6 +1179,7 @@ async function makeM1dProjectHarness(
   } as unknown as CopilotService;
   const chat = new ChatService(projectStore as unknown as ProjectStore, copilot);
   let profilePath = "";
+  let nativeOptions: unknown;
   const controller = new ReferenceBrowserController({
     tempDirectory: root,
     fixtures: new Map(),
@@ -1168,6 +1195,8 @@ async function makeM1dProjectHarness(
     sendReviewedPage: (envelope, fence) => chat.sendReviewedPage(envelope, fence),
     cancelReviewedPageRequest: (requestId) => chat.cancelReviewedPageRequest(requestId),
     getScaleFactor: () => options.scaleFactor ?? 1,
+    ...(options.agentControlPort
+      ? { allocateAgentControlPort: async () => options.agentControlPort! } : {}),
     ...(options.createCaptureImage ? { createCaptureImage: options.createCaptureImage } : {}),
     createProfile: async (profileRoot, prefix) => {
       profilePath = await mkdtemp(path.join(profileRoot, prefix));
@@ -1178,7 +1207,10 @@ async function makeM1dProjectHarness(
     loadNativeAddon: () => ({
       runtimeVersion: () => "offline-fixture",
       WebView2Host: class {
-        constructor() { return host; }
+        constructor(_handle: Buffer, _profile: string, options: unknown) {
+          nativeOptions = options;
+          return host;
+        }
       } as unknown as new () => FakeHost
     })
   });
@@ -1207,6 +1239,7 @@ async function makeM1dProjectHarness(
     savedUrl,
     context,
     get profilePath() { return profilePath; },
+    get nativeOptions() { return nativeOptions; },
     transport: {
       get calls() { return transportCalls; },
       get aborts() { return transportAborts; },
@@ -1216,6 +1249,16 @@ async function makeM1dProjectHarness(
     }
   };
 }
+
+test("Project startup selects native author sign-in with and without agent control", async (t) => {
+  for (const agentControlPort of [undefined, 43210]) {
+    const h = await makeM1dProjectHarness(t, agentControlPort ? { agentControlPort } : {});
+    assert.deepEqual(h.nativeOptions, {
+      authorReference: true,
+      ...(agentControlPort ? { agentControlPort } : {})
+    });
+  }
+});
 
 test("saving a captured resource keeps the project browser and its profile usable", async (t) => {
   const directory = await makeTestDirectory();
@@ -3300,7 +3343,12 @@ test("unresolved allocated project profile is not reported as cleaned or deleted
     removeProfile: async () => { removals++; },
     loadNativeAddon: () => ({
       runtimeVersion: () => "fixture",
-      WebView2Host: class extends FakeHost {}
+      WebView2Host: class extends FakeHost {
+        constructor(_handle: Buffer, _profile: string, options?: unknown) {
+          super();
+          assert.deepEqual(options, { authorReference: true });
+        }
+      }
     })
   });
   const owner = await controller.projectOwner(window);
@@ -4486,6 +4534,9 @@ test("native process waits retain the original process object across exit and re
   assert.match(source, /WaitForMultipleObjects\(2, handles, TRUE, timeout_\)/);
   const wait = source.slice(source.indexOf("Napi::Value WaitForProcessExit"),
     source.indexOf("HRESULT UpdateRasterizationScale"));
+  assert.match(source, /environmentCreationStarted_ = true;\s*const HRESULT result = CreateCoreWebView2EnvironmentWithOptions/);
+  assert.match(wait,
+    /if \(nativeCloseSucceeded_ && !environmentCreationStarted_\) \{\s*return Napi::Boolean::New\(env, true\);/);
   assert.match(wait, /browserProcess_\.duplicate\(\)/);
   assert.doesNotMatch(wait, /OpenProcess\(/);
   assert.match(handle, /OpenProcess\(SYNCHRONIZE, FALSE, processId\)/);
@@ -4707,7 +4758,8 @@ test("native browsing accepts author websites and provides fixed page-read metho
   assert.match(source, /put_Cancel\(TRUE\)/);
   assert.match(source, /COREWEBVIEW2_PERMISSION_STATE_DENY/);
   assert.match(source, /COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL/);
-  assert.match(source, /put_AllowSingleSignOnUsingOSPrimaryAccount\(FALSE\)/);
+  assert.match(source,
+    /put_AllowSingleSignOnUsingOSPrimaryAccount\(\s*authorReferenceEnabled_ \? TRUE : FALSE\)/);
   assert.match(source, /kMaxCaptureBytes/);
   assert.match(source, /capabilities\.Set\("viewportRevision", status\)/);
   assert.match(source, /capabilities\.Set\("textVisibility", status\)/);
@@ -4837,7 +4889,7 @@ test("native fixture harness verifies pixels and reports awaited close with expl
 
 test("native init rejection and COM lifetime stay within safe callback and close boundaries", async () => {
   const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
-  assert.equal((source.match(/RejectNative\(initPending_/g) ?? []).length, 7);
+  assert.equal((source.match(/RejectNative\(initPending_/g) ?? []).length, 8);
   assert.match(source, /RejectNative\(initPending_, "init", "track-browser-environment", exitResult\)/);
   assert.match(source, /void RejectInJs\([\s\S]*?InJs\(pending->deferred\.Env\(\)/);
   assert.match(source, /WebView2 phase=.*? step=.*? hresult=/s);

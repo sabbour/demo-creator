@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -68,6 +69,7 @@ await mkdir(path.join(recentProjectADirectory, "references"), { recursive: true 
 await mkdir(recentProjectBDirectory, { recursive: true });
 await mkdir(recentErrorProjectDirectory, { recursive: true });
 await mkdir(path.join(userDataDirectory, "session-data"), { recursive: true });
+await mkdir(path.join(userDataDirectory, "m1b-chat"), { recursive: true });
 await writeFile(marker, markerText, { flag: "wx" });
 if (autosaveOnly) {
   await writeFile(c2VisualProjectPath, stringifyYaml({
@@ -112,6 +114,30 @@ await writeFile(
     editions: []
   })
 );
+for (const [projectFilePath, projectId] of [
+  [recentProjectAPath, "smoke-recent-a"],
+  [recentProjectBPath, "smoke-recent-b"]
+]) {
+  const canonicalPath = process.platform === "win32"
+    ? path.normalize(path.resolve(projectFilePath)).toLowerCase()
+    : path.resolve(projectFilePath);
+  const key = createHash("sha256")
+    .update(canonicalPath)
+    .update("\0")
+    .update(projectId)
+    .digest("hex");
+  const instanceId = `${projectId}-canvas`;
+  await writeFile(path.join(userDataDirectory, "m1b-chat", `${key}.json`), `${JSON.stringify({
+    schemaVersion: 2,
+    projectId,
+    projectVersion: "0".repeat(64),
+    messages: [],
+    sessions: [],
+    canvases: [{ instanceId, type: "project", projectId }],
+    activeCanvasInstanceId: instanceId,
+    selectedEditionId: null
+  }, null, 2)}\n`);
+}
 await writeFile(path.join(recentProjectADirectory, "references", "preserved.png"), Buffer.from([
   137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0
 ]));

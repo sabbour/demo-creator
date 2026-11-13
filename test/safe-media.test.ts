@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { assertMediaFile, readMedia } from "../src/main/safe-media.js";
+import { assertMediaFile, readMedia, transformSafeSvgIds } from "../src/main/safe-media.js";
 import { makeTestDirectory } from "./helpers.js";
 
 test("accepted image and video formats match the full extension and signature matrix", async () => {
@@ -78,6 +78,21 @@ test("SVG preview rasterizes inert content and rejects active or external conten
   } finally {
     await testDirectory.cleanup();
   }
+});
+
+test("SVG ID transformation prefixes declarations and local references deterministically", () => {
+  const source = Buffer.from(
+    '<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="tone"/></defs><path fill="url(#tone)"/></svg>',
+  );
+  const transformed = transformSafeSvgIds(source, "icon-one");
+  assert.match(transformed.toString("utf8"), /id="icon-one-tone"/u);
+  assert.match(transformed.toString("utf8"), /url\(#icon-one-tone\)/u);
+  assert.deepEqual(transformSafeSvgIds(source, "icon-one"), transformed);
+  assert.notDeepEqual(transformSafeSvgIds(source, "icon-two"), transformed);
+  assert.throws(() => transformSafeSvgIds(
+    Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><path fill="url(#missing)"/></svg>'),
+    "icon-one",
+  ), /unknown ID/u);
 });
 
 test("source media symbolic links are rejected", async (context) => {

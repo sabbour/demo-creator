@@ -19,6 +19,10 @@ class Element {
       this.children.push(child);
     }
   }
+  prepend(...children: Element[]) {
+    for (const child of children) child.parentElement = this;
+    this.children.unshift(...children);
+  }
   insertBefore(child: Element, reference: Element) {
     const index = this.children.indexOf(reference);
     if (index < 0) throw new Error("NotFoundError: reference is not a child");
@@ -60,6 +64,8 @@ for (const kind of ["single", "batch"] as const) {
       chatCandidate: kind === "single" ? candidate : null,
       chatBatchCandidate: kind === "batch" ? candidate : null,
       chatAppliedChange: null, chatBatchAppliedChange: null, chatUndoId: null, chatBatchUndoId: null,
+      actionFormDraft: null,
+      editionReviewExpanded: new Set<string>(),
       changesFilter: "", isDirty: () => false, isWorkspaceBusy: () => false,
       getMentionDisplayLabel: () => null,
       makeSection: () => new Element("section"),
@@ -82,8 +88,9 @@ for (const kind of ["single", "batch"] as const) {
       moveEditionChatDiff: () => {}, discardChatCandidate: () => {}, applyChatProposal: () => {}
     };
     runInNewContext(script, context);
-    (context.renderEditionChanges as (edition: unknown) => void)(edition);
-    const section = content.children[0]!.children.find((child) => child.tag === "section")!;
+    const panel = (context.renderEditionChanges as (edition: unknown) => Element | null)(edition)!;
+    const details = panel.children.find((child) => child.className === "edition-review-details")!;
+    const section = details.children.find((child) => child.className.includes("changes-review"))!;
     const navigation = section.children.find((child) => child.className === "edition-chat-diff-navigation")!;
     const field = section.children.find((child) => child.tag === "field-host")!;
     const groups = section.children.find((child) => child.className === "changes-groups")!;

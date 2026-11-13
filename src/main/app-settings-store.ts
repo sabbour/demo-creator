@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
-import { chatModelPreferenceSchema, type ChatModelPreference } from "../shared/app-settings.js";
+import { chatModelPreferenceSchema, requestDiagnosticsSettingSchema, type ChatModelPreference } from "../shared/app-settings.js";
 import { parseProjectSettings } from "./project-settings-format.js";
 import { isSavedTools } from "./video-tools-settings-format.js";
 
@@ -19,6 +19,7 @@ interface DocumentV2 {
   videoTools?: unknown;
   projects?: Record<string, unknown>;
   packPreview?: unknown;
+  showRequestDiagnostics?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -57,8 +58,9 @@ export class AppSettingsStore {
         const raw: unknown = JSON.parse(bytes.toString("utf8"));
         if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) throw new Error();
         const allowed = raw.schemaVersion === 1
-          ? ["schemaVersion", "copilot"] : ["schemaVersion", "copilot", "videoTools", "projects", "packPreview"];
+          ? ["schemaVersion", "copilot"] : ["schemaVersion", "copilot", "videoTools", "projects", "packPreview", "showRequestDiagnostics"];
         if (Object.keys(raw).some(key => !allowed.includes(key)) ||
+            (raw.showRequestDiagnostics !== undefined && typeof raw.showRequestDiagnostics !== "boolean") ||
             (raw.copilot !== undefined && !isRecord(raw.copilot)) ||
             (raw.videoTools !== undefined && !isRecord(raw.videoTools)) ||
             (raw.projects !== undefined && (!isRecord(raw.projects) ||
@@ -71,6 +73,7 @@ export class AppSettingsStore {
           ...(raw.copilot === undefined ? {} : { copilot: raw.copilot }),
           ...(raw.videoTools === undefined ? {} : { videoTools: raw.videoTools }),
           ...(raw.packPreview === undefined ? {} : { packPreview: raw.packPreview }),
+          ...(typeof raw.showRequestDiagnostics === "boolean" ? { showRequestDiagnostics: raw.showRequestDiagnostics } : {}),
           ...(isRecord(raw.projects) ? { projects: raw.projects } : {})
         };
         if (raw.schemaVersion === 2) {
@@ -180,6 +183,16 @@ export class AppSettingsStore {
   async setChatModelPreference(preference: ChatModelPreference): Promise<void> {
     const validated = chatModelPreferenceSchema.parse(preference);
     return this.update(document => { document.copilot = validated; });
+  }
+
+  async getRequestDiagnostics(): Promise<boolean> {
+    await this.ensureLoaded();
+    return this.document.showRequestDiagnostics ?? false;
+  }
+
+  setRequestDiagnostics(enabled: boolean): Promise<void> {
+    const validated = requestDiagnosticsSettingSchema.parse(enabled);
+    return this.update(document => { document.showRequestDiagnostics = validated; });
   }
 
   async getVideoTools(): Promise<unknown> {

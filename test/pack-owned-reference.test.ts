@@ -81,3 +81,46 @@ test("saved Pack reference resolves only for its current workspace owner", async
   await assert.rejects(() => workspaces.listReferences(otherWindow, reloadedOwner), /open a pack workspace/i);
   workspaces.close(otherWindow);
 });
+
+test("a saved Pack opens its references under the workspace owner", async (t) => {
+  const directory = path.resolve("test", "fixtures", "reference-browser", `pack-create-ref-${randomUUID()}`);
+  await mkdir(directory, { recursive: true });
+  const root = await realpath(directory);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const ownerWindow = window();
+  const owners = new PackCreatorBrowserOwnerRegistry();
+  const store = new PackStore(root);
+  const workspaces = new PackCreatorWorkspaceService({
+    store,
+    model: {
+      isModelAvailable: () => false,
+      generatePackCandidate: async () => { throw new Error("No model request is expected."); }
+    },
+    createEvidenceStore: () => new PackCreatorEvidenceStore(),
+    browserOwners: owners,
+    workspaceOwnerDirectory: (id) => existsSync(store.workspaceDirectory(id))
+      ? store.workspaceDirectory(id) : root,
+    onSnapshot: () => undefined,
+  });
+
+  const created = await workspaces.createSaved(ownerWindow, {
+    schemaVersion: 1,
+    productName: "Reference Product",
+    surfaces: ["Product home"],
+    references: ["https://example.test/product"],
+  });
+  const owner = owners.getBinding(ownerWindow)!;
+  assert.equal(owner.workspaceId, created.workspaceId);
+  assert.equal(owner.canonicalWorkspaceDirectory,
+    await realpath(store.workspaceDirectory(created.workspaceId)));
+  assert.deepEqual(await workspaces.listReferences(ownerWindow, {
+    workspaceId: owner.workspaceId,
+    revision: owner.revision,
+    ownerGeneration: owner.ownerGeneration,
+  }), [{
+    referenceId: created.brief.sourceIds[0],
+    url: "https://example.test/product",
+  }]);
+
+  workspaces.close(ownerWindow);
+});

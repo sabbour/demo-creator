@@ -44,13 +44,41 @@ async function run() {
   await new Promise((resolve) => otherServer.listen(0, "127.0.0.1", resolve));
   const otherUrl = `http://127.0.0.1:${otherServer.address().port}/`;
   const window = new BrowserWindow({ width: 800, height: 600, show: true });
+  for (const [options, enabled] of [
+    [undefined, false],
+    [{ fixtureDebugging: { port: await freePort() } }, false],
+    [{ authorReference: true }, true]
+  ]) {
+    const modeProfile = fs.mkdtempSync(path.join(repoRoot, "test", "browser-sso-profile-"));
+    const modeHost = options
+      ? new addon.WebView2Host(window.getNativeWindowHandle(), modeProfile, options)
+      : new addon.WebView2Host(window.getNativeWindowHandle(), modeProfile);
+    const diagnostics = [];
+    modeHost.onDiagnostic((event) => diagnostics.push(event));
+    try {
+      await modeHost.init();
+      assert.equal(await modeHost.waitForProcessExit(0), false);
+      assert.ok(diagnostics.some((event) =>
+        event.step === `os-account-sso-${enabled ? "enabled" : "disabled"}` &&
+        event.hresult === "0x00000000"));
+    } finally {
+      modeHost.close();
+      assert.equal(await modeHost.waitForProcessExit(5000), true);
+      fs.rmSync(modeProfile, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }
   const profile = fs.mkdtempSync(path.join(repoRoot, "test", "browser-agent-control-profile-"));
   const port = await freePort();
   const host = new addon.WebView2Host(window.getNativeWindowHandle(), profile,
     { authorReference: true, agentControlPort: port });
   let exitCode = 0;
+  const diagnostics = [];
+  host.onDiagnostic((event) => diagnostics.push(event));
   try {
     await host.init();
+    assert.equal(await host.waitForProcessExit(0), false);
+    assert.ok(diagnostics.some((event) =>
+      event.step === "os-account-sso-enabled" && event.hresult === "0x00000000"));
     host.setBounds(0, 0, 800, 600);
     host.setVisible(true);
     await host.loadReferenceUrl(siteUrl);
@@ -84,13 +112,16 @@ async function run() {
     assert.deepEqual(control.tools(), []);
     assert.equal(host.state().closed ?? false, false);
     assert.equal(host.currentUri(), siteUrl);
-    console.log(JSON.stringify({ ok: true, finalUrl: host.currentUri(), stateEvents: states.length }));
+    console.log(JSON.stringify({
+      ok: true, finalUrl: host.currentUri(), stateEvents: states.length,
+      osAccountSso: { fixture: false, fixtureDebugging: false, author: true, authorWithAgentControl: true }
+    }));
   } catch (error) {
     exitCode = 1;
     console.error(error);
   } finally {
     host.close();
-    await host.waitForProcessExit(5000).catch(() => false);
+    assert.equal(await host.waitForProcessExit(5000), true);
     server.close();
     otherServer.close();
     window.destroy();
@@ -99,4 +130,7 @@ async function run() {
   }
 }
 
-void run();
+void run().catch((error) => {
+  console.error(error);
+  app.exit(1);
+});

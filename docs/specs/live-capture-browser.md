@@ -46,6 +46,18 @@ connect to it. Acceptance of the approach does not establish implementation,
 test, release, or deployment evidence. See
 [ADR 0019](../architecture/decisions/0019-main-owned-live-browser-control.md).
 
+**Windows sign-in correction — user directed on 2026-11-12.** When the
+author opens the app-owned browser, enable the documented WebView2
+`AllowSingleSignOnUsingOSPrimaryAccount` setting for Windows account SSO.
+This restores the API-mode configuration from the
+[original spike](../architecture/decisions/0014-authenticated-reference-capture.md#evidence-and-limits).
+Synthetic fixture hosts keep SSO off. Site sign-in, MFA, consent, and
+Conditional Access remain with Windows, the site, and the author.
+When native initialization stops before requesting a WebView2 environment,
+successful native close confirms that this host launched no browser process.
+Remove its owned profile and permit another open. After environment creation
+starts, retain the existing process-exit confirmation requirement.
+
 **Shared browser pane and icon controls — Approved on 2026-11-11.** Ahmed
 Sabbour approved CAP-26's browser pane for Pack creation, Pack editing, Pack
 preview, Resources, and recording preview. It replaces only CAP-24's
@@ -314,11 +326,12 @@ ownership, add replacement ownership machinery, or infer acceptance.
 Open a public page only after the author chooses an HTTPS reference
 and chooses to open it. Main resolves its saved URL and applies C2; the
 renderer does not supply browser arguments, a profile, a native handle, a
-task, or a driver. Public mode uses a fresh isolated profile and SSO off. It uses no remote
+task, or a driver. Public mode uses a fresh isolated profile. It uses no remote
 debugging endpoint or synthetic observation adapter; main/native may use only
 the bounded internal CDP methods in C3. A site may use normal sign-in
-in the app-owned profile without Connect. OS SSO requires the explicit
-Connect action under C2; never silently inherit OS SSO or another profile.
+in the app-owned profile without Connect. The 2026-11-12 sign-in correction
+enables Windows account SSO for the author browser at startup. Keep the
+app-owned profile separate from the author's personal browser profile.
 
 Public mode starts in `app`, with `driverKind: "none"` and `taskBound: false`.
 Here `app` means that main may admit an explicit local read/capture. No agent
@@ -1377,8 +1390,9 @@ type ReferenceSiteConnectionV3 = {
 
 `connectReferenceSite(input: ReferenceSiteActionV3)` resolves the saved
 reference and live browser owner in main. The explicit Connect action
-lets main acquire a sign-in lease and, when needed, enable documented
-`AllowSingleSignOnUsingOSPrimaryAccount`. This is not restricted to Azure
+lets main acquire a sign-in lease. The author browser already enables
+documented `AllowSingleSignOnUsingOSPrimaryAccount` at startup under the
+2026-11-12 sign-in correction. This is not restricted to Azure
 or any origin list. No profile path, token, or native SSO flag comes from
 the caller. The browser remains manual during sign-in.
 It returns `Promise<ReferenceSiteConnectionV3>` after bounded initialization,
@@ -1813,6 +1827,7 @@ The following cases belong to the wider Proposed M2 flow:
 | Binding, selection and cache stay safe (CAP-23). | Change owner, account, connection/sign-out, authorized destination, tenant/subscription, security authority, request/target and cancellation during every asynchronous phase and before dispatch. Assert affected supply is revoked or fails closed on uncertainty, without silent recapture or rebind. Separately prove navigation alone preserves the sealed snapshot. Verify exact digest and selected bytes, bounded memory, timestamp on reuse, and no disk cache or raw text cache. | Planned |
 | M1d-C1 resolves a real project/window lifetime without fixture authority. | With ProjectStore/window fakes, cover missing or wrong-window association, canonical path/link identity, disk version changes, overlapping profile roots, owner-request versus page-request IDs, ambiguous Pack/project ownership, same-byte reload, disposal, and invalidation during each asynchronous check. Assert admission closes before notifications and old completions cannot reopen or affect another owner. | Planned |
 | M1d-C2 permits author browsing/sign-in without address or dependency blocking. | Provider/browser fixtures cover previously unknown sites, Azure portal dependencies, redirects/federation, frames/resources/WebSockets, and normal sign-in followed by read and normal Send without Connect. Assert no address filter or dependency inventory gate, while C1-owned profile isolation, duplicate/late Connect, Disconnect/cleanup, C3 extraction boundaries, and no credential export remain. Actual browser/site failures are shown; no live-site run is authorized here. | Planned |
+| The author browser uses supported Windows account SSO at startup. | Exercise Project and Pack startup with and without the agent-control port. Assert `authorReference: true` reaches native startup and enables `AllowSingleSignOnUsingOSPrimaryAccount`; ordinary and debugging fixture hosts keep it disabled. Run the native host with loopback Playwright control. Restart the app, open the affected site, and complete sign-in, MFA, and consent to exercise the tenant's Conditional Access policy. | Planned |
 | Normal sign-in supports a local read in manual control. | In a normal browsing lease at revision 0, sign in, close any sign-in popup, and request each representation while `manual`, without using public Return. Verify the same owned host releases focus, closes and verifies its gate, captures with the new epoch, drains, and acknowledges restored manual input before preview. Verify normal Send supplies the exact selected snapshot without Connect, Return, separate approval, or auto-send. Race queued input, page change, stale selectors, concurrent reads/handoffs, popup, overlay and layout changes, cancellation, timeout, text redaction, owner/lease/security changes, and late completion. Assert failed or cancelled evidence is not published or supplied; uncertain gate, drain, binding, or restoration closes the host. Native gate, focus and restore proof is separate from the public Return proof and remains required. | Planned |
 | C2 popup clarification preserves owned sign-in behavior. | Exercise user- and script-created requests, initial blank and redirects, opener messaging and close, named-window reuse, limits and nested requests. Check all-view gate/overlay, stale creation and close, fixture denial, navigation and permission restrictions. Verify subscription before controller creation, including a matching exit before teardown that remains available after controller close. Test later, missing and mismatched exits, a live process, and subscription uncertainty. Deletion follows confirmed exit only; transient deletion failures get bounded retry, and uncertain exit or failed deletion returns cleanup-pending. Verify that popup evidence and implicit model supply remain blocked. | Planned |
 | M1d-C3 samples acquisition and enforces text scope. | Test clipping, occlusion, frame limits and unsupported visibility; race DOM, canvas, video, viewport and navigation changes. Verify matching observation pairs, bounded mismatch retries, internal-only raw text, unselected samples and comparison hashes, timestamps, overflow and drain failure. Exercise large hidden and visible DOM, bounded node visits and text chunks, serialized output, and a PNG stream fake that rejects overflow, seeks and size changes beyond the limit. Assert no excluded text or partial PNG is exposed. Include a canvas change between equal samples and assert no claim of continuous or atomic coherence. Later visual changes must not invalidate the sealed snapshot. | Planned |

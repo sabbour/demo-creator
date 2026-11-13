@@ -3,6 +3,7 @@ import test from "node:test";
 import { normalizeBrowserAddress } from "../src/renderer/browser-address.js";
 
 test("adds HTTPS to a bare website address", () => {
+  assert.equal(normalizeBrowserAddress("contoso.com"), "https://contoso.com");
   assert.equal(normalizeBrowserAddress("google.com"), "https://google.com");
   assert.equal(
     normalizeBrowserAddress("  www.example.com/path?q=one  "),

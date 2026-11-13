@@ -362,6 +362,45 @@ test("draft failures reach workspace status only for the current generation", as
   assert.equal(stale.messages.some((message) => message.text === "Late draft failure."), false);
 });
 
+test("draft failure releases the workspace while chat state saves", async () => {
+  const source = await readRendererSource();
+  const failed = makeDraftContext(async () => {
+    throw new Error("Draft service failed.");
+  });
+  Object.assign(failed.context, {
+    saving: false,
+    chatBusy: false,
+    welcomeRequestActive: false,
+    welcomeStopping: false,
+    resourceBusy: false,
+    projectTransitioning: false,
+    imageMarkupOpen: false
+  });
+  failed.context.isWorkspaceBusy = loadFunction(source, "isWorkspaceBusy", failed.context);
+
+  let releaseSave!: (saved: boolean) => void;
+  let signalSaveStarted!: () => void;
+  const saveStarted = new Promise<void>((resolve) => { signalSaveStarted = resolve; });
+  const pendingSave = new Promise<boolean>((resolve) => { releaseSave = resolve; });
+  let saveCount = 0;
+  failed.context.persistChatState = () => {
+    saveCount += 1;
+    if (saveCount === 1) return Promise.resolve(true);
+    signalSaveStarted();
+    return pendingSave;
+  };
+
+  const generate = loadFunction(source, "generateDraft", failed.context);
+  const generation = generate();
+  await saveStarted;
+  const workspaceBusyDuringSave = (failed.context.isWorkspaceBusy as () => boolean)();
+  releaseSave(true);
+  await generation;
+
+  assert.equal(workspaceBusyDuringSave, false);
+  assert.equal(failed.notices.at(-1)?.[0], "Draft service failed.");
+});
+
 test("Changes actions pass Apply and Discard promises to the existing run handler", async () => {
   const source = await readRendererSource();
   const declaration = findFunction(source, "renderEditionChanges");
@@ -704,7 +743,6 @@ test("single and batch proposals wait for acceptance and permit a follow-up", as
     assert.equal(single.context.chatRequestActive, false);
     calls.push("single");
   };
-  loadFunction(source, "applyReturnedChatProposal", single.context);
   await (loadFunction(source, "sendChatRequest", single.context)() as Promise<void>);
 
   const batch = makeChatRequestContext(async () => {
@@ -731,7 +769,6 @@ test("single and batch proposals wait for acceptance and permit a follow-up", as
     assert.equal(batch.context.chatRequestActive, false);
     calls.push("batch");
   };
-  loadFunction(source, "applyReturnedChatProposal", batch.context);
   await (loadFunction(source, "sendChatRequest", batch.context)() as Promise<void>);
 
   assert.deepEqual(calls, []);
@@ -745,18 +782,19 @@ test("single and batch proposals wait for acceptance and permit a follow-up", as
   assert.deepEqual(calls, []);
 });
 
-test("description drafts auto-apply after generation state clears", async () => {
+test("description drafts wait for explicit acceptance", async () => {
   const source = await readRendererSource();
+  const candidate = {
+    candidateId: "draft-candidate",
+    projectId: "project-1",
+    projectVersion: "version-1",
+    editionId: "edition-1",
+    message: "Draft proposal.",
+    story: { cues: [{}] },
+    diff: [{}]
+  };
   const draft = makeDraftContext(async () => ({
-    candidate: {
-      candidateId: "draft-candidate",
-      projectId: "project-1",
-      projectVersion: "version-1",
-      editionId: "edition-1",
-      message: "Draft proposal.",
-      story: { cues: [{}] },
-      diff: [{}]
-    },
+    candidate,
     details: { requestId: "draft-request" }
   }));
   let applyCalls = 0;
@@ -765,9 +803,15 @@ test("description drafts auto-apply after generation state clears", async () => 
     assert.equal(draft.context.chatRequestActive, false);
     applyCalls += 1;
   };
-  loadFunction(source, "applyReturnedChatProposal", draft.context);
   await (loadFunction(source, "generateDraft", draft.context)() as Promise<void>);
 
+  assert.equal(applyCalls, 0);
+  assert.equal(draft.context.chatCandidate, candidate);
+  assert.equal(draft.messages.at(-1)?.outcome, "candidate");
+  assert.equal(draft.notices.at(-1)?.[0], "The draft is ready. Review it before you apply changes.");
+  assert.equal(draft.notices.some(([notice]) => notice.includes("checking permission")), false);
+
+  await (draft.context.applyChatProposal as () => Promise<void>)();
   assert.equal(applyCalls, 1);
 });
 
@@ -858,7 +902,6 @@ test("reviewed-page batch candidates wait for explicit acceptance", async () => 
       }
     }
   };
-  loadFunction(source, "applyReturnedChatProposal", context);
   await (loadFunction(source, "sendM1dReviewedPage", context)() as Promise<void>);
 
   assert.equal(applyCalls, 0);
@@ -969,8 +1012,10 @@ test("normal Chat Send uses the reviewed page snapshot and blocks unreviewed edi
   const context: TestContext = {
     Error,
     project: { id: "project-1" },
+    packScreen: false,
     chatMessageInput: { value: "Show the reviewed page." },
     isClearChatCommand: () => false,
+    isHomeDestination: () => false,
     chatRequestActive: false,
     m1dPageEvidence: { requestId: "page-request" },
     m1dPageReview: { maySend: true },
@@ -998,7 +1043,7 @@ test("normal Chat Send uses the reviewed page snapshot and blocks unreviewed edi
   assert.deepEqual(calls, ["reviewed-page", "render", "chat"]);
 });
 
-test("ordinary reference navigation closes Pack before opening the project canvas", async () => {
+test("ordinary reference navigation closes Pack before opening References", async () => {
   const source = await readRendererSource();
   const project = { id: "project-1", editions: [] };
   const chatState = { canvases: [], activeCanvasInstanceId: "" };
@@ -1011,6 +1056,7 @@ test("ordinary reference navigation closes Pack before opening the project canva
     project,
     chatState,
     isWorkspaceBusy: () => false,
+    actionFormDraft: null,
     runPackOperation: (action: () => Promise<void>) => {
       packOperation = action();
       return packOperation;
@@ -1018,6 +1064,7 @@ test("ordinary reference navigation closes Pack before opening the project canva
     closePackWorkspace: async () => {
       closedPack = true;
       context.packScreen = false;
+      return true;
     },
     clearChatRequestDetails: () => {},
     newId: () => "reference-canvas",

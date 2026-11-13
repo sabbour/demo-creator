@@ -12,7 +12,7 @@ import type {
   PackCreatorEvidenceReader,
   PackEvidenceContentV1,
 } from "./pack-creator-tools.js";
-import type { PackDraftPackageV1 } from "./pack-store.js";
+import type { PackDraftPackageV1, PackStoredEvidenceV1 } from "./pack-store.js";
 
 interface StoredEvidence extends PackEvidenceContentV1 {
   receipt: PackEvidenceReceiptV1;
@@ -75,6 +75,16 @@ export class PackCreatorEvidenceStore implements PackCreatorEvidenceReader {
         bytes,
         mimeType: file.mime,
         ...(licenseBytes ? { licenseBytes } : {}),
+      });
+    }
+  }
+
+  restoreEvidence(evidence: readonly PackStoredEvidenceV1[]): void {
+    for (const item of evidence) {
+      this.register(item.receipt, {
+        bytes: item.bytes,
+        mimeType: item.mimeType,
+        ...(item.licenseBytes ? { licenseBytes: item.licenseBytes } : {}),
       });
     }
   }

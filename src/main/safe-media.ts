@@ -85,6 +85,40 @@ export function renderSafeSvg(source: Buffer): Buffer {
   return Buffer.from(safeSvgRenderer(source).render().asPng());
 }
 
+export function transformSafeSvgIds(source: Buffer, prefix: string): Buffer {
+  safeSvgRenderer(source);
+  if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/u.test(prefix)) {
+    throw new Error("The SVG asset prefix is invalid.");
+  }
+  const svg = new TextDecoder("utf-8", { fatal: true }).decode(source);
+  const ids = [...svg.matchAll(/\bid=(["'])([^"']+)\1/gu)].map((match) => match[2]!);
+  const idPattern = /^[A-Za-z_][A-Za-z0-9_.:-]*$/u;
+  if (new Set(ids).size !== ids.length || ids.some((id) => !idPattern.test(id))) {
+    throw new Error("This SVG has invalid or duplicate IDs.");
+  }
+  const idMap = new Map(ids.map((id) => [id, `${prefix}-${id}`]));
+  const rewrite = (id: string): string => {
+    const mapped = idMap.get(id);
+    if (!mapped) throw new Error(`This SVG refers to an unknown ID "${id}".`);
+    return mapped;
+  };
+  for (const match of svg.matchAll(/url\(([^)]*)\)/giu)) {
+    const reference = /^\s*(["']?)#([A-Za-z_][A-Za-z0-9_.:-]*)\1\s*$/u.exec(match[1]!);
+    if (!reference) throw new Error("This SVG has an unsupported URL reference.");
+    rewrite(reference[2]!);
+  }
+  const transformed = svg
+    .replace(/\bid=(["'])([^"']+)\1/gu, (_match, quote: string, id: string) => `id=${quote}${rewrite(id)}${quote}`)
+    .replace(/url\((\s*)(["']?)#([A-Za-z_][A-Za-z0-9_.:-]*)\2(\s*)\)/gu,
+      (_match, before: string, quote: string, id: string, after: string) =>
+        `url(${before}${quote}#${rewrite(id)}${quote}${after})`)
+    .replace(/\b((?:[\w.-]+:)?href)=(["'])#([^"']+)\2/gu,
+      (_match, attribute: string, quote: string, id: string) => `${attribute}=${quote}#${rewrite(id)}${quote}`);
+  const result = Buffer.from(transformed, "utf8");
+  safeSvgRenderer(result);
+  return result;
+}
+
 export function safeSvgRenderer(source: Buffer): Resvg {
   const svg = source.toString("utf8");
   if (

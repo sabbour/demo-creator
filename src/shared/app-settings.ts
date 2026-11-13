@@ -2,8 +2,12 @@ import { z } from "zod";
 
 export const appSettingsChannels = {
   getChatModel: "app-settings:get-chat-model",
-  setChatModel: "app-settings:set-chat-model"
+  setChatModel: "app-settings:set-chat-model",
+  getRequestDiagnostics: "app-settings:get-request-diagnostics",
+  setRequestDiagnostics: "app-settings:set-request-diagnostics"
 } as const;
+
+export const requestDiagnosticsSettingSchema = z.boolean();
 
 export const chatModelPreferenceSchema = z.object({
   modelId: z.string().min(1).max(256),

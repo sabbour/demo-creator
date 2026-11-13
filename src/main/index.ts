@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, screen, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, screen, shell } from "electron";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
@@ -33,11 +33,14 @@ import { browserAgentChannels } from "../shared/browser-agent.js";
 import { ProjectReferenceOwnerResolverV3 } from "./project-reference-owner.js";
 import { PackCreatorBrowserOwnerRegistry } from "./pack-creator-owner.js";
 import { PackCreatorWorkspaceService } from "./pack-creator-workspace.js";
+import { PackIconCollectionWorkspaceService } from "./pack-icon-collection-workspace.js";
+import { PackIconCollectionStore } from "./pack-icon-collection-store.js";
 import { PackCreatorEvidenceStore } from "./pack-creator-evidence.js";
 import { PackStore } from "./pack-store.js";
 import { registerPackWorkspaceIpc } from "./pack-workspace-ipc.js";
 import { registerPackCreatorIpc } from "./pack-creator-ipc.js";
 import { packCreatorIpcChannels } from "../shared/pack-creator-ipc.js";
+import { packIconCollectionIpcChannels } from "../shared/pack-icon-collection-ipc.js";
 import { PackBuildService } from "./pack-build-service.js";
 import { PackLibraryStore } from "./pack-library-store.js";
 import { PackPreviewHost } from "./pack-preview-host.js";
@@ -491,6 +494,16 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
     return existsSync(directory) ? directory : app.getPath("userData");
   },
   captureBrowser: (window, browserId) => referenceBrowser.captureLocal(window, browserId),
+  decodeImage: (bytes) => {
+    try {
+      const image = nativeImage.createFromBuffer(Buffer.from(bytes));
+      if (image.isEmpty()) return null;
+      const { width, height } = image.getSize();
+      return { width, height };
+    } catch {
+      return null;
+    }
+  },
   builder: packBuilder,
   library: packLibrary,
   previewHost: packPreviewHost,
@@ -499,6 +512,34 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
       window.webContents.send(packCreatorIpcChannels.changed, snapshot);
     }
   }
+});
+const packIconCollectionStore = new PackIconCollectionStore(app.getPath("userData"));
+const packIconCollections = new PackIconCollectionWorkspaceService({
+  store: packIconCollectionStore,
+  library: packLibrary,
+  chooseSourceFiles: async (window) => {
+    const result = await dialog.showOpenDialog(window, {
+      title: "Choose icon source files",
+      properties: ["openFile", "multiSelections"],
+      filters: [{ name: "Icon files", extensions: ["png", "jpg", "jpeg", "webp", "svg"] }],
+    });
+    return result.canceled ? [] : result.filePaths;
+  },
+  decodeImage: (bytes) => {
+    try {
+      const image = nativeImage.createFromBuffer(Buffer.from(bytes));
+      if (image.isEmpty()) return null;
+      const { width, height } = image.getSize();
+      return { width, height };
+    } catch {
+      return null;
+    }
+  },
+  onSnapshot: (window, snapshot) => {
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send(packIconCollectionIpcChannels.changed, snapshot);
+    }
+  },
 });
 const referenceBrowser = new ReferenceBrowserController({
   tempDirectory: app.getPath("temp"),
@@ -583,7 +624,12 @@ registerPackWorkspaceIpc({
   workspaces: packWorkspaces,
   browser: referenceBrowser
 });
-registerPackCreatorIpc({ ipcMain, requireTrustedWindow: requireTrustedAppWindow, workspaces: packWorkspaces });
+registerPackCreatorIpc({
+  ipcMain,
+  requireTrustedWindow: requireTrustedAppWindow,
+  workspaces: packWorkspaces,
+  iconCollections: packIconCollections,
+});
 registerPackPreviewSettingsIpc(ipcMain, requireTrustedAppWindow, packPreviewSettings);
 packPreviewSettings.setOnChange(() => packPreviewHost.close("stale"));
 const voiceOwnerIds = new WeakMap<BrowserWindow, string>();

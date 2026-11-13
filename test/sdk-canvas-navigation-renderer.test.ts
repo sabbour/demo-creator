@@ -10,6 +10,7 @@ type TestContext = Record<string, unknown>;
 type TestFunction = (...args: unknown[]) => unknown;
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
+  context.actionFormDraft ??= null;
   const file = ts.createSourceFile("renderer.ts", source, ts.ScriptTarget.Latest, true);
   const declaration = file.statements.find((statement) =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === name
@@ -20,6 +21,36 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
   }).outputText;
   runInNewContext(`${javascript}\nglobalThis.__rendererFunction = ${name};`, context);
   return context.__rendererFunction as TestFunction;
+}
+
+type HostNode = {
+  hidden: boolean;
+  disabled: boolean;
+  id: string;
+  className: string;
+  textContent: string;
+  children: HostNode[];
+  classList: { toggle(name: string, force?: boolean): void; add(...names: string[]): void };
+  append(...items: HostNode[]): void;
+  replaceChildren(...items: HostNode[]): void;
+  setAttribute(name: string, value: string): void;
+  contains(node: unknown): boolean;
+};
+
+function hostNode(): HostNode {
+  return {
+    hidden: false,
+    disabled: false,
+    id: "",
+    className: "",
+    textContent: "",
+    children: [],
+    classList: { toggle() {}, add() {} },
+    append(...items) { this.children.push(...items); },
+    replaceChildren(...items) { this.children = [...items]; },
+    setAttribute() {},
+    contains: () => false
+  };
 }
 
 test("SDK canvas navigation acknowledges guarded local application only", async () => {
@@ -106,4 +137,93 @@ test("SDK canvas navigation acknowledges guarded local application only", async 
   assert.equal(editorCanvas.selectedActionId, cue.actions[0]!.id);
   assert.equal(editorCanvas.draft, draft);
   assert.equal(notices.length, 2);
+});
+
+test("renderCanvasHost keeps Home and Pack content visible and switches to the active browser", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const canvasTabs = hostNode();
+  const canvasWorkArea = hostNode();
+  const browserHost = hostNode();
+  const canvasTitle = hostNode();
+  const closeCanvas = hostNode();
+  const canvasHost = hostNode();
+  const context: TestContext = {
+    project: null,
+    homeSelected: false,
+    packScreen: false,
+    chatState: null,
+    view: { kind: "project" },
+    m1dBrowserPaneOpen: false,
+    m1dReferenceBrowserState: null,
+    m1dBrowserTabActive: false,
+    m1dBrowserOperationPending: false,
+    sdkCanvasAvailability: new Map(),
+    canvasTabs,
+    canvasWorkArea,
+    browserHost,
+    canvasTitle,
+    isHomeDestination: () => !context.project || context.homeSelected,
+    document: {
+      activeElement: null,
+      createElement: () => hostNode(),
+      getElementById: () => null
+    },
+    HTMLElement: class HTMLElement {},
+    HTMLInputElement: class HTMLInputElement {},
+    HTMLTextAreaElement: class HTMLTextAreaElement {},
+    mustGet: (selector: string) => selector === "#close-canvas" ? closeCanvas : canvasHost,
+    button: (label: string) => Object.assign(hostNode(), { textContent: label }),
+    browserIconButton: () => hostNode(),
+    fluentTextElement: (_tag: string, text: string) => Object.assign(hostNode(), { textContent: text }),
+    updateFluentButton: () => {},
+    canvasLabel: () => "Editor",
+    getMentionDisplayLabel: () => null,
+    selectWorkspaceCanvasTab: () => {},
+    selectBrowserCanvasTab: () => {},
+    createM1dReferenceBrowserPanel: () => hostNode(),
+    updateM1dReferenceBrowserPanel: () => {}
+  };
+  const renderCanvasHost = loadFunction(source, "renderCanvasHost", context);
+  const renderSharedBrowserPane = loadFunction(source, "renderSharedBrowserPane", context);
+  const render = () => {
+    renderCanvasHost();
+    renderSharedBrowserPane();
+  };
+
+  render();
+  assert.equal(canvasTitle.textContent, "Welcome");
+  assert.equal(canvasWorkArea.hidden, false);
+  assert.equal(browserHost.hidden, true);
+
+  context.packScreen = true;
+  render();
+  assert.equal(canvasTitle.textContent, "Pack workspace");
+  assert.equal(canvasWorkArea.hidden, false);
+  assert.equal(browserHost.hidden, true);
+
+  context.m1dBrowserPaneOpen = true;
+  context.m1dBrowserTabActive = true;
+  render();
+  assert.equal(canvasTitle.textContent, "Pack workspace");
+  assert.equal(canvasWorkArea.hidden, true);
+  assert.equal(browserHost.hidden, false);
+
+  context.packScreen = false;
+  context.project = {
+    id: "project-1",
+    editions: [{ id: "edition-1", name: "Launch" }]
+  };
+  context.view = { kind: "edition", id: "edition-1" };
+  context.chatState = {
+    canvases: [{
+      instanceId: "editor-1",
+      type: "edition",
+      editionId: "edition-1"
+    }],
+    activeCanvasInstanceId: "editor-1"
+  };
+  render();
+  assert.equal(canvasTitle.textContent, "Launch");
+  assert.equal(canvasWorkArea.hidden, true);
+  assert.equal(browserHost.hidden, false);
 });

@@ -16,6 +16,7 @@ export interface ChatMetadataLoad {
   state: ChatUiState;
   notice: string;
   needsRetry: boolean;
+  status: "restored" | "missing" | "failed";
 }
 
 export class ChatMetadataStore {
@@ -34,7 +35,8 @@ export class ChatMetadataStore {
       return {
         state: structuredClone(pending),
         notice: "Response complete. Retry saving chat metadata before another Send.",
-        needsRetry: true
+        needsRetry: true,
+        status: "restored"
       };
     }
     try {
@@ -43,7 +45,11 @@ export class ChatMetadataStore {
       const migrated = parsed.schemaVersion === 1;
       const state = validateChatUiState(parsed);
       if (state.projectId !== context.project.id) {
-        return this.empty(context, "Saved chat and canvas state did not match this project. The project editor is open.");
+        return this.empty(
+          context,
+          "failed",
+          "Saved chat and canvas state did not match this project. The project editor is open."
+        );
       }
       const recovered = state.projectVersion !== context.version;
       const interruptedRequest = state.messages.some((entry) => entry.outcome === "pending");
@@ -97,13 +103,14 @@ export class ChatMetadataStore {
       return {
         state: validateChatUiState(restored),
         notice: notices.join(" "),
-        needsRetry
+        needsRetry,
+        status: "restored"
       };
     } catch (error) {
       if (isMissing(error)) {
-        return this.empty(context, "No saved chat and canvas state was found. The project editor is open.");
+        return this.empty(context, "missing", "No saved chat and canvas state was found. The project editor is open.");
       }
-      return this.empty(context, "Saved chat and canvas state could not be read. The project editor is open.");
+      return this.empty(context, "failed", "Saved chat and canvas state could not be read. The project editor is open.");
     }
   }
 
@@ -298,11 +305,16 @@ export class ChatMetadataStore {
     }
   }
 
-  private empty(context: OpenProjectContext, notice: string): ChatMetadataLoad {
+  private empty(
+    context: OpenProjectContext,
+    status: "missing" | "failed",
+    notice: string
+  ): ChatMetadataLoad {
     return {
       state: defaultChatUiState(context.project.id, context.version, randomUUID()),
       notice,
-      needsRetry: false
+      needsRetry: false,
+      status
     };
   }
 

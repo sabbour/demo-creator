@@ -1,5 +1,5 @@
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
-import { appSettingsChannels, chatModelPreferenceSchema } from "../shared/app-settings.js";
+import { appSettingsChannels, chatModelPreferenceSchema, requestDiagnosticsSettingSchema } from "../shared/app-settings.js";
 import type { AppSettingsStore } from "./app-settings-store.js";
 
 export function registerAppSettingsIpc(
@@ -9,6 +9,16 @@ export function registerAppSettingsIpc(
   isModelAvailable: (model: string) => boolean,
   isEffortAvailable: (model: string, effort: string) => boolean
 ): () => void {
+  ipc.handle(appSettingsChannels.getRequestDiagnostics, async (event, ...args: unknown[]) => {
+    requireTrustedWindow(event);
+    if (args.length) throw new Error("Request diagnostics settings do not accept a payload.");
+    return settings.getRequestDiagnostics();
+  });
+  ipc.handle(appSettingsChannels.setRequestDiagnostics, async (event, ...args: unknown[]) => {
+    requireTrustedWindow(event);
+    if (args.length !== 1) throw new Error("Request diagnostics settings need one boolean.");
+    await settings.setRequestDiagnostics(requestDiagnosticsSettingSchema.parse(args[0]));
+  });
   ipc.handle(appSettingsChannels.getChatModel, async (event, ...args: unknown[]) => {
     requireTrustedWindow(event);
     if (args.length) throw new Error("Chat model settings do not accept a payload.");
@@ -25,6 +35,8 @@ export function registerAppSettingsIpc(
     await settings.setChatModelPreference(preference);
   });
   return () => {
+    ipc.removeHandler(appSettingsChannels.getRequestDiagnostics);
+    ipc.removeHandler(appSettingsChannels.setRequestDiagnostics);
     ipc.removeHandler(appSettingsChannels.getChatModel);
     ipc.removeHandler(appSettingsChannels.setChatModel);
   };

@@ -47,11 +47,14 @@ try {
   await page.getByRole("button", { name: "New Pack", exact: true }).click();
   await page.getByRole("heading", { name: "Pack workspace", exact: true }).first().waitFor();
   assert.equal(await page.locator("#chat-panel").isVisible(), false, "Pack must not use the project chat");
+  await page.getByLabel("Product ID").fill("fixture-product");
   await page.getByLabel("Product name").fill("Fixture product");
+  await page.getByLabel("Creation request").fill("Create a fixture screen.");
+  await page.getByLabel("Surface ID").fill("overview");
   await page.getByLabel("Surface description").fill("Fixture surface");
-  await page.getByLabel("What do you want to create?").fill("Create a fixture screen.");
   await page.getByRole("button", { name: "Create workspace" }).click();
-  await page.getByRole("heading", { name: "Fixture product" }).waitFor();
+  await page.locator("#content").getByRole("button", { name: "Close workspace" }).waitFor();
+  await page.locator("#content").getByRole("button", { name: "References", exact: true }).click();
   await page.getByLabel("Website address").fill(address);
   await page.locator("#content").getByRole("button", { name: "Add reference" }).click();
   await page.getByText(address, { exact: true }).waitFor();
@@ -62,6 +65,8 @@ try {
     "The open project edit was not preserved");
   await page.getByRole("button", { name: "New Pack", exact: true }).click();
   await page.getByRole("button", { name: "Fixture product" }).click();
+  await page.locator("#content").getByRole("button", { name: "Close workspace" }).waitFor();
+  await page.locator("#content").getByRole("button", { name: "References", exact: true }).click();
   await page.getByText(address, { exact: true }).waitFor();
   const staleError = await page.evaluate(async (previous) => {
     const owner = await window.demoCreator.packWorkspace.owner();
@@ -74,9 +79,6 @@ try {
     }
   }, oldOwner);
   assert.match(staleError, /owner changed/i);
-  if (process.env.PACK_SMOKE_SCREENSHOT) {
-    await page.screenshot({ path: process.env.PACK_SMOKE_SCREENSHOT });
-  }
   console.log("PASS: real app created, saved, and reopened a standalone Pack and URL.");
   await page.evaluate(() => {
     window.__packSmokeStates = [];
@@ -85,6 +87,28 @@ try {
   await page.getByRole("button", { name: "Open in browser" }).click();
   await page.getByRole("region", { name: "Website viewport" }).waitFor({ timeout: 20_000 });
   await page.getByRole("region", { name: "Website viewport" }).scrollIntoViewIfNeeded();
+  const browserAddress = page.getByRole("textbox", { name: "Website address" });
+  await browserAddress.waitFor({ state: "visible" });
+  assert.ok((await browserAddress.inputValue()).startsWith(address),
+    "The browser address bar did not show the current page.");
+  const layout = await page.evaluate(() => {
+    const bounds = (selector) => {
+      const { top, bottom } = document.querySelector(selector).getBoundingClientRect();
+      return { top, bottom };
+    };
+    return {
+      host: bounds("#browser-host"),
+      panel: bounds("#shared-browser-panel"),
+      viewport: bounds("#m1d-reference-browser-viewport"),
+      status: bounds("#m1d-reference-browser-status")
+    };
+  });
+  assert.ok(Math.abs(layout.host.bottom - layout.panel.bottom) <= 1, JSON.stringify(layout));
+  assert.ok(Math.abs(layout.viewport.bottom - layout.status.top) <= 1, JSON.stringify(layout));
+  assert.ok(Math.abs(layout.panel.bottom - layout.status.bottom) <= 1, JSON.stringify(layout));
+  if (process.env.PACK_SMOKE_SCREENSHOT) {
+    await page.screenshot({ path: process.env.PACK_SMOKE_SCREENSHOT });
+  }
   for (let attempt = 0; attempt < 100 && visits === 0; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, 200));
   }

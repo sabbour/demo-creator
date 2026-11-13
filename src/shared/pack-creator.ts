@@ -14,6 +14,19 @@ export const packBriefSchemaV1 = z.strictObject({
   sourceIds: z.array(packIdSchema).max(128), requestedCompatibility: packCompatibilitySchemaV1,
 });
 export type PackBriefV1 = z.infer<typeof packBriefSchemaV1>;
+export const packWorkspaceIntakeSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  productName: packTextSchema,
+  surfaces: z.array(packTextSchema).min(1).max(64),
+  references: z.array(z.string().max(8192)).max(128),
+  advanced: z.strictObject({
+    request: z.string().max(4096).optional(),
+    width: z.number().int().min(320).max(7680),
+    height: z.number().int().min(200).max(4320),
+    theme: z.enum(["light", "dark"]),
+  }).optional(),
+});
+export type PackWorkspaceIntakeV1 = z.infer<typeof packWorkspaceIntakeSchemaV1>;
 export const packPlanSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1), requestId: packIdSchema,
   steps: z.array(z.strictObject({
@@ -39,6 +52,33 @@ export const packWorkspaceBindingSchemaV1 = z.strictObject({
   browserEpoch: packRevisionSchema.nullable(),
 });
 export type PackWorkspaceBindingV1 = z.infer<typeof packWorkspaceBindingSchemaV1>;
+export const packSaveAcknowledgementSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  workspaceId: packIdSchema,
+  workspaceRevision: packRevisionSchema,
+  candidateId: packIdSchema.nullable(),
+  candidateRevision: packRevisionSchema.nullable(),
+  candidateHash: packHashSchema.nullable(),
+});
+export type PackSaveAcknowledgementV1 = z.infer<typeof packSaveAcknowledgementSchemaV1>;
+export const packCreationTaskSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  taskId: packIdSchema,
+  sequence: packRevisionSchema,
+  binding: packWorkspaceBindingSchemaV1,
+  status: z.enum(["running", "paused", "completed", "stopped", "failed"]),
+  stage: z.enum([
+    "saving-brief", "preparing-send", "send-review", "generating",
+    "candidate-review", "saving-candidate", "building", "previewing",
+    "preparing-icons", "checking-icons", "review",
+  ]),
+  pauseReason: z.enum([
+    "evidence", "send-review", "candidate-review", "preview-review", "capability", "author-input", "save",
+  ]).nullable(),
+  message: packTextSchema,
+  lastSaved: packSaveAcknowledgementSchemaV1.nullable(),
+});
+export type PackCreationTaskV1 = z.infer<typeof packCreationTaskSchemaV1>;
 export const packBrowserAcknowledgementSchemaV1 = z.strictObject({
   ownerId: packIdSchema, workspaceId: packIdSchema, workspaceRevision: packRevisionSchema,
   requestId: packIdSchema, lifecycleGeneration: packRevisionSchema, epoch: packRevisionSchema,
@@ -99,5 +139,6 @@ export const packWorkspaceSnapshotSchemaV1 = z.strictObject({
   preview: packPreviewStateSchemaV1,
   findings: z.array(packFindingSchemaV1).max(packLimitsV1.diagnostics),
   browser: packBrowserAcknowledgementSchemaV1.nullable(),
+  creationTask: packCreationTaskSchemaV1.nullable().optional(),
 });
 export type PackWorkspaceSnapshotV1 = z.infer<typeof packWorkspaceSnapshotSchemaV1>;

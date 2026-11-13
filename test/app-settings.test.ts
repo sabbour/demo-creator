@@ -104,7 +104,8 @@ test("the app close lifecycle waits for the real settings store with or without 
 });
 
 test("damaged, oversized, or newer settings stay untouched and reject writes", async () => {
-  for (const contents of ["{", '{"schemaVersion":3}', '{"schemaVersion":1,"unknown":{}}', " ".repeat(1_048_577)]) {
+  for (const contents of ["{", '{"schemaVersion":3}', '{"schemaVersion":1,"unknown":{}}',
+    '{"schemaVersion":2,"showRequestDiagnostics":"true"}', " ".repeat(1_048_577)]) {
     const directory = await fixture();
     try {
       const file = path.join(directory, "app-settings.json");
@@ -150,7 +151,44 @@ test("IPC checks the sender, payload, live model and supported effort", async ()
     await set({ trusted: true }, "model", "high");
     assert.deepEqual(await handlers.get(appSettingsChannels.getChatModel)!({ trusted: true }),
       { preference: { modelId: "model", reasoningEffort: "high" }, storageError: null, migrationWarning: null });
+    const getDiagnostics = handlers.get(appSettingsChannels.getRequestDiagnostics)!;
+    const setDiagnostics = handlers.get(appSettingsChannels.setRequestDiagnostics)!;
+    await assert.rejects(getDiagnostics({ trusted: false }));
+    await assert.rejects(getDiagnostics({ trusted: true }, false));
+    await assert.rejects(setDiagnostics({ trusted: false }, true));
+    for (const args of [[], ["true"], [1], [true, false]]) {
+      await assert.rejects(setDiagnostics({ trusted: true }, ...args));
+    }
+    assert.equal(await getDiagnostics({ trusted: true }), false);
+    await setDiagnostics({ trusted: true }, true);
+    assert.equal(await getDiagnostics({ trusted: true }), true);
     unregister();
     assert.equal(handlers.size, 0);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+test("request diagnostics default off for new and older settings and persist independently of model choices", async () => {
+  for (const schemaVersion of [undefined, 1, 2]) {
+    const directory = await fixture();
+    try {
+      const file = path.join(directory, "app-settings.json");
+      const preference = { modelId: "model", reasoningEffort: "" };
+      if (schemaVersion) await writeFile(file, JSON.stringify({ schemaVersion, copilot: preference }));
+      const store = new AppSettingsStore(directory);
+      assert.equal(await store.getRequestDiagnostics(), false);
+      await Promise.all([
+        store.setRequestDiagnostics(true),
+        store.setChatModelPreference(preference)
+      ]);
+      const reloaded = new AppSettingsStore(directory);
+      assert.equal(await reloaded.getRequestDiagnostics(), true);
+      assert.deepEqual((await reloaded.getChatModelPreference()).preference, preference);
+      const failing = new AppSettingsStore(directory, async () => { throw new Error("rename failed"); });
+      await assert.rejects(failing.setRequestDiagnostics(false));
+      assert.equal(await failing.getRequestDiagnostics(), true);
+      assert.equal(await new AppSettingsStore(directory).getRequestDiagnostics(), true);
+      await reloaded.setRequestDiagnostics(false);
+      assert.equal(await new AppSettingsStore(directory).getRequestDiagnostics(), false);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  }
 });

@@ -24,6 +24,7 @@ scenario defaults, or a silently substituted version.
 Goals:
 
 1. Resolve an exact accepted Pack version and compatible component.
+   The proposed icon-only extension also resolves individual icon assets.
 2. Validate required content before preview or compilation executes it.
 3. Keep reference evidence, rights, fidelity, and author acceptance traceable.
 4. Use the same contract for the local library and later ZIP/Git exchange.
@@ -47,9 +48,11 @@ proposals, not an implemented schema.
   listed in that manifest. Parse plain YAML data with the existing safe
   parsing constraints: no aliases, custom executable tags, duplicate keys,
   or unsupported schema versions. `schemaVersion` is integer `1` for this
-  proposed format, independent of the existing Demo schema.
-- **PACKFMT-2:** The manifest requires the following logical records. Lists
-  cannot be empty unless explicitly stated.
+  component format, independent of the existing Demo schema. The proposed
+  icon-only extension below uses format version `2`.
+- **PACKFMT-2:** A component manifest requires the following logical records.
+  Lists cannot be empty unless explicitly stated. PACKFMT-15–19 define the
+  separate proposed icon-only branch.
 
   | Record | Required content |
   | --- | --- |
@@ -221,6 +224,86 @@ proposals, not an implemented schema.
   operations. Later Demo selection resolves this record by exact IDs/hash,
   without copying references or silently upgrading a pin.
 
+### Icon-only collection extension (Proposed)
+
+The current candidate/manifest schemas in `src/shared/packs.ts` require a
+component, and the candidate requires an authorable file.
+`validatePackManifest` also requires a component build and all seven
+component checks. Asset/file roles already represent originals, transformed
+icons, and their evidence links. The proposed extension reuses those records
+without relaxing component validation. See
+[PACK-43](./product-packs.md#pack-43--standalone-icon-only-collections-proposed)
+and [ADR 0021](../architecture/decisions/0021-icon-only-pack-collections.md).
+
+- **PACKFMT-15 — Explicit format branch:** Introduce a strict candidate and
+  manifest branch with `schemaVersion: 2` and `kind: "icon-collection"`.
+  Existing component candidates and manifests retain version `1`, their
+  required source/components, and their unchanged validation/runtime rules.
+  Dispatch by format version and kind before materialization or execution.
+  Unknown versions/kinds fail closed. Do not silently relax v1 minimums or
+  rewrite existing accepted artifacts. This slice adds no v2 component
+  format or automatic migration.
+- **PACKFMT-16 — Reuse asset records:** The icon candidate has empty
+  `components` and authorable `files` lists, and one or more
+  `selectedAssetIds` linked to selected evidence. The materialized manifest
+  has empty `components`, at least one asset, and a non-empty hashed file
+  inventory. Reuse `{assetId, filePath, evidenceId}` and the existing file,
+  rights, and reference records rather than adding an icon catalog or fake
+  source entries. Main validates each selected asset against its reviewed
+  receipt and `pack-asset` permission. Optional SDK assistance uses the same
+  strict candidate contract; local asset selection can construct it without
+  a model call. Model output supplies neither raw icon bytes nor acceptance.
+  Retain originals and deterministic SVG derivatives using the existing
+  `icon-original` and `icon-transformed` roles. An asset's evidence link
+  resolves its original; its file link resolves the packaged icon. Verify
+  the transform from those exact bytes. Source/build code, component-only
+  files, controls, fixtures, and generated wrappers are forbidden.
+- **PACKFMT-17 — Asset boundary and provenance:** Main materializes actual
+  selected source bytes and their license/evidence files under existing
+  path, file-count, byte, hash, and ownership limits. Record a retrieved
+  source's actual revision/hash and origin; a browser screenshot or synthetic
+  fixture cannot stand in for original icon bytes. Extend receipt provenance
+  where required for source-file intake, preserving existing browser receipt
+  meaning rather than inventing a captured product build. Reject unsafe SVG,
+  external loads, unsupported formats, and failed decodes before display.
+  Render supported icons as inert images through app-owned bounded handles,
+  never by injecting SVG into the trusted DOM. The branch has asset-format
+  compatibility, not a React/control runtime, component build result, or
+  fullscreen render profiles. It starts no generated-code helper and grants
+  no network, filesystem, or dependency-install authority to Pack content.
+- **PACKFMT-18 — Kind-specific validation:** Require actual schema/inventory,
+  asset-safety, source-evidence, rights, and deterministic icon-identity
+  results. Retain passing/failing/blocked/not-run outcomes and freshness.
+  Derive applicability from the strict branch: component build, controls,
+  screen style/image-diff checks, and generated-code isolation are not
+  applicable to this code-free collection. Record their applicability and
+  reason separately from passing results; author/model flags cannot waive
+  checks. Bind collection results to the inspected asset inventory,
+  originals, evidence/rights records, transform version, and asset-verifier
+  compatibility. Do not manufacture source/control/runtime hashes.
+  A collection manifest remains `draft` while required results are
+  incomplete; `validated-candidate` requires all applicable results to pass
+  on current inputs. Exact author acceptance remains a separate library
+  operation. Reuse atomic installation and the external acceptance record.
+  Compute the v2 package hash with the PACKFMT-14 tuple algorithm, using `2`
+  as the leading format value; retain `1` and existing hashes for v1.
+  Runtime acceptance for component Packs remains unchanged.
+- **PACKFMT-19 — Direct asset reuse:** Add a proposed logical
+  `PackAssetRef` of `{packId, packVersion, assetId}`, distinct from
+  `PackComponentRef`. The consuming project's exact lock also records the
+  accepted package hash and asset-format compatibility. Bind it to an
+  authored icon/image position without requiring or inventing a component.
+  A versioned cue/edition extension carries asset bindings; do not write an
+  unsupported field into an old document that would strip it on reopen.
+  Preserve old project schemas and component references; any document
+  upgrade is explicit and preserves its story, actions, and references.
+  Selection and project serialization remain separate from library creation.
+  Main resolves only the exact accepted package and declared asset bytes;
+  altered, missing, draft, or incompatible content blocks the affected use.
+  No latest-version fallback, copied project reference, model-send grant,
+  or dependency download is implied. Revalidate each claimed consuming
+  preview/export profile before reporting support.
+
 ## Contracts and boundaries
 
 - Pack Creator owns candidates and hash-bound acceptance. The library owns
@@ -272,6 +355,9 @@ last valid edition and names the incompatible component/control/fixture.
 | Structured creation saves an editable canonical Pack candidate without a Demo project. | With an offline injected SDK response, emit the strict response, materialize receipt-owned assets, serialize safe YAML, validate all listed files/IDs/hashes, close and reopen locally, then change a fixture/control/source file and revalidate. Reject extra fields, unsupported source/imports, invented receipts, unsafe paths, and stale acceptance. | Planned; offline implementation validation, not native/model/Azure acceptance |
 | Generated Pack code runs only inside the verified preview boundary. | Run the packaged native acceptance tests in ADR 0017, including adversarial code, denial of network and host access, display ownership, bounded bridge and transport, stale bindings, and process-tree cleanup. | Planned |
 | Incomplete evidence and interrupted library installation cannot become acceptance. | Seed blocked/not-run fidelity and rights results; assert draft save is allowed but install is denied. Interrupt writes before the accepted record, alter a same-version file, and supply an old hash-bound approval; assert no accepted entry/overwrite and preserved prior version. | Planned |
+| An icon-only artifact uses existing asset records with no components or authorable files. | Materialize a generic selected icon set, round-trip strict candidate/manifest YAML and local storage, and verify original/derived bytes and receipts. Reject empty collections, fake receipts, forbidden code files, unknown kinds/versions, and invalid transforms. | Planned |
+| Icon acceptance checks actual applicable results without weakening component gates. | Fail each icon check and alter an input hash; deny acceptance. Confirm component-only checks are not passing claims, asset safety is required, and no build/helper/model is dispatched for local packaging. Re-run v1 component validation and hash cases unchanged. | Planned |
+| Exact icon pins work across projects without a component reference. | Resolve one accepted asset in two projects/editions and each claimed output; preserve exact bytes on reopen. Reject stale, missing, altered, or incompatible pins. Verify old documents remain unchanged and unsupported readers reject the versioned extension without dropping bindings. | Planned |
 
 ## Rollout and compatibility
 
@@ -279,6 +365,9 @@ M2 first delivers the reviewed local format and library. Pack Exchange follows
 M2; it is not required to reuse a local Pack. Unknown format/runtime versions
 fail closed without rewriting their bytes. No migration or remote publishing
 is authorized by this proposal.
+The icon-only extension is Proposed and requires version-aware readers,
+asset validation/viewing, and direct asset consumers before its full
+acceptance journey is available. Existing v1 component Packs remain v1.
 
 ## Open questions and decisions
 
@@ -294,3 +383,7 @@ is authorized by this proposal.
 3. Lead and Integrations: confirm redistribution and hosted-use rights for
    each starter Pack before its accepted release. A local-use license does
    not establish permission to share a hosted demo externally.
+
+PACKFMT-15–19 and ADR 0021 define the proposed answer to icon-only
+representation. Asset-source rights still require the actual terms during
+author review; source permission is not a new product-format decision.

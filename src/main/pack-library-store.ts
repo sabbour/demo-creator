@@ -8,12 +8,21 @@ import {
   type PackManifestV1,
 } from "../shared/packs.js";
 import {
+  computePackContentHashV2IconCollection,
+  parsePackManifestYamlForFormat,
   parsePackManifestYaml,
   validatePackLibraryRecord,
+  validatePackManifestV2IconCollection,
   validatePackPackageBytes,
   type PackSha256V1,
 } from "../shared/pack-validation.js";
+import {
+  packPathSchema,
+  type PackManifestV2IconCollection,
+} from "../shared/packs.js";
+import type { PackIconCollectionDraftPackageV2 } from "../shared/pack-icon-collection.js";
 import type { PackDraftPackageV1 } from "./pack-store.js";
+import { transformSafeSvgIds } from "./safe-media.js";
 
 export interface PackLibraryFileSystem {
   mkdir(path: string, options: { recursive: true; mode?: number }): Promise<unknown>;
@@ -39,6 +48,13 @@ export interface PackLibraryFileSystem {
 export interface PackLibraryPackageV1 {
   record: PackLibraryRecordV1;
   manifest: PackManifestV1;
+  manifestYaml: string;
+  files: PackDraftPackageV1["files"];
+}
+
+export interface PackIconCollectionLibraryPackageV2 {
+  record: PackLibraryRecordV1;
+  manifest: PackManifestV2IconCollection;
   manifestYaml: string;
   files: PackDraftPackageV1["files"];
 }
@@ -77,6 +93,81 @@ function validationHashes(manifest: PackManifestV1, sha256: PackSha256V1) {
     validationId: validation.validationId,
     sha256: sha256(new TextEncoder().encode(JSON.stringify(validation))),
   }));
+}
+
+function inspectIconDraft(
+  draft: PackIconCollectionDraftPackageV2,
+  sha256: PackSha256V1,
+): { manifest: PackManifestV2IconCollection; contentHash: string } {
+  const manifestBytes = new TextEncoder().encode(draft.manifestYaml);
+  const parsed = parsePackManifestYamlForFormat(draft.manifestYaml, sha256);
+  if (parsed.schemaVersion !== 2 || parsed.kind !== "icon-collection") {
+    throw new Error("The Pack is not an icon collection.");
+  }
+  const manifest = validatePackManifestV2IconCollection(parsed, sha256);
+  if (JSON.stringify(manifest) !== JSON.stringify(draft.manifest)) {
+    throw new Error("The icon Pack manifest changed during inspection.");
+  }
+  const files = new Map<string, Uint8Array>();
+  for (const file of draft.files) {
+    const filePath = packPathSchema.parse(file.path);
+    if (files.has(filePath)) throw new Error("The icon Pack contains a duplicate file.");
+    files.set(filePath, file.bytes);
+  }
+  if (files.size !== manifest.files.length) throw new Error("The icon Pack file inventory is incomplete.");
+  for (const file of manifest.files) {
+    const bytes = files.get(file.path);
+    if (!bytes || bytes.byteLength !== file.byteCount || sha256(bytes) !== file.sha256) {
+      throw new Error(`The icon Pack file "${file.path}" changed.`);
+    }
+  }
+  const originalFiles = new Map(manifest.files
+    .filter((file) => file.role === "icon-original")
+    .map((file) => [file.path, files.get(file.path)!]));
+  const inventory = new Map(manifest.files.map((file) => [file.path, file]));
+  for (const asset of manifest.assets) {
+    const receipt = manifest.references.find((entry) => entry.evidenceId === asset.evidenceId)!;
+    const original = originalFiles.get(receipt.filePath);
+    const packaged = files.get(asset.filePath);
+    const originalMetadata = inventory.get(receipt.filePath);
+    if (!original || !packaged) throw new Error("An icon Pack asset file is missing.");
+    if (originalMetadata?.mime === "image/svg+xml") {
+      const prefix = `icon-${sha256(new TextEncoder().encode(asset.assetId)).slice(0, 16)}`;
+      if (!Buffer.from(transformSafeSvgIds(Buffer.from(original), prefix)).equals(Buffer.from(packaged))) {
+        throw new Error(`The transformed SVG "${asset.filePath}" does not match its original.`);
+      }
+    } else if (!Buffer.from(original).equals(Buffer.from(packaged))) {
+      throw new Error(`The packaged icon "${asset.filePath}" does not match its original.`);
+    }
+  }
+  return {
+    manifest,
+    contentHash: computePackContentHashV2IconCollection(manifestBytes, manifest.files, sha256),
+  };
+}
+
+function validateIconLibraryRecord(
+  value: unknown,
+  manifest: PackManifestV2IconCollection,
+  contentHash: string,
+  sha256: PackSha256V1,
+): PackLibraryRecordV1 {
+  const record = packLibraryRecordSchemaV1.parse(value);
+  if (manifest.status !== "validated-candidate" ||
+      record.packId !== manifest.identity.packId || record.version !== manifest.identity.version ||
+      record.contentHash !== contentHash || record.acceptance.contentHash !== contentHash ||
+      manifest.validation.some((item) => item.status !== "passing") ||
+      record.inspectedValidationHashes.length !== manifest.validation.length) {
+    throw new Error("The accepted icon Pack does not match its exact passing version.");
+  }
+  for (const validation of manifest.validation) {
+    if (!record.inspectedValidationHashes.some((item) =>
+      item.validationId === validation.validationId &&
+      item.sha256 === sha256(new TextEncoder().encode(JSON.stringify(validation))))) {
+      throw new Error("The accepted icon Pack validation record changed.");
+    }
+  }
+  return record;
 }
 
 export class PackLibraryStore {
@@ -186,6 +277,107 @@ export class PackLibraryStore {
     }
   }
 
+  async acceptIconCollection(
+    draft: PackIconCollectionDraftPackageV2,
+    expectedContentHash: string,
+    authorId: string,
+    acceptedAt: string,
+    signal?: AbortSignal,
+  ): Promise<PackLibraryRecordV1> {
+    const inspected = inspectIconDraft(draft, this.sha256);
+    if (inspected.contentHash !== expectedContentHash) {
+      throw new Error("The icon Pack changed before library acceptance.");
+    }
+    const { manifest } = inspected;
+    const key = packageKey(manifest.identity.packId, manifest.identity.version, this.sha256);
+    if (this.writing.has(key)) throw new Error("Another library write is in progress for this Pack version.");
+    this.writing.add(key);
+    try {
+      const record = packLibraryRecordSchemaV1.parse({
+        schemaVersion: 1,
+        status: "accepted",
+        packId: manifest.identity.packId,
+        version: manifest.identity.version,
+        contentHash: inspected.contentHash,
+        packageLocator: `pack-${key.slice(0, 48)}`,
+        acceptance: {
+          actor: "local-author",
+          authorId,
+          acceptedAt,
+          contentHash: inspected.contentHash,
+        },
+        inspectedValidationHashes: manifest.validation.map((validation) => ({
+          validationId: validation.validationId,
+          sha256: this.sha256(new TextEncoder().encode(JSON.stringify(validation))),
+        })),
+      });
+      const validatedRecord = validateIconLibraryRecord(record, manifest, inspected.contentHash, this.sha256);
+      if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
+      const recordPath = path.join(this.recordRoot, `${key}.json`);
+      const packageDirectory = path.join(this.packageRoot, key);
+      const existingRecordBytes = await this.readRegularFile(recordPath);
+      if (existingRecordBytes) {
+        const existing = packLibraryRecordSchemaV1.parse(JSON.parse(existingRecordBytes.toString("utf8")));
+        const stored = await this.readIconPackage(packageDirectory);
+        const storedInspection = inspectIconDraft(stored, this.sha256);
+        validateIconLibraryRecord(existing, storedInspection.manifest, storedInspection.contentHash, this.sha256);
+        if (existing.contentHash !== inspected.contentHash) {
+          throw new Error("A different Pack version is already accepted.");
+        }
+        return existing;
+      }
+
+      await this.ensureDirectory(this.packageRoot);
+      await this.ensureDirectory(this.recordRoot);
+      await this.ensureDirectory(this.stagingRoot);
+      const existingPackage = await this.readIconPackageIfPresent(packageDirectory);
+      if (existingPackage) {
+        const existingInspection = inspectIconDraft(existingPackage, this.sha256);
+        if (existingInspection.contentHash !== inspected.contentHash) {
+          throw new Error("An incomplete icon Pack package already uses this version.");
+        }
+      } else {
+        const stage = path.join(this.stagingRoot, `${key}-${randomUUID()}`);
+        await this.ensureDirectory(stage);
+        try {
+          await this.writeIconPackage(stage, draft, signal);
+          const staged = await this.readIconPackage(stage);
+          const stagedInspection = inspectIconDraft(staged, this.sha256);
+          if (stagedInspection.contentHash !== inspected.contentHash) {
+            throw new Error("The staged icon Pack did not verify.");
+          }
+          if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
+          await this.fileSystem.rename(stage, packageDirectory);
+        } catch (error) {
+          await this.fileSystem.rm(stage, { recursive: true, force: true }).catch(() => undefined);
+          throw error;
+        }
+      }
+
+      if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
+      await this.atomicWrite(recordPath, Buffer.from(JSON.stringify(validatedRecord), "utf8"), signal);
+      return validatedRecord;
+    } finally {
+      this.writing.delete(key);
+    }
+  }
+
+  async loadIconCollection(packId: string, version: string): Promise<PackIconCollectionLibraryPackageV2 | null> {
+    const key = packageKey(packId, version, this.sha256);
+    const recordPath = path.join(this.recordRoot, `${key}.json`);
+    const recordBytes = await this.readRegularFile(recordPath);
+    if (!recordBytes) return null;
+    const record = packLibraryRecordSchemaV1.parse(JSON.parse(recordBytes.toString("utf8")));
+    if (record.packId !== packId || record.version !== version ||
+        record.packageLocator !== `pack-${key.slice(0, 48)}`) {
+      throw new Error("The accepted icon Pack identity is invalid.");
+    }
+    const stored = await this.readIconPackage(path.join(this.packageRoot, key));
+    const inspected = inspectIconDraft(stored, this.sha256);
+    const validated = validateIconLibraryRecord(record, inspected.manifest, inspected.contentHash, this.sha256);
+    return { ...stored, manifest: inspected.manifest, record: validated };
+  }
+
   async load(packId: string, version: string): Promise<PackLibraryPackageV1 | null> {
     const key = packageKey(packId, version, this.sha256);
     const recordPath = path.join(this.recordRoot, `${key}.json`);
@@ -288,6 +480,44 @@ export class PackLibraryStore {
       await this.ensureDirectory(path.dirname(target));
       await this.writeRegularFile(target, file.bytes);
     }
+  }
+
+  private async writeIconPackage(
+    directory: string,
+    draft: PackIconCollectionDraftPackageV2,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await this.writeRegularFile(path.join(directory, "manifest.yaml"), new TextEncoder().encode(draft.manifestYaml));
+    for (const file of draft.files) {
+      if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
+      const filePath = packPathSchema.parse(file.path);
+      const target = path.join(directory, ...filePath.split("/"));
+      await this.ensureDirectory(path.dirname(target));
+      await this.writeRegularFile(target, file.bytes);
+    }
+  }
+
+  private async readIconPackage(directory: string): Promise<PackIconCollectionDraftPackageV2> {
+    const manifestBytes = await this.readRegularFile(path.join(directory, "manifest.yaml"));
+    if (!manifestBytes) throw new Error("The accepted icon Pack manifest is missing.");
+    const manifestYaml = new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes);
+    const manifest = parsePackManifestYamlForFormat(manifestYaml, this.sha256);
+    if (manifest.schemaVersion !== 2 || manifest.kind !== "icon-collection") {
+      throw new Error("The accepted Pack is not an icon collection.");
+    }
+    const files: PackIconCollectionDraftPackageV2["files"] = [];
+    for (const entry of manifest.files) {
+      const filePath = packPathSchema.parse(entry.path);
+      const bytes = await this.readRegularFile(path.join(directory, ...filePath.split("/")));
+      if (!bytes) throw new Error(`The accepted icon Pack file "${filePath}" is missing.`);
+      files.push({ path: filePath, bytes: new Uint8Array(bytes) });
+    }
+    return { manifest, manifestYaml, files };
+  }
+
+  private async readIconPackageIfPresent(directory: string): Promise<PackIconCollectionDraftPackageV2 | null> {
+    if (!await this.isRegularDirectory(directory)) return null;
+    return this.readIconPackage(directory);
   }
 
   private async readPackage(

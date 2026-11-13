@@ -5,6 +5,8 @@ import {
   registerPackCreatorIpc,
   type PackCreatorIpcOptions,
 } from "../src/main/pack-creator-ipc.js";
+import { packIconCollectionIpcChannels } from "../src/shared/pack-icon-collection-ipc.js";
+import type { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collection-workspace.js";
 import type { PackCreatorWorkspaceService } from "../src/main/pack-creator-workspace.js";
 import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
 
@@ -25,6 +27,7 @@ function harness() {
     listAcceptedPacks: (...args: unknown[]) => { calls.push({ name: "listAcceptedPacks", args }); return "accepted-packs"; },
     loadAcceptedPack: (...args: unknown[]) => { calls.push({ name: "loadAcceptedPack", args }); return "loaded-accepted-pack"; },
     saveBrief: (...args: unknown[]) => { calls.push({ name: "saveBrief", args }); return "brief-saved"; },
+    saveCandidate: (...args: unknown[]) => { calls.push({ name: "saveCandidate", args }); return "candidate-saved"; },
     listEvidence: (...args: unknown[]) => { calls.push({ name: "listEvidence", args }); return "evidence"; },
     selectEvidence: (...args: unknown[]) => { calls.push({ name: "selectEvidence", args }); return "selected"; },
     captureBrowserEvidence: (...args: unknown[]) => { calls.push({ name: "captureBrowserEvidence", args }); return "captured"; },
@@ -33,13 +36,37 @@ function harness() {
     getLibraryAcceptanceData: (...args: unknown[]) => { calls.push({ name: "acceptanceData", args }); return "acceptance-data"; },
     acceptLibrary: (...args: unknown[]) => { calls.push({ name: "acceptLibrary", args }); return "accepted"; },
     cancelBuild: (...args: unknown[]) => { calls.push({ name: "cancelBuild", args }); return "build-cancelled"; },
+    loadPackChat: (...args: unknown[]) => { calls.push({ name: "loadPackChat", args }); return "chat"; },
+    savePackChatDraft: (...args: unknown[]) => { calls.push({ name: "savePackChatDraft", args }); return "chat-draft"; },
+    preparePackChat: (...args: unknown[]) => { calls.push({ name: "preparePackChat", args }); return "chat-review"; },
+    sendPackChat: (...args: unknown[]) => { calls.push({ name: "sendPackChat", args }); return "chat-response"; },
+    stopPackChat: (...args: unknown[]) => { calls.push({ name: "stopPackChat", args }); return "chat-stopped"; },
+    acceptPackChatChangeSet: (...args: unknown[]) => { calls.push({ name: "acceptPackChatChangeSet", args }); return "change-accepted"; },
+    rejectPackChatChangeSet: (...args: unknown[]) => { calls.push({ name: "rejectPackChatChangeSet", args }); return "change-rejected"; },
   } as unknown as PackCreatorWorkspaceService;
+  const iconCollections = {
+    create: (...args: unknown[]) => { calls.push({ name: "iconCreate", args }); return "icon-created"; },
+    load: (...args: unknown[]) => { calls.push({ name: "iconLoad", args }); return "icon-loaded"; },
+    currentSnapshot: (...args: unknown[]) => { calls.push({ name: "iconCurrent", args }); return "icon-current"; },
+    list: (...args: unknown[]) => { calls.push({ name: "iconList", args }); return "icon-list"; },
+    close: (...args: unknown[]) => { calls.push({ name: "iconClose", args }); return "icon-closed"; },
+    addFiles: (...args: unknown[]) => { calls.push({ name: "iconAddFiles", args }); return "icon-files-added"; },
+    selectAssets: (...args: unknown[]) => { calls.push({ name: "iconSelectAssets", args }); return "icon-assets-selected"; },
+    reviewRights: (...args: unknown[]) => { calls.push({ name: "iconReviewRights", args }); return "icon-rights-reviewed"; },
+    startCreationTask: (...args: unknown[]) => { calls.push({ name: "iconStartTask", args }); return "icon-task-started"; },
+    stopCreationTask: (...args: unknown[]) => { calls.push({ name: "iconStopTask", args }); return "icon-task-stopped"; },
+    preview: (...args: unknown[]) => { calls.push({ name: "iconPreview", args }); return "icon-preview"; },
+    readPreview: (...args: unknown[]) => { calls.push({ name: "iconReadPreview", args }); return "icon-preview-read"; },
+    acceptLibrary: (...args: unknown[]) => { calls.push({ name: "iconAcceptLibrary", args }); return "icon-accepted"; },
+    loadAcceptedPack: (...args: unknown[]) => { calls.push({ name: "iconLoadAccepted", args }); return "icon-accepted-loaded"; },
+  } as unknown as PackIconCollectionWorkspaceService;
   const options: PackCreatorIpcOptions = {
     ipcMain: {
       handle: (channel, handler) => handlers.set(channel, handler as TestHandler),
       removeHandler: (channel) => { removed.push(channel); },
     },
     workspaces,
+    iconCollections,
     requireTrustedWindow: (event) => {
       if ((event as unknown) !== "trusted") throw new Error("Untrusted window.");
       return window as never;
@@ -51,7 +78,7 @@ function harness() {
 
 test("registers trusted Pack IPC calls with exact channel arguments", async () => {
   const { handlers, calls, window, unregister, removed } = harness();
-  assert.equal(handlers.size, 17);
+  assert.equal(handlers.size, 42);
   assert.equal(await handlers.get(packCreatorIpcChannels.create)!(
     "trusted",
     { schemaVersion: 1 },
@@ -82,6 +109,10 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "trusted",
     { workspaceId: "workspace-1" },
   ), "brief-saved");
+  assert.equal(await handlers.get(packCreatorIpcChannels.saveCandidate)!(
+    "trusted",
+    { workspaceId: "workspace-1" },
+  ), "candidate-saved");
   assert.equal(await handlers.get(packCreatorIpcChannels.listEvidence)!(
     "trusted",
   ), "evidence");
@@ -115,11 +146,101 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "trusted",
     { workspaceId: "workspace-1" },
   ), "build-cancelled");
+  assert.equal(await handlers.get(packCreatorIpcChannels.chatLoad)!(
+    "trusted",
+    { workspaceId: "workspace-1" },
+  ), "chat");
+  assert.equal(await handlers.get(packCreatorIpcChannels.chatSaveDraft)!(
+    "trusted",
+    { workspaceId: "workspace-1" },
+    "draft",
+  ), "chat-draft");
+  assert.equal(await handlers.get(packCreatorIpcChannels.chatPrepare)!(
+    "trusted",
+    { binding: { workspaceId: "workspace-1" }, message: "question", modelId: "model-1" },
+  ), "chat-review");
+  assert.equal(await handlers.get(packCreatorIpcChannels.chatSend)!(
+    "trusted",
+    { binding: { workspaceId: "workspace-1" }, reviewId: "review-1" },
+  ), "chat-response");
+  assert.equal(await handlers.get(packCreatorIpcChannels.chatStop)!(
+    "trusted",
+    { binding: { workspaceId: "workspace-1" }, requestId: "request-1" },
+  ), "chat-stopped");
+  assert.equal(await handlers.get(packCreatorIpcChannels.chatAcceptChangeSet)!(
+    "trusted",
+    { binding: { workspaceId: "workspace-1" }, changeSetId: "change-1" },
+  ), "change-accepted");
+  assert.equal(await handlers.get(packCreatorIpcChannels.chatRejectChangeSet)!(
+    "trusted",
+    { binding: { workspaceId: "workspace-1" }, changeSetId: "change-1" },
+  ), "change-rejected");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.create)!(
+    "trusted",
+    { schemaVersion: 2 },
+  ), "icon-created");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.load)!(
+    "trusted",
+    "icon-workspace-1",
+  ), "icon-loaded");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.current)!(
+    "trusted",
+  ), "icon-current");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.listDrafts)!(
+    "trusted",
+  ), "icon-list");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.close)!(
+    "trusted",
+    { workspaceId: "icon-workspace-1" },
+  ), "icon-closed");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.addFiles)!(
+    "trusted",
+    { binding: { workspaceId: "icon-workspace-1" }, sourceLabel: "Source" },
+  ), "icon-files-added");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.selectAssets)!(
+    "trusted",
+    { binding: { workspaceId: "icon-workspace-1" }, assetIds: ["asset-1"] },
+  ), "icon-assets-selected");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.reviewRights)!(
+    "trusted",
+    { binding: { workspaceId: "icon-workspace-1" }, assetId: "asset-1" },
+  ), "icon-rights-reviewed");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.startTask)!(
+    "trusted",
+    { binding: { workspaceId: "icon-workspace-1" } },
+  ), "icon-task-started");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.stopTask)!(
+    "trusted",
+    { workspaceId: "icon-workspace-1" },
+    "task-1",
+  ), "icon-task-stopped");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.preview)!(
+    "trusted",
+    { binding: { workspaceId: "icon-workspace-1" }, assetId: "asset-1", variant: "original" },
+  ), "icon-preview");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.readPreview)!(
+    "trusted",
+    { binding: { workspaceId: "icon-workspace-1" }, handleId: "handle-1" },
+  ), "icon-preview-read");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.acceptLibrary)!(
+    "trusted",
+    { binding: { workspaceId: "icon-workspace-1" }, packageContentHash: "a".repeat(64) },
+  ), "icon-accepted");
+  assert.equal(await handlers.get(packIconCollectionIpcChannels.loadAccepted)!(
+    "trusted",
+    "icon-pack",
+    "1.0.0",
+  ), "icon-accepted-loaded");
   assert.deepEqual(calls.map(({ name }) => name), [
     "create", "load", "current", "command", "close", "listWorkspaces", "listAcceptedPacks",
-    "loadAcceptedPack", "saveBrief",
+    "loadAcceptedPack", "saveBrief", "saveCandidate",
     "listEvidence", "selectEvidence", "captureBrowserEvidence", "reviewBrowserEvidenceRights",
     "sendDisclosure", "acceptanceData", "acceptLibrary", "cancelBuild",
+    "loadPackChat", "savePackChatDraft", "preparePackChat", "sendPackChat", "stopPackChat",
+    "acceptPackChatChangeSet", "rejectPackChatChangeSet",
+    "iconCreate", "iconLoad", "iconCurrent", "iconList", "iconClose", "iconAddFiles",
+    "iconSelectAssets", "iconReviewRights", "iconStartTask", "iconStopTask", "iconPreview",
+    "iconReadPreview", "iconAcceptLibrary", "iconLoadAccepted",
   ]);
   assert.deepEqual(calls[4]?.args, [window, owner]);
 
@@ -130,10 +251,14 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     packCreatorIpcChannels.create,
     packCreatorIpcChannels.current,
     packCreatorIpcChannels.load,
+    packCreatorIpcChannels.startCreationTask,
+    packCreatorIpcChannels.continueCreationTask,
+    packCreatorIpcChannels.stopCreationTask,
     packCreatorIpcChannels.listWorkspaces,
     packCreatorIpcChannels.listAcceptedPacks,
     packCreatorIpcChannels.loadAcceptedPack,
     packCreatorIpcChannels.saveBrief,
+    packCreatorIpcChannels.saveCandidate,
     packCreatorIpcChannels.listEvidence,
     packCreatorIpcChannels.selectEvidence,
     packCreatorIpcChannels.captureBrowserEvidence,
@@ -142,6 +267,14 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     packCreatorIpcChannels.acceptanceData,
     packCreatorIpcChannels.acceptLibrary,
     packCreatorIpcChannels.cancelBuild,
+    packCreatorIpcChannels.chatLoad,
+    packCreatorIpcChannels.chatSaveDraft,
+    packCreatorIpcChannels.chatPrepare,
+    packCreatorIpcChannels.chatSend,
+    packCreatorIpcChannels.chatStop,
+    packCreatorIpcChannels.chatAcceptChangeSet,
+    packCreatorIpcChannels.chatRejectChangeSet,
+    ...Object.values(packIconCollectionIpcChannels).filter((channel) => channel !== packIconCollectionIpcChannels.changed),
   ].sort());
 });
 
@@ -149,6 +282,7 @@ test("rejects untrusted callers, extra arguments, and invalid workspace IDs", as
   const { handlers } = harness();
   await assert.rejects(handlers.get(packCreatorIpcChannels.current)!("untrusted"), /untrusted/i);
   await assert.rejects(handlers.get(packCreatorIpcChannels.close)!("untrusted"), /untrusted/i);
+  await assert.rejects(handlers.get(packIconCollectionIpcChannels.current)!("untrusted"), /untrusted/i);
   await assert.rejects(handlers.get(packCreatorIpcChannels.current)!(
     "trusted",
     "unexpected",
@@ -164,6 +298,11 @@ test("rejects untrusted callers, extra arguments, and invalid workspace IDs", as
   ), /invalid arguments/i);
   await assert.rejects(handlers.get(packCreatorIpcChannels.listAcceptedPacks)!(
     "trusted",
+    "unexpected",
+  ), /invalid arguments/i);
+  await assert.rejects(handlers.get(packCreatorIpcChannels.saveCandidate)!(
+    "trusted",
+    { workspaceId: "workspace-1" },
     "unexpected",
   ), /invalid arguments/i);
   await assert.rejects(handlers.get(packCreatorIpcChannels.loadAcceptedPack)!(

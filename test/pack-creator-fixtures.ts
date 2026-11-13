@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type {
   PackBriefV1,
   PackSendReviewV1,
+  PackWorkspaceIntakeV1,
   PackWorkspaceBindingV1,
   PackWorkspaceSnapshotV1,
 } from "../src/shared/pack-creator.js";
@@ -73,6 +74,21 @@ export function makeBrief(): PackBriefV1 {
         uiScale: 100,
         theme: "light",
       }],
+    },
+  };
+}
+
+export function makeIntake(): PackWorkspaceIntakeV1 {
+  return {
+    schemaVersion: 1,
+    productName: "Fixture Product",
+    surfaces: ["Overview surface"],
+    references: [],
+    advanced: {
+      request: "Create an editable overview surface from the selected evidence.",
+      width: 1280,
+      height: 800,
+      theme: "light",
     },
   };
 }

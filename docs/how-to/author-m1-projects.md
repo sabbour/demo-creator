@@ -141,16 +141,19 @@ describe playback, Pack Builder, live capture, or publishing.
 2. Select project references to link them to the edition. The edition stores
    their IDs; it does not own the reference records.
 
-3. Add cues and enter narration. Use **Add action** to add planned actions.
-   Choose an action kind, enter a summary, and enter a target if needed.
+3. Add cues and enter narration. Each cue has an **Actions** section. Select
+   **Add action** inside that cue, choose an action kind, and enter a summary.
+   Enter a target when the action needs one. Select **Edit action** to change
+   an action.
 
 4. Use the up and down buttons to change cue and action order. Remove a cue or
    action when it is no longer needed.
 
 5. The app saves your edits automatically. Wait for the save state to show
    that the project is saved. Then select **Mark reviewed**. The plan needs at
-   least one cue, narration for every cue, and a summary for each action.
-   Editing a cue, action, or reference link returns the edition to Draft.
+   least one cue, narration for every cue, and a summary for each action. The
+   readiness message names any missing item and links to the first field to
+   fix. Editing a cue, action, or reference link returns the edition to Draft.
 
 ## Generate and apply a draft
 
@@ -169,9 +172,10 @@ describe playback, Pack Builder, live capture, or publishing.
    consent dialog.
 
 4. Select **Review changes** in the chat message to open the edition's
-   **Changes** view. Review the **Before** and **Proposed** values. Select
-   **Discard** to leave the saved project unchanged. Select **Apply changes**
-   to save the proposed story. The edition stays in Draft state.
+   Editor. Review the grouped **Before** and **Proposed** values in the change
+   review panel. Use **Filter changes** to find an entry. Select **Discard** to
+   leave the saved project unchanged. Select **Apply changes** to save the
+   proposed story. The edition stays in Draft state.
 
 5. If you edit and save the story after the comparison, the first
    **Apply changes** refreshes the comparison but does not save the proposed
@@ -212,7 +216,8 @@ describe playback, Pack Builder, live capture, or publishing.
    These details do not apply the proposed changes.
 
 5. Review the proposed changes in the chat panel. Use a cue or action link to
-   open that item in the shared editor. Select **Discard** to leave the saved
+   open that item in the shared Editor. Select **Review changes** to open the
+   grouped, filterable review panel. Select **Discard** to leave the saved
    story unchanged. Select **Apply changes** to save the reviewed story to
    `demo.yaml`; the edition returns to Draft.
 
@@ -220,11 +225,12 @@ describe playback, Pack Builder, live capture, or publishing.
    available only while the saved project has not changed. A later project
    edit or save makes that undo unavailable.
 
-7. Use the canvas tabs to switch between open editors. The app saves the chat
-   history and canvas context in local app data, separate from `demo.yaml`.
-   Reopening a project restores that context. Historical cards are inactive;
-   the app does not replay their actions or resend their requests. You can
-   keep using the editors from navigation when Copilot is unavailable.
+7. Use the **Editor** and **Browser** tabs to switch between the edition
+   editor and an open browser. The app saves the chat history and canvas
+   context in local app data, separate from `demo.yaml`. Reopening a project
+   restores that context. Historical cards are inactive; the app does not
+   replay their actions or resend their requests. You can keep using the
+   editors from navigation when Copilot is unavailable.
 
 ## Verify the result
 

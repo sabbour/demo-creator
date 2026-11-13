@@ -190,6 +190,7 @@ function createHarness(options: {
     project: DemoProject,
     attempt: ProjectCreationAttempt
   ) => Promise<CreateProjectResult | null>;
+  projectOpen?: boolean;
 } = {}) {
   const handlers = new Map<string, InvokeHandler>();
   const startedEvents: Array<{ channel: string; value: unknown }> = [];
@@ -227,8 +228,8 @@ function createHarness(options: {
       serializeStore(() => replaceStoredState(update(structuredClone(storedState))))
   } as unknown as WelcomeChatStore;
   const store = options.store ?? fakeStore;
-  let projectOpen = false;
-  const changeListeners: Array<() => void> = [];
+  let projectOpen = options.projectOpen ?? false;
+  const changeListeners: Array<(change: { kind: "opened" | "closed" }) => void> = [];
   const projectStore = {
     hasOpenProject: () => projectOpen,
     onDidChange: (listener: () => void) => {
@@ -324,7 +325,8 @@ function createHarness(options: {
     startedEvents,
     trustedEvent,
     untrustedEvent,
-    notifyProjectChange: () => changeListeners.forEach((listener) => listener())
+    notifyProjectChange: () => changeListeners.forEach((listener) =>
+      listener({ kind: projectOpen ? "opened" : "closed" }))
   };
 }
 
@@ -386,6 +388,52 @@ test("the project setup instruction template passes Welcome A2UI validation", ()
   const result = validateWelcomeA2UIBatch([template], randomUUID(), "welcome-context");
   assert.equal(result.form?.components.find((component) => component.id === "root")?.component, "Column");
   assert.equal(result.surface?.root, "root");
+});
+
+test("startup project context blocks Welcome Chat until Home is selected", async () => {
+  const harness = createHarness({ projectOpen: true });
+
+  await assert.rejects(
+    harness.invoke(welcomeChatChannels.load),
+    /Select Home before loading Welcome Chat/
+  );
+  await harness.invoke(welcomeChatChannels.enterHome);
+  const loaded = await harness.invoke(welcomeChatChannels.load) as {
+    contextId: string;
+    state: WelcomeChatState;
+  };
+
+  assert.ok(loaded.contextId);
+  assert.deepEqual(loaded.state, defaultWelcomeChatState());
+});
+
+test("a project opening during initial Home restoration rejects the stale result", async () => {
+  let signalLoadStarted!: () => void;
+  let releaseLoad!: () => void;
+  const loadStarted = new Promise<void>((resolve) => { signalLoadStarted = resolve; });
+  const loadGate = new Promise<void>((resolve) => { releaseLoad = resolve; });
+  const store = {
+    load: async () => {
+      signalLoadStarted();
+      await loadGate;
+      return { state: defaultWelcomeChatState(), notice: "" };
+    },
+    save: async (state: WelcomeChatState) => state,
+    update: async () => defaultWelcomeChatState()
+  } as unknown as WelcomeChatStore;
+  const harness = createHarness({ store });
+
+  const pendingLoad = harness.invoke(welcomeChatChannels.load);
+  await loadStarted;
+  harness.setProjectOpen(true);
+  harness.notifyProjectChange();
+  releaseLoad();
+
+  await assert.rejects(pendingLoad, /no longer available in this project context/);
+  await assert.rejects(
+    harness.invoke(welcomeChatChannels.load),
+    /Select Home before loading Welcome Chat/
+  );
 });
 
 test("Welcome clear discards saved setup and rotates the context", async () => {
@@ -581,16 +629,16 @@ test("a restored Welcome form stays inert until Continue revalidates and rebinds
   assert.equal(loaded.state.projectDescription, "");
   assert.equal(harness.createCount(), 0);
   await assert.rejects(
-    harness.invoke(welcomeChatChannels.send, contextId, "Continue this setup.", "model-live"),
+    harness.invoke(welcomeChatChannels.send, loaded.contextId, "Continue this setup.", "model-live"),
     /Continue, create, or discard the saved project setup/
   );
   await assert.rejects(
-    harness.invoke(welcomeChatChannels.createProject, contextId, randomUUID(), randomUUID(),
+    harness.invoke(welcomeChatChannels.createProject, loaded.contextId, randomUUID(), randomUUID(),
       randomUUID(), "Saved edit", ""),
     /current project proposal/
   );
 
-  const continued = await harness.invoke(welcomeChatChannels.continueProposal, contextId) as {
+  const continued = await harness.invoke(welcomeChatChannels.continueProposal, loaded.contextId) as {
     surface?: { dataModel: { project: { name: string; description: string } } };
   };
   assert.deepEqual(continued.surface?.dataModel.project, {
@@ -625,10 +673,11 @@ test("saved setup resumes explicitly and retry keeps its captured attempt separa
 
   const restored = await harness.invoke(welcomeChatChannels.load) as {
     state: typeof harness.storedState;
+    contextId: string;
   };
   assert.equal(restored.state.projectName, "Saved project");
   assert.equal(harness.createCount(), 0, "Loading saved setup must not create a project.");
-  const continued = await harness.invoke(welcomeChatChannels.continueProposal, contextId) as {
+  const continued = await harness.invoke(welcomeChatChannels.continueProposal, restored.contextId) as {
     creationIntentId: string;
     messageId: string;
   };
@@ -646,10 +695,10 @@ test("saved setup resumes explicitly and retry keeps its captured attempt separa
   harness.storedState.projectName = "Later edit";
   harness.storedState.projectDescription = "New details for a later setup.";
   await assert.rejects(
-    harness.invoke(welcomeChatChannels.send, contextId, "Continue this setup.", "model-live"),
+    harness.invoke(welcomeChatChannels.send, restored.contextId, "Continue this setup.", "model-live"),
     /Retry or resolve the saved project creation/
   );
-  await harness.invoke(welcomeChatChannels.save, contextId, {
+  await harness.invoke(welcomeChatChannels.save, restored.contextId, {
     ...harness.storedState,
     creationAttempt: {
       ...savedAttempt,
@@ -662,8 +711,8 @@ test("saved setup resumes explicitly and retry keeps its captured attempt separa
     "A stale renderer save must not erase the saved retry target."
   );
 
-  const firstRetry = harness.invoke(welcomeChatChannels.retryCreation, contextId, savedAttempt.creationId);
-  const duplicateRetry = harness.invoke(welcomeChatChannels.retryCreation, contextId, savedAttempt.creationId);
+  const firstRetry = harness.invoke(welcomeChatChannels.retryCreation, restored.contextId, savedAttempt.creationId);
+  const duplicateRetry = harness.invoke(welcomeChatChannels.retryCreation, restored.contextId, savedAttempt.creationId);
   await waitFor(() => harness.createCount() > 0);
   assert.equal(harness.createCount(), 1, "Concurrent retry gestures must join the saved operation.");
   assert.equal(harness.attempts[0]?.creationId, savedAttempt.creationId);

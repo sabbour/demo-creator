@@ -1,11 +1,32 @@
 import { createHash, randomUUID } from "node:crypto";
+import { z } from "zod";
 import {
   packBriefSchemaV1,
+  packCreationTaskSchemaV1,
+  packWorkspaceIntakeSchemaV1,
+  packSendReviewSchemaV1,
+  type PackSendReviewV1,
+  type PackCreationTaskV1,
+  type PackSaveAcknowledgementV1,
   packWorkspaceBindingSchemaV1,
+  type PackWorkspaceIntakeV1,
   type PackCreatorCommandV1,
   type PackWorkspaceBindingV1,
   type PackWorkspaceSnapshotV1,
 } from "../shared/pack-creator.js";
+import {
+  packChatChangeSetRequestSchemaV1,
+  packChatPrepareRequestSchemaV1,
+  packChatResponseSchemaV1,
+  packChatReviewSchemaV1,
+  packChatSendRequestSchemaV1,
+  packChatStateSchemaV1,
+  packChatStopRequestSchemaV1,
+  samePackChatBinding,
+  type PackChatChangeSetV1,
+  type PackChatReviewV1,
+  type PackChatStateV1,
+} from "../shared/pack-chat.js";
 import {
   packEvidenceReceiptSchemaV1,
   packIdSchema,
@@ -19,9 +40,11 @@ import {
   packBrowserEvidenceRightsReviewSchemaV1,
   acceptedPackBrowserItemSchemaV1,
   packSendDisclosureSchemaV1,
+  packCreationTaskStartResultSchemaV1,
   packEvidenceSelectionSchemaV1,
   type PackEvidenceDisclosureV1,
   type PackEvidenceReviewItemV1,
+  type PackCreationTaskStartResultV1,
   type PackLibraryAcceptancePreviewV1,
   type PackBrowserCapturePreviewV1,
   type AcceptedPackBrowserItemV1,
@@ -35,7 +58,9 @@ import {
 import { packPreviewStateSchemaV1 } from "../shared/pack-runtime.js";
 import {
   validatePackCreatorCommand,
+  validatePackCandidateOutput,
   validatePackWorkspaceSnapshot,
+  computePackCandidateHash,
   type PackCandidateSelectionV1,
   type PackSha256V1,
 } from "../shared/pack-validation.js";
@@ -45,6 +70,7 @@ import {
 import {
   packBriefHash,
   preparePackCreatorModelContext,
+  readSelectedPackEvidence,
   type PreparedPackEvidenceV1,
 } from "./pack-creator-tools.js";
 import {
@@ -72,9 +98,49 @@ interface OpenPackWorkspace {
   bindingOwner: boolean;
 }
 
+interface ActivePackCreationTask {
+  taskId: string;
+  workspace: OpenPackWorkspace;
+  modelId: string;
+  controller: AbortController;
+  completion: Promise<void> | null;
+}
+
+interface PendingPackChatReview {
+  workspace: OpenPackWorkspace;
+  review: PackChatReviewV1;
+  attachments: import("../shared/resources.js").ResourceBlob[];
+  evidence: Map<string, PreparedPackEvidenceV1>;
+}
+
+interface ActivePackChatRequest extends PendingPackChatReview {
+  controller: AbortController;
+  completion: Promise<PackChatStateV1> | null;
+}
+
 const sha256: PackSha256V1 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
 const maxPendingBrowserCaptureBytes = 32 * 1024 * 1024;
+const pngSignature = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10);
+
+function assertCapturePng(
+  bytes: Uint8Array,
+  width: number,
+  height: number,
+  decodeImage?: (bytes: Uint8Array) => { width: number; height: number } | null,
+): void {
+  if (bytes.byteLength < 24 || !pngSignature.every((value, index) => bytes[index] === value)) {
+    throw new Error("The redacted capture is not a PNG image.");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(16, false) !== width || view.getUint32(20, false) !== height) {
+    throw new Error("The redacted capture dimensions changed.");
+  }
+  const decoded = decodeImage?.(bytes);
+  if (decodeImage && (!decoded || decoded.width !== width || decoded.height !== height)) {
+    throw new Error("The redacted capture could not be decoded at its reviewed dimensions.");
+  }
+}
 
 function workspaceBinding(snapshot: PackWorkspaceSnapshotV1): PackWorkspaceBindingV1 {
   return {
@@ -101,6 +167,73 @@ function sameBinding(left: PackWorkspaceBindingV1, right: PackWorkspaceBindingV1
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+function derivedId(prefix: string, value: string, suffix = ""): string {
+  const slug = value.normalize("NFKD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "-")
+    .replace(/^-+|-+$/gu, "") || "item";
+  const tail = suffix ? `-${suffix}` : "";
+  return `${prefix}-${slug.slice(0, 128 - prefix.length - tail.length - 1)}${tail}`;
+}
+
+function briefFromIntake(value: unknown): {
+  brief: PackWorkspaceSnapshotV1["brief"];
+  references: Array<{ referenceId: string; url: string }>;
+} {
+  const intake = packWorkspaceIntakeSchemaV1.parse(value);
+  for (const [index, address] of intake.references.entries()) {
+    if (!isAllowedPublicReferenceUrl(address)) {
+      throw new Error(`Reference ${index + 1} must be a public HTTPS URL.`);
+    }
+  }
+  const product = {
+    productId: derivedId("product", intake.productName),
+    name: intake.productName.trim(),
+  };
+  const surfaceCounts = new Map<string, number>();
+  const surfaces = intake.surfaces.map((description) => {
+    const slug = description.normalize("NFKD")
+      .replace(/\p{M}/gu, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/gu, "-")
+      .replace(/^-+|-+$/gu, "") || "item";
+    const count = (surfaceCounts.get(slug) ?? 0) + 1;
+    surfaceCounts.set(slug, count);
+    return { surfaceId: derivedId("surface", description, count > 1 ? String(count) : ""), description: description.trim() };
+  });
+  const references = intake.references.map((url) => ({
+    referenceId: `source-${randomUUID()}`,
+    url,
+  }));
+  const request = intake.advanced?.request?.trim() || [
+    `Create a reusable Pack for ${product.name}.`,
+    `Intended surfaces: ${surfaces.map((surface) => surface.description).join("; ")}.`,
+  ].join("\n");
+  return {
+    brief: packBriefSchemaV1.parse({
+      schemaVersion: 1,
+      request,
+      product,
+      surfaces,
+      tasks: [],
+      sourceIds: references.map((reference) => reference.referenceId),
+      requestedCompatibility: {
+        runtime: packRuntimeProfileV1,
+        renderProfiles: [100, 125].map((uiScale) => ({
+          profileId: `desktop-${uiScale}`,
+          width: intake.advanced?.width ?? 1280,
+          height: intake.advanced?.height ?? 800,
+          dpr: 1,
+          uiScale,
+          theme: intake.advanced?.theme ?? "light",
+        })),
+      },
+    }),
+    references,
+  };
+}
+
 export interface PackCreatorWorkspaceOptions {
   store: PackStore;
   model: PackCreatorModel;
@@ -108,6 +241,7 @@ export interface PackCreatorWorkspaceOptions {
   browserOwners: PackCreatorBrowserOwnerRegistry;
   workspaceOwnerDirectory: string | ((workspaceId: string) => string);
   captureBrowser?(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCapture>;
+  decodeImage?(bytes: Uint8Array): { width: number; height: number } | null;
   builder?: Pick<PackBuildService, "build">;
   library?: Pick<PackLibraryStore, "accept" | "listRecords" | "load">;
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
@@ -125,10 +259,22 @@ export class PackCreatorWorkspaceService {
     binding: PackWorkspaceBindingV1;
     capture: PackBrowserCapturePreviewV1;
   }>>();
+  private readonly creationTasks = new WeakMap<ReferenceBrowserWindow, ActivePackCreationTask>();
+  private readonly pendingPackChatReviews = new WeakMap<ReferenceBrowserWindow, PendingPackChatReview>();
+  private readonly activePackChatRequests = new WeakMap<ReferenceBrowserWindow, ActivePackChatRequest>();
+  private readonly packChatMutations = new WeakMap<ReferenceBrowserWindow, Promise<void>>();
 
   constructor(private readonly options: PackCreatorWorkspaceOptions) {}
 
   create(window: ReferenceBrowserWindow, briefValue: unknown): PackWorkspaceSnapshotV1 {
+    return this.createWorkspace(window, briefValue, true);
+  }
+
+  private createWorkspace(
+    window: ReferenceBrowserWindow,
+    briefValue: unknown,
+    publishInitial: boolean,
+  ): PackWorkspaceSnapshotV1 {
     this.assertNoOpenWorkspace(window);
     const brief = packBriefSchemaV1.parse(briefValue);
     const snapshot = validatePackWorkspaceSnapshot({
@@ -146,26 +292,38 @@ export class PackCreatorWorkspaceService {
       preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
       findings: [],
       browser: null,
+      creationTask: null,
     }, sha256);
     const evidenceStore = this.options.createEvidenceStore(window);
     try {
-      return this.attach(window, snapshot, null, evidenceStore);
+      return this.attach(window, snapshot, null, evidenceStore, publishInitial);
     } catch (error) {
       evidenceStore.clear();
       throw error;
     }
   }
 
-  async createSaved(window: ReferenceBrowserWindow, briefValue: unknown): Promise<PackWorkspaceSnapshotV1> {
-    const snapshot = this.create(window, briefValue);
+  async createSaved(window: ReferenceBrowserWindow, intakeValue: unknown): Promise<PackWorkspaceSnapshotV1> {
+    const intake = briefFromIntake(intakeValue);
+    const snapshot = this.createWorkspace(window, intake.brief, false);
     const workspace = this.openWorkspaces.get(window);
     if (!workspace) throw new Error("The Pack workspace owner changed.");
     const binding = workspaceBinding(snapshot);
+    const assertWorkspaceCurrent = () => {
+      if (window.isDestroyed() || this.openWorkspaces.get(window) !== workspace) {
+        throw new Error("The Pack workspace owner changed.");
+      }
+    };
     try {
-      await workspace.service.saveBrief(binding, () =>
-        this.assertSaveOwnerCurrent(window, workspace, binding));
-      this.publish(window, snapshot, workspace.service);
-      return snapshot;
+      for (const reference of intake.references) {
+        assertWorkspaceCurrent();
+        await this.options.store.saveReference(snapshot.workspaceId, reference.referenceId, reference.url);
+      }
+      await workspace.service.saveBrief(binding, assertWorkspaceCurrent);
+      assertWorkspaceCurrent();
+      const saved = workspace.service.currentSnapshot();
+      this.publish(window, saved, workspace.service);
+      return saved;
     } catch (error) {
       if (this.openWorkspaces.get(window) === workspace) this.close(window);
       throw error;
@@ -181,10 +339,16 @@ export class PackCreatorWorkspaceService {
       const evidenceStore = this.options.createEvidenceStore(window);
       try {
         if (loaded.draftPackage) evidenceStore.restoreDraft(loaded.draftPackage);
+        else evidenceStore.restoreEvidence(loaded.evidence ?? []);
         return this.attach(window, loaded.snapshot, loaded.draftPackage, evidenceStore);
       } catch (error) {
         evidenceStore.clear();
         throw error;
+      } finally {
+        for (const item of loaded.evidence ?? []) {
+          item.bytes.fill(0);
+          item.licenseBytes?.fill(0);
+        }
       }
     } finally {
       if (this.pendingOpens.get(window) === operation) this.pendingOpens.delete(window);
@@ -278,16 +442,788 @@ export class PackCreatorWorkspaceService {
     });
   }
 
-  async saveBrief(window: ReferenceBrowserWindow, bindingValue: unknown): Promise<void> {
+  async saveBrief(window: ReferenceBrowserWindow, bindingValue: unknown): Promise<PackSaveAcknowledgementV1> {
     const workspace = this.requireWorkspace(window);
     const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
     const assertOwnerCurrent = () => this.assertSaveOwnerCurrent(window, workspace, binding);
-    await workspace.service.saveBrief(binding, assertOwnerCurrent);
+    const acknowledgement = await workspace.service.saveBrief(binding, assertOwnerCurrent);
     assertOwnerCurrent();
     if (this.requireWorkspace(window) !== workspace) {
       throw new Error("The Pack workspace owner changed.");
     }
     this.publish(window, workspace.service.currentSnapshot(), workspace.service);
+    return acknowledgement;
+  }
+
+  async saveCandidate(window: ReferenceBrowserWindow, bindingValue: unknown): Promise<PackSaveAcknowledgementV1> {
+    const workspace = this.requireWorkspace(window);
+    const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
+    const assertOwnerCurrent = () => this.assertSaveOwnerCurrent(window, workspace, binding);
+    const acknowledgement = await workspace.service.saveDraft(binding, assertOwnerCurrent);
+    assertOwnerCurrent();
+    if (this.requireWorkspace(window) !== workspace) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    return acknowledgement;
+  }
+
+  async startCreationTask(
+    window: ReferenceBrowserWindow,
+    bindingValue: unknown,
+    modelIdValue: unknown,
+  ): Promise<PackCreationTaskStartResultV1> {
+    const workspace = this.requireWorkspace(window);
+    const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
+    const modelId = packIdSchema.parse(modelIdValue);
+    if (!sameBinding(binding, workspaceBinding(workspace.service.currentSnapshot()))) {
+      throw new Error("The Pack workspace changed before the creation task started.");
+    }
+    const previous = workspace.service.currentSnapshot().creationTask;
+    if (previous?.status === "running" || previous?.status === "paused") {
+      throw new Error("Stop the current Pack task before starting another.");
+    }
+    if (workspace.service.currentSnapshot().candidate) {
+      throw new Error("A Pack candidate already exists in this workspace.");
+    }
+    const active: ActivePackCreationTask = {
+      taskId: `task-${randomUUID()}`,
+      workspace,
+      modelId,
+      controller: new AbortController(),
+      completion: null,
+    };
+    this.creationTasks.set(window, active);
+    this.updateCreationTask(window, active, {
+      status: "running",
+      stage: "saving-brief",
+      pauseReason: null,
+      message: "Saving the Pack brief.",
+      lastSaved: null,
+    });
+    let disclosure: PackSendDisclosureV1 | null = null;
+    active.completion = this.prepareCreationTask(window, active, binding, modelId, true)
+      .then((result) => { disclosure = result; });
+    await active.completion;
+    const task = workspace.service.currentSnapshot().creationTask;
+    if (!task || task.taskId !== active.taskId) throw new Error("The Pack creation task changed.");
+    return packCreationTaskStartResultSchemaV1.parse({ task, disclosure });
+  }
+
+  async continueCreationTask(
+    window: ReferenceBrowserWindow,
+    bindingValue: unknown,
+    taskIdValue: unknown,
+    reviewValue: unknown,
+    modelIdValue: unknown,
+  ): Promise<PackCreationTaskStartResultV1> {
+    const workspace = this.requireWorkspace(window);
+    const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
+    const taskId = packIdSchema.parse(taskIdValue);
+    const snapshot = workspace.service.currentSnapshot();
+    const task = snapshot.creationTask;
+    const active = this.creationTasks.get(window);
+    if (!sameBinding(binding, workspaceBinding(snapshot)) || !task || task.taskId !== taskId ||
+        task.status !== "paused" || !active || active.taskId !== taskId || active.workspace !== workspace) {
+      throw new Error("The Pack task changed before it could continue.");
+    }
+    if (task.pauseReason === "send-review") {
+      const review = packSendReviewSchemaV1.parse(reviewValue);
+      if (!sameBinding(review.binding, binding)) {
+        throw new Error("The reviewed Pack request is stale.");
+      }
+      this.updateCreationTask(window, active, {
+        status: "running",
+        stage: "generating",
+        pauseReason: null,
+        message: "Sending the reviewed Pack request.",
+      });
+      try {
+        const requestId = workspace.service.start({ binding, review });
+        active.completion = this.runCreationTaskAfterSend(window, active, requestId);
+      } catch (error) {
+        this.failCreationTask(window, active, error);
+        throw error;
+      }
+    } else if (task.pauseReason === "candidate-review") {
+      if (reviewValue !== null) throw new Error("A Send review is not expected at this stage.");
+      this.updateCreationTask(window, active, {
+        status: "running",
+        stage: "saving-candidate",
+        pauseReason: null,
+        message: "Saving the reviewed Pack candidate.",
+      });
+      active.completion = this.runCreationTaskAfterReview(window, active, binding);
+    } else if (task.pauseReason === "preview-review") {
+      if (reviewValue !== null) throw new Error("A Send review is not expected at this stage.");
+      this.updateCreationTask(window, active, {
+        status: "running",
+        stage: "previewing",
+        pauseReason: null,
+        message: "Retrying the component preview.",
+      });
+      active.completion = this.runCreationTaskPreview(window, active);
+    } else {
+      if (reviewValue !== null) throw new Error("A Send review is not expected at this stage.");
+      active.modelId = packIdSchema.parse(modelIdValue);
+      this.updateCreationTask(window, active, {
+        status: "running",
+        stage: "preparing-send",
+        pauseReason: null,
+        message: "Preparing the current Send review.",
+      });
+      let disclosure: PackSendDisclosureV1 | null = null;
+      active.completion = this.prepareCreationTask(window, active, binding, active.modelId, false)
+        .then((result) => { disclosure = result; });
+      await active.completion;
+      const currentTask = workspace.service.currentSnapshot().creationTask;
+      if (!currentTask || currentTask.taskId !== active.taskId) {
+        throw new Error("The Pack creation task changed.");
+      }
+      return packCreationTaskStartResultSchemaV1.parse({ task: currentTask, disclosure });
+    }
+    const updatedTask = workspace.service.currentSnapshot().creationTask;
+    if (!updatedTask || updatedTask.taskId !== active.taskId) throw new Error("The Pack creation task changed.");
+    return packCreationTaskStartResultSchemaV1.parse({ task: updatedTask, disclosure: null });
+  }
+
+  async stopCreationTask(
+    window: ReferenceBrowserWindow,
+    bindingValue: unknown,
+    taskIdValue: unknown,
+  ): Promise<PackCreationTaskV1> {
+    const workspace = this.requireWorkspace(window);
+    const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
+    const taskId = packIdSchema.parse(taskIdValue);
+    const snapshot = workspace.service.currentSnapshot();
+    const task = snapshot.creationTask;
+    const active = this.creationTasks.get(window);
+    if (!sameBinding(binding, workspaceBinding(snapshot)) || !task || task.taskId !== taskId ||
+        !active || active.taskId !== taskId || active.workspace !== workspace) {
+      throw new Error("The Pack task changed before it could stop.");
+    }
+    if (task.status === "completed" || task.status === "stopped" || task.status === "failed") return task;
+    active?.controller.abort();
+    const requestId = workspace.service.currentSnapshot().request?.requestId;
+    if (requestId) workspace.service.cancel(requestId);
+    workspace.service.cancelBuild();
+    try {
+      await active?.completion;
+    } finally {
+      await workspace.service.closePreviewForWorkspace();
+    }
+    if (this.openWorkspaces.get(window) !== workspace) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    return this.updateCreationTask(window, active, {
+      status: "stopped",
+      stage: "review",
+      pauseReason: null,
+      message: "Pack creation stopped. The saved brief and any saved candidate remain available.",
+    });
+  }
+
+  private async prepareCreationTask(
+    window: ReferenceBrowserWindow,
+    active: ActivePackCreationTask,
+    binding: PackWorkspaceBindingV1,
+    modelId: string,
+    saveBrief: boolean,
+  ): Promise<PackSendDisclosureV1 | null> {
+    const workspace = active.workspace;
+    try {
+      let acknowledgement: PackSaveAcknowledgementV1 | undefined;
+      if (saveBrief) {
+        acknowledgement = await workspace.service.saveBrief(binding, () =>
+          this.assertSaveOwnerCurrent(window, workspace, binding));
+        if (!this.isCurrentCreationTask(window, active) || active.controller.signal.aborted) return null;
+        this.updateCreationTask(window, active, {
+          status: "running",
+          stage: "preparing-send",
+          pauseReason: null,
+          message: "Preparing the current Send review.",
+          lastSaved: acknowledgement,
+        });
+      }
+      const disclosure = await this.getSendDisclosure(window, modelId);
+      if (!this.isCurrentCreationTask(window, active) || active.controller.signal.aborted) return null;
+      const current = workspace.service.currentSnapshot();
+      const pauseReason = disclosure.canSend
+        ? "send-review"
+        : current.selectedEvidence.length === 0
+          ? "evidence"
+          : disclosure.blockers.some((item) => item.includes("available model"))
+            ? "author-input"
+            : "capability";
+      this.updateCreationTask(window, active, {
+        status: "paused",
+        stage: "send-review",
+        pauseReason,
+        message: disclosure.canSend
+          ? "Review the exact request and evidence before Send."
+          : disclosure.blockers.join(" "),
+      });
+      return disclosure;
+    } catch (error) {
+      if (this.isCurrentCreationTask(window, active) && !active.controller.signal.aborted) {
+        this.failCreationTask(window, active, error);
+      }
+      return null;
+    }
+  }
+
+  private async runCreationTaskAfterSend(
+    window: ReferenceBrowserWindow,
+    active: ActivePackCreationTask,
+    requestId: string,
+  ): Promise<void> {
+    try {
+      const snapshot = await active.workspace.service.waitForRequest(requestId);
+      if (!this.isCurrentCreationTask(window, active) || active.controller.signal.aborted) return;
+      if (snapshot.request?.status !== "completed" || !snapshot.candidate) {
+        const detail = snapshot.progress.at(-1)?.message ??
+          snapshot.findings.at(-1)?.message ??
+          "The Pack candidate was not created.";
+        this.updateCreationTask(window, active, {
+          status: "failed",
+          stage: "review",
+          pauseReason: null,
+          message: detail,
+        });
+        return;
+      }
+      this.updateCreationTask(window, active, {
+        status: "paused",
+        stage: "candidate-review",
+        pauseReason: "candidate-review",
+        message: "Review the generated candidate before saving and building it.",
+      });
+    } catch (error) {
+      if (this.isCurrentCreationTask(window, active) && !active.controller.signal.aborted) {
+        this.failCreationTask(window, active, error);
+      }
+    }
+  }
+
+  private async runCreationTaskAfterReview(
+    window: ReferenceBrowserWindow,
+    active: ActivePackCreationTask,
+    binding: PackWorkspaceBindingV1,
+  ): Promise<void> {
+    const workspace = active.workspace;
+    try {
+      const acknowledgement = await workspace.service.saveDraft(binding, () =>
+        this.assertSaveOwnerCurrent(window, workspace, binding));
+      if (!this.isCurrentCreationTask(window, active) || active.controller.signal.aborted) return;
+      this.updateCreationTask(window, active, {
+        status: "running",
+        stage: "building",
+        pauseReason: null,
+        message: "Building the reviewed Pack candidate.",
+        lastSaved: acknowledgement,
+      });
+      const buildBinding = workspaceBinding(workspace.service.currentSnapshot());
+      const built = await workspace.service.build(buildBinding);
+      if (!this.isCurrentCreationTask(window, active) || active.controller.signal.aborted) return;
+      if (built.build?.status !== "succeeded") {
+        this.updateCreationTask(window, active, {
+          status: "failed",
+          stage: "review",
+          pauseReason: null,
+          message: built.build?.reason ?? "The Pack build did not return a result.",
+        });
+        return;
+      }
+      this.updateCreationTask(window, active, {
+        status: "running",
+        stage: "previewing",
+        pauseReason: null,
+        message: "Opening the first component preview.",
+      });
+      await this.runCreationTaskPreview(window, active);
+    } catch (error) {
+      if (this.isCurrentCreationTask(window, active) && !active.controller.signal.aborted) {
+        this.failCreationTask(window, active, error);
+      }
+    }
+  }
+
+  private async runCreationTaskPreview(
+    window: ReferenceBrowserWindow,
+    active: ActivePackCreationTask,
+  ): Promise<void> {
+    const snapshot = active.workspace.service.currentSnapshot();
+    const component = snapshot.candidate?.output.components[0];
+    const profile = snapshot.candidate?.output.compatibility.renderProfiles[0];
+    if (!component || !profile) {
+      this.updateCreationTask(window, active, {
+        status: "failed",
+        stage: "review",
+        pauseReason: null,
+        message: "The built Pack has no component and render profile to preview.",
+      });
+      return;
+    }
+    const preview = await active.workspace.service.requestPreview(
+      workspaceBinding(snapshot),
+      component.componentId,
+      profile.profileId,
+    );
+    if (!this.isCurrentCreationTask(window, active) || active.controller.signal.aborted) return;
+    this.updatePreviewTask(window, active, preview);
+  }
+
+  private updatePreviewTask(
+    window: ReferenceBrowserWindow,
+    active: ActivePackCreationTask,
+    snapshot: PackWorkspaceSnapshotV1,
+  ): void {
+    const task = active.workspace.service.currentSnapshot().creationTask;
+    if (task?.taskId !== active.taskId || task.status !== "running" || task.stage !== "previewing") return;
+    const status = snapshot.preview.status;
+    if (status === "ready") {
+      this.updateCreationTask(window, active, {
+        status: "completed",
+        stage: "review",
+        pauseReason: null,
+        message: "The preview is ready. Review the Pack before you accept it.",
+      });
+    } else if (status === "blocked" || status === "failed" || status === "closed") {
+      this.updateCreationTask(window, active, {
+        status: "paused",
+        stage: "review",
+        pauseReason: "preview-review",
+        message: snapshot.preview.findings.at(-1)?.message ?? `Preview ${status}.`,
+      });
+    }
+  }
+
+  private failCreationTask(
+    window: ReferenceBrowserWindow,
+    active: ActivePackCreationTask,
+    error: unknown,
+  ): void {
+    this.updateCreationTask(window, active, {
+      status: "failed",
+      stage: "review",
+      pauseReason: null,
+      message: error instanceof Error ? error.message : "Pack creation failed.",
+    });
+  }
+
+  private updateCreationTask(
+    window: ReferenceBrowserWindow,
+    active: ActivePackCreationTask,
+    update: Pick<PackCreationTaskV1, "status" | "stage" | "pauseReason" | "message"> &
+      { lastSaved?: PackSaveAcknowledgementV1 | null },
+  ): PackCreationTaskV1 {
+    if (!this.isCurrentCreationTask(window, active)) throw new Error("The Pack task changed.");
+    const snapshot = active.workspace.service.currentSnapshot();
+    const previous = snapshot.creationTask;
+    return active.workspace.service.updateCreationTask({
+      schemaVersion: 1,
+      taskId: active.taskId,
+      sequence: previous?.taskId === active.taskId ? previous.sequence + 1 : 0,
+      binding: workspaceBinding(snapshot),
+      status: update.status,
+      stage: update.stage,
+      pauseReason: update.pauseReason,
+      message: update.message,
+      lastSaved: update.lastSaved ?? previous?.lastSaved ?? null,
+    }).creationTask!;
+  }
+
+  private isCurrentCreationTask(
+    window: ReferenceBrowserWindow,
+    active: ActivePackCreationTask,
+  ): boolean {
+    return !window.isDestroyed() &&
+      this.openWorkspaces.get(window) === active.workspace &&
+      this.creationTasks.get(window) === active;
+  }
+
+  async loadPackChat(window: ReferenceBrowserWindow, bindingValue: unknown): Promise<PackChatStateV1> {
+    const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
+    const workspace = this.requirePackChatWorkspace(window, binding);
+    const state = await this.options.store.loadChat(binding.workspaceId);
+    this.assertPackChatWorkspaceCurrent(window, workspace, binding);
+    const activeRequestId = this.activePackChatRequests.get(window)?.review.reviewId;
+    const interrupted = state.messages.some((message) =>
+      message.status === "sending" && message.requestId !== activeRequestId);
+    const stale = state.changeSets.some((changeSet) =>
+      changeSet.status === "proposed" && !samePackChatBinding(changeSet.binding, binding));
+    if (interrupted || stale) {
+      return this.mutatePackChat(window, binding.workspaceId, (current) => ({
+        ...current,
+        draft: current.messages.find((message) =>
+          message.status === "sending" && message.requestId !== activeRequestId && message.role === "user")?.text
+          ?? current.draft,
+        messages: [
+          ...current.messages.map((message) =>
+            message.status === "sending" && message.requestId !== activeRequestId
+              ? { ...message, status: "failed" as const }
+              : message),
+          ...current.messages.filter((message) =>
+            message.status === "sending" && message.requestId !== activeRequestId)
+            .map((message) => ({
+              messageId: `message-${randomUUID()}`,
+              requestId: message.requestId,
+              role: "assistant" as const,
+              text: "The previous Pack Chat request did not finish. Its draft is still available.",
+              status: "failed" as const,
+              createdAt: new Date().toISOString(),
+            })),
+        ].slice(-200),
+        changeSets: current.changeSets.map((changeSet) =>
+          changeSet.status === "proposed" && !samePackChatBinding(changeSet.binding, binding)
+            ? { ...changeSet, status: "stale" }
+            : changeSet),
+      }));
+    }
+    return state;
+  }
+
+  async savePackChatDraft(
+    window: ReferenceBrowserWindow,
+    bindingValue: unknown,
+    draftValue: unknown,
+  ): Promise<PackChatStateV1> {
+    const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
+    const workspace = this.requirePackChatWorkspace(window, binding);
+    const draft = z.string().max(16_384).parse(draftValue);
+    const state = await this.mutatePackChat(window, binding.workspaceId, (current) => ({
+      ...current,
+      draft,
+    }));
+    this.assertPackChatWorkspaceCurrent(window, workspace, binding);
+    return state;
+  }
+
+  async preparePackChat(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackChatReviewV1> {
+    const request = packChatPrepareRequestSchemaV1.parse(requestValue);
+    const workspace = this.requirePackChatWorkspace(window, request.binding);
+    if (!this.options.model.isModelAvailable(request.modelId) || !this.options.model.generatePackChatResponse) {
+      throw new Error("Select a current available model before sending Pack Chat.");
+    }
+    await this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
+      ...current,
+      draft: request.message,
+    }));
+    const snapshot = workspace.service.currentSnapshot();
+    const allowedEvidence = snapshot.selectedEvidence.filter((receipt) =>
+      receipt.review === "reviewed" &&
+      receipt.rights.status === "reviewed" &&
+      receipt.supplyPurposes.includes("model-context") &&
+      receipt.provenance?.kind !== "synthetic-browser-fixture");
+    const sendReview: PackSendReviewV1 = {
+      schemaVersion: 1,
+      binding: request.binding,
+      briefHash: packBriefHash(snapshot.brief),
+      evidence: allowedEvidence.map((receipt) => ({
+        evidenceId: receipt.evidenceId,
+        sha256: receipt.sha256,
+        purpose: "model-context",
+      })),
+      modelId: request.modelId,
+    };
+    const context = await readSelectedPackEvidence(
+      sendReview,
+      request.binding,
+      snapshot.selectedEvidence,
+      workspace.evidenceStore,
+    );
+    const state = await this.options.store.loadChat(request.binding.workspaceId);
+    const hasCandidate = Boolean(snapshot.candidate);
+    const contextSummary = [
+      "Pack brief",
+      ...(hasCandidate ? ["current candidate"] : []),
+      ...(context.selected.length ? [`${context.selected.length} selected evidence ${context.selected.length === 1 ? "item" : "items"}`] : []),
+    ].join(", ");
+    const prompt = JSON.stringify({
+      brief: snapshot.brief,
+      candidate: snapshot.candidate?.output ?? null,
+      history: state.messages.filter((message) => message.status === "complete").slice(-40)
+        .map(({ role, text }) => ({ role, text })),
+      selectedEvidence: context.textEvidence,
+      imageEvidenceIds: context.selected.filter((receipt) =>
+        receipt.representation === "screenshot" || receipt.representation === "icon")
+        .map((receipt) => receipt.evidenceId),
+      message: request.message,
+    });
+    const review = packChatReviewSchemaV1.parse({
+      schemaVersion: 1,
+      reviewId: `request-${randomUUID()}`,
+      binding: request.binding,
+      message: request.message,
+      modelId: request.modelId,
+      contextSummary,
+      evidence: context.selected.map((receipt) => ({
+        evidenceId: receipt.evidenceId,
+        sha256: receipt.sha256,
+      })),
+      prompt,
+    });
+    this.assertPackChatWorkspaceCurrent(window, workspace, request.binding);
+    this.clearPendingPackChatReview(window);
+    this.pendingPackChatReviews.set(window, {
+      workspace,
+      review,
+      attachments: context.attachments,
+      evidence: context.evidence,
+    });
+    return review;
+  }
+
+  async sendPackChat(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackChatStateV1> {
+    const request = packChatSendRequestSchemaV1.parse(requestValue);
+    const workspace = this.requirePackChatWorkspace(window, request.binding);
+    const pending = this.pendingPackChatReviews.get(window);
+    if (!pending || pending.workspace !== workspace ||
+        pending.review.reviewId !== request.reviewId ||
+        !samePackChatBinding(pending.review.binding, request.binding)) {
+      throw new Error("Review the current Pack Chat message before sending.");
+    }
+    if (this.activePackChatRequests.has(window)) throw new Error("A Pack Chat request is already running.");
+    const saved = await this.options.store.loadChat(request.binding.workspaceId);
+    if (saved.draft !== pending.review.message) throw new Error("The Pack Chat draft changed. Review it again before sending.");
+    const active: ActivePackChatRequest = {
+      ...pending,
+      controller: new AbortController(),
+      completion: null,
+    };
+    this.pendingPackChatReviews.delete(window);
+    this.activePackChatRequests.set(window, active);
+    try {
+      await this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
+        ...current,
+        messages: [...current.messages, {
+          messageId: `message-${randomUUID()}`,
+          requestId: pending.review.reviewId,
+          role: "user" as const,
+          text: pending.review.message,
+          status: "sending" as const,
+          createdAt: new Date().toISOString(),
+        }].slice(-200),
+      }));
+    } catch (error) {
+      this.activePackChatRequests.delete(window);
+      this.clearPreparedPackChat(active);
+      throw error;
+    }
+    active.completion = this.runPackChatRequest(window, active);
+    return active.completion;
+  }
+
+  async stopPackChat(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackChatStateV1> {
+    const request = packChatStopRequestSchemaV1.parse(requestValue);
+    const active = this.activePackChatRequests.get(window);
+    if (!active || active.review.reviewId !== request.requestId ||
+        !samePackChatBinding(active.review.binding, request.binding)) {
+      throw new Error("The Pack Chat request changed before it could stop.");
+    }
+    active.controller.abort();
+    if (active.completion) await active.completion;
+    return this.options.store.loadChat(request.binding.workspaceId);
+  }
+
+  async acceptPackChatChangeSet(
+    window: ReferenceBrowserWindow,
+    requestValue: unknown,
+  ): Promise<PackChatStateV1> {
+    const request = packChatChangeSetRequestSchemaV1.parse(requestValue);
+    const workspace = this.requirePackChatWorkspace(window, request.binding);
+    const state = await this.options.store.loadChat(request.binding.workspaceId);
+    const changeSet = state.changeSets.find((item) => item.changeSetId === request.changeSetId);
+    if (!changeSet || changeSet.status !== "proposed") throw new Error("The Pack change set is no longer available.");
+    const snapshot = workspace.service.currentSnapshot();
+    if (!samePackChatBinding(changeSet.binding, request.binding) ||
+        changeSet.candidateHash !== computePackCandidateHash(changeSet.candidate, sha256)) {
+      return this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
+        ...current,
+        changeSets: current.changeSets.map((item) =>
+          item.changeSetId === changeSet.changeSetId ? { ...item, status: "stale" } : item),
+      }));
+    }
+    const candidate = validatePackCandidateOutput(changeSet.candidate, candidateSelection(snapshot));
+    if (JSON.stringify(candidate.identity.product) !== JSON.stringify(snapshot.brief.product) ||
+        JSON.stringify(candidate.compatibility) !== JSON.stringify(snapshot.brief.requestedCompatibility)) {
+      throw new Error("The Pack change set does not match the current product brief.");
+    }
+    workspace.service.replaceCandidate(candidate, request.binding);
+    if (window.isDestroyed() || this.openWorkspaces.get(window) !== workspace) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    return this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
+      ...current,
+      changeSets: current.changeSets.map((item) =>
+        item.changeSetId === changeSet.changeSetId ? { ...item, status: "accepted" } : item),
+    }));
+  }
+
+  async rejectPackChatChangeSet(
+    window: ReferenceBrowserWindow,
+    requestValue: unknown,
+  ): Promise<PackChatStateV1> {
+    const request = packChatChangeSetRequestSchemaV1.parse(requestValue);
+    this.requirePackChatWorkspace(window, request.binding);
+    const state = await this.options.store.loadChat(request.binding.workspaceId);
+    if (!state.changeSets.some((item) => item.changeSetId === request.changeSetId)) {
+      throw new Error("The Pack change set is no longer available.");
+    }
+    return this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
+      ...current,
+      changeSets: current.changeSets.map((item) =>
+        item.changeSetId === request.changeSetId && item.status === "proposed"
+          ? { ...item, status: "rejected" }
+          : item),
+    }));
+  }
+
+  private async runPackChatRequest(
+    window: ReferenceBrowserWindow,
+    active: ActivePackChatRequest,
+  ): Promise<PackChatStateV1> {
+    const { workspace, review } = active;
+    try {
+      const current = this.requirePackChatWorkspace(window, review.binding);
+      if (current !== workspace) throw new Error("The Pack workspace owner changed.");
+      const model = this.options.model.generatePackChatResponse;
+      if (!model || !this.options.model.isModelAvailable(review.modelId)) {
+        throw new Error("The selected Copilot model is no longer available.");
+      }
+      const raw = await model.call(
+        this.options.model,
+        review.prompt,
+        review.modelId,
+        active.attachments,
+        active.controller.signal,
+      );
+      if (active.controller.signal.aborted) throw new Error("Pack Chat request stopped.");
+      this.assertPackChatWorkspaceCurrent(window, workspace, review.binding);
+      const response = packChatResponseSchemaV1.parse(raw);
+      let changeSet: PackChatChangeSetV1 | null = null;
+      if (response.changeSet) {
+        const snapshot = workspace.service.currentSnapshot();
+        const candidate = validatePackCandidateOutput(response.changeSet.candidate, candidateSelection(snapshot));
+        if (JSON.stringify(candidate.identity.product) !== JSON.stringify(snapshot.brief.product) ||
+            JSON.stringify(candidate.compatibility) !== JSON.stringify(snapshot.brief.requestedCompatibility)) {
+          throw new Error("The Pack response does not match the current product brief.");
+        }
+        changeSet = {
+          changeSetId: `change-${randomUUID()}`,
+          requestId: review.reviewId,
+          binding: review.binding,
+          summary: response.changeSet.summary,
+          candidate,
+          candidateHash: computePackCandidateHash(candidate, sha256),
+          status: "proposed",
+        };
+      }
+      const committed = await this.mutatePackChat(window, review.binding.workspaceId, (state) => {
+        this.assertPackChatWorkspaceCurrent(window, workspace, review.binding);
+        return {
+          ...state,
+          draft: "",
+          messages: [
+            ...state.messages.map((message) => message.requestId === review.reviewId
+              ? { ...message, status: "complete" as const }
+              : message),
+            {
+              messageId: `message-${randomUUID()}`,
+              requestId: review.reviewId,
+              role: "assistant" as const,
+              text: response.message,
+              status: "complete" as const,
+              createdAt: new Date().toISOString(),
+            },
+          ].slice(-200),
+          changeSets: changeSet
+            ? [...state.changeSets, changeSet].slice(-50)
+            : state.changeSets,
+        };
+      });
+      return committed;
+    } catch (error) {
+      const stopped = active.controller.signal.aborted;
+      const message = stopped ? "Pack Chat request stopped."
+        : error instanceof Error ? error.message : "Pack Chat request failed.";
+      return this.mutatePackChat(window, review.binding.workspaceId, (state) => ({
+        ...state,
+        draft: review.message,
+        messages: [
+          ...state.messages.map((entry) => entry.requestId === review.reviewId && entry.role === "user"
+            ? { ...entry, status: stopped ? "stopped" as const : "failed" as const }
+            : entry),
+          {
+            messageId: `message-${randomUUID()}`,
+            requestId: review.reviewId,
+            role: "assistant" as const,
+            text: message,
+            status: stopped ? "stopped" as const : "failed" as const,
+            createdAt: new Date().toISOString(),
+          },
+        ].slice(-200),
+      }));
+    } finally {
+      if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
+      this.clearPreparedPackChat(active);
+    }
+  }
+
+  private requirePackChatWorkspace(
+    window: ReferenceBrowserWindow,
+    binding: PackWorkspaceBindingV1,
+  ): OpenPackWorkspace {
+    const workspace = this.requireWorkspace(window);
+    if (!sameBinding(binding, workspaceBinding(workspace.service.currentSnapshot()))) {
+      throw new Error("The Pack Chat request is stale.");
+    }
+    return workspace;
+  }
+
+  private assertPackChatWorkspaceCurrent(
+    window: ReferenceBrowserWindow,
+    workspace: OpenPackWorkspace,
+    binding: PackWorkspaceBindingV1,
+  ): void {
+    if (window.isDestroyed() || this.openWorkspaces.get(window) !== workspace ||
+        !sameBinding(binding, workspaceBinding(workspace.service.currentSnapshot()))) {
+      throw new Error("The Pack Chat request is stale.");
+    }
+  }
+
+  private async mutatePackChat(
+    window: ReferenceBrowserWindow,
+    workspaceId: string,
+    update: (state: PackChatStateV1) => PackChatStateV1,
+  ): Promise<PackChatStateV1> {
+    const previous = this.packChatMutations.get(window) ?? Promise.resolve();
+    let result: PackChatStateV1 | undefined;
+    const operation = previous.then(async () => {
+      const state = await this.options.store.loadChat(workspaceId);
+      const updated = packChatStateSchemaV1.parse(update(structuredClone(state)));
+      result = await this.options.store.saveChat({
+        ...updated,
+        revision: state.revision + 1,
+      }, state.revision);
+    });
+    this.packChatMutations.set(window, operation.then(() => undefined, () => undefined));
+    await operation;
+    if (!result) throw new Error("Pack Chat could not be saved.");
+    return result;
+  }
+
+  private clearPendingPackChatReview(window: ReferenceBrowserWindow): void {
+    const pending = this.pendingPackChatReviews.get(window);
+    if (pending) this.clearPreparedPackChat(pending);
+    this.pendingPackChatReviews.delete(window);
+  }
+
+  private clearPreparedPackChat(pending: PendingPackChatReview): void {
+    for (const item of pending.evidence.values()) {
+      item.bytes.fill(0);
+      item.licenseBytes?.fill(0);
+    }
+    pending.attachments.splice(0);
   }
 
   listEvidence(window: ReferenceBrowserWindow): PackEvidenceReviewItemV1[] {
@@ -320,6 +1256,13 @@ export class PackCreatorWorkspaceService {
     if (!sameBinding(request.binding, workspaceBinding(snapshot))) {
       throw new Error("The Pack workspace changed before browser capture.");
     }
+    if (!snapshot.brief.sourceIds.includes(request.referenceId) ||
+        !snapshot.brief.surfaces.some((surface) => surface.surfaceId === request.surfaceId)) {
+      throw new Error("Choose a saved reference and intended surface before capture.");
+    }
+    const renderProfile = snapshot.brief.requestedCompatibility.renderProfiles
+      .find((profile) => profile.profileId === request.profileId);
+    if (!renderProfile) throw new Error("Choose a declared render profile before capture.");
     const owner = this.requireBrowserOwner(window, snapshot.workspaceId, snapshot.revision);
     if (!this.options.captureBrowser) {
       throw new Error("The Pack browser capture source is unavailable.");
@@ -331,6 +1274,7 @@ export class PackCreatorWorkspaceService {
       const current = this.requireWorkspace(window);
       const currentSnapshot = current.service.currentSnapshot();
       const currentOwner = this.requireBrowserOwner(window, currentSnapshot.workspaceId, currentSnapshot.revision);
+      const savedReferenceUrl = await this.options.store.resolveReference(snapshot.workspaceId, request.referenceId);
       const validOrigin = captured.origin.kind === "synthetic-fixture"
         ? captured.origin.fixtureId === "synthetic-reference"
         : captured.origin.kind === "public-web" && isAllowedPublicReferenceUrl(captured.origin.url);
@@ -338,6 +1282,9 @@ export class PackCreatorWorkspaceService {
           currentOwner.ownerGeneration !== owner.ownerGeneration ||
           captured.ownerGeneration !== owner.ownerGeneration ||
           captured.browserId !== request.browserId ||
+          !savedReferenceUrl ||
+          (captured.origin.kind === "public-web" &&
+            new URL(captured.origin.url).href !== new URL(savedReferenceUrl).href) ||
           !validOrigin ||
           !Number.isSafeInteger(captured.pixelWidth) || !Number.isSafeInteger(captured.pixelHeight) ||
           !(captured.png instanceof Uint8Array) || captured.png.byteLength === 0 ||
@@ -354,6 +1301,12 @@ export class PackCreatorWorkspaceService {
         browserId: captured.browserId,
         browserOwnerGeneration: captured.ownerGeneration,
         navigationGeneration: captured.navigationGeneration,
+        captureContext: {
+          referenceId: request.referenceId,
+          surfaceId: request.surfaceId,
+          profileId: request.profileId,
+          stateDescription: request.stateDescription,
+        },
         ...(captured.origin.kind === "synthetic-fixture"
           ? { fixtureId: captured.origin.fixtureId }
           : { url: captured.origin.url }),
@@ -362,6 +1315,10 @@ export class PackCreatorWorkspaceService {
         schemaVersion: 1,
         binding: request.binding,
         captureId: `capture-${randomUUID()}`,
+        referenceId: request.referenceId,
+        surfaceId: request.surfaceId,
+        profileId: request.profileId,
+        stateDescription: request.stateDescription,
         sha256: captured.sha256,
         capturedAt: captured.capturedAt,
         width: captured.pixelWidth,
@@ -404,26 +1361,34 @@ export class PackCreatorWorkspaceService {
 
     const evidenceId = `evidence-${randomUUID()}`;
     const provenance = pending.capture.provenance;
+    const evidenceBytes = review.redactedBytes ?? pending.capture.bytes;
+    if (review.redaction === "reviewed") {
+      assertCapturePng(
+        evidenceBytes,
+        pending.capture.width,
+        pending.capture.height,
+        this.options.decodeImage,
+      );
+    }
     const receipt = packEvidenceReceiptSchemaV1.parse({
       schemaVersion: 1,
       evidenceId,
-      sourceId: provenance.kind === "public-web" ? "public-web" : provenance.fixtureId,
+      sourceId: pending.capture.referenceId,
       assetId: null,
       representation: "screenshot",
       filePath: `references/${evidenceId}.png`,
-      byteCount: pending.capture.bytes.byteLength,
-      sha256: pending.capture.sha256,
+      byteCount: evidenceBytes.byteLength,
+      sha256: sha256(evidenceBytes),
       sourceRevision: 0,
       captureRevision: pending.capture.provenance.navigationGeneration,
       locator: provenance.kind === "public-web"
         ? { kind: "public-url", value: provenance.url }
         : { kind: "opaque", value: `synthetic-fixture:${provenance.fixtureId}` },
       capturedAt: pending.capture.capturedAt,
-      productBuild: provenance.kind === "public-web"
-        ? "Web reference capture"
-        : "Synthetic fixture; not a product build.",
-      renderProfile: null,
-      redaction: "not-required",
+      productBuild: "Product build not recorded.",
+      renderProfile: workspace.service.currentSnapshot().brief.requestedCompatibility.renderProfiles
+        .find((profile) => profile.profileId === pending.capture.profileId) ?? null,
+      redaction: review.redaction,
       review: "reviewed",
       rights: {
         status: "reviewed",
@@ -438,17 +1403,22 @@ export class PackCreatorWorkspaceService {
       provenance: pending.capture.provenance,
     });
     const licenseBytes = new TextEncoder().encode(review.rights.licenseText);
+    let registered = false;
     try {
       workspace.evidenceStore.register(receipt, {
-        bytes: new Uint8Array(pending.capture.bytes),
+        bytes: new Uint8Array(evidenceBytes),
         mimeType: "image/png",
         licenseBytes,
       });
+      registered = true;
     } finally {
       licenseBytes.fill(0);
+      review.redactedBytes?.fill(0);
     }
-    pending.capture.bytes.fill(0);
-    this.pendingBrowserCaptures.get(window)?.delete(review.captureId);
+    if (registered) {
+      pending.capture.bytes.fill(0);
+      this.pendingBrowserCaptures.get(window)?.delete(review.captureId);
+    }
     return workspace.evidenceStore.reviewItems(snapshot.selectedEvidence.map((item) => item.evidenceId))
       .find((item) => item.receipt.evidenceId === evidenceId)!;
   }
@@ -661,6 +1631,8 @@ export class PackCreatorWorkspaceService {
         owner.ownerGeneration !== expectedOwner.ownerGeneration)) return false;
     const workspace = this.openWorkspaces.get(window);
     if (expectedOwner && owner !== workspace?.owner) return false;
+    this.activePackChatRequests.get(window)?.controller.abort();
+    this.clearPendingPackChatReview(window);
     this.pendingOpens.get(window)?.unsubscribe();
     this.pendingOpens.delete(window);
     this.clearPendingBrowserCaptures(window);
@@ -686,6 +1658,7 @@ export class PackCreatorWorkspaceService {
     snapshot: PackWorkspaceSnapshotV1,
     draftPackage: PackDraftPackageV1 | null,
     evidenceStore: PackCreatorEvidenceStore,
+    publishInitial = true,
   ): PackWorkspaceSnapshotV1 {
     if (this.workspacesById.has(snapshot.workspaceId)) {
       throw new Error("The Pack workspace is already open.");
@@ -698,7 +1671,16 @@ export class PackCreatorWorkspaceService {
       ...(this.options.library ? { library: this.options.library } : {}),
       ...(this.options.previewHost ? { previewHost: this.options.previewHost } : {}),
     }, draftPackage);
-    const unsubscribeSnapshot = service.onSnapshot((next) => this.publish(window, next, service));
+    const unsubscribeSnapshot = service.onSnapshot((next) => {
+      const active = this.creationTasks.get(window);
+      if (active && active.workspace.service === service &&
+          next.creationTask?.taskId === active.taskId && next.creationTask.status === "running" &&
+          next.creationTask.stage === "previewing" &&
+          ["ready", "blocked", "failed", "closed"].includes(next.preview.status)) {
+        this.updatePreviewTask(window, active, next);
+      }
+      this.publish(window, next, service);
+    });
     const close = () => this.close(window);
     const navigation = (_event: Electron.Event, _url: string, inPlace: boolean, mainFrame: boolean) => {
       if (mainFrame && !inPlace) close();
@@ -732,11 +1714,13 @@ export class PackCreatorWorkspaceService {
     this.openWorkspaces.set(window, workspace);
     this.workspacesById.set(snapshot.workspaceId, { window, workspace });
     const current = service.currentSnapshot();
-    try {
-      this.publish(window, current, service);
-    } catch (error) {
-      if (this.openWorkspaces.get(window) === workspace) this.close(window);
-      throw error;
+    if (publishInitial) {
+      try {
+        this.publish(window, current, service);
+      } catch (error) {
+        if (this.openWorkspaces.get(window) === workspace) this.close(window);
+        throw error;
+      }
     }
     return current;
   }

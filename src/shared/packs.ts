@@ -107,6 +107,10 @@ export const packIdentitySchemaV1 = z.strictObject({
   packId: packIdSchema, version: packVersionSchema, name: packTextSchema,
   product: z.strictObject({ productId: packIdSchema, name: packTextSchema }),
 });
+export const packAssetRefSchema = z.strictObject({
+  packId: packIdSchema, packVersion: packVersionSchema, assetId: packIdSchema,
+});
+export type PackAssetRef = z.infer<typeof packAssetRefSchema>;
 export const packFindingSchemaV1 = z.strictObject({
   code: z.enum([
     "required-evidence", "rights-unresolved", "unsupported-control", "unsupported-import",
@@ -168,6 +172,21 @@ export const packCandidateOutputSchemaV1 = z.strictObject({
   findings: z.array(packFindingSchemaV1).max(packLimitsV1.diagnostics),
 });
 export type PackCandidateOutputV1 = z.infer<typeof packCandidateOutputSchemaV1>;
+export const packCandidateOutputSchemaV2IconCollection = z.strictObject({
+  schemaVersion: z.literal(2),
+  kind: z.literal("icon-collection"),
+  identity: packIdentitySchemaV1,
+  components: z.array(z.never()).length(0),
+  files: z.array(z.never()).length(0),
+  selectedEvidenceIds: z.array(packIdSchema).min(1).max(128),
+  selectedAssetIds: z.array(packIdSchema).min(1).max(128),
+});
+export type PackCandidateOutputV2IconCollection = z.infer<typeof packCandidateOutputSchemaV2IconCollection>;
+export const packCandidateOutputSchema = z.union([
+  packCandidateOutputSchemaV1,
+  packCandidateOutputSchemaV2IconCollection,
+]);
+export type PackCandidateOutput = z.infer<typeof packCandidateOutputSchema>;
 
 export const packFileSchemaV1 = z.strictObject({
   path: packPathSchema,
@@ -178,6 +197,39 @@ export const packFileSchemaV1 = z.strictObject({
   byteCount: z.number().int().nonnegative().max(32 * 1024 * 1024), sha256: packHashSchema,
 });
 export type PackFileV1 = z.infer<typeof packFileSchemaV1>;
+export const packIconCollectionFileSchemaV2 = packFileSchemaV1.refine((file) => {
+  if (!["icon-original", "icon-transformed", "license", "test-evidence"].includes(file.role)) return false;
+  return file.role !== "icon-transformed" || (file.mime === "image/svg+xml" && file.path.endsWith(".svg"));
+});
+export const packAssetRecordSchemaV1 = z.strictObject({
+  assetId: packIdSchema, filePath: packPathSchema, evidenceId: packIdSchema,
+});
+export type PackAssetRecordV1 = z.infer<typeof packAssetRecordSchemaV1>;
+export const packAssetFormatCompatibilityV2 = "icon-image-v1" as const;
+export const packIconCollectionValidationChecksV2 = [
+  "schema", "asset-safety", "source-evidence", "rights", "icon-identity",
+] as const;
+export const packIconCollectionValidationCheckSchemaV2 = z.enum(packIconCollectionValidationChecksV2);
+export const packIconCollectionValidationBindingSchemaV2 = z.strictObject({
+  assetInventory: packHashSchema,
+  originals: packHashSchema,
+  evidenceRights: packHashSchema,
+  transformVersion: packVersionSchema,
+  assetVerifierCompatibility: packVersionSchema,
+});
+export type PackIconCollectionValidationBindingV2 = z.infer<typeof packIconCollectionValidationBindingSchemaV2>;
+export const packIconCollectionValidationRecordSchemaV2 = z.strictObject({
+  validationId: packIdSchema,
+  check: packIconCollectionValidationCheckSchemaV2,
+  testId: packIdSchema,
+  testVersion: packVersionSchema,
+  status: z.enum(["passing", "failing", "blocked", "not-run"]),
+  input: packIconCollectionValidationBindingSchemaV2,
+  evidencePaths: z.array(packPathSchema).max(128),
+  reason: packTextSchema.nullable(),
+  decisionRecordId: packIdSchema.nullable(),
+});
+export type PackIconCollectionValidationRecordV2 = z.infer<typeof packIconCollectionValidationRecordSchemaV2>;
 export const packBuildBindingSchemaV1 = z.strictObject({
   candidateId: packIdSchema, candidateRevision: packRevisionSchema, candidateHash: packHashSchema,
   sourceHash: packHashSchema, styleHash: packHashSchema, assetHash: packHashSchema,
@@ -223,6 +275,12 @@ const packBrowserEvidenceProvenanceBaseV1 = {
   browserId: z.string().uuid(),
   browserOwnerGeneration: packRevisionSchema,
   navigationGeneration: packRevisionSchema,
+  captureContext: z.strictObject({
+    referenceId: packIdSchema,
+    surfaceId: packIdSchema,
+    profileId: packIdSchema,
+    stateDescription: packTextSchema,
+  }).optional(),
 };
 export const packEvidenceProvenanceSchemaV1 = z.discriminatedUnion("kind", [
   z.strictObject({
@@ -249,6 +307,32 @@ export const packEvidenceReceiptSchemaV1 = z.strictObject({
   provenance: packEvidenceProvenanceSchemaV1.optional(),
 });
 export type PackEvidenceReceiptV1 = z.infer<typeof packEvidenceReceiptSchemaV1>;
+export const packIconSourceFileEvidenceReceiptSchemaV2 = z.strictObject({
+  schemaVersion: z.literal(2),
+  evidenceId: packIdSchema,
+  sourceId: packIdSchema,
+  assetId: packIdSchema,
+  representation: z.literal("icon"),
+  filePath: packPathSchema,
+  byteCount: z.number().int().nonnegative().max(32 * 1024 * 1024),
+  sha256: packHashSchema,
+  locator: packEvidenceReceiptSchemaV1.shape.locator,
+  recordedAt: packTimeSchema,
+  redaction: packEvidenceReceiptSchemaV1.shape.redaction,
+  review: packEvidenceReceiptSchemaV1.shape.review,
+  rights: packRightsSchemaV1,
+  supplyPurposes: packEvidenceReceiptSchemaV1.shape.supplyPurposes,
+  provenance: z.strictObject({
+    kind: z.literal("source-file"),
+    sourceRevisionHash: packHashSchema,
+  }),
+});
+export type PackIconSourceFileEvidenceReceiptV2 = z.infer<typeof packIconSourceFileEvidenceReceiptSchemaV2>;
+export const packIconCollectionEvidenceReceiptSchemaV2 = z.union([
+  packEvidenceReceiptSchemaV1,
+  packIconSourceFileEvidenceReceiptSchemaV2,
+]);
+export type PackIconCollectionEvidenceReceiptV2 = z.infer<typeof packIconCollectionEvidenceReceiptSchemaV2>;
 export const packValidationChecksV1 = ["schema", "build", "controls", "evidence", "rights", "fidelity", "isolation"] as const;
 export const packValidationRecordSchemaV1 = z.strictObject({
   validationId: packIdSchema, check: z.enum(packValidationChecksV1),
@@ -276,7 +360,7 @@ const manifestFields = {
   })).min(1).max(64),
   files: z.array(packFileSchemaV1).min(1).max(packLimitsV1.files),
   references: z.array(packEvidenceReceiptSchemaV1).max(128),
-  assets: z.array(z.strictObject({ assetId: packIdSchema, filePath: packPathSchema, evidenceId: packIdSchema })).max(128),
+  assets: z.array(packAssetRecordSchemaV1).max(128),
   rights: packRightsSchemaV1,
   validation: z.array(packValidationRecordSchemaV1).min(1).max(128),
   build: packBuildResultSchemaV1,
@@ -286,6 +370,35 @@ export const packManifestSchemaV1 = z.discriminatedUnion("status", [
   z.strictObject({ ...manifestFields, status: z.literal("executable-candidate"), blockedReasons: z.array(packTextSchema).max(0) }),
 ]);
 export type PackManifestV1 = z.infer<typeof packManifestSchemaV1>;
+const iconCollectionManifestFieldsV2 = {
+  schemaVersion: z.literal(2),
+  kind: z.literal("icon-collection"),
+  identity: packIdentitySchemaV1,
+  assetFormatCompatibility: z.literal(packAssetFormatCompatibilityV2),
+  transformVersion: packVersionSchema,
+  assetVerifierCompatibility: packVersionSchema,
+  components: z.array(z.never()).length(0),
+  files: z.array(packIconCollectionFileSchemaV2).min(1).max(packLimitsV1.files),
+  references: z.array(packIconCollectionEvidenceReceiptSchemaV2).min(1).max(128),
+  assets: z.array(packAssetRecordSchemaV1).min(1).max(128),
+  rights: packRightsSchemaV1,
+  validation: z.array(packIconCollectionValidationRecordSchemaV2).min(packIconCollectionValidationChecksV2.length).max(128),
+};
+export const packManifestSchemaV2IconCollection = z.discriminatedUnion("status", [
+  z.strictObject({
+    ...iconCollectionManifestFieldsV2,
+    status: z.literal("draft"),
+    blockedReasons: z.array(packTextSchema).min(1).max(128),
+  }),
+  z.strictObject({
+    ...iconCollectionManifestFieldsV2,
+    status: z.literal("validated-candidate"),
+    blockedReasons: z.array(packTextSchema).max(0),
+  }),
+]);
+export type PackManifestV2IconCollection = z.infer<typeof packManifestSchemaV2IconCollection>;
+export const packManifestSchema = z.union([packManifestSchemaV1, packManifestSchemaV2IconCollection]);
+export type PackManifest = z.infer<typeof packManifestSchema>;
 export const packLibraryRecordSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1), status: z.literal("accepted"),
   packId: packIdSchema, version: packVersionSchema, contentHash: packHashSchema,
@@ -299,5 +412,8 @@ export type PackLibraryRecordV1 = z.infer<typeof packLibraryRecordSchemaV1>;
 
 // The SDK shape is derived from the same authorable definitions as the manifest.
 export const packCandidateOutputJsonSchemaV1 = z.toJSONSchema(packCandidateOutputSchemaV1, {
+  target: "draft-7", unrepresentable: "any",
+});
+export const packCandidateOutputJsonSchemaV2IconCollection = z.toJSONSchema(packCandidateOutputSchemaV2IconCollection, {
   target: "draft-7", unrepresentable: "any",
 });

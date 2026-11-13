@@ -156,3 +156,16 @@ test("native navigation can recover after a page load fails but not after proces
   assert.doesNotMatch(method, /!loaded_/);
   assert.match(method, /webView_->Navigate/);
 });
+
+test("native startup enables documented OS SSO for author browsing alongside loopback automation", async () => {
+  const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
+  const startup = source.slice(source.indexOf("auto options = Make<CoreWebView2EnvironmentOptions>()"),
+    source.indexOf("const HRESULT result = CreateCoreWebView2EnvironmentWithOptions("));
+  assert.match(startup,
+    /put_AllowSingleSignOnUsingOSPrimaryAccount\(\s*authorReferenceEnabled_ \? TRUE : FALSE\)/);
+  assert.match(startup, /if \(FAILED\(ssoResult\)\)[\s\S]*RejectNative\(initPending_, "init", "set-os-account-sso"/);
+  assert.match(startup, /"os-account-sso-enabled" : "os-account-sso-disabled"/);
+  assert.match(startup, /if \(fixtureDebuggingEnabled_ \|\| agentControlPort_ != 0\)/);
+  assert.match(startup, /--remote-debugging-address=127\.0\.0\.1/);
+  assert.doesNotMatch(startup, /msSingleSignOnOSForPrimaryAccountIsShared/);
+});

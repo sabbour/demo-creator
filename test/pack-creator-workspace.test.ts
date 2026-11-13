@@ -5,17 +5,20 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
+import { createPackChatState } from "../src/shared/pack-chat.js";
 import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js";
 import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { packBriefHash } from "../src/main/pack-creator-tools.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
 import { PackCreatorWorkspaceService } from "../src/main/pack-creator-workspace.js";
+import type { PackCreatorModel } from "../src/main/pack-creator-service.js";
 import type { PackDraftPackageV1, PackStore, PackStoredWorkspaceV1 } from "../src/main/pack-store.js";
 import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
 import {
   evidenceBytes,
   makeBinding,
   makeBrief,
+  makeCandidate,
   makeReceipt,
   makeReview,
   makeWorkspace,
@@ -33,9 +36,13 @@ function createHarness(
   modelAvailable = false,
   captureBrowser?: (window: ReferenceBrowserWindow, browserId: string) => Promise<ReferenceBrowserCapture>,
   workspaceOwnerDirectory = realpathSync("."),
+  decodeImage?: (bytes: Uint8Array) => { width: number; height: number } | null,
+  generatePackChatResponse?: NonNullable<PackCreatorModel["generatePackChatResponse"]>,
 ) {
   const sent: PackWorkspaceSnapshotV1[] = [];
   const ownerChanges: Array<string | null> = [];
+  const references = new Map<string, string>();
+  const chatStates = new Map<string, ReturnType<typeof createPackChatState>>();
   let destroyed = false;
   const contents = Object.assign(new EventEmitter(), { isDestroyed: () => destroyed });
   const window = Object.assign(new EventEmitter(), {
@@ -54,6 +61,21 @@ function createHarness(
     saveDraft: async () => {},
     saveBrief: async () => {},
     listWorkspaces: async () => [],
+    saveReference: async (workspaceId: string, referenceId: string, address: string) => {
+      references.set(`${workspaceId}:${referenceId}`, address);
+    },
+    resolveReference: async (workspaceId: string, referenceId: string) =>
+      references.get(`${workspaceId}:${referenceId}`) ?? null,
+    loadChat: async (workspaceId: string) =>
+      structuredClone(chatStates.get(workspaceId) ?? createPackChatState(workspaceId)),
+    saveChat: async (state: ReturnType<typeof createPackChatState>, expectedRevision: number) => {
+      const current = chatStates.get(state.workspaceId) ?? createPackChatState(state.workspaceId);
+      if (current.revision !== expectedRevision || state.revision !== expectedRevision + 1) {
+        throw new Error("Pack Chat changed. Reload before saving.");
+      }
+      chatStates.set(state.workspaceId, structuredClone(state));
+      return state;
+    },
   } as unknown as PackStore;
   const evidenceStore = new PackCreatorEvidenceStore();
   const service = new PackCreatorWorkspaceService({
@@ -63,12 +85,14 @@ function createHarness(
       generatePackCandidate: async () => {
         throw new Error("No model request is expected in this test.");
       },
+      ...(generatePackChatResponse ? { generatePackChatResponse } : {}),
     },
     createEvidenceStore: (ownerWindow) =>
       ownerWindow === window ? evidenceStore : new PackCreatorEvidenceStore(),
     browserOwners,
     workspaceOwnerDirectory,
     ...(captureBrowser ? { captureBrowser } : {}),
+    ...(decodeImage ? { decodeImage } : {}),
     onSnapshot: (_window, snapshot) => sent.push(snapshot),
   });
   return {
@@ -77,8 +101,22 @@ function createHarness(
     sent,
     ownerChanges,
     browserOwners,
+    chatStates,
+    store,
     evidenceStore,
     destroy() { destroyed = true; },
+  };
+}
+
+function makeCaptureRequest(snapshot: PackWorkspaceSnapshotV1, browserId: string, referenceId = "source-main") {
+  return {
+    schemaVersion: 1,
+    binding: makeBinding(snapshot),
+    browserId,
+    referenceId,
+    surfaceId: snapshot.brief.surfaces[0]!.surfaceId,
+    profileId: snapshot.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+    stateDescription: "Default state",
   };
 }
 
@@ -218,6 +256,181 @@ test("creates a main-owned workspace and publishes browser-owner clearing on clo
 
   harness.destroy();
   assert.throws(() => harness.service.create(harness.window, makeBrief()), /destroyed window/i);
+});
+
+test("Pack Chat dispatches the reviewed message and stores a separate response history", async () => {
+  const dispatches: Array<{ prompt: string; modelId: string; signal: AbortSignal }> = [];
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async (prompt, modelId, _attachments, signal) => {
+      dispatches.push({ prompt, modelId, signal });
+      return { message: "Use a compact header.", changeSet: null };
+    });
+  const workspace = harness.service.create(harness.window, makeBrief());
+  const binding = makeBinding(workspace);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Suggest a header layout.",
+    modelId: "model-live",
+  });
+
+  assert.equal(review.message, "Suggest a header layout.");
+  assert.equal(harness.chatStates.get(workspace.workspaceId)?.draft, review.message);
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+
+  assert.equal(dispatches.length, 1);
+  const dispatch = dispatches[0]!;
+  const prompt = JSON.parse(dispatch.prompt) as Record<string, unknown>;
+  assert.equal(dispatch.modelId, "model-live");
+  assert.equal(prompt.message, "Suggest a header layout.");
+  assert.deepEqual(Object.keys(prompt).sort(), [
+    "brief", "candidate", "history", "imageEvidenceIds", "message", "selectedEvidence",
+  ]);
+  assert.deepEqual(prompt.history, []);
+  assert.equal(dispatch.signal.aborted, false);
+  assert.equal(state.draft, "");
+  assert.deepEqual(state.messages.map(({ role, status, text }) => [role, status, text]), [
+    ["user", "complete", "Suggest a header layout."],
+    ["assistant", "complete", "Use a compact header."],
+  ]);
+  assert.equal(harness.service.currentSnapshot(harness.window)?.candidate, null);
+});
+
+test("Pack Chat keeps the reviewed draft and records model failures", async () => {
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async () => { throw new Error("Model request failed."); });
+  const workspace = harness.service.create(harness.window, makeBrief());
+  const binding = makeBinding(workspace);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Keep this request after failure.",
+    modelId: "model-live",
+  });
+  const state = await harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+
+  assert.equal(state.draft, "Keep this request after failure.");
+  assert.deepEqual(state.messages.map(({ role, status }) => [role, status]), [
+    ["user", "failed"],
+    ["assistant", "failed"],
+  ]);
+  assert.match(state.messages.at(-1)?.text ?? "", /Model request failed/);
+});
+
+test("stopping Pack Chat aborts the request and preserves its draft", async () => {
+  const modelStarted = deferred<void>();
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async (_prompt, _modelId, _attachments, signal) => new Promise((_resolve, reject) => {
+      modelStarted.resolve();
+      signal.addEventListener("abort", () => reject(new Error("Request aborted.")), { once: true });
+    }));
+  const workspace = harness.service.create(harness.window, makeBrief());
+  const binding = makeBinding(workspace);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Keep this draft when I stop.",
+    modelId: "model-live",
+  });
+  const sending = harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  await modelStarted.promise;
+  const stopped = await harness.service.stopPackChat(harness.window, {
+    binding,
+    requestId: review.reviewId,
+  });
+  await sending;
+
+  assert.equal(stopped.draft, "Keep this draft when I stop.");
+  assert.deepEqual(stopped.messages.map(({ role, status }) => [role, status]), [
+    ["user", "stopped"],
+    ["assistant", "stopped"],
+  ]);
+});
+
+test("Pack Chat rejects a response after its Pack workspace binding changes", async () => {
+  const response = deferred<unknown>();
+  const modelStarted = deferred<void>();
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async () => {
+      modelStarted.resolve();
+      return response.promise;
+    });
+  const workspace = harness.service.create(harness.window, makeBrief());
+  const binding = makeBinding(workspace);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Update the layout.",
+    modelId: "model-live",
+  });
+  const sending = harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  await modelStarted.promise;
+  const changed = await harness.service.command(harness.window, {
+    schemaVersion: 1,
+    kind: "update-brief",
+    binding,
+    brief: { ...workspace.brief, request: "Keep the original Pack request." },
+  });
+  response.resolve({ message: "Late response.", changeSet: null });
+  const state = await sending;
+
+  assert.equal(harness.service.currentSnapshot(harness.window)?.revision, changed.revision);
+  assert.equal(harness.service.currentSnapshot(harness.window)?.candidate, null);
+  assert.equal(state.draft, "Update the layout.");
+  assert.equal(state.changeSets.length, 0);
+  assert.equal(state.messages.at(-1)?.status, "failed");
+  assert.match(state.messages.at(-1)?.text ?? "", /stale/i);
+});
+
+test("Pack Chat change sets require explicit acceptance and update only the bound Pack candidate", async () => {
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async () => {
+      const candidate = makeCandidate(workspace);
+      candidate.selectedEvidenceIds = [];
+      candidate.components[0]!.evidenceIds = [];
+      candidate.findings = [{
+        code: "required-evidence",
+        severity: "warning",
+        message: "This draft has no selected evidence.",
+        componentId: "overview",
+        path: null,
+      }];
+      return {
+        message: "I drafted a candidate change.",
+        changeSet: { summary: "Add a compact overview.", candidate },
+      };
+    });
+  const workspace = harness.service.create(harness.window, makeBrief());
+  const binding = makeBinding(workspace);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Draft an overview change.",
+    modelId: "model-live",
+  });
+  const response = await harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  assert.ok(response.changeSets[0], JSON.stringify(response));
+  const proposal = response.changeSets[0]!;
+
+  assert.equal(proposal.status, "proposed");
+  assert.equal(harness.service.currentSnapshot(harness.window)?.candidate, null);
+  const accepted = await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding,
+    changeSetId: proposal.changeSetId,
+  });
+
+  assert.equal(accepted.changeSets[0]?.status, "accepted");
+  assert.equal(harness.service.currentSnapshot(harness.window)?.candidate?.output.identity.name, "Sample Pack");
 });
 
 test("workspace revisions invalidate the previous owner and exclude another window", async () => {
@@ -700,11 +913,11 @@ test("synthetic browser capture is workspace-bound, rights-reviewed, and never S
     ...brief,
     sourceIds: [...brief.sourceIds, "synthetic-reference"],
   });
-  const preview = await harness.service.captureBrowserEvidence(harness.window, {
-    schemaVersion: 1,
-    binding: makeBinding(created),
-    browserId,
-  });
+  await harness.store.saveReference(created.workspaceId, "synthetic-reference", "https://example.test/");
+  const preview = await harness.service.captureBrowserEvidence(
+    harness.window,
+    makeCaptureRequest(created, browserId, "synthetic-reference"),
+  );
   assert.equal(preview.provenance.kind, "synthetic-browser-fixture");
   assert.equal(preview.provenance.workspaceId, created.workspaceId);
   assert.equal(preview.provenance.workspaceRevision, created.revision);
@@ -717,6 +930,8 @@ test("synthetic browser capture is workspace-bound, rights-reviewed, and never S
     binding: makeBinding(created),
     captureId: preview.captureId,
     sha256: preview.sha256,
+    contentReviewed: true,
+    redaction: "not-required",
     rights: {
       licenseText: "Synthetic fixture, for local review only.",
       restrictions: ["Synthetic fixture only."],
@@ -750,11 +965,9 @@ test("public web rights review grants model context only after explicit consent"
     ...brief,
     sourceIds: [...brief.sourceIds, "synthetic-reference"],
   });
-  const preview = await harness.service.captureBrowserEvidence(harness.window, {
-    schemaVersion: 1,
-    binding: makeBinding(created),
-    browserId,
-  });
+  await harness.store.saveReference(created.workspaceId, "synthetic-reference", captured.origin.url);
+  const request = makeCaptureRequest(created, browserId, "synthetic-reference");
+  const preview = await harness.service.captureBrowserEvidence(harness.window, request);
   preview.bytes.fill(0);
 
   const item = harness.service.reviewBrowserEvidenceRights(harness.window, {
@@ -762,6 +975,8 @@ test("public web rights review grants model context only after explicit consent"
     binding: makeBinding(created),
     captureId: preview.captureId,
     sha256: preview.sha256,
+    contentReviewed: true,
+    redaction: "not-required",
     rights: {
       licenseText: "Public web reference, local review.",
       restrictions: ["Use only within this Demo Creator Pack."],
@@ -779,11 +994,81 @@ test("public web rights review grants model context only after explicit consent"
     browserId,
     browserOwnerGeneration: 1,
     navigationGeneration: 1,
+    captureContext: {
+      referenceId: "synthetic-reference",
+      surfaceId: request.surfaceId,
+      profileId: request.profileId,
+      stateDescription: "Default state",
+    },
   });
-  assert.equal(item.receipt.sourceId, "public-web");
-  assert.equal(item.receipt.productBuild, "Web reference capture");
+  assert.equal(item.receipt.sourceId, "synthetic-reference");
+  assert.equal(item.receipt.productBuild, "Product build not recorded.");
   assert.deepEqual(item.receipt.supplyPurposes, ["local-review", "model-context"]);
   assert.equal(item.modelEligible, true);
+});
+
+test("redaction review stores decoded reviewed PNG bytes and clears the pending capture", async () => {
+  const browserId = "33333333-3333-4333-8333-333333333333";
+  const captured = makeBrowserCapture(browserId);
+  let decodable = false;
+  const harness = createHarness(
+    async () => null,
+    true,
+    async () => captured,
+    realpathSync("."),
+    () => decodable ? { width: 1, height: 1 } : null,
+  );
+  const brief = makeBrief();
+  const created = harness.service.create(harness.window, {
+    ...brief,
+    sourceIds: [...brief.sourceIds, "synthetic-reference"],
+  });
+  await harness.store.saveReference(created.workspaceId, "synthetic-reference", "https://example.com/");
+  const preview = await harness.service.captureBrowserEvidence(
+    harness.window,
+    makeCaptureRequest(created, browserId, "synthetic-reference"),
+  );
+  const rightsReview = {
+    schemaVersion: 1,
+    binding: makeBinding(created),
+    captureId: preview.captureId,
+    sha256: preview.sha256,
+    contentReviewed: true,
+    redaction: "reviewed",
+    redactedBytes: new Uint8Array(preview.bytes),
+    rights: {
+      licenseText: "Synthetic fixture, for local review only.",
+      restrictions: ["Synthetic fixture only."],
+      attribution: "Local synthetic fixture.",
+      allowModelContext: false,
+    },
+  } as const;
+  assert.throws(() => harness.service.reviewBrowserEvidenceRights(harness.window, rightsReview),
+    /could not be decoded/i);
+  decodable = true;
+  const item = harness.service.reviewBrowserEvidenceRights(harness.window, {
+    ...rightsReview,
+    redactedBytes: new Uint8Array(preview.bytes),
+  });
+
+  assert.equal(item.receipt.redaction, "reviewed");
+  assert.equal(item.receipt.sha256, sha256(preview.bytes));
+  assert.deepEqual((await harness.evidenceStore.read(item.receipt)).bytes, preview.bytes);
+  assert.deepEqual(captured.png, new Uint8Array(captured.png.length));
+  assert.throws(() => harness.service.reviewBrowserEvidenceRights(harness.window, {
+    schemaVersion: 1,
+    binding: makeBinding(created),
+    captureId: preview.captureId,
+    sha256: preview.sha256,
+    contentReviewed: true,
+    redaction: "not-required",
+    rights: {
+      licenseText: "Synthetic fixture, for local review only.",
+      restrictions: ["Synthetic fixture only."],
+      attribution: "Local synthetic fixture.",
+      allowModelContext: false,
+    },
+  }), /capture changed/i);
 });
 
 test("close with an empty-owner expectation cannot close an open workspace", () => {
@@ -800,11 +1085,11 @@ test("browser capture rejects a different owner generation and clears its bytes"
   const captured = { ...makeBrowserCapture(browserId), ownerGeneration: 2 };
   const harness = createHarness(async () => null, true, async () => captured);
   const created = harness.service.create(harness.window, makeBrief());
-  await assert.rejects(harness.service.captureBrowserEvidence(harness.window, {
-    schemaVersion: 1,
-    binding: makeBinding(created),
-    browserId,
-  }), /capture changed or is not from an allowed source/i);
+  await harness.store.saveReference(created.workspaceId, "source-main", "https://example.test/");
+  await assert.rejects(
+    harness.service.captureBrowserEvidence(harness.window, makeCaptureRequest(created, browserId)),
+    /capture changed or is not from an allowed source/i,
+  );
   assert.deepEqual(captured.png, new Uint8Array(captured.png.length));
   assert.deepEqual(harness.service.listEvidence(harness.window), []);
 });
@@ -818,11 +1103,10 @@ test("late browser capture after workspace close is discarded and its bytes are 
     return captureResult.promise;
   });
   const created = harness.service.create(harness.window, makeBrief());
-  const capturing = harness.service.captureBrowserEvidence(harness.window, {
-    schemaVersion: 1,
-    binding: makeBinding(created),
-    browserId,
-  });
+  const capturing = harness.service.captureBrowserEvidence(
+    harness.window,
+    makeCaptureRequest(created, browserId),
+  );
   await captureStarted.promise;
   harness.service.close(harness.window);
   const late = makeBrowserCapture(browserId);
@@ -842,11 +1126,8 @@ test("pending browser capture bytes have a fixed aggregate memory limit", async 
   const harness = createHarness(async () => null, false, async () =>
     makeBrowserCapture(browserId, new Uint8Array(sizes.shift() ?? 1)));
   const created = harness.service.create(harness.window, makeBrief());
-  const request = {
-    schemaVersion: 1,
-    binding: makeBinding(created),
-    browserId,
-  };
+  await harness.store.saveReference(created.workspaceId, "source-main", "https://example.test/");
+  const request = makeCaptureRequest(created, browserId);
 
   for (let count = 0; count < 4; count++) {
     const preview = await harness.service.captureBrowserEvidence(harness.window, request);

@@ -53,6 +53,19 @@ track, and Welcome setup instructions include the exact A2UI form template
 and reject a missing form for a creation request. Acceptance criteria are
 Planned.
 
+**Status of CHAT-64 through CHAT-68:** Accepted on 2026-11-12. Home navigation
+and backend Chat context stay aligned while preserving the loaded project.
+The project tree, root-level Packs destination, first-story workflow, and
+fresh-project chat restoration use the approved fixes below. Implementation
+and acceptance remain Planned.
+The CHAT-44 request diagnostics setting remains Proposed.
+
+**Status of the CHAT-48/49 cue-canvas amendment:** Proposed on 2026-11-12.
+Remove the edition's separate Changes tab after moving its review functions
+into the Editor. The cue/action authoring and completion contract is
+[PIPE-M1-UI-9](./demo-authoring-pipeline.md#cue-first-authoring-and-plan-completion-proposed).
+Implementation and acceptance for this amendment remain Planned.
+
 **Live browser control:** The author requested this capability and chose
 Playwright over loopback CDP on 2026-11-11. The accepted sharing and approval
 contract is in
@@ -102,6 +115,10 @@ Goals:
    Chat controls. Account quota stays distinct from request tokens, session
    AI credits, and context occupancy.
 
+Home navigation, the canvas, and Chat must agree about the selected destination.
+After project creation, one primary action leads to the first Story. A new
+project's empty chat history is a normal starting state.
+
 ## Non-goals
 
 - Chat doesn't replace the structured editors or bypass their validation.
@@ -139,9 +156,9 @@ precedence over the broader requirements below where their scope differs.
 M1b chat requests changes to one selected edition's story; it is not a
 general-purpose agent or question-answering service.
 
-CHAT-55 proposes a bounded exception for project creation when no project is
-active. It does not change the accepted edition-editing baseline or enable
-general-purpose chat.
+CHAT-55 proposes a bounded exception for project creation in Home. The accepted
+CHAT-64 amendment keeps Home usable while a project remains loaded. Edition
+editing retains its accepted baseline; Welcome Chat is for project setup.
 
 The initial cards offer suggestions and choices, display pending approval
 requests, and deep-link to a named editor and selection. Cards are transient
@@ -428,8 +445,10 @@ it does not make A2UI itself a canvas-session protocol.
   historical and does not trigger a new session or action.
   A metadata/project version mismatch makes old outcomes historical, not
   proof of an applied change; show a recovery notice and never replay writes
-  or SDK requests. Missing or corrupt metadata starts an empty history and
-  default editor with a notice, without rewriting the valid project.
+  or SDK requests. A newly created project with no stored chat metadata uses
+  CHAT-68's normal success state. Otherwise, missing or corrupt metadata starts
+  an empty history and default editor with a notice, without rewriting the
+  valid project.
   Pending requests become interrupted/inactive after reopen. Metadata-only
   changes must not reset review state or trigger a project save.
 
@@ -437,9 +456,9 @@ it does not make A2UI itself a canvas-session protocol.
 
 Requirements in this section are **Proposed**, except the accepted bounded
 A2UI profile, Pack extension, CHAT-57, model-default amendment, PERM-9
-approval amendment, and CHAT-58 identified below. Their acceptance checks
-are **Planned**. They take precedence over the baseline only for the behaviors
-they explicitly replace.
+approval amendment, CHAT-58, and CHAT-64 through CHAT-68 identified below.
+Their acceptance checks are **Planned**. They take precedence over the baseline
+only for the behaviors they explicitly replace.
 
 #### Browser pane and snapshot chip — Accepted
 
@@ -835,11 +854,12 @@ creation attempts, but has no saved A2UI form. This amendment replaces the
 native form for new creation responses; edition Chat keeps its separate
 project-owned state.
 
-- **CHAT-55:** When no project is active, Chat accepts a description of a new
-  project. This state applies whether the saved-project list is empty or
-  populated. Keep the existing Welcome screen, Projects list, and manual
-  create/open actions. Displaying saved projects must not open or inspect
-  their project files.
+- **CHAT-55:** In the Home destination, Chat accepts a description of a new
+  project. The accepted CHAT-64 amendment resolves its app-level backend
+  context even while a project remains loaded. This state applies whether
+  the saved-project list is empty or populated. Keep the existing Welcome
+  screen, Projects list, and manual create/open actions. Displaying saved
+  projects must not open or inspect their project files.
 
   Show **Create a project in Chat** with the guidance **Describe the demo you
   want to create. Review the project details, then choose a folder.** Use
@@ -899,15 +919,91 @@ project-owned state.
   original message, resume the setup model session, or start a second request
   automatically.
 
-  Keep unrelated saved projects unchanged. If a project becomes active while
-  setup work is pending, invalidate the Welcome request/proposal before its
-  result can open controls or create a project. Require another deliberate
-  action in the new context; never retarget the pending request.
+  Keep unrelated saved projects unchanged. If the author enters a project
+  workspace or replaces the loaded project while setup work is pending,
+  invalidate the Welcome request/proposal before its result can open controls
+  or create a project. Require another deliberate action in the new context;
+  never retarget the pending request. Merely retaining the same loaded
+  project while Home is selected follows CHAT-64.
 
   This is a bounded exception to the edition-only prerequisite in CHAT-35 and
   CHAT-40. It is not the Chief Director capability, cross-project chat,
   general question answering, or a shell. It adds no model filesystem writes
   or general filesystem tools.
+
+#### Home, navigation, and first-story fixes — Accepted
+
+CHAT-64 through CHAT-68 are Accepted on 2026-11-12. They refine CHAT-55's
+Home prerequisite, CHAT-53's navigation, CHAT-35's first-draft entry point,
+and CHAT-39's fresh-project metadata handling. Their acceptance criteria
+remain Planned.
+
+- **CHAT-64 — Resolve Home Chat context:** Resolve the backend workspace
+  destination before enabling Welcome Chat Send or setup-form actions.
+  Distinguish the selected Home destination from a loaded project.
+  Home uses the app-level Welcome conversation and CHAT-55 setup request;
+  project destinations use their project-owned Chat. Keep Send disabled with
+  a readable loading status while destination resolution is pending.
+  Main validates the destination and its current epoch before dispatch,
+  after asynchronous preparation, and before accepting results or creation
+  gestures. A navigation change invalidates stale work rather than retargeting
+  it. Never send loaded-project content or project Chat history in Home requests.
+
+  Home works while a project remains loaded. Selecting Home preserves that
+  project, its project Chat history and composer draft, and editor state.
+  Returning to the project restores its own conversation and target without
+  copying Welcome turns. Keep existing save, busy, pending-review, and
+  creation guards; Home navigation never silently discards work or grants
+  permission to replace a project. A destination-resolution failure shows a
+  plain recovery message and **Retry**. When a project is loaded, also offer
+  **Return to project**, which opens that project's overview and Chat.
+  Keep raw internal context errors out of the conversation.
+
+- **CHAT-65 — Separate Home and project navigation:** Keep **Home** visible
+  outside the project tree, including while a project is open or the tree is
+  collapsed. Keep **Packs** beside Home as a separate app-level destination
+  outside the Projects tree. Activating Packs opens the existing Pack workspace.
+  Activating the project label opens its project overview.
+  A separate disclosure arrow expands or collapses the project branch
+  without navigating. Show the selected destination visibly and expose it
+  to screen readers. Give Home, Packs, the project label, and disclosure
+  distinct accessible names, focus targets, and actions. Support keyboard
+  activation of each destination and the project overview, plus standard tree
+  arrow-key expansion, collapse, and movement. Expose selected and
+  expanded/collapsed state and visible keyboard focus.
+  All navigation uses CHAT-64's destination and preservation rules.
+
+- **CHAT-66 — Show edition hierarchy:** Visually indent **Default** beneath
+  **Editions**, using the same child alignment as other editions. Preserve
+  the semantic tree, parent/child levels, selected edition, and keyboard and
+  screen-reader navigation. Styling must express the existing hierarchy.
+
+- **CHAT-67 — One first-story entry point:** After successful project
+  creation, the project overview has one primary **Draft your first story**
+  action. It invokes the existing CHAT-35 description-only **Generate draft**
+  flow for the normal edition target, with one visible Chat request and the
+  exact `project description only` disclosure. Manual Story creation stays
+  available as a secondary action. References remain optional; their absence
+  does not block the first draft. Keep example prompts in Chat rather than
+  repeating them in the overview.
+
+  Remove duplicate starting prompts and explanations across the overview and
+  Chat empty state. Keep the empty-state guidance compact and near the
+  composer, without a large blank area between them. Retain the concise,
+  visible context disclosure and accessible data-sharing details, including
+  the selected content and what Send shares. Keep those details available
+  by keyboard and screen reader regardless of the request diagnostics
+  setting. Preserve normal model controls, manual editors, context inspection
+  and removal, and the existing explicit Send and change-acceptance boundaries.
+
+- **CHAT-68 — Fresh-project chat starts normally:** A newly created project
+  with no stored chat metadata opens with an empty project conversation and
+  its normal edition target. Report successful creation without a warning
+  about absent chat history. Distinguish expected absence from unreadable,
+  corrupt, incompatible, or version-mismatched metadata and failed metadata
+  writes. Genuine restore failures retain an actionable warning with the
+  affected subsystem and recovery action. Preserve valid project source and
+  CHAT-39's metadata-only recovery; retrying metadata never repeats creation.
 
 #### Proposed edits in the editor
 
@@ -1064,6 +1160,17 @@ Normal Send sends the disclosed request without a second approval.
   states. Never insert a fake model, fallback model, or invented capability.
   Expose the selected model, reasoning effort, and context-window capability
   together. Do not require opening global Settings for every send.
+
+  **Request diagnostics setting — Proposed.** Copilot Settings includes an
+  accessible **Show request diagnostics** checkbox. The app saves this
+  boolean preference in its existing user settings. Its default is off,
+  including for saved settings that do not contain the preference.
+  Welcome and Story chat hide their request-details panels while the setting
+  is off. Turning it on shows the existing mode, model, prompt, instructions,
+  and response schema details. Turning it off hides existing details
+  immediately and preserves chat history and pending requests. Normal replies,
+  error messages, model and usage controls, and chat actions keep their
+  existing behavior.
 
   **Task-default amendment — Accepted.** Show the actual resolved model and
   whether it is the task default or the author's explicit choice beside the
@@ -1541,32 +1648,69 @@ Normal Send sends the disclosed request without a second approval.
   narrow widths without horizontal overflow. A collapsed panel must remain
   reachable. Collapse, resize, and tab changes preserve unsaved edits,
   selection, scroll position, and canvas state.
-- **CHAT-48:** The middle panel is a tab host. The existing editor and the
-  Changes canvas use it now. Activity is a Proposed tab. Preview and Renders
-  use this host when their capabilities are delivered. Do not implement
-  preview or render engines as part of this shell change, and do not display
-  inactive placeholder tabs.
-- **CHAT-49:** Provide a Changes canvas for actual Demo Creator project and
-  edition changes. Show a filterable, hierarchical changed-items list based
-  on real project and edition identity, with add/change/remove markers and
-  counts computed from those differences. Show the actual corresponding diff.
-  Distinguish proposed from applied changes. Selecting an item opens its
-  associated editor or diff and preserves unsaved work. Reuse the current
-  guarded Apply, Discard, and Undo boundaries. The proposed local project
-  history extension adds named **Save version** checkpoints, history compare,
-  and restore as a reviewable project change; see the
-  [project version history specification](./project-version-history-and-github-publishing.md).
-  Do not imply arbitrary file staging or rewrite Git history. Use only change
-  data the current model supplies; report any wider project diff gap instead
-  of showing invented changes.
+- **CHAT-48 — One edition authoring canvas (amendment Proposed):** The middle
+  panel remains a tab host. Keep one Editor for an edition; remove its
+  separate Changes tab after the functions in CHAT-49 have moved into that
+  Editor. Keep Browser and other delivered workspace types available.
+  Activity remains Proposed. Preview and Renders use this host when their
+  capabilities are delivered; do not display inactive placeholder tabs.
+  Preserve the active edition canvas identity, selection, scroll, and unsaved
+  work when opening or closing review. A restored or incoming edition review
+  navigation request opens that edition's Editor review region instead of a
+  removed tab. This changes presentation, not the canvas metadata schema or
+  SDK action authority.
+- **CHAT-49 — Review inside the Editor (amendment Proposed):** Keep a
+  contextual **Proposed changes** or **Applied changes** region in the
+  affected edition's Editor. The current separate Changes view has functions
+  beyond the Editor's single-change review: a filter, cue groups, a complete
+  changed-items list, applied-change review, and local review actions. Move
+  those functions before removing the tab.
 
-  **Review changes** in Chat opens the affected edition’s Changes view.
-  **Open in editor** selects that edition’s Editor view and corresponding saved
-  item, or its surviving parent when the item is absent. These actions preserve
-  the candidate, unsaved work, and saved source. Keep the invoking Chat review
-  control as the external opener so closing the edition can return focus to it.
-  This Changes-view flow does not satisfy CHAT-41’s Planned inline field/order
-  diffs or Next/Previous navigation.
+  Retain a filterable list grouped by cue, complete Before/Proposed or
+  Before/Saved values, added/changed/removed/moved labels and counts,
+  Next/Previous change, and the review cursor bound to candidate, project,
+  edition, and source revision. Opening a change selects the saved cue or
+  action, or its nearest surviving parent. Expand a collapsed parent for a
+  linked action. Keep review-only rows for removed items and proposed
+  additions separate from editable saved fields. The list and field-level
+  decorations share the existing `StoryDiffEntry` data; do not add a parallel
+  diff engine.
+
+  A visible review bar identifies the edition, source revision, change
+  counts, and pending or applied state. **All changes** opens the grouped
+  list within the Editor; closing that list returns focus to its opener.
+  Keep the story and its editing controls available. On a narrow pane, place
+  the list in the same column rather than adding another horizontal pane.
+  With no pending or retained applied diff, remove the review region and its
+  controls. Do not show an empty Changes destination.
+
+  Retain guarded **Apply changes**, **Discard**, and **Undo changes** under
+  CHAT-41, CHAT-37, CHAT-39, and PERM-9. In normal mode, Apply opens or
+  focuses the existing inline approval; it does not accept a change by
+  navigation. Batch review shows each target in its own Editor, identifies
+  the full batch, and leaves whole-batch Apply/Discard/Undo in Chat. No
+  per-edition or per-item batch acceptance is introduced. Pending proposals
+  must be applied or discarded before **Mark reviewed** is available.
+  Preserve stale-source, dirty-buffer, failed-save, metadata-retry, and Undo
+  expiry handling. Applied review lasts only while the existing app-held
+  applied-change state is retained; it is not durable version history.
+
+  **Review changes**, **Review in editor**, batch review links, and
+  **Open in editor** all open the affected edition's existing Editor and
+  focus the relevant review entry or saved item. Keep the invoking Chat
+  review control as the external opener so closing the edition can return
+  focus to it. Do not replay a mutation or approval during navigation.
+  Screen readers announce the change kind, field, complete values, order,
+  counts, and stale state. Every filter, group, navigation, and review
+  control supports keyboard access and visible focus.
+
+  Project-wide checkpoint history and restore remain a separate Proposed
+  capability under
+  [PVH-14/15](./project-version-history-and-github-publishing.md#checkpoints-autosave-and-history).
+  Removing the edition Changes tab does not remove that future capability
+  or add a replacement history control now. Resolve its project-level entry
+  point before implementation. This amendment does not add project-field
+  diffs, arbitrary file staging, or Git history rewriting.
 
 - **CHAT-57 — Question and no-change results (Accepted):** Use the same
   result presentation in Project and Pack Chat. If a valid response proposes
@@ -1671,7 +1815,8 @@ implementation checks remain Planned.
 - **CHAT-53 — Edition-owned navigation:** Apply
   [PIPE-PROJECT-UI-6](./demo-authoring-pipeline.md#project-navigation-and-settings-extension-proposed).
   Project details, References, and edition selection are not peer canvas
-  tabs. An edition owns its Editor and Changes instances. A result for edition
+  tabs. Under amended CHAT-48/49, an edition owns one Editor instance and its
+  contextual review region. A result for edition
   A updates A's candidate/diff state even when B is active; it must never
   place A's proposed content in B's editor. Open or focus the affected
   edition's existing instance on review, without discarding other work.
@@ -1823,6 +1968,7 @@ implementation checks remain Planned.
   before preparing or sending. Show the resolved edition names, saved stories,
   selected References, exact available representations, selected model, and
   included context in the composer. Full request details remain optional.
+  Their visibility follows **Show request diagnostics** in CHAT-44.
   One deliberate **Send** authorizes one use of the immutable prepared
   request. A changed project path/version, target, Reference, content digest,
   model, instruction/schema version, or message invalidates it and requires a
@@ -1857,7 +2003,7 @@ implementation checks remain Planned.
   request ID, project path/ID, source version, model, target IDs, selected
   Reference IDs/digests, and validated result hash. The app builds the
   affected-scope summary and per-edition diffs. Review each target in its own
-  Editor/Changes instance. Keep one active request and at most one pending
+  Editor review region. Keep one active request and at most one pending
   proposal or batch; CHAT-61 governs refinement and replacement.
 
   The accepted PERM-9 amendment requires the author to accept the complete
@@ -2525,22 +2671,25 @@ and the client renders it with its own components.
 
 Canvases are workspaces in the middle panel, next to Projects on the left and
 Chat on the right. The tabbed host uses one declared catalog for the existing
-editor and the proposed Changes and Activity canvases. Preview and Renders
+editor and future canvases. Under amended CHAT-48/49, edition changes stay
+inside the Editor. Activity remains Proposed. Preview and Renders
 canvases use the same host when their capabilities are delivered. The agent
 and author can work with the same project-owned state through declared,
 validated actions.
 
 - **CHAT-15:** Use one app-owned catalog for current and future canvas types.
-  M1b hosts the existing project, references, and edition editors. Changes is
-  a user-requested Proposed canvas that uses a real change set when one
-  exists. Activity is Proposed and depends on real session events. Preview
+  M1b hosts the existing project, references, and edition editors. The
+  Proposed CHAT-48/49 amendment removes the separate edition Changes tab.
+  The future project-history Changes surface retains its separate PVH
+  proposal and needs a project-level entry-point decision. Activity is
+  Proposed and depends on real session events. Preview
   and Renders remain future canvases until their underlying capabilities
   exist; do not show inactive placeholder canvases.
 
   | Canvas | Purpose | Example actions |
   | --- | --- | --- |
   | Editor | Existing project, references, or edition editor | `open(domainId)`, `select(itemId)` |
-  | Changes | Review actual proposed or applied project/edition changes | `openChange(changeId)`, `select(changeId)`, `apply(changeSetId)`, `discard(changeSetId)`, `undo(changeSetId)` |
+  | Changes (future project history) | Proposed checkpoint comparison and guarded restore under PVH-14/15; edition proposal review moves into Editor under CHAT-49 | Governed by the project-history contract; entry point remains open |
   | Activity | Show actual agent/session work and its related canvas | `open(runId)`, `select(eventId)` |
   | Preview | Play a delivered demo preview | `open(editionId)`, `setMode(mode)` |
   | Renders | Review delivered render outputs and status | `open(renderId)`, `select(eventId)` |
@@ -2614,8 +2763,9 @@ validated actions.
 - **CHAT-20:** Canvas actions that would cause a mutating action, such as
   publish, require an ApprovalCard, exactly as in chat.
 - **CHAT-21:** The middle workspace is a tab host, not a permanent editor
-  panel. The existing editor is available as a tab now. Changes uses the same
-  host; Activity is Proposed; Preview and Renders are later types. Navigation
+  panel. The existing editor is available as a tab now. Amended CHAT-48/49
+  moves edition changes into that Editor; project-history placement remains
+  Proposed. Activity is Proposed; Preview and Renders are later types. Navigation
   and Chat open the same editor instance and preserve its unsaved state and
   selection when the author changes tabs. Add a type to the registry only
   when its implementation is available; do not invent inactive tabs.
@@ -3146,10 +3296,12 @@ warning drain, or compaction action is authorized by this first slice.
 
 ### Welcome setup contract — Proposed
 
-Main owns a request ID and a no-active-project workspace epoch for CHAT-55.
-Validate both before dispatch, after asynchronous preparation, and before
-accepting results or creation gestures. Do not use a fake project ID,
-edition ID, or saved-source version.
+Under the accepted CHAT-64 amendment, main owns a request ID and a Home
+destination epoch for CHAT-55, separate from the retained loaded-project
+identity. Validate both before dispatch, after asynchronous preparation, and
+before accepting results or creation gestures. Resolve that destination
+before enabling Welcome Chat. Do not use a fake project ID, edition ID, or
+saved-source version.
 
 The exact variable model input is `{ "message": authorMessage }` for the
 first request. A follow-up request is
@@ -3430,6 +3582,11 @@ the wider CHAT-13 function list.
 
 ## Failure and recovery
 
+- Home context resolution keeps Send disabled until the backend destination
+  is ready. A failure offers **Retry** and, when a project is loaded,
+  **Return to project**, preserving each conversation and local work
+  (CHAT-64). Expected missing metadata on a newly created project is normal
+  success; genuine restore failures retain their recovery warning (CHAT-68).
 - Story session reset or metadata failure preserves the current conversation,
   draft, and pending proposal until metadata-only retry succeeds (CHAT-59/60).
   A failed or stopped refinement preserves its prior proposal, with stale
@@ -3527,6 +3684,16 @@ Failure and recovery checks remain Planned.
 
 ## Acceptance and validation
 
+### Accepted Home and first-story fixes — all checks Planned
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Home Chat resolves the backend destination before becoming actionable (CHAT-64). | In deferred main/renderer fixtures, enter Home at startup and with a project loaded. Hold and fail destination resolution; assert disabled Send/setup actions, readable status, Retry, and a working Return to project action when applicable. After resolution, explicitly Send and assert the exact CHAT-55 input with no loaded-project content or project history. Navigate during preparation and deliver late results; assert no stale action, dispatch, or retargeting and no raw internal context error. | Planned |
+| Home and project navigation stay distinct and preserve local work (CHAT-64/65). | With project Chat history, an unsent draft, and editor state, activate Home and return through the project label and recovery action. Assert the project remains loaded, each conversation and target stays separate, and save/busy/review guards preserve work. Exercise pointer, Tab/Enter/Space, and tree arrow keys. Assert persistent Home and Packs outside the collapsed Projects tree, Packs opens the existing workspace, project-label overview navigation, disclosure-only expansion, distinct accessible names, visible selected destination/focus, and announced selected/expanded state. | Planned |
+| Default looks and behaves like an Editions child (CHAT-66). | Inspect the expanded tree in light/dark/forced-colors modes and at 200% zoom. Compare Default with sibling-edition indentation. Assert the Editions parent, semantic tree levels, selection, screen-reader output, and keyboard traversal remain correct. | Planned |
+| The post-create overview offers one clear first-story action (CHAT-67). | Create a project without References. Assert one primary Draft your first story action, secondary manual creation, optional References, and examples in Chat. Activate the primary action with a fake SDK; assert the existing description-only request, one visible request, exact disclosure, and unchanged review/Apply guards. Inspect overview and empty Chat at supported widths and 200% zoom for duplicate guidance and excess blank space. With diagnostics off and on, inspect data-sharing details by keyboard and screen reader; assert visible scope, correct included content, and preserved context removal and model controls. | Planned |
+| Expected empty chat history is success; restore failures remain actionable (CHAT-68). | Return absent metadata for a freshly created project; assert successful creation, empty project Chat, the normal edition target, and no warning. Separately return unreadable, corrupt, incompatible, and mismatched metadata, and fail a metadata write. Assert the specific recovery warning, preserved valid source, and metadata-only retry with no repeated project creation or replayed request. | Planned |
+
 ### Proposed revision — all checks Planned
 
 These checks do not inherit the baseline evidence below. Use fake SDK,
@@ -3605,6 +3772,7 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Chat matches the supplied reference without showing the agent name (CHAT-36, 43). | Compare the transcript and composer with the supplied reference. Verify flat assistant prose with no visible agent-name header, chip, or per-message Copilot mark; verify the chat's Copilot mark appears only in the chat status. This placement rule does not restrict icons in validated A2UI content or other Copilot-specific app surfaces. Verify pale right-aligned user bubbles, generous spacing, compact collapsed summaries backed by real events, context chips above the broad rounded composer, and its compact plus/mode/model/mic/dark Send toolbar. Check the slightly overlapping green/yellow logo badge. Verify accessible role/status names remain present, and no fabricated identity, activity, count, or progress appears. | Planned |
 | Composer and editor review are accessible and responsive (CHAT-32, 41, 43–44). | Keyboard and screen-reader checks at 640/720/800/1280 CSS pixels and 200% zoom, in light/dark/high-contrast/forced-colors. Verify toolbar order, text growth, visible Send/Stop/mic state, focus, no page overflow, and understandable diff labels without color. | Planned |
 | Fluent UI 2 covers the complete app (CHAT-46). | Inventory all existing screens and control states, including editors, resources, navigation, Settings, dialogs, badges/icons, and A2UI output. Check mounted official Fluent components, provider/tokens, and Fluent System Icons against the inventory. Fail completion for custom lookalikes, emoji, or unstyled app `<select>` controls; exclude only documented system UI. | Planned |
+| Request diagnostics follow a saved, default-off setting (CHAT-44). | Open Welcome and Story chat with new settings and with older settings that lack the preference. Assert hidden request details. Enable the labelled Settings checkbox, inspect existing details, restart, and assert the choice persists. Disable it during a request; assert immediate hiding, unchanged history, and normal request completion. Reject invalid or untrusted settings writes and retain the saved value after a failed save. | Planned |
 | Settings and related menus work by pointer and keyboard (CHAT-46). | In Electron, activate Settings and each related menu through pointer and keyboard. Assert the intended handler runs once; check accessible names, icons, hit targets, arrow-key navigation, Escape, focus return, popup stacking/clipping, and no overlap with adjacent controls. Verify real mounted Fluent components, not class names or static markup. | Planned |
 | Frame controls match the supplied reference and retain safe behavior (CHAT-36, 46). | Compare minimize, maximize/restore, and close against the supplied frame screenshot. In Electron, exercise each control by pointer and keyboard; verify accessible names, usable hit targets, and guarded close without changing project data. | Planned |
 | Copilot and GitHub icons stay distinct; the Copilot badge is slightly overlaid and truthful (CHAT-36). | Verify the Copilot product icon appears on Copilot-specific surfaces instead of a generic Fluent bot. Verify GitHub icons remain unchanged on GitHub-specific surfaces. Drive checking, ready, and failure states with a fake SDK; assert the green badge slightly overlaps the Copilot logo's lower-right edge only for confirmed readiness and the yellow badge appears on issue. Check the icon's accessible status and Settings action. | Planned |
@@ -3613,13 +3781,14 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Voice setup and bounded cleanup fail honestly (CHAT-45). | Test absent/corrupt/wrong-version engine/model, denied/no device, bad PCM/chunks, duration/byte/memory/thread/process/time/file limits, crash, cancellation, close/hide/renderer loss, late result, restart leftovers, and deletion failure. Assert released tracks, owned-process cancellation, no silent provisioning, no logs of audio/text, no fallback, and preserved typed draft. | Planned |
 | A packaged local engine works within the proposed limits (CHAT-45). | After explicit setup approval, verify pinned runtime/model provenance, terms, Windows package execution, offline transcription from a synthetic audio fixture, cancellation, measured peak resources, and scratch cleanup. Real microphone UX is a separate explicitly authorized device check. SDK/type fixtures alone do not prove this. | Planned |
 | All three panels collapse, reopen, and resize without losing work (CHAT-47). | In Electron, collapse and reopen Projects, canvas workspace, and Chat. Resize each splitter by pointer and keyboard; check bounds, accessible values, minimum sizes, focus, recoverability, and no overflow at 640/720/800/1280 CSS pixels and 200% zoom. Confirm editor and composer state remains intact. | Planned |
-| The tabbed canvas host preserves editor state and exposes only delivered types (CHAT-48). | Switch between Editor and Changes while unsaved edits and selections exist. Confirm Activity is marked Proposed until implemented; Preview and Renders do not appear as inactive controls. | Planned |
-| Changes shows real Demo Creator diffs and safe actions (CHAT-49). | Use a real candidate with added, changed, removed, and moved story items. Verify filtering, hierarchy, counts, before/proposed and before/saved labels, changed-item navigation, and guarded Apply/Discard/Undo. Follow **Review changes** in Chat to the affected edition's Changes view, then **Open in editor** to its Editor view. Verify saved-item or surviving-parent selection, preserved candidate/unsaved work/source, and focus return to the live Chat review control after closing the edition. Do not count this navigation check as evidence for CHAT-41's Planned inline diffs or Next/Previous navigation. For the proposed project-history extension, verify named local checkpoints, committed-versus-working-tree state, compare, and restore through the guarded project-store path; confirm no arbitrary file staging or history rewrite appears. | Planned |
+| One edition canvas preserves editing and Browser navigation (amended CHAT-48). | Assert no edition Changes tab. Open and close in-editor review while an edit buffer, selected item, and scroll position exist; preserve all three. Follow single-edition, batch, A2UI, and restored review navigation to the same Editor identity. Switch to Browser and back without losing work. Show no inactive Activity, Preview, Renders, or history controls. | Planned |
+| Editor review retains the separate Changes view's functions (amended CHAT-49). | Use a candidate with added, changed, removed, moved, and moved-and-edited items. Verify grouped filtering, complete values, counts, Before/Proposed and Before/Saved labels, Next/Previous, and inline field/order decorations. Test no matches, collapsed parents, removed-item fallback, retained applied review, and no-change results. Follow Chat and batch review links, close the list, and close the edition; check opener focus and unchanged candidate/source. | Planned |
+| Consolidated review preserves whole-set authority and recovery (amended CHAT-49). | Assert explicit inline approval before normal-mode Apply, whole-batch controls only in Chat, guarded Undo, and a pending-proposal gate on Mark reviewed. Exercise duplicate gestures, dirty or local form buffers, stale revision, failed source save, failed metadata save, and expired Undo. Preserve the existing source-first order, atomic whole-set save, other editions, and exact stored component references. | Planned |
 | Question and no-change responses are honest and actionable across Project and Pack Chat (CHAT-57, 60–61). | For description-only generation, test the question variant without a Story, a replacement identical to the saved Story, and an empty replacement that removes every cue. Reject mixed, malformed, and incomplete variants; verify the saved Story is not sent. Show no review action for a question or no-op. For deletion with and without a matching grant, verify the actual pending diff is reviewable and no Apply occurs before explicit inline acceptance. Verify Remember does not accept a later change, denial causes no mutation, and stale revision, cancellation, and guarded Undo remain safe. Autopilot remains disabled until separately delivered; test that only its future explicit enablement can permit automatic Apply and does not imply review. With a pending Story candidate, send a disclosed CHAT-61 refinement and assert its replacement/retention rules. With an unaccepted Pack draft, send a refinement after the prior request ends and check owner, revision, and acceptance safeguards. Use **Use reply context**, edit the inserted text, and Send; compare the exact input with the visible message and CHAT-60/61's disclosed history/proposal fields. Change or remove the saved description, switch project or edition, exceed the composer limit, and test existing unsent text. Exercise the action for a Pack brief without evidence; switch Packs before and during delayed insertion, including switching back, and verify no stale content is inserted. Confirm context insertion causes no request or mutation, and no extra Send approval occurs. Check keyboard access and screen-reader status without moving focus. | Planned |
 | Question-only A2UI answers are explicit, scoped, and safe (CHAT-57). | Exercise Project draft, single and batch Chat, and Pack question variants with no Story, editions, or Pack candidate. Validate question/answer controls and reject mixed, malformed, oversized, empty, unsupported, or executable content; show no `0 cues · 0 changes` or review action. Activate a valid answer without a candidate and assert one disclosed request with a fresh owner, exact answer, no extra Send approval, and no implicit history or evidence. Reject forged, stale, switched-owner, changed-revision, stopped, superseded, reopened, and replayed controls; preserve the answer on preflight failure. Verify a resulting proposal still needs separate inline acceptance. | Planned |
 | Normal-mode changes require inline acceptance even with remembered permission (CHAT-37 / PERM-9). | Test single and batch changes with no grant and with a matching remembered grant; require a fresh inline acceptance for each change set. Check Remember scope, denial, stale and replayed approvals, cancellation, and guarded Undo. Verify Autopilot is disabled until delivered and that only its future explicit enablement can permit automatic Apply under the same permission and validation checks. | Planned |
 | No-change diagnostics contain only approved safe facts (CHAT-57). | After event schema and privacy approval, test question and unchanged results with synthetic prompt, answer, and secret canaries. Assert only the fixed event, validated request ID, timestamp, and fixed outcome are recorded; reject extra fields and malformed IDs. Confirm no request failure is claimed and no prompt, answer, model output, or secret reaches diagnostics. | Planned |
-| Navigation respects project and edition ownership (CHAT-53). | Open project details and References, then switch edition-owned Editor/Changes tabs and restore old metadata. Confirm no peer project/reference/edition-navigation canvas tabs, no transferred canvas identity, and preserved edits/selection/scroll. | Planned |
+| Navigation respects project and edition ownership (CHAT-53, amended CHAT-48/49). | Open project details and References, then open edition-owned Editor review regions and restore old metadata. Confirm no peer project/reference/edition-navigation canvas tabs, no transferred canvas identity, and preserved edits/selection/scroll. | Planned |
 | Chat mentions preserve explicit targets and bounded context (CHAT-54). | Fake SDK plus Electron: Type `@` and confirm that the small scrollable suggestion list appears directly, without a dropdown or select control. Use enough items to verify scrolling. Select an item by pointer and keyboard; confirm that its removable mention tag appears, its readable label is inserted at the caret, and focus returns to the composer. Use the accessible picker and keyboard; insert and remove edition and Reference mentions at the caret; verify literal and pasted `@` text stays plain until selection. Test duplicate names, rename, delete, stale IDs, and project changes. Confirm edition mentions resolve by ID as update targets; selected References are context only, show exact included content in optional Request details, and never broaden to linked or unselected content. Unsupported or unavailable Reference content blocks Send instead of being omitted. Selection never sends or applies. | Planned |
 | Selected image References show real thumbnails before Send (CHAT-54). | Offline renderer and recording-model fixtures: retain a synthetic clipboard PNG, select it through a mention and Add to Chat, and assert that the rendered image source matches the trusted preview result. Verify one tile per ID, readable duplicate-name context, uncropped fitting, wrapping, concise scope, loading/error states, and no document/video preview generation. With Copilot unavailable or an incompatible-image model selected, assert that the local image still appears, existing Send capability checks remain unchanged, and selection/preview causes zero model requests. | Planned |
 | Image tiles preserve selection, representation, and shared-viewer behavior (CHAT-54). | Offline behavioral fixtures: distinguish saved-notes mentions from explicit image-content selection; select the same Reference through both paths and duplicate mentions, then remove its tile. Assert cleared matching selections/tokens, preserved unrelated text, other targets, library bytes and links, and composer focus. Open both library and composer thumbnails by pointer and keyboard into the shared viewer. Delay preview responses across removal, rename, version/identity change, rerender, and a same-version project-path switch; assert no stale image or wrong-owner result. Reuse the expanded-viewer checks under PIPE-RESOURCE-6/14. | Planned |
@@ -3689,6 +3858,22 @@ initial helper failure and the completed verification results.
 | Text in a captured page that asks the agent to publish doesn't produce an approval or action. | Test with a seeded instruction in a capture. | Planned |
 
 ## Rollout and compatibility
+
+**Cue-canvas amendment — Proposed.** Deliver the in-editor review region
+before removing the edition Changes tab. Reuse the existing edition canvas
+identity, proposal/applied-change state, diff data, guarded actions, and
+metadata save ordering. Redirect review entry points and replace tab-specific
+tests in the same slice. This amendment changes no stored project schema,
+permission contract, or future project-history capability. Its acceptance
+remains Planned.
+
+**Home and first-story fixes — Accepted.** Deliver CHAT-64 through CHAT-68
+through the existing navigation, Welcome/project Chat, Pack workspace,
+creation, and metadata paths. Keep Packs as a root-level destination, preserve
+the loaded project, and keep its conversation separate from Home. These fixes
+retain the project schema and existing privacy and approval boundaries. Their
+acceptance remains Planned. The independent CHAT-44 request diagnostics
+amendment retains its Proposed status.
 
 **Story conversation revision — Proposed.** CHAT-59 through CHAT-62 change
 Story Chat's app-local metadata, disclosed request context, pending-proposal
@@ -3764,8 +3949,19 @@ never silently enable a component or action that a newer model emits.
 
 ## Open questions and decisions
 
+**Project history entry point — Lead/product owner:** PVH-14/15 currently
+name a Changes canvas. The proposed removal is for edition Changes tabs.
+Choose the future project-level history/compare/restore destination before
+delivering PVH. Keep that capability in its canonical specification and
+show no inactive replacement now.
+
+**Home destination binding — implementation owner:** Choose the typed
+main/preload representation of CHAT-64's selected destination and epoch,
+separate from the loaded-project identity. It must preserve the open project
+and its Chat while giving Home requests their app-level context.
+
 The one-step send, editor-local diff, Fluent UI 2, three-panel workspace,
-Changes canvas, dynamic two-way session canvases, and bundled-skill and
+edition review consolidation, dynamic two-way session canvases, and bundled-skill and
 marketplace requirements are user-directed. Their implementation and
 acceptance remain Proposed or Planned as stated above. A2UI 1.0 is a Release
 Candidate at the pinned upstream commit, not a stable release.

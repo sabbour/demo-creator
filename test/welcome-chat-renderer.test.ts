@@ -4,7 +4,11 @@ import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
-import { defaultWelcomeChatState, type WelcomeProjectSetupResponse } from "../src/shared/welcome-chat.js";
+import {
+  defaultWelcomeChatState,
+  type WelcomeChatState,
+  type WelcomeProjectSetupResponse
+} from "../src/shared/welcome-chat.js";
 
 type TestContext = Record<string, unknown>;
 
@@ -13,8 +17,14 @@ type RendererApi = {
   getChatCommandSuggestion: (value: string) => "/clear" | null;
   handleChatSlashKeydown: (event: KeyboardEvent) => boolean;
   isClearChatCommand: (value: string) => boolean;
+  loadChatState: (freshProject?: boolean) => Promise<string>;
   cancelActiveWelcomeRequest: () => void;
+  createWelcomeProjectFromProposal: () => Promise<void>;
   persistWelcomeChatState: () => Promise<boolean>;
+  renderWelcomeChatHistory: (previousScrollTop: number, scrollToEnd: boolean) => void;
+  retryWelcomeChatLoad: () => Promise<void>;
+  selectHomeDestination: () => Promise<void>;
+  selectProjectDestination: () => Promise<void>;
   sendCurrentChatRequest: () => Promise<void>;
   sendWelcomeChatMessage: () => Promise<void>;
   stopWelcomeChatRequest: () => Promise<void>;
@@ -22,6 +32,7 @@ type RendererApi = {
 };
 
 let rendererSource: string;
+let rendererStyles: string;
 
 function findFunction(source: string, name: string): ts.FunctionDeclaration {
   const file = ts.createSourceFile("renderer.ts", source, ts.ScriptTarget.Latest, true);
@@ -47,10 +58,235 @@ function loadFunctions(source: string, names: string[], context: TestContext): R
 }
 
 test.before(async () => {
-  rendererSource = await readFile(
-    path.join(process.cwd(), "src", "renderer", "index.ts"),
-    "utf8"
-  );
+  [rendererSource, rendererStyles] = await Promise.all([
+    readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8"),
+    readFile(path.join(process.cwd(), "src", "renderer", "styles.css"), "utf8")
+  ]);
+});
+
+test("Home entry resolves an unavailable startup context before loading Welcome Chat", async () => {
+  let enterCalls = 0;
+  let loadCalls = 0;
+  const context: TestContext = {
+    project: null,
+    homeSelected: false,
+    packScreen: false,
+    packBusy: false,
+    isHomeDestination: () => !context.project || context.homeSelected,
+    welcomeChatContextId: "",
+    welcomeChatLoading: false,
+    welcomeChatLoadError: "Home Chat could not be loaded. Retry to load it again.",
+    render() {},
+    window: {
+      demoCreator: {
+        enterWelcomeChatHome: async () => { enterCalls += 1; }
+      }
+    },
+    loadWelcomeChatState: async () => {
+      loadCalls += 1;
+      context.welcomeChatContextId = "home-context";
+    },
+    welcomeChatLoadPromise: Promise.resolve()
+  };
+  const api = loadFunctions(rendererSource, [
+    "selectHomeDestination",
+    "retryWelcomeChatLoad"
+  ], context);
+
+  await api.selectHomeDestination();
+
+  assert.equal(enterCalls, 1);
+  assert.equal(loadCalls, 1);
+  assert.equal(context.welcomeChatContextId, "home-context");
+  assert.equal(context.welcomeChatLoadError, "");
+});
+
+test("a Home Chat load error offers a named action back to the loaded project", () => {
+  const buttons: Array<{ label: string; action: () => void }> = [];
+  const chatHistory = {
+    children: [] as unknown[],
+    append(node: unknown) { this.children.push(node); }
+  };
+  const empty = {
+    classList: { add() {} },
+    attributes: new Map<string, string>(),
+    children: [] as unknown[],
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); },
+    append(...nodes: unknown[]) { this.children.push(...nodes); }
+  };
+  let projectReturnCalls = 0;
+  const context: TestContext = {
+    welcomeChatLoadError: "Home Chat could not be loaded. Retry to load it again.",
+    project: { id: "loaded-project" },
+    chatHistory,
+    emptyState: () => empty,
+    button: (label: string, action: () => void) => {
+      const control = { label, action };
+      buttons.push(control);
+      return control;
+    },
+    run: (action: () => void) => action(),
+    retryWelcomeChatLoad() {},
+    openProjectOverview() { projectReturnCalls += 1; }
+  };
+  const api = loadFunctions(rendererSource, ["renderWelcomeChatHistory"], context);
+
+  api.renderWelcomeChatHistory(0, false);
+  buttons.find(button => button.label === "Return to project")?.action();
+
+  assert.deepEqual(buttons.map(button => button.label), ["Retry", "Return to project"]);
+  assert.equal(projectReturnCalls, 1);
+});
+
+test("switching to Home and back preserves project Chat and its unsent draft selection", async () => {
+  const project = { id: "project-one", editions: [{ id: "edition-one" }] };
+  const projectChat = { messages: [{ id: "project-message", text: "Keep this turn." }] };
+  const projectDraft = "Keep this project draft.";
+  const selected = { start: 5, end: 12 };
+  const context: TestContext = {
+    project,
+    homeSelected: false,
+    packScreen: false,
+    isHomeDestination: () => !project || context.homeSelected,
+    isWorkspaceBusy: () => false,
+    flushBeforeProjectSwitch: async () => true,
+    flushChatMetadataBeforeProjectSwitch: async () => {},
+    chatMetadataRestoreFailure: false,
+    chatMessageInput: {
+      value: projectDraft,
+      selectionStart: selected.start,
+      selectionEnd: selected.end,
+      setSelectionRange(
+        this: { selectionStart: number; selectionEnd: number },
+        start: number,
+        end: number
+      ) {
+        this.selectionStart = start;
+        this.selectionEnd = end;
+      }
+    },
+    composerValueBeforeInput: projectDraft,
+    projectChatDraft: "",
+    projectChatSelection: { start: 0, end: 0 },
+    welcomeChatState: { draft: "Home draft." },
+    welcomeChatContextId: "home-context",
+    welcomeChatLoading: false,
+    welcomeChatLoadError: "",
+    retryWelcomeChatLoad: async () => {},
+    render() {},
+    chatState: projectChat,
+    chatCandidate: { id: "pending-review" },
+    view: { kind: "edition", id: "edition-one" },
+    welcomeSaveTimer: null,
+    welcomeSaveQueue: Promise.resolve(),
+    welcomeRequestGeneration: 0,
+    welcomeChatLoadGeneration: 0,
+    lastComposerSelection: { start: 0, end: 0 },
+    persistWelcomeChatState: async () => true,
+    window: {
+      demoCreator: {
+        leaveWelcomeChat: async () => {}
+      }
+    }
+  };
+  const api = loadFunctions(rendererSource, [
+    "selectHomeDestination",
+    "selectProjectDestination"
+  ], context);
+  const chatMessageInput = context.chatMessageInput as {
+    value: string;
+    selectionStart: number;
+    selectionEnd: number;
+  };
+
+  await api.selectHomeDestination();
+  assert.equal(context.project, project);
+  assert.equal(context.homeSelected, true);
+  assert.equal(context.projectChatDraft, projectDraft);
+  const homeProjectChatSelection = context.projectChatSelection as { start: number; end: number };
+  assert.equal(homeProjectChatSelection.start, selected.start);
+  assert.equal(homeProjectChatSelection.end, selected.end);
+  assert.equal(chatMessageInput.value, "Home draft.");
+  assert.equal(context.chatState, projectChat);
+  assert.deepEqual(context.chatCandidate, { id: "pending-review" });
+  assert.deepEqual(context.view, { kind: "edition", id: "edition-one" });
+
+  await api.selectProjectDestination();
+  assert.equal(context.project, project);
+  assert.equal(context.homeSelected, false);
+  assert.equal(context.welcomeChatContextId, "");
+  assert.equal(chatMessageInput.value, projectDraft);
+  assert.equal(chatMessageInput.selectionStart, selected.start);
+  assert.equal(chatMessageInput.selectionEnd, selected.end);
+  assert.equal(context.chatState, projectChat);
+  assert.deepEqual(context.chatCandidate, { id: "pending-review" });
+  assert.deepEqual(context.view, { kind: "edition", id: "edition-one" });
+  const restoredProjectChatSelection = context.projectChatSelection as { start: number; end: number };
+  assert.equal(restoredProjectChatSelection.start, selected.start);
+  assert.equal(restoredProjectChatSelection.end, selected.end);
+});
+
+test("fresh missing chat metadata is quiet and a failed restore offers recovery", async () => {
+  const emptyState = {
+    projectId: "project-one",
+    projectVersion: "version-one",
+    sessions: [],
+    messages: [],
+    canvases: [],
+    activeCanvasInstanceId: null
+  };
+  const load = async (status: "missing" | "failed", notice: string) => {
+    const notices: Array<[string, boolean | undefined]> = [];
+    const stateMessages: string[] = [];
+    const context: TestContext = {
+      project: { id: "project-one", editions: [{ id: "edition-default" }] },
+      window: {
+        demoCreator: {
+          loadChatState: async () => ({
+            state: emptyState,
+            notice,
+            needsRetry: status === "failed",
+            status
+          })
+        }
+      },
+      chatState: null,
+      chatCandidate: null,
+      chatBatchCandidate: null,
+      chatUndoId: null,
+      chatBatchUndoId: null,
+      chatAppliedChange: null,
+      chatBatchAppliedChange: null,
+      chatRequestDetails: null,
+      chatBatchRequestDetails: null,
+      chatMetadataRestoreFailure: false,
+      metadataNeedsRetry: false,
+      chatSelectedEditionId: "",
+      chatSessionScopeOverride: null,
+      view: { kind: "edition", id: "stale" },
+      setChatStateMessage: (value: string) => stateMessages.push(value),
+      setNotice: (value: string, isError?: boolean) => notices.push([value, isError]),
+      render() {}
+    };
+    const api = loadFunctions(rendererSource, ["loadChatState"], context);
+    const returnedNotice = await api.loadChatState(true);
+    return { context, notices, stateMessages, returnedNotice };
+  };
+
+  const fresh = await load("missing", "No saved chat and canvas state was found.");
+  assert.equal(fresh.returnedNotice, "");
+  assert.deepEqual(fresh.notices, []);
+  assert.deepEqual(fresh.stateMessages, [""]);
+  assert.equal(fresh.context.chatMetadataRestoreFailure, false);
+  assert.equal(fresh.context.metadataNeedsRetry, false);
+  assert.equal(fresh.context.chatSelectedEditionId, "edition-default");
+
+  const failed = await load("failed", "Saved chat and canvas state could not be read.");
+  assert.equal(failed.returnedNotice, "Saved chat and canvas state could not be read.");
+  assert.deepEqual(failed.notices, [["Saved chat and canvas state could not be read.", true]]);
+  assert.deepEqual(failed.stateMessages, ["Saved chat and canvas state could not be read."]);
+  assert.equal(failed.context.chatMetadataRestoreFailure, true);
+  assert.equal(failed.context.metadataNeedsRetry, true);
 });
 
 test("slash command autocomplete matches only a leading command prefix", () => {
@@ -67,6 +303,31 @@ test("slash command autocomplete matches only a leading command prefix", () => {
   assert.equal(api.isClearChatCommand("/clear"), true);
   assert.equal(api.isClearChatCommand("/clear "), false);
   assert.equal(api.isClearChatCommand(" /clear"), false);
+});
+
+test("the built-in /clear suggestion shows its name and description without a category label", () => {
+  const option = rendererSource.match(
+    /<button id="chat-command-clear"[\s\S]*?<\/button>/u
+  )?.[0];
+  assert.ok(option);
+  assert.match(
+    option,
+    /^<button id="chat-command-clear" class="chat-command-option" type="button" role="option" aria-selected="true">\s*<span class="chat-command-name">\/clear<\/span>\s*<span class="chat-command-description">Clear the chat and start a new session<\/span>\s*<\/button>$/u
+  );
+});
+
+test("the slash command description stays beside the name and wraps at narrow widths", () => {
+  const optionStyles = rendererStyles.match(
+    /\.chat-command-option\s*\{([^}]*)\}/u
+  )?.[1];
+  const descriptionStyles = rendererStyles.match(
+    /\.chat-command-description\s*\{([^}]*)\}/u
+  )?.[1];
+  assert.ok(optionStyles);
+  assert.ok(descriptionStyles);
+  assert.match(optionStyles, /flex-direction:\s*row\s*;/u);
+  assert.match(descriptionStyles, /min-width:\s*0\s*;/u);
+  assert.match(descriptionStyles, /overflow-wrap:\s*anywhere\s*;/u);
 });
 
 test("slash command keyboard controls accept, navigate, and close suggestions", () => {
@@ -129,6 +390,7 @@ test("slash command keyboard controls accept, navigate, and close suggestions", 
 test("submitting /clear clears the session instead of sending a model request", async () => {
   let clearCalls = 0;
   const context: TestContext = {
+    packScreen: false,
     chatMessageInput: { value: "/clear" },
     clearCurrentChat: async () => { clearCalls += 1; },
     chatRequestActive: true
@@ -535,4 +797,53 @@ test("the Welcome form locks during save and unlocks after folder cancellation",
     ["Original name", "Original description"]
   ]);
   assert.equal(api.isWelcomeA2UIFormCurrent(surface), true);
+});
+
+test("Welcome project creation keeps the loaded project when its save guard blocks transition", async () => {
+  const project = { id: "loaded-project" };
+  const proposal = { creationIntentId: "intent" };
+  const state = {
+    ...defaultWelcomeChatState(),
+    projectName: "New project",
+    projectDescription: "New project description."
+  };
+  let projectFlushCalls = 0;
+  let metadataFlushCalls = 0;
+  let creationCalls = 0;
+  const context: TestContext = {
+    project,
+    welcomeProposal: proposal,
+    welcomeChatContextId: "home-context",
+    welcomeChatState: state,
+    welcomeSetupSubmissionInFlight: false,
+    isWorkspaceBusy: () => false,
+    flushBeforeProjectSwitch: async () => {
+      projectFlushCalls += 1;
+      return false;
+    },
+    flushChatMetadataBeforeProjectSwitch: async () => { metadataFlushCalls += 1; },
+    flushWelcomeChatBeforeProjectSwitch: async () => {},
+    withProjectTransition: async (action: () => Promise<void>) => action(),
+    newId: () => "unused",
+    window: {
+      demoCreator: {
+        beginWelcomeProjectCreation: async () => {
+          creationCalls += 1;
+          return { creationId: "created" };
+        }
+      }
+    }
+  };
+  const api = loadFunctions(rendererSource, ["createWelcomeProjectFromProposal"], context);
+
+  await api.createWelcomeProjectFromProposal();
+
+  assert.equal(projectFlushCalls, 1);
+  assert.equal(metadataFlushCalls, 0);
+  assert.equal(creationCalls, 0);
+  assert.equal(context.project, project);
+  assert.equal(context.welcomeProposal, proposal);
+  const welcomeChatState = context.welcomeChatState as WelcomeChatState;
+  assert.equal(welcomeChatState.projectName, "New project");
+  assert.equal(welcomeChatState.projectDescription, "New project description.");
 });

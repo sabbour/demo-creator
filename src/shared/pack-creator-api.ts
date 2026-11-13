@@ -1,8 +1,10 @@
 import { z } from "zod";
 import {
   packBriefSchemaV1,
+  packCreationTaskSchemaV1,
   packSendReviewSchemaV1,
   packWorkspaceBindingSchemaV1,
+  type PackCreationTaskV1,
 } from "./pack-creator.js";
 import {
   packEvidenceProvenanceSchemaV1,
@@ -63,9 +65,17 @@ export const packSendDisclosureSchemaV1 = z.strictObject({
 });
 export type PackSendDisclosureV1 = z.infer<typeof packSendDisclosureSchemaV1>;
 
+export const packCreationTaskStartResultSchemaV1 = z.strictObject({
+  task: packCreationTaskSchemaV1,
+  disclosure: packSendDisclosureSchemaV1.nullable(),
+});
+export type PackCreationTaskStartResultV1 = z.infer<typeof packCreationTaskStartResultSchemaV1>;
+
 export const packWorkspaceListItemSchemaV1 = z.strictObject({
+  kind: z.literal("draft"),
   workspaceId: packIdSchema,
   revision: z.number().int().nonnegative(),
+  name: packTextSchema,
   brief: packBriefSchemaV1,
   candidate: z.strictObject({
     candidateId: packIdSchema,
@@ -74,7 +84,12 @@ export const packWorkspaceListItemSchemaV1 = z.strictObject({
     name: packTextSchema,
     version: packVersionSchema,
   }).nullable(),
-});
+}).or(z.strictObject({
+  kind: z.literal("invalid"),
+  workspaceId: z.string().min(1).max(255),
+  name: z.string().max(4096).nullable(),
+  diagnostic: packTextSchema,
+}));
 export type PackWorkspaceListItemV1 = z.infer<typeof packWorkspaceListItemSchemaV1>;
 
 export const packLibraryAcceptancePreviewSchemaV1 = z.strictObject({
@@ -118,6 +133,10 @@ export const packBrowserCapturePreviewSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   binding: packWorkspaceBindingSchemaV1,
   captureId: packIdSchema,
+  referenceId: packIdSchema,
+  surfaceId: packIdSchema,
+  profileId: packIdSchema,
+  stateDescription: packTextSchema,
   sha256: packHashSchema,
   capturedAt: z.iso.datetime({ offset: true }),
   width: z.number().int().positive(),
@@ -133,6 +152,10 @@ export const packBrowserCaptureRequestSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   binding: packWorkspaceBindingSchemaV1,
   browserId: z.string().uuid(),
+  referenceId: packIdSchema,
+  surfaceId: packIdSchema,
+  profileId: packIdSchema,
+  stateDescription: packTextSchema,
 });
 export type PackBrowserCaptureRequestV1 = z.infer<typeof packBrowserCaptureRequestSchemaV1>;
 
@@ -141,11 +164,19 @@ export const packBrowserEvidenceRightsReviewSchemaV1 = z.strictObject({
   binding: packWorkspaceBindingSchemaV1,
   captureId: packIdSchema,
   sha256: packHashSchema,
+  contentReviewed: z.literal(true),
+  redaction: z.enum(["reviewed", "not-required"]),
+  redactedBytes: z.custom<Uint8Array>((value) =>
+    value instanceof Uint8Array && value.byteLength > 0 && value.byteLength <= 8 * 1024 * 1024,
+  ).optional(),
   rights: z.strictObject({
     licenseText: z.string().min(1).max(packLimitsV1.textBytes),
     restrictions: z.array(packTextSchema).min(1).max(32),
     attribution: packTextSchema,
     allowModelContext: z.boolean(),
   }),
-});
+}).refine((value) =>
+  value.redaction === "reviewed" ? value.redactedBytes !== undefined : value.redactedBytes === undefined,
+  { message: "Reviewed redaction needs the redacted capture bytes.", path: ["redactedBytes"] },
+);
 export type PackBrowserEvidenceRightsReviewV1 = z.infer<typeof packBrowserEvidenceRightsReviewSchemaV1>;

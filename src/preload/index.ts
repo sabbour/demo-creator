@@ -11,7 +11,7 @@ import { videoToolsChannels } from "../shared/video-tools.js";
 import { permissionChannels } from "../shared/permissions-ipc.js";
 import { sandboxStatusChannels, type SandboxStatus } from "../shared/sandbox-status.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
-import { appSettingsChannels, chatModelPreferenceResultSchema } from "../shared/app-settings.js";
+import { appSettingsChannels, chatModelPreferenceResultSchema, requestDiagnosticsSettingSchema } from "../shared/app-settings.js";
 import { chatStreamChannel, type ChatStreamEvent } from "../shared/chat-stream.js";
 import { resourcePreviewChannels } from "../shared/reference-preview.js";
 import { createReferenceBrowserApi } from "./reference-browser.js";
@@ -19,8 +19,10 @@ import { createBrowserAgentApi } from "./browser-agent.js";
 import { voiceIpcChannels } from "../shared/voice.js";
 import { welcomeChatChannels } from "../shared/welcome-chat.js";
 import { packCreatorIpcChannels as packChannels } from "../shared/pack-creator-ipc.js";
+import { packIconCollectionIpcChannels as iconPackChannels } from "../shared/pack-icon-collection-ipc.js";
 import { packPreviewSettingsChannels as previewChannels, packPreviewSettingsStatusSchemaV1 } from "../shared/pack-preview-settings.js";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
+import type { PackIconCollectionWorkspaceSnapshotV2 } from "../shared/pack-icon-collection.js";
 import {
   sdkCanvasNavigationAckChannel,
   sdkCanvasNavigationChannel,
@@ -40,6 +42,10 @@ async function invokeCopilot(channel: string, ...args: unknown[]) {
 }
 
 const api: DesktopApi = {
+  getRequestDiagnostics: async () => requestDiagnosticsSettingSchema.parse(
+    await ipcRenderer.invoke(appSettingsChannels.getRequestDiagnostics)),
+  setRequestDiagnostics: (enabled) => ipcRenderer.invoke(
+    appSettingsChannels.setRequestDiagnostics, requestDiagnosticsSettingSchema.parse(enabled)),
   getPackPreviewSettings: async () => packPreviewSettingsStatusSchemaV1.parse(await ipcRenderer.invoke(previewChannels.status)),
   setPackPreviewSandbox: async (enabled, expectedRevision) => packPreviewSettingsStatusSchemaV1.parse(
     await ipcRenderer.invoke(previewChannels.change, { schemaVersion: 1, enabled, expectedRevision })),
@@ -49,6 +55,27 @@ const api: DesktopApi = {
     return () => ipcRenderer.removeListener(previewChannels.changed, handler);
   },
   createPackWorkspace: (brief) => ipcRenderer.invoke(packChannels.create, brief),
+  createPackIconCollection: (intake) => ipcRenderer.invoke(iconPackChannels.create, intake),
+  loadPackIconCollection: (id) => ipcRenderer.invoke(iconPackChannels.load, id),
+  getPackIconCollection: () => ipcRenderer.invoke(iconPackChannels.current),
+  listPackIconCollectionDrafts: () => ipcRenderer.invoke(iconPackChannels.listDrafts),
+  closePackIconCollection: (binding) => ipcRenderer.invoke(iconPackChannels.close, binding),
+  addPackIconFiles: (request) => ipcRenderer.invoke(iconPackChannels.addFiles, request),
+  selectPackIconAssets: (request) => ipcRenderer.invoke(iconPackChannels.selectAssets, request),
+  reviewPackIconRights: (request) => ipcRenderer.invoke(iconPackChannels.reviewRights, request),
+  startPackIconCreationTask: (request) => ipcRenderer.invoke(iconPackChannels.startTask, request),
+  stopPackIconCreationTask: (binding, taskId) =>
+    ipcRenderer.invoke(iconPackChannels.stopTask, binding, taskId),
+  previewPackIcon: (request) => ipcRenderer.invoke(iconPackChannels.preview, request),
+  readPackIconPreview: (request) => ipcRenderer.invoke(iconPackChannels.readPreview, request),
+  acceptPackIconCollection: (request) => ipcRenderer.invoke(iconPackChannels.acceptLibrary, request),
+  loadAcceptedPackIconCollection: (id, version) =>
+    ipcRenderer.invoke(iconPackChannels.loadAccepted, id, version),
+  onPackIconCollectionChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, snapshot: PackIconCollectionWorkspaceSnapshotV2) => listener(snapshot);
+    ipcRenderer.on(iconPackChannels.changed, handler);
+    return () => ipcRenderer.removeListener(iconPackChannels.changed, handler);
+  },
   loadPackWorkspace: (id) => ipcRenderer.invoke(packChannels.load, id),
   getPackWorkspace: () => ipcRenderer.invoke(packChannels.current),
   sendPackCreatorCommand: (command) => ipcRenderer.invoke(packChannels.command, command),
@@ -57,6 +84,13 @@ const api: DesktopApi = {
   listAcceptedPacks: () => ipcRenderer.invoke(packChannels.listAcceptedPacks),
   loadAcceptedPack: (id, version) => ipcRenderer.invoke(packChannels.loadAcceptedPack, id, version),
   savePackBrief: (binding) => ipcRenderer.invoke(packChannels.saveBrief, binding),
+  savePackCandidate: (binding) => ipcRenderer.invoke(packChannels.saveCandidate, binding),
+  startPackCreationTask: (binding, modelId) =>
+    ipcRenderer.invoke(packChannels.startCreationTask, binding, modelId),
+  continuePackCreationTask: (binding, taskId, review, modelId) =>
+    ipcRenderer.invoke(packChannels.continueCreationTask, binding, taskId, review, modelId),
+  stopPackCreationTask: (binding, taskId) =>
+    ipcRenderer.invoke(packChannels.stopCreationTask, binding, taskId),
   listPackEvidence: () => ipcRenderer.invoke(packChannels.listEvidence),
   selectPackEvidence: (binding, ids) => ipcRenderer.invoke(packChannels.selectEvidence, binding, ids),
   capturePackBrowserEvidence: (request) => ipcRenderer.invoke(packChannels.captureBrowserEvidence, request),
@@ -65,6 +99,13 @@ const api: DesktopApi = {
   getPackLibraryAcceptanceData: (binding) => ipcRenderer.invoke(packChannels.acceptanceData, binding),
   acceptPackLibrary: (binding, hash) => ipcRenderer.invoke(packChannels.acceptLibrary, binding, hash),
   cancelPackBuild: (binding) => ipcRenderer.invoke(packChannels.cancelBuild, binding),
+  loadPackChat: (binding) => ipcRenderer.invoke(packChannels.chatLoad, binding),
+  savePackChatDraft: (binding, draft) => ipcRenderer.invoke(packChannels.chatSaveDraft, binding, draft),
+  preparePackChat: (request) => ipcRenderer.invoke(packChannels.chatPrepare, request),
+  sendPackChat: (request) => ipcRenderer.invoke(packChannels.chatSend, request),
+  stopPackChat: (request) => ipcRenderer.invoke(packChannels.chatStop, request),
+  acceptPackChatChangeSet: (request) => ipcRenderer.invoke(packChannels.chatAcceptChangeSet, request),
+  rejectPackChatChangeSet: (request) => ipcRenderer.invoke(packChannels.chatRejectChangeSet, request),
   onPackWorkspaceChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, snapshot: PackWorkspaceSnapshotV1) => listener(snapshot);
     ipcRenderer.on(packChannels.changed, handler);
@@ -188,6 +229,8 @@ const api: DesktopApi = {
     ipcRenderer.invoke(projectIpcChannels.projectMigrationSwitch, confirmationId),
   createProject: (project) => ipcRenderer.invoke(projectIpcChannels.projectCreate, project),
   loadWelcomeChat: () => ipcRenderer.invoke(welcomeChatChannels.load),
+  enterWelcomeChatHome: () => ipcRenderer.invoke(welcomeChatChannels.enterHome),
+  leaveWelcomeChat: () => ipcRenderer.invoke(welcomeChatChannels.leave),
   clearWelcomeChat: (contextId) => ipcRenderer.invoke(welcomeChatChannels.clear, contextId),
   saveWelcomeChat: (contextId, state) =>
     ipcRenderer.invoke(welcomeChatChannels.save, contextId, state),

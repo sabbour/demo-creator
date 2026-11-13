@@ -50,6 +50,13 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 }
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
+  context.isHomeDestination ??= () => !context.project || context.homeSelected === true;
+  context.actionFormDraft ??= null;
+  context.reviewSavePendingEditionId ??= null;
+  context.editionReviewExpanded ??= new Set();
+  context.updatePlanReviewControls ??= () => {};
+  context.updateReviewCopyControls ??= () => {};
+  context.welcomeChatLoadGeneration ??= 0;
   if (["applyChatProposal", "applyChatBatchProposal", "discardChatCandidate", "discardChatBatchCandidate"].includes(name)) {
     context.chatState ??= { messages: [] };
     context.chatProposalHistory ??= new Map();
@@ -82,9 +89,17 @@ test("a stale Pack workspace response cannot close the current owner's workspace
     packSnapshot: null,
     packOwner: null,
     packReferences: [],
+    packChatState: null,
+    packChatWorkspaceId: "",
+    packChatReview: null,
+    chatMessageInput: { value: "" },
+    composerValueBeforeInput: "",
     packNotice: "",
+    resizeChatComposer() {},
     render() {},
-    window: { demoCreator: { packWorkspace: {
+    window: { demoCreator: {
+      loadPackChat: async () => ({ draft: "" }),
+      packWorkspace: {
       owner: async () => owner,
       references: async (requestedOwner: { workspaceId: string }) => {
         if (requestedOwner.workspaceId === previousOwner.workspaceId) {
@@ -96,6 +111,7 @@ test("a stale Pack workspace response cannot close the current owner's workspace
       close: async (owner: unknown) => { closeOwners.push(owner); return true; }
     } } }
   };
+  loadFunction(source, "packChatWorkspaceBinding", context);
   const updatePackWorkspace = loadFunction(source, "updatePackWorkspace", context);
   assert.match(source, /onWorkspaceChange:\s*\(snapshot\)\s*=>\s*\{\s*void updatePackWorkspace\(snapshot\)/);
 
@@ -109,6 +125,7 @@ test("a stale Pack workspace response cannot close the current owner's workspace
   assert.equal(context.packSnapshot, currentSnapshot);
   assert.equal(context.packOwner, currentOwner);
   assert.equal(context.packReferences, currentReferences);
+  assert.equal(context.packChatWorkspaceId, "pack-b");
   assert.equal(context.packNotice, "");
   assert.deepEqual(closeOwners, []);
 });
@@ -139,6 +156,7 @@ type RendererMockNode = {
   };
   addEventListener(type: string, listener: (...args: unknown[]) => void): void;
   setAttribute(name: string, value: string): void;
+  removeAttribute(name: string): void;
   append(...items: RendererMockNode[]): void;
   prepend(...items: RendererMockNode[]): void;
   replaceChildren(...items: RendererMockNode[]): void;
@@ -167,6 +185,7 @@ function rendererMockNode(tag: string): RendererMockNode {
     classList: { add: () => {}, remove: () => {}, toggle: () => {} },
     addEventListener() {},
     setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
     append(...items) {
       for (const item of items) item.parentElement = this;
       this.children.push(...items);
@@ -844,6 +863,7 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
   };
   const context: TestContext = {
     document: { createElement: node, getElementById: () => null },
+    packScreen: false,
     chatHistory: history,
     chatState: {
       messages: [{
@@ -1143,6 +1163,7 @@ test("CHAT-59 description drafts use the target session and render the current p
   const applied: string[] = [];
   const context: TestContext = {
     project: { id: "project-1", editions: [edition] },
+    packScreen: false,
     savedProject: { description: "Description only." }, version: "version-1", view: { kind: "edition", id: edition.id },
     copilotReady: true, selectedModelId: "model", metadataNeedsRetry: false, isWorkspaceBusy: () => false,
     findEdition: () => edition, chatState: { messages: [], sessions: [] },
@@ -1195,24 +1216,35 @@ test("CHAT-59 description drafts use the target session and render the current p
   assert.deepEqual(applied, ["draft"]);
 });
 
-test("stale single and batch proposals expose a refresh action", async () => {
+test("a saved project version refreshes single proposal controls and batch proposals expose refresh", async () => {
   const source = await readSource("index.ts");
   const buttons: RendererMockNode[] = [];
-  const history = {
-    scrollTop: 0,
-    scrollHeight: 100,
-    clientHeight: 100,
-    children: [] as RendererMockNode[],
-    replaceChildren() { this.children = []; },
-    append(item: RendererMockNode) { item.parentElement = this; this.children.push(item); },
-    setAttribute() {},
-    insertBefore(item: RendererMockNode, before: RendererMockNode | null) {
-      item.remove();
-      const index = before ? this.children.indexOf(before) : -1;
-      if (index < 0) this.children.push(item);
-      else this.children.splice(index, 0, item);
-      item.parentElement = this;
+  const history = rendererMockNode("history") as RendererMockNode & {
+    scrollTop: number;
+    scrollHeight: number;
+    clientHeight: number;
+    insertBefore(item: RendererMockNode, before: RendererMockNode | null): void;
+  };
+  history.scrollTop = 0;
+  history.scrollHeight = 100;
+  history.clientHeight = 100;
+  history.replaceChildren = (...items) => {
+    history.children = [];
+    history.append(...items);
+  };
+  history.append = (...items) => {
+    for (const item of items) {
+      item.parentElement = history;
+      history.children.push(item);
     }
+  };
+  history.setAttribute = () => {};
+  history.insertBefore = (item, before) => {
+    item.remove();
+    const index = before ? history.children.indexOf(before) : -1;
+    if (index < 0) history.children.push(item);
+    else history.children.splice(index, 0, item);
+    item.parentElement = history;
   };
   const liveCard = {
     hidden: false,
@@ -1231,6 +1263,7 @@ test("stale single and batch proposals expose a refresh action", async () => {
   const refreshCalls: boolean[] = [];
   const context: TestContext = {
     document: { createElement: rendererMockNode },
+    packScreen: false,
     chatHistory: history,
     chatLiveCard: liveCard,
     chatState: {
@@ -1263,7 +1296,7 @@ test("stale single and batch proposals expose a refresh action", async () => {
       editions: [{ id: "edition-1", name: "Launch" }]
     },
     projectConflict: false,
-    version: "version-2",
+    version: "version-1",
     isDirty: () => false,
     isWorkspaceBusy: () => false,
     chatPendingLabel: () => null,
@@ -1291,9 +1324,35 @@ test("stale single and batch proposals expose a refresh action", async () => {
   loadFunction(source, "renderChatHistoryEntry", context);
   const renderHistory = loadFunction(source, "renderChatHistory", context);
   renderHistory();
-  const refreshSingle = buttons.find((item) => item.text === "Refresh comparison");
+  assert.equal(buttons.some((item) => item.text === "Refresh comparison"), false);
+  assert.equal(buttons.find((item) => item.text === "Review changes")?.disabled, false);
+  assert.equal(buttons.find((item) => item.text === "Apply changes")?.disabled, false);
+  context.projectAutosaveState = { status: "saving", pending: true, error: null, version: "version-1" };
+  context.autosaveQueued = 0;
+  context.lastQueuedFingerprint = JSON.stringify(context.project);
+  context.structuredClone = structuredClone;
+  context.updateHeader = () => {};
+  context.refreshEditorProposalDisplay = () => {};
+  context.captureChatActionUiState = () => ({});
+  context.restoreChatActionUiState = () => {};
+  context.panelRenders = 0;
+  context.renderChatPanel = () => {
+    context.panelRenders = Number(context.panelRenders) + 1;
+    renderHistory();
+  };
+  loadFunction(source, "receiveAutosaveState", context)({
+    status: "saved",
+    pending: false,
+    error: null,
+    version: "version-2"
+  });
+  const refreshSingle = buttons.filter((item) => item.text === "Refresh comparison").at(-1);
   assert.ok(refreshSingle);
   assert.equal(refreshSingle.disabled, false);
+  assert.equal(buttons.filter((item) => item.text === "Review changes").at(-1)?.disabled, true);
+  assert.equal(buttons.filter((item) => item.text === "Apply changes").at(-1)?.disabled, true);
+  assert.equal(context.panelRenders, 1);
+  assert.match(rendererMockText(history), /out of date/);
   refreshSingle.action?.();
   assert.deepEqual(refreshCalls, [false]);
 
@@ -1314,7 +1373,7 @@ test("stale single and batch proposals expose a refresh action", async () => {
   const refreshBatch = buttons.filter((item) => item.text === "Refresh comparison").at(-1);
   assert.ok(refreshBatch);
   assert.equal(refreshBatch.disabled, false);
-  assert.equal(buttons.find((item) => item.text === "Apply changes")?.disabled, true);
+  assert.equal(buttons.filter((item) => item.text === "Apply changes").at(-1)?.disabled, true);
   refreshBatch.action?.();
   assert.deepEqual(refreshCalls, [false, true]);
 });
@@ -1423,6 +1482,11 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
     id: "project-1",
     editions: [{ id: "edition-1", name: "Launch", story: { cues: [cue] } }]
   };
+  project.editions.push({
+    id: "edition-2",
+    name: "Other edition",
+    story: { cues: [cue] }
+  });
   const candidate: {
     candidateId: string;
     projectId: string;
@@ -1465,6 +1529,7 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
   const canvasOpeners = new Map<string, string>();
   const editionCanvasPanes = new Map<string, string>();
   const focusCalls: string[] = [];
+  const notices: string[] = [];
   const buttons: RendererMockNode[] = [];
   const sdkSelectionCalls: unknown[][] = [];
   const sdkCloseCalls: string[] = [];
@@ -1528,6 +1593,7 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
     clearChatRequestDetails: () => {},
     newId: () => `canvas-${++canvasNumber}`,
     render: () => {},
+    setNotice: (text: string) => notices.push(text),
     renderCanvasHost: () => {},
     renderContent: () => {},
     persistChatState: async () => true,
@@ -1559,7 +1625,6 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
   };
   loadFunction(source, "openCanvas", context);
   loadFunction(source, "leaveBrowserBeforeCanvasChange", context);
-  loadFunction(source, "selectEditionCanvasPane", context);
   loadFunction(source, "selectCanvasItem", context);
   loadFunction(source, "closeCanvasInstance", context);
   loadFunction(source, "closeActiveCanvas", context);
@@ -1573,7 +1638,7 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
   assert.equal(buttons.filter((button) => button.text === "Review changes").length, 1);
   review?.action?.();
   assert.equal(canvasOpeners.get("canvas-1"), "chat-review-changes");
-  assert.equal(editionCanvasPanes.get("edition-1"), "editor");
+  assert.equal((context.view as { kind: string }).kind, "edition");
   assert.deepEqual(JSON.parse(JSON.stringify(candidate.rendererReviewCursor)), {
     candidateId: "candidate-1",
     projectId: "project-1",
@@ -1603,7 +1668,7 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
   const actionOpen = openDiff();
   const canvas = chatState.canvases[0]!;
   assert.equal(actionOpen.id, "chat-open-diff-change-1");
-  assert.equal(editionCanvasPanes.get("edition-1"), "editor");
+  assert.equal((context.view as { kind: string }).kind, "edition");
   assert.equal(canvas.selectedCueId, "cue-1");
   assert.equal(canvas.selectedActionId, "action-1");
   assert.equal(canvasOpeners.get("canvas-1"), "chat-review-changes");
@@ -1624,18 +1689,30 @@ test("review and diff navigation keep Chat focus, select Editor, and fall back w
   openDiff();
   assert.equal(canvas.selectedCueId, undefined);
   assert.equal(canvas.selectedActionId, undefined);
-  assert.equal(editionCanvasPanes.get("edition-1"), "editor");
+  assert.equal((context.view as { kind: string }).kind, "edition");
   assert.equal(canvasOpeners.get("canvas-1"), "chat-review-changes");
   assert.deepEqual(project.editions[0]!.story, storyWithoutCue);
   assert.equal(context.chatCandidate, candidateBefore);
   assert.equal(chatMessageInput.value, "Keep this unsent draft.");
 
+  context.actionFormDraft = { editionId: "edition-1", actionId: "action-1" };
+  loadFunction(source, "openCanvas", context)("edition", "edition-2");
+  assert.equal((context.view as { id: string }).id, "edition-1");
+  assert.equal(chatState.canvases.length, 1);
+  assert.equal(notices.at(-1), "Save or cancel the open action before you open another edition.");
+  loadFunction(source, "closeActiveCanvas", context)();
+  assert.equal(chatState.canvases.length, 1);
+  assert.equal(notices.at(-1), "Save or cancel the open action before closing this editor.");
+  assert.equal(focusCalls.at(-1), "action-summary-action-1");
+  context.actionFormDraft = null;
   loadFunction(source, "closeActiveCanvas", context)();
   assert.equal(focusCalls.at(-1), "chat-review-changes");
   assert.equal(canvasOpeners.has("canvas-1"), false);
   review?.action?.();
   assert.equal(chatState.canvases.at(-1)?.editionId, "edition-1");
-  assert.equal(editionCanvasPanes.get("edition-1"), "editor");
+  assert.equal((context.view as { kind: string }).kind, "edition");
+  assert.doesNotMatch(source, /function selectEditionCanvasPane/);
+  assert.doesNotMatch(source, /canvas-tab-changes/);
   assert.equal(canvasOpeners.get("canvas-2"), "chat-review-changes");
   assert.match(source, /setNotice\("The proposal is ready\. Review and apply it to accept these changes\."\)/);
 });
@@ -1680,8 +1757,12 @@ test("Editor preview keeps saved cues and actions and places proposal additions 
     newId: () => "new-id"
   });
   const cueCard = renderCue(edition, edition.story.cues[0]!, 0) as RendererMockNode;
-  const actionRows = [cueCard, ...cueCard.children.flatMap((node) => [node, ...node.children])]
-    .filter((node) => node.dataset.actionId || node.dataset.proposedActionId);
+  const actionRows: RendererMockNode[] = [];
+  const collectActionRows = (node: RendererMockNode) => {
+    if (node.dataset.actionId || node.dataset.proposedActionId) actionRows.push(node);
+    node.children.forEach(collectActionRows);
+  };
+  collectActionRows(cueCard);
   assert.deepEqual(actionRows.map((node) => node.dataset.actionId ?? node.dataset.proposedActionId), [
     "action-a",
     "action-new",
@@ -2247,6 +2328,8 @@ test("a successful autosave refreshes proposal controls without a full render or
   const context: TestContext = {
     project,
     structuredClone,
+    chatCandidate: null,
+    chatBatchCandidate: null,
     version: "version-1",
     projectConflict: false,
     projectAutosaveState: { status: "saving", pending: true, error: null, version: "version-1" },

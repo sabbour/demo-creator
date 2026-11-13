@@ -415,6 +415,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0018](./decisions/0018-pack-authoring-in-shared-workspace.md) | Author Packs with shared chat controls and canvases | Accepted; browser-canvas placement superseded by ADR 0020; other implementation and validation remain Planned |
 | [ADR 0019](./decisions/0019-main-owned-live-browser-control.md) | Control an explicitly shared WebView2 page with Playwright over loopback CDP | Accepted; implementation validation and packaged-app acceptance remain Planned |
 | [ADR 0020](./decisions/0020-shared-browser-workspace-pane.md) | Keep the live browser in a shared workspace pane | Accepted on 2026-11-11; implementation and acceptance remain Planned |
+| [ADR 0021](./decisions/0021-icon-only-pack-collections.md) | Represent icon-only Packs as asset collections | Proposed; implementation and acceptance Planned |
 
 ## 10. Quality Requirements
 

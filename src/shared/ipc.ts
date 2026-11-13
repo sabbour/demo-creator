@@ -172,7 +172,29 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   getPackPreviewSettings(): Promise<import("./pack-preview-settings.js").PackPreviewSettingsStatusV1>;
   setPackPreviewSandbox(enabled: boolean, expectedRevision: number): Promise<import("./pack-preview-settings.js").PackPreviewSettingsStatusV1>;
   onPackPreviewSettingsChanged(listener: (status: import("./pack-preview-settings.js").PackPreviewSettingsStatusV1) => void): () => void;
-  createPackWorkspace(brief: import("./pack-creator.js").PackBriefV1): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
+  createPackWorkspace(intake: import("./pack-creator.js").PackWorkspaceIntakeV1): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
+  createPackIconCollection(intake: import("./pack-icon-collection.js").PackIconCollectionIntakeV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  loadPackIconCollection(workspaceId: string): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2 | null>;
+  getPackIconCollection(): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2 | null>;
+  listPackIconCollectionDrafts(): Promise<import("./pack-icon-collection.js").PackIconCollectionDraftListItemV2[]>;
+  closePackIconCollection(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<boolean>;
+  addPackIconFiles(request: import("./pack-icon-collection.js").PackIconCollectionFileSelectionV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  selectPackIconAssets(request: import("./pack-icon-collection.js").PackIconCollectionSelectionV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  reviewPackIconRights(request: import("./pack-icon-collection.js").PackIconCollectionRightsReviewV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  startPackIconCreationTask(request: import("./pack-icon-collection.js").PackIconCollectionCreateCandidateV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  stopPackIconCreationTask(binding: import("./pack-creator.js").PackWorkspaceBindingV1, taskId: string): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  previewPackIcon(request: import("./pack-icon-collection.js").PackIconPreviewRequestV2): Promise<import("./pack-icon-collection.js").PackIconPreviewHandleV2>;
+  readPackIconPreview(request: import("./pack-icon-collection.js").PackIconPreviewHandleReadV2 & {
+    binding: import("./pack-creator.js").PackWorkspaceBindingV1;
+  }): Promise<{ mime: string; bytes: Uint8Array }>;
+  acceptPackIconCollection(request: import("./pack-icon-collection.js").PackIconCollectionLibraryAcceptanceV2): Promise<import("./packs.js").PackLibraryRecordV1>;
+  loadAcceptedPackIconCollection(packId: string, version: string): Promise<{
+    record: import("./packs.js").PackLibraryRecordV1;
+    manifest: import("./packs.js").PackManifestV2IconCollection;
+    manifestYaml: string;
+    files: Array<{ path: string; bytes: Uint8Array }>;
+  } | null>;
+  onPackIconCollectionChanged(listener: (snapshot: import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2) => void): () => void;
   loadPackWorkspace(workspaceId: string): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1 | null>;
   getPackWorkspace(): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1 | null>;
   sendPackCreatorCommand(command: import("./pack-creator.js").PackCreatorCommandV1): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
@@ -180,7 +202,22 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   listPackWorkspaces(): Promise<import("./pack-creator-api.js").PackWorkspaceListItemV1[]>;
   listAcceptedPacks(): Promise<import("./packs.js").PackLibraryRecordV1[]>;
   loadAcceptedPack(packId: string, version: string): Promise<import("./pack-creator-api.js").AcceptedPackBrowserItemV1 | null>;
-  savePackBrief(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<void>;
+  savePackBrief(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator.js").PackSaveAcknowledgementV1>;
+  savePackCandidate(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator.js").PackSaveAcknowledgementV1>;
+  startPackCreationTask(
+    binding: import("./pack-creator.js").PackWorkspaceBindingV1,
+    modelId: string,
+  ): Promise<import("./pack-creator-api.js").PackCreationTaskStartResultV1>;
+  continuePackCreationTask(
+    binding: import("./pack-creator.js").PackWorkspaceBindingV1,
+    taskId: string,
+    review: import("./pack-creator.js").PackSendReviewV1 | null,
+    modelId: string | null,
+  ): Promise<import("./pack-creator-api.js").PackCreationTaskStartResultV1>;
+  stopPackCreationTask(
+    binding: import("./pack-creator.js").PackWorkspaceBindingV1,
+    taskId: string,
+  ): Promise<import("./pack-creator.js").PackCreationTaskV1>;
   listPackEvidence(): Promise<import("./pack-creator-api.js").PackEvidenceReviewItemV1[]>;
   selectPackEvidence(binding: import("./pack-creator.js").PackWorkspaceBindingV1, evidenceIds: string[]): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
   capturePackBrowserEvidence(request: import("./pack-creator-api.js").PackBrowserCaptureRequestV1): Promise<import("./pack-creator-api.js").PackBrowserCapturePreviewV1>;
@@ -189,6 +226,26 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   getPackLibraryAcceptanceData(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator-api.js").PackLibraryAcceptancePreviewV1>;
   acceptPackLibrary(binding: import("./pack-creator.js").PackWorkspaceBindingV1, packageContentHash: string): Promise<import("./packs.js").PackLibraryRecordV1>;
   cancelPackBuild(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<void>;
+  loadPackChat(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-chat.js").PackChatStateV1>;
+  savePackChatDraft(
+    binding: import("./pack-creator.js").PackWorkspaceBindingV1,
+    draft: string,
+  ): Promise<import("./pack-chat.js").PackChatStateV1>;
+  preparePackChat(
+    request: import("./pack-chat.js").PackChatPrepareRequestV1,
+  ): Promise<import("./pack-chat.js").PackChatReviewV1>;
+  sendPackChat(
+    request: import("./pack-chat.js").PackChatSendRequestV1,
+  ): Promise<import("./pack-chat.js").PackChatStateV1>;
+  stopPackChat(
+    request: import("./pack-chat.js").PackChatStopRequestV1,
+  ): Promise<import("./pack-chat.js").PackChatStateV1>;
+  acceptPackChatChangeSet(
+    request: import("./pack-chat.js").PackChatChangeSetRequestV1,
+  ): Promise<import("./pack-chat.js").PackChatStateV1>;
+  rejectPackChatChangeSet(
+    request: import("./pack-chat.js").PackChatChangeSetRequestV1,
+  ): Promise<import("./pack-chat.js").PackChatStateV1>;
   onPackWorkspaceChanged(listener: (snapshot: import("./pack-creator.js").PackWorkspaceSnapshotV1) => void): () => void;
   packWorkspace: import("./pack-workspace-ipc.js").PackWorkspaceApi;
   referenceBrowser: ReferenceBrowserApi;
@@ -232,6 +289,8 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   cancelResourceEnrichment(): Promise<void>;
   createProject(project: DemoProject): Promise<CreateProjectResult | null>;
   loadWelcomeChat(): Promise<WelcomeChatLoad>;
+  enterWelcomeChatHome(): Promise<void>;
+  leaveWelcomeChat(): Promise<void>;
   clearWelcomeChat(contextId: string): Promise<{ contextId: string }>;
   saveWelcomeChat(contextId: string, state: WelcomeChatState): Promise<WelcomeChatState>;
   sendWelcomeChat(
@@ -280,12 +339,19 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   openReference(referenceId: string): Promise<void>;
   checkCopilot(): Promise<CopilotStatus>;
   getChatModelPreference(): Promise<ChatModelPreferenceResult>;
+  getRequestDiagnostics(): Promise<boolean>;
+  setRequestDiagnostics(enabled: boolean): Promise<void>;
   setChatModelPreference(modelId: string, reasoningEffort: string): Promise<void>;
   retryCopilotCheck(): Promise<CopilotStatus>;
   getCopilotUsage(refresh: boolean): Promise<CopilotUsageSnapshot>;
   generateDraft(modelId: string): Promise<Story>;
   generateDescriptionDraft(editionId: string, modelId: string, expectedVersion: string, sessionId: string, userMessageId: string): Promise<ChatSendResult & { sessionId: string; assistantMessageId: string }>;
-  loadChatState(): Promise<{ state: ChatUiState; notice: string; needsRetry: boolean }>;
+  loadChatState(): Promise<{
+    state: ChatUiState;
+    notice: string;
+    needsRetry: boolean;
+    status: "restored" | "missing" | "failed";
+  }>;
   ensureChatSession(editionIds: string[]): Promise<string>;
   startNewChat(editionIds: string[]): Promise<ChatUiState>;
   saveChatState(state: ChatUiState): Promise<ChatUiState>;

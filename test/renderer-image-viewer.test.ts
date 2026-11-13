@@ -903,6 +903,7 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
   };
   loadFunction(source, "browserIconButton", context);
   loadFunction(source, "appendBrowserAgentControls", context);
+  loadFunction(source, "createM1dReferenceBrowserAddressBar", context);
   const createPanel = loadFunction(source, "createM1dReferenceBrowserPanel", context);
   context.render = () => { panel = createPanel() as MockNode; };
   context.readM1dPage = loadFunction(source, "readM1dPage", context);

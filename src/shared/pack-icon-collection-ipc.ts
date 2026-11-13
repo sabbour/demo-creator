@@ -1,0 +1,17 @@
+export const packIconCollectionIpcChannels = {
+  create: "pack-icon-collection:create",
+  load: "pack-icon-collection:load",
+  current: "pack-icon-collection:current",
+  listDrafts: "pack-icon-collection:list-drafts",
+  close: "pack-icon-collection:close",
+  addFiles: "pack-icon-collection:add-files",
+  selectAssets: "pack-icon-collection:select-assets",
+  reviewRights: "pack-icon-collection:review-rights",
+  startTask: "pack-icon-collection:start-task",
+  stopTask: "pack-icon-collection:stop-task",
+  preview: "pack-icon-collection:preview",
+  readPreview: "pack-icon-collection:read-preview",
+  acceptLibrary: "pack-icon-collection:accept-library",
+  loadAccepted: "pack-icon-collection:load-accepted",
+  changed: "pack-icon-collection:changed",
+} as const;

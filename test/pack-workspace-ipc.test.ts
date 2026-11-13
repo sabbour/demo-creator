@@ -11,7 +11,7 @@ import { PackCreatorWorkspaceService } from "../src/main/pack-creator-workspace.
 import { registerPackWorkspaceIpc } from "../src/main/pack-workspace-ipc.js";
 import { PackStore } from "../src/main/pack-store.js";
 import type { ReferenceBrowserController, ReferenceBrowserWindow } from "../src/main/reference-browser.js";
-import { makeBinding, makeBrief } from "./pack-creator-fixtures.js";
+import { makeBinding, makeBrief, makeIntake } from "./pack-creator-fixtures.js";
 
 test("trusted IPC creates a saved workspace and opens its saved reference", async (t) => {
   const root = path.resolve("test", "fixtures", "reference-browser", `pack-ipc-${randomUUID()}`);
@@ -45,9 +45,14 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
     const saveBrief = store.saveBrief.bind(store);
     let rejectFirst!: (error: Error) => void;
     const firstSave = new Promise<void>((_resolve, reject) => { rejectFirst = reject; });
+    let firstSaveStarted!: () => void;
+    const firstSaveStartedSignal = new Promise<void>((resolve) => { firstSaveStarted = resolve; });
     let saves = 0;
     store.saveBrief = async (...args) => {
-      if (++saves === 1) return firstSave;
+      if (++saves === 1) {
+        firstSaveStarted();
+        return firstSave;
+      }
       return saveBrief(...args);
     };
     const workspaces = new PackCreatorWorkspaceService({
@@ -71,19 +76,15 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
     });
     t.after(() => { workspaces.close(window); remove(); });
     const call = (name: string, ...args: unknown[]) => handlers.get(`pack-workspace:${name}`)!(trusted, ...args);
-    const first = call("create", makeBrief()) as Promise<unknown>;
+    const first = call("create", makeIntake()) as Promise<unknown>;
     const failed = assert.rejects(first, /first save failed/);
+    await firstSaveStartedSignal;
     assert.equal(saves, 1);
-    const firstBinding = owners.getBinding(window)!;
-    const firstOwner = {
-      workspaceId: firstBinding.workspaceId,
-      revision: firstBinding.revision,
-      ownerGeneration: firstBinding.ownerGeneration
-    };
     const firstId = workspaces.currentSnapshot(window)!.workspaceId;
-    assert.equal(await call("close", firstOwner), true);
+    assert.equal(owners.getBinding(window), null);
+    assert.equal(await call("close"), true);
     assert.equal(workspaces.currentSnapshot(window), null);
-    const second = await call("create", makeBrief()) as NonNullable<ReturnType<typeof workspaces.currentSnapshot>>;
+    const second = await call("create", makeIntake()) as NonNullable<ReturnType<typeof workspaces.currentSnapshot>>;
     assert.notEqual(second.workspaceId, firstId);
     const edited = await workspaces.command(window, {
       schemaVersion: 1, kind: "update-brief", binding: makeBinding(second),
@@ -91,13 +92,12 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
     });
     rejectFirst(new Error("first save failed"));
     await failed;
-    assert.equal(await call("close", firstOwner), false);
     assert.deepEqual(workspaces.currentSnapshot(window), edited);
     assert.equal(workspaces.currentSnapshot(window)?.brief.request, "Keep these unsaved edits.");
     assert.equal(owners.getBinding(window)?.workspaceId, second.workspaceId);
     workspaces.close(window);
     store.saveBrief = async () => { throw new Error("current save failed"); };
-    await assert.rejects(call("create", makeBrief()) as Promise<unknown>, /current save failed/);
+    await assert.rejects(call("create", makeIntake()) as Promise<unknown>, /current save failed/);
     assert.equal(workspaces.currentSnapshot(window), null);
     assert.equal(owners.getBinding(window), null);
 
@@ -110,7 +110,7 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
       saved();
       return delayedFailure;
     };
-    const third = call("create", makeBrief()) as Promise<unknown>;
+    const third = call("create", makeIntake()) as Promise<unknown>;
     const thirdFailed = assert.rejects(third, /late save failure/);
     await savedSignal;
     const thirdId = workspaces.currentSnapshot(window)!.workspaceId;
@@ -159,16 +159,12 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
     });
     t.after(() => { workspaces.close(window); });
 
-    const first = workspaces.createSaved(window, makeBrief());
+    const first = workspaces.createSaved(window, makeIntake());
     await firstSaveStarted;
-    const stale = owners.getBinding(window)!;
-    const firstId = stale.workspaceId;
-    assert.equal(workspaces.close(window, {
-      workspaceId: stale.workspaceId,
-      revision: stale.revision,
-      ownerGeneration: stale.ownerGeneration
-    }), true);
-    const second = await workspaces.createSaved(window, makeBrief());
+    const firstId = workspaces.currentSnapshot(window)!.workspaceId;
+    assert.equal(owners.getBinding(window), null);
+    assert.equal(workspaces.close(window), true);
+    const second = await workspaces.createSaved(window, makeIntake());
     const edited = await workspaces.command(window, {
       schemaVersion: 1, kind: "update-brief", binding: makeBinding(second),
       brief: { ...makeBrief(), request: "Keep Pack B edits." }
@@ -203,7 +199,7 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
     }
   });
   const call = (name: string, ...args: unknown[]) => handlers.get(`pack-workspace:${name}`)!(trusted, ...args);
-  const snapshot = await call("create", makeBrief()) as { workspaceId: string };
+  const snapshot = await call("create", makeIntake()) as { workspaceId: string };
   const oldOwner = await call("owner");
   const referenceId = await call("add-reference", "https://example.test/", oldOwner) as string;
   assert.equal(await call("open-reference", referenceId, oldOwner), "https://example.test/");

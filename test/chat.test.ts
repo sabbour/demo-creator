@@ -1531,6 +1531,25 @@ test("chat metadata restores stable canvas selection and marks pending requests 
   }
 });
 
+test("missing chat metadata returns an empty missing state without a restore failure", async () => {
+  const setup = await setupProject();
+  try {
+    const context = setup.store.getOpenProjectContext();
+    const userData = path.join(setup.directory, "user-data");
+    await mkdir(userData);
+
+    const missing = await new ChatMetadataStore(userData).load(context);
+
+    assert.equal(missing.status, "missing");
+    assert.equal(missing.needsRetry, false);
+    assert.equal(missing.state.projectId, context.project.id);
+    assert.equal(missing.state.messages.length, 0);
+    assert.match(missing.notice, /No saved chat and canvas state/);
+  } finally {
+    await setup.testDirectory.cleanup();
+  }
+});
+
 test("chat sessions archive old turns and reject late writes to the archived session", async () => {
   const setup = await setupProject();
   try {
@@ -1869,6 +1888,7 @@ test("unknown stored card kinds cannot restore active chat controls", async () =
     const restored = await metadata.load(context);
     assert.equal(restored.state.messages.length, 0);
     assert.equal(restored.state.canvases[0]?.type, "project");
+    assert.equal(restored.status, "failed");
     assert.match(restored.notice, /could not be read/i);
   } finally {
     await setup.testDirectory.cleanup();

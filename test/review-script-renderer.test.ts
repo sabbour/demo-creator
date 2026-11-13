@@ -22,6 +22,8 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 }
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
+  context.actionFormDraft ??= null;
+  context.reviewSavePendingEditionId ??= null;
   const declaration = findFunction(source, name);
   const javascript = ts.transpileModule(declaration.getText(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }

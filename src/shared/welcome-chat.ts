@@ -7,6 +7,8 @@ import {
 
 export const welcomeChatChannels = {
   load: "welcome-chat:load",
+  enterHome: "welcome-chat:enter-home",
+  leave: "welcome-chat:leave",
   save: "welcome-chat:save",
   send: "welcome-chat:send",
   requestStarted: "welcome-chat:request-started",

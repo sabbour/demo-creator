@@ -4,8 +4,18 @@ import path from "node:path";
 import { runInNewContext } from "node:vm";
 import test, { before } from "node:test";
 import * as ts from "typescript";
-import type { PackCreatorCommandV1, PackBriefV1, PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
+import type {
+  PackCreatorCommandV1,
+  PackBriefV1,
+  PackCreationTaskV1,
+  PackWorkspaceIntakeV1,
+  PackWorkspaceSnapshotV1,
+} from "../src/shared/pack-creator.js";
 import { packBriefSchemaV1 } from "../src/shared/pack-creator.js";
+import {
+  packIconCollectionIntakeSchemaV2,
+  type PackIconCollectionWorkspaceSnapshotV2,
+} from "../src/shared/pack-icon-collection.js";
 import {
   packBuildResultSchemaV1,
   packCandidateOutputSchemaV1,
@@ -254,6 +264,7 @@ before(async () => {
     structuredClone,
     require: (specifier: string) => {
       if (specifier === "../shared/pack-creator.js") return { packBriefSchemaV1 };
+      if (specifier === "../shared/pack-icon-collection.js") return { packIconCollectionIntakeSchemaV2 };
       if (specifier === "../shared/packs.js") return { packCandidateOutputSchemaV1, packRuntimeProfileV1 };
       if (specifier === "./fluent.js") {
         return {
@@ -286,6 +297,11 @@ before(async () => {
 function createMounted(options: {
   getPackWorkspace?: PackCreatorOptions["api"]["getPackWorkspace"];
   createPackWorkspace?: PackCreatorOptions["api"]["createPackWorkspace"];
+  listPackWorkspaces?: PackCreatorOptions["api"]["listPackWorkspaces"];
+  startPackCreationTask?: PackCreatorOptions["api"]["startPackCreationTask"];
+  continuePackCreationTask?: PackCreatorOptions["api"]["continuePackCreationTask"];
+  stopPackCreationTask?: PackCreatorOptions["api"]["stopPackCreationTask"];
+  getCopilotState?: PackCreatorOptions["getCopilotState"];
   loadPackWorkspace?: PackCreatorOptions["api"]["loadPackWorkspace"];
   sendPackCreatorCommand?: PackCreatorOptions["api"]["sendPackCreatorCommand"];
   listPackEvidence?: PackCreatorOptions["api"]["listPackEvidence"];
@@ -304,6 +320,11 @@ function createMounted(options: {
   addPackToDemo?: PackCreatorOptions["addPackToDemo"];
   onWorkspaceChange?: PackCreatorOptions["onWorkspaceChange"];
   beforeCloseWorkspace?: PackCreatorOptions["beforeCloseWorkspace"];
+  registerExitGuard?: PackCreatorOptions["registerExitGuard"];
+  savePackCandidate?: PackCreatorOptions["api"]["savePackCandidate"];
+  createPackIconCollection?: PackCreatorOptions["api"]["createPackIconCollection"];
+  getPackIconCollection?: PackCreatorOptions["api"]["getPackIconCollection"];
+  reviewPackIconRights?: PackCreatorOptions["api"]["reviewPackIconRights"];
 } = {}) {
   activeDocument = new MockDocument();
   rendererContext.document = activeDocument;
@@ -311,11 +332,45 @@ function createMounted(options: {
   let changeListener: ((snapshot: PackWorkspaceSnapshotV1) => void) | null = null;
   let unsubscribeCount = 0;
   const commands: PackCreatorCommandV1[] = [];
+  let iconChangeListener: ((snapshot: PackIconCollectionWorkspaceSnapshotV2) => void) | null = null;
   const api: PackCreatorOptions["api"] = {
-    createPackWorkspace: options.createPackWorkspace ?? (async (brief) => ({
-      ...makeSnapshot("workspace-created", 0, null),
-      brief,
-    })),
+    createPackWorkspace: options.createPackWorkspace ?? (async () => makeSnapshot("workspace-created", 0, null)),
+    createPackIconCollection: options.createPackIconCollection ?? (async () => {
+      throw new Error("No icon Pack intake is configured for this test.");
+    }),
+    loadPackIconCollection: async () => null,
+    getPackIconCollection: options.getPackIconCollection ?? (async () => null),
+    listPackIconCollectionDrafts: async () => [],
+    closePackIconCollection: async () => true,
+    addPackIconFiles: async () => {
+      throw new Error("No icon files are configured for this test.");
+    },
+    selectPackIconAssets: async () => {
+      throw new Error("No icon selection is configured for this test.");
+    },
+    reviewPackIconRights: options.reviewPackIconRights ?? (async () => {
+      throw new Error("No icon rights review is configured for this test.");
+    }),
+    startPackIconCreationTask: async () => {
+      throw new Error("No icon creation is configured for this test.");
+    },
+    stopPackIconCreationTask: async () => {
+      throw new Error("No icon task is configured for this test.");
+    },
+    previewPackIcon: async () => {
+      throw new Error("No icon preview is configured for this test.");
+    },
+    readPackIconPreview: async () => {
+      throw new Error("No icon preview is configured for this test.");
+    },
+    acceptPackIconCollection: async () => {
+      throw new Error("No icon acceptance is configured for this test.");
+    },
+    loadAcceptedPackIconCollection: async () => null,
+    onPackIconCollectionChanged: (listener) => {
+      iconChangeListener = listener;
+      return () => { iconChangeListener = null; };
+    },
     loadPackWorkspace: options.loadPackWorkspace ?? (async () => null),
     getPackWorkspace: options.getPackWorkspace ?? (async () => null),
     sendPackCreatorCommand: async (command) => {
@@ -325,6 +380,7 @@ function createMounted(options: {
         : makeSnapshot(command.binding.workspaceId, command.binding.expectedWorkspaceRevision);
     },
     listPackEvidence: options.listPackEvidence ?? (async () => []),
+    listPackWorkspaces: options.listPackWorkspaces ?? (async () => []),
     listAcceptedPacks: options.listAcceptedPacks ?? (async () => []),
     loadAcceptedPack: options.loadAcceptedPack ?? (async () => null),
     selectPackEvidence: options.selectPackEvidence ?? (async (binding) => ({
@@ -339,6 +395,40 @@ function createMounted(options: {
     getPackSendDisclosure: options.getPackSendDisclosure ?? (async () => {
       throw new Error("No Send disclosure is configured for this test.");
     }),
+    savePackBrief: async (binding) => ({
+      schemaVersion: 1,
+      workspaceId: binding.workspaceId,
+      workspaceRevision: binding.expectedWorkspaceRevision,
+      candidateId: binding.candidateId,
+      candidateRevision: binding.expectedCandidateRevision,
+      candidateHash: binding.candidateHash,
+    }),
+    savePackCandidate: options.savePackCandidate ?? (async (binding) => ({
+      schemaVersion: 1,
+      workspaceId: binding.workspaceId,
+      workspaceRevision: binding.expectedWorkspaceRevision,
+      candidateId: binding.candidateId,
+      candidateRevision: binding.expectedCandidateRevision,
+      candidateHash: binding.candidateHash,
+    })),
+    startPackCreationTask: options.startPackCreationTask ?? (async (binding) => ({
+      task: makeTask(makeSnapshot(binding.workspaceId, binding.expectedWorkspaceRevision, null)),
+      disclosure: null,
+    })),
+    continuePackCreationTask: options.continuePackCreationTask ?? (async (binding, taskId) => ({
+      task: makeTask(makeSnapshot(binding.workspaceId, binding.expectedWorkspaceRevision, null), {
+        taskId,
+        status: "running",
+        pauseReason: null,
+      }),
+      disclosure: null,
+    })),
+    stopPackCreationTask: options.stopPackCreationTask ?? (async (binding, taskId) =>
+      makeTask(makeSnapshot(binding.workspaceId, binding.expectedWorkspaceRevision, null), {
+        taskId,
+        status: "stopped",
+        pauseReason: null,
+      })),
     getPackLibraryAcceptanceData: options.getPackLibraryAcceptanceData ?? (async (binding) => ({
       schemaVersion: 1,
       binding,
@@ -385,7 +475,7 @@ function createMounted(options: {
       };
     },
   };
-  const copilotState: ReturnType<PackCreatorOptions["getCopilotState"]> = {
+  const copilotState: ReturnType<PackCreatorOptions["getCopilotState"]> = options.getCopilotState?.() ?? {
     state: "failed",
     ready: false,
     message: "No Copilot account is connected.",
@@ -400,6 +490,7 @@ function createMounted(options: {
     addPackToDemo: options.addPackToDemo ?? (async () => {}),
     ...(options.onWorkspaceChange ? { onWorkspaceChange: options.onWorkspaceChange } : {}),
     ...(options.beforeCloseWorkspace ? { beforeCloseWorkspace: options.beforeCloseWorkspace } : {}),
+    ...(options.registerExitGuard ? { registerExitGuard: options.registerExitGuard } : {}),
   });
   return {
     root,
@@ -414,6 +505,9 @@ function createMounted(options: {
     },
     get changeListener() {
       return changeListener;
+    },
+    emitIcon(snapshot: PackIconCollectionWorkspaceSnapshotV2) {
+      iconChangeListener?.(snapshot);
     },
   };
 }
@@ -432,11 +526,8 @@ function findButton(root: MockElement, label: string): MockElement {
 
 function fillCreateForm(root: MockElement): void {
   for (const [id, value] of [
-    ["pack-create-product-id", "product-new"],
     ["pack-create-product-name", "Product New"],
-    ["pack-create-request", "Create a reusable overview surface."],
-    ["pack-create-surface-id", "overview"],
-    ["pack-create-surface-description", "An overview surface."],
+    ["pack-create-surfaces", "Website home\nReusable button collection"],
   ] as const) {
     const control = findById(root, id);
     assert.ok(control);
@@ -501,6 +592,58 @@ function makeSnapshot(
     preview: { schemaVersion: 1, status: "not-run" },
     findings: [],
     browser: null,
+  };
+}
+
+function makeIconSnapshot(
+  workspaceId = "icon-workspace-ui",
+  productName = "Icon Collection",
+): PackIconCollectionWorkspaceSnapshotV2 {
+  return {
+    schemaVersion: 2,
+    kind: "icon-collection",
+    workspaceId,
+    revision: 0,
+    brief: {
+      schemaVersion: 2,
+      contentType: "icon-collection",
+      product: { productId: "product-icon-ui", name: productName },
+      version: "1.0.0",
+      intendedContents: "Reusable icon resources.",
+      sourceIds: [],
+    },
+    sources: [],
+    references: [],
+    assets: [],
+    candidate: null,
+    creationTask: null,
+    findings: [],
+  };
+}
+
+function makeTask(
+  snapshot: PackWorkspaceSnapshotV1,
+  override: Partial<PackCreationTaskV1> = {},
+): PackCreationTaskV1 {
+  return {
+    schemaVersion: 1,
+    taskId: "task-ui",
+    sequence: 0,
+    binding: {
+      workspaceId: snapshot.workspaceId,
+      expectedWorkspaceRevision: snapshot.revision,
+      requestId: snapshot.request?.requestId ?? null,
+      candidateId: snapshot.candidate?.candidateId ?? null,
+      expectedCandidateRevision: snapshot.candidate?.revision ?? null,
+      candidateHash: snapshot.candidate?.contentHash ?? null,
+      browserEpoch: null,
+    },
+    status: "paused",
+    stage: "send-review",
+    pauseReason: "evidence",
+    message: "Select reviewed evidence before Send.",
+    lastSaved: null,
+    ...override,
   };
 }
 
@@ -685,6 +828,166 @@ function makeReviewedFixtureEvidence(): PackEvidenceReviewItemV1 {
   };
 }
 
+test("generic icon intake creates a named reusable draft without exposing workspace IDs", async (t) => {
+  let captured: unknown = null;
+  const harness = createMounted({
+    createPackIconCollection: async (intake) => {
+      captured = intake;
+      const snapshot = makeIconSnapshot("icon-workspace-ui", intake.productName);
+      snapshot.candidate = {
+        candidateId: "candidate-icon-ui",
+        revision: 1,
+        contentHash: "a".repeat(64),
+        packageContentHash: "b".repeat(64),
+        status: "draft",
+        output: {
+          schemaVersion: 2,
+          kind: "icon-collection",
+          identity: {
+            packId: "product-icon-ui",
+            version: "1.0.0",
+            name: intake.productName,
+            product: { productId: "product-icon-ui", name: intake.productName },
+          },
+          components: [],
+          files: [],
+          selectedEvidenceIds: ["evidence-icon-ui"],
+          selectedAssetIds: ["asset-icon-ui"],
+        },
+        validation: [],
+      };
+      return snapshot;
+    },
+  });
+  t.after(harness.dispose);
+  await flushPromises();
+  findButton(harness.root, "Create an icon collection").click();
+  await flushPromises();
+  for (const [id, value] of [
+    ["pack-icon-product-name", "Reusable UI Resources"],
+    ["pack-icon-version", "2.0.0"],
+    ["pack-icon-intended-contents", "An icon resource collection for interface design."],
+    ["pack-icon-references", "https://example.com/resources"],
+  ] as const) {
+    const control = findById(harness.root, id);
+    assert.ok(control, `Expected ${id}.`);
+    control.value = value;
+    control.dispatch("input");
+  }
+  findButton(harness.root, "Create and save icon draft").click();
+  await flushPromises();
+
+  assert.deepEqual(captured, {
+    schemaVersion: 2,
+    productName: "Reusable UI Resources",
+    version: "2.0.0",
+    intendedContents: "An icon resource collection for interface design.",
+    references: ["https://example.com/resources"],
+  });
+  assert.match(harness.root.textContent, /Reusable UI Resources/u);
+  assert.match(harness.root.textContent, /Package SHA-256: b{64}/u);
+  assert.doesNotMatch(harness.root.textContent, /icon-workspace-ui|product-icon-ui/u);
+});
+
+test("icon rights review enables after the source and terms are reviewed", async (t) => {
+  const snapshot = makeIconSnapshot();
+  const assetId = "asset-icon-ui";
+  const sourceId = "source-icon-ui";
+  const sourceHash = "c".repeat(64);
+  snapshot.brief.sourceIds = [sourceId];
+  snapshot.sources = [{
+    sourceId,
+    name: "Source repository",
+    locator: { kind: "opaque", value: "Source repository" },
+  }];
+  snapshot.assets = [{
+    assetId,
+    name: "navigation",
+    sourceId,
+    mime: "image/svg+xml",
+    selected: true,
+    rightsLicenseHash: null,
+    safety: { status: "passing", reason: null },
+    receipt: {
+      schemaVersion: 2,
+      evidenceId: "evidence-icon-ui",
+      sourceId,
+      assetId,
+      representation: "icon",
+      filePath: "icons/original/navigation.svg",
+      byteCount: 1,
+      sha256: sourceHash,
+      locator: { kind: "opaque", value: "Source repository" },
+      recordedAt: "2026-11-12T00:00:00.000Z",
+      redaction: "not-required",
+      review: "pending",
+      rights: { status: "unresolved", reason: "Review source rights." },
+      supplyPurposes: ["local-review"],
+      provenance: { kind: "source-file", sourceRevisionHash: sourceHash },
+    },
+  }];
+  let captured: unknown = null;
+  const harness = createMounted({
+    getPackIconCollection: async () => snapshot,
+    reviewPackIconRights: async (request) => {
+      captured = request;
+      return snapshot;
+    },
+  });
+  t.after(harness.dispose);
+  await flushPromises();
+
+  const review = findButton(harness.root, "Record review for navigation");
+  assert.equal(review.disabled, true);
+  for (const [id, value] of [
+    ["pack-icon-license-text", "The source terms allow inclusion."],
+    ["pack-icon-restrictions", "Keep attribution with the collection."],
+    ["pack-icon-attribution", "Source repository"],
+  ] as const) {
+    const control = findById(harness.root, id);
+    assert.ok(control, `Expected ${id}.`);
+    control.value = value;
+    control.dispatch("input");
+  }
+  const checkboxes = harness.root.descendants().filter((element) =>
+    element.tagName === "input" && element.type === "checkbox"
+  );
+  const contentReview = checkboxes.find((checkbox) =>
+    checkbox.parentElement?.textContent.includes("I reviewed the source content and terms.")
+  );
+  const packPermission = checkboxes.find((checkbox) =>
+    checkbox.parentElement?.textContent.includes("I can include this icon in the Pack.")
+  );
+  assert.ok(contentReview);
+  assert.ok(packPermission);
+  contentReview.checked = true;
+  contentReview.dispatch("change");
+  assert.equal(review.disabled, true);
+  packPermission.checked = true;
+  packPermission.dispatch("change");
+  assert.equal(review.disabled, false);
+
+  review.click();
+  await flushPromises();
+  assert.deepEqual(JSON.parse(JSON.stringify(captured)), {
+    binding: {
+      workspaceId: "icon-workspace-ui",
+      expectedWorkspaceRevision: 0,
+      requestId: null,
+      candidateId: null,
+      expectedCandidateRevision: null,
+      candidateHash: null,
+      browserEpoch: null,
+    },
+    assetId,
+    contentReviewed: true,
+    licenseText: "The source terms allow inclusion.",
+    restrictions: ["Keep attribution with the collection."],
+    attribution: "Source repository",
+    allowPackAsset: true,
+  });
+});
+
 test("workspace bindings use the current workspace and request revision", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(packCreatorUi.packWorkspaceBinding(makeSnapshot()))), {
     workspaceId: "workspace-ui",
@@ -702,6 +1005,25 @@ test("snapshot updates cannot replace a newer or different workspace", () => {
   assert.equal(packCreatorUi.canReplacePackWorkspaceSnapshot(current, makeSnapshot("workspace-ui", 5)), true);
   assert.equal(packCreatorUi.canReplacePackWorkspaceSnapshot(current, makeSnapshot("workspace-ui", 3)), false);
   assert.equal(packCreatorUi.canReplacePackWorkspaceSnapshot(current, makeSnapshot("workspace-other", 5)), false);
+});
+
+test("same-revision snapshots keep newer creation-task activity and reject stale activity", () => {
+  const base = makeSnapshot("workspace-task", 4, null);
+  const running = makeTask(base, {
+    status: "running",
+    stage: "saving-brief",
+    pauseReason: null,
+    message: "Saving the brief.",
+  });
+  const paused = { ...running, sequence: 1, status: "paused" as const, stage: "send-review" as const };
+  const current = { ...base, creationTask: paused };
+
+  assert.equal(packCreatorUi.canReplacePackWorkspaceSnapshot(base, { ...base, creationTask: running }), true);
+  assert.equal(packCreatorUi.canReplacePackWorkspaceSnapshot(current, { ...base, creationTask: running }), false);
+  assert.equal(packCreatorUi.canReplacePackWorkspaceSnapshot(current, {
+    ...base,
+    creationTask: { ...paused, sequence: 2 },
+  }), true);
 });
 
 test("late operations cannot update a workspace after its generation changes", () => {
@@ -855,7 +1177,17 @@ test("build status reports backend result without claiming a preview", () => {
   assert.equal(packCreatorUi.packBuildStatusText(blocked), "Build blocked: Fixture build is blocked.");
 });
 
-test("the mounted brief editor activates Apply and sends the current binding", async () => {
+test("technical intake settings stay inside Advanced settings", async () => {
+  const mounted = createMounted({ getPackWorkspace: async () => null });
+  await flushPromises();
+  const advanced = mounted.root.descendants().find((element) => element.tagName === "details");
+  assert.ok(advanced);
+  assert.equal(advanced.contains(findById(mounted.root, "pack-create-width")), true);
+  assert.equal(advanced.contains(findById(mounted.root, "pack-create-height")), true);
+  mounted.dispose();
+});
+
+test("the mounted brief editor keeps the form user-facing and saves the applied brief", async () => {
   const initial = makeSnapshot("workspace-brief", 3, null);
   const changedBrief = { ...initial.brief, request: "Create a revised overview surface." };
   let commandResult = initial;
@@ -868,9 +1200,9 @@ test("the mounted brief editor activates Apply and sends the current binding", a
   });
   await flushPromises();
 
-  const editor = findById(mounted.root, "pack-brief-editor");
+  const editor = findById(mounted.root, "pack-brief-request");
   assert.ok(editor);
-  editor.value = JSON.stringify(changedBrief, null, 2);
+  editor.value = changedBrief.request;
   editor.dispatch("input");
   const apply = findButton(mounted.root, "Apply brief");
   assert.equal(apply.disabled, false);
@@ -892,6 +1224,7 @@ test("the mounted brief editor activates Apply and sends the current binding", a
     brief: changedBrief,
   });
   assert.equal(commandResult.revision, 4);
+  assert.match(mounted.root.textContent, /Brief saved\./);
   mounted.dispose();
 });
 
@@ -951,11 +1284,11 @@ test("the mounted candidate editor activates Apply and sends edited source", asy
   mounted.dispose();
 });
 
-test("closing an untouched workspace does not report brief edits", async () => {
+test("closing an untouched workspace asks for a Save, Discard, or Stay decision", async () => {
   const mounted = createMounted({ getPackWorkspace: async () => makeSnapshot("workspace-close", 2, null) });
   await flushPromises();
   findButton(mounted.root, "Close workspace").click();
-  assert.match(mounted.root.textContent, /Close this workspace\?/);
+  assert.match(mounted.root.textContent, /Save changes before leaving\?/);
   assert.doesNotMatch(mounted.root.textContent, /Your editor changes are not applied/);
   mounted.dispose();
 });
@@ -978,7 +1311,7 @@ test("workspace changes reach the reference view and close waits for browser cle
   mounted.emit(makeSnapshot("workspace-close", 3, null));
   assert.equal(changes.at(-1)?.revision, 3);
   findButton(mounted.root, "Close workspace").click();
-  findButton(mounted.root, "Close without saving").click();
+  findButton(mounted.root, "Discard changes").click();
   await flushPromises();
   assert.equal(closes, 0);
   release();
@@ -997,7 +1330,7 @@ test("failed browser cleanup keeps the workspace open", async () => {
   });
   await flushPromises();
   findButton(mounted.root, "Close workspace").click();
-  findButton(mounted.root, "Close without saving").click();
+  findButton(mounted.root, "Discard changes").click();
   await flushPromises();
   assert.equal(closes, 0);
   assert.match(mounted.root.textContent, /Browser cleanup is still pending/);
@@ -1013,95 +1346,181 @@ test("closing the Pack editor rejects a replaced workspace owner", async () => {
   });
   await flushPromises();
   findButton(mounted.root, "Close workspace").click();
-  findButton(mounted.root, "Close without saving").click();
+  findButton(mounted.root, "Discard changes").click();
   await flushPromises();
   assert.equal(closes, 0);
   assert.match(mounted.root.textContent, /The Pack workspace owner changed/);
   mounted.dispose();
 });
 
-test("the mounted planning request sends the exact cancel binding", async () => {
+test("the mounted creation task stops with the current workspace binding", async () => {
   const initial = makeSnapshot("workspace-planning", 8, "planning");
-  const mounted = createMounted({
-    getPackWorkspace: async () => initial,
-    sendPackCreatorCommand: async () => ({
-      ...initial,
-      revision: 9,
-      request: { ...initial.request!, status: "cancelled" },
-    }),
+  const task = makeTask(initial, {
+    status: "running",
+    stage: "generating",
+    pauseReason: null,
+    message: "Creating the candidate.",
   });
-  await flushPromises();
-  findButton(mounted.root, "Cancel request").click();
-  await flushPromises();
-
-  assert.deepEqual(JSON.parse(JSON.stringify(mounted.commands[0])), {
-    schemaVersion: 1,
-    kind: "cancel",
-    binding: {
-      workspaceId: "workspace-planning",
-      expectedWorkspaceRevision: 8,
-      requestId: "request-ui",
-      candidateId: null,
-      expectedCandidateRevision: null,
-      candidateHash: null,
-      browserEpoch: null,
+  let stoppedBinding: unknown;
+  let stoppedTaskId = "";
+  const mounted = createMounted({
+    getPackWorkspace: async () => ({ ...initial, creationTask: task }),
+    stopPackCreationTask: async (binding, taskId) => {
+      stoppedBinding = binding;
+      stoppedTaskId = taskId;
+      return { ...task, status: "stopped", stage: "review", message: "Pack creation stopped." };
     },
   });
+  await flushPromises();
+  findButton(mounted.root, "Stop task").click();
+  await flushPromises();
+
+  assert.deepEqual(JSON.parse(JSON.stringify(stoppedBinding)), {
+    workspaceId: "workspace-planning",
+    expectedWorkspaceRevision: 8,
+    requestId: "request-ui",
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  });
+  assert.equal(stoppedTaskId, task.taskId);
+  assert.match(mounted.root.textContent, /Pack creation stopped\./);
   mounted.dispose();
 });
 
-test("a load event before its result keeps the newer revision and initializes saved status", async () => {
+test("saved drafts open by name and keep a newer workspace event", async () => {
   const loadResult = deferred<PackWorkspaceSnapshotV1 | null>();
   const loaded = withCandidate(makeSnapshot("workspace-loaded", 4, null));
   const newer = { ...loaded, revision: 5 };
   const mounted = createMounted({
     loadPackWorkspace: () => loadResult.promise,
+    listPackWorkspaces: async () => [{
+      kind: "draft",
+      workspaceId: loaded.workspaceId,
+      revision: 4,
+      name: loaded.brief.product.name,
+      brief: loaded.brief,
+      candidate: {
+        candidateId: loaded.candidate!.candidateId,
+        revision: loaded.candidate!.revision,
+        contentHash: loaded.candidate!.contentHash,
+        name: loaded.candidate!.output.identity.name,
+        version: loaded.candidate!.output.identity.version,
+      },
+    }],
   });
   await flushPromises();
 
-  const workspaceId = findById(mounted.root, "pack-workspace-id");
-  assert.ok(workspaceId);
-  workspaceId.value = loaded.workspaceId;
-  workspaceId.dispatch("input");
-  findButton(mounted.root, "Open workspace by ID").click();
+  findButton(mounted.root, "Open draft").click();
   mounted.emit(newer);
   loadResult.resolve(loaded);
   await flushPromises();
 
-  assert.match(mounted.root.textContent, /Revision 5/);
   assert.match(mounted.root.textContent, /Candidate draft saved\./);
+  assert.doesNotMatch(mounted.root.textContent, /workspace-loaded/);
   findButton(mounted.root, "Close workspace").click();
-  assert.match(mounted.root.textContent, /The saved candidate will remain available by its workspace ID\./);
+  assert.match(mounted.root.textContent, /This revision is saved/);
   assert.doesNotMatch(mounted.root.textContent, /Your editor changes are not applied/);
   mounted.dispose();
 });
 
 test("a create event before its result allows the authoritative same-workspace result", async () => {
   const createResult = deferred<PackWorkspaceSnapshotV1>();
-  let requestedBrief: PackBriefV1 | null = null;
+  let requestedIntake: PackWorkspaceIntakeV1 | null = null;
   const mounted = createMounted({
-    createPackWorkspace: (brief) => {
-      requestedBrief = brief;
+    createPackWorkspace: (intake) => {
+      requestedIntake = intake;
       return createResult.promise;
     },
   });
   await flushPromises();
   fillCreateForm(mounted.root);
-  findButton(mounted.root, "Create workspace").click();
+  findButton(mounted.root, "Create Pack").click();
 
   mounted.emit(makeSnapshot("workspace-create-race", 0, null));
-  assert.ok(requestedBrief);
+  const actualIntake = requestedIntake as PackWorkspaceIntakeV1 | null;
+  assert.ok(actualIntake);
+  assert.deepEqual(JSON.parse(JSON.stringify(actualIntake)), {
+    schemaVersion: 1,
+    productName: "Product New",
+    surfaces: ["Website home", "Reusable button collection"],
+    references: [],
+    advanced: { width: 1280, height: 800, theme: "light" },
+  });
+  const createdBrief: PackBriefV1 = {
+    ...makeSnapshot("workspace-create-race", 1, null).brief,
+    product: { productId: "product-new", name: actualIntake.productName },
+    surfaces: actualIntake.surfaces.map((description, index) => ({
+      surfaceId: `surface-${index + 1}`,
+      description,
+    })),
+  };
   createResult.resolve({
     ...makeSnapshot("workspace-create-race", 1, null),
-    brief: requestedBrief,
+    brief: createdBrief,
   });
   await flushPromises();
 
-  assert.match(mounted.root.textContent, /Workspace workspace-create-race/);
-  assert.match(mounted.root.textContent, /Revision 1/);
-  assert.match(findById(mounted.root, "pack-brief-editor")?.value ?? "", /product-new/);
+  assert.match(mounted.root.textContent, /Product New/);
+  assert.doesNotMatch(mounted.root.textContent, /workspace-create-race|product-new|surface-1/);
   findButton(mounted.root, "Close workspace").click();
   assert.doesNotMatch(mounted.root.textContent, /Your editor changes are not applied/);
+  mounted.dispose();
+});
+
+test("the creation task starts and stops from the Pack workspace", async () => {
+  const initial = makeSnapshot("workspace-hidden-id", 2, null);
+  let startedModel = "";
+  let task = makeTask(initial);
+  const mounted = createMounted({
+    getPackWorkspace: async () => initial,
+    getCopilotState: () => ({
+      state: "ready",
+      ready: true,
+      message: "Copilot is ready.",
+      models: [{
+        id: "model-live",
+        name: "Current model",
+        vendorGroup: "Other",
+        supportsReasoningEffort: false,
+        supportedReasoningEfforts: [],
+      }],
+      selectedModelId: "model-live",
+    }),
+    startPackCreationTask: async (binding, modelId) => {
+      startedModel = modelId;
+      task = makeTask({
+        ...initial,
+        workspaceId: binding.workspaceId,
+        revision: binding.expectedWorkspaceRevision,
+      });
+      return { task, disclosure: null };
+    },
+    stopPackCreationTask: async () => {
+      task = {
+        ...task,
+        sequence: task.sequence + 1,
+        status: "stopped",
+        stage: "review",
+        pauseReason: null,
+        message: "Pack creation stopped.",
+      };
+      return task;
+    },
+  });
+  await flushPromises();
+
+  findButton(mounted.root, "Start Pack creation").click();
+  await flushPromises();
+  assert.equal(startedModel, "model-live");
+  assert.match(mounted.root.textContent, /Select reviewed evidence before Send\./);
+  assert.ok(findButton(mounted.root, "Stop task"));
+  assert.doesNotMatch(mounted.root.textContent, /workspace-hidden-id/);
+
+  findButton(mounted.root, "Stop task").click();
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Pack creation stopped\./);
   mounted.dispose();
 });
 
@@ -1112,14 +1531,22 @@ test("a late create result cannot replace a different workspace event", async ()
   });
   await flushPromises();
   fillCreateForm(mounted.root);
-  findButton(mounted.root, "Create workspace").click();
-  const newer = makeSnapshot("workspace-newer", 7, null);
+  findButton(mounted.root, "Create Pack").click();
+  const newerBase = makeSnapshot("workspace-newer", 7, null);
+  const newer = {
+    ...newerBase,
+    brief: {
+      ...newerBase.brief,
+      product: { productId: "product-newer", name: "Newer Product" },
+    },
+  };
   mounted.emit(newer);
   createResult.resolve(makeSnapshot("workspace-created-late", 0, null));
   await flushPromises();
 
-  assert.match(mounted.root.textContent, /Workspace workspace-newer/);
-  assert.doesNotMatch(mounted.root.textContent, /Workspace workspace-created-late/);
+  assert.match(mounted.root.textContent, /Newer Product/);
+  assert.doesNotMatch(mounted.root.textContent, /Product New/);
+  assert.doesNotMatch(mounted.root.textContent, /workspace-newer|workspace-created-late/);
   assert.match(mounted.root.textContent, /The current workspace was kept/);
   mounted.dispose();
 });
@@ -1181,26 +1608,39 @@ test("an accepted Pack saves its exact identity to a cue before opening the matc
       target.cues[0]!.componentRef = componentRef;
     },
     sendPackCreatorCommand: async (command) => {
-      assert.equal(command.kind, "open-preview");
+      assert.ok(command.kind === "open-preview" || command.kind === "close-preview");
       const revision = command.binding.expectedWorkspaceRevision + 1;
       return {
         ...initial,
         revision,
-        preview: {
-          schemaVersion: 1,
-          status: "initializing",
-          binding: {
-            workspaceId: initial.workspaceId,
-            workspaceRevision: revision,
-            requestId: "request-ui",
-            candidateId: initial.candidate!.candidateId,
-            candidateRevision: initial.candidate!.revision,
-            candidateHash: initial.candidate!.contentHash,
-            buildHash: "c".repeat(64),
-            epoch: 1,
+        preview: command.kind === "close-preview"
+          ? {
+            schemaVersion: 1,
+            status: "closed",
+            binding: null,
+            findings: [{
+              code: "preview-crash",
+              severity: "info",
+              message: "Preview closed.",
+              componentId: null,
+              path: null,
+            }],
+          }
+          : {
+            schemaVersion: 1,
+            status: "initializing",
+            binding: {
+              workspaceId: initial.workspaceId,
+              workspaceRevision: revision,
+              requestId: "request-ui",
+              candidateId: initial.candidate!.candidateId,
+              candidateRevision: initial.candidate!.revision,
+              candidateHash: initial.candidate!.contentHash,
+              buildHash: "c".repeat(64),
+              epoch: 1,
+            },
+            findings: [],
           },
-          findings: [],
-        },
       };
     },
   });
@@ -1231,6 +1671,9 @@ test("an accepted Pack saves its exact identity to a cue before opening the matc
   assert.equal(previewCommand?.kind, "open-preview");
   assert.match(mounted.root.textContent, /saved Demo component is open in the Pack preview/);
   assert.match(mounted.root.textContent, /This is not full Demo playback/);
+  findButton(mounted.root, "Close preview").click();
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Pack component preview closed\./);
   mounted.dispose();
 });
 
@@ -1263,10 +1706,10 @@ test("reopens an accepted Pack by exact version and saves its component referenc
   });
   await flushPromises();
 
-  assert.match(mounted.root.textContent, /sample-pack@0\.1\.0/);
+  assert.match(mounted.root.textContent, /Version 0\.1\.0/u);
   findButton(mounted.root, "Open accepted Pack").click();
   await flushPromises();
-  assert.match(mounted.root.textContent, /Sample Pack · sample-pack@0\.1\.0/);
+  assert.match(mounted.root.textContent, /Sample Pack · Version 0\.1\.0/u);
 
   findButton(mounted.root, "Add to selected Demo cue").click();
   await flushPromises();

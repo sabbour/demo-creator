@@ -335,9 +335,10 @@ test("window close waits for the latest model save and stays open when that save
     const decisions: boolean[] = [];
     const notices: unknown[][] = [];
     const context: TestContext = {
-      Error, closeRequestActive: false, chatBusy: false, welcomeRequestActive: false,
+      Error, packScreen: false, actionFormDraft: null, closeRequestActive: false, chatBusy: false, welcomeRequestActive: false,
       welcomeStopping: false, generating: false, imageMarkupOpen: false, activeSave: null,
       metadataSaveQueue: Promise.resolve(), isDirty: () => false, autosaveQueue: Promise.resolve(),
+      isHomeDestination: () => false,
       project: {}, metadataNeedsRetry: false, chatModelSavePromise: undefined,
       chatModelSaveGeneration: 0, selectedModelId: "model", selectedReasoningEffort: "high",
       savedChatModelPreference: null, setNotice: (...args: unknown[]) => notices.push(args),
@@ -365,9 +366,10 @@ test("window close also waits for a newer choice made during an earlier save", a
   const releases: Array<() => void> = [];
   const decisions: boolean[] = [];
   const context: TestContext = {
-    Error, closeRequestActive: false, chatBusy: false, welcomeRequestActive: false,
+    Error, packScreen: false, actionFormDraft: null, closeRequestActive: false, chatBusy: false, welcomeRequestActive: false,
     welcomeStopping: false, generating: false, imageMarkupOpen: false, activeSave: null,
     metadataSaveQueue: Promise.resolve(), isDirty: () => false, autosaveQueue: Promise.resolve(),
+    isHomeDestination: () => false,
     project: {}, metadataNeedsRetry: false, chatModelSavePromise: undefined,
     chatModelSaveGeneration: 0, selectedModelId: "model", selectedReasoningEffort: "",
     savedChatModelPreference: null, setNotice: () => {},
@@ -402,9 +404,10 @@ test("window close keeps the latest model save result while metadata is pending"
     const decisions: boolean[] = [];
     let saveIndex = 0;
     const context: TestContext = {
-      Error, closeRequestActive: false, chatBusy: false, welcomeRequestActive: false,
+      Error, packScreen: false, actionFormDraft: null, closeRequestActive: false, chatBusy: false, welcomeRequestActive: false,
       welcomeStopping: false, generating: false, imageMarkupOpen: false, activeSave: null,
       metadataSaveQueue, isDirty: () => false, autosaveQueue: Promise.resolve(),
+      isHomeDestination: () => false,
       project: {}, metadataNeedsRetry: false, chatModelSavePromise: undefined,
       chatModelSaveGeneration: 0, selectedModelId: "model", selectedReasoningEffort: "",
       savedChatModelPreference: null, setNotice: () => {},

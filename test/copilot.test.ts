@@ -14,6 +14,7 @@ import type {
 } from "@github/copilot-sdk";
 import {
   CopilotService,
+  packChatInstructions,
   type DraftClient,
   type DraftClientFactory,
   type DraftSession,
@@ -41,6 +42,7 @@ import { makeTestDirectory, sampleProject } from "./helpers.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import { copilotErrorMessage, copilotRequestFailedMessage, unsupportedModelMessage } from "../src/shared/copilot-errors.js";
 import { welcomeProjectSetupResponseSchema } from "../src/shared/welcome-chat.js";
+import { packChatResponseSchemaV1 } from "../src/shared/pack-chat.js";
 import { canonicalJson, sha256 } from "../src/main/reference-page.js";
 import { CopilotDiagnostics, reportDiagnosticLoggingFailure } from "../src/main/copilot-diagnostics.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
@@ -311,6 +313,9 @@ class FakeClient implements DraftClient {
         }
         if (schema === welcomeProjectSetupResponseSchema) {
           return this.chatResponse ?? { message: "Tell me more about the project.", a2uiMessages: [] };
+        }
+        if (schema === packChatResponseSchemaV1) {
+          return this.chatResponse ?? { message: "Pack Chat response.", changeSet: null };
         }
         if (schema === generatedChatBatchResponseSchema) {
           return this.chatResponse ?? { message: "No changes.", editions: [] };
@@ -2555,6 +2560,31 @@ test("stopping a Pack request aborts and disconnects its SDK owner even when abo
     assert.deepEqual(await next, story);
   } finally {
     oldSend.resolve();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat dispatches with its own strict response schema and instructions", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const copilot = new CopilotService(directory.path, () => fake);
+  const request = JSON.stringify({ message: "Review this Pack." });
+  const response = { message: "The Pack has a clear opening.", changeSet: null };
+  fake.chatResponse = response;
+  try {
+    await copilot.check();
+    assert.deepEqual(await copilot.generatePackChatResponse(
+      request,
+      "model-live",
+      [],
+      new AbortController().signal,
+    ), response);
+    assert.equal(fake.sendCount, 1);
+    assert.equal(fake.prompt, request);
+    assert.equal(fake.schema, packChatResponseSchemaV1);
+    assert.equal(fake.sessionConfig?.systemMessage?.content, packChatInstructions);
+  } finally {
     await copilot.stop();
     await directory.cleanup();
   }

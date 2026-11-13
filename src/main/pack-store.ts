@@ -3,6 +3,11 @@ import { lstat, mkdir, readFile, readdir, rename, unlink, writeFile } from "node
 import path from "node:path";
 import { z } from "zod";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
+import {
+  createPackChatState,
+  packChatStateSchemaV1,
+  type PackChatStateV1,
+} from "../shared/pack-chat.js";
 import type { PackWorkspaceListItemV1 } from "../shared/pack-creator-api.js";
 import {
   packHashSchema,
@@ -11,7 +16,9 @@ import {
   packPathSchema,
   packRevisionSchema,
   packRuntimeProfileV1,
+  packEvidenceReceiptSchemaV1,
   type PackFileV1,
+  type PackEvidenceReceiptV1,
   type PackManifestV1,
 } from "../shared/packs.js";
 import {
@@ -35,6 +42,14 @@ export interface PackDraftPackageV1 {
 export interface PackStoredWorkspaceV1 {
   snapshot: PackWorkspaceSnapshotV1;
   draftPackage: PackDraftPackageV1 | null;
+  evidence?: PackStoredEvidenceV1[];
+}
+
+export interface PackStoredEvidenceV1 {
+  receipt: PackEvidenceReceiptV1;
+  mimeType: string;
+  bytes: Uint8Array;
+  licenseBytes?: Uint8Array;
 }
 
 export interface PackStoreExpectedV1 {
@@ -73,9 +88,17 @@ const nodeFileSystem: PackStoreFileSystem = {
   unlink: (file) => unlink(file),
 };
 
+const storedEvidenceSchema = z.strictObject({
+  receipt: packEvidenceReceiptSchemaV1,
+  mimeType: z.string().min(1).max(128),
+  bytesBase64: z.string().max(44_739_244),
+  licenseBase64: z.string().max(1_398_104).nullable(),
+});
+type StoredEvidenceEnvelope = z.infer<typeof storedEvidenceSchema>;
 const storedSnapshotSchema = z.strictObject({
   schemaVersion: z.literal(1),
   snapshot: z.unknown(),
+  evidence: z.array(storedEvidenceSchema).max(128).optional(),
 });
 const storedDraftSchema = z.strictObject({
   schemaVersion: z.literal(1),
@@ -136,7 +159,10 @@ export class PackStore {
     const stored = storedSnapshotSchema.parse(raw);
     const snapshot = validatePackWorkspaceSnapshot(stored.snapshot, this.sha256);
     if (snapshot.workspaceId !== workspaceId) throw new Error("The saved Pack workspace identity changed.");
-    if (!snapshot.candidate) return { snapshot, draftPackage: null };
+    if (!snapshot.candidate) {
+      const evidence = this.parseStoredEvidence(stored.evidence ?? [], snapshot.selectedEvidence);
+      return { snapshot, draftPackage: null, evidence };
+    }
     const draftPath = path.join(directory, this.draftFileName(
       snapshot.revision,
       snapshot.candidate.candidateId,
@@ -153,7 +179,55 @@ export class PackStore {
     ));
     if (!draftBytes) throw new Error("The saved Pack candidate is missing.");
     const draft = this.parseDraft(draftBytes, snapshot);
-    return { snapshot, draftPackage: draft };
+    const packagedEvidenceIds = new Set(draft.manifest.references.map((receipt) => receipt.evidenceId));
+    const supplementalEvidence = this.parseStoredEvidence(
+      stored.evidence ?? [],
+      snapshot.selectedEvidence.filter((receipt) => !packagedEvidenceIds.has(receipt.evidenceId)),
+    );
+    return { snapshot, draftPackage: draft, evidence: supplementalEvidence };
+  }
+
+  async loadChat(workspaceId: string): Promise<PackChatStateV1> {
+    packIdSchema.parse(workspaceId);
+    const workspace = await this.loadWorkspace(workspaceId);
+    if (!workspace) throw new Error("Save the Pack workspace before opening Pack Chat.");
+    const bytes = await this.readRegularFile(path.join(this.workspaceDirectory(workspaceId), "chat.json"));
+    if (!bytes) return createPackChatState(workspaceId);
+    if (bytes.length > 8 * 1024 * 1024) throw new Error("The saved Pack Chat history is too large.");
+    let raw: unknown;
+    try { raw = JSON.parse(bytes.toString("utf8")); }
+    catch { throw new Error("The saved Pack Chat history is not valid JSON."); }
+    const state = packChatStateSchemaV1.parse(raw);
+    if (state.workspaceId !== workspaceId) throw new Error("The saved Pack Chat history belongs to another workspace.");
+    return state;
+  }
+
+  async saveChat(stateValue: PackChatStateV1, expectedRevision: number): Promise<PackChatStateV1> {
+    const state = packChatStateSchemaV1.parse(stateValue);
+    packRevisionSchema.parse(expectedRevision);
+    if (this.savingWorkspaces.has(state.workspaceId)) {
+      throw new Error("Another Pack save is in progress. Try again after it completes.");
+    }
+    this.savingWorkspaces.add(state.workspaceId);
+    try {
+      const workspace = await this.loadWorkspace(state.workspaceId);
+      if (!workspace) throw new Error("Save the Pack workspace before saving Pack Chat.");
+      const file = path.join(this.workspaceDirectory(state.workspaceId), "chat.json");
+      const bytes = await this.readRegularFile(file);
+      const current = bytes
+        ? packChatStateSchemaV1.parse(JSON.parse(bytes.toString("utf8")))
+        : createPackChatState(state.workspaceId);
+      if (current.workspaceId !== state.workspaceId || current.revision !== expectedRevision) {
+        throw new Error("Pack Chat changed. Reload before saving.");
+      }
+      if (state.revision !== expectedRevision + 1) {
+        throw new Error("Pack Chat revision is invalid.");
+      }
+      await this.atomicWrite(file, Buffer.from(JSON.stringify(state), "utf8"), true);
+      return state;
+    } finally {
+      this.savingWorkspaces.delete(state.workspaceId);
+    }
   }
 
   async saveReference(workspaceId: string, referenceId: string, address: string): Promise<void> {
@@ -214,48 +288,76 @@ export class PackStore {
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
       const directory = path.join(this.workspaceRoot, entry.name);
       if (!await this.isRegularDirectory(directory)) continue;
-      const bytes = await this.readRegularFile(path.join(directory, "workspace.json"));
-      if (!bytes) continue;
-      let raw: unknown;
-      try { raw = JSON.parse(bytes.toString("utf8")); }
-      catch { throw new Error("A saved Pack workspace is not valid JSON."); }
-      const stored = storedSnapshotSchema.parse(raw);
-      const snapshot = validatePackWorkspaceSnapshot(stored.snapshot, this.sha256);
-      if (entry.name !== path.basename(this.workspaceDirectory(snapshot.workspaceId))) {
-        throw new Error("A saved Pack workspace identity does not match its storage key.");
+      let raw: unknown = null;
+      try {
+        const bytes = await this.readRegularFile(path.join(directory, "workspace.json"));
+        if (!bytes) continue;
+        raw = JSON.parse(bytes.toString("utf8"));
+        const stored = storedSnapshotSchema.parse(raw);
+        const snapshot = validatePackWorkspaceSnapshot(stored.snapshot, this.sha256);
+        if (entry.name !== path.basename(this.workspaceDirectory(snapshot.workspaceId))) {
+          throw new Error("The saved workspace name does not match its record.");
+        }
+        if (!await this.loadWorkspace(snapshot.workspaceId)) {
+          throw new Error("The saved workspace could not be loaded.");
+        }
+        const candidate = snapshot.candidate;
+        workspaces.push({
+          kind: "draft",
+          workspaceId: snapshot.workspaceId,
+          revision: snapshot.revision,
+          name: snapshot.brief.product.name,
+          brief: snapshot.brief,
+          candidate: candidate ? {
+            candidateId: candidate.candidateId,
+            revision: candidate.revision,
+            contentHash: candidate.contentHash,
+            name: candidate.output.identity.name,
+            version: candidate.output.identity.version,
+          } : null,
+        });
+      } catch (error) {
+        const candidate = raw && typeof raw === "object" && "snapshot" in raw
+          ? raw.snapshot
+          : null;
+        const snapshot = candidate && typeof candidate === "object" && "brief" in candidate
+          ? candidate.brief
+          : null;
+        const product = snapshot && typeof snapshot === "object" && "product" in snapshot
+          ? snapshot.product
+          : null;
+        const name = product && typeof product === "object" && "name" in product &&
+          typeof product.name === "string" && product.name.trim()
+          ? product.name.slice(0, 4096)
+          : null;
+        const diagnostic = error instanceof Error ? error.message : "The saved workspace is invalid.";
+        workspaces.push({
+          kind: "invalid",
+          workspaceId: entry.name,
+          name,
+          diagnostic: (diagnostic.trim() || "The saved workspace is invalid.").slice(0, 4096),
+        });
       }
-      const candidate = snapshot.candidate;
-      workspaces.push({
-        workspaceId: snapshot.workspaceId,
-        revision: snapshot.revision,
-        brief: snapshot.brief,
-        candidate: candidate ? {
-          candidateId: candidate.candidateId,
-          revision: candidate.revision,
-          contentHash: candidate.contentHash,
-          name: candidate.output.identity.name,
-          version: candidate.output.identity.version,
-        } : null,
-      });
     }
-    return workspaces.sort((left, right) => left.workspaceId.localeCompare(right.workspaceId));
+    return workspaces.sort((left, right) =>
+      (left.name ?? left.workspaceId).localeCompare(right.name ?? right.workspaceId));
   }
 
   async saveBrief(
     snapshotValue: PackWorkspaceSnapshotV1,
     expected: PackStoreExpectedV1,
     assertOwnerCurrent?: () => void,
+    evidenceValue: readonly PackStoredEvidenceV1[] = [],
   ): Promise<void> {
     const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
-    if (snapshot.candidate || snapshot.selectedEvidence.length > 0) {
-      throw new Error("Brief-only persistence cannot save a candidate or selected evidence.");
-    }
+    if (snapshot.candidate) throw new Error("A candidate workspace requires candidate persistence.");
+    const evidence = this.serializeEvidence(evidenceValue, snapshot.selectedEvidence);
     if (this.savingWorkspaces.has(snapshot.workspaceId)) {
       throw new Error("Another Pack save is in progress. Try again after it completes.");
     }
     this.savingWorkspaces.add(snapshot.workspaceId);
     try {
-      await this.commitBrief(snapshot, expected, assertOwnerCurrent);
+      await this.commitBrief(snapshot, expected, evidence, assertOwnerCurrent);
     } finally {
       this.savingWorkspaces.delete(snapshot.workspaceId);
     }
@@ -266,16 +368,20 @@ export class PackStore {
     draftPackage: PackDraftPackageV1,
     expected: PackStoreExpectedV1,
     assertOwnerCurrent?: () => void,
+    evidenceValue: readonly PackStoredEvidenceV1[] = [],
   ): Promise<void> {
     const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
     if (!snapshot.candidate) throw new Error("A current Pack candidate is required.");
     this.validateDraft(snapshot, draftPackage);
+    const packagedEvidenceIds = new Set(draftPackage.manifest.references.map((receipt) => receipt.evidenceId));
+    const supplementalEvidence = snapshot.selectedEvidence.filter((receipt) => !packagedEvidenceIds.has(receipt.evidenceId));
+    const evidence = this.serializeEvidence(evidenceValue, supplementalEvidence);
     if (this.savingWorkspaces.has(snapshot.workspaceId)) {
       throw new Error("Another Pack save is in progress. Try again after it completes.");
     }
     this.savingWorkspaces.add(snapshot.workspaceId);
     try {
-      await this.commitDraft(snapshot, draftPackage, expected, assertOwnerCurrent);
+      await this.commitDraft(snapshot, draftPackage, expected, evidence, assertOwnerCurrent);
     } finally {
       this.savingWorkspaces.delete(snapshot.workspaceId);
     }
@@ -285,6 +391,7 @@ export class PackStore {
     snapshot: PackWorkspaceSnapshotV1,
     draftPackage: PackDraftPackageV1,
     expected: PackStoreExpectedV1,
+    evidence: StoredEvidenceEnvelope[],
     assertOwnerCurrent?: () => void,
   ): Promise<void> {
     assertOwnerCurrent?.();
@@ -323,7 +430,12 @@ export class PackStore {
       assertOwnerCurrent?.();
       await this.atomicWrite(draftPath, storedDraft, false, assertOwnerCurrent);
     }
-    const envelope = Buffer.from(JSON.stringify({ schemaVersion: 1, snapshot }), "utf8");
+    const persistedSnapshot = { ...snapshot, creationTask: null };
+    const envelope = Buffer.from(JSON.stringify({
+      schemaVersion: 1,
+      snapshot: persistedSnapshot,
+      ...(evidence.length ? { evidence } : {}),
+    }), "utf8");
     assertOwnerCurrent?.();
     await this.atomicWrite(path.join(directory, "workspace.json"), envelope, true, assertOwnerCurrent);
   }
@@ -331,6 +443,7 @@ export class PackStore {
   private async commitBrief(
     snapshot: PackWorkspaceSnapshotV1,
     expected: PackStoreExpectedV1,
+    evidence: StoredEvidenceEnvelope[],
     assertOwnerCurrent?: () => void,
   ): Promise<void> {
     assertOwnerCurrent?.();
@@ -358,10 +471,99 @@ export class PackStore {
     assertOwnerCurrent?.();
     await this.atomicWrite(
       workspacePath,
-      Buffer.from(JSON.stringify({ schemaVersion: 1, snapshot }), "utf8"),
+      Buffer.from(JSON.stringify({
+        schemaVersion: 1,
+        snapshot: { ...snapshot, creationTask: null },
+        ...(evidence.length ? { evidence } : {}),
+      }), "utf8"),
       true,
       assertOwnerCurrent,
     );
+  }
+
+  private serializeEvidence(
+    evidence: readonly PackStoredEvidenceV1[],
+    selected: readonly PackEvidenceReceiptV1[],
+  ): StoredEvidenceEnvelope[] {
+    if (evidence.length !== selected.length) {
+      throw new Error("The saved Pack evidence bytes do not match the selected receipts.");
+    }
+    let totalBytes = 0;
+    return selected.map((receipt, index) => {
+      const item = evidence[index];
+      if (!item || JSON.stringify(item.receipt) !== JSON.stringify(receipt) ||
+          !(item.bytes instanceof Uint8Array) || item.bytes.byteLength !== receipt.byteCount ||
+          this.sha256(item.bytes) !== receipt.sha256) {
+        throw new Error("The saved Pack evidence bytes do not match their receipt.");
+      }
+      const licenseBytes = item.licenseBytes;
+      if (receipt.rights.status === "reviewed" &&
+          (!(licenseBytes instanceof Uint8Array) || licenseBytes.byteLength === 0 ||
+           licenseBytes.byteLength > packLimitsV1.textBytes)) {
+        throw new Error("Reviewed Pack evidence needs its bounded license text.");
+      }
+      if (licenseBytes) {
+        try {
+          new TextDecoder("utf-8", { fatal: true }).decode(licenseBytes);
+        } catch {
+          throw new Error("The Pack evidence license is not valid UTF-8.");
+        }
+      }
+      totalBytes += item.bytes.byteLength + (licenseBytes?.byteLength ?? 0);
+      if (totalBytes > packLimitsV1.outputBytes) {
+        throw new Error("Selected Pack evidence exceeds the workspace storage limit.");
+      }
+      return storedEvidenceSchema.parse({
+        receipt,
+        mimeType: item.mimeType,
+        bytesBase64: Buffer.from(item.bytes).toString("base64"),
+        licenseBase64: licenseBytes ? Buffer.from(licenseBytes).toString("base64") : null,
+      });
+    });
+  }
+
+  private parseStoredEvidence(
+    values: readonly StoredEvidenceEnvelope[],
+    selected: readonly PackEvidenceReceiptV1[],
+  ): PackStoredEvidenceV1[] {
+    if (values.length !== selected.length) {
+      throw new Error("The saved Pack evidence inventory is incomplete.");
+    }
+    let totalBytes = 0;
+    return values.map((value, index) => {
+      const receipt = selected[index];
+      if (!receipt || JSON.stringify(value.receipt) !== JSON.stringify(receipt)) {
+        throw new Error("The saved Pack evidence inventory changed.");
+      }
+      const bytes = Buffer.from(value.bytesBase64, "base64");
+      const licenseBytes = value.licenseBase64 === null
+        ? undefined
+        : Buffer.from(value.licenseBase64, "base64");
+      if (bytes.toString("base64") !== value.bytesBase64 ||
+          bytes.byteLength !== receipt.byteCount || this.sha256(bytes) !== receipt.sha256 ||
+          (receipt.rights.status === "reviewed" &&
+            (!licenseBytes?.byteLength || licenseBytes.byteLength > packLimitsV1.textBytes)) ||
+          (licenseBytes && licenseBytes.toString("base64") !== value.licenseBase64)) {
+        throw new Error("The saved Pack evidence bytes do not match their receipt.");
+      }
+      totalBytes += bytes.byteLength + (licenseBytes?.byteLength ?? 0);
+      if (totalBytes > packLimitsV1.outputBytes) {
+        throw new Error("Selected Pack evidence exceeds the workspace storage limit.");
+      }
+      if (licenseBytes) {
+        try {
+          new TextDecoder("utf-8", { fatal: true }).decode(licenseBytes);
+        } catch {
+          throw new Error("The saved Pack evidence license is not valid UTF-8.");
+        }
+      }
+      return {
+        receipt,
+        mimeType: value.mimeType,
+        bytes: new Uint8Array(bytes),
+        ...(licenseBytes ? { licenseBytes: new Uint8Array(licenseBytes) } : {}),
+      };
+    });
   }
 
   private validateDraft(snapshot: PackWorkspaceSnapshotV1, draftPackage: PackDraftPackageV1): void {
@@ -572,6 +774,7 @@ export class PackStore {
     try {
       const info = await this.fileSystem.lstat(file);
       if (info.isSymbolicLink() || !info.isFile()) throw new Error("A Pack workspace file is not a regular file.");
+      if (info.size > 64 * 1024 * 1024) throw new Error("A Pack workspace file exceeds its storage limit.");
       return await this.fileSystem.readFile(file);
     } catch (error) {
       if (isMissing(error)) return null;

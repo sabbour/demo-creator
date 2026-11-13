@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   packBriefSchemaV1,
+  packCreationTaskSchemaV1,
+  packSaveAcknowledgementSchemaV1,
+  type PackCreationTaskV1,
   type PackBriefV1,
+  type PackSaveAcknowledgementV1,
   type PackSendReviewV1,
   type PackWorkspaceBindingV1,
   type PackWorkspaceSnapshotV1,
@@ -77,6 +81,12 @@ export interface PackCreatorModel {
     attachments: ResourceBlob[],
     signal: AbortSignal,
   ): Promise<unknown>;
+  generatePackChatResponse?(
+    prompt: string,
+    modelId: string,
+    attachments: ResourceBlob[],
+    signal: AbortSignal,
+  ): Promise<unknown>;
 }
 
 export interface PackCreatorStartV1 {
@@ -106,6 +116,7 @@ interface ActiveRequest {
   workspaceRevision: number;
   controller: AbortController;
   review: PackSendReviewV1;
+  completion?: Promise<void>;
 }
 
 interface ActiveBuild {
@@ -449,8 +460,45 @@ export class PackCreatorService {
       preview: packPreviewStateSchemaV1.parse({ schemaVersion: 1, status: "not-run" }),
       browser: null,
     });
-    void this.generate(requestId, active);
+    active.completion = this.generate(requestId, active);
+    void active.completion;
     return requestId;
+  }
+
+  async waitForRequest(requestId: string): Promise<PackWorkspaceSnapshotV1> {
+    const active = this.activeRequest;
+    if (active?.requestId === requestId && active.completion) await active.completion;
+    if (this.snapshot.request?.requestId !== requestId) {
+      throw new PackCreatorError("stale-identity", "The Pack request changed before completion.");
+    }
+    return this.currentSnapshot();
+  }
+
+  updateCreationTask(taskValue: PackCreationTaskV1): PackWorkspaceSnapshotV1 {
+    const task = packCreationTaskSchemaV1.parse(taskValue);
+    if (task.binding.workspaceId !== this.snapshot.workspaceId) {
+      throw new PackCreatorError("stale-identity", "The Pack task belongs to another workspace.");
+    }
+    const previous = this.snapshot.creationTask ?? null;
+    if (previous?.taskId === task.taskId) {
+      if (task.sequence !== previous.sequence + 1) {
+        throw new PackCreatorError("stale-identity", "The Pack task sequence changed.");
+      }
+      const allowed: Record<PackCreationTaskV1["status"], PackCreationTaskV1["status"][]> = {
+        running: ["running", "paused", "completed", "stopped", "failed"],
+        paused: ["running", "stopped", "failed"],
+        completed: [],
+        stopped: [],
+        failed: [],
+      };
+      if (!allowed[previous.status].includes(task.status)) {
+        throw new PackCreatorError("stale-identity", "The Pack task state transition is invalid.");
+      }
+    } else if (previous && (previous.status === "running" || previous.status === "paused")) {
+      throw new PackCreatorError("stale-identity", "Stop the current Pack task before starting another.");
+    }
+    this.setSnapshot({ ...this.snapshot, creationTask: task });
+    return this.currentSnapshot();
   }
 
   cancel(requestId: string): boolean {
@@ -507,7 +555,10 @@ export class PackCreatorService {
     return this.currentSnapshot();
   }
 
-  async saveDraft(binding: PackWorkspaceBindingV1, assertOwnerCurrent?: () => void): Promise<void> {
+  async saveDraft(
+    binding: PackWorkspaceBindingV1,
+    assertOwnerCurrent?: () => void,
+  ): Promise<PackSaveAcknowledgementV1> {
     this.assertNoOperation("Wait for the current Pack operation before saving.");
     if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for the current Pack request before saving.");
     if (!same(binding, this.currentBinding())) throw new PackCreatorError("stale-identity", "The Pack candidate changed. Reload before saving.");
@@ -519,7 +570,25 @@ export class PackCreatorService {
     }
     const expected = this.persisted;
     assertOwnerCurrent?.();
-    await this.dependencies.store.saveDraft(savedSnapshot, savedPackage, expected, assertOwnerCurrent);
+    const packagedEvidenceIds = new Set(savedPackage.manifest.references.map((receipt) => receipt.evidenceId));
+    const evidence = await Promise.all(savedSnapshot.selectedEvidence
+      .filter((receipt) => !packagedEvidenceIds.has(receipt.evidenceId))
+      .map(async (receipt) => ({
+        receipt,
+        ...await this.dependencies.evidenceReader.read(receipt),
+      })));
+    try {
+      if (!same(binding, this.currentBinding())) {
+        throw new PackCreatorError("stale-identity", "The Pack candidate changed. Reload before saving.");
+      }
+      assertOwnerCurrent?.();
+      await this.dependencies.store.saveDraft(savedSnapshot, savedPackage, expected, assertOwnerCurrent, evidence);
+    } finally {
+      for (const item of evidence) {
+        item.bytes.fill(0);
+        item.licenseBytes?.fill(0);
+      }
+    }
     assertOwnerCurrent?.();
     this.persisted = {
       workspaceRevision: savedSnapshot.revision,
@@ -527,21 +596,47 @@ export class PackCreatorService {
       candidateRevision: savedCandidate.revision,
       candidateHash: savedCandidate.contentHash,
     };
+    return packSaveAcknowledgementSchemaV1.parse({
+      schemaVersion: 1,
+      workspaceId: savedSnapshot.workspaceId,
+      workspaceRevision: savedSnapshot.revision,
+      candidateId: savedCandidate.candidateId,
+      candidateRevision: savedCandidate.revision,
+      candidateHash: savedCandidate.contentHash,
+    });
   }
 
-  async saveBrief(binding: PackWorkspaceBindingV1, assertOwnerCurrent?: () => void): Promise<void> {
+  async saveBrief(
+    binding: PackWorkspaceBindingV1,
+    assertOwnerCurrent?: () => void,
+  ): Promise<PackSaveAcknowledgementV1> {
     this.assertNoOperation("Wait for the current Pack operation before saving the brief.");
     if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for Pack source generation before saving the brief.");
     if (!same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before saving the brief.");
     }
-    if (this.snapshot.candidate || this.snapshot.selectedEvidence.length > 0) {
-      throw new PackCreatorError("persistence-failure", "Brief-only save is available before evidence selection or candidate generation.");
+    if (this.snapshot.candidate) {
+      throw new PackCreatorError("persistence-failure", "A candidate workspace requires candidate persistence.");
     }
     const savedSnapshot = this.snapshot;
     const expected = this.persisted;
     assertOwnerCurrent?.();
-    await this.dependencies.store.saveBrief(savedSnapshot, expected, assertOwnerCurrent);
+    const evidence = await Promise.all(savedSnapshot.selectedEvidence.map(async (receipt) => ({
+      receipt,
+      ...await this.dependencies.evidenceReader.read(receipt),
+    })));
+    try {
+      if (!same(binding, this.currentBinding())) {
+        throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before saving the brief.");
+      }
+      assertOwnerCurrent?.();
+      await this.dependencies.store.saveBrief(savedSnapshot, expected, assertOwnerCurrent, evidence);
+    } finally {
+      for (const item of evidence) {
+        item.bytes.fill(0);
+        item.licenseBytes?.fill(0);
+      }
+    }
     assertOwnerCurrent?.();
     this.persisted = {
       workspaceRevision: savedSnapshot.revision,
@@ -549,6 +644,14 @@ export class PackCreatorService {
       candidateRevision: null,
       candidateHash: null,
     };
+    return packSaveAcknowledgementSchemaV1.parse({
+      schemaVersion: 1,
+      workspaceId: savedSnapshot.workspaceId,
+      workspaceRevision: savedSnapshot.revision,
+      candidateId: null,
+      candidateRevision: null,
+      candidateHash: null,
+    });
   }
 
   selectEvidence(
@@ -556,9 +659,7 @@ export class PackCreatorService {
     binding: PackWorkspaceBindingV1,
   ): PackWorkspaceSnapshotV1 {
     this.assertNoOperation("Wait for the current Pack operation before selecting evidence.");
-    if (this.activeRequest || this.snapshot.candidate) {
-      throw new PackCreatorError("stale-identity", "Evidence can only change before candidate generation.");
-    }
+    if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for candidate generation before changing evidence.");
     if (!same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Pack workspace changed. Reload before selecting evidence.");
     }
@@ -567,6 +668,15 @@ export class PackCreatorService {
     if (new Set(ids).size !== ids.length ||
         receipts.some((receipt) => !this.snapshot.brief.sourceIds.includes(receipt.sourceId))) {
       throw new PackCreatorError("required-evidence", "Selected Pack evidence must be unique and belong to the current brief.");
+    }
+    if (this.snapshot.candidate) {
+      const requiredIds = this.snapshot.candidate.output.selectedEvidenceIds;
+      if (requiredIds.some((id) => !ids.includes(id))) {
+        throw new PackCreatorError(
+          "required-evidence",
+          "Evidence used by the current candidate must stay selected until a replacement candidate is saved.",
+        );
+      }
     }
     this.setSnapshot({
       ...this.snapshot,
@@ -592,9 +702,6 @@ export class PackCreatorService {
     if (!same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Pack candidate changed. Reload before editing.");
     }
-    if (!this.snapshot.candidate) {
-      throw new PackCreatorError("required-evidence", "The saved Pack candidate evidence is not available for editing.");
-    }
     const availableEvidence = [...this.evidenceMaterials.keys()];
     const availableAssets = [...this.evidenceMaterials.values()]
       .filter((item) => item.receipt.assetId !== null && item.receipt.supplyPurposes.includes("pack-asset"))
@@ -610,8 +717,8 @@ export class PackCreatorService {
         !same(output.compatibility, this.snapshot.brief.requestedCompatibility)) {
       throw new PackCreatorError("schema-failure", "The candidate changed the selected product or compatibility.");
     }
-    const candidateId = this.snapshot.candidate.candidateId;
-    const candidateRevision = this.snapshot.candidate.revision + 1;
+    const candidateId = this.snapshot.candidate?.candidateId ?? makeId("candidate");
+    const candidateRevision = (this.snapshot.candidate?.revision ?? -1) + 1;
     const contentHash = computePackCandidateHash(output, this.sha256);
     const draftPackage = buildDraftPackage(
       output,

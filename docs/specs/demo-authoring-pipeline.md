@@ -3,6 +3,10 @@
 **Status:** Accepted for PIPE-RESOURCE-12 as of 2026-11-05; other proposed
 extensions in this specification remain Proposed.
 
+**Status of PIPE-M1-UI-9:** Proposed on 2026-11-12. The cue-first authoring
+revision makes actions visible inside each cue and exposes the existing
+plan-review step. All acceptance criteria for this revision are Planned.
+
 This specification is for contributors who design and build Demo Creator. It
 defines the logical M1 Demo data contract and the wider authoring pipeline.
 The wider pipeline outside accepted PIPE-RESOURCE-12 and future M2 Pack
@@ -2211,6 +2215,96 @@ cue moves or removal. Preserve existing deletion confirmation and cancellation
 rules. These corrections must not rewrite narration, targets, or summaries,
 send a model request, or change the project schema.
 
+#### Cue-first authoring and plan completion (Proposed)
+
+**PIPE-M1-UI-9** refines `PIPE-M1-UI-4` and `PIPE-M1-UI-5`. It replaces the
+icon-only **Add action** treatment in `PIPE-M1-UI-8` with the visible labelled
+control below. Other cue/action movement, selection, save, and review safeguards
+remain in force. Edition proposal review follows the amended
+[CHAT-48/49 contract](./chat-and-agent-ui.md#three-panel-workspace-and-canvases).
+
+**Source baseline.** `src\shared\model.ts` defines a cue as narration plus an
+ordered `actions` list. Actions have `kind`, `summary`, and optional `target`.
+The renderer already has insertion, editing, movement, and removal handlers.
+Its action insertion control is an unlabelled plus visually, and the action
+editor opens from the kind chip. **Mark reviewed** is in **Edition actions**;
+**Copy for review** is in the edition heading. `markReviewed` validates the
+plan and saves it. There is no story playback or compile command in this flow.
+
+The proposed canvas must make this sequence clear: **Write narration → add
+the actions to show → review the plan**.
+
+1. **Show the parent and child structure.** Keep one ordered story document.
+   Each cue has a numbered heading, a **Narration** field, and a named
+   **Actions** section with its count and ordered rows. Show **Cue 1**, not a
+   new cue-name field. A collapsed cue shows a narration excerpt and action
+   count. Opening a linked action expands its parent cue. Keep narration,
+   action kind, summary, and an authored target readable in the resting view.
+   A cue with no actions shows **No actions in this cue. Add an action, or
+   leave this cue as narration only.** Zero actions is valid.
+2. **Make insertion visible.** Keep one text-and-icon **Add action** button
+   after every expanded cue's action list, including an empty list. Keep the
+   button visible without hover. It opens an inline form at the end of that
+   cue's list with **Action type**, **Summary**, **Target (optional)**,
+   **Save action**, and **Cancel**. Default to the existing `click` kind.
+   Offer only `click`, `type`, `select`, `scroll`, `altTab`, `zoom`, `hover`,
+   and `hold`; display `altTab` as **Alt+Tab**. Focus Summary so the author
+   can describe the action immediately. Keep **Add cue** visually separate
+   from **Add action**. A slash menu is an optional shortcut, not the
+   discovery path.
+3. **Edit directly and preserve valid source.** Each action has a labelled
+   **Edit action** control that opens the same form within its cue. Stage new
+   action fields and action edits in a renderer-local buffer until
+   **Save action**. Require a non-blank summary before committing. An empty
+   target remains optional; never invent a summary or execute or resolve a
+   target. **Cancel** leaves the saved action and review state unchanged.
+   Saving adds or updates one action through the existing edit/autosave and
+   Undo/Redo paths and returns the edition to Draft. Preserve stable IDs on
+   edit or movement. Do not send an incomplete action to project autosave.
+   Keep a form's input through rerenders and require save or explicit discard
+   before replacing its project, closing its canvas, accepting a proposal,
+   marking the plan reviewed, or copying the plan for review.
+4. **Keep order and removal in context.** Provide **Move up**, **Move down**,
+   and **Remove action** on each action row. Disable unavailable moves.
+   Retain the within-cue drag handle as a pointer shortcut, with the same
+   keyboard controls. A valid drop changes only that cue's action order.
+   Escape, cancellation, and an out-of-cue drop change nothing. Restore focus
+   to the moved row, the nearest remaining action after removal, or
+   **Add action** after removing the last action. Preserve cue movement and
+   removal and the existing Undo/Redo behavior.
+5. **Expose the real next step.** Put **Mark reviewed** in the edition
+   heading as the primary completion action. Show the edition's Draft or
+   Reviewed state and cue/action counts. Keep **Copy for review** secondary;
+   it remains a local clipboard snapshot under the following proposal.
+   Review requires at least one cue, non-blank narration in every cue, and
+   a non-blank summary for every action. Save or cancel an unfinished action
+   form before marking the plan reviewed. Apply or discard a pending story
+   proposal first. Show the reason beside an unavailable review action and
+   link to the first incomplete field. Wait for saving and resolve save
+   errors or external conflicts before reporting **Reviewed**. Marking
+   reviewed saves the plan; it does not produce a playable demo. After
+   success show **Plan reviewed** and keep **Copy for review** available.
+   Later committed story, action, or reference-link edits return it to
+   Draft. Do not show inactive **Play**, **Preview**, or **Compile** controls.
+6. **Support keyboard and assistive technology.** Use labelled cue regions
+   and ordered action lists. Control names include cue and action positions.
+   Expose expansion state and keep collapsed fields out of the focus order.
+   Enter and Space activate buttons; Tab reaches every action. Associate
+   required-field errors with their fields and announce committed additions,
+   moves, removals, save failures, and review completion once through a polite
+   status region. Keep visible focus and at least 32 × 32 CSS-pixel control
+   targets. Reflow action rows and forms into one column in a narrow pane.
+   Preserve the same reading and focus order, long authored text, forced-color
+   visibility, and the existing Chat-below-canvas behavior at 720 CSS pixels
+   or less. Hover must not be required to find insertion or editing.
+
+This revision uses the existing logical Demo schema, project store,
+validation, autosave, review-state, and clipboard contracts. The action-form
+buffer is new renderer state, not a second story model or a persisted schema
+field. Timing, executable actions, a playable preview, and compilation need
+the later production capabilities; this revision adds none of those engines.
+Keep stored `componentRef` values unchanged and out of the M1 interface.
+
 #### Copy the active script for review (Proposed)
 
 **Status:** Proposed. All acceptance criteria for this addition are Planned.
@@ -2307,7 +2401,7 @@ M1 scope.
 | PIPE-UI-8 | Decisions inbox | Lists middle-confidence decisions with their top two or three options. See [AI decision layer](./ai-decision-layer.md#confidence-based-autonomy). |
 | PIPE-UI-9 | Publish | Shows published versions per edition and offers redeployment from a known-good Git commit. See [Render and delivery](./render-and-delivery.md). |
 | PIPE-UI-10 | Setup wizard | Runs on first start and from **Settings**. Shows the status of each connection (GitHub and GitHub Copilot, Microsoft 365, Azure, and Microsoft Foundry) with a **Test** control, and explains why a dependent feature is disabled. See [Setup and connections wizard](./setup-and-connections-wizard.md). |
-| PIPE-UI-11 | Chat, canvases, and Activity | The proposed three-panel workspace places Projects on the left, a tabbed canvas host in the middle, and Chat on the right. The existing editor and proposed Changes canvas use the middle host; Activity shows only real agent events. Chat activity details start collapsed, while status, errors, and requests for input remain visible. Project/edition indicators link to the same Activity run. The accepted M1b foundation and proposed revision are distinct; see [Chat and agent UI](./chat-and-agent-ui.md). |
+| PIPE-UI-11 | Chat, canvases, and Activity | The proposed three-panel workspace places Projects on the left, a tabbed canvas host in the middle, and Chat on the right. Under amended CHAT-48/49, edition proposal review stays inside the Editor instead of a separate Changes tab; project-history placement remains Proposed. Activity shows only real agent events. Chat activity details start collapsed, while status, errors, and requests for input remain visible. Project/edition indicators link to the same Activity run. The accepted M1b foundation and proposed revision are distinct; see [Chat and agent UI](./chat-and-agent-ui.md). |
 
 Chat, canvases, and the screens in this table all change the story model
 through the same typed edit operations, so no screen holds a separate copy of
@@ -2631,6 +2725,10 @@ They do not establish paste fidelity in email, Teams, or document editors.
 | The M1 story planner uses a document-first reading state with keyboard-accessible row controls. | Check the resting editor with no row controls obscuring story content. Reveal row controls with pointer hover and keyboard focus; tab to each control, verify visible focus, and perform each action without a pointer. Confirm essential review actions remain visible. | Planned |
 | Cue action rows match the requested alignment (`PIPE-M1-UI-7`). | With synthetic cues containing zero, one, and four actions, assert exactly one icon-only Add action control per cue and no between-row insertion controls; verify append and reorder still work. Inspect quiet resting and hovered views, tight cue/narration/action spacing, readable Click text, field baselines, Add action alignment, narrow-pane stacking, and keyboard editing. Use long narration/targets/summaries and empty targets to check wrapping without overlap. Assert no generated em dash appears; authored text and punctuation remain unchanged. | Planned |
 | Cue controls are direct and preserve authoring behavior (`PIPE-M1-UI-8`). | Assert no cue menu remains. Verify cue/action row operations, including Add action and the drag handle, use compact Fluent icon-only buttons with tooltips, accessible names, and targets at least 32 × 32 CSS pixels. Reveal and activate each cue button by hover and keyboard; check visible cue controls without hover, disabled first/last/single-cue moves, and empty-story insertion. In a four-action cue, hover or focus one action row and assert only that row's editing controls appear; focus the cue heading or narration and assert other rows' controls and repeated insertion chrome stay hidden. Drag actions from the handle to first, middle, and last positions within the same cue; verify boundary and same-position drops, Escape, pointer cancellation, and out-of-cue drops. Assert canceled/invalid drops change nothing, valid drops change only action order, text selection does not start dragging, and keyboard moves remain usable with disabled boundaries. Check empty/single-action cues, save/reopen, and Undo/Redo after a valid drop; compare stable IDs and exact content. Verify selection, reorder/remove focus recovery, existing confirmation/Cancel behavior, draft reset, and unchanged readable kind/target/summary text. Use disposable fixtures and a stub model; assert no model request. | Planned |
+| Cues expose their actions and a visible insertion path (`PIPE-M1-UI-9`). | Extend renderer fixtures with empty stories and cues containing zero, one, and four actions. Without hover, find Narration, Actions, the action count, and exactly one labelled Add action button per expanded cue. Add a cue, then add, edit, move, and remove an action inside it. Check all eight kinds, optional targets, exact text, stable IDs, parent ownership, focus recovery, and a narration-only cue. This revision replaces UI-8's icon-only Add action assertion. | Planned |
+| Inline action forms preserve valid saved data (`PIPE-M1-UI-9`). | Start an action, leave Summary blank, and assert no invalid project autosave or review transition. Cancel and compare the prior story and review state. Save a valid form and assert one action mutation, Draft reset, Undo/Redo, and save/reopen. Clear an existing summary, rerender, and attempt a canvas/project switch; retain the buffer until explicit save or discard. Exercise failed save and external conflict without losing either the last saved action or the local form. | Planned |
+| The author completes the current plan-review flow (`PIPE-M1-UI-9`). | Assert a visible Mark reviewed action, reason and field link for an incomplete plan, an unfinished form or pending proposal gate, and a valid narration-only cue. Mark a valid plan reviewed and reopen the saved project. Force a save failure and assert no saved Reviewed success. Change narration, an action, and a reference link separately and assert Draft reset. Confirm Copy for review remains available and no playback or compile command is shown or called. | Planned |
+| Cue/action editing works without a pointer (`PIPE-M1-UI-9`). | In Electron with synthetic content, complete insertion, editing, reordering, removal, and review by keyboard. Check screen-reader cue/action names, expansion, field errors, one status announcement per committed operation, and focus after deleting the last action. Check long text and form reflow at narrow pane widths, 720 CSS pixels, zoom, and forced colors. | Planned |
 | Editing a cue, action, or edition reference link resets `reviewState` to `draft`. | State-transition test for each edit type. | Verified by `npm run smoke:electron`: after review, the smoke unlinks and relinks a reference and edits narration and an action. Each edit resets the badge to Draft, and the smoke checks the saved state. |
 | Duplicate IDs, dangling reference links, paths outside `references/`, and unsupported schema versions are reported without changing the source. | Validation tests with one invalid input for each case, including an unsupported project version and an unsupported edition version; compare the source before and after validation. | Verified by `npm test` (`test/validation.test.ts`): fixtures reject duplicate reference, edition, cue, and action IDs; unknown or duplicate edition links; escaped media paths; and unsupported project or edition versions. These validation fixtures do not test preservation of a user's on-disk source file. |
 | M1 hides Pack UI and preserves stored `PackComponentRef` values unchanged. | Seed a project with a complete `componentRef`; open the M1 editor and candidate diff and confirm no Pack IDs, fields, pickers, badges, or Pack status appear. Return a candidate with a different or null `componentRef`, apply a narration change, and verify the saved value remains exactly as it was; verify a candidate cannot create the field when the source has none. | Planned |
@@ -2780,6 +2878,13 @@ authorizes no live send, deletion, deployment, dependency installation, or M2
 implementation.
 
 ## Open questions and decisions
+
+**Cue-first authoring — Proposed.** The current completion step is
+**Mark reviewed**. The requested path from a reviewed plan to a playable demo
+requires the later M2/production work; the Lead must confirm its delivery
+priority separately. This proposal must not substitute a non-working Preview
+button. The related edition Changes-tab removal preserves review functions
+in the editor under amended CHAT-48/49.
 
 The Resources/project additions remain Proposed except for the bounded C4 and
 D6 scopes. The PIPE-RESOURCE-12 video architecture is also accepted, as

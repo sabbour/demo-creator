@@ -1487,7 +1487,15 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
     initRefHeld_ = true;
     const Napi::Promise promise = initPending_->deferred.Promise();
     auto options = Make<CoreWebView2EnvironmentOptions>();
-    options->put_AllowSingleSignOnUsingOSPrimaryAccount(FALSE);
+    const HRESULT ssoResult = options->put_AllowSingleSignOnUsingOSPrimaryAccount(
+        authorReferenceEnabled_ ? TRUE : FALSE);
+    if (FAILED(ssoResult)) {
+      RejectNative(initPending_, "init", "set-os-account-sso", ssoResult);
+      FinishInitRef();
+      return promise;
+    }
+    EmitDiagnostic("init", authorReferenceEnabled_
+        ? "os-account-sso-enabled" : "os-account-sso-disabled", ssoResult);
     if (fixtureDebuggingEnabled_ || agentControlPort_ != 0) {
       // Chromium binds the debugging port to loopback. Main connects Playwright
       // to it only while the author shares the page with the agent.
@@ -1502,6 +1510,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
         return promise;
       }
     }
+    environmentCreationStarted_ = true;
     const HRESULT result = CreateCoreWebView2EnvironmentWithOptions(
         nullptr, userDataFolder_.c_str(), options.Get(),
         Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
@@ -3275,6 +3284,9 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
         limit != static_cast<DWORD>(limit)) {
       return Napi::Boolean::New(env, false);
     }
+    if (nativeCloseSucceeded_ && !environmentCreationStarted_) {
+      return Napi::Boolean::New(env, true);
+    }
     HANDLE process = browserProcess_.duplicate();
     if (!process) {
       return Napi::Boolean::New(env, false);
@@ -3519,6 +3531,7 @@ class WebView2Host final : public Napi::ObjectWrap<WebView2Host> {
   bool closed_ = false;
   bool closeAttempted_ = false;
   bool nativeCloseSucceeded_ = false;
+  bool environmentCreationStarted_ = false;
   bool loaded_ = false;
   bool processFailed_ = false;
   bool fixtureDebuggingEnabled_ = false;

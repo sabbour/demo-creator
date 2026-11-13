@@ -99,10 +99,16 @@ test("stopped browser events retain cleanup and ignore a replaced browser", asyn
   assert.ok(statement && ts.isExpressionStatement(statement));
   assert.ok(ts.isCallExpression(statement.expression));
   const listener = statement.expression.arguments[0];
-  assert.ok(listener && ts.isArrowFunction(listener));
-  const code = ts.transpileModule(`const receiveState = ${listener.getText()};`, {
+  assert.ok(listener && ts.isIdentifier(listener));
+  assert.equal(listener.text, "receiveM1dReferenceBrowserState");
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === listener.text);
+  assert.ok(declaration && ts.isFunctionDeclaration(declaration));
+  const code = ts.transpileModule(
+    `${declaration.getText()}\nglobalThis.receiveState = receiveM1dReferenceBrowserState;`,
+    {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
-  }).outputText;
+    }).outputText;
   const cleanup = new ReferenceBrowserCleanup();
   const old = {
     kind: "ready", browserId: "old", ownerGeneration: 1,
@@ -124,8 +130,8 @@ test("stopped browser events retain cleanup and ignore a replaced browser", asyn
     navigationNotice: () => null,
     render: () => { renders++; }
   };
-  const receiveState = runInNewContext(`${code}; receiveState`, context) as
-    (state: typeof old & { kind: "ready" | "stopped" }) => void;
+  const receiveState = runInNewContext(code, context);
+  assert.equal(typeof receiveState, "function");
   const stopped = { ...old, kind: "stopped" as const, navigationGeneration: 2, visible: false };
   receiveState(stopped);
   assert.equal(cleanup.has("old"), true);

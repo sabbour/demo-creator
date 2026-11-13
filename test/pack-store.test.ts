@@ -122,12 +122,80 @@ test("saves and lists a brief-only workspace without creating a candidate packag
 
   const listed = await store.listWorkspaces();
   assert.equal(listed.length, 1);
-  assert.equal(listed[0]?.workspaceId, workspace.workspaceId);
-  assert.equal(listed[0]?.brief.request, workspace.brief.request);
-  assert.equal(listed[0]?.candidate, null);
+  const listedDraft = listed.find((item) => item.kind === "draft");
+  assert.ok(listedDraft);
+  assert.equal(listedDraft.workspaceId, workspace.workspaceId);
+  assert.equal(listedDraft.brief.request, workspace.brief.request);
+  assert.equal(listedDraft.candidate, null);
   const loaded = await store.loadWorkspace(workspace.workspaceId);
   assert.equal(loaded?.snapshot.brief.request, workspace.brief.request);
   assert.equal(loaded?.draftPackage, null);
+});
+
+test("stores Pack Chat history separately for each saved workspace", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-chat-test-root", fileSystem);
+  const first = makeWorkspace([]);
+  const second = { ...makeWorkspace([]), workspaceId: "workspace-second" };
+  for (const workspace of [first, second]) {
+    await store.saveBrief(workspace, {
+      workspaceRevision: workspace.revision,
+      candidateId: null,
+      candidateRevision: null,
+      candidateHash: null,
+    });
+  }
+
+  const firstChat = await store.loadChat(first.workspaceId);
+  const secondChat = await store.loadChat(second.workspaceId);
+  await store.saveChat({
+    ...firstChat,
+    revision: firstChat.revision + 1,
+    draft: "A private Pack Chat draft.",
+    messages: [{
+      messageId: "message-chat-test",
+      requestId: "request-chat-test",
+      role: "user",
+      text: "A private Pack Chat message.",
+      status: "complete",
+      createdAt: "2026-11-06T12:00:00.000Z",
+    }],
+  }, firstChat.revision);
+
+  assert.equal((await store.loadChat(first.workspaceId)).draft, "A private Pack Chat draft.");
+  assert.equal((await store.loadChat(second.workspaceId)).draft, secondChat.draft);
+  await assert.rejects(store.saveChat({
+    ...firstChat,
+    revision: firstChat.revision + 1,
+    draft: "Stale overwrite.",
+  }, firstChat.revision), /changed/i);
+  assert.equal((await store.loadChat(first.workspaceId)).draft, "A private Pack Chat draft.");
+});
+
+test("saves and restores selected evidence with a brief workspace", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-evidence-brief-test-root", fileSystem);
+  const workspace = makeWorkspace();
+  const content = makeEvidenceMap(workspace.selectedEvidence);
+  const evidence = workspace.selectedEvidence.map((receipt) => ({
+    receipt,
+    ...content.get(receipt.evidenceId)!,
+  }));
+  await store.saveBrief(workspace, {
+    workspaceRevision: workspace.revision,
+    candidateId: null,
+    candidateRevision: null,
+    candidateHash: null,
+  }, undefined, evidence);
+
+  const loaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.ok(loaded);
+  assert.deepEqual(loaded.snapshot.selectedEvidence, workspace.selectedEvidence);
+  const restoredEvidence = loaded.evidence ?? [];
+  assert.equal(restoredEvidence.length, 1);
+  assert.equal(restoredEvidence[0]?.mimeType, "text/plain");
+  assert.deepEqual(restoredEvidence[0]?.bytes, evidence[0]?.bytes);
+  assert.deepEqual(restoredEvidence[0]?.licenseBytes, evidence[0]?.licenseBytes);
 });
 
 test("generates, builds, saves, and reloads a draft without claiming acceptance", async () => {

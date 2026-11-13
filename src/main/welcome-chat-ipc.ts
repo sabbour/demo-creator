@@ -62,12 +62,13 @@ export interface WelcomeChatIpcOptions {
 
 export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): void {
   let contextId = randomUUID();
+  let destination: "home" | "project" = options.projectStore.hasOpenProject() ? "project" : "home";
   let activeRequest: { requestId: string; contextId: string; cancelled: boolean } | undefined;
   const intents = new Map<string, CreationIntent>();
   const creationPromises = new Map<string, Promise<CreateProjectResult | null>>();
 
   const current = (expectedContextId: string): boolean =>
-    !options.projectStore.hasOpenProject() && contextId === expectedContextId;
+    destination === "home" && contextId === expectedContextId;
   const requireCurrent = (expectedContextId: unknown): string => {
     if (typeof expectedContextId !== "string" || !current(expectedContextId)) {
       throw new Error("Welcome Chat is no longer available in this project context.");
@@ -146,9 +147,10 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
     creationPromises.set(savedAttempt.creationId, promise);
     return promise;
   };
-  const invalidate = (): Promise<void> => {
+  const invalidate = (nextDestination = destination): Promise<void> => {
     const retiredContextId = contextId;
     contextId = randomUUID();
+    destination = nextDestination;
     for (const [intentId, intent] of intents) {
       if (intent.contextId === retiredContextId && intent.status !== "creating") {
         intents.delete(intentId);
@@ -163,22 +165,41 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
     }
     return Promise.resolve();
   };
-  options.projectStore.onDidChange(() => { void invalidate(); });
+  options.projectStore.onDidChange((change) => {
+    if (change.kind === "opened" || change.kind === "closed") {
+      void invalidate(change.kind === "opened" ? "project" : "home");
+    }
+  });
 
   options.ipcMain.handle(welcomeChatChannels.load, (event) => {
     options.requireTrustedWindow(event);
-    if (options.projectStore.hasOpenProject()) {
-      throw new Error("Welcome Chat is only available when no project is open.");
+    if (destination !== "home") {
+      throw new Error("Select Home before loading Welcome Chat.");
     }
-    const expected = contextId;
-    return options.store.load().then(({ state, notice }) => {
+    return invalidate("home").then(async () => {
+      const expected = contextId;
+      requireCurrent(expected);
+      const { state, notice } = await options.store.load();
       requireCurrent(expected);
       return {
-      state,
-      notice,
+        state,
+        notice,
         contextId: expected
       };
     });
+  });
+
+  options.ipcMain.handle(welcomeChatChannels.enterHome, async (event) => {
+    options.requireTrustedWindow(event);
+    if (options.isProjectBusy()) {
+      throw new Error("Wait for the current operation to finish.");
+    }
+    await invalidate("home");
+  });
+
+  options.ipcMain.handle(welcomeChatChannels.leave, (event) => {
+    options.requireTrustedWindow(event);
+    return invalidate("project");
   });
 
   options.ipcMain.handle(welcomeChatChannels.save, async (event, expectedContextId: unknown, value: unknown) => {

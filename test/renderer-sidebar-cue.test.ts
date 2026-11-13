@@ -5,6 +5,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
 import { resetReviewState } from "../src/shared/drafts.js";
+import { validateReviewedPlan } from "../src/shared/validation.js";
 
 type Listener = (event: Record<string, unknown>) => void;
 
@@ -15,7 +16,7 @@ class FixtureElement {
   readonly listeners = new Map<string, Listener[]>();
   parentElement: FixtureElement | null = null;
   hidden = false;
-  disabled = false;
+  private disabledValue = false;
   draggable = false;
   value = "";
   selectionStart: number | null = null;
@@ -37,9 +38,22 @@ class FixtureElement {
     return this.elementId;
   }
 
+  get disabled(): boolean {
+    return this.disabledValue;
+  }
+
+  set disabled(value: boolean) {
+    this.disabledValue = value;
+  }
+
   set id(value: string) {
     this.elementId = value;
-    if (value) this.document.elementsById.set(value, this);
+    if (value) {
+      this.attributes.set("id", value);
+      this.document.elementsById.set(value, this);
+    } else {
+      this.attributes.delete("id");
+    }
   }
 
   get classList(): {
@@ -110,6 +124,10 @@ class FixtureElement {
 
   setAttribute(name: string, value: string): void {
     this.attributes.set(name, value);
+    if (name.startsWith("data-")) {
+      const key = name.slice(5).replace(/-([a-z])/gu, (_match, letter: string) => letter.toUpperCase());
+      this.dataset[key] = value;
+    }
   }
 
   getAttribute(name: string): string | null {
@@ -170,7 +188,7 @@ class FixtureElement {
 
   private matches(selector: string): boolean {
     if (selector.startsWith(".")) return this.classList.contains(selector.slice(1));
-    if (selector.startsWith("#")) return this.id === selector.slice(1);
+    if (selector.startsWith("#")) return this.attributes.get("id") === selector.slice(1);
     const [tag, ...classes] = selector.split(".");
     return (!tag || this.tagName === tag.toLowerCase()) &&
       classes.every(name => this.classList.contains(name));
@@ -197,9 +215,18 @@ class FixtureDocument {
 
 type TestApi = {
   renderSidebar(): void;
+  renderProject(): void;
   renderCue(edition: Record<string, any>, cue: Record<string, any>, index: number): FixtureElement;
   renderAction(edition: Record<string, any>, cue: Record<string, any>, action: Record<string, any>, index: number): FixtureElement;
   insertCueAt(edition: Record<string, any>, index: number): void;
+  insertActionAt(edition: Record<string, any>, cue: Record<string, any>, index: number): void;
+  beginActionEdit(edition: Record<string, any>, cue: Record<string, any>, action: Record<string, any>, index: number): void;
+  saveActionForm(): void;
+  cancelActionForm(): void;
+  getActionFormDraft(): Record<string, any> | null;
+  planReviewBlockers(edition: Record<string, any>): Array<Record<string, any>>;
+  updatePlanReviewControls(): void;
+  markReviewed(edition: Record<string, any>): Promise<void>;
   moveCueToIndex(edition: Record<string, any>, from: number, to: number): void;
   clearCueDrag(): void;
   cueDragDataType: string;
@@ -207,6 +234,48 @@ type TestApi = {
   clearActionDrag(): void;
   actionDragDataType: string;
 };
+
+class FluentButtonHostFixture extends FixtureElement {
+  readonly control: FixtureElement;
+
+  constructor(document: FixtureDocument) {
+    super("div", document);
+    this.control = new FixtureElement("button", document);
+    super.append(this.control);
+  }
+
+  override get id(): string {
+    return this.control.id;
+  }
+
+  override set id(value: string) {
+    this.control.id = value;
+  }
+
+  override get disabled(): boolean {
+    return this.control.disabled;
+  }
+
+  override set disabled(value: boolean) {
+    this.control.disabled = value;
+  }
+
+  override get textContent(): string {
+    return this.control.textContent;
+  }
+
+  override set textContent(value: string) {
+    this.control.textContent = value;
+  }
+
+  override setAttribute(name: string, value: string): void {
+    this.control.setAttribute(name, value);
+  }
+
+  override getAttribute(name: string): string | null {
+    return this.control.getAttribute(name);
+  }
+}
 
 function fixtureEdition(): Record<string, any> {
   const firstAction = {
@@ -246,11 +315,16 @@ function createHarness(): {
   context: Record<string, any>;
   document: FixtureDocument;
   sidebar: FixtureElement;
+  navigationCalls: { home: number; packs: number; overview: number };
+  draftRequests: string[];
+  canvasOpens: unknown[][];
+  referenceFocusCount: number;
   edition: Record<string, any>;
   project: Record<string, any>;
   selected: unknown[][];
   queuedEdits: number;
   renderCount: number;
+  notices: Array<{ text: string; error: boolean }>;
 } {
   const source = requireRendererSource();
   const document = new FixtureDocument();
@@ -268,27 +342,44 @@ function createHarness(): {
   };
   const sidebar = new FixtureElement("nav", document);
   const selected: unknown[][] = [];
+  const navigationCalls = { home: 0, packs: 0, overview: 0 };
+  const draftRequests: string[] = [];
+  const canvasOpens: unknown[][] = [];
+  const notices: Array<{ text: string; error: boolean }> = [];
+  let referenceFocusCount = 0;
   let queuedEdits = 0;
   let renderCount = 0;
   const context: Record<string, any> = {
     document,
     sidebar,
     content: new FixtureElement("main", document),
+    projectLabel: new FixtureElement("span", document),
     project,
     view: { kind: "edition", id: edition.id },
+    homeSelected: false,
+    packScreen: false,
     recentProjects: [],
     recentProjectsLoading: false,
     recentProjectsError: null,
     activeProjectFilePath: null,
     activeCanvas: null,
     chatState: null,
-    actionKinds: ["click", "navigate", "type", "open"],
-    projectConflict: false,
-    saving: false,
     chatUndoId: null,
     chatAppliedChange: null,
     chatBatchUndoId: null,
     chatBatchAppliedChange: null,
+    actionKinds: ["click", "type", "select", "scroll", "altTab", "zoom", "hover", "hold"],
+    projectConflict: false,
+    structuredClone,
+    saving: false,
+    autosaveQueued: 0,
+    projectTransitioning: false,
+    projectAutosaveState: { status: "saved", pending: false },
+    reviewSavePendingEditionId: null,
+    chatCandidate: null,
+    chatBatchCandidate: null,
+    editionReviewExpanded: new Set<string>(),
+    isDirty: () => false,
     localStorage: {
       values: new Map<string, string>(),
       getItem(key: string) { return this.values.get(key) ?? null; },
@@ -298,10 +389,17 @@ function createHarness(): {
     isWorkspaceBusy: () => false,
     openNewProject() {},
     openProject() {},
+    openPackWorkspace() { navigationCalls.packs += 1; },
+    openProjectOverview() { navigationCalls.overview += 1; },
+    selectHomeDestination() { navigationCalls.home += 1; },
+    isHomeDestination() { return !context.project || context.homeSelected; },
     addEdition() {},
     openSettings() {},
-    openCanvas() {},
-    focusReferenceInput() {},
+    openCanvas: (...args: unknown[]) => canvasOpens.push(args),
+    focusReferenceInput() { referenceFocusCount += 1; },
+    descriptionDraftDisabledReason: () => "",
+    requestDraft: (editionId: string) => draftRequests.push(editionId),
+    run: (action: () => void) => action(),
     setPanelCollapsed() {},
     removeRecentProject() {},
     explainTreeLabel() {},
@@ -325,14 +423,24 @@ function createHarness(): {
       element.addEventListener("click", action);
       return element;
     },
-    inputField: (value: string) => {
+    inputField: (value: string, callback?: (value: string) => void) => {
       const field = new FixtureElement("textarea", document);
       field.value = value;
+      if (callback) field.addEventListener("input", () => callback(field.value));
       return field;
     },
-    selectField: (_options: unknown, value: string) => {
+    makeSection: (title: string, description: string) => {
+      const section = new FixtureElement("section", document);
+      section.append(
+        new FixtureElement("h2", document, "", title),
+        new FixtureElement("p", document, "", description)
+      );
+      return section;
+    },
+    selectField: (_options: unknown, value: string, callback?: (value: string) => void) => {
       const field = new FixtureElement("select", document);
       field.value = value;
+      if (callback) field.addEventListener("change", () => callback(field.value));
       return field;
     },
     labelFor: (label: string, control: FixtureElement) => {
@@ -348,6 +456,7 @@ function createHarness(): {
     },
     render() {
       renderCount += 1;
+      document.body.replaceChildren();
       const renderer = context.__renderer as TestApi | undefined;
       for (const [index, cue] of edition.story.cues.entries()) {
         if (renderer) document.body.append(renderer.renderCue(edition, cue, index));
@@ -359,16 +468,25 @@ function createHarness(): {
     refreshEditorProposalDisplay() {},
     getAddedActionChangesBySavedPosition: () => new Map(),
     renderEditorAddedActions: () => [],
-    updateReviewBadge() {},
+    updateReviewBadge() {
+      (context.__renderer as TestApi | undefined)?.updatePlanReviewControls();
+    },
     renderChatPanel() {},
+    findEdition: (id: string) => project.editions.find((item: Record<string, any>) => item.id === id),
+    validateReviewedPlan,
+    saveProject: async () => {},
+    setNotice(text: string, error = false) { notices.push({ text, error }); },
     setChatStateMessage() {},
     newId: () => "action-added",
     mustGet() { throw new Error("Unexpected mustGet call."); }
   };
   const names = new Set([
-    "renderSidebar", "bindTreeGroup", "explainTreeLabel", "renderSettingsFooter",
+    "renderSidebar", "renderProject", "bindTreeGroup", "explainTreeLabel", "renderSettingsFooter",
+    "bindProjectTreeKeyboard", "focusParentTreeControl",
     "renderCue", "renderAction", "renderCueInsertMenu", "actionInsertion", "moveCue",
-    "moveCueToIndex", "insertCueAt", "insertActionAt", "clearCueDrag", "moveAction",
+    "moveCueToIndex", "insertCueAt", "insertActionAt", "beginActionEdit",
+    "renderActionForm", "saveActionForm", "cancelActionForm", "planReviewBlockers",
+    "updatePlanReviewControls", "markReviewed", "clearCueDrag", "moveAction",
     "moveActionToIndex", "clearActionDrag", "removeCue", "removeAction", "changed"
   ]);
   const file = ts.createSourceFile("renderer.ts", source, ts.ScriptTarget.Latest, true);
@@ -377,13 +495,14 @@ function createHarness(): {
     if (!ts.isVariableStatement(statement)) return false;
     return statement.declarationList.declarations.some(declaration =>
       ts.isIdentifier(declaration.name) && [
-        "actionDragDataType", "activeActionDrag", "cueDragDataType", "activeCueDrag", "collapsedCueIds"
+          "actionDragDataType", "activeActionDrag", "cueDragDataType", "activeCueDrag",
+          "collapsedCueIds", "actionFormDraft"
       ].includes(declaration.name.text)
     );
   });
   const code = [
     ...declarations.map(declaration => declaration.getText(file)),
-    `globalThis.__renderer = { ${[...names].join(", ")}, actionDragDataType, cueDragDataType };`
+    `globalThis.__renderer = { ${[...names].join(", ")}, actionDragDataType, cueDragDataType, getActionFormDraft: () => actionFormDraft };`
   ].join("\n");
   const javascript = ts.transpileModule(code, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
@@ -394,6 +513,11 @@ function createHarness(): {
     context,
     document,
     sidebar,
+    navigationCalls,
+    draftRequests,
+    canvasOpens,
+    notices,
+    get referenceFocusCount() { return referenceFocusCount; },
     edition,
     project,
     selected,
@@ -457,6 +581,7 @@ test.before(async () => {
 
 test("sidebar renders readable project hierarchy and keeps collapse controls in their regions", () => {
   const harness = createHarness();
+  harness.project.editions[0]!.name = "Default";
   harness.api.renderSidebar();
   const header = harness.document.getElementById("toggle-projects-section")?.parentElement;
   assert.ok(header);
@@ -466,19 +591,26 @@ test("sidebar renders readable project hierarchy and keeps collapse controls in 
   assert.equal(harness.sidebar.children.at(-1)?.className, "sidebar-footer");
 
   const tree = harness.document.getElementById("project-children");
-  const details = harness.document.getElementById("nav-project");
+  const projectTitle = harness.document.getElementById("nav-project-overview");
   const referenceRow = findInTree(harness.sidebar, node => node.classList.contains("project-reference-group"));
   const referenceList = findInTree(harness.sidebar, node => node.classList.contains("project-reference-list"));
   const editions = findInTree(harness.sidebar, node => node.classList.contains("project-editions"));
   const editionList = findInTree(harness.sidebar, node => node.classList.contains("project-edition-list"));
   const clipboard = referenceList && findInTree(referenceList, node => node.classList.contains("nav-item"));
-  assert.ok(tree && details && referenceRow && referenceList && clipboard && editions && editionList);
-  assert.equal(details.parentElement, tree);
+  assert.ok(tree && projectTitle && referenceRow && referenceList && clipboard && editions && editionList);
+  assert.equal(tree.parentElement, harness.document.getElementById("project-nav-group"));
+  assert.equal(projectTitle.parentElement?.className, "project-nav-heading");
   assert.equal(referenceRow.parentElement, tree);
   assert.equal(referenceList.parentElement, tree);
   assert.equal(clipboard.parentElement, referenceList);
   assert.equal(editions.parentElement, tree);
   assert.equal(editionList.parentElement, editions);
+  const defaultEdition = findInTree(editionList!, node => node.textContent === "Default");
+  assert.ok(defaultEdition);
+  assert.equal(editionList?.getAttribute("role"), "group");
+  assert.equal(editionList?.getAttribute("aria-label"), "Project editions");
+  assert.equal(editionList?.hidden, false);
+  assert.equal(harness.document.getElementById("toggle-editions-tree")?.getAttribute("aria-expanded"), "true");
 
   const projectsToggle = harness.document.getElementById("toggle-projects-section");
   projectsToggle?.click();
@@ -495,6 +627,109 @@ test("sidebar renders readable project hierarchy and keeps collapse controls in 
   assert.match(styles, /\.project-edition-list\s*\{[^}]*margin-left/s);
   assert.match(styles, /\.workspace\.projects-collapsed/);
   assert.match(rendererSource!, /id="show-projects"[^>]*aria-label="Show Projects panel"/);
+});
+
+test("Home and Packs stay at the app level while Projects is collapsed", () => {
+  const harness = createHarness();
+  harness.context.homeSelected = true;
+  harness.api.renderSidebar();
+
+  const appNavigation = findInTree(
+    harness.sidebar,
+    node => node.classList.contains("sidebar-global-navigation")
+  );
+  const home = appNavigation?.children[0];
+  const packs = appNavigation?.children[1];
+  assert.ok(appNavigation && home && packs);
+  assert.equal(appNavigation.getAttribute("role"), "group");
+  assert.equal(home.getAttribute("aria-label"), "Home");
+  assert.equal(home.getAttribute("aria-current"), "page");
+  assert.equal(packs.getAttribute("aria-label"), "Packs");
+  assert.equal(packs.getAttribute("aria-current"), null);
+
+  home.click();
+  packs.click();
+  assert.equal(harness.navigationCalls.home, 1);
+  assert.equal(harness.navigationCalls.packs, 1);
+
+  harness.document.getElementById("toggle-projects-section")?.click();
+  assert.equal(findInTree(harness.sidebar, node =>
+    node.classList.contains("sidebar-project-list"))?.hidden, true);
+  assert.equal(home.parentElement, appNavigation);
+  assert.equal(packs.parentElement, appNavigation);
+
+  harness.context.packScreen = true;
+  harness.api.renderSidebar();
+  const selectedPacks = findInTree(
+    harness.sidebar,
+    node => node.getAttribute("aria-label") === "Packs"
+  );
+  assert.equal(selectedPacks?.getAttribute("aria-current"), "page");
+});
+
+test("project overview and project disclosure have separate actions and tree keyboard behavior", () => {
+  const harness = createHarness();
+  harness.context.view = { kind: "project" };
+  harness.api.renderSidebar();
+
+  const title = harness.document.getElementById("nav-project-overview");
+  const projectToggle = harness.document.getElementById("toggle-project-tree");
+  const tree = harness.document.getElementById("project-children");
+  assert.ok(title && projectToggle && tree);
+  assert.equal(title.getAttribute("aria-label"), "Open Main project overview");
+  assert.equal(title.getAttribute("aria-current"), "page");
+  assert.equal(projectToggle.getAttribute("aria-label"), "Expand or collapse Main project");
+
+  projectToggle.click();
+  assert.equal(tree.hidden, true);
+  assert.equal(harness.navigationCalls.overview, 0);
+  title.click();
+  assert.equal(harness.navigationCalls.overview, 1);
+  projectToggle.click();
+
+  const editionToggle = harness.document.getElementById("toggle-editions-tree");
+  editionToggle?.dispatch("keydown", { key: "ArrowRight" });
+  const editionList = findInTree(harness.sidebar, node =>
+    node.classList.contains("project-edition-list"));
+  const edition = editionList?.querySelector(".nav-item");
+  assert.equal(editionToggle?.getAttribute("aria-expanded"), "true");
+  assert.equal(harness.document.activeElement, edition);
+
+  harness.document.getElementById("project-nav-group")?.dispatch("keydown", {
+    key: "ArrowLeft",
+    target: edition
+  });
+  assert.equal(harness.document.activeElement, editionToggle);
+});
+
+test("the project overview has one primary first-story action and keeps manual writing secondary", () => {
+  const harness = createHarness();
+  harness.project.references = [];
+  harness.api.renderProject();
+
+  const buttons = harness.context.content.querySelectorAll("button") as FixtureElement[];
+  const draft = buttons.find(button => button.textContent === "Draft your first story");
+  const manual = buttons.find(button => button.textContent === "Write a story manually");
+  const references = buttons.find(button => button.textContent === "Add references");
+  const disclosures = findInTree(harness.context.content, node =>
+    node.classList.contains("project-draft-disclosure"));
+  assert.ok(draft && manual && references && disclosures);
+  assert.equal(buttons.filter(button => button.textContent === "Draft your first story").length, 1);
+  assert.equal(draft.classList.contains("button-primary"), true);
+  assert.equal(manual.classList.contains("button-quiet"), true);
+  assert.match(disclosures.textContent, /saved description/);
+
+  draft.click();
+  manual.click();
+  references.click();
+  assert.deepEqual(harness.draftRequests, [harness.edition.id]);
+  assert.deepEqual(harness.canvasOpens, [
+    ["edition", harness.edition.id],
+    ["references"]
+  ]);
+  assert.equal(harness.referenceFocusCount, 1);
+  assert.equal(findInTree(harness.context.content, node =>
+    node.classList.contains("story-prompt-examples")), undefined);
 });
 
 test("cue and action controls are compact, accessible, and respect boundaries", () => {
@@ -547,12 +782,288 @@ test("cue and action controls are compact, accessible, and respect boundaries", 
 
   const addAction = cue.querySelector(".action-insertion-line")?.querySelector("button");
   assert.ok(addAction);
-  assert.equal(addAction.textContent, "");
-  assert.equal(addAction.getAttribute("aria-label"), "Add action");
+  assert.equal(addAction.textContent, "Add action");
+  assert.equal(addAction.getAttribute("aria-label"), "Add action to cue 1");
   addAction.click();
+  assert.equal(firstCue.actions.length, 3);
+  assert.equal(harness.queuedEdits, 0);
+  assert.equal(harness.document.activeElement?.id, "action-summary-action-added");
+  const summary = harness.document.getElementById("action-summary-action-added");
+  assert.ok(summary);
+  summary.value = "Open the saved plan.";
+  summary.dispatch("input");
+  findInTree(harness.document.body, node =>
+    node.tagName === "button" && node.textContent === "Save action"
+  )?.click();
   assert.equal(firstCue.actions.at(-1)?.id, "action-added");
+  assert.equal(firstCue.actions.at(-1)?.summary, "Open the saved plan.");
   assert.equal(harness.queuedEdits, 1);
-  assert.equal(harness.document.activeElement?.id, "action-type-action-added");
+  assert.equal(harness.document.activeElement?.id, "edit-action-action-added");
+});
+
+test("each cue shows its narration, ordered actions, count, and visible Add action path", () => {
+  const harness = createHarness();
+  const edition = harness.edition;
+  const cue = edition.story.cues[0];
+  const kinds = ["click", "type", "select", "scroll", "altTab", "zoom", "hover", "hold"];
+  cue.actions = kinds.map((kind: string, index: number) => ({
+    id: `ordered-${index + 1}`,
+    kind,
+    summary: `Action ${index + 1} with a long authored summary that must remain visible.`,
+    target: `Target ${index + 1} with a long authored target that must wrap.`
+  }));
+  const card = harness.api.renderCue(edition, cue, 0);
+  const list = card.querySelector(".action-list");
+  assert.ok(list);
+  const rows = list.querySelectorAll(".action-row");
+  assert.equal(rows.length, kinds.length);
+  assert.deepEqual(rows.map(row => row.dataset.actionId), kinds.map((_, index) => `ordered-${index + 1}`));
+  assert.deepEqual(rows.map(row => row.querySelector(".action-type-chip")?.textContent), [
+    "Click", "Type", "Select", "Scroll", "Alt+Tab", "Zoom", "Hover", "Hold"
+  ]);
+  assert.equal(card.querySelector(".cue-action-count")?.textContent, "8 actions");
+  assert.equal(card.querySelectorAll(".action-insertion-line").length, 1);
+  assert.equal(card.querySelector(".action-insertion-line")?.querySelector("button")?.textContent, "Add action");
+  assert.equal(rows[0]?.querySelector(".action-summary-display")?.textContent, cue.actions[0]?.summary);
+  assert.equal(rows[0]?.querySelector(".action-target")?.textContent, `Target: ${cue.actions[0]?.target}`);
+  assert.ok(rows.every(row => row.dataset.cueId === cue.id));
+
+  const collapse = descendants(card, `toggle-cue-${cue.id}`);
+  collapse.click();
+  assert.equal(descendants(card, `cue-content-${cue.id}`).hidden, true);
+  assert.equal(card.querySelector(".cue-action-count")?.textContent, "8 actions");
+
+  cue.actions = [];
+  const narrationOnly = harness.api.renderCue(edition, cue, 0);
+  assert.equal(narrationOnly.querySelector(".cue-action-count")?.textContent, "0 actions");
+  assert.equal(narrationOnly.querySelector(".cue-empty-actions")?.hidden, false);
+  assert.equal(narrationOnly.querySelector(".action-list")?.children.length, 0);
+  assert.equal(narrationOnly.querySelectorAll(".action-insertion-line").length, 1);
+
+  assert.match(cssSource!, /\.edition-document \.action-insertion-line \.document-insert\.fui-Button\s*\{[^}]*opacity:\s*1/s);
+  assert.match(cssSource!, /\.edition-document \.action-row-controls \.action-row-control\.fui-Button\s*\{[^}]*opacity:\s*1/s);
+});
+
+test("clearing valid narration shows the required message and restoring it clears the error", () => {
+  const harness = createHarness();
+  const cue = harness.edition.story.cues[0];
+  const card = harness.api.renderCue(harness.edition, cue, 0);
+  const narration = descendants(card, `cue-narration-${cue.id}`);
+  const requirement = descendants(card, `narration-required-${cue.id}`);
+
+  assert.equal(requirement.hidden, true);
+  narration.value = "";
+  narration.dispatch("input");
+  assert.equal(requirement.hidden, false);
+  assert.equal(requirement.textContent, "Narration is required.");
+  assert.equal(narration.getAttribute("aria-invalid"), "true");
+
+  narration.value = "Restored narration.";
+  narration.dispatch("input");
+  assert.equal(requirement.hidden, true);
+  assert.equal(narration.getAttribute("aria-invalid"), "false");
+});
+
+test("action forms keep drafts local, reject blank summaries, and commit one valid edit", () => {
+  const harness = createHarness();
+  const edition = harness.edition;
+  const cue = edition.story.cues[0];
+  const original = structuredClone(cue.actions[0]);
+
+  harness.api.insertActionAt(edition, cue, cue.actions.length);
+  const newSummary = harness.document.getElementById("action-summary-action-added");
+  assert.ok(newSummary);
+  assert.equal(harness.api.getActionFormDraft()?.kind, "click");
+  assert.equal(cue.actions.length, 3);
+  assert.equal(harness.queuedEdits, 0);
+  harness.api.saveActionForm();
+  assert.equal(harness.api.getActionFormDraft()?.error, "Enter an action summary.");
+  assert.equal(cue.actions.length, 3);
+  assert.equal(harness.queuedEdits, 0);
+  harness.api.cancelActionForm();
+  assert.equal(cue.actions.length, 3);
+  assert.equal(edition.reviewState, "reviewed");
+
+  harness.api.beginActionEdit(edition, cue, cue.actions[0], 0);
+  const summary = harness.document.getElementById(`action-summary-${original.id}`);
+  assert.ok(summary);
+  summary.value = "   ";
+  summary.dispatch("input");
+  harness.api.saveActionForm();
+  assert.deepEqual(cue.actions[0], original);
+  assert.equal(harness.queuedEdits, 0);
+  harness.api.cancelActionForm();
+  assert.deepEqual(cue.actions[0], original);
+  assert.equal(edition.reviewState, "reviewed");
+
+  harness.api.beginActionEdit(edition, cue, cue.actions[0], 0);
+  const editedSummary = harness.document.getElementById(`action-summary-${original.id}`);
+  const target = harness.document.getElementById(`action-target-${original.id}`);
+  const kind = findInTree(harness.document.body, node => node.tagName === "select");
+  assert.ok(editedSummary && target && kind);
+  editedSummary.value = "Keep the exact edited summary.";
+  editedSummary.dispatch("input");
+  target.value = "";
+  target.dispatch("input");
+  kind.value = "hover";
+  kind.dispatch("change");
+  harness.api.saveActionForm();
+  assert.deepEqual(JSON.parse(JSON.stringify(cue.actions[0])), {
+    id: original.id,
+    kind: "hover",
+    summary: "Keep the exact edited summary."
+  });
+  assert.equal(edition.reviewState, "draft");
+  assert.equal(harness.queuedEdits, 1);
+  assert.equal(harness.document.activeElement?.id, `edit-action-${original.id}`);
+});
+
+test("Fluent review host routes edition data to the queried button used by plan readiness", () => {
+  const harness = createHarness();
+  const edition = harness.edition;
+  edition.reviewState = "draft";
+  edition.story.cues = [{
+    id: "cue-review",
+    narration: "A valid narration.",
+    actions: [{ id: "action-review", kind: "click", summary: "Open the view.", target: "Main view" }]
+  }];
+  const reviewHost = new FluentButtonHostFixture(harness.document);
+  reviewHost.id = "mark-plan-reviewed";
+  reviewHost.setAttribute("data-edition-id", edition.id);
+  const readiness = new FixtureElement("div", harness.document);
+  readiness.id = "plan-review-readiness";
+  harness.context.content = new FixtureElement("main", harness.document);
+  harness.context.content.append(reviewHost, readiness);
+
+  const copyHost = new FluentButtonHostFixture(harness.document);
+  copyHost.id = "copy-review-button";
+  copyHost.setAttribute("data-edition-id", edition.id);
+  harness.context.content.append(copyHost);
+  assert.equal(reviewHost.dataset.editionId, undefined);
+  assert.equal(harness.context.content.querySelector("#mark-plan-reviewed"), reviewHost.control);
+  assert.equal(harness.context.content.querySelector("#copy-review-button"), copyHost.control);
+  assert.equal(reviewHost.control.dataset.editionId, edition.id);
+  assert.equal(copyHost.control.dataset.editionId, edition.id);
+  assert.match(rendererSource!, /reviewButton\.setAttribute\("data-edition-id", edition\.id\)/);
+  assert.match(rendererSource!, /copyButton\.setAttribute\("data-edition-id", edition\.id\)/);
+
+  harness.api.updatePlanReviewControls();
+  assert.equal(reviewHost.control.disabled, false);
+  edition.story.cues[0].narration = "";
+  harness.api.updatePlanReviewControls();
+  assert.equal(reviewHost.control.disabled, true);
+  assert.match(readiness.textContent, /Cue 1 needs narration/);
+});
+
+test("plan review explains blockers, links to fields, and saves the reviewed state", async () => {
+  const harness = createHarness();
+  const { edition, project } = harness;
+  edition.reviewState = "draft";
+  const reviewButton = new FixtureElement("button", harness.document, "button button-primary", "Mark reviewed");
+  reviewButton.id = "mark-plan-reviewed";
+  reviewButton.dataset.editionId = edition.id;
+  const readiness = new FixtureElement("div", harness.document);
+  readiness.id = "plan-review-readiness";
+  const addCue = new FixtureElement("button", harness.document, "document-insert", "Add cue");
+  addCue.id = "add-cue-button";
+  harness.context.content.append(reviewButton, readiness, addCue);
+
+  const cue = edition.story.cues[0];
+  const savedCues = edition.story.cues.slice();
+  edition.story.cues = [];
+  harness.api.updatePlanReviewControls();
+  assert.equal(reviewButton.disabled, true);
+  assert.match(readiness.textContent, /Add at least one cue/);
+  findInTree(readiness, node =>
+    node.tagName === "button" && node.textContent === "Add cue"
+  )?.click();
+  assert.equal(harness.document.activeElement?.id, "add-cue-button");
+  edition.story.cues = savedCues;
+
+  cue.narration = "";
+  harness.api.updatePlanReviewControls();
+  assert.equal(reviewButton.disabled, true);
+  assert.match(readiness.textContent, /Cue 1 needs narration/);
+  findInTree(readiness, node =>
+    node.tagName === "button" && node.textContent === "Go to cue 1 narration"
+  )?.click();
+  assert.equal(harness.document.activeElement?.id, `cue-narration-${cue.id}`);
+
+  cue.narration = "Narration for this plan.";
+  const originalSummary = cue.actions[0].summary;
+  cue.actions[0].summary = "";
+  harness.api.updatePlanReviewControls();
+  assert.match(readiness.textContent, /Action 1 in cue 1 needs a summary/);
+  findInTree(readiness, node =>
+    node.tagName === "button" && node.textContent === "Edit action 1 in cue 1"
+  )?.click();
+  assert.equal(harness.document.activeElement?.id, `action-summary-${cue.actions[0].id}`);
+  assert.equal(harness.api.getActionFormDraft()?.isNew, false);
+  harness.api.cancelActionForm();
+  cue.actions[0].summary = originalSummary;
+
+  harness.context.chatCandidate = {
+    projectId: project.id,
+    editionId: edition.id,
+    diff: [{ id: "proposal-change" }]
+  };
+  harness.api.updatePlanReviewControls();
+  assert.equal(reviewButton.disabled, true);
+  assert.match(readiness.textContent, /Apply or discard proposed changes/);
+  findInTree(readiness, node =>
+    node.tagName === "button" && node.textContent === "Open proposed changes"
+  )?.click();
+  assert.equal(harness.context.editionReviewExpanded.has(edition.id), true);
+
+  harness.context.chatCandidate = null;
+  harness.context.projectConflict = true;
+  harness.api.updatePlanReviewControls();
+  assert.match(readiness.textContent, /Resolve the project conflict/);
+  assert.equal(reviewButton.disabled, true);
+  harness.context.projectConflict = false;
+  harness.context.projectAutosaveState = { status: "error", pending: false };
+  harness.api.updatePlanReviewControls();
+  assert.match(readiness.textContent, /Fix the save error/);
+  assert.ok(findInTree(readiness, node =>
+    node.tagName === "button" && node.textContent === "Retry save"
+  ));
+
+  harness.context.projectAutosaveState = { status: "saved", pending: false };
+  harness.context.isDirty = () => true;
+  harness.api.updatePlanReviewControls();
+  assert.match(readiness.textContent, /Wait for project changes to save/);
+  harness.context.isDirty = () => false;
+  harness.api.insertActionAt(edition, cue, cue.actions.length);
+  harness.api.updatePlanReviewControls();
+  assert.match(readiness.textContent, /Save or cancel the open action/);
+  assert.equal(reviewButton.disabled, true);
+  findInTree(readiness, node =>
+    node.tagName === "button" && node.textContent === "Return to action form"
+  )?.click();
+  assert.equal(harness.document.activeElement?.id, "action-summary-action-added");
+  harness.api.cancelActionForm();
+
+  harness.api.updatePlanReviewControls();
+  assert.equal(reviewButton.disabled, false);
+  assert.match(readiness.textContent, /Plan is ready for review/);
+  await harness.api.markReviewed(edition);
+  assert.equal(edition.reviewState, "reviewed");
+  assert.equal(harness.notices.at(-1)?.text, "Plan reviewed and saved.");
+  assert.match(readiness.textContent, /Plan reviewed/);
+});
+
+test("a failed review save restores Draft and does not report success", async () => {
+  const harness = createHarness();
+  const { edition } = harness;
+  edition.reviewState = "draft";
+  harness.context.saveProject = async () => {
+    harness.context.projectAutosaveState = { status: "error", pending: false };
+    throw new Error("Save failed.");
+  };
+  await assert.rejects(harness.api.markReviewed(edition), /Save failed/);
+  assert.equal(edition.reviewState, "draft");
+  assert.notEqual(harness.notices.at(-1)?.text, "Plan reviewed and saved.");
+  assert.equal(harness.notices.at(-1)?.error, undefined);
 });
 
 test("story cues collapse, insert from the left gutter, and open the slash menu", () => {
@@ -582,31 +1093,34 @@ test("story cues collapse, insert from the left gutter, and open the slash menu"
   assert.equal(narration.getAttribute("aria-expanded"), "true");
   assert.equal(harness.document.activeElement?.getAttribute("aria-label"), "Add action");
   menu.querySelector("button")?.click();
-  assert.equal(cue.actions.at(-1)?.id, "action-added");
-  assert.equal(harness.document.activeElement?.id, "action-type-action-added");
+  assert.equal(cue.actions.length, 3);
+  assert.equal(harness.document.activeElement?.id, "action-summary-action-added");
+  findInTree(harness.document.body, node =>
+    node.tagName === "button" && node.textContent === "Cancel"
+  )?.click();
+  assert.equal(cue.actions.length, 3);
 
-  const insert = descendants(card, `insert-cue-below-${cue.id}`);
+  const refreshedCard = harness.api.renderCue(edition, cue, 0);
+  const insert = descendants(refreshedCard, `insert-cue-below-${cue.id}`);
   insert.click();
   assert.equal(edition.story.cues[1]?.id, "action-added");
   assert.equal(harness.document.activeElement?.id, "cue-narration-action-added");
 });
 
-test("action chips open their summary editor and show only the action type", () => {
+test("action type stays readable and the explicit Edit action opens its form", () => {
   const harness = createHarness();
   const cue = harness.edition.story.cues[0];
   const action = cue.actions[0];
   const row = harness.api.renderAction(harness.edition, cue, action, 0);
-  const chip = descendants(row, `action-type-${action.id}`);
-  const fields = row.querySelector(".action-fields");
-  assert.ok(fields);
+  const chip = row.querySelector(".action-type-chip");
+  assert.ok(chip);
   assert.equal(chip.textContent, "Click");
   assert.doesNotMatch(chip.textContent, /Action:/);
-  assert.equal(chip.getAttribute("aria-expanded"), "false");
-  assert.equal(fields.hidden, true);
-  chip.click();
-  assert.equal(chip.getAttribute("aria-expanded"), "true");
-  assert.equal(fields.hidden, false);
+  const edit = descendants(row, `edit-action-${action.id}`);
+  assert.equal(edit.textContent, "Edit action");
+  edit.click();
   assert.equal(harness.document.activeElement?.id, `action-summary-${action.id}`);
+  assert.equal(harness.document.getElementById(`action-summary-${action.id}`)?.value, action.summary);
 });
 
 test("Alt+Arrow keys and cue dragging reorder cues without losing their content", () => {
@@ -650,7 +1164,7 @@ test("keyboard action and cue controls reuse edit, selection, removal, and focus
   assert.deepEqual(cue.actions.map((action: Record<string, unknown>) => action.id), [
     "action-second", "action-first", "action-third"
   ]);
-  assert.equal(actionHarness.document.activeElement?.id, `action-type-${firstAction.id}`);
+  assert.equal(actionHarness.document.activeElement?.id, `edit-action-${firstAction.id}`);
   assert.equal(actionHarness.queuedEdits, 1);
   assert.equal(edition.reviewState, "draft");
 
@@ -658,7 +1172,7 @@ test("keyboard action and cue controls reuse edit, selection, removal, and focus
   const removeRow = actionHarness.api.renderAction(edition, cue, actionToRemove, 0);
   descendants(removeRow, `remove-action-${actionToRemove.id}`).click();
   assert.equal(cue.actions.some((action: Record<string, unknown>) => action.id === actionToRemove.id), false);
-  assert.equal(actionHarness.document.activeElement?.id, "action-type-action-first");
+  assert.equal(actionHarness.document.activeElement?.id, "edit-action-action-first");
   assert.equal(actionHarness.queuedEdits, 2);
 
   const cueHarness = createHarness();
@@ -715,7 +1229,7 @@ test("drag reorders actions within a cue and preserves action data, save path, a
   assert.equal(edition.reviewState, "draft");
   assert.equal(harness.queuedEdits, 1);
   assert.equal(harness.renderCount, 1);
-  assert.equal(harness.document.activeElement?.id, "action-type-action-first");
+  assert.equal(harness.document.activeElement?.id, "edit-action-action-first");
   assert.equal(source.classList.contains("action-row-dragging"), false);
   assert.equal(target.classList.contains("action-drop-after"), false);
 });
@@ -833,8 +1347,9 @@ test("long, short, and empty action fields stay authored and wrap at narrow widt
   ];
   for (const [index, action] of actions.entries()) {
     const row = harness.api.renderAction(harness.edition, cue, action, index);
-    assert.equal(harness.document.getElementById(`action-summary-${action.id}`)?.value, action.summary);
-    assert.equal(row.querySelectorAll("textarea").length, 2);
+    assert.equal(row.querySelector(".action-summary-display")?.textContent, action.summary);
+    assert.equal(row.querySelector(".action-target")?.textContent,
+      action.target.trim() ? `Target: ${action.target}` : undefined);
   }
   assert.equal(cue.actions[0].summary, "Open Kubernetes services in the Azure portal.");
   assert.equal(cue.actions[0].target, "Azure portal");

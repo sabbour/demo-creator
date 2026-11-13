@@ -4,14 +4,21 @@ import { createHash } from "node:crypto";
 import Ajv from "ajv";
 import {
   packCandidateOutputJsonSchemaV1, packCandidateOutputSchemaV1, packRuntimeProfileV1, packStaticImportsV1,
-  packRuntimePinsV1, packLimitsV1, packLibraryRecordSchemaV1,
+  packRuntimePinsV1, packLimitsV1, packLibraryRecordSchemaV1, packCandidateOutputSchemaV2IconCollection,
+  packCandidateOutputJsonSchemaV2IconCollection,
+  packManifestSchemaV2IconCollection, packAssetRefSchema, packAssetFormatCompatibilityV2,
   type PackCandidateOutputV1, type PackManifestV1, type PackLocalSchemaV1, type PackFileV1,
-  type PackLibraryRecordV1, type PackEvidenceReceiptV1,
+  type PackLibraryRecordV1, type PackEvidenceReceiptV1, type PackIconSourceFileEvidenceReceiptV2,
 } from "../src/shared/packs.js";
 import {
   PackContractError, validatePackCandidateOutput, validatePackLocalSchema, validatePackLocalValue,
-  validatePackManifest, parsePackManifestYaml, stringifyPackManifestYaml, validatePackPackageBytes as validateBytes,
-  computePackContentHash as contentHash, validatePackLibraryRecord as validateLibrary, validatePackBuildResult,
+  validatePackManifest, validatePackManifestV2IconCollection, validatePackManifestForFormat,
+  validatePackCandidateOutputForFormat, validatePackCandidateOutputV2IconCollection,
+  getPackValidationApplicability, parsePackManifestYaml, parsePackManifestYamlForFormat,
+  stringifyPackManifestYaml, stringifyPackManifestYamlForFormat, validatePackPackageBytes as validateBytes,
+  computePackContentHash as contentHash, computePackContentHashV2IconCollection as contentHashV2,
+  computePackIconCollectionValidationBindingV2,
+  validatePackLibraryRecord as validateLibrary, validatePackBuildResult,
   validatePackWorkspaceSnapshot as validateWorkspace, validatePackCreatorWorkflowOutput, validatePackSendReview,
   validatePackCreatorToolRequest, validatePackCreatorCommand, validatePackSurfaceSnapshot, validatePackLocalControlRequest,
   validatePackPreviewCommand, validatePackPreviewEvent, applyPackLocalControl, computePackCandidateHash as candidateHash,
@@ -123,6 +130,75 @@ export function createPackDraftFixtureV1() {
   return { manifest, fileBytes, candidate };
 }
 
+function createPackIconCollectionCandidateV2() {
+  return {
+    schemaVersion: 2 as const,
+    kind: "icon-collection" as const,
+    identity: {
+      packId: "icon-fixture", version: "0.1.0", name: "Offline icon collection",
+      product: { productId: "fixture-product", name: "Fixture Product" },
+    },
+    components: [],
+    files: [],
+    selectedEvidenceIds: ["icon-evidence"],
+    selectedAssetIds: ["icon-record"],
+  };
+}
+
+function createPackIconCollectionManifestV2() {
+  const iconBytes = Buffer.from("offline icon bytes");
+  const licenseBytes = Buffer.from("offline license terms");
+  const validationBytes = Buffer.from("offline icon validation evidence");
+  const hashBytes = (bytes: Uint8Array) => packSha256(bytes);
+  const files: PackFileV1[] = [
+    { path: "icons/original.png", role: "icon-original", mime: "image/png", byteCount: iconBytes.length, sha256: hashBytes(iconBytes) },
+    { path: "licenses/icon.txt", role: "license", mime: "text/plain", byteCount: licenseBytes.length, sha256: hashBytes(licenseBytes) },
+    { path: "validation/icons.txt", role: "test-evidence", mime: "text/plain", byteCount: validationBytes.length, sha256: hashBytes(validationBytes) },
+  ];
+  const rights = {
+    status: "reviewed" as const, licensePath: "licenses/icon.txt",
+    restrictions: ["Offline fixture terms"], attribution: "Offline fixture source",
+    sourceRevisionHash: hashBytes(iconBytes),
+  };
+  const input = {
+    assetInventory: hash, originals: hash, evidenceRights: hash,
+    transformVersion: "1.0.0", assetVerifierCompatibility: "1.0.0",
+  };
+  const references: PackIconSourceFileEvidenceReceiptV2[] = [{
+    schemaVersion: 2, evidenceId: "icon-evidence", sourceId: "fixture-source", assetId: "icon-record",
+    representation: "icon", filePath: "icons/original.png", byteCount: iconBytes.length, sha256: hashBytes(iconBytes),
+    locator: { kind: "opaque", value: "fixture-source-revision" }, recordedAt: "2026-11-06T00:00:00Z",
+    redaction: "not-required", review: "reviewed", rights, supplyPurposes: ["pack-asset"],
+    provenance: { kind: "source-file", sourceRevisionHash: hashBytes(iconBytes) },
+  }];
+  const validation = ["schema", "asset-safety", "source-evidence", "rights", "icon-identity"].map((check) => ({
+    validationId: `check-${check}`, check, testId: `offline-${check}`, testVersion: "1.0.0",
+    status: "passing" as const, input: { ...input },
+    evidencePaths: check === "schema" ? []
+      : check === "source-evidence" ? ["icons/original.png"]
+        : check === "rights" ? ["licenses/icon.txt"] : ["validation/icons.txt"],
+    reason: null, decisionRecordId: null,
+  }));
+  const manifest = packManifestSchemaV2IconCollection.parse({
+    schemaVersion: 2 as const, kind: "icon-collection" as const,
+    status: "validated-candidate" as const,
+    identity: {
+      packId: "icon-fixture", version: "0.1.0", name: "Offline icon collection",
+      product: { productId: "fixture-product", name: "Fixture Product" },
+    },
+    assetFormatCompatibility: packAssetFormatCompatibilityV2,
+    transformVersion: "1.0.0", assetVerifierCompatibility: "1.0.0",
+    components: [], files, references,
+    assets: [{ assetId: "icon-record", filePath: "icons/original.png", evidenceId: "icon-evidence" }],
+    rights, validation, blockedReasons: [],
+  });
+  const inputBinding = computePackIconCollectionValidationBindingV2(manifest, packSha256);
+  return validatePackManifestV2IconCollection({
+    ...manifest,
+    validation: manifest.validation.map((record) => ({ ...record, input: { ...inputBinding } })),
+  }, packSha256);
+}
+
 export function createPackWorkspaceFixtureV1(): PackWorkspaceSnapshotV1 {
   const { manifest, candidate } = createPackDraftFixtureV1();
   return {
@@ -157,6 +233,122 @@ test("custom TSX/CSS and an evidence-blocked draft share the canonical authorabl
   assert.equal(manifest.components[0]!.builtEntry, null);
   assert.equal(manifest.validation.find((r) => r.check === "isolation")!.status, "not-run");
   assert.deepEqual(parsePackManifestYaml(stringifyPackManifestYaml(manifest)), manifest);
+});
+
+test("format v2 accepts code-free icon collections and rejects invalid branch data", () => {
+  const candidate = createPackIconCollectionCandidateV2();
+  const selectionV2 = { assetEvidence: [{ assetId: "icon-record", evidenceId: "icon-evidence" }] };
+  assert.equal(packCandidateOutputSchemaV2IconCollection.safeParse(candidate).success, true);
+  const validateCandidateJson = new Ajv({ strict: false }).compile(packCandidateOutputJsonSchemaV2IconCollection);
+  assert.equal(validateCandidateJson(candidate), true, JSON.stringify(validateCandidateJson.errors));
+  assert.equal(validateCandidateJson({ ...candidate, files: [{ path: "src/entry.tsx" }] }), false);
+  assert.deepEqual(validatePackCandidateOutputV2IconCollection(candidate, selectionV2), candidate);
+  assert.deepEqual(validatePackCandidateOutputForFormat(candidate, selectionV2), candidate);
+  assert.equal(validatePackCandidateOutputForFormat(createPackCandidateFixtureV1(), selection).schemaVersion, 1);
+  assert.equal(packAssetRefSchema.safeParse({ packId: "icons", packVersion: "1.0.0", assetId: "icon-record" }).success, true);
+  assert.equal(packAssetRefSchema.safeParse({ packId: "icons", packVersion: "1.0.0", assetId: "icon-record", componentId: "fake" }).success, false);
+
+  assert.throws(() => validatePackCandidateOutputForFormat({ ...candidate, schemaVersion: 3 }, selectionV2), /schemaVersion/);
+  assert.throws(() => validatePackCandidateOutputForFormat({ ...candidate, kind: "component" }, selectionV2), /kind/);
+  assert.throws(() => validatePackCandidateOutputForFormat(
+    Object.fromEntries(Object.entries(candidate).filter(([key]) => key !== "kind")), selectionV2,
+  ), /kind/);
+  assert.equal(packCandidateOutputSchemaV2IconCollection.safeParse({ ...candidate, selectedAssetIds: [] }).success, false);
+  assert.equal(packCandidateOutputSchemaV2IconCollection.safeParse({ ...candidate, components: [{ componentId: "fake" }] }).success, false);
+  assert.equal(packCandidateOutputSchemaV2IconCollection.safeParse({ ...candidate, files: [{ path: "src/entry.tsx" }] }).success, false);
+  assert.equal(packCandidateOutputSchemaV2IconCollection.safeParse({ ...candidate, controls: [] }).success, false);
+  assert.throws(() => validatePackCandidateOutputV2IconCollection({
+    ...candidate, selectedEvidenceIds: ["different-evidence"],
+  }, selectionV2), /selectedEvidenceIds/);
+
+  const manifest = createPackIconCollectionManifestV2();
+  assert.equal(packManifestSchemaV2IconCollection.safeParse(manifest).success, true);
+  assert.equal("productBuild" in manifest.references[0]!, false);
+  assert.equal(validatePackManifestForFormat(manifest, packSha256).status, "validated-candidate");
+  assert.deepEqual(parsePackManifestYamlForFormat(
+    stringifyPackManifestYamlForFormat(manifest, packSha256), packSha256,
+  ), manifest);
+  assert.equal(validatePackManifestV2IconCollection(manifest, packSha256).components.length, 0);
+  const applicability = getPackValidationApplicability(manifest);
+  assert.deepEqual(applicability.filter((item) => item.applicability === "required").map((item) => item.check),
+    ["schema", "asset-safety", "source-evidence", "rights", "icon-identity"]);
+  const notApplicable = applicability.filter((item) => item.applicability === "not-applicable");
+  assert.deepEqual(notApplicable.map((item) => item.check),
+    ["component-build", "controls", "runtime", "style", "image-diff", "generated-code-isolation"]);
+  assert.ok(notApplicable.every((item) => item.reason && item.reason.length > 0));
+  assert.ok(notApplicable.every((item) => !manifest.validation.some((record) => record.check === item.check)));
+
+  assert.throws(() => validatePackManifestForFormat({ ...manifest, schemaVersion: 3 }), /schemaVersion/);
+  assert.throws(() => validatePackManifestForFormat({ ...manifest, kind: "component" }), /kind/);
+  assert.equal(packManifestSchemaV2IconCollection.safeParse({ ...manifest, assets: [] }).success, false);
+  assert.equal(packManifestSchemaV2IconCollection.safeParse({ ...manifest, components: [{ componentId: "fake" }] }).success, false);
+  assert.equal(packManifestSchemaV2IconCollection.safeParse({
+    ...manifest,
+    files: [...manifest.files, {
+      path: "source/entry.tsx", role: "source", mime: "text/typescript", byteCount: 0, sha256: hash,
+    }],
+  }).success, false);
+  const svgManifest = structuredClone(manifest);
+  const originalSvg = svgManifest.files.find((file) => file.role === "icon-original");
+  assert.ok(originalSvg);
+  originalSvg.path = "icons/original.svg";
+  originalSvg.mime = "image/svg+xml";
+  originalSvg.byteCount = 6;
+  originalSvg.sha256 = packSha256("<svg/>");
+  const sourceReceipt = svgManifest.references[0]!;
+  if (sourceReceipt.schemaVersion !== 2) throw new Error("Expected source-file evidence.");
+  sourceReceipt.filePath = originalSvg.path;
+  sourceReceipt.byteCount = originalSvg.byteCount;
+  sourceReceipt.sha256 = originalSvg.sha256;
+  sourceReceipt.provenance.sourceRevisionHash = originalSvg.sha256;
+  if (svgManifest.rights.status === "reviewed") {
+    svgManifest.rights.sourceRevisionHash = originalSvg.sha256;
+    sourceReceipt.rights = { ...svgManifest.rights };
+  }
+  const transformedSvg = {
+    ...originalSvg, path: "icons/transformed.svg", role: "icon-transformed" as const,
+    byteCount: 12, sha256: packSha256("<svg id='p'/>"),
+  };
+  svgManifest.files.push(transformedSvg);
+  svgManifest.assets[0]!.filePath = transformedSvg.path;
+  svgManifest.validation = svgManifest.validation.map((record) => ({
+    ...record,
+    evidencePaths: record.check === "source-evidence" ? [originalSvg.path] : record.evidencePaths,
+  }));
+  const parsedSvgManifest = packManifestSchemaV2IconCollection.parse(svgManifest);
+  const svgBinding = computePackIconCollectionValidationBindingV2(parsedSvgManifest, packSha256);
+  const boundSvgManifest = {
+    ...parsedSvgManifest,
+    validation: parsedSvgManifest.validation.map((record) => ({ ...record, input: { ...svgBinding } })),
+  };
+  assert.equal(validatePackManifestV2IconCollection(boundSvgManifest, packSha256).assets[0]!.filePath,
+    "icons/transformed.svg");
+  const directSvg = structuredClone(boundSvgManifest);
+  directSvg.assets[0]!.filePath = originalSvg.path;
+  assert.throws(() => validatePackManifestV2IconCollection(directSvg, packSha256), /SVG original must link/i);
+  const brokenEvidenceLink = structuredClone(manifest);
+  brokenEvidenceLink.assets[0]!.evidenceId = "missing-evidence";
+  assert.throws(() => validatePackManifestV2IconCollection(brokenEvidenceLink, packSha256), /selected icon must link/i);
+  const mismatchedOriginal = structuredClone(manifest);
+  const mismatchedReceipt = mismatchedOriginal.references[0]!;
+  mismatchedReceipt.sha256 = packSha256("different original bytes");
+  assert.throws(() => validatePackManifestV2IconCollection(mismatchedOriginal, packSha256), /Original icon bytes must match/);
+  const incomplete = structuredClone(manifest);
+  incomplete.validation[0]!.status = "not-run";
+  incomplete.validation[0]!.reason = "The check did not run.";
+  assert.throws(() => validatePackManifestV2IconCollection(incomplete, packSha256), /every applicable check to pass/);
+  const staleInput = structuredClone(manifest);
+  staleInput.validation[0]!.input.assetInventory = packSha256("stale inventory");
+  assert.throws(() => validatePackManifestV2IconCollection(staleInput, packSha256), /input hashes are stale/);
+  assert.throws(() => validatePackManifestV2IconCollection(manifest), /hash verifier is required/);
+
+  const manifestBytes = Buffer.from(stringifyPackManifestYamlForFormat(manifest, packSha256));
+  const tuples = [...manifest.files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+    .map((file) => [file.path, file.byteCount, file.sha256]);
+  assert.equal(contentHashV2(manifestBytes, manifest.files, packSha256),
+    packSha256(JSON.stringify([2, packSha256(manifestBytes), tuples])));
+  assert.equal(contentHash(manifestBytes, manifest.files, packSha256),
+    packSha256(JSON.stringify([1, packSha256(manifestBytes), tuples])));
 });
 
 test("SDK JSON schema derives from shared Zod fields and rejects authority claims", () => {

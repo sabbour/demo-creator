@@ -1,6 +1,8 @@
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron";
 import { packHashSchema, packIdSchema, packVersionSchema } from "../shared/packs.js";
+import { packIconCollectionIpcChannels as iconChannels } from "../shared/pack-icon-collection-ipc.js";
 import { packCreatorIpcChannels } from "../shared/pack-creator-ipc.js";
+import { PackIconCollectionWorkspaceService } from "./pack-icon-collection-workspace.js";
 import { PackCreatorWorkspaceService } from "./pack-creator-workspace.js";
 import type { ReferenceBrowserWindow } from "./reference-browser.js";
 import { parsePackWorkspaceOwner } from "./pack-workspace-ipc.js";
@@ -10,6 +12,7 @@ type Handler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
 export interface PackCreatorIpcOptions {
   ipcMain: Pick<IpcMain, "handle" | "removeHandler">;
   workspaces: PackCreatorWorkspaceService;
+  iconCollections?: PackIconCollectionWorkspaceService;
   requireTrustedWindow(event: IpcMainInvokeEvent): BrowserWindow;
 }
 
@@ -46,6 +49,14 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     ));
   handle(packCreatorIpcChannels.saveBrief, 1, (window, args) =>
     options.workspaces.saveBrief(window, args[0]));
+  handle(packCreatorIpcChannels.saveCandidate, 1, (window, args) =>
+    options.workspaces.saveCandidate(window, args[0]));
+  handle(packCreatorIpcChannels.startCreationTask, 2, (window, args) =>
+    options.workspaces.startCreationTask(window, args[0], args[1]));
+  handle(packCreatorIpcChannels.continueCreationTask, 4, (window, args) =>
+    options.workspaces.continueCreationTask(window, args[0], args[1], args[2], args[3]));
+  handle(packCreatorIpcChannels.stopCreationTask, 2, (window, args) =>
+    options.workspaces.stopCreationTask(window, args[0], args[1]));
   handle(packCreatorIpcChannels.listEvidence, 0, (window) =>
     options.workspaces.listEvidence(window));
   handle(packCreatorIpcChannels.selectEvidence, 2, (window, args) =>
@@ -62,10 +73,57 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.acceptLibrary(window, args[0], packHashSchema.parse(args[1])));
   handle(packCreatorIpcChannels.cancelBuild, 1, (window, args) =>
     options.workspaces.cancelBuild(window, args[0]));
+  handle(packCreatorIpcChannels.chatLoad, 1, (window, args) =>
+    options.workspaces.loadPackChat(window, args[0]));
+  handle(packCreatorIpcChannels.chatSaveDraft, 2, (window, args) =>
+    options.workspaces.savePackChatDraft(window, args[0], args[1]));
+  handle(packCreatorIpcChannels.chatPrepare, 1, (window, args) =>
+    options.workspaces.preparePackChat(window, args[0]));
+  handle(packCreatorIpcChannels.chatSend, 1, (window, args) =>
+    options.workspaces.sendPackChat(window, args[0]));
+  handle(packCreatorIpcChannels.chatStop, 1, (window, args) =>
+    options.workspaces.stopPackChat(window, args[0]));
+  handle(packCreatorIpcChannels.chatAcceptChangeSet, 1, (window, args) =>
+    options.workspaces.acceptPackChatChangeSet(window, args[0]));
+  handle(packCreatorIpcChannels.chatRejectChangeSet, 1, (window, args) =>
+    options.workspaces.rejectPackChatChangeSet(window, args[0]));
+
+  if (options.iconCollections) {
+    handle(iconChannels.create, 1, (window, args) =>
+      options.iconCollections!.create(window, args[0]));
+    handle(iconChannels.load, 1, (window, args) =>
+      options.iconCollections!.load(window, args[0]));
+    handle(iconChannels.current, 0, (window) =>
+      options.iconCollections!.currentSnapshot(window));
+    handle(iconChannels.listDrafts, 0, () => options.iconCollections!.list());
+    handle(iconChannels.close, 1, (window, args) =>
+      options.iconCollections!.close(window, args[0]));
+    handle(iconChannels.addFiles, 1, (window, args) =>
+      options.iconCollections!.addFiles(window, args[0]));
+    handle(iconChannels.selectAssets, 1, (window, args) =>
+      options.iconCollections!.selectAssets(window, args[0]));
+    handle(iconChannels.reviewRights, 1, (window, args) =>
+      options.iconCollections!.reviewRights(window, args[0]));
+    handle(iconChannels.startTask, 1, (window, args) =>
+      options.iconCollections!.startCreationTask(window, args[0]));
+    handle(iconChannels.stopTask, 2, (window, args) =>
+      options.iconCollections!.stopCreationTask(window, args[0], args[1]));
+    handle(iconChannels.preview, 1, (window, args) =>
+      options.iconCollections!.preview(window, args[0]));
+    handle(iconChannels.readPreview, 1, (window, args) =>
+      options.iconCollections!.readPreview(window, args[0]));
+    handle(iconChannels.acceptLibrary, 1, (window, args) =>
+      options.iconCollections!.acceptLibrary(window, args[0]));
+    handle(iconChannels.loadAccepted, 2, (_window, args) =>
+      options.iconCollections!.loadAcceptedPack(args[0], args[1]));
+  }
 
   return () => {
     for (const channel of Object.values(packCreatorIpcChannels)) {
       if (channel !== packCreatorIpcChannels.changed) options.ipcMain.removeHandler(channel);
+    }
+    for (const channel of Object.values(iconChannels)) {
+      if (channel !== iconChannels.changed) options.ipcMain.removeHandler(channel);
     }
   };
 }
