@@ -2,7 +2,7 @@ import { z } from "zod";
 import {
   packIdSchema, packTextSchema, packRevisionSchema, packHashSchema, packFindingSchemaV1,
   packEvidenceReceiptSchemaV1, packCompatibilitySchemaV1, packCandidateOutputSchemaV1,
-  packBuildResultSchemaV1, packRuntimeProfileSchemaV1, packLimitsV1,
+  packBuildResultSchemaV1, packRuntimeProfileSchemaV1, packLimitsV1, packRightsReviewSchemaV1,
 } from "./packs.js";
 import { packPreviewStateSchemaV1 } from "./pack-runtime.js";
 
@@ -108,6 +108,8 @@ export const packCreatorCommandSchemaV1 = z.discriminatedUnion("kind", [
   z.strictObject({ ...commandEnvelope, kind: z.literal("update-brief"), brief: packBriefSchemaV1 }),
   z.strictObject({ ...commandEnvelope, kind: z.literal("replace-source"), candidate: packCandidateOutputSchemaV1 }),
   z.strictObject({ ...commandEnvelope, kind: z.literal("review-send"), review: packSendReviewSchemaV1 }),
+  z.strictObject({ ...commandEnvelope, kind: z.literal("review-pack-rights"), review: packRightsReviewSchemaV1 }),
+  z.strictObject({ ...commandEnvelope, kind: z.literal("validate-candidate") }),
   z.strictObject({ ...commandEnvelope, kind: z.literal("build") }),
   z.strictObject({ ...commandEnvelope, kind: z.literal("save-draft") }),
   z.strictObject({

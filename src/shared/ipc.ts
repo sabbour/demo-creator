@@ -28,7 +28,7 @@ import type { AuthenticatedReferenceReadResult, ImageAnnotationBinding, Resource
 import type { ReferenceBrowserApi } from "./reference-browser.js";
 import type { BrowserAgentApi } from "./browser-agent.js";
 import type { ImageAnnotationMark, ImageAnnotationSnapshot, StagedImageAnnotations } from "./image-annotations.js";
-import type { VoiceDictationApi, VoiceSetupStatus } from "./voice.js";
+import type { LocalVoiceStatus, VoiceDictationApi, VoiceModelInstallResult } from "./voice.js";
 import type {
   WelcomeChatLoad,
   WelcomeChatRequestStarted,
@@ -169,6 +169,9 @@ export interface WindowState {
 }
 
 export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, VoiceDictationApi {
+  getVoicePreferences(): Promise<import("./voice.js").VoicePreferences>;
+  setVoicePreferences(preferences: import("./voice.js").VoicePreferences): Promise<void>;
+  openMicrophonePreferences(): Promise<void>;
   getPackPreviewSettings(): Promise<import("./pack-preview-settings.js").PackPreviewSettingsStatusV1>;
   setPackPreviewSandbox(enabled: boolean, expectedRevision: number): Promise<import("./pack-preview-settings.js").PackPreviewSettingsStatusV1>;
   onPackPreviewSettingsChanged(listener: (status: import("./pack-preview-settings.js").PackPreviewSettingsStatusV1) => void): () => void;
@@ -221,6 +224,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   listPackEvidence(): Promise<import("./pack-creator-api.js").PackEvidenceReviewItemV1[]>;
   selectPackEvidence(binding: import("./pack-creator.js").PackWorkspaceBindingV1, evidenceIds: string[]): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
   capturePackBrowserEvidence(request: import("./pack-creator-api.js").PackBrowserCaptureRequestV1): Promise<import("./pack-creator-api.js").PackBrowserCapturePreviewV1>;
+  discardPackBrowserCapture(request: import("./pack-creator-api.js").PackBrowserCaptureDiscardV1): Promise<boolean>;
   reviewPackBrowserEvidenceRights(review: import("./pack-creator-api.js").PackBrowserEvidenceRightsReviewV1): Promise<import("./pack-creator-api.js").PackEvidenceReviewItemV1>;
   getPackSendDisclosure(modelId: string): Promise<import("./pack-creator-api.js").PackSendDisclosureV1>;
   getPackLibraryAcceptanceData(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator-api.js").PackLibraryAcceptancePreviewV1>;
@@ -254,7 +258,9 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   revokePermissionGrant(id: string): Promise<void>;
   getSandboxStatus(): Promise<SandboxStatus>;
   onSandboxStatus(listener: (status: SandboxStatus) => void): () => void;
-  getLocalVoiceSetupStatus(): Promise<VoiceSetupStatus>;
+  getLocalVoiceSetupStatus(): Promise<LocalVoiceStatus>;
+  installLocalVoiceModel(source: "zip" | "folder"): Promise<VoiceModelInstallResult>;
+  cancelLocalVoiceModelInstall(): Promise<void>;
   copyReviewScript(payload: ReviewScriptPayload): Promise<ReviewScriptClipboardResult>;
   getResourcePreview(referenceId: string, expectedVersion: string): Promise<ResourcePreview>;
   refreshResourceLink(referenceId: string, expectedVersion: string, allowHttp?: boolean): Promise<DemoReference>;

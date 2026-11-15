@@ -1,5 +1,6 @@
 import type { IpcMain, IpcMainInvokeEvent } from "electron";
 import { appSettingsChannels, chatModelPreferenceSchema, requestDiagnosticsSettingSchema } from "../shared/app-settings.js";
+import { voicePreferencesSchema } from "../shared/voice.js";
 import type { AppSettingsStore } from "./app-settings-store.js";
 
 export function registerAppSettingsIpc(
@@ -34,10 +35,22 @@ export function registerAppSettingsIpc(
     }
     await settings.setChatModelPreference(preference);
   });
+  ipc.handle(appSettingsChannels.getVoicePreferences, async (event, ...args: unknown[]) => {
+    requireTrustedWindow(event);
+    if (args.length) throw new Error("Voice settings do not accept a payload.");
+    return settings.getVoicePreferences();
+  });
+  ipc.handle(appSettingsChannels.setVoicePreferences, async (event, ...args: unknown[]) => {
+    requireTrustedWindow(event);
+    if (args.length !== 1) throw new Error("Voice settings need one preferences object.");
+    await settings.setVoicePreferences(voicePreferencesSchema.parse(args[0]));
+  });
   return () => {
     ipc.removeHandler(appSettingsChannels.getRequestDiagnostics);
     ipc.removeHandler(appSettingsChannels.setRequestDiagnostics);
     ipc.removeHandler(appSettingsChannels.getChatModel);
     ipc.removeHandler(appSettingsChannels.setChatModel);
+    ipc.removeHandler(appSettingsChannels.getVoicePreferences);
+    ipc.removeHandler(appSettingsChannels.setVoicePreferences);
   };
 }

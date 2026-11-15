@@ -225,7 +225,7 @@ export const packIconCollectionValidationRecordSchemaV2 = z.strictObject({
   testVersion: packVersionSchema,
   status: z.enum(["passing", "failing", "blocked", "not-run"]),
   input: packIconCollectionValidationBindingSchemaV2,
-  evidencePaths: z.array(packPathSchema).max(128),
+  evidencePaths: z.array(packPathSchema).max(packLimitsV1.files),
   reason: packTextSchema.nullable(),
   decisionRecordId: packIdSchema.nullable(),
 });
@@ -334,20 +334,65 @@ export const packIconCollectionEvidenceReceiptSchemaV2 = z.union([
 ]);
 export type PackIconCollectionEvidenceReceiptV2 = z.infer<typeof packIconCollectionEvidenceReceiptSchemaV2>;
 export const packValidationChecksV1 = ["schema", "build", "controls", "evidence", "rights", "fidelity", "isolation"] as const;
+export const packValidationInputHashesSchemaV1 = z.strictObject({
+  source: packHashSchema, controls: packHashSchema, references: packHashSchema,
+  profile: packHashSchema, runtime: packHashSchema,
+  candidate: packHashSchema.optional(), rights: packHashSchema.optional(), build: packHashSchema.optional(),
+});
+export type PackValidationInputHashesV1 = z.infer<typeof packValidationInputHashesSchemaV1>;
 export const packValidationRecordSchemaV1 = z.strictObject({
   validationId: packIdSchema, check: z.enum(packValidationChecksV1),
   testId: packIdSchema, testVersion: packVersionSchema,
   status: z.enum(["passing", "failing", "blocked", "not-run"]),
-  inputHashes: z.strictObject({
-    source: packHashSchema, controls: packHashSchema, references: packHashSchema,
-    profile: packHashSchema, runtime: packHashSchema,
-  }),
+  inputHashes: packValidationInputHashesSchemaV1,
   evidencePaths: z.array(packPathSchema).max(128),
   scope: z.enum(["offline", "native", "product-capture"]),
   fidelityThreshold: z.number().min(0).max(1).nullable(),
   reason: packTextSchema.nullable(), decisionRecordId: packIdSchema.nullable(),
 });
 export type PackValidationRecordV1 = z.infer<typeof packValidationRecordSchemaV1>;
+export const packValidationArtifactSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  validationId: packIdSchema,
+  check: z.enum(packValidationChecksV1),
+  testId: packIdSchema,
+  testVersion: packVersionSchema,
+  status: z.enum(["passing", "failing", "blocked", "not-run"]),
+  inputHashes: packValidationInputHashesSchemaV1,
+  scope: z.enum(["offline", "native", "product-capture"]),
+  fidelityThreshold: z.number().min(0).max(1).nullable(),
+  reason: packTextSchema.nullable(),
+  effectiveMode: z.enum(["sandboxed", "non-sandboxed"]).nullable(),
+  evidence: z.array(z.strictObject({
+    path: packPathSchema,
+    role: z.enum(["source", "style", "tokens", "theme", "layout", "test-fixture", "built-js", "built-css",
+      "source-map", "font", "icon-original", "icon-transformed", "capture", "test-evidence", "license"]),
+    mime: packFileSchemaV1.shape.mime,
+    byteCount: z.number().int().positive().max(packLimitsV1.outputBytes),
+    sha256: packHashSchema,
+  })).max(packLimitsV1.files),
+  details: packJsonValueSchema,
+});
+export type PackValidationArtifactV1 = z.infer<typeof packValidationArtifactSchemaV1>;
+export const packRightsReviewSchemaV1 = z.strictObject({
+  licenseText: z.string().min(1).max(packLimitsV1.textBytes).refine((value) => value.trim().length > 0),
+  restrictions: z.array(packTextSchema).min(1).max(32),
+  attribution: packTextSchema,
+  confirmRedistributionRights: z.literal(true),
+});
+export type PackRightsReviewV1 = z.infer<typeof packRightsReviewSchemaV1>;
+export const packRightsAttestationSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  authorId: z.literal("local-author"),
+  candidateHash: packHashSchema,
+  rightsSourceHash: packHashSchema,
+  rightsHash: packHashSchema,
+  licensePath: packPathSchema,
+  licenseSha256: packHashSchema,
+  confirmRedistributionRights: z.literal(true),
+  recordedAt: packTimeSchema,
+});
+export type PackRightsAttestationV1 = z.infer<typeof packRightsAttestationSchemaV1>;
 const manifestFields = {
   schemaVersion: z.literal(1), identity: packIdentitySchemaV1, compatibility: packCompatibilitySchemaV1,
   runtimeManifestHash: packHashSchema,

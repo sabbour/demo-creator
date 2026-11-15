@@ -487,7 +487,7 @@ authorize tools or bypass validation. F3 remains Proposed, acceptance Planned,
 and implementation blocked on F2 and separate approval. Lead owns the canonical
 follow-up; Integrations owns eventual implementation.
 
-Local dictation has a separate proposed process-boundary decision in
+Local dictation has a separate process-boundary decision in
 [ADR 0012](./0012-local-composer-dictation.md). It inserts editable text only;
 it never sends a transcript automatically.
 

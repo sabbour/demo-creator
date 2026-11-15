@@ -1,20 +1,25 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import { randomUUID } from "node:crypto";
+import { chromium } from "playwright-core";
 import * as ts from "typescript";
 
 type MockNode = {
   id: string;
   className: string;
   textContent: string;
+  value: string;
   children: MockNode[];
   childNodes: MockNode[];
+  attributes: Map<string, string>;
   action?: () => unknown;
   classList: { add(...names: string[]): void };
   append(...items: MockNode[]): void;
   replaceChildren(...items: MockNode[]): void;
+  querySelector(selector: string): MockNode | null;
   setAttribute(name: string, value: string): void;
   remove(): void;
 };
@@ -23,6 +28,7 @@ type RendererContext = Record<string, unknown> & {
   activeProjectFilePath: string | null;
   activeProjectLayoutVersion: 1 | 2 | undefined;
   settingsProjectFilePath: string | null;
+  settingsProjectPath: MockNode;
   settingsProjectControls: MockNode;
   project: { id: string; name: string; editions: unknown[] } | null;
   lastDialog?: MockNode;
@@ -36,8 +42,10 @@ function mockNode(tag: string, textContent = ""): MockNode {
     id: "",
     className: tag,
     textContent,
+    value: "",
     children,
     childNodes: children,
+    attributes: new Map<string, string>(),
     classList: {
       add(...names) {
         node.className = [node.className, ...names].filter(Boolean).join(" ");
@@ -49,7 +57,20 @@ function mockNode(tag: string, textContent = ""): MockNode {
     replaceChildren(...items) {
       children.splice(0, children.length, ...items);
     },
-    setAttribute() {},
+    querySelector(selector) {
+      const matches = (item: MockNode) =>
+        selector.startsWith(".")
+          ? item.className.split(/\s+/u).includes(selector.slice(1))
+          : item.id === selector.replace(/^#/u, "");
+      const nested: MockNode[] = [];
+      const visit = (item: MockNode) => {
+        nested.push(item);
+        item.children.forEach(visit);
+      };
+      children.forEach(visit);
+      return nested.find(matches) ?? null;
+    },
+    setAttribute(name, value) { node.attributes.set(name, value); },
     remove() {}
   };
   return node;
@@ -112,11 +133,12 @@ function makeRendererContext(): RendererContext {
     chatCandidate: null,
     chatUndoId: null,
     settingsTitle: { textContent: "" },
-    settingsProjectPath: { textContent: "", setAttribute() {}, tabIndex: -1 },
+    settingsProjectPath: mockNode("settings-project-path"),
     settingsProjectControls: mockNode("settings-project-controls"),
     settingsProjectState: null,
     settingsProjectError: "",
     settingsWorkBusy: false,
+    activeSettingsSection: "project",
     settingsDialog: { open: true },
     settingsSearchQuery: "",
     recentProjects: [],
@@ -135,10 +157,57 @@ function makeRendererContext(): RendererContext {
       section.append(mockNode("h2", title), mockNode("p", description));
       return section;
     },
+    settingsSection: (title: string, description?: string) => {
+      const section = mockNode("section");
+      section.className = "panel-section settings-subsection";
+      section.append(mockNode("h3", title));
+      if (description) section.append(mockNode("p", description));
+      return section;
+    },
+    settingsRow: (label: string, description?: string) => {
+      const element = mockNode("div");
+      element.className = "settings-connection-row";
+      const copy = mockNode("div");
+      copy.className = "settings-connection-copy";
+      copy.append(mockNode("h4", label));
+      if (description) {
+        const text = mockNode("p", description);
+        text.className = "settings-row-description";
+        copy.append(text);
+      }
+      const controls = mockNode("div");
+      controls.className = "settings-row-control";
+      element.append(copy, controls);
+      return { element, copy, controls };
+    },
+    fluentInput: (props: Record<string, unknown>) => {
+      const wrapper = mockNode("span");
+      const input = Object.assign(mockNode("input"), {
+        value: String(props.value ?? ""),
+        readOnly: Boolean(props.readOnly)
+      });
+      for (const [name, value] of Object.entries(props)) {
+        if (typeof value === "string") input.setAttribute(name, value);
+      }
+      wrapper.append(input);
+      wrapper.querySelector = (selector: string) => selector === "input" ? input : null;
+      return wrapper;
+    },
+    createFluentDropdown: (_options: unknown[], value: string) => {
+      return Object.assign(mockNode("select"), { value });
+    },
     textElement: (_tag: string, text: string) => mockNode("text", text),
-    button: (label: string, action: () => unknown) => {
+    labelFor: (label: string, control: MockNode) => {
+      const field = mockNode("label");
+      field.append(mockNode("span", label), control);
+      return field;
+    },
+    button: (label: string, action: () => unknown, options: Record<string, unknown> = {}) => {
       const result = mockNode("button", label);
       result.action = action;
+      result.className = String(options.className ?? "");
+      result.setAttribute("data-appearance", String(options.appearance ?? ""));
+      result.setAttribute("data-icon", String(options.iconName ?? ""));
       return result;
     },
     document: {
@@ -187,10 +256,352 @@ async function readRendererSource(): Promise<string> {
   return readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
 }
 
+test("every Settings destination has a decorative icon and one pane heading", async () => {
+  const source = await readRendererSource();
+  for (const [section, icon] of [
+    ["copilot", "settings-category-icon"],
+    ["voice", "settings-category-voice-icon"],
+    ["pack-preview", "settings-category-pack-preview-icon"],
+    ["video", "settings-category-video-icon"],
+    ["permissions", "settings-category-permissions-icon"]
+  ]) {
+    const navigationItem = new RegExp(
+      `<div id="settings-category-${section}"[\\s\\S]*?<span id="${icon}" class="nav-icon" aria-hidden="true"><\\/span>[\\s\\S]*?<span class="nav-label">`,
+      "u"
+    );
+    assert.match(source, navigationItem, `${section} has an icon and visible label.`);
+  }
+  assert.match(source, /fluentCopilotIcon\("nav-icon"\)/u);
+  for (const [icon, name] of [
+    ["settings-category-voice-icon", "microphone"],
+    ["settings-category-pack-preview-icon", "document"],
+    ["settings-category-video-icon", "video"],
+    ["settings-category-permissions-icon", "shield"]
+  ]) {
+    assert.match(source, new RegExp(`\\["${icon}", "${name}", "nav-icon"\\]`, "u"));
+  }
+  assert.match(source, /fluentIconContainerElement\("folder", "settings-project-icon"\)/u);
+  assert.match(source, /<h2 id="settings-title">Copilot<\/h2>/u);
+  assert.doesNotMatch(source, /settings-local-voice-title|<h3>Pack preview<\/h3>/u);
+});
+
+test("settings search selects the first matching category and checks all categories for empty results", async () => {
+  const source = await readRendererSource();
+  const node = () => ({
+    hidden: false,
+    textContent: "",
+    attributes: new Map<string, string>(),
+    classList: {
+      toggle(name: string, enabled: boolean) {
+        const values = new Set(this.value.split(/\s+/u).filter(Boolean));
+        if (enabled) values.add(name);
+        else values.delete(name);
+        this.value = [...values].join(" ");
+      },
+      value: ""
+    },
+    setAttribute(name: string, value: string) {
+      this.attributes.set(name, value);
+    },
+    removeAttribute(name: string) {
+      this.attributes.delete(name);
+    }
+  });
+  const refreshedSections: string[] = [];
+  const context: Record<string, any> = {
+    settingsSearchQuery: "voice",
+    activeSettingsSection: "video",
+    settingsCategory: node(),
+    settingsVoiceCategory: node(),
+    settingsPackPreviewCategory: node(),
+    settingsVideoCategory: node(),
+    settingsPermissionsCategory: node(),
+    settingsProjectsHeading: node(),
+    settingsProjectList: node(),
+    settingsTitle: node(),
+    settingsCopilotResults: node(),
+    settingsVoiceResults: node(),
+    settingsPackPreviewResults: node(),
+    videoToolsPane: { host: node() },
+    permissionPane: { host: node() },
+    settingsProjectResults: node(),
+    settingsProjectEmpty: node(),
+    settingsSearchNoResults: node(),
+    settingsProjectFilePath: null,
+    knownProjects: () => [],
+    projectPathIdentity: (filePath: string) => filePath,
+    isActiveProjectPath: () => false,
+    project: null,
+    refreshSettingsSection: (section: string) => refreshedSections.push(section)
+  };
+  const applySearch = loadFunction(source, "applySettingsSearch", context as RendererContext);
+
+  applySearch();
+  assert.equal(context.activeSettingsSection, "voice");
+  assert.equal(context.settingsTitle.textContent, "Voice input");
+  assert.equal(context.settingsVoiceResults.hidden, false);
+  assert.equal(context.settingsSearchNoResults.hidden, true);
+  assert.deepEqual(refreshedSections, ["voice"]);
+
+  context.settingsSearchQuery = "not-a-setting";
+  applySearch();
+  assert.equal(context.settingsSearchNoResults.hidden, false);
+});
+
+test("a pending enrichment setting can be reversed by saving the opposite value", async () => {
+  const source = await readRendererSource();
+  const context = makeRendererContext();
+  const filePath = "C:\\projects\\test\\demo.yaml";
+  context.settingsProjectFilePath = filePath;
+  context.settingsProjectState = { autoEnrichResources: false, status: "pending" };
+  context.settingsWorkBusy = false;
+  context.settingsProjectError = "";
+  context.resourcePolicy = null;
+  context.updateSettingsCloseControl = () => {};
+  context.renderSettingsProjectListSelection = () => {};
+  context.renderSettingsProjectPane = () => {};
+  context.isActiveProjectPath = (path: string) => path === filePath;
+  const calls: unknown[][] = [];
+  (context.window as { demoCreator: Record<string, (...args: unknown[]) => unknown> })
+    .demoCreator.setProjectAutoEnrichment = async (...args) => {
+      calls.push(args);
+      return { autoEnrichResources: true, status: "saved" };
+    };
+
+  await loadFunction(source, "saveProjectEnrichmentSetting", context)(true);
+
+  assert.deepEqual(calls, [[filePath, true]]);
+  assert.deepEqual(context.settingsProjectState, { autoEnrichResources: true, status: "saved" });
+  assert.equal(context.settingsWorkBusy, false);
+});
+
+test("project settings show a save error and recovery action when state is already loaded", async () => {
+  const source = await readRendererSource();
+  const context = makeRendererContext();
+  const filePath = "C:\\projects\\test\\demo.yaml";
+  context.settingsProjectFilePath = filePath;
+  context.settingsProjectState = { autoEnrichResources: true, status: "saved" };
+  context.settingsProjectError = "The setting could not be saved.";
+  context.knownProjects = () => [{ name: "Test", projectFilePath: filePath }];
+  context.projectPathIdentity = (value: string) => value;
+  context.isActiveProjectPath = () => false;
+  context.projectSettingsStatusText = () => "Saved: On.";
+  context.retryProjectEnrichmentSetting = async () => {};
+  context.fluentSwitch = () => {
+    const input = Object.assign(mockNode("input"), {
+      checked: true,
+      addEventListener() {}
+    });
+    return Object.assign(mockNode("label"), {
+      querySelector: () => input
+    });
+  };
+  const renderProjectSettings = loadFunction(source, "renderSettingsProjectPane", context);
+  renderProjectSettings();
+
+  const allText = (node: MockNode): string =>
+    [node.textContent, ...node.children.map(allText)].filter(Boolean).join(" ");
+  const hasRetry = (node: MockNode): boolean =>
+    (node.id === "retry-project-enrichment" && node.textContent === "Retry settings read") ||
+    node.children.some(hasRetry);
+  assert.match(allText(context.settingsProjectControls), /The setting could not be saved\./);
+  assert.equal(context.settingsProjectControls.children.some(hasRetry), true);
+});
+
+test("project Settings shows the full path and a bordered delete action", async () => {
+  const source = await readRendererSource();
+  const context = makeRendererContext();
+  const filePath = "C:\\Users\\author\\Projects\\Customer demo\\demo.yaml";
+  context.settingsProjectFilePath = filePath;
+  context.knownProjects = () => [{ name: "Customer demo", projectFilePath: filePath }];
+  context.isActiveProjectPath = () => false;
+  loadFunction(source, "renderSettingsProjectPane", context)();
+
+  const allNodes = (node: MockNode): MockNode[] => [node, ...node.children.flatMap(allNodes)];
+  const pathInput = allNodes(context.settingsProjectPath).find((node) => node.value === filePath);
+  assert.ok(pathInput, "The complete project path stays visible and selectable in the path field.");
+  assert.equal(pathInput.attributes.get("aria-label"), `Project file: ${filePath}`);
+  const deletion = allNodes(context.settingsProjectControls).find((node) => node.id === "settings-delete-project");
+  assert.ok(deletion);
+  assert.equal(deletion.textContent, "Delete project");
+  assert.match(deletion.className, /button-danger/u);
+  assert.equal(deletion.attributes.get("data-appearance"), "secondary");
+  assert.equal(deletion.attributes.get("data-icon"), "delete");
+});
+
+test("deleting the viewed project is blocked while its enrichment setting is pending", async () => {
+  const source = await readRendererSource();
+  const context = makeRendererContext();
+  const filePath = "C:\\projects\\inactive\\demo.yaml";
+  context.settingsProjectFilePath = filePath;
+  context.settingsProjectState = { autoEnrichResources: false, status: "pending" };
+  context.isActiveProjectPath = () => false;
+  let transitionBlocks = 0;
+  context.blockProjectTransitionForSettings = () => {
+    transitionBlocks++;
+    return true;
+  };
+  let deletePreparations = 0;
+  const api = (context.window as {
+    demoCreator: Record<string, (...args: unknown[]) => unknown>;
+  }).demoCreator;
+  api.prepareProjectDelete = async () => {
+    deletePreparations++;
+    return { kind: "unavailable" };
+  };
+
+  await loadFunction(source, "requestProjectDelete", context)(filePath);
+
+  assert.equal(transitionBlocks, 1);
+  assert.equal(deletePreparations, 0);
+});
+
 function hasMigrationSetting(context: RendererContext): boolean {
-  return context.settingsProjectControls.children.some((section) =>
-    section.className.includes("settings-action-row")
-  );
+  const containsMigration = (node: MockNode): boolean =>
+    node.textContent === "Migrate storage layout" || node.children.some(containsMigration);
+  return containsMigration(context.settingsProjectControls);
+}
+
+class ResourceTestNode {
+  id = "";
+  className = "";
+  textContent = "";
+  value = "";
+  disabled = false;
+  inert = false;
+  checked = false;
+  parentElement: ResourceTestNode | null = null;
+  dataset: Record<string, string> = {};
+  children: ResourceTestNode[] = [];
+  attributes = new Map<string, string>();
+  action?: () => unknown;
+
+  constructor(readonly tagName: string) {}
+
+  append(...items: ResourceTestNode[]): void {
+    for (const item of items) {
+      item.parentElement = this;
+      this.children.push(item);
+    }
+  }
+
+  replaceChildren(...items: ResourceTestNode[]): void {
+    this.children = [];
+    this.append(...items);
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, value);
+  }
+
+  addEventListener(): void {}
+
+  click(): void {
+    if (!this.disabled) this.action?.();
+  }
+}
+
+function resourceTestNodes(root: ResourceTestNode): ResourceTestNode[] {
+  return [root, ...root.children.flatMap(resourceTestNodes)];
+}
+
+function findResourceTestNode(
+  root: ResourceTestNode,
+  predicate: (node: ResourceTestNode) => boolean
+): ResourceTestNode | undefined {
+  return resourceTestNodes(root).find(predicate);
+}
+
+async function waitForResourceTest(predicate: () => boolean, message: string): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  assert.fail(message);
+}
+
+function makeResourceRendererContext(
+  getProjectSettings: (filePath: string) => Promise<unknown>,
+  acquireResources: (...args: unknown[]) => Promise<unknown>
+): Record<string, unknown> & {
+  content: ResourceTestNode;
+  window: { demoCreator: Record<string, (...args: unknown[]) => unknown> };
+  resourceBusy: boolean;
+  resourceEnriching: boolean;
+  resourcePolicy: unknown;
+  resourcePolicyError: string;
+} {
+  const content = new ResourceTestNode("section");
+  const context: Record<string, unknown> & {
+    content: ResourceTestNode;
+    window: { demoCreator: Record<string, (...args: unknown[]) => unknown> };
+    resourceBusy: boolean;
+    resourceEnriching: boolean;
+    resourcePolicy: unknown;
+    resourcePolicyError: string;
+  } = {
+    project: { id: "project-1", name: "Test", references: [], editions: [] },
+    savedProject: null,
+    view: { kind: "references" },
+    activeProjectFilePath: "C:\\projects\\test\\demo.yaml",
+    version: "version-1",
+    modelChoices: [],
+    selectedModelId: "",
+    resourceBusy: false,
+    resourceEnriching: false,
+    resourceTargetState: "idle",
+    resourcePolicy: null,
+    resourcePolicyPath: "",
+    resourcePolicyError: "",
+    resourceNotice: "",
+    resourceIntakeDraft: "",
+    resourceBatch: null,
+    resourceDetails: null,
+    projectConflict: false,
+    content,
+    isWorkspaceBusy: () => context.resourceBusy,
+    openSettings() {},
+    inputField: () => new ResourceTestNode("textarea"),
+    button: (label: string, action: () => unknown, options: { disabled?: boolean } = {}) => {
+      const node = new ResourceTestNode("button");
+      node.textContent = label;
+      node.action = action;
+      node.disabled = Boolean(options.disabled);
+      return node;
+    },
+    labelFor: (label: string, control: ResourceTestNode) => {
+      const field = new ResourceTestNode("label");
+      const text = new ResourceTestNode("span");
+      text.textContent = label;
+      field.append(text, control);
+      return field;
+    },
+    textElement: (tag: string, text: string, className = "") => {
+      const node = new ResourceTestNode(tag);
+      node.textContent = text;
+      node.className = className;
+      return node;
+    },
+    emptyState: (_icon: string, title: string, description: string) => {
+      const node = new ResourceTestNode("section");
+      node.textContent = `${title} ${description}`;
+      return node;
+    },
+    document: { createElement: (tag: string) => new ResourceTestNode(tag) },
+    window: { demoCreator: {
+      getProjectSettings: (filePath: unknown) => getProjectSettings(String(filePath)),
+      acquireResources,
+      cancelResourceEnrichment: () => {}
+    } },
+    render() {},
+    lockWorkspace() {},
+    flushChatMetadataBeforeProjectSwitch: async () => {},
+    flushProjectEdits: async () => {},
+    changed() {},
+    setNotice() {},
+    structuredClone
+  };
+  return context;
 }
 
 test("storage migration setting needs a known legacy layout and the active project", async () => {
@@ -301,4 +712,218 @@ test("layout migration keeps the legacy setting on cancel and removes it after s
   assert.equal(context.activeProjectLayoutVersion, 2);
   assert.equal(settingsRenders > rendersBeforeMigration, true);
   assert.equal(hasMigrationSetting(context), false);
+});
+
+test("resource settings failure offers Retry and blocks imports until the retry succeeds", async () => {
+  const source = await readRendererSource();
+  let settingsReads = 0;
+  const imports: unknown[][] = [];
+  const context = makeResourceRendererContext(async () => {
+    settingsReads++;
+    if (settingsReads === 1) throw new Error("Settings are unavailable.");
+    return { autoEnrichResources: false, suspendAutomaticEnrichment: false };
+  }, async (...args) => {
+    imports.push(args);
+    return { references: [], failures: [], notice: "" };
+  });
+  const renderReferences = loadFunction(source, "renderReferences", context as unknown as RendererContext);
+  context.render = () => {
+    context.content.replaceChildren();
+    renderReferences();
+  };
+  renderReferences();
+  await waitForResourceTest(() => Boolean(context.resourcePolicyError), "The failed settings read was not shown.");
+
+  const page = context.content.children[0]!;
+  const error = findResourceTestNode(page, node => node.attributes.get("role") === "alert");
+  assert.match(error?.textContent ?? "", /policy could not be loaded/i);
+  const retry = findResourceTestNode(page, node => node.tagName === "button" && node.textContent === "Retry");
+  const browse = findResourceTestNode(page, node => node.tagName === "button" && node.textContent === "Browse");
+  const add = findResourceTestNode(page, node => node.tagName === "button" && node.textContent === "Add");
+  assert.ok(retry && !retry.disabled, "A failed settings read must expose an enabled Retry button.");
+  assert.ok(browse?.disabled && add?.disabled, "Imports must stay blocked while policy settings are unknown.");
+  const acquireResources = loadFunction(source, "acquireResources", context as unknown as RendererContext);
+  await assert.rejects(async () => await acquireResources({ text: "https://example.test" }), /sending policy/i);
+  assert.equal(imports.length, 0, "A failed policy read must not start resource intake.");
+
+  retry.click();
+  await waitForResourceTest(() => context.resourcePolicy !== null, "Retry did not load the project policy.");
+  assert.equal(settingsReads, 2);
+  const loadedPage = context.content.children[0]!;
+  const loadedBrowse = findResourceTestNode(loadedPage, node => node.tagName === "button" && node.textContent === "Browse");
+  const loadedAdd = findResourceTestNode(loadedPage, node => node.tagName === "button" && node.textContent === "Add");
+  assert.ok(loadedBrowse && !loadedBrowse.disabled);
+  assert.ok(loadedAdd && !loadedAdd.disabled);
+  await acquireResources({ text: "https://example.test" });
+  assert.equal(imports.length, 1, "Resource intake starts after the settings retry succeeds.");
+});
+
+test("Cancel enrichment stays reachable while Resources controls are inert", async () => {
+  const source = await readRendererSource();
+  let cancellations = 0;
+  const context = makeResourceRendererContext(async () => ({}), async () => ({}));
+  context.resourceBusy = true;
+  context.resourceEnriching = true;
+  context.resourcePolicy = { autoEnrichResources: false, suspendAutomaticEnrichment: false };
+  context.resourcePolicyPath = context.activeProjectFilePath;
+  context.window.demoCreator.cancelResourceEnrichment = () => { cancellations++; };
+  const renderReferences = loadFunction(source, "renderReferences", context as unknown as RendererContext);
+  context.render = () => {
+    context.content.replaceChildren();
+    renderReferences();
+  };
+  renderReferences();
+  const page = context.content.children[0]!;
+  const controls = findResourceTestNode(page, node => node.className === "resource-controls");
+  const cancel = findResourceTestNode(page, node => node.tagName === "button" && node.textContent === "Cancel enrichment");
+  assert.ok(controls?.inert);
+  assert.ok(cancel && !cancel.disabled);
+  let ancestor = cancel.parentElement;
+  while (ancestor) {
+    assert.equal(ancestor.inert, false, "Cancel must not have an inert ancestor.");
+    ancestor = ancestor.parentElement;
+  }
+
+  Object.assign(context, {
+    sidebar: new ResourceTestNode("nav"),
+    workspaceBody: new ResourceTestNode("div"),
+    chatPanel: new ResourceTestNode("aside"),
+    saving: false,
+    generating: false,
+    chatBusy: false,
+    welcomeRequestActive: false,
+    welcomeStopping: false,
+    chatRequestActive: false,
+    projectTransitioning: false,
+    imageMarkupOpen: false
+  });
+  context.isWorkspaceBusy = loadFunction(source, "isWorkspaceBusy", context as unknown as RendererContext);
+  const lockWorkspace = loadFunction(source, "lockWorkspace", context as unknown as RendererContext);
+  lockWorkspace();
+  assert.equal(context.content.inert, false);
+  cancel.click();
+  assert.equal(cancellations, 1, "Cancel calls the enrichment cancellation action.");
+});
+
+function contrastRatio(foreground: string, background: string): number {
+  const luminance = (color: string): number => {
+    const values = color.match(/\d+/g)?.slice(0, 3).map(Number);
+    assert.ok(values?.length === 3, `Expected an RGB color, got ${color}.`);
+    const [red, green, blue] = values.map(value => {
+      const channel = value / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * red! + 0.7152 * green! + 0.0722 * blue!;
+  };
+  const first = luminance(foreground);
+  const second = luminance(background);
+  return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05);
+}
+
+test("Resources keeps a usable canvas and reachable controls at 720px wide", async () => {
+  const styles = await readFile(path.join(process.cwd(), "src", "renderer", "styles.css"), "utf8");
+  const profile = path.join(process.cwd(), `.resource-layout-${process.pid}-${randomUUID()}`);
+  await mkdir(profile);
+  let browserContext: Awaited<ReturnType<typeof chromium.launchPersistentContext>> | undefined;
+  try {
+    browserContext = await chromium.launchPersistentContext(profile, { headless: true });
+    const page = await browserContext.newPage();
+    await page.setContent(`<!doctype html><html lang="en"><head><meta charset="utf-8"><style>${styles}</style></head>
+      <body><main class="app-shell">
+        <header class="app-topbar" aria-label="Demo Creator window"></header>
+        <div id="workspace" class="workspace">
+          <nav id="sidebar" class="sidebar" aria-label="Main navigation"><h2>Projects</h2></nav>
+          <div id="projects-splitter" class="panel-splitter projects-splitter"></div>
+          <div class="main-panel">
+            <div class="workspace-commandbar">
+              <div class="workspace-command-status"><span class="save-state">Saved</span></div>
+              <div class="workspace-command-actions"><span>Workspace controls</span></div>
+            </div>
+            <div class="workspace-body">
+              <section id="canvas-host" class="canvas-host" aria-label="Project canvases">
+                <div class="canvas-tabs" role="tablist"><span role="tab">References</span></div>
+                <div class="canvas-work-area">
+                  <header class="canvas-header"><h2>References</h2></header>
+                  <section id="content" class="content">
+                    <div class="page">
+                      <div class="page-heading"><h1>References</h1><p class="page-description">Add source material.</p></div>
+                      <div class="resource-controls">
+                        <div id="resource-transfer-target" class="resource-transfer-target" aria-disabled="false">
+                          <div class="fui-Textarea"><textarea id="resource-intake-input" aria-label="Add a file or link" rows="2"></textarea></div>
+                          <div class="resource-intake-actions"><span class="resource-intake-hint">Add a file or link.</span>
+                            <button class="button" type="button">Browse</button><button class="button" type="button">Add</button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+                </div>
+              </section>
+              <div class="panel-splitter panel-splitter-chat"></div>
+              <aside id="chat-panel" class="chat-panel" aria-label="Chat"><header class="chat-header"><h2>Chat</h2></header></aside>
+            </div>
+          </div>
+        </div>
+      </main></body></html>`);
+
+    const measurements: Array<{ height: number; canvas: number; resources: number; contrast: number }> = [];
+    for (const height of [450, 900]) {
+      await page.setViewportSize({ width: 720, height });
+      await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+      const dimensions = await page.evaluate(() => {
+        const canvas = document.querySelector<HTMLElement>("#canvas-host")!;
+        const content = document.querySelector<HTMLElement>("#content")!;
+        const target = document.querySelector<HTMLElement>("#resource-transfer-target")!;
+        return {
+          canvasHeight: canvas.getBoundingClientRect().height,
+          contentHeight: content.clientHeight,
+          documentWidth: document.documentElement.scrollWidth,
+          viewportWidth: document.documentElement.clientWidth,
+          contentWidth: content.clientWidth,
+          contentScrollWidth: content.scrollWidth,
+          border: getComputedStyle(target).borderTopColor,
+          background: getComputedStyle(target).backgroundColor
+        };
+      });
+      const contrast = contrastRatio(dimensions.border, dimensions.background);
+      assert.ok(dimensions.canvasHeight >= 160, `${height}px viewport canvas was ${dimensions.canvasHeight}px high.`);
+      assert.ok(dimensions.contentHeight > 0, `${height}px viewport Resources content has no usable height.`);
+      assert.ok(dimensions.documentWidth <= dimensions.viewportWidth, `${height}px viewport has horizontal overflow.`);
+      assert.ok(dimensions.contentScrollWidth <= dimensions.contentWidth, `${height}px Resources content has horizontal overflow.`);
+      assert.ok(contrast >= 3, `The intake border contrast was ${contrast.toFixed(2)}:1.`);
+      const input = page.getByRole("textbox", { name: "Add a file or link" });
+      await input.scrollIntoViewIfNeeded();
+      assert.ok(await input.isVisible(), `${height}px viewport must show the Resources input after scrolling.`);
+      for (const label of ["Browse", "Add"]) {
+        const action = page.getByRole("button", { name: label });
+        await action.scrollIntoViewIfNeeded();
+        const bounds = await action.boundingBox();
+        assert.ok(bounds && bounds.height > 0 && bounds.width > 0, `${height}px viewport must expose ${label}.`);
+      }
+
+      await page.locator("body").click({ position: { x: 1, y: 1 } });
+      let intakeFocused = false;
+      for (let attempt = 0; attempt < 12 && !intakeFocused; attempt++) {
+        await page.keyboard.press("Tab");
+        intakeFocused = await input.evaluate(element => document.activeElement === element);
+      }
+      assert.equal(intakeFocused, true, "Keyboard focus must reach the intake field.");
+      const focus = await input.evaluate(element => ({
+        outlineWidth: getComputedStyle(element).outlineWidth,
+        outlineStyle: getComputedStyle(element).outlineStyle
+      }));
+      assert.equal(focus.outlineWidth, "2px");
+      assert.equal(focus.outlineStyle, "solid");
+      measurements.push({
+        height,
+        canvas: Math.round(dimensions.canvasHeight),
+        resources: dimensions.contentHeight,
+        contrast: Number(contrast.toFixed(2))
+      });
+    }
+    console.log(`Resources viewport evidence: ${JSON.stringify(measurements)}`);
+  } finally {
+    await browserContext?.close();
+    await rm(profile, { recursive: true, force: true });
+  }
 });

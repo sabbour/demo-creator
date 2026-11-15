@@ -14,14 +14,13 @@ import { packRuntimeProfileV1 } from "../src/shared/packs.js";
 import {
   computePackContentHash,
   stringifyPackManifestYaml,
-  validatePackManifest,
   validatePackPackageBytes,
 } from "../src/shared/pack-validation.js";
 import {
   makeBinding,
   makeCandidate,
-  makeEvidenceMap,
   makeReview,
+  makeReceipt,
   makeWorkspace,
   sha256,
 } from "./pack-creator-fixtures.js";
@@ -159,8 +158,49 @@ async function makeExecutableFixture(): Promise<{
   executableDraft: PackDraftPackageV1;
 }> {
   const workspace = makeWorkspace();
+  const profile = workspace.brief.requestedCompatibility.renderProfiles[0]!;
+  const image = Uint8Array.from(Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/rV8AAAAASUVORK5CYII=",
+    "base64",
+  ));
+  const receipts = (["screenshot", "dom", "styles"] as const).map((representation) => {
+    const evidenceId = `evidence-${representation}`;
+    const bytes = representation === "screenshot"
+      ? image
+      : new TextEncoder().encode(JSON.stringify({ representation, fixture: true }));
+    return {
+      ...makeReceipt(evidenceId, Buffer.from(bytes).toString("base64")),
+      representation,
+      filePath: `source/${evidenceId}.${representation === "screenshot" ? "png" : "json"}`,
+      byteCount: bytes.byteLength,
+      sha256: sha256(bytes),
+      productBuild: "fixture-product-build",
+      renderProfile: profile,
+      provenance: {
+        kind: "public-web" as const,
+        workspaceId: workspace.workspaceId,
+        workspaceRevision: workspace.revision,
+        workspaceGeneration: 1,
+        browserId: "00000000-0000-4000-8000-000000000001",
+        browserOwnerGeneration: 1,
+        navigationGeneration: 1,
+        url: "https://example.com",
+      },
+    };
+  });
+  workspace.selectedEvidence = receipts;
   let draftPackage: PackDraftPackageV1 | undefined;
-  const evidence = makeEvidenceMap(workspace.selectedEvidence);
+  const evidence = new Map(receipts.map((receipt) => [
+    receipt.evidenceId,
+    {
+      bytes: receipt.representation === "screenshot"
+        ? image
+        : new TextEncoder().encode(JSON.stringify({ representation: receipt.representation, fixture: true })),
+      mimeType: receipt.representation === "screenshot" ? "image/png"
+        : "application/json",
+      licenseBytes: new TextEncoder().encode("Fixture license text."),
+    },
+  ]));
   const store = {
     async saveDraft(_snapshot: PackWorkspaceSnapshotV1, draft: PackDraftPackageV1) {
       draftPackage = draft;
@@ -169,7 +209,12 @@ async function makeExecutableFixture(): Promise<{
   const creator = new PackCreatorService(workspace, {
     model: {
       isModelAvailable: (modelId) => modelId === "model-live",
-      generatePackCandidate: async () => makeCandidate(workspace),
+      async generatePackCandidate() {
+        const candidate = makeCandidate(workspace);
+        candidate.selectedEvidenceIds = receipts.map((receipt) => receipt.evidenceId);
+        candidate.components[0]!.evidenceIds = receipts.map((receipt) => receipt.evidenceId);
+        return candidate;
+      },
     },
     evidenceReader: {
       async read(receipt) {
@@ -180,7 +225,7 @@ async function makeExecutableFixture(): Promise<{
     },
     store,
   });
-  creator.start({ binding: makeBinding(workspace), review: makeReview(workspace) });
+  creator.start({ binding: makeBinding(workspace), review: makeReview(workspace, receipts) });
   for (let attempt = 0; attempt < 100; attempt++) {
     if (creator.currentSnapshot().request?.status === "completed") break;
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -189,6 +234,7 @@ async function makeExecutableFixture(): Promise<{
   assert.equal(snapshot.request?.status, "completed");
   await creator.saveDraft(makeBinding(snapshot));
   assert.ok(draftPackage);
+  const sourceDraft = draftPackage;
 
   const compiler = new PackBuildService({
     resolveDirectory: "C:\\pack-library-test",
@@ -220,48 +266,57 @@ async function makeExecutableFixture(): Promise<{
     build: built.result,
   };
 
-  const manifest = built.draftPackage.manifest;
-  const evidencePath = manifest.references[0]!.filePath;
-  const rights = manifest.references[0]!.rights;
-  if (rights.status !== "reviewed") throw new Error("The fixture evidence needs reviewed rights.");
-  const licensePath = rights.licensePath;
-  // This storage-only fixture does not establish real product capture or runtime isolation.
-  const executable = validatePackManifest({
-    ...manifest,
-    status: "executable-candidate",
-    productBuild: { status: "captured", value: "fixture-product-build" },
-    rights: {
-      status: "reviewed",
-      licensePath,
-      restrictions: ["Fixture use only."],
-      attribution: "Synthetic persistence-test evidence.",
-      sourceRevisionHash: null,
+  // These synthetic check outputs exercise library storage only; they do not prove capture fidelity or runtime isolation.
+  const validationService = new PackCreatorService(builtSnapshot, {
+    model: {
+      isModelAvailable: () => false,
+      async generatePackCandidate() { throw new Error("Not used."); },
     },
-    validation: manifest.validation.map((record) => ({
-      ...record,
-      status: "passing",
-      evidencePaths: ["controls", "evidence", "rights", "fidelity", "isolation"].includes(record.check)
-        ? [evidencePath] : [],
-      scope: record.check === "fidelity" ? "product-capture"
-        : record.check === "isolation" ? "native" : "offline",
-      fidelityThreshold: record.check === "fidelity" ? 0.9 : null,
-      reason: null,
-    })),
-    blockedReasons: [],
-  });
-  const manifestYaml = stringifyPackManifestYaml(executable);
-  const packageBytes = new TextEncoder().encode(manifestYaml);
-  validatePackPackageBytes(
-    packageBytes,
-    built.draftPackage.files.map((file) => ({ ...file, kind: "file" as const })),
-    sha256,
-  );
+    evidenceReader: { async read() { throw new Error("Not used."); } },
+    store,
+    acceptanceChecks: {
+      async runFidelity(draft) {
+        const profileIds = draft.manifest.compatibility.renderProfiles.map((profile) => profile.profileId);
+        return {
+          status: "passing",
+          reason: null,
+          evidence: profileIds.flatMap((profileId) => [
+            { label: `${profileId}-overlay`, mime: "image/png" as const, bytes: image },
+            { label: `${profileId}-side-by-side`, mime: "image/png" as const, bytes: image },
+          ]),
+          fidelityThreshold: 0.9,
+          profileIds,
+        };
+      },
+      async runIsolation() {
+        return {
+          status: "passing",
+          reason: null,
+          evidence: [{
+            label: "native-isolation-storage-fixture",
+            mime: "text/plain",
+            bytes: new TextEncoder().encode("Synthetic storage-test evidence."),
+          }],
+          effectiveMode: "sandboxed",
+        };
+      },
+    },
+  }, built.draftPackage);
+  const rightsReviewed = validationService.reviewPackRights({
+    licenseText: "Synthetic persistence-test license.",
+    restrictions: ["Fixture use only."],
+    attribution: "Synthetic persistence-test evidence.",
+    confirmRedistributionRights: true,
+  }, makeBinding(builtSnapshot));
+  const validatedSnapshot = await validationService.validateCandidate(makeBinding(rightsReviewed));
+  await validationService.saveDraft(makeBinding(validatedSnapshot));
+  const executableDraft = draftPackage!;
   return {
     snapshot,
-    sourceDraft: draftPackage!,
+    sourceDraft,
     builtSnapshot,
     builtDraft: built.draftPackage,
-    executableDraft: { manifest: executable, manifestYaml, files: built.draftPackage.files },
+    executableDraft,
   };
 }
 

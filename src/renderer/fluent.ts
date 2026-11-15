@@ -32,6 +32,7 @@ import {
 } from "@fluentui/react-components";
 import {
   ArrowLeftRegular,
+  ArrowDownloadRegular,
   ArrowRedoRegular,
   ArrowRightRegular,
   AddRegular,
@@ -63,6 +64,7 @@ import {
   PanelRightExpandRegular,
   SaveRegular,
   SearchRegular,
+  ShieldRegular,
   SettingsRegular,
   ShareScreenStartRegular,
   SquareMultipleRegular,
@@ -77,6 +79,7 @@ import { ComposerSettings, type ComposerSettingsState } from "./composer-setting
 
 export const fluentIcons = {
   add: AddRegular,
+  download: ArrowDownloadRegular,
   "arrow-left": ArrowLeftRegular,
   "arrow-right": ArrowRightRegular,
   "arrow-redo": ArrowRedoRegular,
@@ -111,6 +114,7 @@ export const fluentIcons = {
   share: ShareRegular,
   "share-screen": ShareScreenStartRegular,
   send: ArrowUpRegular,
+  shield: ShieldRegular,
   settings: SettingsRegular,
   stop: StopRegular,
   subtract: SubtractRegular,
@@ -120,8 +124,10 @@ export const fluentIcons = {
 
 export type FluentIconName = keyof typeof fluentIcons;
 
-const colorScheme = matchMedia("(prefers-color-scheme: dark)");
-let activeTheme = colorScheme.matches
+const colorScheme = typeof matchMedia === "function"
+  ? matchMedia("(prefers-color-scheme: dark)")
+  : null;
+let activeTheme = colorScheme?.matches
   ? webDarkTheme
   : webLightTheme;
 const mountedRoots = new Set<MountedRoot>();
@@ -256,7 +262,7 @@ export function installFluentProvider(root: HTMLElement): void {
   const mounted = mountFluentRoot(root, () => surface);
   root.classList.add("fluent-app-root");
   installThemeStyles();
-  colorScheme.addEventListener("change", (event) => {
+  colorScheme?.addEventListener("change", (event) => {
     activeTheme = event.matches ? webDarkTheme : webLightTheme;
     installThemeStyles();
     for (const provider of themeProviders) {
@@ -411,6 +417,14 @@ export function fluentChatError(text: string, requestId: string, retry: () => vo
         React.createElement("p", null, requestId ? `Request ID: ${requestId}` : "No request ID was returned.")
       )
     )));
+}
+
+export function fluentWarningCallout(text: string): HTMLElement {
+  return fluentNode(React.createElement(
+    MessageBar,
+    { intent: "warning", layout: "multiline", className: "settings-warning-callout", role: "alert" },
+    React.createElement(MessageBarBody, null, text)
+  ));
 }
 
 export function fluentChatProgress(label: string): HTMLElement {

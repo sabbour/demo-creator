@@ -52,9 +52,20 @@ import { configureAuthorVideoTools } from "./video-context.js";
 import { VideoToolsStore } from "./video-tools-store.js";
 import { registerVideoToolsIpc } from "./video-tools-ipc.js";
 import { LocalVoiceService } from "./voice-service.js";
-import { WhisperProcessAdapter } from "./voice-process-adapter.js";
+import { FoundryVoiceAdapter } from "./voice-foundry-adapter.js";
+import { VoiceModelInstaller } from "./voice-model-installer.js";
+import {
+  WindowsVoiceProcessSupervisor,
+  getFoundryVoiceWorkerPath,
+  getVoiceSupervisorManifestPath,
+  getVoiceSupervisorPath
+} from "./voice-process-supervisor.js";
 import { registerLocalVoiceIpc } from "./voice-ipc.js";
-import { getLocalVoiceSetupStatus } from "./voice-runtime-manifest.js";
+import {
+  getFoundryVoiceModelCacheDirectory,
+  getFoundryVoiceSetupStatus
+} from "./voice-runtime-manifest.js";
+import { voiceIpcChannels } from "../shared/voice.js";
 import { registerReviewScriptClipboardHandler } from "./review-script-clipboard.js";
 import { resourceTransferInputs, windowsCopiedFiles } from "./resource-transfer.js";
 import type { ResourceIntakeInput } from "./resource-intake.js";
@@ -484,9 +495,11 @@ const packPreviewHost: PackPreviewHost = new PackPreviewHost({
   onEvent: event => packWorkspaces.handlePreviewEvent(event),
   onClosed: (reason, binding) => packWorkspaces.handlePreviewClosed(binding, reason)
 });
+let packIconCollections!: PackIconCollectionWorkspaceService;
 const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceService({
   store: packStore,
   model: copilot,
+  getIconCollections: () => packIconCollections,
   createEvidenceStore: () => new PackCreatorEvidenceStore(),
   browserOwners: packOwners,
   workspaceOwnerDirectory: (workspaceId) => {
@@ -514,7 +527,7 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
   }
 });
 const packIconCollectionStore = new PackIconCollectionStore(app.getPath("userData"));
-const packIconCollections = new PackIconCollectionWorkspaceService({
+packIconCollections = new PackIconCollectionWorkspaceService({
   store: packIconCollectionStore,
   library: packLibrary,
   chooseSourceFiles: async (window) => {
@@ -641,8 +654,49 @@ function voiceOwnerForWindow(window: BrowserWindow): string {
   }
   return owner;
 }
-const localVoiceService = new LocalVoiceService({
-  adapter: new WhisperProcessAdapter(null, null),
+const voiceSupervisorPaths = {
+  appPath: app.getAppPath(),
+  resourcesPath: process.resourcesPath,
+  isPackaged: app.isPackaged
+};
+const foundryVoicePaths = {
+  executablePath: process.execPath,
+  workerPath: getFoundryVoiceWorkerPath(voiceSupervisorPaths),
+  dataDirectory: path.join(app.getPath("userData"), "local-voice"),
+  modelCacheDirectory: getFoundryVoiceModelCacheDirectory(app.getPath("appData"))
+};
+const voiceProcessSupervisor = new WindowsVoiceProcessSupervisor(
+  getVoiceSupervisorPath(voiceSupervisorPaths),
+  getVoiceSupervisorManifestPath(voiceSupervisorPaths),
+  foundryVoicePaths
+);
+const foundryVoiceAdapter = new FoundryVoiceAdapter(foundryVoicePaths, voiceProcessSupervisor);
+const voiceModelInstaller = new VoiceModelInstaller(
+  foundryVoicePaths.modelCacheDirectory,
+  () => localVoiceService.busy,
+  async (window, source) => {
+    const result = await dialog.showOpenDialog(window, source === "zip" ? {
+      title: "Select a dictation model ZIP",
+      properties: ["openFile"],
+      filters: [{ name: "ZIP files", extensions: ["zip"] }]
+    } : {
+      title: "Select a dictation model folder",
+      properties: ["openDirectory"]
+    });
+    return result.canceled ? null : result.filePaths[0] ?? null;
+  },
+  () => foundryVoiceAdapter.prepareForModelInstall(),
+  () => foundryVoiceAdapter.finishModelInstall()
+);
+const localVoiceService: LocalVoiceService = new LocalVoiceService({
+  adapter: foundryVoiceAdapter,
+  canStart: () => !voiceModelInstaller.busy,
+  onUpdate: (owner, event) => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed() &&
+        voiceOwnerForWindow(mainWindow) === owner) {
+      mainWindow.webContents.send(voiceIpcChannels.changed, event);
+    }
+  },
   isTargetCurrent: (owner, projectId, editionIds) => {
     if (!mainWindow || mainWindow.isDestroyed() || voiceOwnerForWindow(mainWindow) !== owner) {
       return false;
@@ -724,7 +778,14 @@ registerLocalVoiceIpc({
   requireTrustedWindow: requireTrustedAppWindow,
   ownerForWindow: voiceOwnerForWindow,
   service: localVoiceService,
-  getSetupStatus: getLocalVoiceSetupStatus
+  getSetupStatus: async () => getFoundryVoiceSetupStatus(
+    foundryVoicePaths.modelCacheDirectory,
+    foundryVoiceAdapter.ready,
+    await foundryVoiceAdapter.modelInstalled()
+  ),
+  installModel: (window, owner, source) => voiceModelInstaller.install(window, owner, source),
+  cancelModelInstall: (owner) => voiceModelInstaller.cancel(owner),
+  openMicrophonePreferences: () => shell.openExternal("ms-settings:privacy-microphone")
 });
 
 registerProjectAutosaveIpc(ipcMain, autosave, requireTrustedAppWindow, (state) => {
@@ -988,6 +1049,7 @@ function createWindow(): void {
   window.webContents.on("render-process-gone", () => {
     permissionGeneration += 1;
     void localVoiceService.cancelOwner(voiceOwner);
+    void voiceModelInstaller.cancel(voiceOwner);
   });
   window.once("ready-to-show", () => {
     window.show();
@@ -1005,6 +1067,7 @@ function createWindow(): void {
   window.on("close", (event) => {
     permissionGeneration += 1;
     void localVoiceService.cancelOwner(voiceOwner);
+    void voiceModelInstaller.cancel(voiceOwner);
     if (
       allowCloseOnce ||
       window.webContents.isDestroyed() ||
@@ -1215,6 +1278,7 @@ ipcMain.handle("window:close-response", async (event, allowClose: unknown) => {
     return;
   }
   if (allowClose) {
+    await voiceModelInstaller.cancel(voiceOwnerForWindow(window));
     if (!await localVoiceService.cancelOwner(voiceOwnerForWindow(window))) {
       throw new Error("Local voice cleanup could not be confirmed. Keep the application open and try again.");
     }
@@ -1748,6 +1812,18 @@ if (hasSingleInstanceLock) {
     shutdownFlushing = true;
     void flushForClose(null).then(async (canClose) => {
       if (!canClose) { quitRequested = false; return; }
+      if (!await foundryVoiceAdapter.shutdown()) {
+        quitRequested = false;
+        if (!mainWindow || mainWindow.isDestroyed()) createWindow();
+        else {
+          await dialog.showMessageBox(mainWindow, {
+            type: "error",
+            title: "Speech process still running",
+            message: "The local speech process did not stop. Keep the application open and try again."
+          });
+        }
+        return;
+      }
       closing = true;
       await referenceBrowser.dispose().catch((error: unknown) =>
         console.error("Reference browser cleanup failed during shutdown:", error)

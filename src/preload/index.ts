@@ -16,7 +16,7 @@ import { chatStreamChannel, type ChatStreamEvent } from "../shared/chat-stream.j
 import { resourcePreviewChannels } from "../shared/reference-preview.js";
 import { createReferenceBrowserApi } from "./reference-browser.js";
 import { createBrowserAgentApi } from "./browser-agent.js";
-import { voiceIpcChannels } from "../shared/voice.js";
+import { voiceIpcChannels, voicePreferencesSchema } from "../shared/voice.js";
 import { welcomeChatChannels } from "../shared/welcome-chat.js";
 import { packCreatorIpcChannels as packChannels } from "../shared/pack-creator-ipc.js";
 import { packIconCollectionIpcChannels as iconPackChannels } from "../shared/pack-icon-collection-ipc.js";
@@ -94,6 +94,7 @@ const api: DesktopApi = {
   listPackEvidence: () => ipcRenderer.invoke(packChannels.listEvidence),
   selectPackEvidence: (binding, ids) => ipcRenderer.invoke(packChannels.selectEvidence, binding, ids),
   capturePackBrowserEvidence: (request) => ipcRenderer.invoke(packChannels.captureBrowserEvidence, request),
+  discardPackBrowserCapture: (request) => ipcRenderer.invoke(packChannels.discardBrowserCapture, request),
   reviewPackBrowserEvidenceRights: (review) => ipcRenderer.invoke(packChannels.reviewBrowserEvidenceRights, review),
   getPackSendDisclosure: (modelId) => ipcRenderer.invoke(packChannels.sendDisclosure, modelId),
   getPackLibraryAcceptanceData: (binding) => ipcRenderer.invoke(packChannels.acceptanceData, binding),
@@ -116,6 +117,13 @@ const api: DesktopApi = {
   ),
   setChatModelPreference: (modelId, reasoningEffort) =>
     ipcRenderer.invoke(appSettingsChannels.setChatModel, modelId, reasoningEffort),
+  getVoicePreferences: async () => voicePreferencesSchema.parse(
+    await ipcRenderer.invoke(appSettingsChannels.getVoicePreferences)
+  ),
+  setVoicePreferences: (preferences) => ipcRenderer.invoke(
+    appSettingsChannels.setVoicePreferences, voicePreferencesSchema.parse(preferences)
+  ),
+  openMicrophonePreferences: () => ipcRenderer.invoke(voiceIpcChannels.openMicrophonePreferences),
   packWorkspace: {
     create: (brief) => ipcRenderer.invoke("pack-workspace:create", brief),
     list: () => ipcRenderer.invoke("pack-workspace:list"),
@@ -137,10 +145,17 @@ const api: DesktopApi = {
     return () => ipcRenderer.removeListener(sandboxStatusChannels.changed, handler);
   },
   getLocalVoiceSetupStatus: () => ipcRenderer.invoke(voiceIpcChannels.setupStatus),
+  installLocalVoiceModel: (source) => ipcRenderer.invoke(voiceIpcChannels.installModel, source),
+  cancelLocalVoiceModelInstall: () => ipcRenderer.invoke(voiceIpcChannels.cancelModelInstall),
   startDictation: (request) => ipcRenderer.invoke(voiceIpcChannels.start, request),
   appendDictationAudio: (request) => ipcRenderer.invoke(voiceIpcChannels.appendAudio, request),
   finishDictationInput: (request) => ipcRenderer.invoke(voiceIpcChannels.finishInput, request),
   cancelDictation: (request) => ipcRenderer.invoke(voiceIpcChannels.cancel, request),
+  onDictationChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, update: import("../shared/voice.js").VoiceDictationChangedEvent) => listener(update);
+    ipcRenderer.on(voiceIpcChannels.changed, handler);
+    return () => ipcRenderer.removeListener(voiceIpcChannels.changed, handler);
+  },
   copyReviewScript: (payload) => ipcRenderer.invoke(reviewScriptClipboardChannel, payload),
   getResourcePreview: (referenceId, expectedVersion) => ipcRenderer.invoke(resourcePreviewChannels.preview, referenceId, expectedVersion),
   refreshResourceLink: (referenceId, expectedVersion, allowHttp) => ipcRenderer.invoke(resourcePreviewChannels.refreshLink, referenceId, expectedVersion, allowHttp),

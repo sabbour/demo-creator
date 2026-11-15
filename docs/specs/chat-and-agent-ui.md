@@ -1300,291 +1300,224 @@ Normal Send sends the disclosed request without a second approval.
 
 #### Local voice dictation
 
-- **CHAT-45:** Add user-started dictation to the composer, not a voice command
-  agent. `package.json` has no Whisper/speech dependency; the inspected
-  `src` tree has no microphone, recorder, transcription service, or local
-  speech model integration. No local Whisper installation or usable model
-  is established by this design. Do not label the microphone ready until
-  the configured local engine/model passes a readiness check.
-
-  The microphone starts only on an explicit click or keyboard activation.
-  Request Windows microphone permission only then. Idle, requesting
-  permission, recording, transcribing, cancelled, and error states are
-  distinct. During recording, show **Recording locally**, elapsed time,
-  **Stop recording**, and **Cancel**. Stop releases the microphone before
-  transcription; Cancel discards audio and any pending result. Escape
-  cancels while the recording controls have focus. Turning a mic icon into
-  a hidden background recorder is not allowed.
-
-  Transcribe locally by default. Insert the transcript as editable text at
-  the captured composer caret/selection as plain text; never submit it,
-  create a candidate, save a story, resolve spoken mentions into selected
-  References, or execute a spoken instruction automatically. At the microphone
-  gesture, capture the target, draft revision, selection revision/range, and
-  insertion point before toolbar focus moves. Any intervening edit or logical
-  selection change invalidates automatic insertion, even if the old text or
-  caret later returns. Do not insert during IME composition.
-
-  If the draft or selection changed, offer **Insert transcript** into the
-  current draft or **Discard**; neither action replaces unrelated typed text.
-  Explicit Insert uses the current validated selection, rechecks the target
-  and length, applies once, updates existing mention ranges through the normal
-  composer edit path, and returns focus to the composer. For either insertion
-  path, calculate length after replacing the selected range. An edition or
-  project target change cancels and discards the job/result, including a
-  pending review; never carry it into another target.
-
-  Preserve typed text on failure; empty/silent input or empty successful
-  output returns **No speech detected**. A transcript that exceeds the
-  composer's remaining 12,000-character limit stays in a bounded local review
-  field for shortening or discard; do not truncate silently. Limit transcript
-  text to 16,000 characters and combined raw engine stdout/stderr to 64 KiB;
-  reject excess output with an explicit error. Character limits use JavaScript
-  UTF-16 code units, as the composer does. Send stays disabled during
-  permission/capture/transcription and cancellation cleanup, including its
-  keyboard and programmatic submit paths. A later deliberate Send includes
-  only the current composer text, never an uninserted review transcript; it
-  discards any pending review before following ordinary chat outbound rules.
-
-  Use the main-owned local subprocess adapter proposed in
+- **CHAT-45:** Add user-started local dictation to the composer with VS Code's
+  Foundry Local and `nemotron-3.5-asr-streaming-0.6b` approach. The selected
+  runtime and its sources are in
   [ADR 0012](../architecture/decisions/0012-local-composer-dictation.md).
-  Renderer capture and typed preload IPC supply bounded audio to main;
-  neither the model nor a renderer-supplied command chooses an executable
-  or file path. No browser `SpeechRecognition`, cloud speech API, SDK audio
-  attachment, or hidden network fallback is permitted. Dictation works
-  without Copilot sign-in once its local prerequisites are ready.
+  The worktree implements the baseline flow; the acceptance table records its
+  automated and device evidence. The Settings and composer UX amendment is
+  Proposed; its new acceptance criteria are Planned.
 
-  Runtime/model provisioning requires an explicit setup action with source,
-  license, version/digest, download size, disk and memory requirements, and
-  destination disclosed. Do not download, install, or launch a setup helper
-  silently on mic activation. An absent, incompatible, corrupt, or
-  over-budget engine/model shows **Set up local voice input** or a specific
-  error; typing remains available. The initial candidate engine is a pinned
-  Windows x64 CPU `whisper.cpp` b5454 prerelease at the v1.9.5 source commit,
-  with multilingual `ggml-base.bin`. ADR 0012 is the canonical record of the
-  exact source/archive/model revisions, digests, sizes, and public links.
-  Approved download-only static inspection matched the local archive/model
-  byte counts and SHA-256 digests and inspected the archive inventory; it did
-  not verify execution or a stable Windows package. ADR 0012 records the
-  proposed five-file subset, not a production-approved runtime.
-  Windows runtime compatibility, dynamic backend/CPU choice, complete
-  dependency pins/notices, signatures, supervisor/resource proof, packaged
-  offline execution, and authorized device checks remain readiness gates.
-  `production_eligible=false` and `runtime_verified=false`; source-only work
-  cannot set Ready. Device
-  permission/readiness is checked only through an explicit microphone gesture
-  after the non-device prerequisites pass; a missing gate never triggers a
-  hidden permission request or capture.
+  **First use.** The first **Dictate** action shows an inline introduction
+  beside the composer and requests microphone permission. Use a status
+  message, not a separate setup card. The introduction names the
+  model, its approximate download size, local data handling, and links to
+  model and license details and Voice Settings. Dismissal is saved; Voice
+  Settings can show the introduction again without starting capture.
 
-  **Local voice input in Settings and on first use — user-directed.** Add a
-  **Local voice input** section to existing Settings, not the setup wizard.
-  Show the setup state and one shared setup/download flow. On the first
-  attempted microphone use without setup, open or focus this section and
-  offer **Set up local voice input**; do not leave setup unreachable behind a
-  disabled microphone. The microphone action must have a truthful setup label
-  while unavailable for recording. Neither entry point downloads, installs,
-  starts a helper/engine, or requests microphone permission merely by opening
-  the offer. Keep the draft and typing available throughout setup.
+  After microphone access succeeds, the worker selects a cached model or
+  downloads a missing variant, then loads it. Permission denial stops before
+  worker startup or download. Opening the app or Voice Settings does not
+  start a download or capture. The Foundry native runtime is bundled with
+  the app.
 
-  Before enabling **Download**, show the main-owned disclosure for the exact
-  candidate: official source links, v1.9.5 source/b5454 prerelease identity,
-  archive and model revisions/digests, multilingual `ggml-base.bin`, licenses
-  and required notices, download bytes for each file and the total, required
-  disk space, and the resolved app-owned staging/setup destination. The
-  locally matched download sizes are 8,928,640 runtime-archive bytes and
-  147,951,465 model bytes, totaling 156,880,105 bytes. The inspected archive
-  contains 41 AMD64 PE files totaling 23,147,520 uncompressed bytes; the
-  proposed five-file subset totals 3,472,384 bytes. These counts do not
-  establish required staging/setup disk space or runtime compatibility.
-  Disclose automatic language detection without
-  translation and the approved two-inference-thread/2 GiB committed-memory
-  budget, including supporting threads and the absence of a RAM working-set
-  cap. Do not infer complete dependency closure, disk requirements, or notices
-  from the static inventory; the archive contains no license/notice files.
-  Until a complete verified provisioning manifest and those disclosures are
-  available, show the blocking reason and keep Download unavailable. The
-  matched downloads and static archive checks do not prove that this product
-  gate has passed; Download and readiness remain gated.
+  **Progress and cancellation — Proposed UX.** During a model download, show
+  **Downloading N%** and a circular progress indicator beside Send. Replace
+  the introduction with this inline status; do not show a separate setup card.
+  Selecting the indicator area offers **Cancel download** by pointer or
+  keyboard. Show a spinner while the model loads. The microphone control
+  names the current state and cancels preparation when selected again.
+  An accessible status announces preparation after 500 ms, then reports
+  phase changes and download progress. Capture begins while preparation runs;
+  audio is buffered locally and sent to the model in order.
 
-  Main owns the pinned manifest, source/redirect allowlist, expected sizes and
-  digests, executable/DLL allowlist, and destination. Proposed typed setup IPC
-  exposes status/progress, explicit download, and cancellation for that
-  manifest only; it is not an arbitrary downloader or file picker. Main
-  requires fresh consent bound to the displayed manifest and destination
-  before a download, and rejects stale consent or renderer-supplied URLs,
-  paths, versions, or command lines. Merely rendering Settings or activating
-  the microphone never issues a download request. Fetch only the pinned
-  artifacts, bound received bytes and disk use, verify digests and safe
-  archive contents, and reject unexpected files/backends. No installer,
-  downloaded script, helper, or engine runs as part of Download.
-  Runtime/model staging has its own manifest-specific disk bound; it does not
-  relax the 8 MiB audio job-file ceiling or 512 MiB model cap.
+  Composer dictation controls use icons with accessible names and tooltips.
+  Settings uses labelled controls for microphone selection, permissions,
+  testing, shortcuts, push-to-talk, downloads, and local-package installation.
 
-  Both entry points observe one main-owned provisioning job, not duplicate
-  downloads. Keep download, verification, cancelled, error, and files-present
-  states distinct from voice readiness. Report actual bytes received against
-  the pinned totals and the current verification stage; do not invent percent
-  completion, speed, or time remaining. **Cancel** aborts the transfer and
-  removes unverified partial staging without deleting valid existing setup.
-  Window close/hide or renderer loss also cancels an unfinished download;
-  cancelling the setup offer itself never records. If cleanup fails, report
-  the error and block another download or recording until resolved.
-  A network, space, digest, archive, or permission error offers explicit
-  **Retry** after cleanup, with a fresh disclosure/consent check; never retry,
-  resume after restart, change sources, or install silently. Typing remains
-  available on every branch.
+  **Cancel voice input** and Escape stop capture and the worker and discard
+  the current session's uninserted text. Closing or hiding the window, losing
+  the renderer, or changing the project or edition also stops the job. A
+  cleanup failure blocks another recording until cleanup succeeds. Network
+  and missing-model errors offer **Install from local package**. Selecting
+  **Dictate** again starts a new session.
 
-  After successful download/verification, show **Files downloaded — voice
-  input not ready** while any package, engine, supervisor, or device gate is
-  unmet. Download is not installation/execution or microphone approval.
-  Once all non-device prerequisites pass, a fresh explicit microphone gesture
-  may request device permission/checks under the recording contract above.
-  Never queue recording from the original setup attempt or mark Ready solely
-  because files exist. The Settings/first-use behavior is conditional on
-  verified prerequisites; all acceptance remains Planned.
+  **Local-package installation.** Network and model lookup errors provide a
+  local ZIP picker. The **Transcription models** section in Voice dictation
+  Settings provides **Install from local ZIP** and **Install from local
+  folder** pickers.
+  Installation shows status and supports cancellation. A dismissed picker
+  leaves the installed model unchanged; a successful import does not start
+  recording.
 
-  **Proposed typed job boundary.** Extend the existing shared types,
-  `DemoCreatorApi`, trusted main IPC handlers, and preload bridge; do not use
-  the Copilot invocation wrapper or add audio to `ChatUiState`. Proposed
-  identifiers below are not existing callable APIs. Each message has schema
-  field `schemaVersion: 1`; reject unknown fields and invalid types in main.
-  Reuse existing project/edition ID validation. Main assigns a UUID `jobId`;
-  generations, revisions, sequence numbers, and counts are non-negative safe
-  integers. Generations never wrap or get reused during the window lifetime;
-  revisions increase within a composer, and sequences start at zero per job.
+  Accept a Nemotron CPU package with its version folder, ONNX files, and
+  `genai_config.json`. Check OCI SHA-256 descriptors, supplied model identity,
+  archive paths, links, and package size. Stage imports outside the model
+  version directory. Reuse a cached version only when Foundry completion
+  metadata (`inference_model.json`) exists at the model root or an immediate
+  version directory, neither SDK download marker exists, and the model files
+  validate. Recheck the target after staging. If the path exists but does not
+  contain a valid model, fail without changing its files. Never replace or
+  delete an existing model version. Store model downloads and imports in
+  `path.join(app.getPath("appData"), "Code", "chatDictationModels")`, the VS
+  Code Stable model cache. Keep Foundry runtime data and logs under Demo
+  Creator's `app.getPath("userData")\local-voice` folder. The SDK uses a cached
+  model on later starts.
 
-  | Operation | Input and main-owned result |
+  **Settings and storage — Proposed UX.** Use one **Voice dictation** Settings
+  pane. Keep these rows and sections in order:
+
+  | Row or section | Required behavior |
   | --- | --- |
-  | `startDictation` | `{projectId, editionIds, draftRevision, selectionRevision}` for the current project and exact selected edition IDs. Main validates the target and trusted sender, returns `{jobId, generation}`, and binds them to the window/navigation and project generation. No draft text or selection contents leave the renderer. Refuse a concurrent job or failed prerequisite. |
-  | `appendDictationAudio` | `jobId`, `generation`, zero-based `sequence`, and an `ArrayBuffer` of little-endian PCM16. Accept only the next sequence; acknowledge `{nextSequence, acceptedPcmBytes}` after validation and bounded retention. Empty, odd-byte, oversized, duplicate, skipped, wrong-owner, or stale chunks fail closed. |
-  | `finishDictationInput` | `jobId`, `generation`, final `chunkCount` and `totalPcmBytes`. Send as soon as Stop releases capture and freezes its buffers. Main starts the non-renewable 180-second Stop deadline on receipt. Already buffered chunks may finish arriving under the one-chunk acknowledgement rule, but none may exceed the declared final counts. Transcription starts only after all declared bytes/chunks match. The promise returns one terminal result after process exit and stream closure. |
-  | `cancelDictation` | `jobId` and `generation`. Invalidate first; stop capture and cancel pending writes/inference. Acknowledge only after confirmed process-tree exit and cleanup, or return a cleanup error and keep new jobs blocked. Cancellation is idempotent for the same owner; it never affects a replacement job. |
+  | **Input device** | Offer **System default** and available microphones. Use the selected input for dictation and the microphone test. If a chosen device is unavailable, show an actionable error and let the author choose another input. |
+  | **Microphone permissions** | Describe desktop microphone access. **Open preferences** opens the operating system's microphone privacy settings. |
+  | **Test microphone** | **Test mic** records a short local sample and displays its input level. Request microphone permission first. End capture and discard the sample when testing ends or the pane closes. Nothing is stored or sent; testing does not transcribe audio, prepare a model, or start a download. |
+  | **Shortcut** | Let the author configure and save the dictation shortcut. Show the saved keys as chips. Report an unusable combination instead of silently replacing it. |
+  | **Push to talk** | When enabled, hold the shortcut to record and release it to stop and transcribe. When disabled, press the shortcut to start and press it again to stop recording. Repeated keydown events do not create duplicate jobs. Retain preparation cancellation, interruption cleanup, and explicit-Send safeguards. |
+  | **Transcription models** | Give each resolvable model a radio selector, name, status, and **Download** button. Use **Not installed · size**, **Downloading N%**, or **Installed**. Disable Download while that model downloads. Selecting a row does not download its model. An explicit Download action starts the transfer without microphone capture. |
 
-  Results echo `jobId` and `generation` and use a strict discriminated union:
-  `{kind: "transcript", text}`, `{kind: "no-speech"}`,
-  `{kind: "cancelled"}`, or `{kind: "error", code}`. Error codes distinguish
-  `not-ready`, `busy`, `stale-job`, `invalid-audio`, `audio-limit`,
-  `backpressure`, `engine-failed`, `invalid-output`, `output-limit`, `timeout`,
-  `resource-limit`, and `cleanup-failed`. Pre-job refusals return typed errors
-  without inventing a job ID. Raw engine text, stderr, paths, and exception
-  details never become error messages. Permission denial and device loss are
-  renderer capture errors; they cancel the matching main job. Invalid data
-  for the active job cancels that job; foreign/stale requests are inert
-  refusals and must not cancel a newer or differently owned job.
+  Show only models that the bundled Foundry runtime can resolve. Keep
+  `nemotron-3.5-asr-streaming-0.6b` as the multilingual runtime direction.
+  Before offering an English-only model, verify its alias, language support,
+  platform variant, and size in the Foundry catalog. Omit the English-only
+  row when runtime resolution fails. Use catalog sizes rather than copying
+  the reference's model names or 756 MB value.
 
-  Proposed initial ceilings are one dictation job, 120 seconds of audio,
-  mono 16 kHz signed 16-bit PCM, 64 KiB maximum IPC chunks with one unacknowledged
-  chunk, 4 MiB total PCM/WAV data, and 16 MiB of app-owned audio buffers.
-  Reject excess data in main, not only in the recorder. Stop capture at the
-  duration cap and show why. Bound each engine run to 180 seconds after Stop,
-  two inference threads, 2 GiB committed virtual memory, and a model file no
-  larger than 512 MiB. These limits are not measured performance or a promise
-  that every model fits; reject a model/runtime that cannot obey them.
+  Keep local ZIP/folder installation, runtime and model details, license
+  links, and the resolved storage path in **Transcription models**.
+  Model changes, downloads, and imports use main-owned model identities and
+  the existing serialized worker/cache boundary. Retire a warm worker before
+  changing its model or package. Microphone testing and dictation cannot
+  capture at the same time.
 
-  Capture converts finite samples to mono 16 kHz PCM16 before IPC; do not send
-  browser WebM/Opus or raw floating-point samples to this adapter. Bound
-  resampling, transfer copies, pending chunks, and WAV assembly within the
-  16 MiB aggregate app-owned audio-buffer ceiling. Keep only one chunk awaiting
-  acknowledgement; never build an unbounded IPC or recorder queue. If bounded
-  capture buffers cannot wait for an acknowledgement, stop and report
-  `backpressure`, not dropped samples or silent truncation. At Stop, release
-  all tracks and capture processors, freeze final counts, request finish, and
-  drain only that bounded captured tail. The deadline includes this drain and
-  process startup; it does not restart at spawn.
+  These screenshots are UX references from another app. Demo Creator uses its
+  own Fluent controls and does not copy that app's branding or assets. The
+  Settings crop excludes the account and repository sidebar.
 
-  **Proposed fixed process/audio contract.** Main adds a 44-byte RIFF/WAVE
-  header for PCM format `1`, one channel, 16,000 samples/second, 32,000
-  bytes/second, two-byte block alignment, and 16 bits/sample. Main rejects more
-  than 1,920,000 samples (3,840,000 PCM bytes), even below the 4 MiB ceiling.
-  At 120 seconds, WAV plus PCM is 3,840,044 bytes. Empty or all-zero PCM needs
-  no engine run. Do not infer reliable silence handling from CLI exit alone;
-  silent/noisy fixtures remain engine/device acceptance checks. Use the
-  manifest-owned absolute executable path, no shell, and exactly this argument
-  vector:
+  ![Reference screenshot from another app: Voice dictation Settings with input selection, microphone test, shortcut, push-to-talk, and model rows.](../architecture/decisions/images/0012-voice-settings-reference.png)
 
-  ```text
-  whisper-cli.exe --model <main-owned-pinned-model> --file - --threads 2 --processors 1 --no-gpu --language auto --duration 120000 --no-timestamps --no-prints
-  ```
+  ![Reference screenshot from another app: inline model download percentage and circular progress beside Send.](../architecture/decisions/images/0012-composer-download-reference.png)
 
-  The executable name above is not a PATH lookup; the model placeholder is
-  resolved only by main. On 2026-11-06, the author approved automatic language
-  detection with transcription in the detected language, without translation
-  or automatic Send. Do not pass `--translate`, `--detect-language`,
-  `--output-file`, or an extra VAD model. `--detect-language` exits without
-  transcription; on Windows,
-  `--output-file -` opens `CON` rather than stdout. `--duration 120000` limits
-  audio processing, not the wall-clock run. `--no-prints` does not suppress
-  all stderr.
+  The design amendment is recorded in
+  [ADR 0012](../architecture/decisions/0012-local-composer-dictation.md#settings-and-composer-ux-amendment--proposed).
+  The pane's status check does not
+  download or load a model. The worker supports Windows x64. Model files use
+  the VS Code Stable cache at
+  `path.join(app.getPath("appData"), "Code", "chatDictationModels")`.
+  Foundry data and logs stay under
+  Demo Creator's `app.getPath("userData")\local-voice` folder, outside
+  projects.
 
-  Pipe the WAV to binary stdin; honor write backpressure and close stdin at
-  its exact byte count. Drain stdout and stderr concurrently. Stdout is
-  unframed UTF-8 plain text, not JSON or a sequence of IPC messages. Decode
-  incrementally with fatal UTF-8 checks, including an incomplete final
-  sequence; reject NUL and controls other than tab/CR/LF. Normalize line
-  endings to LF and trim outer whitespace, but do not heuristically remove
-  transcript words. Count the 16,000-code-unit cap before trimming. Apply the
-  64 KiB combined byte cap before decoding; count and discard raw stderr
-  without logging or displaying it. On overflow, discard partial text and
-  terminate the job. No streaming text reaches the composer. Accept a result
-  only after stdin completion, stdout/stderr closure, exit code zero, no
-  supervisor violation, and an unchanged active job generation. Broken pipes,
-  abnormal exit, timeout, invalid UTF-8, and output overflow return typed
-  errors, never a partial transcript.
+  **Model and text privacy.** Run Foundry Local 2.2.1 with ONNX Runtime and
+  ONNX Runtime GenAI in a main-owned worker. Capture mono 16 kHz PCM16.
+  Keep audio and transcript text on the device during dictation. Do not write
+  audio or transcript scratch files. A later deliberate Send follows the
+  normal chat data rules. Demo Creator does not use VS Code's optional online
+  text cleanup.
 
-  Main uses the manifest, controlled working directory/environment, and
-  pre-inference Windows Job Object supervisor specified in ADR 0012. On
-  2026-11-06, the author approved two inference threads and a 2 GiB committed
-  virtual memory cap. Supporting threads are permitted; this is not a limit
-  of two total OS threads or a RAM working-set cap. The flags request the
-  inference-thread count, and the supervisor must enforce the memory cap.
-  An unsupported supervisor or unenforced limit keeps readiness false;
-  policy approval is not runtime proof. Never bypass containment to test the
-  real engine. On deadline or cancellation, invalidate the generation before
-  kill, stop
-  accepting audio/results, and await process-tree exit plus pipe closure.
-  Bound termination confirmation to five seconds; if exit cannot be confirmed,
-  return `cleanup-failed` and keep further jobs blocked. Do not release the
-  active slot merely because `kill` was requested.
+  **Composer text and session lifetime.** Stop releases capture and finalizes
+  the streaming session. A 20-minute automatic stop keeps the transcript.
 
-  This candidate writes no audio or transcript job files. Retain the 8 MiB
-  total job-file ceiling and abandoned-file cleanup gate; a future file-only
-  adapter would need an explicit contract amendment, not an automatic
-  fallback. Any cleanup is main-owned under app-owned user data, outside
-  projects, chat metadata, SDK directories, and shared OS temporary folders.
-  Remove abandoned job files before enabling capture on restart; if cleanup
-  fails, report it and block a new job until resolved.
+  Demo Creator retains final-only insertion into the composer; show interim
+  text in a bounded local dictation preview. VS Code streams text into its
+  input. This preserves Demo Creator's changed-draft protection while using
+  the same local runtime and setup flow.
+  At the Dictate gesture, capture the target, draft revision, selection
+  revision/range, and insertion point before toolbar focus moves.
+  Any intervening edit or logical selection change invalidates automatic
+  insertion, even when the previous text or caret returns. Do not insert
+  during IME composition.
 
-  Release audio buffers after delivery or any terminal failure/cancellation.
-  Keep at most one bounded review transcript, only in renderer memory until
-  Insert/Discard; starting another job requires resolving that review first.
-  After insertion/discard, release transcript references in both processes.
-  Do not persist the draft snapshot, review text, audio, or live job in chat
-  metadata, logs, telemetry, crash attachments, or project/SDK files. Buffer
-  release is not a claim of secure memory erasure. Inserted text is ordinary
-  composer text and leaves the app only through a later deliberate Send.
-  No recording or live job resumes after reopen.
+  Insert a successful final transcript as editable plain text at the captured
+  selection. Dictation does not submit, save a story, create a candidate,
+  select References from spoken mentions, or execute spoken instructions.
+  For a changed draft/selection, offer **Insert transcript** and
+  **Discard transcript**. Explicit Insert rechecks the current target,
+  selection, and length, applies once through the normal composer edit path,
+  updates mention ranges, and returns focus to the composer. A changed
+  project/edition discards the job and pending review rather than moving text
+  to another target.
 
-  Cancel, project switch, window close/hide, or renderer loss stops tracks,
-  terminates the owned engine job, removes scratch files, and invalidates late
-  results. A permission denial, missing device, engine crash, timeout,
-  low-memory condition, or cleanup error never starts cloud transcription.
-  Once inserted, transcript text follows ordinary composer sending rules;
-  local transcription does not imply that a later Send is local.
+  Preserve typed text on failure. Empty/silent input or an empty successful
+  result shows **No speech detected**. Keep the 12,000 UTF-16-code-unit composer
+  limit and 16,000-code-unit transcript/review limit. Calculate composer
+  length after replacing the selection. Excess composer text stays in the
+  bounded review field while the author adjusts the draft or discards it.
+  Reject transcript output above its limit. Send stays disabled during
+  permission, preparation, capture, finalization, and cleanup, across button,
+  keyboard, and programmatic paths. A later Send includes current composer
+  text and discards uninserted review text.
 
-  **Next source-only scope — Integrations Luna:** Implement this boundary,
-  bounded adapter, renderer lifecycle, and shared Settings/first-use setup
-  offer with synthetic PCM, controlled process streams, device fixtures,
-  and download-state fixtures. Verify acknowledgements/backpressure,
-  malformed chunks, byte/character limits, split and invalid UTF-8, stderr
-  overflow, startup/write/exit failures, Stop timeout, cancellation awaiting
-  exit, duplicate/late jobs, draft/selection/target changes, Insert/Discard,
-  and zero SDK/send/persistence calls. Check both setup entry points, complete
-  disclosure, no download before explicit consent, real progress/error state
-  mapping, Cancel/Retry/cleanup, preserved typing, and no engine/microphone
-  activation after download. Fixtures are test evidence only, not a
-  production engine or device. Keep readiness false until the complete pinned
-  package, supervisor, packaged offline fixture, and separately authorized
-  device checks pass. All CHAT-45 acceptance checks remain Planned.
+  **Typed job boundary and resource limits.** Reuse `DemoCreatorApi`,
+  trusted main IPC handlers, project/edition validation, and owner/generation
+  binding. The renderer supplies audio and revision tokens, never draft
+  contents, executable/model paths, library paths, URLs, or arguments.
+  Main assigns the job ID and generation. Reject unknown schema fields,
+  invalid types, foreign senders, and stale generations.
+
+  The streaming job contract is:
+
+  | Operation | Behavior |
+  | --- | --- |
+  | Start | Bind one active job to the trusted window and exact target. Admit an uncached model into preparation. Refuse unsupported platforms, concurrent jobs, or pending cleanup. |
+  | Append audio | Require the next zero-based sequence and valid PCM16. Retain the 64 KiB IPC chunk limit and one unacknowledged chunk. Acknowledge after bounded retention or SDK acceptance; never hide an unbounded worker queue behind acknowledgements. Stream once the model is ready; drain preparation audio first. |
+  | Status and transcript events | Carry job ID, generation, phase, reported progress, and bounded cumulative interim/final text. Handle refinements as replacements, not repeated appended words. Reject invalid output and ignore stale events. |
+  | Finish | Release capture, freeze final byte/chunk counts, drain the bounded tail, validate counts, and request the SDK's final result. Inference has already started during capture; do not retain the old inference-after-Stop rule or WAV/CLI protocol. |
+  | Cancel | Invalidate first, cancel preparation/audio work, terminate the owned process tree, and acknowledge after exit and cleanup. An unresolved exit returns a cleanup error and keeps the slot blocked. Repeated cancellation of the same job does not affect a newer one. |
+
+  Keep typed terminal results for transcript, no speech, cancellation, and
+  error. Preserve distinctions for not ready, busy, stale job, invalid audio,
+  audio limit, backpressure, engine failure, invalid output, output limit,
+  timeout, resource limit, and cleanup failure. Invalid active-job input
+  cancels that job; foreign or stale requests do not cancel another job.
+
+  Main starts the worker in a Windows Job Object before native SDK loading.
+  The worker has a 4 GiB committed-memory limit. Preparation buffers up to
+  16 MiB of audio; overflow stops capture with an error. Model lookup and
+  loading stop after at most 180 seconds. Finalization has a 180-second
+  deadline. The worker uses app-owned paths and a controlled environment
+  rather than project or PATH library discovery.
+
+  Keep at most one bounded review transcript in renderer memory until
+  Insert/Discard. Resolve it before another recording. Release audio and
+  transcript references after delivery, discard, failure, or cancellation.
+
+  **Warm-model amendment — Proposed.** The author wants later Dictate actions
+  to avoid loading the local model again. After a successful recording, keep
+  the loaded model available for the application lifetime. A recording starts
+  a fresh speech session and stops the microphone when it ends. The model
+  does not listen between recordings. First use still requires microphone
+  permission before model preparation.
+
+  A successful Stop or a silent recording finishes and disposes its speech
+  session before the next recording starts. Release its audio, queued work,
+  stream, partial text, final text, and callbacks; never deliver an earlier
+  recording's text to a later recording. A pending transcript review remains
+  governed by the existing Insert/Discard rules.
+
+  Cancel, interruption, a timeout, invalid data, or a worker failure invalidates
+  the recording first and terminates the worker process tree. A later
+  Dictate reloads the model after main confirms cleanup. A cleanup failure
+  keeps recording blocked. A new recording, cancellation, model installation,
+  or application shutdown cannot overtake the preceding cleanup.
+
+  The application closes the warm worker before it changes or removes the
+  installed model and before shutdown. A cancelled file picker leaves the
+  warm model in place. A failed installation preserves the installed model;
+  the next recording reloads it. This worktree has no model-uninstall action;
+  any future uninstall action and the proposed model-selection action use
+  the same exclusion and cleanup boundary. If the application observes that the loaded model's
+  files were removed or replaced outside the app, it retires the worker before
+  another recording.
+
+  Keep the existing per-recording audio, transcript, backpressure, privacy,
+  owner, generation, and 20-minute limits. Keep the 180-second preparation
+  and finalization deadlines; bound a stalled download and individual SDK
+  operations as described in the proposed amendment to
+  [ADR 0012](../architecture/decisions/0012-local-composer-dictation.md#warm-model-amendment--proposed).
+  At 20 minutes, stop capture and finalize the transcript.
+  Time spent idle between recordings does not consume a recording deadline.
+  The amendment is not implemented. Its acceptance criteria are Planned.
 
 #### Fluent UI 2 throughout the app
 
@@ -3694,12 +3627,10 @@ Failure and recovery checks remain Planned.
 | The post-create overview offers one clear first-story action (CHAT-67). | Create a project without References. Assert one primary Draft your first story action, secondary manual creation, optional References, and examples in Chat. Activate the primary action with a fake SDK; assert the existing description-only request, one visible request, exact disclosure, and unchanged review/Apply guards. Inspect overview and empty Chat at supported widths and 200% zoom for duplicate guidance and excess blank space. With diagnostics off and on, inspect data-sharing details by keyboard and screen reader; assert visible scope, correct included content, and preserved context removal and model controls. | Planned |
 | Expected empty chat history is success; restore failures remain actionable (CHAT-68). | Return absent metadata for a freshly created project; assert successful creation, empty project Chat, the normal edition target, and no warning. Separately return unreadable, corrupt, incompatible, and mismatched metadata, and fail a metadata write. Assert the specific recovery warning, preserved valid source, and metadata-only retry with no repeated project creation or replayed request. | Planned |
 
-### Proposed revision — all checks Planned
+### Proposed revision
 
-These checks do not inherit the baseline evidence below. Use fake SDK,
-protocol, device, and engine fixtures first. A future real microphone,
-network request, engine/model provisioning, or package change needs its own
-authorized implementation/validation task; none occurs during this design.
+These checks do not inherit the baseline evidence below. CHAT-45 includes
+worktree evidence; the other checks remain Planned.
 
 Exact first-turn request assertions below use an empty current Story session
 with no pending proposal. CHAT-60/61 define follow-up payload assertions.
@@ -3777,9 +3708,19 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Frame controls match the supplied reference and retain safe behavior (CHAT-36, 46). | Compare minimize, maximize/restore, and close against the supplied frame screenshot. In Electron, exercise each control by pointer and keyboard; verify accessible names, usable hit targets, and guarded close without changing project data. | Planned |
 | Copilot and GitHub icons stay distinct; the Copilot badge is slightly overlaid and truthful (CHAT-36). | Verify the Copilot product icon appears on Copilot-specific surfaces instead of a generic Fluent bot. Verify GitHub icons remain unchanged on GitHub-specific surfaces. Drive checking, ready, and failure states with a fake SDK; assert the green badge slightly overlaps the Copilot logo's lower-right edge only for confirmed readiness and the yellow badge appears on issue. Check the icon's accessible status and Settings action. | Planned |
 | The Fluent migration preserves existing behavior (CHAT-46). | Re-run the existing project save/reload/close, media/reference, model-readiness, canvas/history, responsive, keyboard, and source/metadata failure scenarios against the migrated renderer. Check dialogs, tooltips, dropdown search/selection, theme updates, focus, and screen-reader names. No resource/navigation feature expansion. | Planned |
-| Dictation is local, visible, and never auto-sends (CHAT-45). | Fake device/engine: explicit permission/start/Stop, editable caret insertion, typed-text preservation, silence, changed draft/selection/project, length overflow, and explicit Insert/Discard. Deny network and spy on SDK/Story saves; no speech path calls either. Verify offline operation without Copilot readiness. | Planned |
-| Voice setup and bounded cleanup fail honestly (CHAT-45). | Test absent/corrupt/wrong-version engine/model, denied/no device, bad PCM/chunks, duration/byte/memory/thread/process/time/file limits, crash, cancellation, close/hide/renderer loss, late result, restart leftovers, and deletion failure. Assert released tracks, owned-process cancellation, no silent provisioning, no logs of audio/text, no fallback, and preserved typed draft. | Planned |
-| A packaged local engine works within the proposed limits (CHAT-45). | After explicit setup approval, verify pinned runtime/model provenance, terms, Windows package execution, offline transcription from a synthetic audio fixture, cancellation, measured peak resources, and scratch cleanup. Real microphone UX is a separate explicitly authorized device check. SDK/type fixtures alone do not prove this. | Planned |
+| First Dictate starts setup after microphone access (CHAT-45). | Check the introduction, permission denial, cache miss, and cached load. Confirm startup and Settings do not start a download. | Partially verified: `test/voice-settings-entry.test.ts`, `test/voice.test.ts`, and `test/voice-foundry.test.ts`; Windows x64 model-download smoke on 2026-11-14. |
+| Download and load progress are visible and accessible (CHAT-45). | Check the progress ring, loading state, accessible announcement, icon names and tooltips, cancellation, and preserved draft. Exercise the flow with a screen reader. | Partially verified: `test/voice-settings-entry.test.ts`, `test/voice.test.ts`, and `scripts/renderer-shell-smoke.cjs --scenario=voice`. Screen-reader device check Planned. |
+| Failures and cancellation preserve the draft and support recovery (CHAT-45). | Exercise permission, network, model, disk, and process errors; cancel and retry; deliver late events. Check local-package recovery and cleanup. | Partially verified: `test/voice.test.ts`, `test/voice-foundry.test.ts`, and a real download cancellation and retry on Windows x64. |
+| Local packages and cached models load (CHAT-45). | Import a CPU ZIP and folder, reject bad checksums and paths, cancel installation, retain an existing model, reject incomplete cache metadata without changing bytes, and create an SDK target immediately before publication. Test recognition without network. | Partially verified: `test/voice-model-import.test.ts` and real CPU-folder import and transcription on Windows x64. Network-disconnected recognition Planned. |
+| Dictation is local, bounded, and never auto-sends (CHAT-45). | Check streaming, Stop, silence, invalid audio, backpressure, changed draft and target, and Insert/Discard. Confirm no automatic Send. | Partially verified: `test/voice.test.ts`, `test/voice-foundry.test.ts`, and Windows x64 synthetic-speech transcription. |
+| The Windows worker is contained and packaged (CHAT-45). | Check Job Object assignment, memory and cleanup limits, and the packaged native paths. Test the packaged app with a microphone. | Partially verified: `npm run test:voice-supervisor`, a clean SDK install, and transcription from the unpacked package layout on Windows x64. Packaged-app microphone check Planned. |
+| The warm model serves independent recordings (CHAT-45 amendment). | With the real SDK and installed model, transcribe distinct recordings in fresh sessions under one worker and one model load. Check model loaded state after session disposal, correct separate results, silence, and reuse after more than 180 seconds idle. | Planned |
+| Warm-worker cleanup and limits hold (CHAT-45 amendment). | Exercise concurrent start/stop/cancel, delayed and stale events, stalled operations, the 20-minute cap, resource and output limits, process failure, parent death, shutdown, model replacement, and failed cleanup. Assert bounded cleanup and a clean retry. | Planned |
+| One Voice dictation pane matches the Settings reference (CHAT-45 UX amendment). | Compare the pane with the cropped reference. Check row order, Input device with System default, permissions, Test microphone, Shortcut key chips, Push to talk, and Transcription models. Verify keyboard operation, accessible names, focus, supported widths, zoom, and light/dark/forced-colors modes. Opening the pane starts no capture or download. | Planned |
+| Microphone selection, permissions, and testing use the chosen local input (CHAT-45 UX amendment). | Select System default and a specific device, then test and dictate. Exercise denied permission and a removed device. Verify Open preferences opens OS microphone privacy settings. Check live levels, capture release on test end and pane close, no simultaneous test/dictation, no retained sample, no stored or sent audio, and no model preparation or download during testing. | Planned |
+| The configurable shortcut and push-to-talk preserve dictation safeguards (CHAT-45 UX amendment). | Save and reload a shortcut, check key chips, and reject an unusable combination. With push-to-talk enabled, hold to record and release to stop/transcribe; with it disabled, press to start and press again to stop. Exercise key repeats, preparation cancellation, denied permission, focus/window/target loss, changed drafts, IME, and cleanup failure. Assert one job, released capture, preserved typed text, and no automatic Send. | Planned |
+| Model rows reflect resolvable catalog entries and explicit installation (CHAT-45 UX amendment). | Resolve each offered alias through the bundled runtime. Verify English-only language/platform support and size before showing that option; omit an unresolved option. Exercise Not installed · size, Downloading N%, Installed, radio selection without transfer, explicit Download without capture, disabled Download during transfer, ZIP/folder import, cancellation, duplicate and concurrent imports, and an import during an SDK download. Assert that existing model files remain unchanged. | Planned |
+| Composer downloads stay inline beside Send (CHAT-45 UX amendment). | Compare the composer with the cropped reference during a real download and controlled progress events. Assert Downloading N% plus a circular progress indicator beside Send, no separate setup card, pointer/keyboard access to Cancel download, accessible announcements, draft preservation, cleanup before retry, and the existing Send gate. | Planned |
 | All three panels collapse, reopen, and resize without losing work (CHAT-47). | In Electron, collapse and reopen Projects, canvas workspace, and Chat. Resize each splitter by pointer and keyboard; check bounds, accessible values, minimum sizes, focus, recoverability, and no overflow at 640/720/800/1280 CSS pixels and 200% zoom. Confirm editor and composer state remains intact. | Planned |
 | One edition canvas preserves editing and Browser navigation (amended CHAT-48). | Assert no edition Changes tab. Open and close in-editor review while an edit buffer, selected item, and scroll position exist; preserve all three. Follow single-edition, batch, A2UI, and restored review navigation to the same Editor identity. Switch to Browser and back without losing work. Show no inactive Activity, Preview, Renders, or history controls. | Planned |
 | Editor review retains the separate Changes view's functions (amended CHAT-49). | Use a candidate with added, changed, removed, moved, and moved-and-edited items. Verify grouped filtering, complete values, counts, Before/Proposed and Before/Saved labels, Next/Previous, and inline field/order decorations. Test no matches, collapsed parents, removed-item fallback, retained applied review, and no-change results. Follow Chat and batch review links, close the list, and close the edition; check opener focus and unchanged candidate/source. | Planned |
@@ -3931,9 +3872,9 @@ native cards, original consent flow, and save contracts have the historical
 evidence above. The user-directed revision is Proposed, not a release claim.
 Deliver the Fluent renderer migration, one-step send, editor review, and
 bounded A2UI adapter through explicit implementation work, retaining existing
-manual editing and save/recovery guards. Enable voice only after engine/model
-setup, packaging, resource-limit, and offline checks pass. No automatic
-recording, model download, or network request is part of an upgrade.
+manual editing and save/recovery guards. Voice follows the first-use flow and
+acceptance evidence in CHAT-45. An upgrade does not start voice recording or
+download the speech model.
 
 Keep the M1 project schema unchanged for this chat revision. Any resource
 schema change belongs to its separate proposal; the requested physical
@@ -3968,12 +3909,7 @@ Candidate at the pinned upstream commit, not a stable release.
 
 Resolve these items before enabling their features:
 
-1. **Local speech adapter — implementation owner/Lead:** Select and verify
-   the exact Windows `whisper.cpp` build/model pair, executable invocation,
-   result format, provenance/terms, packaging, and enforceable resource limits.
-   No installed usable engine is established. This blocks voice readiness,
-   not typing or the rest of the chat revision; see ADR 0012.
-2. **F1 canvas session host — Integrations:** The ownership design gate is
+1. **F1 canvas session host — Integrations:** The ownership design gate is
    resolved by CHAT-50 and
    [ADR 0008's bounded technical decision](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#dynamic-canvas-and-session-integration--proposed):
    one fresh single-turn owner per explicit Send, retained for canvas-only
@@ -3986,15 +3922,15 @@ Resolve these items before enabling their features:
    SDK conversational owner across Sends is outside F1 and would need a new
    disclosure decision, not an assumed history-free SDK option. Proposed
    CHAT-60 instead supplies bounded app-selected history to fresh owners.
-3. **A2UI conformance — implementation owner:** Verify the vendored A2UI 1.0
+2. **A2UI conformance — implementation owner:** Verify the vendored A2UI 1.0
    Release Candidate schemas, catalog, fixture revision, and recorded digests
    against CHAT-7. Resolve any mismatch before enabling the adapter. Do not
    substitute another protocol version or fetch schemas at runtime.
-4. **Fluent migration — implementation owner:** Verify the pinned React and
+3. **Fluent migration — implementation owner:** Verify the pinned React and
    Fluent packages in Electron and complete the mounted-control inventory,
    theme updates, keyboard, accessibility, and visual checks. Pins or static
    markup do not prove completion.
-5. **Bundled skills — Lead:** Maintain the
+4. **Bundled skills — Lead:** Maintain the
    [F2 source/license contract](#f2-source-and-distribution-record).
    The author accepted `blader/humanizer` 3.1.0 as the exact source, not its
    distribution. Resolve included-file copyright boundaries, the planned
@@ -4002,11 +3938,11 @@ Resolve these items before enabling their features:
    attribution where text is adapted, and Wikipedia-derived text rights before
    packaging. Integrations owns eventual runtime implementation after F1 and
    those checks; F2 remains Proposed and its acceptance remains Planned.
-6. **Skill activation — Lead/implementation owner:** Define how the owning
+5. **Skill activation — Lead/implementation owner:** Define how the owning
    session selects a relevant default-enabled skill and reports activation or
    failure in Activity. Skills do not grant tool permissions or override
    factual, safety, or applicable writing requirements.
-7. **Skills marketplace — Lead:** The
+6. **Skills marketplace — Lead:** The
    [F3 source options and fixture proposal](#f3-source-options-and-fixture-catalog--proposed)
    record two documented choices: A, a pinned Anthropic public catalog with a
    reviewed skill-path allowlist, or B, skills.sh directory discovery with an
@@ -4019,9 +3955,9 @@ Resolve these items before enabling their features:
    document the proposal. F3 remains Proposed, acceptance Planned, and
    implementation blocked on F2 and separate approval. No Copilot marketplace
    compatibility, download, account, payment, or runtime approval is implied.
-8. **Job monitoring:** Set a stall window for each supported job type only
+7. **Job monitoring:** Set a stall window for each supported job type only
    after the runtime supplies enough real events to measure it.
-9. **Cross-edition batch — Lead:** Approve CHAT-54's explicit targets,
+8. **Cross-edition batch — Lead:** Approve CHAT-54's explicit targets,
    payload/response, whole-batch Apply/Undo, and canvas-review navigation
    exception before implementation. This replaces the one-selected-edition
    boundary only for that path. See C3/D1 in the authoritative completion plan.

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { chatModelPreferenceSchema, requestDiagnosticsSettingSchema, type ChatModelPreference } from "../shared/app-settings.js";
+import { defaultVoicePreferences, voicePreferencesSchema, type VoicePreferences } from "../shared/voice.js";
 import { parseProjectSettings } from "./project-settings-format.js";
 import { isSavedTools } from "./video-tools-settings-format.js";
 
@@ -17,6 +18,7 @@ interface DocumentV2 {
   schemaVersion: 2;
   copilot?: unknown;
   videoTools?: unknown;
+  voice?: unknown;
   projects?: Record<string, unknown>;
   packPreview?: unknown;
   showRequestDiagnostics?: boolean;
@@ -58,7 +60,7 @@ export class AppSettingsStore {
         const raw: unknown = JSON.parse(bytes.toString("utf8"));
         if (!isRecord(raw) || (raw.schemaVersion !== 1 && raw.schemaVersion !== 2)) throw new Error();
         const allowed = raw.schemaVersion === 1
-          ? ["schemaVersion", "copilot"] : ["schemaVersion", "copilot", "videoTools", "projects", "packPreview", "showRequestDiagnostics"];
+          ? ["schemaVersion", "copilot"] : ["schemaVersion", "copilot", "videoTools", "voice", "projects", "packPreview", "showRequestDiagnostics"];
         if (Object.keys(raw).some(key => !allowed.includes(key)) ||
             (raw.showRequestDiagnostics !== undefined && typeof raw.showRequestDiagnostics !== "boolean") ||
             (raw.copilot !== undefined && !isRecord(raw.copilot)) ||
@@ -72,6 +74,7 @@ export class AppSettingsStore {
           schemaVersion: 2,
           ...(raw.copilot === undefined ? {} : { copilot: raw.copilot }),
           ...(raw.videoTools === undefined ? {} : { videoTools: raw.videoTools }),
+          ...(raw.voice === undefined ? {} : { voice: raw.voice }),
           ...(raw.packPreview === undefined ? {} : { packPreview: raw.packPreview }),
           ...(typeof raw.showRequestDiagnostics === "boolean" ? { showRequestDiagnostics: raw.showRequestDiagnostics } : {}),
           ...(isRecord(raw.projects) ? { projects: raw.projects } : {})
@@ -193,6 +196,17 @@ export class AppSettingsStore {
   setRequestDiagnostics(enabled: boolean): Promise<void> {
     const validated = requestDiagnosticsSettingSchema.parse(enabled);
     return this.update(document => { document.showRequestDiagnostics = validated; });
+  }
+
+  async getVoicePreferences(): Promise<VoicePreferences> {
+    await this.ensureLoaded();
+    const parsed = voicePreferencesSchema.safeParse(this.document.voice);
+    return parsed.success ? structuredClone(parsed.data) : structuredClone(defaultVoicePreferences);
+  }
+
+  setVoicePreferences(value: unknown): Promise<void> {
+    const validated = voicePreferencesSchema.parse(value);
+    return this.update(document => { document.voice = validated; });
   }
 
   async getVideoTools(): Promise<unknown> {

@@ -70,11 +70,11 @@ function harness() {
   const context = {
     window: { demoCreator: api },
     packScreen: true, packSnapshot: null as typeof snapshot | null,
-    packExitGuard: null,
+    packExitGuard: null as (() => Promise<boolean>) | null,
     packOwner: null as typeof owner | null, packReferences: [] as unknown[],
     packReferenceGeneration: 0, packView: "references", packNotice: "",
     packChatBusy: false, packChatRequestActive: false, packChatState: null,
-    packChatDraftSaveTimer: null, packReturnComposer: null,
+    packChatDraftSaveTimer: null, packReturnComposer: null, packChatWorkspaceId: "",
     m1dBrowserPaneOpen: false, m1dBrowserNotice: "",
     canvasPanelCollapsed: false,
     m1dReferenceBrowserState: null as typeof state | null,
@@ -87,6 +87,7 @@ function harness() {
     },
     m1dBrowserCleanupRestoring: false, m1dBrowserCleanupRestoreError: null,
     m1dBrowserOperationPending: false,
+    m1dBrowserTabActive: false,
     m1dBrowserAgentState: { browserId: null, sharing: false, error: null },
     m1dOpeningClosePending: new Set<string>(), m1dDialogs: { busy: false },
     m1dAddressValue: "",
@@ -106,7 +107,7 @@ function harness() {
   const actions = runInNewContext(`${code}; ({updatePackWorkspace, openPackReference, closePackWorkspace, renderPackReferencePanel})`, context) as {
     updatePackWorkspace(value: typeof snapshot | null): Promise<void>;
     openPackReference(referenceId: string): Promise<void>;
-    closePackWorkspace(): Promise<void>;
+    closePackWorkspace(): Promise<boolean>;
     renderPackReferencePanel(page: FakeElement): void;
   };
   return { owner, snapshot, state, api, context, actions, closed, cleanup, ownedRequests };
@@ -172,6 +173,24 @@ test("cleanup failure blocks leaving until cleanup is complete", async () => {
   h.cleanup.delete("browser");
   await h.actions.closePackWorkspace();
   assert.equal(h.context.packScreen, false);
+});
+
+test("Pack References close shows the editor decision and Stay keeps References selected", async () => {
+  const h = harness();
+  const renderedViews: string[] = [];
+  h.context.m1dBrowserTabActive = true;
+  h.context.render = () => { renderedViews.push(h.context.packView); };
+  h.context.packExitGuard = async () => {
+    assert.equal(renderedViews.at(-1), "editor");
+    assert.equal(h.context.m1dBrowserTabActive, false);
+    return false;
+  };
+
+  assert.equal(await h.actions.closePackWorkspace(), false);
+  assert.deepEqual(renderedViews, ["editor", "references"]);
+  assert.equal(h.context.packScreen, true);
+  assert.equal(h.context.packView, "references");
+  assert.equal(h.context.m1dBrowserTabActive, true);
 });
 
 test("late reference results cannot replace a newer workspace", async () => {

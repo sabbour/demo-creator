@@ -12,6 +12,7 @@ import {
 } from "../shared/packs.js";
 import {
   computePackCandidateHash,
+  computePackValidationInputHashesV1,
   stringifyPackManifestYaml,
   validatePackCandidateOutput,
   validatePackManifest,
@@ -275,6 +276,10 @@ function outputMime(role: PackFileV1["role"]): PackFileV1["mime"] {
     : "text/javascript";
 }
 
+function receiptLicensePath(receipt: PackManifestV1["references"][number]): string | null {
+  return receipt.rights.status === "reviewed" ? receipt.rights.licensePath : null;
+}
+
 function compilerDiagnostics(
   result: BuildResult,
   packagePaths: ReadonlySet<string>,
@@ -518,10 +523,11 @@ export class PackBuildService {
     build: { result: PackBuildResultV1; entries?: Map<string, string> } | null,
   ): PackDraftPackageV1 {
     const buildRoles = new Set(["built-js", "built-css", "source-map"]);
-    const files = input.files.filter((file) => !buildRoles.has(
+    const files = input.files.filter((file) => !file.path.startsWith("checks/") && !buildRoles.has(
       input.manifest.files.find((record) => record.path === file.path)?.role ?? "",
     ));
-    const inventory = input.manifest.files.filter((record) => !buildRoles.has(record.role));
+    const inventory = input.manifest.files.filter((record) =>
+      !record.path.startsWith("checks/") && !buildRoles.has(record.role));
     for (const output of outputs) {
       files.push({ path: output.path, bytes: output.bytes });
       inventory.push(this.fileRecord(output.path, outputRole(output.path)!, output.bytes));
@@ -533,25 +539,48 @@ export class PackBuildService {
       builtEntry: result.status === "succeeded" ? build?.entries?.get(component.componentId) ?? null : null,
       buildHash: result.status === "succeeded" ? result.buildHash : null,
     }));
-    const validation = input.manifest.validation.map((record) => record.check !== "build"
-      ? record
-      : {
-        ...record,
-        status: result.status === "succeeded" ? "passing" as const
-          : result.status === "cancelled" || result.status === "not-run" ? "not-run" as const
-          : result.status === "blocked" ? "blocked" as const
-          : "failing" as const,
-        reason: result.status === "succeeded" ? null : result.status === "cancelled"
-          ? "Pack build was cancelled." : result.reason,
-      });
+    const validation = input.manifest.validation.map((record) => ({
+      ...record,
+      status: record.check === "schema" ? "passing" as const
+        : record.check === "build"
+          ? result.status === "succeeded" ? "passing" as const
+            : result.status === "cancelled" || result.status === "not-run" ? "not-run" as const
+            : result.status === "blocked" ? "blocked" as const : "failing" as const
+          : "not-run" as const,
+      evidencePaths: record.check === "rights" && input.manifest.rights.status === "reviewed"
+        ? [
+          input.manifest.rights.licensePath,
+          "rights/pack-attestation.json",
+          ...input.manifest.references.flatMap((receipt) => {
+            const path = receiptLicensePath(receipt);
+            return path ? [path] : [];
+          }),
+        ]
+        : [],
+      reason: record.check === "schema" ? null
+        : record.check === "build"
+          ? result.status === "succeeded" ? null
+            : result.status === "cancelled" ? "Pack build was cancelled." : result.reason
+          : "Run candidate validation after the current build.",
+    }));
+    const inputHashes = computePackValidationInputHashesV1({
+      components,
+      files: inventory,
+      references: input.manifest.references,
+      compatibility: input.manifest.compatibility,
+      runtimeManifestHash: input.manifest.runtimeManifestHash,
+      rights: input.manifest.rights,
+      build: result,
+    }, this.sha256);
+    const currentValidation = validation.map((record) => ({ ...record, inputHashes }));
     const manifest = validatePackManifest({
       ...input.manifest,
       status: "draft",
       components,
       files: inventory,
-      validation,
+      validation: currentValidation,
       build: result,
-      blockedReasons: validation.filter((record) => record.status !== "passing").map((record) => record.reason!),
+      blockedReasons: currentValidation.filter((record) => record.status !== "passing").map((record) => record.reason!),
     });
     const manifestYaml = stringifyPackManifestYaml(manifest);
     validatePackPackageBytes(

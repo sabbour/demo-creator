@@ -32,7 +32,9 @@ The roadmap must support a working authoring experience first. It must also defi
 ### Milestone status and specification index
 
 Use this index to find all milestone work, not only blocked authoring tasks.
-C0-C8 are work packages shared by the M1/M1b closeout, not product milestones.
+C0-C8 identify authoring work packages, not product milestones. The author
+deferred C7 to M4/M5 delivery on 2026-11-13; the remaining in-scope packages
+stay in M1/M1b closeout.
 F1-F3 are M1b follow-on proposals; F4 is a separate next-authoring-milestone
 proposal without a numbered milestone. Do not rename those packages as
 milestones or silently move them to M2.
@@ -49,11 +51,11 @@ prerequisite checks are complete.
 
 | Milestone or work boundary | Capability and canonical specifications | Current status and remaining work |
 | --- | --- | --- |
-| [M1](#m1--authoring-workspace) | Authoring workspace; [Demo pipeline](demo-authoring-pipeline.md) | Implemented baseline; closeout remains open. Resources, save/recovery/Undo, current integrated evidence, and final package checks are not all accepted. |
-| [M1b](#m1b--chat-and-canvas-authoring), C0-C8 | Chat, local editor canvases, Changes, cross-edition editing, project lifecycle, and physical folders; [Chat and agent UI](chat-and-agent-ui.md), [Demo pipeline](demo-authoring-pipeline.md) | Baseline implemented; requested revision and integrated acceptance remain open. Local editor canvases are not proof of an SDK-owned canvas session. C7 is final integration/package verification; C8 is explicit author acceptance, not a feature implementation task. |
-| M1/M1b, C5 | Resources and video evidence; [resource requirements](demo-authoring-pipeline.md), [quality gates](quality-gates.md) | The selected-Sonnet image-compatibility source implementation is Done. Parent directly reviewed all gates and preservation; 4 injected CopilotService fixtures and 13 pure renderer fixtures passed independently (17 total). Earlier owner copilot/resource runs loaded Resvg and do not count as non-native evidence. Actual selected-model, resource, and native acceptance remain open under C5/C7. Integrated/native intake and video quality/rights checks also remain open. Do not count local video extraction as end-to-end story use. |
-| M1/M1b, save and Undo gates | Autosave, reopen, recovery, and guarded Undo; [save contract](demo-authoring-pipeline.md), [chat persistence](chat-and-agent-ui.md#local-persistence-and-save-ordering) | Partial automated and earlier UI evidence; current integrated, human-dialog, and OS-level checks remain open. This is separate from M1c version checkpoints. |
-| M1b, CHAT-45 | Local voice input; [voice contract](chat-and-agent-ui.md#local-voice-dictation), [ADR 0012](../architecture/decisions/0012-local-composer-dictation.md) | Not delivered. Voice source implementation remains Active. Parent accepted all five cleanup corrections and the AudioContext retry fix; 27 offline checks passed. Production still injects nulls for the real Windows process supervisor and approved setup path, so implementation is not complete. The approved pinned archive and model were downloaded and SHA-256 verified; neither was installed or run, and no microphone was used. Static/source notice inspection is complete, but full notice provenance, Windows dependency/backend compatibility, resource-supervisor, and device/package checks remain open. Keep production Download and Ready disabled. Engine/setup and device acceptance remain open. A disabled microphone is not completion. |
+| [M1](#m1--authoring-workspace) | Authoring workspace; [Demo pipeline](demo-authoring-pipeline.md) | Implemented baseline; closeout remains open. Resources, save/recovery/Undo, and current integrated authoring evidence are not all accepted. The author deferred final package verification to M4/M5 delivery. |
+| [M1b](#m1b--chat-and-canvas-authoring), C0-C8 | Chat, local editor canvases, Changes, cross-edition editing, project lifecycle, and physical folders; [Chat and agent UI](chat-and-agent-ui.md), [Demo pipeline](demo-authoring-pipeline.md) | Baseline implemented; requested revision and integrated acceptance remain open. Local editor canvases are not proof of an SDK-owned canvas session. Voice, save/recovery/Undo, and the Resources critique stay in closeout. C7 final package verification is deferred; C8 remains Open for explicit author acceptance and M2 authorization. |
+| M1/M1b, C5 | Resources intake and critique; [resource requirements](demo-authoring-pipeline.md), [quality gates](quality-gates.md) | The selected-Sonnet image-compatibility source implementation is Done. Parent directly reviewed all gates and preservation; 4 injected CopilotService fixtures and 13 pure renderer fixtures passed independently (17 total). Earlier owner copilot/resource runs loaded Resvg and do not count as non-native evidence. Actual selected-model, resource, and native acceptance remain open. The Resources Impeccable critique is current closeout work. The author deferred video intake, quality/rights, and end-to-end story use to M2.4b/M4.1; local extraction does not complete that work. |
+| M1/M1b, save and Undo gates | Autosave, reopen, recovery, and guarded Undo; [save contract](demo-authoring-pipeline.md), [chat persistence](chat-and-agent-ui.md#local-persistence-and-save-ordering) | Focused checks passed 102/102. The isolated build passed the native close-dialog, save-during-close, crash-recovery, and guarded-Undo checks. The physical Alt+F4 keypress during Saving remains open; see [current evidence and remaining manual step](#save-and-undo-gate-evidence-for-2026-11-13). This is separate from M1c version checkpoints. |
+| M1b, CHAT-45 | Local voice input; [voice contract](chat-and-agent-ui.md#local-voice-dictation), [ADR 0012](../architecture/decisions/0012-local-composer-dictation.md) | Source implementation now includes a consent-bound Settings installer, pinned download and file verification, safe archive extraction, cancellation, and supervised transcription. `npm run typecheck`, 41 focused voice tests, `npm run test:voice-supervisor`, and harmless-child checks for the 2 GiB Job Object limit and process-tree cleanup pass. Production download and execution remain disabled because all four runtime approval flags are false. The first-microphone flow now opens Voice Settings and refreshes the current status. Redirect hosts beyond the pinned source origins need an author-approved allowlist. Isolated installation, recorded-audio transcription, packaged offline run, and device checks remain open. Acceptance remains Planned. |
 | [M1b follow-on F1](#explicit-follow-on-boundary), CHAT-50 | Real session-owned canvases and Activity; [owning-session contract](chat-and-agent-ui.md#canvas-and-owning-session-integration-proposed) | Source candidate, not native-accepted integration. Acknowledgement handling, owner/tool boundaries, real event wiring, round trips, and recovery verification remain open. Keep local editors usable without this integration. |
 | M1b follow-on F2, CHAT-51 | Four built-in skills; [source and distribution record](chat-and-agent-ui.md#f2-source-and-distribution-record) | Proposed; acceptance Planned. Depends on F1 and remaining source/distribution-rights checks, then runtime implementation and verification. |
 | M1b follow-on F3, CHAT-52 | Skills marketplace; [catalog and trust proposal](chat-and-agent-ui.md#f3-source-options-and-fixture-catalog--proposed) | Proposed; acceptance Planned. Depends on F2 and a provider/catalog/trust/account decision. No marketplace source is selected. |
@@ -61,10 +63,10 @@ prerequisite checks are complete.
 | [M1c](#m1c--project-version-history-and-github-publishing-proposed) | Local version checkpoints, history compare/restore, then GitHub publishing; [version history](project-version-history-and-github-publishing.md) | Proposed; acceptance Planned. Bounded initialization policy accepted, not full implementation. Autosave and C6 acceptance remain prerequisites; GitHub transfer is a separate stage with separate permissions. |
 | [M1d](#m1d--authenticated-reference-reading-proposed) | Authenticated reference browser; [live capture browser](live-capture-browser.md), [ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md) | Native evidence recorded for the synthetic-fixture handoff. This is not M1d acceptance. On 2026-11-11 at 10:14 Pacific, a user-approved native self-test passed Open, Takeover, and Return to `agent` at epoch 2. Return produced one fresh 1235×480 local viewport PNG, which was held in memory and then discarded. Local capture and closure also passed. The run recorded 0 external requests, 0 model calls, and 0 SDK calls. All 12 owned PIDs exited, and the 24 input hashes were unchanged. This run supersedes the 2026-11-06 Return failure at epoch 2; that failure record stays below. Physical input proof is still false. Full reference-reading/Send acceptance and explicit M1d acceptance remain open. Normal-app, real-web, and model access remain disabled. |
 | [M2.1](#m21--approve-production-contracts) | Pack/Demo schemas, compatibility, recipe/lock, runtime controls, and Preview feedback; [Pack format](product-pack-format.md), [Demo pipeline](demo-authoring-pipeline.md), [runtime controls](playback-and-stage-mode.md#published-demo-control-contract-proposed) | Proposed; acceptance Planned. Approve each production contract when implementation needs it, before the dependent work starts. M2.2 does not wait for all five. M2.1 is complete only when all five are approved. Specification drafts are not accepted contracts. None of the five is approved by this sequencing rule. |
-| [M2.2](#m22--build-the-standalone-pack-creator-and-local-library) | Standalone Pack Creator / Pack Builder, Pack-owned references, isolated component preview, and local immutable library; [Product Packs](product-packs.md#pack-builder), [library format](product-pack-format.md#local-library-and-later-pack-exchange) | Planned; no implementation acceptance recorded. User priority is Pack Creator, focused on creating the Azure portal Pack for testing. Requested direction: LLM-powered adaptive navigation through the existing app browser, with reusable structured output in the canonical Pack schema. This records priority only; it does not claim implementation, approval, or completion. It is not an M2 handoff: no C8 closeout, scope exception, or M2 authorization is recorded. Each part depends on the M2.1 contract that it uses; approve that contract before the part is implemented. Pack creation must work without an open Demo project; component preview and exact-version acceptance are part of this checkpoint. |
+| [M2.2](#m22--build-the-standalone-pack-creator-and-local-library) | Standalone Pack Creator / Pack Builder, Pack-owned references, isolated component preview, and local immutable library; [Product Packs](product-packs.md#pack-builder), [library format](product-pack-format.md#local-library-and-later-pack-exchange) | Planned; no implementation acceptance recorded. User priority is Pack Creator, focused on creating the Azure portal Pack for testing. Requested direction: LLM-powered adaptive navigation through the existing app browser, with reusable structured output in the canonical Pack schema. This records priority only; it does not claim implementation, approval, or completion. It is not an M2 handoff: the author narrowed closeout scope on 2026-11-13, but no C8 closeout or M2 authorization is recorded. Each part depends on the M2.1 contract that it uses; approve that contract before the part is implemented. Pack creation must work without an open Demo project; component preview and exact-version acceptance are part of this checkpoint. |
 | [M2.3](#m23--capture-the-first-selected-azure-portal-pack) | First selected Azure portal Pack and read-only capture; [Pack capture/fidelity](product-packs.md#reference-captures-and-fidelity-tests), [browser safety](live-capture-browser.md) | Planned; no accepted first Pack recorded. Depends on M2.2 and on the M2.1 contracts that capture uses; selected screens, provenance, rights, fidelity, and author acceptance remain required. M1d browser work does not complete this Pack. |
 | [M2.4a](#m24a--save-a-reference-grounded-recipe-and-compile-the-demo) | Saved production recipe/lock and compiled Demo; [production pipeline](demo-authoring-pipeline.md#repeatable-demo-production-proposed) | Planned. Depends on M2.1-M2.3 and an accepted exact Pack version. Implement provenance, typed stage outputs, invalidation, reset, and seek. |
-| [M2.4b](#m24b--produce-a-review-only-video-draft-and-timing-manifest) | Review-only video draft and timing manifest; [render profiles](render-and-delivery.md#render-profiles-proposed), [production evidence](quality-gates.md#production-evidence-and-output-profiles-proposed) | Planned. Depends on M2.4a and a verified FFmpeg/FFprobe pair. A draft does not satisfy final film acceptance. |
+| [M2.4b](#m24b--produce-a-review-only-video-draft-and-timing-manifest) | Review-only video generation and timing manifest; deferred C5 video intake, quality/rights, and end-to-end story use; [video evidence](demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed), [render profiles](render-and-delivery.md#render-profiles-proposed), [production evidence](quality-gates.md#production-evidence-and-output-profiles-proposed) | Planned. Depends on M2.4a and a verified FFmpeg/FFprobe pair. Complete the deferred video checks before using video evidence in production. Final video generation and output acceptance stay in M4.1/M4.2; a draft does not satisfy final film acceptance. |
 | [M2.4c](#m24c--deliver-one-dual-mode-demo-preview-canvas) | One SDK Demo Preview canvas with interactive and video-draft modes; [Preview feedback](demo-authoring-pipeline.md#demo-preview-canvas-and-feedback-proposed) | Planned. Depends on M2.4a, M2.4b, the accepted F1 adapter, and approved Preview registration/schema. This is neither the local authoring editor nor Pack Builder's component preview. |
 | [M2.4d](#m24d--verify-repeat-resume-invalidation-and-cross-mode-state) | Repeat/resume/invalidation and cross-mode verification; [pipeline gates](quality-gates.md#pipeline-gates), [runtime controls](playback-and-stage-mode.md#published-demo-control-contract-proposed) | Planned. Depends on M2.4a-M2.4c. Verify actual transition logs and state, not only planned actions. |
 | [Pack Exchange](#pack-exchange--follow-on-milestone) | ZIP/Git import/export and explicit Pack repository publishing; [Pack format](product-pack-format.md#local-library-and-later-pack-exchange) | Proposed follow-on after M2; acceptance Planned. Not required for the local M2 library; required before M5a only for repository-backed Packs. |
@@ -73,7 +75,7 @@ prerequisite checks are complete.
 | [M4.1](#m41--render-native-final-profiles-and-sidecars) | Final films, captions, chapters, metadata, and decoded contact sheets; [films](render-and-delivery.md#films) | Planned. Depends on accepted M2 production, exact Pack/profile locks, and a verified FFmpeg/FFprobe pair. Review drafts do not complete this checkpoint. |
 | [M4.2](#m42--accept-decoded-film-timing-and-fidelity) | Decoded film timing, fidelity, and profile acceptance; [quality gates](quality-gates.md#production-evidence-and-output-profiles-proposed) | Planned. Depends on M4.1; measured output and timing evidence are required before final acceptance. |
 | [M5a.1](#m5a1--host-the-published-runtime-and-control-sdk) | Hosted site, access lifecycle, and published runtime SDK; [hosted site](render-and-delivery.md#hosted-site), [runtime controls](playback-and-stage-mode.md#published-demo-control-contract-proposed) | Planned. Depends on M2/M3, M4.2 when films are included, and Pack Exchange only when repository-backed Packs are used. The runtime SDK is separate from authoring Canvas integration. |
-| [M5b.1](#m5b1--deliver-verified-immutable-outputs) | Immutable local outputs and verified OneDrive/SharePoint copies; [delivery](render-and-delivery.md#delivery-to-onedrive-or-sharepoint) | Planned. Depends on applicable artifact acceptance, a verified destination connection, and approval for each destination action. |
+| [M5b.1](#m5b1--deliver-verified-immutable-outputs) | Immutable local outputs, deferred C7 final package verification, and verified OneDrive/SharePoint copies; [delivery](render-and-delivery.md#delivery-to-onedrive-or-sharepoint) | Planned. C7 remains incomplete and is scheduled with M4/M5 delivery, before final delivery acceptance. Depends on applicable artifact acceptance, a verified destination connection, and approval for each destination action. |
 | Shared requirements; no separate milestone assigned | Model/decision roles, confidence routing, preference rules, and citations; [AI decision layer](ai-decision-layer.md) | Proposed; the specification records no implementation. Milestone allocation for these requirements is not defined here. Keep this planning gap visible; do not silently add an AI runtime to M1b or mark the specification covered by basic chat. |
 | Shared requirements across affected milestones | Setup/connections and deterministic acceptance; [setup wizard](setup-and-connections-wizard.md), [quality gates](quality-gates.md) | Track each connection and gate with the capability that uses it. Basic Copilot readiness does not establish Foundry, Azure, Microsoft 365, or publishing readiness. Dependency warnings are maintenance work, not a product milestone. |
 
@@ -159,6 +161,32 @@ Keep each acceptance check **Planned** until the full check passes. Record
 partial evidence without marking the check complete. No dates or effort
 estimates are assigned.
 
+#### Author-directed scope and M2 entry gate — 2026-11-13
+
+The author moved final package verification and video work out of M1/M1b
+closeout. This scope decision changes the execution order, not acceptance:
+
+- **Active closeout work:** voice input (CHAT-45), save/recovery/Undo checks, and an
+  Impeccable critique of Resources. These stay in M1/M1b closeout.
+  Voice still needs its own engine/setup and device checks; deferring final
+  application-package verification does not complete voice acceptance.
+- **Video later:** the video parts of C5, including intake, quality, rights,
+  and end-to-end story use, move alongside
+  [M2.4b](#m24b--produce-a-review-only-video-draft-and-timing-manifest).
+  Video generation belongs in that review-draft checkpoint and
+  [M4.1](#m41--render-native-final-profiles-and-sidecars), with final film
+  acceptance in M4.2. These checks remain Planned.
+- **Final package later:** C7 moves to M4/M5 delivery, tracked at
+  [M5b.1](#m5b1--deliver-verified-immutable-outputs). Keep its existing row
+  and historical evidence; do not mark it complete or create a duplicate.
+
+**C8 stays Open.** Before M2 can start, complete the voice, save/recovery/Undo,
+and Resources critique work and the remaining in-scope authoring checks, or
+obtain the author's explicit acceptance of named remaining gaps. Then record
+the author's explicit closeout decision and M2 authorization. The deferred C7
+and video checks no longer block that decision. Other acceptance states,
+F1–F4 boundaries, and separate action permissions are unchanged.
+
 #### Scope and evidence at this planning checkpoint
 
 | Area | Actual status and evidence gap |
@@ -171,9 +199,91 @@ estimates are assigned.
 | Project lifecycle and settings (C4) | C4's planned store, IPC, renderer, and Electron acceptance checks now pass. The focused lifecycle smoke covers Settings and project actions. The full Electron runner also passed the complete recent-list recovery path. The Windows directory package was created; packaged reopen/save remains a C7 check. |
 | Resources intake and model supply (C5) | Backend and renderer fixture/build reports are preserved in C5 below. An earlier source snapshot passed 30 targeted tests, all 261 tests, typecheck, build, and dependency-tree validation; see the source evidence below. The References recheck at HEAD `ac2d182c75a814a95978918788ac3bab0ddd8673` exited 1 with `[Error: UnknownVizError]`; log: `test\artifacts\c3-validation-20261105-1651-ac2d182\renderer-references.log`; artifacts: `test\artifacts\renderer-references-1793926337343`. The later no-build run at HEAD `97591022425b919df8f3dc98a6639880a2cef7c4` failed before resource-preview assertions while clicking `#nav-references` (`Obscured control`). The failure-screenshot capture error was `[Error: UnknownVizError]`. Run artifacts: `test\artifacts\renderer-references-1793942076095\`; validation record: `test\artifacts\c3-validation-20261105-2114-9759102\validation-record.txt`. Those runs did not complete preview assertions. On HEAD `ae4ae1bf35a1c7c485b16a6d87e86dc632902278`, all seven saved `dist` hashes matched and the References renderer scenario passed, including the saved metadata-preview fixture. It produced `reference-saved-metadata-preview.png` and `calls.json` in `test\artifacts\renderer-references-1793943053020\`; its log records the injected annotation-stage failure used by the failure-retention check. The full Electron smoke stopped at enabled `Add screenshot` before C3. Logs and identity are in `test\artifacts\c3-validation-20261105-2130-ae4ae1b\`; full C5 acceptance remains open. The latest current-source References run exited 1 with `[Error: UnknownVizError]`; its phase was not reported, so it adds no C5 pass. A later single full Electron run at HEAD `33b69f94c4b5efb2e0d380fc60e73fed34359c2b` passed the Add edition icon check and saved `c2-navigation-1280.png`, then exited 1 in the following sidebar typography metrics check before C5 preview assertions. Logs and identity are in `test\artifacts\c3-electron-validation-20261105-2224-33b69f9\`; full C5 acceptance remains open. A subsequent References-only run on the same HEAD and unchanged seven-file `dist` exited 1 at the required `references-empty-input` capture with `[Error: UnknownVizError]`; it completed no C5 preview assertions. See the C3 row for the window diagnostics and exact artifacts. Full C5 acceptance remains open. The source has a `gpt-6.1-sol` native DOCX transport allowlist, not new live comprehension evidence. The authenticated-page reader is still an unsupported stub; M1d owns that feature. Native Explorer clipboard/drop, real annotation-dialog behavior, high-fidelity video quality, current packaging, and live model/network checks remain open. See the [pipeline acceptance table](demo-authoring-pipeline.md#acceptance-and-validation). A prior full Electron smoke at HEAD `267f8175b9c213fd23ec28d77a54a0db57e30bf7` stopped at the pre-C3 project-name fade-mask check before C5 preview assertions; see the C3 row. No C5 Resources or autosave acceptance work is active. The bounded offline task is complete; unresolved size/count limits, separate authorization, human and OS validation, and final integrated gates block C5 closeout. The bounded Playwright contract is Accepted after parent review. Integrations returned the source-stable screenshot-only driver/main handoff with 39 focused tests, typecheck, and syntax check passing at `test\artifacts\reference-browser-playwright-validation-20261106-002545`; the parent verified all 15 hashes and log exits. The three direct-review native corrections passed 41 focused tests (exit 0) on coherent freeze manifest `181C366D` at `test\artifacts\reference-browser-freeze-20261106T0044`. The first native source compilation succeeded, but linking failed with `LNK1104`: `--nodedir` selected `Cache26.13.0\Release\node.lib` instead of cached `x64\node.lib`. The rebuild removed the old binary. The failure manifest is `test\artifacts\reference-browser-native-build-20261106T0048` (`F12CBE21`). The corrected offline configure and MSBuild both exited 0. Parent verified all retained hashes and exits for one default synthetic no-CDP fixture attempt at `test\artifacts\reference-browser-native-fixture-20261106T0102`: manifest `65C55C82`, addon `968ACEF8`. The prior fixture failed at initialization, produced no PNG or final cleanup/egress counts, and identified no cause. Its `closed` result alone does not prove full cleanup. The bounded RCA found that the main catch lost the exact open stage; it did not establish the failure cause. The later `EA666026` diagnostic below identifies the gate rejection that stopped open. The source-only main/native diagnostics and target regression are now recorded under manifest `EA666026` below; they do not relax the existing gate. The corrected offline build used no source or policy change, library copy, or download workaround. Source and unit results do not prove the actual native handoff. Experience completed four new files and parent review, including the `cleanupPending` copy and focus fix. Its parent-reviewed component hash is `3A038FDE`; seven focused tests and root typecheck passed (exit 0), retained at `test\artifacts\reference-browser-renderer-handoff-20261106-010021-8d51d094\handoff.txt`. The source-only harness rewire to the parent-reviewed Experience entry, HTML, and shared CSS is complete (hash `008ECD0E`); it removes the inline UI. The actual renderer/CDP handoff and GUI run remain unrun and held. Normal-app activation stays off; normal browser use, real sites, and model access remain disabled. All M1d acceptance criteria remain Planned; C5 acceptance remains open and separate. An earlier one-shot full Electron run at HEAD `1935298b8cc86fca2232e4835b11fc9c1bff37b3` stopped before C5 preview assertions. An earlier run at HEAD `2ec4ca871ef6717e5d8e14b0549598d52074bc95` stopped at the stale C5 unsafe-SVG assertion. An earlier one-shot build and full Electron smoke on the same frozen source passed the corrected external-SVG rejection/no-network/no-retention check, then stopped at cue reordering before C3. The newest full Electron smoke on source SHA `0A8AB88DFC93F578E44A4B677A60652C2EBFC125D6A8C4A7CC8CAAB00AC9210F` passed the C5 external-SVG rejection/no-network/no-retention checkpoint, M1 Pack-UI and saved-cue checks, and keyboard open/select/edit/save/close checks. It then stopped with `[electron-smoke renderer] SyntaxError: Unexpected token 'const'` (`scripts\electron-smoke.mjs:245`), before C5 preview checks; full C5 acceptance remains open. See the C3 row. |
 | Physical folders (C6) | Implementation and automated C6 acceptance are complete, including interrupted-save recovery, third-hash refusal, legacy compatibility, and explicit migration. Final package and native-shell checks remain in C7. |
-| Closeout build (C7) | Historical source, Electron, and packaged-candidate checks passed as recorded below. They do not verify the latest source. The current Resources checks below add no Electron, package, native Windows, or live evidence. C7 remains open. |
-| Author acceptance and handoff (C8) | Open. No author acceptance, scope exception, release claim, or M2 authorization has been recorded. The checklist below names the remaining decisions. |
+| Final package verification (C7; deferred to M4/M5 delivery) | Historical source, Electron, and packaged-candidate checks passed as recorded below. They do not verify the latest source. The current Resources checks below add no Electron, package, native Windows, or live evidence. C7 remains open. |
+| Author acceptance and handoff (C8) | Open. The 2026-11-13 scope decision is recorded above; author closeout acceptance and M2 authorization remain open. The checklist below names the remaining decisions. |
 | Dynamic session-owned canvases, full agent tracking, four skills, marketplace | Specification-only follow-on proposals. The current tool-free isolated chat adapter is not an SDK-owned canvas/session bridge. |
+
+#### Save and Undo gate evidence for 2026-11-13
+
+- **Source identity:** Base Git revision `c5cf8a106bd011d58b3fef1e5564ed6f63ad0645`.
+  The isolated build output SHA-256 values were main
+  `5DD89CDE1649E2AA8127FD9CAFBD9FD74865E0277848CBEC342296ADCB15F13E`,
+  preload `30F39DF4673FE09A8370CAFA04957B4F07DFA7B8C9D3DF569C3BA438B55D4812`,
+  and renderer `B5A8B3A4BCAC0025DD8D0BF7CDFF09E28521A5ED25F097FA312FE8D9E374B47A`.
+  Save-path source SHA-256 values: `src/main/project-store.ts`
+  `BB482B2A1FE55FA6F0665A76A75B9C0B3BF3209739D5F93E9A79E52131EFEF0F`,
+  `src/main/project-transaction.ts`
+  `7F6E62D11D772B80422EECB0E56153BC087E2B5D04E67CD0B59EA6D56671A0DB`,
+  `src/preload/index.ts`
+  `FADDB5E50E09C781212672106CF2E60F87DA9CEB1F4340792FAB59339AA9DD4E`,
+  `src/renderer/index.ts`
+  `36E71C9B5E48E05709F9B53984A3F238171357CECAFF26B18F8BAA1359F2C2F8`,
+  and `src/main/electron-smoke.ts`
+  `E41ED4C52B45D49EA6180D7407B86DD30041A4607E24F31BC08DB4D0B163E69F`.
+  The current `src/main/index.ts` SHA-256 is
+  `E24E8272242760D877484F288AF6E0E2779199F73D4BD71668FAAA577AF4F788`.
+  Later edits added Voice and Pack wiring. The save handlers match the tested
+  version. The focused tests and typecheck ran against the current worktree.
+- **Automated checks:** The focused command
+  `node --experimental-test-module-mocks --import tsx --test test\project-autosave.test.ts test\project-store.test.ts test\project-layout.test.ts test\project-history-menu.test.ts test\chat.test.ts test\chat-ipc.test.ts`
+  passed 102/102. `npm run typecheck` passed after the Resources fixes.
+- **Autosave and native close dialog:** The isolated Electron smoke passed
+  save flush on close, failed-flush Cancel/Retry, external-edit refusal and
+  confirmed Reload, successful close, and Quit without saving. On isolated
+  PID `37832`, a real `WM_CLOSE` opened the native dialog with **Retry**,
+  **Quit without saving**, and **Cancel**. Cancel kept the app open; Quit
+  closed it. Project-file hashes stayed unchanged after both choices.
+- **Close during Saving and reopen:** On isolated PID `43200`, the app showed
+  **Saving…** while saving the 8 MiB project. The automation host could not
+  foreground the isolated window, so it did not send the physical Alt+F4
+  keystroke. It posted `WM_SYSCOMMAND/SC_CLOSE` to verified HWND `15736724`
+  during **Saving…**. The app closed after the save. Relaunching with the same
+  user-data directory and opening the project showed the saved name
+  `Save Gate SC_CLOSE During Saving`; `demo.yaml` SHA-256 was
+  `44CCB9BF073031CEB17667B766C51FBBEFA8B5AE46FB578789AFCC023C8FAF64`.
+  This verifies the Windows close-request flush path. A physical Alt+F4
+  keystroke remains manual: launch the isolated build with a disposable
+  user-data directory, open a disposable project, edit its name, press
+  **Alt+F4** while the status reads **Saving…**, then reopen the project with
+  the same user-data directory and check that `demo.yaml` contains the new
+  name.
+- **Crash and clean recovery:** On isolated PID `66984`, the process stopped
+  during a staged save at `2026-11-13T15:53:28.6084108-08:00`. Transaction
+  `a3f9384a-1871-40f9-9ca5-b28d8cdc9ebc` had journal SHA-256
+  `830C1242BE63D685E10AF6E6A81C1EA56A84B1956D35E1936D27CDB4EC845154`.
+  Opening the project after relaunch recovered the complete old revision:
+  `demo.yaml` SHA-256 `E0785BBD7ED78F489D460A4355AEEF3CC940E8F7B00D6834EFEF1FB16F577C4B`,
+  `edition.yaml` SHA-256
+  `43E0E60BFB3D881812EF9E5308E332F42ED4039CADA16E6685CE4482DC99DE21`;
+  staged `new-0` had SHA-256
+  `13B72D87D80C283298013B8F7DFDDE7FF36CC4A74C589D9B0A2A53EA51DC7A53`.
+  The transaction directory was removed. The files were not mixed.
+- **Unexpected revision preservation:** On isolated PID `65848`, the process
+  stopped after journal publication at `2026-11-13T16:04:48.1767037-08:00`.
+  Transaction `1ba64ccd-b316-4b7a-8322-9d841efad6ab` had journal SHA-256
+  `F696AC0B8067E8AD337C548012362F7B73CF6344DCF1D6CDB149353B2271ED9E`.
+  After the stop, the test changed the live `edition.yaml` from hash
+  `43E0E60BFB3D881812EF9E5308E332F42ED4039CADA16E6685CE4482DC99DE21` to
+  `263CBF793BDBDB811FD55301F08191E9B9AB0370798B041C06271E280DC8B114`.
+  Opening the project refused recovery with
+  `Recovery blocked: "editions/edition-1/edition.yaml" changed outside Demo Creator. All files were preserved.`
+  After refusal, live `demo.yaml` remained
+  `53A733EB794B5F86D5E9CA2AC2A1C5CB0CBEADFDB999F3CE66066041ADEDC27B`,
+  live `edition.yaml` remained
+  `263CBF793BDBDB811FD55301F08191E9B9AB0370798B041C06271E280DC8B114`,
+  and the journal and all four staged files retained their pre-recovery hashes:
+  `old-0` `53A733EB794B5F86D5E9CA2AC2A1C5CB0CBEADFDB999F3CE66066041ADEDC27B`,
+  `new-0` `0C4F7739220CC6EC0894DDCB76551C419ACD246C19D175FABEAEABCA6C6863C9`,
+  `old-1` and `new-1`
+  `43E0E60BFB3D881812EF9E5308E332F42ED4039CADA16E6685CE4482DC99DE21`.
+- **Guarded Undo:** The focused tests passed the saved-value Undo and
+  guarded-Undo paths. In the isolated UI run, an external edit changed
+  `edition.yaml` from hash
+  `43E0E60BFB3D881812EF9E5308E332F42ED4039CADA16E6685CE4482DC99DE21` to
+  `CAB7C8D3CA96220B6C33964916771A28EA26E07CF845A70AAC81BBBF37697512`,
+  and the isolated UI run refused Undo with
+  `ExternalProjectEditError: This project changed outside Demo Creator. Reload it before you save.`
+  The app preserved the external file hash.
 
 This checkpoint preserves partial implementation, not milestone completion.
 Evidence must identify the exact tested source or package; an older successful
@@ -203,6 +313,12 @@ not an instruction to start all work now. C0 and C2 passed coordinator bounded
 implementation review. @sabbour's author acceptance at C8 remains open. Any
 new assignment requires a separate kickoff.
 
+Apply the 2026-11-13 scope decision above to this table. C5's video
+instructions now belong to M2.4b/M4.1, and C7's final-package gates belong to
+M4/M5 delivery. Historical evidence and activity statements describe their
+recorded runs, not the current work order. Current in-scope authoring tests
+stay with their owning packages.
+
 | Order / package | Accountable owner | Prerequisites | Change surfaces and required result | Pass/fail gate; current state |
 | --- | --- | --- | --- | --- |
 | C0 — Repair the current candidate | Experience | None | Complete the remaining C0 regression coverage in `src\renderer\index.ts`, `fluent.ts`, and `styles.css`, with coverage in `src\main\electron-smoke.ts` and the existing smoke runner. Retain the editor-diff and narrow-layout regression checks, real Fluent components, and existing save semantics. | Pass Settings keyboard focus, the context-menu resize check, editor-diff and narrow-layout assertions, and the full smoke through `scripts\electron-smoke.mjs` without removing checks. Targeted results alone fail this gate. **`npm run smoke:electron` passed through the full runner in `test\artifacts\smoke-11696-1793864096302` after aligning the Default-edition assertion and focusing the window before the theme cycle. Settings focus, context-menu resize, editor-diff, narrow-layout, theme-cycle, responsive-width, 200% zoom, and forced-colors checks passed. Coordinator bounded implementation review passed; @sabbour's author acceptance at C8 remains open.** |
@@ -212,8 +328,8 @@ new assignment requires a separate kickoff.
 | C4 — Add project lifecycle and settings | Pipeline | C1 D2 ownership/settings contract; C2 navigation host | Extend `src\shared\model.ts`, `validation.ts`, main-owned settings/catalog/store services, IPC/preload, and renderer bindings for PIPE-PROJECT-UI-1–4 and DELETE-1–3. Create Default edition/`defaultEditionId`, preserve legacy selection, rename through normal Save, and store per-project enrichment policy separately. Keep Remove from list distinct from confirmed Recycle Bin Delete. Only dedicated app-owned folders are eligible for folder Delete; explicit copy migration is required for shared/legacy projects. | Store/IPC fixtures plus Electron: inactive settings reads no project, missing valid policy defaults ON, saved OFF survives restart, failed OFF write suspends sends, rename does not reorder/re-add catalog entries, default changes/deletion are valid, Cancel preserves edits, and folder Delete refuses unowned or changed targets. Test migration and trash failures; no permanent fallback or false rollback. **Complete for the stated C4 acceptance checks: `npx tsx --test test\project-lifecycle-store.test.ts test\project-lifecycle-ipc.test.ts test\project-settings-store.test.ts test\project-store.test.ts` passed 41/41; `npm test` passed 122/122; `npm run typecheck` passed. `npm run smoke:electron -- --c4-lifecycle-only` verified Settings search and saved OFF, list-only removal, copy migration without source changes, dirty Save/Discard/Cancel, default changes and replacement on deletion, rename without catalog reordering, Recycle Bin failure recovery, and owned-project Delete. Store and IPC tests cover inactive settings reads, restart persistence, failed OFF writes, stale or unowned targets, migration cancellation, and trash failure. The full `npm run smoke:electron` passed, including recent-list startup, explicit open, non-destructive removal, missing-target recovery, persistence, and write failures. `npm run package:win -- --config.directories.output=test\artifacts\package-check-C4-20261105` passed and produced `win-unpacked\Demo Creator.exe`; the output override kept the five release directories untouched. This verifies package creation, not packaged reopen/save, which remains a C7 check.** |
 | C5 — Add bounded Resources intake and model supply | Integrations | C1 D3–D4; C4 durable policy; C2 one-step Send | Keep the prior safe import, metadata, enrichment, and selected-content contracts under PIPE-RESOURCE-1–12. Implement the approved two-stage link flow: anonymous metadata and sign-in detection at add time (`PIPE-RESOURCE-13`), source-bound image annotations (`PIPE-RESOURCE-14`), and the capture contract in `PIPE-RESOURCE-15` only after its spike gate. Do not implement the WebView2 host as part of C5; M1d owns request-time page capture. Continue accepted PIPE-RESOURCE-12 as a staged local video-evidence pipeline with separate story Send/Apply. Keep `.docx` checks separate. Do not send original video, create Azure resources/storage, add a general provider framework, change microphone behavior, or implement M2 consumption. | Use synthetic media, fake Speech/model/network transports, and the approved local recording only for local tests. Test anonymous-fetch SSRF, timeout, response-size, redirect and sign-in detection; metadata no-login notice; annotation sidecar/hash/render behavior; exact model payloads; resource save/delete and stale-result handling. Keep video quality, model-support, and release evidence planned as listed in the [pipeline acceptance table](demo-authoring-pipeline.md#acceptance-and-validation). No live Azure Speech, author-media model calls, private-site access, or Azure resource changes without separate authorization. **Integrations reports the final focused backend suite passed 117/117 with typecheck; the shared log is `test-results\references-20261105\tests.log`. The suite includes registration and retirement of exact-owned staged annotation files outside the write lock, pinning by current/Undo/shared staged data, and recovery-file preservation. Experience reports the final `npm run typecheck && npm run build` passed (shell 416) and the renderer shell/draft/References matrix passed (shell 414), with evidence at `test\artifacts\renderer-shell-1793914535585` and `test\artifacts\renderer-references-1793914551457`. References fixtures cover all six markup tools, review-before-binding autosave, no pre-review YAML binding, Send locking with composer preservation, Undo/Redo, failure retention, clear-all original-image behavior, and stale-source restaging without rewriting the primary source. These are fixture and build results, not native annotation-dialog acceptance or live model/network evidence. Full C5 acceptance remains open: packaged behavior, live fetches, and request-time page reading remain unverified; page reading is still an unsupported stub. Native video Send remains blocked, and video quality acceptance remains open. No C8 approval is recorded. Every new C5 acceptance criterion is Planned. The four-file metadata-preview update was saved in commit `6c14aab5e65037b962f6abe2adb12bd8ce104cc4` after the last build; no rebuild followed. On HEAD `ae4ae1bf35a1c7c485b16a6d87e86dc632902278`, the unchanged seven-file `dist` passed the References renderer scenario, including saved metadata-preview fixture assertions; it produced `reference-saved-metadata-preview.png` and `calls.json` in `test\artifacts\renderer-references-1793943053020\`. The logged annotation-stage error was injected to test failure retention. The full Electron smoke stopped while waiting for enabled `Add screenshot`, before C3. Offline C5 task `b21` completed 21/21 resource-intake/service tests and typecheck, with no test edits; evidence is in `test\artifacts\c5-docx-offline-20261105-2128\`. The current contract has no DOCX byte-size or attachment-count limits, so exact-limit tests would invent thresholds. The public SDK v1.0.28 reference is commit `fa108e71ee3025663e0dac20f2a071055d3a6b14`. The reviewed official session-limit material covers the AI-credit soft budget and VISION image-input limits; neither source establishes DOCX caps. This does not claim that no limits exist elsewhere. Maximum DOCX byte size and attachment count, complex native content, live, and package acceptance remain open. The native reference-capture evidence `test\artifacts\native-reference-capture-crash-c9d71165a9a343ad91742da392ea32cd\evidence.json` records capture failure followed by access violation `0xC0000005`; no PNG or close acknowledgment was produced, and cleanup confirmation is unavailable. A bounded native default-capture fixture later passed, as recorded in M1d below. This does not establish full M1d or native video acceptance. The earlier current-source References run at HEAD `96f317d549f5545ccf62c5ea18da91f7a06fdd73` exited 1 with `[Error: UnknownVizError]`; the runner did not report its subphase, so that run added no C5 acceptance evidence. At that time, the full Electron smoke had not yet run after that References failure. The later one-shot full smoke at HEAD `33b69f94c4b5efb2e0d380fc60e73fed34359c2b` logged References open, media import, and initial reference save, passed the Add edition icon check and saved `c2-navigation-1280.png`, then exited 1 in the following sidebar typography metrics check before C5 preview assertions. The renderer reported a TypeError because the sidebar metrics query passed a non-Element to getComputedStyle. Logs and identity are in `test\artifacts\c3-electron-validation-20261105-2224-33b69f9\`; the run's ordinary screenshots are in `test\artifacts\smoke-32552-1793946298483\`. The subsequent one-shot References-only run used the same HEAD and unchanged seven-file `dist`; it exited 1 at the required `references-empty-input` capture with `[Error: UnknownVizError]` and completed no C5 preview assertions. See the C3 row for its window diagnostics and artifacts. An earlier one-shot full Electron smoke at HEAD `267f8175b9c213fd23ec28d77a54a0db57e30bf7` stopped at the pre-C3 project-name fade-mask check and completed no C5 preview assertions; see the C3 row. No C5 Resources or autosave acceptance implementation is active. The bounded offline task `b21` is complete. Remaining C5 acceptance is blocked by unresolved size/count limits, separate authorization, human and OS validation, and final integrated gates. The bounded Playwright contract is Accepted after parent review. The latest native diagnostic is manifest `EA666026` in `test\artifacts\reference-browser-open-diagnostic-20261106T0123\`: native build exited 0, the source check reported 44, and typecheck exited 0. The one default no-CDP fixture exited 2. The diagnostic reported `input-gate/foreign-tree` with `foreignChildMatchesBrowserProcess: true`, followed by `open/hide`. This confirms that the current gate rejected a legitimate browser-process child window and stopped open at the hide step; it does not prove a safe replacement gate or successful handoff. It produced no PNG, renderer/CDP handoff, or final cleanup/egress counts. The final Lead record (`07968BD3`) and specification (`227D2FFD`) keep native M1d correction readiness **Blocked**, not implementable yet. See the M1d status below. No new implementation or GUI run is authorized. Normal browser use, real-site access, and model access remain disabled. All M1d acceptance criteria remain Planned. This browser work is separate from C5 and does not make C5 active or accepted. An earlier full Electron smoke at HEAD `5354cc9a16f5f5dc77e552cbb34e68e813e2f6ff` passed the external-SVG rejection/no-network/no-retention checkpoint, then stopped at the C3 `Mark reviewed` enablement timeout before second-edition component-reference checks. See the C3 row for that historical result. The latest full smoke result is in the C3 review-state follow-up below. Full C5 acceptance remains open.** |
 | C6 — Add physical project/edition folders safely | Pipeline | C1 accepted D6 detailed contract; C3 batch-save and C4 schema contracts | Amend `src\main\project-store.ts` and shared validation/version contracts under ADR 0009: manifest plus edition files, one save authority, staged validation, interruption recovery, and explicit non-destructive migration. Use the same visible tree for old and new storage. | Inject failure before/during each multi-file commit and restart recovery; verify a complete recoverable revision, never an acknowledged partial project. Open/save old nested YAML without conversion; cancel/fail migration and compare all source bytes. Unsupported older versions refuse writes. **Complete for the C6 implementation and automated acceptance scope: physical-layout tests passed 26/26, including staging and pre-manifest ENOSPC failures, unchanged source bytes, recovery, and retry. Focused Electron checks confirmed Cancel leaves source bytes unchanged; Confirm preserves stories and saved OFF policy, and adds the required first `defaultEditionId` only when a legacy project lacks one. No migration occurs on open or save. Final package and native-shell checks remain in C7.** |
-| C7 — Verify the closeout build | Quality | C0, C2–C6 gates complete; C1 blockers resolved for enabled scope | Update the existing tests and `scripts\electron-smoke.mjs`; collect evidence against the final source and Windows package. Reconcile every open M1/M1b acceptance row instead of copying historical success. | Run targeted tests per package, then `npm test`, `npm run typecheck`, `npm run smoke:electron`, and `npm run package:win` once against the integrated candidate. Check packaged reopen/save and native drag/Snap/double-click/Alt+F4. Label stub, package, live, and manual results separately. Unrun live/isolation checks remain open, not passed. **Partial; historical candidate evidence, not verification of source `238d902`.** Source `npm test` passed 161/161; `npm run typecheck` and `npm run build` passed. Full Electron smoke: `test\artifacts\smoke-8640-1793897789678`; focused C4/C5/C6 smoke: `test\artifacts\smoke-16412-1793897862671`. The packaged candidate is `release-c7-candidate-20261105\win-unpacked\Demo Creator.exe` (SHA-256 `D1157610A6C5A22BA65335F31A556412FFE27E0FC639CBB88CF07F0DC2BA4522`). Its packaged smoke passed migration Cancel/Confirm and project reopen/save/reopen at `test\artifacts\smoke-29968-1793899152914`. Physical Windows drag/Snap/double-click/Alt+F4 and native Explorer clipboard/drop checks remain unverified. C5 full selected-model DOCX support/comprehension, packaged local video/OCR processing, Azure Speech integration, selected-image-model evidence, and end-to-end video analysis remain unverified. No live Azure or model request was authorized. These are not C7 completion or C8 acceptance.** |
-| C8 — Obtain author acceptance and hand off to M2 | Lead | C7 evidence; checklist below | Present the exact tested candidate, unresolved checks, and any proposed scope exception to @sabbour. Update criterion states only from evidence and record the explicit closeout decision. | All current-scope checks pass, or the author explicitly accepts a named scope exception. No implicit deferral, inherited approval, or release claim. **Open; no author acceptance, scope exception, or M2 authorization has been recorded.** |
+| C7 — Verify the final package (deferred to M4/M5 delivery) | Quality | Applicable M4/M5 candidate and current enabled-scope checks; no longer a C8 prerequisite | At M5b.1, update the existing tests and `scripts\electron-smoke.mjs`; collect evidence against the final source and Windows package. Reconcile applicable acceptance rows instead of copying historical success. | At delivery, run targeted tests per package, then `npm test`, `npm run typecheck`, `npm run smoke:electron`, and `npm run package:win` once against the integrated candidate. Check packaged reopen/save and native drag/Snap/double-click/Alt+F4. Label stub, package, live, and manual results separately. Unrun live/isolation checks remain open, not passed. **Partial; historical candidate evidence, not verification of source `238d902`.** Source `npm test` passed 161/161; `npm run typecheck` and `npm run build` passed. Full Electron smoke: `test\artifacts\smoke-8640-1793897789678`; focused C4/C5/C6 smoke: `test\artifacts\smoke-16412-1793897862671`. The packaged candidate is `release-c7-candidate-20261105\win-unpacked\Demo Creator.exe` (SHA-256 `D1157610A6C5A22BA65335F31A556412FFE27E0FC639CBB88CF07F0DC2BA4522`). Its packaged smoke passed migration Cancel/Confirm and project reopen/save/reopen at `test\artifacts\smoke-29968-1793899152914`. Physical Windows drag/Snap/double-click/Alt+F4 and native Explorer clipboard/drop checks remain unverified. C5 full selected-model DOCX support/comprehension, packaged local video/OCR processing, Azure Speech integration, selected-image-model evidence, and end-to-end video analysis remain unverified. No live Azure or model request was authorized. These are not C7 completion or C8 acceptance.** |
+| C8 — Obtain author acceptance and hand off to M2 | Lead | Remaining in-scope C0–C6 checks, CHAT-45, save/recovery/Undo, and Resources critique; checklist below | Present the exact tested authoring candidate and remaining in-scope gaps to @sabbour under the 2026-11-13 scope decision. Update criterion states only from evidence and record the explicit closeout decision and M2 authorization. | All remaining in-scope checks pass, or the author explicitly accepts named remaining gaps. Then record explicit M2 authorization. C7 and the deferred video work are not prerequisites. **Open; no author closeout acceptance or M2 authorization has been recorded.** |
 
 **C3 review-state follow-up:** Quality's `6d75` review found that the smoke used a button selector for “Mark reviewed” and identified two renderer state issues: marking an edition Reviewed saved a replacement project without rerendering, and changing a Reviewed edition back to Draft did not re-enable Edition actions. Parent review passed on Experience renderer SHA `F2FD3B8FE3F86D085BC81E519DACEE5767EA7AA241AC715BAD2C414BA7859193` (handoff `DEEA80D2`). The first full run and the later corrected rerun are recorded below; neither completes the C3 contract.
 
@@ -655,31 +771,35 @@ stopped; the cause is unknown. No retry or source patch followed.
 
 #### C8 acceptance actions
 
-The author must make these decisions before C8 can close:
+Complete these actions before C8 can close, or obtain the author's explicit
+acceptance of named remaining gaps:
 
-1. Review the historical packaged candidate at
-   `release-c7-candidate-20261105\win-unpacked\Demo Creator.exe`, its
-   SHA-256 hash in the C7 row, and the packaged smoke evidence. It predates
-   `238d902` and does not verify the latest source; a current package check
-   remains open.
-2. Verify native Windows Explorer clipboard/drop behavior and the package's
-   drag, Snap, double-click, and Alt+F4 behavior. These checks are not yet
-   verified.
-3. Decide whether to obtain separate authorization for selected-model DOCX
-   support checks. Video follows the Proposed local extraction and evidence
-   plan; packaged tools/OCR, Azure Speech readiness, selected-model image
-   support, accuracy, and end-to-end use remain open. No live SDK or Azure
-   request is authorized. Keep DOCX Send blocked unless support is verified.
-   A scope exception does not verify support or authorize a send.
-4. Explicitly accept or reject the follow-on boundary for voice,
-   session-owned canvases/activity, skills, and marketplace. Explicitly
-   authorize or decline the move to M2.
+1. Complete CHAT-45 voice engine/setup, cleanup, and device checks. Voice
+   stays in this closeout; a disabled microphone does not complete it.
+2. Verify current save/recovery/Undo behavior and the remaining in-scope
+   authoring checks against the exact candidate. Keep older results tied to
+   the source they tested.
+3. Run the Resources Impeccable critique and present its findings. Resolve
+   the findings or obtain the author's acceptance of the remaining gaps.
+   Keep non-video intake/model checks, native Explorer clipboard/drop, and
+   annotation-dialog checks in scope. Obtain separate authorization for any
+   live selected-model DOCX checks; a scope exception does not verify support
+   or authorize Send.
+4. Present the current authoring evidence and the deferred C7/video boundary.
+   Explicitly accept or reject the follow-on boundary for session-owned
+   canvases/activity, skills, and marketplace. Record the author's closeout
+   decision, then explicit authorization or refusal to move to M2.
+
+C7 final package verification, including packaged reopen/save and
+drag/Snap/double-click/Alt+F4, now belongs to M4/M5 delivery. C5 video intake,
+quality/rights, and end-to-end story use now belong alongside M2.4b/M4.1.
+These deferred checks remain open and are not C8 prerequisites.
 
 Do not treat package or fixture evidence as author acceptance. Record the
 author's closeout decision only after the author makes it.
 
-Tests for a package are part of that package, not work postponed until C7.
-C7 checks their integration and the final package. A decision may unblock
+Tests for a work package remain part of that package. Final application-package
+verification in C7 is deferred to delivery. A decision may unblock
 one route without unblocking another: for example, safe text intake does not
 establish Word or video comprehension.
 
@@ -709,24 +829,36 @@ requires an explicit scope revision, not fabricated completion.
 | F3 — Skills marketplace | Integrations | Depends on F2 and Lead's provider/catalog/trust/account decision. Test browse/search/details, explicit install approval, enable/disable, update/remove, and untrusted-content isolation with a fixture catalog before any real integration. Installation does not execute content or grant permissions. No GitHub marketplace compatibility is assumed. **The source/catalog/approval proposal was saved in commit `65741f49de7a6d0795ff5a9cc672d6013c5b4a98`; it selects no source. F3 remains Proposed, acceptance Planned, and runtime implementation blocked on F2 and the pending catalog/approval decision.** |
 | F4 — [Chief Director across active projects](chat-and-agent-ui.md#chief-director-across-active-projects-proposed-next-authoring-milestone) (next authoring milestone proposal) | Lead | Separate from M1/M1b closeout. Depends on F1's verified project-owned session/event identities and a scoped project/agent routing contract. Define the active-project source, agent capability and availability, status freshness, and dispatch/recovery rules before implementation. Propose an app-level view of verified work across active Demo Creator projects, with user-initiated follow-up and routing to an eligible existing agent. Acceptance must prove correct project/edition routing and isolation with multiple active projects; no prompt, file, reference, edition, or session-history leakage across projects; no dispatch when the agent or scope is unknown; and honest Unknown/Offline/incomplete status when events or the active-project inventory are missing or stale. Preserve existing Send, Apply, capture, publish, and other approval boundaries. No autonomous schedule, delivery dates, new permissions, or new agent type. **Lead (`ac642`) completed the read-only producer-contract handoff. The canonical contract update remains Proposed, acceptance Planned, and no verified inventory producer exists. Do not infer a provider or capability, or add GUI Activity, from this work.** |
 
-Voice is a separate blocked capability under CHAT-45 and ADR 0012. C2 must
+Voice stays in M1/M1b closeout under CHAT-45 and ADR 0012, not in the follow-on
+boundary. Its current implementation and acceptance gaps remain open. C2 must
 show an honest disabled microphone when no verified local engine is
-configured. Voice source implementation remains Active. Parent accepted all five
-cleanup corrections and the AudioContext retry fix; 27 offline checks passed.
-Production still injects nulls for the real Windows process supervisor and
-approved setup path, so implementation is not complete. The approved pinned
-archive and model were downloaded and their SHA-256 values verified; neither
-was installed or run, and no microphone was used. Static/source notice
-inspection is complete, but full notice provenance, Windows dependencies and
-backend compatibility, the real resource-supervisor, and device/package
-checks remain open. Keep production Download and Ready disabled. Local
-Whisper remains a desired route, not a delivered feature; keep real speech
-acceptance Planned until these checks pass. Plan and Autopilot also remain
-truthfully unavailable until their own adapters exist.
+configured. Main wires the Windows Job Object supervisor and the
+`userData/local-voice` setup resolver. Typecheck and 34 focused voice tests
+pass. A static recheck matched the pinned archive and five selected runtime
+files; all 41 archive PE files are AMD64, and the archive has no license or
+notice entries. The selected files import Microsoft VCOMP140, MSVCP140,
+VCRUNTIME140, and VCRUNTIME140_1 libraries plus Windows Universal CRT
+API-set DLLs. The inspected host has the four Microsoft DLLs at version
+14.51.36247.0 and supports AVX2. The exact runtime subset includes only
+`ggml-cpu-x64.dll`; the controlled environment blocks `GGML_BACKEND_PATH`.
+The pinned `ggml-impl.h` cites Maratyszcza/FP16, whose MIT notice must ship
+with any distributed runtime. The pinned release workflow leaves llamafile
+disabled.
+
+The build now stages the x64 helper and writes its byte count and SHA-256 to a
+manifest. Main checks that manifest before each launch and rejects a missing
+or mismatched helper. A harmless test child confirmed the 2 GiB Job Object
+memory cap and process-tree cleanup. The local helper has no Authenticode
+signature. The author approved a Settings-led, consent-bound install flow and
+isolated recorded-audio test, but the installer, installed runtime/model,
+packaged offline run, and recorded-audio transcription remain open. All four
+runtime approval flags remain false, so Ready and engine execution stay
+disabled. No microphone was used. Keep real speech acceptance Planned.
 
 M2 still begins with the approved Pack format/compatibility work, followed by
 Pack Builder/library, capture and first accepted Pack, then playable preview.
-It does not absorb unfinished current authoring requests.
+It does not absorb unfinished in-scope authoring requests. The author
+explicitly moved the C5 video work alongside M2.4b/M4.1.
 
 ### M1c — Project version history and GitHub publishing (Proposed)
 
@@ -926,12 +1058,18 @@ the criterion to record all five approvals. This review neither grants
 implementation permission nor changes any acceptance state.
 
 Pack Creator is the user's current priority. That priority is not an M2
-handoff. No C8 closeout, scope exception, or M2 authorization is recorded.
+handoff. The 2026-11-13 scope decision narrows closeout; no C8 closeout or
+M2 authorization is recorded.
 These M1, M1b, and M1d items remain open:
 
-- M1/M1b: integrated and packaged verification (C7), Save/recovery/Undo,
-  Windows shell interactions, resource/model and video-quality evidence (C5),
-  and explicit author acceptance at C8.
+- M1/M1b: voice (CHAT-45), save/recovery/Undo, the Resources Impeccable
+  critique, remaining in-scope integrated authoring and non-video
+  resource/model checks, and explicit author acceptance at C8. The author
+  must accept named remaining gaps or these checks must pass before M2 can
+  start; then record explicit M2 authorization.
+- Deferred, not complete: C7 final package verification belongs to M4/M5
+  delivery; C5 video intake, quality/rights, and end-to-end story use belong
+  alongside M2.4b/M4.1.
 - M1d: native evidence is recorded for the synthetic-fixture handoff. On
   2026-11-11, Return reached `agent` at epoch 2 with one fresh local viewport
   PNG. Physical input proof, full reference-reading/Send acceptance, and
@@ -1006,6 +1144,15 @@ invalidate dependent results.
 [runtime controls](playback-and-stage-mode.md#published-demo-control-contract-proposed).
 
 #### M2.4b — Produce a review-only video draft and timing manifest
+
+The author assigned the remaining C5 video intake, quality/rights, and
+end-to-end story-use checks alongside this checkpoint on 2026-11-13. Retain the
+accepted video-evidence architecture and its existing evidence in the
+[pipeline specification](demo-authoring-pipeline.md#resource-intake-and-copilot-context-proposed).
+Before using video evidence in production, complete those checks and verify
+the full story Send/Apply flow separately from local extraction. Video
+generation starts with the review draft here and continues with final
+profiles in M4.1.
 
 **Owner:** Pipeline. **Prerequisite:** M2.4a is complete and a current,
 verified FFmpeg/FFprobe pair is available. The separate SET-31–35 setup
@@ -1132,6 +1279,11 @@ no-install/no-download boundary.
 
 #### M4.1 — Render native final profiles and sidecars
 
+Final video generation belongs here, after the review-only draft in M2.4b.
+The deferred C5 video checks remain required for any video evidence used in
+production. Final package verification is tracked once under C7 at M5b.1;
+neither work item is completed by the M1/M1b scope decision.
+
 **Owner:** Pipeline. **Prerequisite:** M2's saved recipe and compiled runtime
 are accepted, the exact Pack and profile are locked, and a verified
 FFmpeg/FFprobe pair is available.
@@ -1192,6 +1344,12 @@ M5b is Proposed; its acceptance criteria remain Planned.
 
 #### M5b.1 — Deliver verified immutable outputs
 
+C7 final package verification is scheduled with M4/M5 delivery by the
+2026-11-13 author decision. Use the existing C7 row and evidence record for
+the current Windows package, packaged reopen/save, and native shell checks.
+Complete C7 before final delivery acceptance. C7 is not an M1/M1b closeout
+or M2-start prerequisite and remains incomplete.
+
 **Owner:** Integrations. **Prerequisite:** Required artifacts have passed the
 applicable M4/M5a checks; M4.2 is required when the delivery includes films.
 The destination connection and action scope are verified.
@@ -1246,18 +1404,24 @@ check mark requires actual evidence, not this plan.
   Changes; Apply once, Discard safely, and Undo only at the valid version.
 - [ ] Request one update across named editions, including inactive canvases;
   clarify ambiguity and review all affected editions before saving.
-- [ ] Add Resources through paste/drop/files/URL without downloads or manual
+- [ ] Add non-video Resources through paste/drop/files/URL without downloads or manual
   link classification; verify disclosed runtime content, editable generated
   metadata, default ON, durable per-project OFF, and honest unsupported cases.
+- [ ] Complete the Resources Impeccable critique; resolve its findings or
+  record the author's acceptance of named remaining gaps.
+- [ ] Complete local voice input and its CHAT-45 setup/engine/device checks.
 - [ ] Use project settings/default edition and distinguish Remove from list
   from ownership-checked, confirmed Recycle Bin Delete.
 - [ ] Use the approved physical layout and explicit legacy migration without
   loss; pass interrupted-save and migration failure/cancellation checks.
-- [ ] Recheck the final Windows package and disclose any unrun live, isolation,
-  or native-shell checks. Obtain separate authorization where required.
-- [ ] Explicitly accept or reject the stated follow-on boundary for voice,
-  session-owned canvases/activity, skills, and marketplace, and authorize
-  moving to M2. A disabled control does not count as a delivered capability.
+- [ ] Present current in-scope authoring evidence and remaining gaps. Track
+  C7 final package verification and C5 video checks at their later milestones;
+  obtain separate authorization for any current checks that require it.
+- [ ] Explicitly accept or reject the stated follow-on boundary for
+  session-owned canvases/activity, skills, and marketplace. Record the
+  author's closeout decision and explicit M2 authorization after the
+  remaining in-scope checks pass or the author accepts named gaps. A disabled
+  control does not count as a delivered capability.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
@@ -1291,8 +1455,12 @@ Use C0–C8 above for the remaining authoring closeout, not the historical
 implementation sequence as a second plan. The bounded M1b baseline is
 approved and implemented; its historical native-card and preview-confirm
 contracts do not prove the requested revision. Approve each scoped amendment
-before its dependent implementation. Keep F1–F3 and blocked speech separate,
-and obtain the author's explicit boundary decision at C8.
+before its dependent implementation. Keep F1–F3 separate from closeout.
+Voice, save/recovery/Undo, and the Resources critique stay in closeout under
+the 2026-11-13 scope decision. C7 final package verification and C5 video
+checks follow the later milestones assigned above. C8 stays Open until the
+remaining in-scope checks pass or the author accepts named gaps, and the
+author explicitly authorizes M2.
 
 Approve the Pack format and the Demo-to-Pack compatibility contract before M2 implementation depends on them. Keep M2's internal checkpoints in order and release M2 only after the first playable demo preview.
 

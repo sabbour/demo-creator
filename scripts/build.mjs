@@ -1,7 +1,8 @@
 import { build } from "esbuild";
 import { loadPolicy } from "@open-policy-agent/opa-wasm";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, readFile, rm } from "node:fs/promises";
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { ensureWebView2Sdk } from "./webview2-sdk.mjs";
 
@@ -57,6 +58,12 @@ await cp(permissionsPolicyPath, resolve(output, "main", "permissions-policy.wasm
 await mkdir(resolve(output, "licenses"), { recursive: true });
 await cp(resolve(root, "node_modules", "@open-policy-agent", "opa-wasm", "LICENSE"),
   resolve(output, "licenses", "opa-wasm-LICENSE"));
+await cp(resolve(root, "node_modules", "foundry-local-sdk", "LICENSE"),
+  resolve(output, "licenses", "foundry-local-sdk-LICENSE"));
+await cp(resolve(root, "third-party", "dictation"), resolve(output, "licenses", "dictation"), { recursive: true });
+for (const name of ["yauzl", "pend", "buffer-crc32"]) {
+  await cp(resolve(root, "node_modules", name, "LICENSE"), resolve(output, "licenses", `${name}-LICENSE`));
+}
 
 if (process.platform === "win32") {
   const sdkNotices = resolve(output, "licenses", "webview2");
@@ -85,6 +92,22 @@ if (process.platform === "win32") {
   if (browserBuild.status !== 0) throw new Error("The Windows reference browser host did not build for this Electron version.");
   await cp(resolve(browserRoot, "build", "Release", "webview2_host.node"),
     resolve(nativeOutput, "webview2_host.node"));
+  const voiceSupervisorRoot = resolve(root, "native", "voice-process-supervisor");
+  const voiceSupervisorBuild = spawnSync(process.execPath, [
+    nodeGyp, "rebuild", "--directory", voiceSupervisorRoot,
+    `--target=${electronVersion}`, "--dist-url=https://electronjs.org/headers"
+  ], { cwd: root, stdio: "inherit", windowsHide: true });
+  if (voiceSupervisorBuild.error) throw voiceSupervisorBuild.error;
+  if (voiceSupervisorBuild.status !== 0) throw new Error("The Windows voice process supervisor did not build.");
+  const helperPath = resolve(nativeOutput, "voice-process-supervisor.exe");
+  await cp(resolve(voiceSupervisorRoot, "build", "Release", "voice-process-supervisor.exe"), helperPath);
+  const helperBytes = await readFile(helperPath);
+  await writeFile(resolve(nativeOutput, "voice-process-supervisor.manifest.json"), JSON.stringify({
+    schemaVersion: 1,
+    fileName: "voice-process-supervisor.exe",
+    byteLength: helperBytes.byteLength,
+    sha256: createHash("sha256").update(helperBytes).digest("hex")
+  }, null, 2) + "\n");
 }
 
 await build({
@@ -95,6 +118,16 @@ await build({
   target: "node20.19",
   external: ["electron", "@github/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js", "playwright-core"],
   outfile: "dist/main/index.js"
+});
+
+await build({
+  entryPoints: ["src/main/voice-foundry-worker.mts"],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node20.19",
+  external: ["foundry-local-sdk"],
+  outfile: "dist/main/voice-foundry-worker.mjs"
 });
 
 await build({

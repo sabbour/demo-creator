@@ -10,6 +10,7 @@ import {
   type PackManifest, type PackLibraryRecordV1, type PackIconCollectionEvidenceReceiptV2,
   type PackLocalSchemaV1, type PackJsonValue, type PackComponentV1, type PackFileV1,
   type PackBuildResultV1, type PackEvidenceReceiptV1,
+  packValidationArtifactSchemaV1, packRightsAttestationSchemaV1, type PackValidationInputHashesV1,
 } from "./packs.js";
 import {
   packWorkspaceSnapshotSchemaV1, packCreatorWorkflowOutputSchemaV1, packSendReviewSchemaV1,
@@ -399,7 +400,7 @@ export function validatePackBuildResult(value: unknown): PackBuildResultV1 {
   return build;
 }
 
-export function validatePackManifest(value: unknown): PackManifestV1 {
+export function validatePackManifest(value: unknown, sha256?: PackSha256V1): PackManifestV1 {
   const manifest = parse(packManifestSchemaV1, value);
   validateFileRoles(manifest.files);
   validateMime(manifest.files);
@@ -440,8 +441,10 @@ export function validatePackManifest(value: unknown): PackManifestV1 {
   }
   if (manifest.rights.status === "reviewed") requireThat(inventory.get(manifest.rights.licensePath)?.role === "license", "rights.licensePath", "License file is missing.");
   unique(manifest.validation.map((r) => r.validationId), "validation.validationId");
+  unique(manifest.validation.map((r) => r.check), "validation.check");
   requireThat(packValidationChecksV1.every((check) => manifest.validation.some((record) => record.check === check)),
     "validation.check", "Each required check needs an explicit result, including blocked or not-run results.");
+  const expectedHashes = sha256 ? computePackValidationInputHashesV1(manifest, sha256) : null;
   for (const record of manifest.validation) {
     links(record.evidencePaths, new Set(inventory.keys()), "validation.evidencePaths");
     if (record.status !== "passing") requireThat(record.reason !== null, "validation.reason", "An incomplete or failed check needs a reason.");
@@ -460,12 +463,24 @@ export function validatePackManifest(value: unknown): PackManifestV1 {
     }
     requireThat(record.inputHashes.runtime === manifest.runtimeManifestHash, "validation.inputHashes.runtime", "Stale runtime validation.");
     requireThat(record.inputHashes.source === build.binding.sourceHash, "validation.inputHashes.source", "Stale source validation.");
+    if (expectedHashes && (manifest.status === "executable-candidate" ||
+        record.inputHashes.candidate !== undefined || record.inputHashes.rights !== undefined ||
+        record.inputHashes.build !== undefined)) {
+      const staleFields = Object.keys(expectedHashes)
+        .filter((key) => record.inputHashes[key as keyof PackValidationInputHashesV1] !==
+          expectedHashes[key as keyof PackValidationInputHashesV1]);
+      requireThat(staleFields.length === 0, "validation.inputHashes",
+        `Pack validation results are stale: ${staleFields.join(", ")}.`);
+    }
   }
   if (manifest.status === "executable-candidate") {
     requireThat(build.status === "succeeded", "status", "Executable candidates require a successful build.");
     requireThat(manifest.productBuild.status === "captured" && manifest.rights.status === "reviewed" &&
       manifest.components.every((c) => c.evidenceIds.length > 0) &&
-      manifest.references.every((r) => r.review === "reviewed" && r.rights.status === "reviewed"), "status", "Incomplete evidence or rights require a draft.");
+      manifest.references.every((r) => r.review === "reviewed" && r.rights.status === "reviewed") &&
+      manifest.validation.every((record) => record.status === "passing") &&
+      manifest.validation.every((record) => record.inputHashes.candidate && record.inputHashes.rights &&
+        record.inputHashes.build), "status", "Every current evidence, rights, build, fidelity, and isolation check must pass.");
   }
   return manifest;
 }
@@ -588,7 +603,7 @@ function hasSourceRevisionBinding(receipt: PackIconCollectionEvidenceReceiptV2):
 
 export function validatePackManifestForFormat(value: unknown, sha256?: PackSha256V1): PackManifest {
   return packFormatBranch(value, "manifest") === "component-v1"
-    ? validatePackManifest(value)
+    ? validatePackManifest(value, sha256)
     : validatePackManifestV2IconCollection(value, sha256);
 }
 
@@ -629,16 +644,256 @@ export function stringifyPackManifestYamlForFormat(manifest: PackManifest, sha25
   return stringify(validatePackManifestForFormat(manifest, sha256), { indent: 2, lineWidth: 0 });
 }
 
-export function parsePackManifestYaml(source: string): PackManifestV1 {
+export function parsePackManifestYaml(source: string, sha256?: PackSha256V1): PackManifestV1 {
   requireThat(utf8(source).byteLength <= packLimitsV1.sourceBytes, "manifest", "Manifest byte limit reached.");
-  return validatePackManifest(parsePlainYaml(source));
+  return validatePackManifest(parsePlainYaml(source), sha256);
 }
-export function stringifyPackManifestYaml(manifest: PackManifestV1): string {
-  return stringify(validatePackManifest(manifest), { indent: 2, lineWidth: 0 });
+export function stringifyPackManifestYaml(manifest: PackManifestV1, sha256?: PackSha256V1): string {
+  return stringify(validatePackManifest(manifest, sha256), { indent: 2, lineWidth: 0 });
 }
 
 // Main supplies SHA-256; shared validation never imports host APIs or reads files.
 export type PackSha256V1 = (bytes: Uint8Array) => string;
+
+export function computePackValidationInputHashesV1(
+  manifest: Pick<PackManifestV1, "components" | "files" | "references" | "compatibility" | "runtimeManifestHash" | "build" | "rights">,
+  sha256: PackSha256V1,
+): PackValidationInputHashesV1 {
+  const inventory = new Map(manifest.files.map((file) => [file.path, file]));
+  const digest = (value: unknown) => sha256(utf8(JSON.stringify(value)));
+  return {
+    candidate: manifest.build.binding.candidateHash,
+    source: digest(manifest.components.map((component) => [
+      component.componentId, inventory.get(component.sourceEntry)?.sha256,
+    ])),
+    controls: digest(manifest.components.map((component) => [component.componentId, component.controls])),
+    references: digest(manifest.references),
+    profile: digest(manifest.compatibility),
+    runtime: manifest.runtimeManifestHash,
+    rights: digest([
+      manifest.rights,
+      manifest.rights.status === "reviewed"
+        ? [manifest.rights.licensePath, inventory.get(manifest.rights.licensePath)?.sha256]
+        : null,
+      manifest.references.map((receipt) => [
+        receipt.evidenceId,
+        receipt.rights,
+        receipt.rights.status === "reviewed"
+          ? inventory.get(receipt.rights.licensePath)?.sha256
+          : null,
+      ]),
+    ]),
+    build: manifest.build.status === "succeeded"
+      ? manifest.build.buildHash
+      : digest({
+        schemaVersion: manifest.build.schemaVersion,
+        binding: manifest.build.binding,
+        runtime: manifest.build.runtime,
+        options: manifest.build.options,
+        diagnostics: manifest.build.diagnostics,
+        status: manifest.build.status,
+        outputs: manifest.build.outputs,
+        reason: manifest.build.reason,
+      }),
+  };
+}
+
+export function packEvidenceGapsV1(
+  manifest: Pick<PackManifestV1, "productBuild" | "components" | "references" | "compatibility">,
+): string[] {
+  const gaps: string[] = [];
+  const build = manifest.productBuild.status === "captured" ? manifest.productBuild.value : null;
+  const productReceipts = manifest.references.filter((receipt) =>
+    ["screenshot", "dom", "styles"].includes(receipt.representation) && receipt.renderProfile !== null);
+  if (!build || build === "Product build not recorded." || !productReceipts.length ||
+      productReceipts.some((receipt) => receipt.productBuild.trim() !== build)) {
+    gaps.push("Capture product evidence with one recorded product build.");
+  }
+  if (manifest.references.some((receipt) => receipt.review !== "reviewed")) {
+    gaps.push("Review every selected product evidence receipt.");
+  }
+  if (manifest.components.some((component) => component.evidenceIds.length === 0)) {
+    gaps.push("Link reviewed product evidence to every component.");
+  }
+  for (const profile of manifest.compatibility.renderProfiles) {
+    const matching = manifest.references.filter((receipt) => receipt.review === "reviewed" &&
+      receipt.provenance?.kind === "public-web" && receipt.productBuild.trim() === build &&
+      receipt.renderProfile !== null && equalJson(receipt.renderProfile, profile));
+    for (const representation of ["screenshot", "dom", "styles"] as const) {
+      if (!matching.some((receipt) => receipt.representation === representation)) {
+        gaps.push(`Capture reviewed ${representation} evidence for profile "${profile.profileId}".`);
+      }
+    }
+  }
+  return gaps;
+}
+
+function validatePackValidationArtifacts(
+  manifest: PackManifestV1,
+  suppliedFiles: readonly PackSuppliedFileV1[],
+  sha256: PackSha256V1,
+): void {
+  const requireReports = manifest.status === "executable-candidate";
+  const files = new Map(suppliedFiles.map((file) => [file.path, file.bytes]));
+  const inventory = new Map(manifest.files.map((file) => [file.path, file]));
+  for (const record of manifest.validation) {
+    const reportPath = `checks/${record.check}.json`;
+    const reportBytes = files.get(reportPath);
+    const reportFile = inventory.get(reportPath);
+    if (!reportBytes || !reportFile) {
+      const needsReport = requireReports ||
+        (record.status === "passing" && !["schema", "build"].includes(record.check));
+      requireThat(!needsReport, `validation.${record.check}`, "A current check report is required.");
+      continue;
+    }
+    requireThat(reportBytes && reportFile?.role === "test-evidence" &&
+      reportFile.mime === "application/json" && reportFile.byteCount === reportBytes.byteLength &&
+      reportFile.sha256 === sha256(reportBytes), `validation.${record.check}`, "A current check report is required.");
+    let value: unknown;
+    try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(reportBytes)); }
+    catch { throw new PackContractError(`validation.${record.check}`, "The check report is not valid UTF-8 JSON."); }
+    const artifact = parse(packValidationArtifactSchemaV1, value);
+    requireThat(artifact.validationId === record.validationId && artifact.check === record.check &&
+      artifact.testId === record.testId && artifact.testVersion === record.testVersion &&
+      artifact.status === record.status && equalJson(artifact.inputHashes, record.inputHashes) &&
+      artifact.scope === record.scope && artifact.fidelityThreshold === record.fidelityThreshold &&
+      artifact.reason === record.reason, `validation.${record.check}`, "The check report does not match its validation record.");
+    requireThat(equalJson(record.evidencePaths, [
+      ...artifact.evidence.map((item) => item.path),
+      reportPath,
+    ]), `validation.${record.check}`, "The check evidence inventory does not match its report.");
+    for (const evidence of artifact.evidence) {
+      const bytes = files.get(evidence.path);
+      const file = inventory.get(evidence.path);
+      requireThat(bytes && file?.role === evidence.role && file.mime === evidence.mime &&
+        file.byteCount === evidence.byteCount && file.sha256 === evidence.sha256 &&
+        bytes.byteLength === evidence.byteCount && sha256(bytes) === evidence.sha256,
+      `validation.${record.check}`, "A check evidence file is missing or changed.");
+    }
+    if (record.check === "rights") {
+      const details = artifact.details;
+      const rights = manifest.rights;
+      const license = rights.status === "reviewed" ? inventory.get(rights.licensePath) : null;
+      const attestationPath = "rights/pack-attestation.json";
+      const attestationBytes = files.get(attestationPath);
+      let attestationValue: unknown;
+      try {
+        attestationValue = attestationBytes
+          ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(attestationBytes))
+          : null;
+      } catch {
+        throw new PackContractError("validation.rights", "The Pack rights attestation is not valid UTF-8 JSON.");
+      }
+      const attestation = attestationValue === null
+        ? null
+        : parse(packRightsAttestationSchemaV1, attestationValue);
+      const expectedRightsSourceHash = computePackRightsSourceHashV1(
+        manifest.build.binding.candidateHash,
+        manifest.references,
+        sha256,
+      );
+      const licensePath = rights.status === "reviewed" ? rights.licensePath : null;
+      const expectedRightsHash = rights.status === "reviewed"
+        ? computePackRightsHashV1(rights, license?.sha256 ?? "", sha256)
+        : null;
+      if (rights.status === "reviewed") {
+        requireThat(details !== null && typeof details === "object" && !Array.isArray(details) &&
+          "confirmRedistributionRights" in details && details.confirmRedistributionRights === true &&
+          "licensePath" in details && details.licensePath === licensePath &&
+          "licenseSha256" in details && details.licenseSha256 === license?.sha256 &&
+          attestation !== null && attestation.confirmRedistributionRights &&
+          attestation.candidateHash === manifest.build.binding.candidateHash &&
+          attestation.rightsSourceHash === expectedRightsSourceHash &&
+          attestation.rightsHash === expectedRightsHash &&
+          attestation.licensePath === licensePath &&
+          attestation.licenseSha256 === license?.sha256 &&
+          "rightsSourceHash" in details && details.rightsSourceHash === expectedRightsSourceHash &&
+          "rightsHash" in details && details.rightsHash === expectedRightsHash &&
+          record.evidencePaths.includes(attestationPath),
+        "validation.rights", "The rights report needs the author's permission confirmation and current license evidence.");
+      } else {
+        requireThat(record.status !== "passing" && attestation === null &&
+          details !== null && typeof details === "object" && !Array.isArray(details) &&
+          "confirmRedistributionRights" in details && details.confirmRedistributionRights === false,
+        "validation.rights", "Unreviewed Pack rights cannot pass.");
+      }
+      if (record.status === "passing") {
+        requireThat(manifest.references.every((receipt) => receipt.rights.status === "reviewed"),
+          "validation.rights", "Every selected reference needs reviewed redistribution rights.");
+      }
+      const requiredLicenses = [
+        ...(rights.status === "reviewed" ? [rights.licensePath] : []),
+        ...manifest.references.flatMap((receipt) =>
+          receipt.rights.status === "reviewed" ? [receipt.rights.licensePath] : []),
+      ];
+      requireThat(requiredLicenses.every((licensePath) => record.evidencePaths.includes(licensePath)),
+        "validation.rights", "The rights check must include each reviewed license.");
+    }
+    if (record.check === "fidelity" && record.status === "passing") {
+      requireThat(artifact.evidence.filter((item) => item.mime === "image/png").length >= 2 &&
+        artifact.details !== null && typeof artifact.details === "object" && !Array.isArray(artifact.details) &&
+        "profileIds" in artifact.details &&
+        equalJson(artifact.details.profileIds, manifest.compatibility.renderProfiles.map((profile) => profile.profileId)),
+      "validation.fidelity", "Fidelity evidence must include image comparisons for every supported profile.");
+    }
+    if (record.check === "controls" && record.status === "passing") {
+      const expected = runPackControlChecksV1(manifest.components);
+      requireThat(expected.status === "passing" && artifact.details !== null &&
+        typeof artifact.details === "object" && !Array.isArray(artifact.details) &&
+        "controls" in artifact.details && equalJson(artifact.details.controls, expected.results),
+      "validation.controls", "The controls report must match the current declared control checks.");
+    }
+    if (record.check === "evidence" && record.status === "passing") {
+      const expectedProfiles = manifest.compatibility.renderProfiles.map((profile) => profile.profileId);
+      const capturedProfiles = manifest.references
+        .filter((receipt) => receipt.representation === "screenshot" && receipt.renderProfile !== null &&
+          receipt.review === "reviewed" && receipt.provenance?.kind === "public-web")
+        .map((receipt) => receipt.renderProfile!.profileId);
+      requireThat(packEvidenceGapsV1(manifest).length === 0 &&
+        expectedProfiles.every((profileId) => capturedProfiles.includes(profileId)) &&
+        artifact.details !== null && typeof artifact.details === "object" && !Array.isArray(artifact.details) &&
+        "profileIds" in artifact.details && equalJson(artifact.details.profileIds, expectedProfiles) &&
+        "capturedProfileIds" in artifact.details &&
+        equalJson(artifact.details.capturedProfileIds, [...new Set(capturedProfiles)]),
+      "validation.evidence", "Evidence must include a current product build and reviewed product screenshots for every profile.");
+    }
+    if (record.check === "isolation") {
+      if (record.status === "passing") {
+        requireThat(artifact.scope === "native" && artifact.effectiveMode === "sandboxed" &&
+          artifact.evidence.some((item) => item.role === "test-evidence"),
+        "validation.isolation", "An isolated native acceptance run is required.");
+      }
+    } else {
+      requireThat(artifact.effectiveMode === null, `validation.${record.check}`, "Only an isolation report can record a preview mode.");
+    }
+  }
+  for (const file of manifest.files.filter((item) => item.role === "test-evidence")) {
+    requireThat(manifest.validation.some((record) => record.evidencePaths.includes(file.path)),
+      "validation.evidencePaths", "A test evidence file is not linked to a check.");
+  }
+}
+
+export function computePackRightsSourceHashV1(
+  candidateHash: string,
+  references: readonly PackEvidenceReceiptV1[],
+  sha256: PackSha256V1,
+): string {
+  return sha256(utf8(JSON.stringify([
+    candidateHash,
+    references.map((receipt) => [
+      receipt.evidenceId, receipt.sourceId, receipt.sourceRevision, receipt.captureRevision, receipt.sha256,
+    ]),
+  ])));
+}
+
+export function computePackRightsHashV1(
+  rights: { restrictions: string[]; attribution: string },
+  licenseHash: string,
+  sha256: PackSha256V1,
+): string {
+  return sha256(utf8(JSON.stringify([licenseHash, rights.restrictions, rights.attribution])));
+}
+
 export function computePackIconCollectionValidationBindingV2(
   manifest: PackManifestV2IconCollection, sha256: PackSha256V1,
 ): PackManifestV2IconCollection["validation"][number]["input"] {
@@ -691,7 +946,7 @@ export function validatePackPackageBytes(
   let text: string;
   try { text = new TextDecoder("utf-8", { fatal: true }).decode(manifestBytes); }
   catch { throw new PackContractError("manifest", "Invalid UTF-8."); }
-  const manifest = parsePackManifestYaml(text);
+  const manifest = parsePackManifestYaml(text, sha256);
   requireThat(suppliedFiles.length <= packLimitsV1.files, "files", "File count limit reached.");
   validatePaths(suppliedFiles);
   requireThat(suppliedFiles.length === manifest.files.length, "files", "Undeclared or missing files.");
@@ -714,6 +969,7 @@ export function validatePackPackageBytes(
   const source = manifest.files.filter((f) => f.role === "source" || f.role === "style");
   requireThat(source.length <= packLimitsV1.sourceFiles && source.reduce((n, f) => n + f.byteCount, 0) <= packLimitsV1.sourceBytes,
     "files", "Source limit reached.");
+  validatePackValidationArtifacts(manifest, suppliedFiles, sha256);
   return { manifest, manifestHash: sha256(manifestBytes), contentHash: computePackContentHash(manifestBytes, manifest.files, sha256) };
 }
 
@@ -722,7 +978,7 @@ export function validatePackLibraryRecord(
   value: unknown, inspected: PackIntegrityResultV1, sha256: PackSha256V1,
 ): PackLibraryRecordV1 {
   const record = parse(packLibraryRecordSchemaV1, value);
-  const manifest = validatePackManifest(inspected.manifest);
+  const manifest = validatePackManifest(inspected.manifest, sha256);
   requireThat(manifest.status === "executable-candidate" && manifest.build.status === "succeeded", "library.status", "A draft cannot enter the accepted library.");
   requireThat(record.packId === manifest.identity.packId && record.version === manifest.identity.version &&
     record.contentHash === inspected.contentHash && record.acceptance.contentHash === inspected.contentHash,
@@ -885,4 +1141,62 @@ export function applyPackLocalControl(
   );
   validatePackLocalValue(component.stateSchema, next);
   return { fixture: structuredClone(snapshot.fixture), state: next };
+}
+
+function sampleLocalValue(schema: PackLocalSchemaV1): PackJsonValue {
+  if (schema.type === "object") {
+    return Object.fromEntries(schema.required.map((key) => [key, sampleLocalValue(schema.properties[key]!)]));
+  }
+  if (schema.type === "array") return Array.from({ length: schema.minItems }, () => sampleLocalValue(schema.items));
+  if (schema.type === "string") return schema.enum?.[0] ?? "x".repeat(schema.minLength);
+  if (schema.type === "boolean") return schema.enum?.[0] ?? false;
+  return schema.enum?.[0] ?? (schema.type === "integer" ? Math.ceil(schema.minimum) : schema.minimum);
+}
+
+export function runPackControlChecksV1(components: readonly PackComponentV1[]): {
+  status: "passing" | "failing";
+  reason: string | null;
+  results: Array<Record<string, unknown>>;
+} {
+  const results: Array<Record<string, unknown>> = [];
+  for (const component of components) {
+    const fixture = component.testFixtures[0]?.values ?? sampleLocalValue(component.fixtureSchema);
+    for (const control of component.controls) {
+      const state = [component.initialState, ...component.supportedStates.map((item) => item.values)]
+        .find((value) => control.preconditions.every((condition) =>
+          equalJson((value as Record<string, PackJsonValue>)[condition.field], condition.equals)));
+      if (!state) {
+        return {
+          status: "failing",
+          reason: `Add a supported state that meets the preconditions for control "${control.controlId}".`,
+          results,
+        };
+      }
+      try {
+        const outcome = applyPackLocalControl(component, { fixture, state }, {
+          schemaVersion: 1,
+          componentId: component.componentId,
+          controlId: control.controlId,
+          targetId: control.targetId,
+          operation: control.operation,
+          payload: sampleLocalValue(control.payloadSchema),
+        });
+        results.push({
+          componentId: component.componentId,
+          controlId: control.controlId,
+          state: outcome.state,
+          visibleFields: control.visibleResult.stateFields,
+        });
+      } catch (error) {
+        return {
+          status: "failing",
+          reason: error instanceof Error
+            ? `Control "${control.controlId}" failed its declared contract: ${error.message}`
+            : `Control "${control.controlId}" failed its declared contract.`,
+          results,
+        };
+      }
+    }
+  }
+  return { status: "passing", reason: null, results };
 }

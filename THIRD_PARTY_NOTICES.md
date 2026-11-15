@@ -1,5 +1,23 @@
 # Third-party notices
 
+## Local dictation
+
+Dictation uses Foundry Local JavaScript SDK 2.2.1, ONNX Runtime 1.31.0, and
+ONNX Runtime GenAI 0.18.0 under the MIT license. It also includes Microsoft
+Windows ML 2.4.89 under the Microsoft Windows ML Runtime license. The
+distribution includes their licenses and third-party notices in
+`dist/licenses/foundry-local-sdk-LICENSE` and `dist/licenses/dictation/`.
+
+The downloaded Microsoft Nemotron model package includes an MIT `LICENSE`
+and a `NOTICES` file. The notice links to the
+[NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/)
+and lists Silero VAD under MIT. NVIDIA's
+[model card](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
+lists OpenMDW-1.1.
+
+Local model import uses `yauzl`, `pend`, and `buffer-crc32` under the MIT
+license. Their licenses are in `dist/licenses/`.
+
 ## Microsoft Edge WebView2 SDK
 
 The Windows browser host uses the Microsoft Edge WebView2 SDK. The application

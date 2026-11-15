@@ -42,7 +42,7 @@ let packCreatorUi: typeof import("../src/renderer/pack-creator.js");
 let rendererContext: Record<string, unknown>;
 let activeDocument: MockDocument;
 
-type MockEvent = { preventDefault?: () => void };
+type MockEvent = { preventDefault?: () => void; clientX?: number; clientY?: number };
 type MockListener = (event: MockEvent) => void;
 
 class MockElement {
@@ -66,6 +66,7 @@ class MockElement {
   noValidate = false;
   selected = false;
   open = false;
+  rect = { left: 0, top: 0, width: 100, height: 80 };
   selectionStart: number | null = 0;
   selectionEnd: number | null = 0;
   parentElement: MockElement | null = null;
@@ -161,6 +162,9 @@ class MockElement {
       if (selector.startsWith("#")) return element.id === selector.slice(1);
       if (selector.startsWith(".")) return element.className.split(/\s+/u).includes(selector.slice(1));
       if (selector === "[data-pack-focus]") return Boolean(element.dataset.packFocus);
+      if (selector === "input[data-mask-coordinate]") {
+        return element.tagName === "input" && "maskCoordinate" in element.dataset;
+      }
       return element.tagName === selector.toLowerCase();
     });
   }
@@ -176,6 +180,17 @@ class MockElement {
   setSelectionRange(start: number, end: number): void {
     this.selectionStart = start;
     this.selectionEnd = end;
+  }
+
+  getBoundingClientRect(): typeof this.rect {
+    return this.rect;
+  }
+
+  remove(): void {
+    if (!this.parentElement) return;
+    const index = this.parentElement.children.indexOf(this);
+    if (index >= 0) this.parentElement.children.splice(index, 1);
+    this.parentElement = null;
   }
 
   reportValidity(): boolean {
@@ -198,9 +213,11 @@ class MockElement {
 
 class MockDocument {
   activeElement: MockElement | null = null;
+  failCanvasSave = false;
 
   createElement(tag: string): MockElement {
     switch (tag.toLowerCase()) {
+      case "canvas": return new MockCanvas(this, tag);
       case "input": return new MockInputElement(this, tag);
       case "textarea": return new MockTextAreaElement(this, tag);
       case "select": return new MockSelectElement(this, tag);
@@ -211,11 +228,60 @@ class MockDocument {
   }
 }
 
-class MockInputElement extends MockElement {}
+class MockInputElement extends MockElement {
+  private customValidity = "";
+
+  setCustomValidity(message: string): void {
+    this.customValidity = message;
+  }
+
+  checkValidity(): boolean {
+    return this.customValidity.length === 0;
+  }
+}
 class MockTextAreaElement extends MockElement {}
 class MockSelectElement extends MockElement {}
 class MockFormElement extends MockElement {}
 class MockButtonElement extends MockElement {}
+
+class MockCanvas extends MockElement {
+  width = 0;
+  height = 0;
+  pixels = new Uint8Array();
+
+  getContext(): { fillStyle: string; drawImage(): void; fillRect(x: number, y: number, width: number, height: number): void } {
+    return {
+      fillStyle: "",
+      drawImage: () => {
+        this.pixels = new Uint8Array(this.width * this.height * 4);
+        for (let offset = 0; offset < this.pixels.length; offset += 4) {
+          this.pixels.set([120, 160, 200, 255], offset);
+        }
+      },
+      fillRect: (x, y, width, height) => {
+        for (let row = y; row < y + height; row++) {
+          for (let column = x; column < x + width; column++) {
+            this.pixels.set([0, 0, 0, 255], (row * this.width + column) * 4);
+          }
+        }
+      },
+    };
+  }
+
+  toBlob(callback: (blob: { arrayBuffer(): Promise<ArrayBuffer> } | null) => void): void {
+    if (this.ownerDocument.failCanvasSave) {
+      callback(null);
+      return;
+    }
+    callback({ arrayBuffer: async () => this.pixels.buffer as ArrayBuffer });
+  }
+}
+
+class MockImage {
+  src = "";
+
+  async decode(): Promise<void> {}
+}
 
 class MockFluentButtonHost extends MockElement {
   constructor(ownerDocument: MockDocument, readonly control: MockElement) {
@@ -261,7 +327,9 @@ before(async () => {
     HTMLInputElement: MockInputElement,
     HTMLTextAreaElement: MockTextAreaElement,
     HTMLButtonElement: MockButtonElement,
+    Image: MockImage,
     structuredClone,
+    btoa: globalThis.btoa,
     require: (specifier: string) => {
       if (specifier === "../shared/pack-creator.js") return { packBriefSchemaV1 };
       if (specifier === "../shared/pack-icon-collection.js") return { packIconCollectionIntakeSchemaV2 };
@@ -298,6 +366,7 @@ function createMounted(options: {
   getPackWorkspace?: PackCreatorOptions["api"]["getPackWorkspace"];
   createPackWorkspace?: PackCreatorOptions["api"]["createPackWorkspace"];
   listPackWorkspaces?: PackCreatorOptions["api"]["listPackWorkspaces"];
+  listPackIconCollectionDrafts?: PackCreatorOptions["api"]["listPackIconCollectionDrafts"];
   startPackCreationTask?: PackCreatorOptions["api"]["startPackCreationTask"];
   continuePackCreationTask?: PackCreatorOptions["api"]["continuePackCreationTask"];
   stopPackCreationTask?: PackCreatorOptions["api"]["stopPackCreationTask"];
@@ -309,6 +378,7 @@ function createMounted(options: {
   loadAcceptedPack?: PackCreatorOptions["api"]["loadAcceptedPack"];
   selectPackEvidence?: PackCreatorOptions["api"]["selectPackEvidence"];
   capturePackBrowserEvidence?: PackCreatorOptions["api"]["capturePackBrowserEvidence"];
+  discardPackBrowserCapture?: PackCreatorOptions["api"]["discardPackBrowserCapture"];
   reviewPackBrowserEvidenceRights?: PackCreatorOptions["api"]["reviewPackBrowserEvidenceRights"];
   closePackWorkspace?: PackCreatorOptions["api"]["closePackWorkspace"];
   packOwner?: PackCreatorOptions["api"]["packWorkspace"]["owner"];
@@ -317,6 +387,8 @@ function createMounted(options: {
   acceptPackLibrary?: PackCreatorOptions["api"]["acceptPackLibrary"];
   referenceBrowser?: PackCreatorOptions["api"]["referenceBrowser"];
   getDemoTarget?: PackCreatorOptions["getDemoTarget"];
+  getPackReferences?: PackCreatorOptions["getPackReferences"];
+  getPackBrowserId?: PackCreatorOptions["getPackBrowserId"];
   addPackToDemo?: PackCreatorOptions["addPackToDemo"];
   onWorkspaceChange?: PackCreatorOptions["onWorkspaceChange"];
   beforeCloseWorkspace?: PackCreatorOptions["beforeCloseWorkspace"];
@@ -324,6 +396,7 @@ function createMounted(options: {
   savePackCandidate?: PackCreatorOptions["api"]["savePackCandidate"];
   createPackIconCollection?: PackCreatorOptions["api"]["createPackIconCollection"];
   getPackIconCollection?: PackCreatorOptions["api"]["getPackIconCollection"];
+  addPackIconFiles?: PackCreatorOptions["api"]["addPackIconFiles"];
   reviewPackIconRights?: PackCreatorOptions["api"]["reviewPackIconRights"];
 } = {}) {
   activeDocument = new MockDocument();
@@ -340,11 +413,11 @@ function createMounted(options: {
     }),
     loadPackIconCollection: async () => null,
     getPackIconCollection: options.getPackIconCollection ?? (async () => null),
-    listPackIconCollectionDrafts: async () => [],
+    listPackIconCollectionDrafts: options.listPackIconCollectionDrafts ?? (async () => []),
     closePackIconCollection: async () => true,
-    addPackIconFiles: async () => {
+    addPackIconFiles: options.addPackIconFiles ?? (async () => {
       throw new Error("No icon files are configured for this test.");
-    },
+    }),
     selectPackIconAssets: async () => {
       throw new Error("No icon selection is configured for this test.");
     },
@@ -390,6 +463,7 @@ function createMounted(options: {
     capturePackBrowserEvidence: options.capturePackBrowserEvidence ?? (async () => {
       throw new Error("No synthetic capture is configured for this test.");
     }),
+    discardPackBrowserCapture: options.discardPackBrowserCapture ?? (async () => true),
     reviewPackBrowserEvidenceRights: options.reviewPackBrowserEvidenceRights ??
       (async () => makeReviewedFixtureEvidence()),
     getPackSendDisclosure: options.getPackSendDisclosure ?? (async () => {
@@ -487,6 +561,8 @@ function createMounted(options: {
     getCopilotState: () => copilotState,
     refreshCopilot: async () => {},
     getDemoTarget: options.getDemoTarget ?? (() => null),
+    ...(options.getPackReferences ? { getPackReferences: options.getPackReferences } : {}),
+    ...(options.getPackBrowserId ? { getPackBrowserId: options.getPackBrowserId } : {}),
     addPackToDemo: options.addPackToDemo ?? (async () => {}),
     ...(options.onWorkspaceChange ? { onWorkspaceChange: options.onWorkspaceChange } : {}),
     ...(options.beforeCloseWorkspace ? { beforeCloseWorkspace: options.beforeCloseWorkspace } : {}),
@@ -524,7 +600,24 @@ function findButton(root: MockElement, label: string): MockElement {
   return button;
 }
 
+function selectComponentPackKind(root: MockElement): void {
+  findButton(root, "New Pack").click();
+  const choice = findById(root, "pack-kind-components");
+  assert.ok(choice);
+  choice.checked = true;
+  choice.dispatch("change");
+}
+
+function selectIconPackKind(root: MockElement): void {
+  findButton(root, "New Pack").click();
+  const choice = findById(root, "pack-kind-icons");
+  assert.ok(choice);
+  choice.checked = true;
+  choice.dispatch("change");
+}
+
 function fillCreateForm(root: MockElement): void {
+  selectComponentPackKind(root);
   for (const [id, value] of [
     ["pack-create-product-name", "Product New"],
     ["pack-create-surfaces", "Website home\nReusable button collection"],
@@ -653,7 +746,7 @@ function makeCandidate(snapshot: PackWorkspaceSnapshotV1): PackCandidateOutputV1
     identity: {
       packId: "sample-pack",
       version: "0.1.0",
-      name: "Sample Pack",
+      name: "Product components",
       product: snapshot.brief.product,
     },
     compatibility: snapshot.brief.requestedCompatibility,
@@ -776,8 +869,8 @@ function makeAcceptedPackRecord(): PackLibraryRecordV1 {
 function makeAcceptedPackDetails(): AcceptedPackBrowserItemV1 {
   return {
     record: makeAcceptedPackRecord(),
-    name: "Sample Pack",
-    product: { productId: "sample-product", name: "Sample Product" },
+    name: "Reusable components",
+    product: { productId: "product-interface", name: "Product interface" },
     components: [{ componentId: "overview", name: "Overview" }],
   };
 }
@@ -861,8 +954,9 @@ test("generic icon intake creates a named reusable draft without exposing worksp
   });
   t.after(harness.dispose);
   await flushPromises();
-  findButton(harness.root, "Create an icon collection").click();
-  await flushPromises();
+  selectIconPackKind(harness.root);
+  const iconCreateButton = findButton(harness.root, "Create and save icon draft");
+  assert.equal(iconCreateButton.parentElement?.parentElement?.className, "pack-actions");
   for (const [id, value] of [
     ["pack-icon-product-name", "Reusable UI Resources"],
     ["pack-icon-version", "2.0.0"],
@@ -885,8 +979,7 @@ test("generic icon intake creates a named reusable draft without exposing worksp
     references: ["https://example.com/resources"],
   });
   assert.match(harness.root.textContent, /Reusable UI Resources/u);
-  assert.match(harness.root.textContent, /Package SHA-256: b{64}/u);
-  assert.doesNotMatch(harness.root.textContent, /icon-workspace-ui|product-icon-ui/u);
+  assert.doesNotMatch(harness.root.textContent, /icon-workspace-ui|product-icon-ui|b{64}/u);
 });
 
 test("icon rights review enables after the source and terms are reviewed", async (t) => {
@@ -966,6 +1059,10 @@ test("icon rights review enables after the source and terms are reviewed", async
   packPermission.checked = true;
   packPermission.dispatch("change");
   assert.equal(review.disabled, false);
+  const restrictions = findById(harness.root, "pack-icon-restrictions");
+  assert.ok(restrictions);
+  assert.equal(restrictions.placeholder, "Add one permitted use or restriction per line");
+  assert.match(restrictions.parentElement?.textContent ?? "", /Permitted uses and restrictions/u);
 
   review.click();
   await flushPromises();
@@ -985,6 +1082,43 @@ test("icon rights review enables after the source and terms are reviewed", async
     restrictions: ["Keep attribution with the collection."],
     attribution: "Source repository",
     allowPackAsset: true,
+  });
+
+  test("icon file intake stays disabled until the source name is ready and preserves the draft on cancel", async (t) => {
+    const snapshot = makeIconSnapshot();
+    let requests = 0;
+    const harness = createMounted({
+      getPackIconCollection: async () => snapshot,
+      addPackIconFiles: async (request) => {
+        requests++;
+        assert.equal(request.sourceLabel, "Source repository");
+        return snapshot;
+      },
+    });
+    t.after(harness.dispose);
+    await flushPromises();
+
+    const choose = findButton(harness.root, "Choose icon files");
+    const source = findById(harness.root, "pack-icon-source-label");
+    assert.ok(source);
+    assert.equal(choose.disabled, true);
+    assert.equal(findById(harness.root, "pack-icon-restrictions"), undefined);
+    assert.match(harness.root.textContent, /Stage 1 of 4 · Add original icon files/u);
+
+    source.focus();
+    source.value = "   ";
+    source.dispatch("input");
+    assert.equal(choose.disabled, true);
+    source.value = "Source repository";
+    source.dispatch("input");
+    assert.equal(choose.disabled, false);
+    assert.equal(activeDocument.activeElement, source);
+    choose.click();
+    await flushPromises();
+
+    assert.equal(requests, 1);
+    assert.match(harness.root.textContent, /No files selected\. The draft is unchanged\./u);
+    assert.equal(findById(harness.root, "pack-icon-source-label")?.value, "Source repository");
   });
 });
 
@@ -1126,22 +1260,26 @@ test("Pack preview controls share the current-session mode and show the warning 
   assert.equal(previewControl.host.querySelector(".pack-preview-warning"), null);
   assert.equal(settingsControl.host.querySelector(".pack-preview-warning"), null);
 
+  previewToggle.focus();
   previewToggle.checked = true;
   previewToggle.dispatch("change");
   await flushPromises();
   assert.equal(settings.mode, "non-isolated");
   assert.equal((previewControl.host.querySelector("input") as unknown as MockElement).checked, true);
   assert.equal((settingsControl.host.querySelector("input") as unknown as MockElement).checked, true);
+  assert.equal(activeDocument.activeElement, previewControl.host.querySelector("input"));
   assert.match(previewControl.host.querySelector(".pack-preview-warning")?.textContent ?? "", /ordinary Windows process/);
   assert.match(settingsControl.host.querySelector(".pack-preview-warning")?.textContent ?? "", /ordinary Windows process/);
 
   const updatedSettingsToggle = settingsControl.host.querySelector("input") as unknown as MockElement;
+  updatedSettingsToggle.focus();
   updatedSettingsToggle.checked = false;
   updatedSettingsToggle.dispatch("change");
   await flushPromises();
   assert.equal(settings.mode, "isolated");
   assert.equal((previewControl.host.querySelector("input") as unknown as MockElement).checked, false);
   assert.equal((settingsControl.host.querySelector("input") as unknown as MockElement).checked, false);
+  assert.equal(activeDocument.activeElement, settingsControl.host.querySelector("input"));
   assert.equal(previewControl.host.querySelector(".pack-preview-warning"), null);
   assert.equal(settingsControl.host.querySelector(".pack-preview-warning"), null);
 });
@@ -1180,11 +1318,86 @@ test("build status reports backend result without claiming a preview", () => {
 test("technical intake settings stay inside Advanced settings", async () => {
   const mounted = createMounted({ getPackWorkspace: async () => null });
   await flushPromises();
+  selectComponentPackKind(mounted.root);
   const advanced = mounted.root.descendants().find((element) => element.tagName === "details");
   assert.ok(advanced);
   assert.equal(advanced.contains(findById(mounted.root, "pack-create-width")), true);
   assert.equal(advanced.contains(findById(mounted.root, "pack-create-height")), true);
   mounted.dispose();
+});
+
+test("Packs opens to a library-first empty state with one New Pack path", async () => {
+  const mounted = createMounted();
+  await flushPromises();
+
+  assert.equal(mounted.root.querySelectorAll("h1").length, 1);
+  assert.equal(mounted.root.querySelector("h1")?.textContent, "Packs");
+  assert.match(mounted.root.textContent, /A Pack keeps reusable product screens, controls, or icons together/u);
+  assert.equal(findButton(mounted.root, "New Pack").disabled, false);
+  assert.equal(mounted.root.descendants().some((element) => element.textContent === "Create Pack"), false);
+  assert.equal(mounted.root.descendants().some((element) => element.textContent === "Refresh"), false);
+
+  findButton(mounted.root, "New Pack").click();
+  assert.equal(mounted.root.querySelector("h1")?.textContent, "New Pack");
+  assert.ok(findById(mounted.root, "pack-kind-components"));
+  assert.ok(findById(mounted.root, "pack-kind-icons"));
+  assert.equal(findById(mounted.root, "pack-create-product-name"), undefined);
+
+  const componentChoice = findById(mounted.root, "pack-kind-components");
+  assert.ok(componentChoice);
+  componentChoice.checked = true;
+  componentChoice.dispatch("change");
+  assert.ok(findById(mounted.root, "pack-create-product-name"));
+  const createButton = findButton(mounted.root, "Create Pack");
+  assert.equal(createButton.parentElement?.parentElement?.className, "pack-actions");
+  assert.equal(mounted.root.querySelectorAll("h1").length, 1);
+  mounted.dispose();
+});
+
+test("the library combines draft kinds and accepted Packs without showing internal IDs", async () => {
+  const record = makeAcceptedPackRecord();
+  const mounted = createMounted({
+    listPackWorkspaces: async () => [{
+      kind: "draft",
+      workspaceId: "component-workspace-internal",
+      revision: 1,
+      name: "Component draft",
+      brief: makeSnapshot().brief,
+      candidate: null,
+    }],
+    listPackIconCollectionDrafts: async () => [{
+      workspaceId: "icon-workspace-internal",
+      name: "Icon draft",
+      revision: 1,
+      candidateName: null,
+      status: "draft",
+    }],
+    listAcceptedPacks: async () => [record],
+    loadAcceptedPack: async () => makeAcceptedPackDetails(),
+  });
+  await flushPromises();
+
+  assert.match(mounted.root.textContent, /Component draft/u);
+  assert.match(mounted.root.textContent, /Component Pack/u);
+  assert.match(mounted.root.textContent, /Icon draft/u);
+  assert.match(mounted.root.textContent, /Icon collection/u);
+  assert.match(mounted.root.textContent, /Reusable components/u);
+  assert.match(mounted.root.textContent, /Accepted · version 0\.1\.0/u);
+  assert.doesNotMatch(mounted.root.textContent, /component-workspace-internal|icon-workspace-internal|sample-pack|[a-f0-9]{64}/u);
+  assert.equal(mounted.root.descendants().some((element) => element.textContent === "Refresh"), false);
+  mounted.dispose();
+});
+
+test("Pack tabs use the canvas tab bar and the standard canvas controls stay in the header", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const styles = await readFile(path.join(process.cwd(), "src", "renderer", "styles.css"), "utf8");
+  assert.doesNotMatch(source, /packBackButton|data-pack-navigation/u);
+  assert.match(source, /canvasTabs\.append\(tab\)/u);
+  assert.match(source, /tab\.setAttribute\("role", "tab"\)/u);
+  assert.match(source, /selectedTab\?\.dataset\.packView/u);
+  assert.match(styles, /\.canvas-header\.pack-mode\s*\{\s*justify-content:\s*flex-end;/u);
+  assert.match(styles, /\.pack-create-form\s*\{[^}]*max-width:\s*640px;/su);
+  assert.match(styles, /\.pack-create-form \.pack-field-grid\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\);/u);
 });
 
 test("the mounted brief editor keeps the form user-facing and saves the applied brief", async () => {
@@ -1287,15 +1500,58 @@ test("the mounted candidate editor activates Apply and sends edited source", asy
 test("closing an untouched workspace asks for a Save, Discard, or Stay decision", async () => {
   const mounted = createMounted({ getPackWorkspace: async () => makeSnapshot("workspace-close", 2, null) });
   await flushPromises();
-  findButton(mounted.root, "Close workspace").click();
+  findButton(mounted.root, "Back to Packs").click();
   assert.match(mounted.root.textContent, /Save changes before leaving\?/);
   assert.doesNotMatch(mounted.root.textContent, /Your editor changes are not applied/);
   mounted.dispose();
 });
 
+test("choosing Stay for a running Pack task does not stop the task", async (t) => {
+  const initial = makeSnapshot("workspace-stay-running", 3, "planning");
+  const task = makeTask(initial, {
+    status: "running",
+    stage: "generating",
+    pauseReason: null,
+    message: "Creating the candidate.",
+  });
+  let stopCalls = 0;
+  const mounted = createMounted({
+    getPackWorkspace: async () => ({ ...initial, creationTask: task }),
+    stopPackCreationTask: async (_binding, taskId) => {
+      stopCalls++;
+      return { ...task, taskId, status: "stopped" };
+    },
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  findButton(mounted.root, "Back to Packs").click();
+  assert.match(mounted.root.textContent, /Save changes before leaving\?/u);
+  findButton(mounted.root, "Stay").click();
+  await flushPromises();
+
+  assert.equal(stopCalls, 0);
+  assert.match(mounted.root.textContent, /Creating the candidate/u);
+  mounted.dispose();
+});
+
+test("the icon workspace shows its close decision and Stay keeps it open", async (t) => {
+  const mounted = createMounted({ getPackIconCollection: async () => makeIconSnapshot() });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  findButton(mounted.root, "Back to Packs").click();
+  assert.match(mounted.root.textContent, /Leave icon Pack setup\?/);
+  findButton(mounted.root, "Stay").click();
+  await flushPromises();
+
+  assert.match(mounted.root.textContent, /Icon Collection/);
+  assert.doesNotMatch(mounted.root.textContent, /Leave icon Pack setup\?/);
+});
+
 test("workspace changes reach the reference view and close waits for browser cleanup", async () => {
   const first = makeSnapshot("workspace-close", 2, null);
-  const changes: Array<PackWorkspaceSnapshotV1 | null> = [];
+  const changes: Array<PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2 | null> = [];
   let release!: () => void;
   const cleanup = new Promise<void>((resolve) => { release = resolve; });
   let closes = 0;
@@ -1310,7 +1566,7 @@ test("workspace changes reach the reference view and close waits for browser cle
   assert.equal(changes.at(-1)?.revision, 2);
   mounted.emit(makeSnapshot("workspace-close", 3, null));
   assert.equal(changes.at(-1)?.revision, 3);
-  findButton(mounted.root, "Close workspace").click();
+  findButton(mounted.root, "Back to Packs").click();
   findButton(mounted.root, "Discard changes").click();
   await flushPromises();
   assert.equal(closes, 0);
@@ -1329,7 +1585,7 @@ test("failed browser cleanup keeps the workspace open", async () => {
     closePackWorkspace: async () => { closes++; return true; },
   });
   await flushPromises();
-  findButton(mounted.root, "Close workspace").click();
+  findButton(mounted.root, "Back to Packs").click();
   findButton(mounted.root, "Discard changes").click();
   await flushPromises();
   assert.equal(closes, 0);
@@ -1345,7 +1601,7 @@ test("closing the Pack editor rejects a replaced workspace owner", async () => {
     closePackWorkspace: async () => { closes++; return true; },
   });
   await flushPromises();
-  findButton(mounted.root, "Close workspace").click();
+  findButton(mounted.root, "Back to Packs").click();
   findButton(mounted.root, "Discard changes").click();
   await flushPromises();
   assert.equal(closes, 0);
@@ -1419,7 +1675,7 @@ test("saved drafts open by name and keep a newer workspace event", async () => {
 
   assert.match(mounted.root.textContent, /Candidate draft saved\./);
   assert.doesNotMatch(mounted.root.textContent, /workspace-loaded/);
-  findButton(mounted.root, "Close workspace").click();
+  findButton(mounted.root, "Back to Packs").click();
   assert.match(mounted.root.textContent, /This revision is saved/);
   assert.doesNotMatch(mounted.root.textContent, /Your editor changes are not applied/);
   mounted.dispose();
@@ -1464,7 +1720,7 @@ test("a create event before its result allows the authoritative same-workspace r
 
   assert.match(mounted.root.textContent, /Product New/);
   assert.doesNotMatch(mounted.root.textContent, /workspace-create-race|product-new|surface-1/);
-  findButton(mounted.root, "Close workspace").click();
+  findButton(mounted.root, "Back to Packs").click();
   assert.doesNotMatch(mounted.root.textContent, /Your editor changes are not applied/);
   mounted.dispose();
 });
@@ -1569,9 +1825,315 @@ test("the Pack editor does not present test browser sources as product reference
   const initial = makeSnapshot("workspace-browser", 2, null);
   const mounted = createMounted({ getPackWorkspace: async () => initial });
   await flushPromises();
-  assert.match(mounted.root.textContent, /Browser capture is not available yet/);
+  assert.match(mounted.root.textContent, /Add and save a reference before capture/);
+  assert.doesNotMatch(mounted.root.textContent, /Browser capture is not available yet/);
   assert.doesNotMatch(mounted.root.textContent, /Open Bing reference|Open synthetic fixture/);
   mounted.dispose();
+});
+
+test("capture state starts at Default state and updates capture eligibility without losing focus", async (t) => {
+  const snapshot = makeSnapshot("workspace-capture-state", 2, null);
+  snapshot.brief.sourceIds = ["reference-ui"];
+  const mounted = createMounted({
+    getPackWorkspace: async () => snapshot,
+    getPackReferences: () => [{ referenceId: "reference-ui", url: "https://example.test/" }],
+    getPackBrowserId: () => "browser-ui",
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  const state = findById(mounted.root, "pack-capture-state");
+  assert.ok(state);
+  assert.equal(state.value, "Default state");
+  const capture = findButton(mounted.root, "Capture page");
+  assert.equal(capture.disabled, false);
+
+  state.focus();
+  state.value = "";
+  state.dispatch("input");
+  assert.equal(activeDocument.activeElement, state);
+  assert.equal(capture.disabled, true);
+
+  state.value = "Signed-in state";
+  state.dispatch("input");
+  assert.equal(activeDocument.activeElement, state);
+  assert.equal(capture.disabled, false);
+  mounted.dispose();
+});
+
+test("keyboard redaction fields keep focus and block out-of-bounds masks", async (t) => {
+  const browserId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const snapshot = makeSnapshot("workspace-keyboard-mask", 2, null);
+  snapshot.brief.sourceIds = ["reference-ui"];
+  const mounted = createMounted({
+    getPackWorkspace: async () => snapshot,
+    getPackReferences: () => [{ referenceId: "reference-ui", url: "https://example.test/" }],
+    getPackBrowserId: () => browserId,
+    capturePackBrowserEvidence: async (request) => ({
+      schemaVersion: 1,
+      binding: request.binding,
+      captureId: "capture-ui",
+      referenceId: request.referenceId,
+      surfaceId: request.surfaceId,
+      profileId: request.profileId,
+      stateDescription: request.stateDescription,
+      sha256: "e".repeat(64),
+      capturedAt: "2026-11-07T18:00:00.000Z",
+      width: 100,
+      height: 80,
+      provenance: {
+        kind: "synthetic-browser-fixture",
+        workspaceId: request.binding.workspaceId,
+        workspaceRevision: request.binding.expectedWorkspaceRevision,
+        workspaceGeneration: 1,
+        browserId,
+        browserOwnerGeneration: 1,
+        navigationGeneration: 1,
+        captureContext: {
+          referenceId: request.referenceId,
+          surfaceId: request.surfaceId,
+          profileId: request.profileId,
+          stateDescription: request.stateDescription,
+        },
+        fixtureId: "synthetic-reference",
+      },
+      bytes: new Uint8Array([1, 2, 3]),
+    }),
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+  findButton(mounted.root, "Capture page").click();
+  await flushPromises();
+  findButton(mounted.root, "Add private area").click();
+
+  const check = mounted.root.descendants().find((element) =>
+    element.tagName === "input" && element.type === "checkbox" &&
+    element.parentElement?.textContent.includes("I reviewed the redacted capture and confirm private details are hidden.")
+  );
+  assert.ok(check);
+  check.checked = true;
+  check.dispatch("change");
+  assert.equal(findButton(mounted.root, "Record rights and add evidence").disabled, false);
+
+  const x = mounted.root.descendants().find((element) =>
+    element.dataset.packFocus === "redaction-0-x"
+  );
+  assert.ok(x);
+  x.focus();
+  x.value = "90";
+  x.dispatch("input");
+  assert.equal(activeDocument.activeElement, x);
+  assert.equal(findButton(mounted.root, "Record rights and add evidence").disabled, true);
+  assert.match(mounted.root.textContent, /Redaction changed/u);
+  mounted.dispose();
+});
+
+async function saveCaptureWithMask(mode: "keyboard" | "pointer"): Promise<{
+  source: Uint8Array;
+  saved: Uint8Array;
+}> {
+  const browserId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const snapshot = makeSnapshot(`workspace-mask-${mode}`, 2, null);
+  snapshot.brief.sourceIds = ["reference-ui"];
+  const source = new Uint8Array([9, 8, 7]);
+  let saved: Uint8Array | undefined;
+  const mounted = createMounted({
+    getPackWorkspace: async () => snapshot,
+    getPackReferences: () => [{ referenceId: "reference-ui", url: "https://example.test/" }],
+    getPackBrowserId: () => browserId,
+    capturePackBrowserEvidence: async (request) => ({
+      schemaVersion: 1,
+      binding: request.binding,
+      captureId: `capture-${mode}`,
+      referenceId: request.referenceId,
+      surfaceId: request.surfaceId,
+      profileId: request.profileId,
+      stateDescription: request.stateDescription,
+      sha256: "e".repeat(64),
+      capturedAt: "2026-11-07T18:00:00.000Z",
+      width: 100,
+      height: 80,
+      provenance: {
+        kind: "synthetic-browser-fixture",
+        workspaceId: request.binding.workspaceId,
+        workspaceRevision: request.binding.expectedWorkspaceRevision,
+        workspaceGeneration: 1,
+        browserId,
+        browserOwnerGeneration: 1,
+        navigationGeneration: 1,
+        captureContext: {
+          referenceId: request.referenceId,
+          surfaceId: request.surfaceId,
+          profileId: request.profileId,
+          stateDescription: request.stateDescription,
+        },
+        fixtureId: "synthetic-reference",
+      },
+      bytes: source,
+    }),
+    reviewPackBrowserEvidenceRights: async (request) => {
+      assert.equal(request.redaction, "reviewed");
+      assert.ok(request.redactedBytes);
+      saved = new Uint8Array(request.redactedBytes);
+      return makeReviewedFixtureEvidence();
+    },
+  });
+  try {
+    await flushPromises();
+    findButton(mounted.root, "Capture page").click();
+    await flushPromises();
+    if (mode === "keyboard") {
+      findButton(mounted.root, "Add private area").click();
+      for (const [key, value] of Object.entries({ x: "10", y: "8", width: "20", height: "16" })) {
+        const input = mounted.root.descendants().find((element) =>
+          element.dataset.packFocus === `redaction-0-${key}`
+        );
+        assert.ok(input);
+        input.value = value;
+        input.dispatch("input");
+      }
+    } else {
+      findButton(mounted.root, "Mark private areas").click();
+      const frame = mounted.root.descendants().find((element) =>
+        element.className.split(/\s+/u).includes("pack-capture-frame")
+      );
+      assert.ok(frame);
+      frame.dispatch("pointerdown", { clientX: 10, clientY: 8, preventDefault() {} });
+      frame.dispatch("pointerup", { clientX: 30, clientY: 24, preventDefault() {} });
+    }
+
+    const license = findById(mounted.root, "pack-capture-license");
+    const restrictions = findById(mounted.root, "pack-capture-restrictions");
+    const attribution = findById(mounted.root, "pack-capture-attribution");
+    assert.ok(license && restrictions && attribution);
+    license.value = "Local review";
+    license.dispatch("input");
+    restrictions.value = "Use within this Pack";
+    restrictions.dispatch("input");
+    attribution.value = "Synthetic fixture";
+    attribution.dispatch("input");
+    const review = mounted.root.descendants().find((element) =>
+      element.tagName === "label" && element.textContent.includes("I reviewed the redacted capture")
+    );
+    const check = review?.querySelector("input");
+    assert.ok(check);
+    check.checked = true;
+    check.dispatch("change");
+    findButton(mounted.root, "Record rights and add evidence").click();
+    await flushPromises();
+    assert.ok(saved);
+    return { source, saved };
+  } finally {
+    mounted.dispose();
+  }
+}
+
+test("keyboard and pointer masks save the same source-pixel redaction output", async () => {
+  const keyboard = await saveCaptureWithMask("keyboard");
+  const pointer = await saveCaptureWithMask("pointer");
+  assert.deepEqual(keyboard.saved, pointer.saved);
+  const pixel = (bytes: Uint8Array, x: number, y: number) =>
+    [...bytes.slice((y * 100 + x) * 4, (y * 100 + x) * 4 + 4)];
+  assert.deepEqual(pixel(keyboard.saved, 10, 8), [0, 0, 0, 255]);
+  assert.deepEqual(pixel(pointer.saved, 29, 23), [0, 0, 0, 255]);
+  assert.deepEqual(pixel(keyboard.saved, 30, 24), [120, 160, 200, 255]);
+  assert.notDeepEqual(keyboard.saved, new Uint8Array([9, 8, 7]));
+  assert.deepEqual(keyboard.source, new Uint8Array(3));
+  assert.deepEqual(pointer.source, new Uint8Array(3));
+});
+
+test("failed redaction sends no source bytes and discard clears the pending capture", async (t) => {
+  const browserId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const snapshot = makeSnapshot("workspace-mask-failure", 2, null);
+  snapshot.brief.sourceIds = ["reference-ui"];
+  const source = new Uint8Array([9, 8, 7]);
+  let reviewCalls = 0;
+  let discarded: unknown;
+  const mounted = createMounted({
+    getPackWorkspace: async () => snapshot,
+    getPackReferences: () => [{ referenceId: "reference-ui", url: "https://example.test/" }],
+    getPackBrowserId: () => browserId,
+    capturePackBrowserEvidence: async (request) => ({
+      schemaVersion: 1,
+      binding: request.binding,
+      captureId: "capture-failed-mask",
+      referenceId: request.referenceId,
+      surfaceId: request.surfaceId,
+      profileId: request.profileId,
+      stateDescription: request.stateDescription,
+      sha256: "e".repeat(64),
+      capturedAt: "2026-11-07T18:00:00.000Z",
+      width: 100,
+      height: 80,
+      provenance: {
+        kind: "synthetic-browser-fixture",
+        workspaceId: request.binding.workspaceId,
+        workspaceRevision: request.binding.expectedWorkspaceRevision,
+        workspaceGeneration: 1,
+        browserId,
+        browserOwnerGeneration: 1,
+        navigationGeneration: 1,
+        captureContext: {
+          referenceId: request.referenceId,
+          surfaceId: request.surfaceId,
+          profileId: request.profileId,
+          stateDescription: request.stateDescription,
+        },
+        fixtureId: "synthetic-reference",
+      },
+      bytes: source,
+    }),
+    reviewPackBrowserEvidenceRights: async () => {
+      reviewCalls++;
+      return makeReviewedFixtureEvidence();
+    },
+    discardPackBrowserCapture: async (request) => {
+      discarded = request;
+      return true;
+    },
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+  findButton(mounted.root, "Capture page").click();
+  await flushPromises();
+  findButton(mounted.root, "Add private area").click();
+  const check = mounted.root.descendants().find((element) =>
+    element.tagName === "label" && element.textContent.includes("I reviewed the redacted capture")
+  )?.querySelector("input");
+  assert.ok(check);
+  check.checked = true;
+  check.dispatch("change");
+  for (const [id, value] of [
+    ["pack-capture-license", "Local review"],
+    ["pack-capture-restrictions", "Use within this Pack"],
+    ["pack-capture-attribution", "Synthetic fixture"],
+  ] as const) {
+    const input = findById(mounted.root, id);
+    assert.ok(input);
+    input.value = value;
+    input.dispatch("input");
+  }
+  activeDocument.failCanvasSave = true;
+  findButton(mounted.root, "Record rights and add evidence").click();
+  await flushPromises();
+  assert.equal(reviewCalls, 0);
+  assert.deepEqual(source, new Uint8Array([9, 8, 7]));
+  assert.match(mounted.root.textContent, /redacted capture could not be saved/i);
+  findButton(mounted.root, "Discard capture").click();
+  await flushPromises();
+  assert.deepEqual(JSON.parse(JSON.stringify(discarded)), {
+    binding: {
+      workspaceId: snapshot.workspaceId,
+      expectedWorkspaceRevision: snapshot.revision,
+      requestId: snapshot.request?.requestId ?? null,
+      candidateId: snapshot.candidate?.candidateId ?? null,
+      expectedCandidateRevision: snapshot.candidate?.revision ?? null,
+      candidateHash: snapshot.candidate?.contentHash ?? null,
+      browserEpoch: null,
+    },
+    captureId: "capture-failed-mask",
+  });
+  assert.deepEqual(source, new Uint8Array(3));
 });
 
 test("an accepted Pack saves its exact identity to a cue before opening the matching component preview", async () => {
@@ -1706,10 +2268,10 @@ test("reopens an accepted Pack by exact version and saves its component referenc
   });
   await flushPromises();
 
-  assert.match(mounted.root.textContent, /Version 0\.1\.0/u);
+  assert.match(mounted.root.textContent, /version 0\.1\.0/u);
   findButton(mounted.root, "Open accepted Pack").click();
   await flushPromises();
-  assert.match(mounted.root.textContent, /Sample Pack · Version 0\.1\.0/u);
+  assert.match(mounted.root.textContent, /Reusable components · Version 0\.1\.0/u);
 
   findButton(mounted.root, "Add to selected Demo cue").click();
   await flushPromises();
@@ -1739,7 +2301,7 @@ test("shows an explicit error when the accepted Pack disappears before it is reo
   findButton(mounted.root, "Open accepted Pack").click();
   await flushPromises();
   assert.match(mounted.root.textContent, /was not found\. Refresh the library and try again/);
-  assert.doesNotMatch(mounted.root.textContent, /Sample Pack · sample-pack@0\.1\.0/);
+  assert.doesNotMatch(mounted.root.textContent, /sample-pack|[a-f0-9]{64}/u);
   mounted.dispose();
 });
 
@@ -1759,7 +2321,7 @@ test("ignores an accepted Pack load that finishes after the panel closes", async
   load.resolve(makeAcceptedPackDetails());
   await flushPromises();
   assert.equal(mounted.root.textContent, beforeLateResult);
-  assert.doesNotMatch(mounted.root.textContent, /Sample Pack · sample-pack@0\.1\.0/);
+  assert.doesNotMatch(mounted.root.textContent, /sample-pack|[a-f0-9]{64}/u);
 });
 
 test("a stale Demo save error stays visible and does not report a saved reference", async () => {

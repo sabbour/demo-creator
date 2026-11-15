@@ -299,6 +299,9 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 }
 
 function loadFunction(source: string, name: string, context: TestContext): TestFunction {
+  if (name === "referenceRow" || name === "removeReferenceFromChat") {
+    loadFunction(source, "syncReferenceImageSelectionButtons", context);
+  }
   const declaration = findFunction(source, name);
   const functionText = declaration.getText().replace(/^export\s+/, "");
   const javascript = ts.transpileModule(functionText, {
@@ -591,6 +594,7 @@ class MockNode {
   textContent = "";
   type = "";
   disabled = false;
+  focused = false;
   checked = false;
   value = "";
   alt = "";
@@ -643,7 +647,7 @@ class MockNode {
   }
 
   setAttribute(name: string, value: string): void { this.attributes.set(name, value); }
-  focus(): void {}
+  focus(): void { this.focused = true; }
 
   querySelector(selector: string): MockNode | null {
     if (selector.startsWith("#")) return findNode(this, node => node.id === selector.slice(1)) ?? null;
@@ -713,6 +717,7 @@ function makeRendererContext(reference = makeReference()) {
     activeProjectFilePath: "C:\\project\\demo.json",
     projectConflict: false,
     resourceBusy: false,
+    isWorkspaceBusy: () => false,
     selectedResourceContent: new Set<string>(),
     chatMentions: [],
     chatSelectedEditionId: "edition-1",
@@ -746,6 +751,10 @@ function makeRendererContext(reference = makeReference()) {
       value.notes?.trim() ? { type: "text", content: value.notes } : { type: "resource" },
     supportsNativeDocx: () => { throw new Error("Image selection must not query model compatibility."); },
     renderChatPanel: () => { renderCount++; },
+    updateFluentButton: (action: MockNode, update: { children?: MockNode }) => {
+      if (update.children) action.textContent = update.children.textContent;
+    },
+    fluentTextElement: (tag: string, text: string) => textElement(tag, text),
     showImageMarkup: (value: { id: string }, trigger: MockNode, origin: string) =>
       opens.push({ id: value.id, trigger, origin }),
     showResourceMetadataPreview: () => {},
@@ -1043,8 +1052,15 @@ test("image row has only thumbnail, Chat selection, and guarded reference action
   const previewRequests = ui.previewCalls.length;
   const chatAction = actions.find(node => node.textContent === "Add to Chat");
   assert.ok(chatAction);
+  assert.equal(chatAction.attributes.get("aria-pressed"), "false");
+  (ui.context.document as { querySelectorAll: () => MockNode[] }).querySelectorAll = () => [chatAction];
+  chatAction.focus();
   chatAction.click();
   assert.equal((ui.context.selectedResourceContent as Set<string>).has("image-1"), true);
+  assert.equal(chatAction.textContent, "Remove from Chat");
+  assert.equal(chatAction.attributes.get("aria-pressed"), "true");
+  assert.equal(chatAction.focused, true, "Selection updates must keep focus on the same button.");
+  assert.equal(chatAction.isConnected, true, "Selection updates must keep the focused button in place.");
   assert.equal(ui.renderCount, 1);
   assert.equal(ui.previewCalls.length, previewRequests, "Add to Chat must not start another preview or model request.");
 
@@ -1055,6 +1071,42 @@ test("image row has only thumbnail, Chat selection, and guarded reference action
   ]);
   assert.equal(menu.menuItems?.[1]?.disabled, true, "A linked image must keep the existing removal guard.");
   assert.equal(ui.opens.length, 0, "Adding image content must not open the viewer.");
+});
+
+test("reference types share Chat selection and guarded edit and remove actions", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  for (const kind of ["screenshot", "document", "walkthroughVideo", "webPage", "figma"]) {
+    const reference = { ...makeReference(kind), kind };
+    const ui = makeRendererContext(reference);
+    const edits: string[] = [];
+    const removals: string[] = [];
+    ui.context.editReference = (id: string) => edits.push(id);
+    ui.context.removeReference = (id: string) => removals.push(id);
+    ui.context.m1dReferenceBrowserState = null;
+    const rowFn = loadFunction(source, "referenceRow", ui.context);
+    const row = rowFn(reference) as MockNode;
+    const action = findNode(row, node => node.dataset.resourceChatSelection === kind);
+    assert.ok(action, `${kind} must have a Chat selection action`);
+    (ui.context.document as { querySelectorAll: () => MockNode[] }).querySelectorAll = () => [action];
+    action.click();
+    assert.equal(action.textContent, "Remove from Chat");
+    assert.equal((ui.context.selectedResourceContent as Set<string>).has(kind), true);
+    action.click();
+    assert.equal(action.textContent, "Add to Chat");
+    assert.equal((ui.context.selectedResourceContent as Set<string>).has(kind), false);
+    const menu = findNode(row, node => node.className.includes("reference-menu"));
+    assert.ok(menu);
+    assert.deepEqual(Array.from(menu.menuItems ?? [], item => item.label), ["Edit reference details", "Remove reference"]);
+    assert.equal(menu.menuItems?.[1]?.disabled, true, `${kind} linked removal must be blocked`);
+    menu.menuItems?.[0]?.onClick();
+    assert.deepEqual(edits, [kind]);
+    ui.project.editions[0]!.referenceIds = [];
+    const unlinked = rowFn(reference) as MockNode;
+    const unlinkedMenu = findNode(unlinked, node => node.className.includes("reference-menu"));
+    assert.equal(unlinkedMenu?.menuItems?.[1]?.disabled, false);
+    unlinkedMenu?.menuItems?.[1]?.onClick();
+    assert.deepEqual(removals, [kind]);
+  }
 });
 
 test("Remove from Chat removes only matching image tokens and keeps other selected context", async () => {
@@ -1072,6 +1124,10 @@ test("Remove from Chat removes only matching image tokens and keeps other select
   ui.context.markComposerDraftChange = () => {};
   (ui.context.selectedResourceContent as Set<string>).add("image-1");
   (ui.context.selectedResourceContent as Set<string>).add("other-image");
+  const row = loadFunction(source, "referenceRow", ui.context)(ui.project.references[0]) as MockNode;
+  const chatAction = descendants(row).find(node => node.dataset.resourceChatSelection === "image-1");
+  assert.ok(chatAction);
+  (ui.context.document as { querySelectorAll: () => MockNode[] }).querySelectorAll = () => [chatAction];
   const remove = loadFunction(source, "removeReferenceFromChat", ui.context);
   remove("image-1");
   assert.equal((ui.context.chatMessageInput as { value: string }).value, "Keep this and @Other later");
@@ -1081,4 +1137,6 @@ test("Remove from Chat removes only matching image tokens and keeps other select
   );
   assert.equal((ui.context.selectedResourceContent as Set<string>).has("image-1"), false);
   assert.equal((ui.context.selectedResourceContent as Set<string>).has("other-image"), true);
+  assert.equal(chatAction.textContent, "Add to Chat");
+  assert.equal(chatAction.attributes.get("aria-pressed"), "false");
 });

@@ -11,6 +11,7 @@
     "build": "node scripts\\build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-test-module-mocks --import tsx --test test\\*.test.ts",
+    "test:voice-supervisor": "node --import tsx scripts\\test-voice-process-supervisor.mjs",
     "smoke:electron": "npm run build && node scripts\\electron-smoke.mjs",
     "start": "electron .",
     "package:win": "npm run build && electron-builder --win dir"
@@ -25,15 +26,18 @@
     "ajv": "8.17.1",
     "ajv-formats": "3.0.1",
     "esbuild": "0.28.2",
+    "foundry-local-sdk": "2.2.1",
     "playwright-core": "1.64.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "yaml": "2.9.1",
+    "yauzl": "3.2.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/react": "19.3.0",
     "@types/react-dom": "19.3.0",
+    "@types/yauzl": "2.10.3",
     "electron": "42.11.18",
     "electron-builder": "26.18.0",
     "node-addon-api": "8.9.2",
@@ -55,6 +59,7 @@
       "node_modules/@github/copilot-sdk/**/*",
       "node_modules/@github/copilot-sdk-win32-x64/**/*",
       "node_modules/@microsoft/mxc-sdk/bin/**/*",
+      "node_modules/foundry-local-sdk/**/*",
       "node_modules/koffi/**/*",
       "node_modules/node-pty/**/*",
       "node_modules/@resvg/resvg-js/**/*",
@@ -62,11 +67,16 @@
       "node_modules/@esbuild/**/*",
       "dist/pack-preview-helper-app/**/*",
       "dist/main/pack-preview-helper.js",
+      "dist/main/voice-foundry-worker.mjs",
       "dist/native/video-tools-paths.node",
-      "dist/native/webview2_host.node"
+      "dist/native/webview2_host.node",
+      "dist/native/voice-process-supervisor.exe"
     ],
     "win": {
       "target": "dir"
     }
+  },
+  "allowScripts": {
+    "foundry-local-sdk@2.2.1": true
   }
 }

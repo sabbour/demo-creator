@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { BrowserWindow, IpcMain } from "electron";
-import { getLocalVoiceSetupStatus } from "../src/main/voice-runtime-manifest.js";
+import { getFoundryVoiceSetupStatus } from "../src/main/voice-runtime-manifest.js";
 import { registerLocalVoiceIpc } from "../src/main/voice-ipc.js";
 import { voiceIpcChannels } from "../src/shared/voice.js";
 import type { LocalVoiceService } from "../src/main/voice-service.js";
 
 test("voice IPC rejects untrusted senders and binds each job call to its trusted window", async () => {
-  const handlers = new Map<string, (event: Electron.IpcMainInvokeEvent, request?: unknown) => unknown>();
+  const handlers = new Map<string, (event: Electron.IpcMainInvokeEvent, ...args: unknown[]) => unknown>();
   const serviceCalls: string[] = [];
+  let openedMicrophonePreferences = 0;
   const fakeService = {
     start: (owner: string) => {
       serviceCalls.push(`start:${owner}`);
@@ -35,7 +36,7 @@ test("voice IPC rejects untrusted senders and binds each job call to its trusted
         channel: string,
         handler: (event: Electron.IpcMainInvokeEvent, ...args: unknown[]) => unknown
       ) => {
-        handlers.set(channel, handler as (event: Electron.IpcMainInvokeEvent, request?: unknown) => unknown);
+        handlers.set(channel, handler);
       }
     } as unknown as IpcMain,
     requireTrustedWindow: (event) => {
@@ -46,20 +47,33 @@ test("voice IPC rejects untrusted senders and binds each job call to its trusted
     },
     ownerForWindow: (window) => `owner-${window.id}`,
     service: fakeService,
-    getSetupStatus: getLocalVoiceSetupStatus
+    getSetupStatus: async () => getFoundryVoiceSetupStatus(
+      "C:\\Users\\author\\AppData\\Roaming\\Code\\chatDictationModels",
+      true
+    ),
+    openMicrophonePreferences: async () => { openedMicrophonePreferences += 1; }
   });
 
-  const invoke = (channel: string, trusted: boolean, request?: unknown) =>
-    handlers.get(channel)!({ trusted } as unknown as Electron.IpcMainInvokeEvent, request);
+  const invoke = (channel: string, trusted: boolean, ...args: unknown[]) =>
+    handlers.get(channel)!({ trusted } as unknown as Electron.IpcMainInvokeEvent, ...args);
 
   await assert.rejects(async () => invoke(voiceIpcChannels.setupStatus, false));
   await assert.rejects(async () => invoke(voiceIpcChannels.start, false, {}));
   assert.deepEqual(serviceCalls, []);
-  assert.equal((invoke(voiceIpcChannels.setupStatus, true) as { downloadEnabled: boolean }).downloadEnabled, false);
+  assert.equal(
+    (await invoke(voiceIpcChannels.setupStatus, true) as { available: boolean }).available,
+    true
+  );
+  assert.equal(handlers.has(voiceIpcChannels.setupStart), false);
+  assert.equal(handlers.has(voiceIpcChannels.setupCancel), false);
   assert.equal(invoke(voiceIpcChannels.start, true, {}), "started");
   assert.equal(invoke(voiceIpcChannels.appendAudio, true, {}), "ack");
   assert.equal(invoke(voiceIpcChannels.finishInput, true, {}), "transcript");
   assert.equal(invoke(voiceIpcChannels.cancel, true, {}), "cancelled");
+  await assert.rejects(async () => invoke(voiceIpcChannels.openMicrophonePreferences, false));
+  await assert.rejects(async () => invoke(voiceIpcChannels.openMicrophonePreferences, true, "https://example.com"));
+  await invoke(voiceIpcChannels.openMicrophonePreferences, true);
+  assert.equal(openedMicrophonePreferences, 1);
   assert.deepEqual(serviceCalls, [
     "start:owner-17",
     "append:owner-17",

@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
 import type { BuildOptions, BuildResult } from "esbuild";
+import { stringify as stringifyYaml } from "yaml";
 import { PackBuildService } from "../src/main/pack-build-service.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { PackStore, type PackStoreFileSystem } from "../src/main/pack-store.js";
+import { stringifyPackManifestYaml } from "../src/shared/pack-validation.js";
 import {
   makeBinding,
   makeCandidate,
@@ -203,6 +205,28 @@ test("generates, builds, saves, and reloads a draft without claiming acceptance"
   const store = new PackStore("C:\\pack-source-build-test-root", fileSystem);
   const workspace = makeWorkspace();
   const evidence = makeEvidenceMap(workspace.selectedEvidence);
+  const generatedCandidate = makeCandidate(workspace);
+  generatedCandidate.components[0]!.stateSchema = {
+    type: "object",
+    properties: { enabled: { type: "boolean" }, selected: { type: "boolean" } },
+    required: ["enabled", "selected"],
+    additionalProperties: false,
+  };
+  generatedCandidate.components[0]!.initialState = { enabled: false, selected: false };
+  generatedCandidate.components[0]!.supportedStates = [{
+    stateId: "default",
+    values: { enabled: false, selected: false },
+  }];
+  generatedCandidate.components[0]!.controls = [{
+    controlId: "select-item",
+    targetId: "overview-root",
+    operation: "click",
+    payloadSchema: { type: "object", properties: {}, required: [], additionalProperties: false },
+    preconditions: [{ field: "enabled", equals: true }],
+    assignments: [{ field: "selected", from: { kind: "literal", value: true } }],
+    visibleResult: { description: "Selected state is visible.", stateFields: ["selected"] },
+    semanticTags: [],
+  }];
   const builder = new PackBuildService({
     resolveDirectory: "C:\\pack-source-build-test",
     loadEsbuild: async () => ({
@@ -232,7 +256,7 @@ test("generates, builds, saves, and reloads a draft without claiming acceptance"
   const service = new PackCreatorService(workspace, {
     model: {
       isModelAvailable: (modelId) => modelId === "model-live",
-      async generatePackCandidate() { return makeCandidate(workspace); },
+      async generatePackCandidate() { return generatedCandidate; },
     },
     evidenceReader: {
       async read(receipt) {
@@ -262,22 +286,103 @@ test("generates, builds, saves, and reloads a draft without claiming acceptance"
   assert.equal(reloaded?.snapshot.build?.status, "succeeded");
   assert.equal(reloaded?.draftPackage?.manifest.build.status, "succeeded");
   assert.ok(reloaded?.draftPackage?.files.some((file) => file.path === "build/overview.js"));
+  const rightsReviewed = service.reviewPackRights({
+    licenseText: "Pack redistribution license.",
+    restrictions: ["Redistribution is permitted."],
+    attribution: "Product Main authors.",
+    confirmRedistributionRights: true,
+  }, makeBinding(built));
+  await service.saveDraft(makeBinding(rightsReviewed));
+  const rightsReloaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(rightsReloaded?.draftPackage?.manifest.rights.status, "reviewed");
+  assert.ok(rightsReloaded?.draftPackage?.files.some((file) => file.path === "rights/pack-license.txt"));
+  assert.ok(rightsReloaded?.draftPackage?.files.some((file) => file.path === "rights/pack-attestation.json"));
+  assert.ok(rightsReloaded?.draftPackage?.files.some((file) => file.path === "checks/rights.json"));
+  assert.equal(rightsReloaded?.draftPackage?.manifest.validation.find((record) => record.check === "rights")?.status, "passing");
+  const reopenedService = new PackCreatorService(rightsReloaded!.snapshot, {
+    model: {
+      isModelAvailable: () => false,
+      async generatePackCandidate() { throw new Error("Not used."); },
+    },
+    evidenceReader: { async read() { throw new Error("Not used."); } },
+    store,
+    builder,
+  }, rightsReloaded!.draftPackage);
   await assert.rejects(
     store.saveDraft(
-      { ...reloaded!.snapshot, build: null },
-      reloaded!.draftPackage!,
+      { ...rightsReloaded!.snapshot, build: null },
+      rightsReloaded!.draftPackage!,
       {
-        workspaceRevision: built.revision,
-        candidateId: built.candidate!.candidateId,
-        candidateRevision: built.candidate!.revision,
-        candidateHash: built.candidate!.contentHash,
+        workspaceRevision: rightsReloaded!.snapshot.revision,
+        candidateId: rightsReloaded!.snapshot.candidate!.candidateId,
+        candidateRevision: rightsReloaded!.snapshot.candidate!.revision,
+        candidateHash: rightsReloaded!.snapshot.candidate!.contentHash,
       },
     ),
     /does not match its materialized package/i,
   );
-  const acceptance = service.libraryAcceptanceData(makeBinding(built));
+  const checked = await reopenedService.validateCandidate(makeBinding(rightsReloaded!.snapshot));
+  await reopenedService.saveDraft(makeBinding(checked));
+  const checkedReloaded = await store.loadWorkspace(workspace.workspaceId);
+  assert.equal(checkedReloaded?.draftPackage?.manifest.status, "draft");
+  assert.equal(checkedReloaded?.draftPackage?.manifest.validation.find((record) => record.check === "controls")?.status, "failing");
+  assert.match(checkedReloaded?.draftPackage?.manifest.validation.find((record) => record.check === "controls")?.reason ?? "",
+    /supported state that meets the preconditions/i);
+  assert.ok(checkedReloaded?.draftPackage?.files.some((file) => file.path === "checks/fidelity.json"));
+  assert.ok(checkedReloaded?.draftPackage?.files.some((file) => file.path === "checks/isolation.json"));
+  const checkedService = new PackCreatorService(checkedReloaded!.snapshot, {
+    model: {
+      isModelAvailable: () => false,
+      async generatePackCandidate() { throw new Error("Not used."); },
+    },
+    evidenceReader: { async read() { throw new Error("Not used."); } },
+    store,
+    builder,
+  }, checkedReloaded!.draftPackage);
+  const acceptance = checkedService.libraryAcceptanceData(makeBinding(checkedReloaded!.snapshot));
   assert.equal(acceptance.canAccept, false);
-  assert.ok(acceptance.blockers.some((blocker) => blocker.includes("validation and acceptance gates")));
+  assert.ok(acceptance.packageContentHash);
+  assert.ok(acceptance.blockers.some((blocker) => blocker.includes("No product-capture fidelity runner is available")));
+  assert.ok(acceptance.blockers.some((blocker) => blocker.includes("No native isolation acceptance runner is available")));
+
+  const expected = {
+    workspaceRevision: checkedReloaded!.snapshot.revision,
+    candidateId: checkedReloaded!.snapshot.candidate!.candidateId,
+    candidateRevision: checkedReloaded!.snapshot.candidate!.revision,
+    candidateHash: checkedReloaded!.snapshot.candidate!.contentHash,
+  };
+  const forged = structuredClone(checkedReloaded!.draftPackage!);
+  const forgedFidelity = forged.manifest.validation.find((record) => record.check === "fidelity")!;
+  forgedFidelity.status = "passing";
+  forgedFidelity.reason = null;
+  forgedFidelity.fidelityThreshold = 0.9;
+  forged.manifestYaml = stringifyPackManifestYaml(forged.manifest);
+  await assert.rejects(
+    store.saveDraft(checkedReloaded!.snapshot, forged, expected),
+    /check report|validation artifact/i,
+  );
+
+  const missingReport = structuredClone(checkedReloaded!.draftPackage!);
+  const missingFidelity = missingReport.manifest.validation.find((record) => record.check === "fidelity")!;
+  missingFidelity.status = "passing";
+  missingFidelity.reason = null;
+  missingFidelity.fidelityThreshold = 0.9;
+  missingFidelity.evidencePaths = [missingReport.manifest.references[0]!.filePath];
+  missingReport.files = missingReport.files.filter((file) => file.path !== "checks/fidelity.json");
+  missingReport.manifest.files = missingReport.manifest.files.filter((file) => file.path !== "checks/fidelity.json");
+  missingReport.manifestYaml = stringifyPackManifestYaml(missingReport.manifest);
+  await assert.rejects(
+    store.saveDraft(checkedReloaded!.snapshot, missingReport, expected),
+    /current check report is required/i,
+  );
+
+  const staleReport = structuredClone(checkedReloaded!.draftPackage!);
+  staleReport.manifest.validation.find((record) => record.check === "controls")!.inputHashes.source = "0".repeat(64);
+  staleReport.manifestYaml = stringifyYaml(staleReport.manifest, { indent: 2, lineWidth: 0 });
+  await assert.rejects(
+    store.saveDraft(checkedReloaded!.snapshot, staleReport, expected),
+    /stale source validation/i,
+  );
 
   const storedCandidate = built.candidate!;
   const workspaceDirectory = path.join(

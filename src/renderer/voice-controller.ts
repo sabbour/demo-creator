@@ -3,6 +3,7 @@ import {
   voiceErrorCodes,
   type VoiceCancelRequest,
   type VoiceDictationApi,
+  type VoiceDictationChangedEvent,
   type VoiceErrorCode,
   type VoiceStartRequest,
   type VoiceStartResponse,
@@ -12,6 +13,7 @@ import {
 export type VoicePhase =
   | "idle"
   | "requesting-permission"
+  | "preparing"
   | "recording"
   | "transcribing"
   | "cancelling"
@@ -28,6 +30,7 @@ export type VoiceControllerError =
 export interface VoiceComposerSnapshot {
   projectId: string | null;
   editionIds: readonly string[];
+  contextId?: string;
   text: string;
   draftRevision: number;
   selectionRevision: number;
@@ -64,11 +67,16 @@ export interface VoiceControllerState {
   error?: VoiceControllerError;
   notice?: string;
   transcript?: string;
+  preparation?: "loading" | "downloading";
+  progress?: number;
+  preview?: string;
+  detail?: string;
 }
 
 interface CapturedDraft {
-  projectId: string;
+  projectId: string | null;
   editionIds: string[];
+  contextId?: string;
   text: string;
   draftRevision: number;
   selectionRevision: number;
@@ -90,20 +98,27 @@ export class LocalVoiceController {
   private captureSession: VoiceCaptureSession | null = null;
   private pendingStartResponse: Promise<VoiceStartResponse> | null = null;
   private pendingCaptureStart: Promise<VoiceCaptureSession> | null = null;
-  private reviewTarget: { projectId: string; editionIds: string[] } | null = null;
+  private reviewTarget: { projectId: string | null; editionIds: string[]; contextId?: string } | null = null;
   private localRun = 0;
   private nextSequence = 0;
   private acceptedPcmBytes = 0;
   private appendPending = false;
+  private queuedAudio: ArrayBuffer[] = [];
+  private queuedAudioBytes = 0;
+  private audioDrain: Promise<void> | null = null;
+  private earlyUpdates: VoiceDictationChangedEvent[] = [];
   private cleanupBlocked = false;
   private targetInvalidated = false;
+  private cancellation: { job: ActiveJob; promise: Promise<boolean> } | null = null;
 
   constructor(
     private readonly api: VoiceDictationApi,
     private readonly capture: VoiceCaptureProvider,
     private readonly composer: VoiceComposerPort,
     private readonly onChange: () => void = () => undefined
-  ) {}
+  ) {
+    api.onDictationChanged?.((event) => this.receiveUpdate(event));
+  }
 
   private get current(): VoiceControllerState {
     return this.currentState;
@@ -121,12 +136,13 @@ export class LocalVoiceController {
   get sendBlocked(): boolean {
     return this.cleanupBlocked ||
       this.current.phase === "requesting-permission" ||
+      this.current.phase === "preparing" ||
       this.current.phase === "recording" ||
       this.current.phase === "transcribing" ||
       this.current.phase === "cancelling";
   }
 
-  async start(snapshot = this.composer.snapshot()): Promise<boolean> {
+  async start(snapshot = this.composer.snapshot(), allowDownload = false): Promise<boolean> {
     if (this.activeJob || this.sendBlocked || this.current.phase === "review") return false;
     const captured = captureDraft(snapshot);
     if (!captured) {
@@ -140,15 +156,56 @@ export class LocalVoiceController {
     this.nextSequence = 0;
     this.acceptedPcmBytes = 0;
     this.appendPending = false;
+    this.queuedAudio = [];
+    this.queuedAudioBytes = 0;
+    this.earlyUpdates = [];
     this.cleanupBlocked = false;
     const localRun = ++this.localRun;
     const startRequest: VoiceStartRequest = {
       schemaVersion: 1,
-      projectId: captured.projectId,
-      editionIds: [...captured.editionIds],
+      ...(captured.projectId ? {
+        projectId: captured.projectId,
+        editionIds: [...captured.editionIds]
+      } : {}),
       draftRevision: captured.draftRevision,
-      selectionRevision: captured.selectionRevision
+      selectionRevision: captured.selectionRevision,
+      allowDownload
     };
+
+    let captureStart: Promise<VoiceCaptureSession> | null = null;
+    try {
+      captureStart = this.capture.start(
+        (pcm) => this.queueAudio(localRun, pcm),
+        (error) => {
+          if (this.localRun !== localRun) return;
+          if (this.activeJob) void this.cancelActive(this.activeJob, error.code);
+          else void this.cancelPending(error.code);
+        },
+        () => {
+          if (this.activeJob && this.localRun === localRun) {
+            this.current = { ...this.current, notice: "Maximum recording length reached" };
+            void this.stop();
+          }
+        }
+      );
+      this.pendingCaptureStart = captureStart;
+      const session = await captureStart;
+      if (this.localRun !== localRun) return false;
+      this.captureSession = session;
+    } catch (error) {
+      if (this.localRun === localRun) {
+        this.capturedDraft = null;
+        this.current = { phase: "error", error: captureFailureCode(error) };
+      }
+      return false;
+    } finally {
+      if (captureStart && this.pendingCaptureStart === captureStart) this.pendingCaptureStart = null;
+    }
+
+    if (!sameTarget(captured, this.composer.snapshot())) {
+      await this.cancelPending("cancelled");
+      return false;
+    }
 
     let response: VoiceStartResponse;
     let startPromise: Promise<VoiceStartResponse> | null = null;
@@ -157,15 +214,14 @@ export class LocalVoiceController {
       this.pendingStartResponse = startPromise;
       response = await startPromise;
     } catch {
-      if (this.localRun === localRun) this.current = { phase: "error", error: "not-ready" };
+      if (this.localRun === localRun) await this.cancelPending("not-ready");
       return false;
     } finally {
       if (startPromise && this.pendingStartResponse === startPromise) this.pendingStartResponse = null;
     }
     if (this.localRun !== localRun) return false;
     if (response.kind === "error") {
-      this.current = { phase: "error", error: response.code };
-      this.capturedDraft = null;
+      await this.cancelPending(response.code);
       return false;
     }
 
@@ -175,51 +231,23 @@ export class LocalVoiceController {
       localRun
     };
     this.activeJob = job;
-
-    try {
-      const captureStart = this.capture.start(
-        (pcm) => this.appendAudio(job, pcm),
-        (error) => {
-          if (this.activeJob === job) void this.cancelActive(job, error.code);
-        },
-        () => {
-          if (this.activeJob === job) {
-            this.current = { phase: "recording", notice: "Maximum recording length reached" };
-            void this.stop();
-          }
-        }
-      );
-      this.pendingCaptureStart = captureStart;
-      const session = await captureStart;
-      if (this.pendingCaptureStart === captureStart) this.pendingCaptureStart = null;
-      if (this.localRun !== localRun || this.activeJob !== job) {
-        this.captureSession = session;
-        if (!this.activeJob) {
-          this.activeJob = job;
-          this.cleanupBlocked = true;
-          this.current = { phase: "error", error: "cleanup-failed" };
-          await this.cancelActive(job, "cancelled");
-        }
-        return false;
-      }
-      this.captureSession = session;
-      this.current = { phase: "recording" };
-      return true;
-    } catch (error) {
-      if (this.pendingCaptureStart) this.pendingCaptureStart = null;
-      await this.cancelActive(job, captureFailureCode(error));
-      return false;
-    }
+    this.current = this.api.onDictationChanged
+      ? { phase: "preparing", preparation: "loading" }
+      : { phase: "recording" };
+    this.drainAudio(job);
+    for (const update of this.earlyUpdates.splice(0)) this.receiveUpdate(update);
+    return this.activeJob === job;
   }
 
   async stop(): Promise<VoiceTerminalResponse | null> {
     const job = this.activeJob;
     const session = this.captureSession;
-    if (!job || !session || this.current.phase !== "recording") return null;
+    if (!job || !session || (this.current.phase !== "recording" && this.current.phase !== "preparing")) return null;
 
     this.current = { phase: "transcribing" };
     try {
       await session.stopAndRelease();
+      while (this.audioDrain) await this.audioDrain;
     } catch {
       await this.cancelActive(job, "capture-error");
       return null;
@@ -262,41 +290,7 @@ export class LocalVoiceController {
     const job = this.activeJob;
     if (!job) {
       if (this.current.phase === "requesting-permission") {
-        const pendingStart = this.pendingStartResponse;
-        this.localRun += 1;
-        this.current = { phase: "cancelling" };
-        if (pendingStart) {
-          let response: VoiceStartResponse | null = null;
-          try {
-            response = await pendingStart;
-          } catch {
-            response = null;
-          }
-          if (response?.kind === "started") {
-            const lateJob: ActiveJob = {
-              jobId: response.jobId,
-              generation: response.generation,
-              localRun: this.localRun
-            };
-            this.activeJob = lateJob;
-            try {
-              const cancelled = await this.api.cancelDictation({
-                schemaVersion: 1,
-                jobId: response.jobId,
-                generation: response.generation
-              });
-              if (cancelled.kind === "error") throw new Error("Cleanup is not confirmed.");
-            } catch {
-              this.cleanupBlocked = true;
-              this.capturedDraft = null;
-              this.current = { phase: "error", error: "cleanup-failed" };
-              return;
-            }
-            this.clearJob(lateJob);
-          }
-        }
-        this.capturedDraft = null;
-        this.current = { phase: "cancelled" };
+        await this.cancelPending("cancelled");
         return;
       }
       this.discardReview();
@@ -308,15 +302,17 @@ export class LocalVoiceController {
 
   async retryCleanup(): Promise<boolean> {
     const job = this.activeJob;
-    if (!job || !this.cleanupBlocked) return false;
+    if (!this.cleanupBlocked) return false;
     this.current = { phase: "cancelling" };
+    if (!job) return this.cancelPending("cancelled");
     return this.cancelActive(job, "cancelled");
   }
 
   async onTargetChanged(): Promise<void> {
     if (this.targetInvalidated) return;
     const snapshot = this.composer.snapshot();
-    const target = this.activeJob || this.pendingStartResponse
+    const target = this.activeJob || this.pendingStartResponse || this.pendingCaptureStart ||
+      this.current.phase === "requesting-permission"
       ? this.capturedDraft
       : this.reviewTarget;
     if (!target || sameTarget(target, snapshot)) return;
@@ -366,6 +362,68 @@ export class LocalVoiceController {
     return true;
   }
 
+  private queueAudio(localRun: number, pcm: ArrayBuffer): Promise<void> {
+    if (this.localRun !== localRun) return Promise.reject(new Error("The voice session ended."));
+    if (!(pcm instanceof ArrayBuffer) || !pcm.byteLength || pcm.byteLength % 2 !== 0 ||
+        pcm.byteLength > voiceLimits.maxChunkBytes) {
+      return Promise.reject(new VoiceControllerFailure("invalid-audio"));
+    }
+    if (this.queuedAudioBytes + pcm.byteLength > voiceLimits.maxBufferedPcmBytes) {
+      return Promise.reject(new VoiceControllerFailure("backpressure"));
+    }
+    this.queuedAudio.push(pcm);
+    this.queuedAudioBytes += pcm.byteLength;
+    if (this.activeJob) this.drainAudio(this.activeJob);
+    return Promise.resolve();
+  }
+
+  private drainAudio(job: ActiveJob): void {
+    if (this.audioDrain || !this.queuedAudio.length) return;
+    const draining = (async () => {
+      while (this.queuedAudio.length && this.activeJob === job && this.localRun === job.localRun) {
+        const pcm = this.queuedAudio.shift()!;
+        this.queuedAudioBytes -= pcm.byteLength;
+        await this.appendAudio(job, pcm);
+      }
+    })();
+    this.audioDrain = draining;
+    void draining.then(
+      () => {
+        if (this.audioDrain === draining) this.audioDrain = null;
+        if (this.activeJob === job && this.queuedAudio.length) this.drainAudio(job);
+      },
+      () => {
+        if (this.audioDrain === draining) this.audioDrain = null;
+      }
+    );
+  }
+
+  private receiveUpdate(event: VoiceDictationChangedEvent): void {
+    const job = this.activeJob;
+    if (!job) {
+      if (this.pendingStartResponse && this.earlyUpdates.length < 32) this.earlyUpdates.push(event);
+      return;
+    }
+    if (event.jobId !== job.jobId || event.generation !== job.generation || this.localRun !== job.localRun) return;
+    if (event.phase === "error") {
+      void this.cancelActive(job, event.code ?? "engine-failed", event.message);
+    } else if (event.phase === "transcript") {
+      this.current = { ...this.current, preview: event.text ?? "" };
+    } else if (event.phase === "ready") {
+      if (this.current.phase === "preparing") {
+        this.current = { phase: "recording", ...(this.current.preview === undefined ? {} : { preview: this.current.preview }) };
+      }
+      if (event.captureCommand === "finish") void this.stop();
+    } else if (this.current.phase === "preparing") {
+      this.current = {
+        phase: "preparing",
+        preparation: event.phase,
+        ...(event.progress === undefined ? {} : { progress: event.progress }),
+        ...(this.current.preview === undefined ? {} : { preview: this.current.preview })
+      };
+    }
+  }
+
   private async appendAudio(job: ActiveJob, pcm: ArrayBuffer): Promise<void> {
     if (this.activeJob !== job || this.localRun !== job.localRun) {
       throw new Error("The local voice job is no longer active.");
@@ -409,7 +467,7 @@ export class LocalVoiceController {
       this.nextSequence = response.nextSequence;
       this.acceptedPcmBytes = response.acceptedPcmBytes;
     } catch (error) {
-      if (this.activeJob === job) {
+      if (this.activeJob === job && this.localRun === job.localRun) {
         const code = error instanceof VoiceControllerFailure ? error.code : "backpressure";
         void this.cancelActive(job, code);
       }
@@ -449,17 +507,48 @@ export class LocalVoiceController {
       return;
     }
 
-    this.reviewTarget = { projectId: captured.projectId, editionIds: [...captured.editionIds] };
+    this.reviewTarget = {
+      projectId: captured.projectId,
+      editionIds: [...captured.editionIds],
+      ...(captured.contextId === undefined ? {} : { contextId: captured.contextId })
+    };
     this.clearJob(job);
     this.current = { phase: "review", transcript: text };
   }
 
-  private async cancelActive(
+  private cancelActive(
     job: ActiveJob,
-    error: VoiceControllerError | "cancelled"
+    error: VoiceControllerError | "cancelled",
+    detail?: string
   ): Promise<boolean> {
-    if (this.activeJob !== job) return false;
+    if (this.cancellation?.job === job) return this.cancellation.promise;
+    if (this.activeJob !== job) return Promise.resolve(false);
+    let resolve!: (value: boolean) => void;
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<boolean>((onResolve, onReject) => {
+      resolve = onResolve;
+      reject = onReject;
+    });
+    const cancellation = { job, promise };
+    this.cancellation = cancellation;
+    void this.cancelActiveOnce(job, error, detail).then((value) => {
+      if (this.cancellation === cancellation) this.cancellation = null;
+      resolve(value);
+    }, (reason: unknown) => {
+      if (this.cancellation === cancellation) this.cancellation = null;
+      reject(reason);
+    });
+    return promise;
+  }
+
+  private async cancelActiveOnce(
+    job: ActiveJob,
+    error: VoiceControllerError | "cancelled",
+    detail?: string
+  ): Promise<boolean> {
     this.localRun += 1;
+    this.queuedAudio = [];
+    this.queuedAudioBytes = 0;
     this.current = { phase: "cancelling" };
 
     const cancelRequest: VoiceCancelRequest = {
@@ -505,7 +594,45 @@ export class LocalVoiceController {
     this.cleanupBlocked = false;
     this.clearJob(job);
     if (error === "cancelled") this.current = { phase: "cancelled" };
-    else this.current = { phase: "error", error };
+    else this.current = { phase: "error", error, ...(detail ? { detail } : {}) };
+    return true;
+  }
+
+  private async cancelPending(error: VoiceControllerError | "cancelled"): Promise<boolean> {
+    const pendingCapture = this.pendingCaptureStart;
+    const pendingStart = this.pendingStartResponse;
+    this.localRun += 1;
+    this.current = { phase: "cancelling" };
+    this.queuedAudio = [];
+    this.queuedAudioBytes = 0;
+    const release = async () => {
+      const session = this.captureSession ?? (pendingCapture ? await pendingCapture.catch(() => null) : null);
+      if (session) {
+        this.captureSession = session;
+        await session.cancelAndRelease();
+        if (this.captureSession === session) this.captureSession = null;
+      }
+    };
+    const cancelStart = async () => {
+      const response = pendingStart ? await pendingStart.catch(() => null) : null;
+      if (response?.kind !== "started") return;
+      const job: ActiveJob = { jobId: response.jobId, generation: response.generation, localRun: this.localRun };
+      this.activeJob = job;
+      const result = await this.api.cancelDictation({
+        schemaVersion: 1, jobId: job.jobId, generation: job.generation
+      });
+      if (result.kind === "error") throw new Error("Voice cleanup failed.");
+      if (this.activeJob === job) this.activeJob = null;
+    };
+    const [released, cancelled] = await Promise.allSettled([release(), cancelStart()]);
+    this.capturedDraft = null;
+    if (released.status === "rejected" || cancelled.status === "rejected") {
+      this.cleanupBlocked = true;
+      this.current = { phase: "error", error: "cleanup-failed" };
+      return false;
+    }
+    this.cleanupBlocked = false;
+    this.current = error === "cancelled" ? { phase: "cancelled" } : { phase: "error", error };
     return true;
   }
 
@@ -518,13 +645,15 @@ export class LocalVoiceController {
     this.nextSequence = 0;
     this.acceptedPcmBytes = 0;
     this.appendPending = false;
+    this.queuedAudio = [];
+    this.queuedAudioBytes = 0;
   }
 }
 
 function captureDraft(snapshot: VoiceComposerSnapshot): CapturedDraft | null {
+  const hasProjectTarget = snapshot.projectId !== null || snapshot.editionIds.length > 0;
   if (
-    !snapshot.projectId ||
-    snapshot.editionIds.length === 0 ||
+    (hasProjectTarget && (!snapshot.projectId || snapshot.editionIds.length === 0)) ||
     !Number.isSafeInteger(snapshot.draftRevision) ||
     snapshot.draftRevision < 0 ||
     !Number.isSafeInteger(snapshot.selectionRevision) ||
@@ -537,6 +666,7 @@ function captureDraft(snapshot: VoiceComposerSnapshot): CapturedDraft | null {
   return {
     projectId: snapshot.projectId,
     editionIds: [...snapshot.editionIds],
+    ...(snapshot.contextId === undefined ? {} : { contextId: snapshot.contextId }),
     text: snapshot.text,
     draftRevision: snapshot.draftRevision,
     selectionRevision: snapshot.selectionRevision,
@@ -554,10 +684,11 @@ function validSelection(snapshot: VoiceComposerSnapshot): boolean {
 }
 
 function sameTarget(
-  target: { projectId: string; editionIds: readonly string[] },
+  target: { projectId: string | null; editionIds: readonly string[]; contextId?: string },
   snapshot: VoiceComposerSnapshot
 ): boolean {
   return target.projectId === snapshot.projectId &&
+    target.contextId === snapshot.contextId &&
     target.editionIds.length === snapshot.editionIds.length &&
     target.editionIds.every((editionId, index) => editionId === snapshot.editionIds[index]);
 }

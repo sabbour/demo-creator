@@ -1,10 +1,27 @@
-import { voiceLimits, type VoiceSetupStatus } from "../shared/voice.js";
+import { voiceLimits, type LocalVoiceStatus, type VoiceSetupStatus } from "../shared/voice.js";
+import path from "node:path";
+
+export const voiceProductionApprovals = Object.freeze({
+  noticesAndRedistribution: false,
+  windowsDependenciesAndBackend: false,
+  resourceSupervisorAcceptance: false,
+  packagedOfflineExecution: false
+});
 
 const setupStatus: VoiceSetupStatus = Object.freeze({
   schemaVersion: 1,
+  disclosureId: "",
   ready: false,
   downloadEnabled: false,
   executionEnabled: false,
+  setup: Object.freeze({
+    phase: "idle",
+    setupId: null,
+    receivedBytes: 0,
+    expectedBytes: 156_880_105,
+    stage: null,
+    error: null
+  } as VoiceSetupStatus["setup"]),
   candidate: {
     engine: {
       name: "whisper.cpp",
@@ -29,7 +46,7 @@ const setupStatus: VoiceSetupStatus = Object.freeze({
     inspectedRuntimeBytes: 3_472_384
   },
   verificationNotice:
-    "Voice download and execution are disabled. The production manifest and redistribution terms need approval.",
+    "Voice download and execution are disabled. Runtime notices, Windows dependencies, and supervisor checks need approval.",
   policy: {
     language: "Detect the spoken language and transcribe in that language. Do not translate.",
     automaticSend: false as const,
@@ -43,19 +60,50 @@ const setupStatus: VoiceSetupStatus = Object.freeze({
   licenseNotes: [
     "The pinned whisper.cpp source and model declare MIT. The release archive contains no license or notice files.",
     "The source includes miniaudio 0.11.24 (MIT-0 or public domain) and stb_vorbis 1.22 (MIT or public domain). common-whisper includes both, including for WAV input.",
-    "The origin of the FP16-derived ggml-impl.h content is unknown. A separate official snapshot has an MIT notice, but its link to this file is unknown.",
-    "The optional llamafile component is off by default in source. Its presence in this binary is unknown.",
-    "The runtime uses Microsoft VCOMP140 OpenMP, not LLVM OpenMP. Its package version, compatibility, system availability, and redistribution terms are unknown."
+    "The pinned ggml-impl.h cites Maratyszcza/FP16 for its FP16 conversions. FP16 uses MIT; any distributed runtime must carry its copyright and license notice.",
+    "The pinned release workflow leaves the optional llamafile component disabled.",
+    "The selected files import VCOMP140.dll, MSVCP140.dll, VCRUNTIME140.dll, and VCRUNTIME140_1.dll plus Windows Universal CRT API-set DLLs. The archive does not include these Windows dependencies; the host must provide them or the approved package must include them."
   ],
   openGates: [
-    "Complete and approve third-party license notices, provenance, and redistribution terms.",
-    "Check Windows runtime dependencies, compatibility, availability, and CPU backend selection.",
-    "Approve the complete extraction and file-hash manifest.",
-    "Check that the suspended-child Job Object supervisor enforces the two-thread and 2 GiB committed-memory limits.",
-    "Check offline execution and device behavior in the packaged app."
+    "Complete third-party provenance and notices; approve redistribution of the unsigned pinned runtime and model.",
+    "Approve the disclosed app-data destination and verify setup in an isolated test user-data folder.",
+    "Choose supported Windows versions and approve their runtime dependencies and x64 CPU backend.",
+    "Measure and accept the supervisor's 2 GiB process/job limits and process-tree cleanup.",
+    "Approve the HTTPS redirect hosts for the pinned sources; downloads currently allow only each source origin.",
+    "Run the pinned engine offline in the packaged app, then complete the manual device checks."
   ]
 });
 
 export function getLocalVoiceSetupStatus(): VoiceSetupStatus {
   return structuredClone(setupStatus);
+}
+
+export function getLocalVoiceSetupStatusForUserData(userDataDirectory: string): VoiceSetupStatus {
+  const status = structuredClone(setupStatus);
+  status.policy.destination = path.join(userDataDirectory, "local-voice");
+  return status;
+}
+
+export function getFoundryVoiceModelCacheDirectory(appDataDirectory: string): string {
+  return path.join(appDataDirectory, "Code", "chatDictationModels");
+}
+
+export function getFoundryVoiceSetupStatus(
+  modelCacheDirectory: string,
+  available: boolean,
+  modelInstalled = false
+): LocalVoiceStatus {
+  return {
+    schemaVersion: 1,
+    available,
+    modelInstalled,
+    runtime: "Foundry Local 2.2.1",
+    model: "nemotron-3.5-asr-streaming-0.6b",
+    description: "The Nemotron model download is about 800 MB.",
+    destination: modelCacheDirectory,
+    licenseNotes: [
+      "Foundry Local and ONNX Runtime use the MIT license.",
+      "The model package includes its license and notices."
+    ]
+  };
 }

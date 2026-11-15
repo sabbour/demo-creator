@@ -197,10 +197,9 @@ automatic enrichment, and story Send stays hard-blocked for video evidence.
 Keep local offline recognition as a measured alternative, not the default and
 not a setup prerequisite. The current paused implementation seam is en-US
 only, and its synthetic accuracy and packaged runtime are not validated.
-Microphone dictation remains a separate proposal: cloud versus offline
-recognition is not decided, and no mic path is enabled. Reuse of a verified
-recognizer is a future option, not a provider abstraction or current
-requirement. See [ADR 0012](./0012-local-composer-dictation.md).
+Microphone dictation uses the separate local-recognition decision in
+[ADR 0012](./0012-local-composer-dictation.md). Sharing that recognizer with
+video enrichment is not part of this decision.
 
 Automatic enrichment is **ON by default**, as directed by the author. Show
 the selected model and outbound-content disclosure on Resources before adding
@@ -309,9 +308,8 @@ successful Sonnet image request or new permission for live verification.
   contract.
 - Azure fast transcription is the recommended video-audio option, not a
   configured connection. A local offline recognizer is an alternative to
-  benchmark. Microphone dictation remains a separate proposal; cloud versus
-  offline use, any shared recognizer, and installed-language support remain
-  open.
+  benchmark. Microphone dictation follows ADR 0012; a shared recognizer and
+  installed-language support for video remain open.
 - SDK types and fake transport tests cannot prove model comprehension.
   Synthetic live verification needs separate authorization. Integrations
   paused an unfinished backend attempt; its asynchronous speech path and

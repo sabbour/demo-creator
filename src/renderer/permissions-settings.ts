@@ -1,4 +1,5 @@
 import { fluentButton, fluentText } from "./fluent.js";
+import { settingsRow, settingsSection } from "./settings-layout.js";
 import type { DesktopApi } from "../shared/ipc.js";
 import type { PermissionGrant } from "../shared/permissions.js";
 
@@ -13,29 +14,59 @@ export function permissionsSettings(api: DesktopApi): { host: HTMLElement; refre
   const labels = { "network.fetch": "Fetch public metadata", "external.open": "Open browser links",
     "clipboard.write": "Write to the clipboard", "project.apply": "Apply generated changes" } as const;
   const scopes = { session: "This app session", workspace: "This workspace", always: "Always allow" } as const;
+  let focusAfterRenderId: string | null = null;
   function render(): void {
-    host.replaceChildren(fluentText("h3", "Permissions"),
-      fluentText("p", "Manage access for public link previews, browser links, review-script copying, and project changes. Project changes still require a valid format, target, and current revision."));
+    const focusedId = focusAfterRenderId ?? (host.contains(document.activeElement)
+      ? (document.activeElement as HTMLElement | null)?.id
+      : null);
+    host.replaceChildren();
     host.setAttribute("aria-busy", String(busy));
+    const section = settingsSection(
+      "Saved grants",
+      "Shows this app’s grants. Each grant applies to its scope, and revocation saves automatically."
+    );
     const status = fluentText("p", busy ? "Loading permissions..." : error ||
-      (grants.length ? `${grants.length} active permissions.` : "No permissions are saved."));
+      (grants.length === 1 ? "1 active permission." :
+        grants.length ? `${grants.length} active permissions.` : "No permissions are saved."));
+    status.className = `settings-status${error ? " settings-status-error" : ""}`;
     status.setAttribute("role", error ? "alert" : "status");
-    host.append(status, fluentButton("Refresh", { disabled: busy, onClick: () => { void refresh(); } }));
-    if (error || busy) return;
-    for (const grant of grants) {
-      const row = document.createElement("div");
-      row.className = "panel-section";
-      const description = fluentText("p", `${labels[grant.capability]}: ${grant.target} - ${scopes[grant.scope]}`);
-      description.style.overflowWrap = "anywhere";
-      row.append(description);
+    status.setAttribute("aria-live", error ? "assertive" : "polite");
+    section.append(status);
+    const actions = document.createElement("div");
+    actions.className = "section-actions";
+    actions.append(fluentButton("Refresh", {
+      id: "permissions-refresh",
+      disabled: busy,
+      onClick: () => {
+        focusAfterRenderId = "permissions-refresh";
+        void refresh();
+      }
+    }));
+    section.append(actions);
+    if (!error && !busy) for (const [index, grant] of grants.entries()) {
+      const row = settingsRow(labels[grant.capability], `Target: ${grant.target}. Scope: ${scopes[grant.scope]}.`);
+      const description = row.copy.querySelector<HTMLElement>(".settings-row-description");
+      if (description) description.style.overflowWrap = "anywhere";
       if (grant.workspace) {
         const workspace = fluentText("p", `Workspace ID: ${grant.workspace}`);
         workspace.style.overflowWrap = "anywhere";
-        row.append(workspace);
+        row.copy.append(workspace);
       }
-      row.append(fluentButton("Revoke", { "aria-label": `Revoke ${labels[grant.capability]} for ${grant.target}`,
-        onClick: () => { void change(() => api.revokePermissionGrant(grant.id)); } }));
-      host.append(row);
+      const nextGrant = grants[index + 1] ?? grants[index - 1];
+      row.controls.append(fluentButton("Revoke", {
+        id: `permissions-revoke-${grant.id}`,
+        "aria-label": `Revoke ${labels[grant.capability]} for ${grant.target}`,
+        onClick: () => {
+          focusAfterRenderId = nextGrant ? `permissions-revoke-${nextGrant.id}` : "permissions-refresh";
+          void change(() => api.revokePermissionGrant(grant.id));
+        }
+      }));
+      section.append(row.element);
+    }
+    host.append(section);
+    if (!busy && focusedId) {
+      (document.getElementById(focusedId) ?? document.getElementById("permissions-refresh"))?.focus();
+      focusAfterRenderId = null;
     }
   }
   async function change(action?: () => Promise<void>): Promise<void> {

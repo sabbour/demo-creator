@@ -1,7 +1,7 @@
 import path from "node:path";
 import { finished } from "node:stream/promises";
 import type { Readable, Writable } from "node:stream";
-import { voiceLimits } from "../shared/voice.js";
+import { voiceLimits, type VoiceErrorCode } from "../shared/voice.js";
 
 export interface VerifiedVoiceRuntime {
   manifestVerified: true;
@@ -23,7 +23,6 @@ export interface VoiceProcessSpec {
   killOnJobClose: true;
   inferenceThreads: 2;
   committedMemoryBytes: number;
-  deadlineMs: number;
 }
 
 export interface SupervisedVoiceProcess {
@@ -38,8 +37,14 @@ export interface SupervisedVoiceProcess {
 }
 
 export interface VoiceProcessSupervisor {
-  verified: true;
+  verified: boolean;
   launch(spec: VoiceProcessSpec, signal: AbortSignal): Promise<SupervisedVoiceProcess>;
+}
+
+export class VoiceProcessCleanupError extends Error {
+  constructor() {
+    super("The speech process cleanup could not be confirmed.");
+  }
 }
 
 export type VoiceProcessOutcome =
@@ -48,13 +53,18 @@ export type VoiceProcessOutcome =
   | { kind: "cancelled"; cleanupConfirmed: true }
   | {
       kind: "error";
-      code: "not-ready" | "engine-failed" | "invalid-output" | "output-limit" | "resource-limit" | "cleanup-failed";
+      code: VoiceErrorCode;
       cleanupConfirmed: boolean;
     };
 
 export interface VoiceProcessExecution {
   result: Promise<VoiceProcessOutcome>;
   cancelAndWait(): Promise<boolean>;
+}
+
+export interface VoiceStreamingExecution extends VoiceProcessExecution {
+  append(pcm: Uint8Array, sequence: number): Promise<void>;
+  finish(): Promise<void>;
 }
 
 class VoiceOutputError extends Error {
@@ -117,8 +127,7 @@ export function buildVoiceProcessSpec(runtime: VerifiedVoiceRuntime): VoiceProce
     createSuspended: true,
     killOnJobClose: true,
     inferenceThreads: voiceLimits.inferenceThreads,
-    committedMemoryBytes: voiceLimits.committedMemoryBytes,
-    deadlineMs: voiceLimits.processDeadlineMs
+    committedMemoryBytes: voiceLimits.committedMemoryBytes
   };
 }
 
@@ -243,6 +252,59 @@ export class WhisperProcessAdapter {
       return cleanupConfirmed
         ? { kind: "error", code: errorCode(error), cleanupConfirmed: true }
         : { kind: "error", code: "cleanup-failed", cleanupConfirmed: false };
+    }
+  }
+}
+
+export class ProductionWhisperAdapter {
+  constructor(
+    private readonly getRuntime: () => VerifiedVoiceRuntime | null,
+    private readonly supervisor: VoiceProcessSupervisor,
+    private readonly refreshRuntime: () => Promise<VerifiedVoiceRuntime | null>
+  ) {}
+
+  get ready(): boolean {
+    return this.createAdapter()?.ready ?? false;
+  }
+
+  run(wav: Uint8Array): VoiceProcessExecution {
+    if (!this.ready) {
+      return {
+        result: Promise.resolve({ kind: "error", code: "not-ready", cleanupConfirmed: true }),
+        cancelAndWait: async () => true
+      };
+    }
+
+    let execution: VoiceProcessExecution | null = null;
+    let cancelled = false;
+    const result: Promise<VoiceProcessOutcome> = Promise.resolve().then(async (): Promise<VoiceProcessOutcome> => {
+      const runtime = await this.refreshRuntime();
+      if (cancelled) return { kind: "cancelled", cleanupConfirmed: true };
+      if (!runtime) return { kind: "error", code: "not-ready", cleanupConfirmed: true };
+      execution = new WhisperProcessAdapter(runtime, this.supervisor).run(wav);
+      return await execution.result;
+    }).catch((): VoiceProcessOutcome => ({
+      kind: "error",
+      code: "not-ready",
+      cleanupConfirmed: true
+    }));
+
+    return {
+      result,
+      cancelAndWait: async () => {
+        cancelled = true;
+        const currentExecution = execution;
+        return currentExecution ? currentExecution.cancelAndWait() : (await result).cleanupConfirmed;
+      }
+    };
+  }
+
+  private createAdapter(): WhisperProcessAdapter | null {
+    try {
+      const runtime = this.getRuntime();
+      return runtime ? new WhisperProcessAdapter(runtime, this.supervisor) : null;
+    } catch {
+      return null;
     }
   }
 }

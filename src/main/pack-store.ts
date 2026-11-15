@@ -23,6 +23,8 @@ import {
 } from "../shared/packs.js";
 import {
   computePackCandidateHash,
+  computePackRightsSourceHashV1,
+  runPackControlChecksV1,
   validatePackPackageBytes,
   validatePackWorkspaceSnapshot,
   type PackSha256V1,
@@ -126,6 +128,11 @@ function sameCandidate(
   candidate: PackWorkspaceSnapshotV1["candidate"],
   expected: PackStoreExpectedV1,
 ): boolean {
+  if (!candidate) {
+    return expected.candidateId === null &&
+      expected.candidateRevision === null &&
+      expected.candidateHash === null;
+  }
   return candidate?.candidateId === expected.candidateId &&
     candidate?.revision === expected.candidateRevision &&
     candidate?.contentHash === expected.candidateHash;
@@ -227,6 +234,43 @@ export class PackStore {
       return state;
     } finally {
       this.savingWorkspaces.delete(state.workspaceId);
+    }
+  }
+
+  async saveReferenceAndBrief(
+    snapshotValue: PackWorkspaceSnapshotV1,
+    referenceId: string,
+    address: string,
+    expected: PackStoreExpectedV1,
+    assertOwnerCurrent?: () => void,
+    evidenceValue: readonly PackStoredEvidenceV1[] = [],
+  ): Promise<void> {
+    const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
+    if (snapshot.candidate || !snapshot.brief.sourceIds.includes(referenceId)) {
+      throw new Error("The new Pack reference is not part of the saved brief.");
+    }
+    packIdSchema.parse(referenceId);
+    const url = parseReferenceAddress(address);
+    const evidence = this.serializeEvidence(evidenceValue, snapshot.selectedEvidence);
+    if (this.savingWorkspaces.has(snapshot.workspaceId)) {
+      throw new Error("Another Pack save is in progress. Try again after it completes.");
+    }
+    this.savingWorkspaces.add(snapshot.workspaceId);
+    let referenceCreated = false;
+    const directory = this.workspaceDirectory(snapshot.workspaceId);
+    const referencePath = path.join(directory, `reference-${hash(Buffer.from(referenceId, "utf8"))}.json`);
+    try {
+      assertOwnerCurrent?.();
+      await this.ensureDirectory(this.workspaceRoot);
+      await this.ensureDirectory(directory);
+      await this.atomicWrite(referencePath, Buffer.from(JSON.stringify({ referenceId, url }), "utf8"), false, assertOwnerCurrent);
+      referenceCreated = true;
+      await this.commitBrief(snapshot, expected, evidence, assertOwnerCurrent);
+    } catch (error) {
+      if (referenceCreated) await this.fileSystem.unlink(referencePath).catch(() => undefined);
+      throw error;
+    } finally {
+      this.savingWorkspaces.delete(snapshot.workspaceId);
     }
   }
 
@@ -574,8 +618,7 @@ export class PackStore {
       : JSON.stringify(snapshot.build) === JSON.stringify(manifest.build);
     if (computePackCandidateHash(candidate.output, this.sha256) !== candidate.contentHash ||
         !snapshotBuildMatches ||
-        manifest.status !== "draft" ||
-        manifest.productBuild.status !== "missing" || manifest.rights.status !== "unresolved" ||
+        (manifest.status !== "draft" && manifest.status !== "executable-candidate") ||
         manifest.identity.packId !== candidate.output.identity.packId ||
         manifest.identity.version !== candidate.output.identity.version ||
         JSON.stringify(manifest.compatibility) !== JSON.stringify(candidate.output.compatibility) ||
@@ -587,7 +630,6 @@ export class PackStore {
         manifest.components.some((component) => manifest.build.status === "succeeded"
           ? component.builtEntry === null || component.buildHash !== manifest.build.buildHash
           : component.builtEntry !== null || component.buildHash !== null) ||
-        manifest.validation.some((record) => record.check !== "schema" && record.check !== "build" && record.status === "passing") ||
         (manifest.build.status === "succeeded"
           ? manifest.validation.find((record) => record.check === "build")?.status !== "passing"
           : manifest.validation.find((record) => record.check === "build")?.status === "passing") ||
@@ -615,12 +657,39 @@ export class PackStore {
     const authorableComponents = manifest.components.map((component) =>
       Object.fromEntries(Object.entries(component).filter(([key]) =>
         !["builtEntry", "sourceHash", "buildHash"].includes(key))));
-    const expectedFileCount = candidate.output.files.length + manifest.references.length +
-      manifest.references.filter((receipt) => receipt.rights.status === "reviewed").length +
-      manifest.build.outputs.length;
+    const expectedPaths = new Set([
+      ...candidate.output.files.map((file) => file.path),
+      ...manifest.references.map((receipt) => receipt.filePath),
+      ...manifest.references.flatMap((receipt) =>
+        receipt.rights.status === "reviewed" ? [receipt.rights.licensePath] : []),
+      ...(manifest.rights.status === "reviewed" ? [manifest.rights.licensePath] : []),
+      ...manifest.build.outputs.map((output) => output.path),
+      ...manifest.files.filter((file) => file.role === "test-evidence").map((file) => file.path),
+    ]);
     if (JSON.stringify(authorableComponents) !== JSON.stringify(candidate.output.components) ||
-        manifest.files.length !== expectedFileCount) {
+        expectedPaths.size !== manifest.files.length ||
+        manifest.files.some((file) => !expectedPaths.has(file.path))) {
       throw new Error("The Pack component or file inventory changed during materialization.");
+    }
+    const capturedProductBuild = manifest.productBuild.status === "captured"
+      ? manifest.productBuild.value
+      : null;
+    if (capturedProductBuild) {
+      const productBuilds = manifest.references.filter((receipt) =>
+        ["screenshot", "dom", "styles"].includes(receipt.representation) && receipt.renderProfile !== null)
+        .map((receipt) => receipt.productBuild.trim());
+      if (!productBuilds.length || productBuilds.some((value) => value !== capturedProductBuild ||
+        value === "Product build not recorded.")) {
+        throw new Error("The Pack product build does not match its reviewed references.");
+      }
+    }
+    if (manifest.rights.status === "reviewed" &&
+        manifest.rights.sourceRevisionHash !== computePackRightsSourceHashV1(
+          candidate.contentHash,
+          manifest.references,
+          this.sha256,
+        )) {
+      throw new Error("The Pack rights review is stale for the selected references.");
     }
     if (manifest.references.length !== candidate.output.selectedEvidenceIds.length ||
         manifest.assets.length !== candidate.output.selectedAssetIds.length) {
@@ -630,13 +699,14 @@ export class PackStore {
       const savedReceipt = manifest.references.find((receipt) => receipt.evidenceId === evidenceId);
       const sourceReceipt = snapshot.selectedEvidence.find((receipt) => receipt.evidenceId === evidenceId);
       if (!savedReceipt || !sourceReceipt) throw new Error("The Pack evidence receipt is missing.");
-      if (savedReceipt.rights.status !== "reviewed" || sourceReceipt.rights.status !== "reviewed") {
-        throw new Error("The Pack evidence rights changed during materialization.");
-      }
       const { filePath: _savedPath, rights: savedRights, ...savedMetadata } = savedReceipt;
       const { filePath: _sourcePath, rights: sourceRights, ...sourceMetadata } = sourceReceipt;
-      const { licensePath: _savedLicensePath, ...savedRightsMetadata } = savedRights;
-      const { licensePath: _sourceLicensePath, ...sourceRightsMetadata } = sourceRights;
+      const savedRightsMetadata = savedRights.status === "reviewed"
+        ? { ...savedRights, licensePath: null }
+        : savedRights;
+      const sourceRightsMetadata = sourceRights.status === "reviewed"
+        ? { ...sourceRights, licensePath: null }
+        : sourceRights;
       if (JSON.stringify(savedMetadata) !== JSON.stringify(sourceMetadata) ||
           JSON.stringify(savedRightsMetadata) !== JSON.stringify(sourceRightsMetadata)) {
         throw new Error("A Pack evidence receipt changed during materialization.");
@@ -663,6 +733,10 @@ export class PackStore {
         manifest.build.binding.styleHash !== styleHash ||
         manifest.build.binding.assetHash !== assetHash) {
       throw new Error("The Pack source hashes do not match the inspected package files.");
+    }
+    if (manifest.validation.find((record) => record.check === "controls")?.status === "passing" &&
+        runPackControlChecksV1(manifest.components).status !== "passing") {
+      throw new Error("The Pack controls report does not match its declared contracts.");
     }
   }
 

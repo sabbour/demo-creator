@@ -4,7 +4,9 @@ export const appSettingsChannels = {
   getChatModel: "app-settings:get-chat-model",
   setChatModel: "app-settings:set-chat-model",
   getRequestDiagnostics: "app-settings:get-request-diagnostics",
-  setRequestDiagnostics: "app-settings:set-request-diagnostics"
+  setRequestDiagnostics: "app-settings:set-request-diagnostics",
+  getVoicePreferences: "app-settings:get-voice-preferences",
+  setVoicePreferences: "app-settings:set-voice-preferences"
 } as const;
 
 export const requestDiagnosticsSettingSchema = z.boolean();

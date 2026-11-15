@@ -449,8 +449,10 @@ pair-wide or native boundary. No new test pass is claimed here.
   save cannot yield Ready for that attempt. Report an actionable reason,
   retain the last persisted selection, and offer **Check again**, explicit
   candidate selection or manual verification without starting a render.
-  A failed attempt blocks tool use until the retained selection is
-  successfully rechecked or an explicit new selection succeeds.
+  In Settings, show the failure reason beside the path, offer **Retry** for
+  the current file, and keep **Browse** available. A failed attempt blocks
+  tool use until the retained selection passes a recheck or the author saves
+  a new selection.
   This enables only the local-tool
   prerequisite. Required render-profile codecs and
   [output conformance](./render-and-delivery.md#render-profiles-proposed)
@@ -618,7 +620,7 @@ using the store's saved manifest, not PATH lookup.
 | Fixed WinGet roots cannot be hidden by PATH or a partial I/O result (`SET-32`). | Fixture 200 distinct PATH entries plus the fixed alias/package pair; assert those fixed sources are visited first, PATH stops at 99, the result is incomplete and no candidate runs without a choice. Cover 100/101 package names, shuffled enumeration order, 10/11 results, overlong PATH, denied/missing directories and enumeration/metadata failures. Only true optional absence with complete sources produces Not found. No actual installation-folder access. | Planned |
 | The native helper establishes the Known Folder and no-follow Windows boundary without browser or environment fallback. | Planned native fixture harness under `test\native` uses repository-owned synthetic paths and a test-only Windows API seam. Assert the Known Folder ID/flags/current-user call, environment/renderer root rejection, every ancestor's reparse attribute/tag, one-link buffer parsing, local final-path equality, held-handle sharing, pair IDs/hashes and error propagation. Separately test missing `.node` module, fixed loader location and staged/unpacked package contents without launching a decoder or WebView2. Fakes alone do not prove live Win32 behavior. | Planned |
 | Passive status never discovers or probes; explicit recheck and automatic actions require the trusted IPC sender (`SET-33`, `SET-35`). | In store/IPC tests, spy on discovery, hash and runner calls during startup status, repeated polling and Settings reopen, for no settings, schema 1/2 pins, unpinned automatic and failed Save. Expect zero tool calls and no settings rewrite. Recheck/automatic actions execute only their documented branch. Reject untrusted frames, bad payloads, stale/unknown candidate IDs and replacement booleans alone before any native/tool call. Pre-use validation cannot clear the failure latch. | Planned |
-| Checking/Ready/error, manual Browse/Save and automatic controls show actual work and remain keyboard accessible (`SET-31`–`SET-35`). | Extend `test\video-tools-settings-ui.test.ts` for no tools, first automatic success, failed switch, explicit candidate/replacement choice, failed Save, cancelled Browse and recheck recovery. Check live status/focus, mode and discovered/resolved path display, trusted IPC actions, and no render or install/download side effect. | Planned |
+| Checking/Ready/error, manual Browse/Save and automatic controls show actual work and remain keyboard accessible (`SET-31`–`SET-35`). | Extend `test\video-tools-settings-ui.test.ts` for no tools, first automatic success, failed switch, explicit candidate/replacement choice, failed Save, cancelled Browse and recheck recovery. Check the failure reason beside the path, Retry on the current file, Browse availability, live status/focus, mode and discovered/resolved path display, trusted IPC actions, and no render or install/download side effect. | Planned |
 
 ## Rollout and compatibility
 

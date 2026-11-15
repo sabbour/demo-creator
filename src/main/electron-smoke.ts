@@ -2730,10 +2730,10 @@ export async function runElectronSmoke(
       contextOutside: false,
       sendName: "Send message",
       sendIcon: true,
-      microphoneName: "Whisper voice input is unavailable: no local engine is connected",
+      microphoneName: "Dictate",
       microphoneIcon: true
     }
-  }, "Chat must keep assistant messages unadorned, retain right-aligned user bubbles, show the truthful unavailable microphone, and keep the compact composer.");
+  }, "Chat must keep assistant messages unadorned, retain right-aligned user bubbles, show the dictation control, and keep the compact composer.");
   assert.equal(await evaluate(window, `
     return document.querySelectorAll("#chat-panel img, #chat-panel script").length;
   `), 0, "Agent text must render as text, not executable markup.");
@@ -3481,12 +3481,25 @@ export async function runElectronCloseSmoke(
 ): Promise<void> {
   const projectFile = await resolveSmokeProjectFile(projectDirectory);
   await reopen(window);
-  await clickSelector(window, "#nav-project");
+  await clickSelector(window, "#nav-project-overview");
   assert.equal(await evaluate(window, 'return document.querySelector("#save-project-button");'), null,
     "Automatic saving must not require a project Save button.");
+  if (await evaluate<boolean>(window,
+    'return Boolean(document.querySelector("#retry-chat-state") && !document.querySelector("#retry-chat-state").classList.contains("hidden"));')) {
+    await evaluate(window, `
+      return window.demoCreator.loadChatState().then(chat =>
+        window.demoCreator.saveChatState(chat.state)
+      );
+    `);
+    await clickSelector(window, "#retry-chat-state");
+    await waitFor(window, 'document.querySelector("#retry-chat-state")?.classList.contains("hidden")',
+      "chat metadata ready before close smoke");
+  }
   const savedBeforeFailure = await readProject(projectFile);
   const promptCount = closePrompts().length;
   await setInput(window, "input", 0, "");
+  await waitFor(window, '!document.querySelector("#retry-project-save")?.hidden',
+    "invalid project draft blocks close");
   chooseCloseResponses([2]);
   window.close();
   await waitForNative(() => closePrompts().length === promptCount + 1, "failed-save close cancellation");
@@ -3528,7 +3541,7 @@ export async function runElectronCloseSmoke(
   "Reload must require explicit consent before discarding failed local edits.");
   assert.deepEqual(await readProject(projectFile), externallyEditedProject,
     "Reload recovery must not overwrite the external YAML edit.");
-  await clickSelector(window, "#nav-project");
+  await clickSelector(window, "#nav-project-overview");
   const delayedSave = holdNextSave();
   chooseCloseResponses([0]);
   await setInput(window, "#content input", 0, "Saved after failed close Retry");
@@ -3551,7 +3564,7 @@ export async function runElectronAutosaveSuccessSmoke(
 ): Promise<void> {
   const projectFile = await resolveSmokeProjectFile(projectDirectory);
   await reopen(window);
-  await clickSelector(window, "#nav-project");
+  await clickSelector(window, "#nav-project-overview");
   const promptsBeforeClose = closePromptCount();
   await setInput(window, "input", 0, "Immediately saved on successful close");
   window.close();
@@ -3569,7 +3582,7 @@ export async function runElectronDiscardSmoke(
 ): Promise<void> {
   const projectFile = await resolveSmokeProjectFile(projectDirectory);
   await reopen(window);
-  await clickSelector(window, "#nav-project");
+  await clickSelector(window, "#nav-project-overview");
   const savedProject = await readProject(projectFile);
   const promptCount = closePrompts().length;
   await setInput(window, "input", 0, "");
@@ -3930,8 +3943,8 @@ export async function runElectronC2VisualSmoke(window: BrowserWindow): Promise<v
       ["project-title-provider", document.querySelector(".project-nav-title").closest(".fui-FluentProvider")],
       ["project-title", document.querySelector(".project-nav-title")],
       ["project-children", document.querySelector("#project-children")],
-      ["project-details-provider", document.querySelector("#nav-project").closest(".fui-FluentProvider")],
-      ["project-details-button", document.querySelector("#nav-project")],
+      ["project-details-provider", document.querySelector("#nav-project-overview").closest(".fui-FluentProvider")],
+      ["project-details-button", document.querySelector("#nav-project-overview")],
       ["edition-list", document.querySelector(".project-edition-list")],
       ["edition-provider", document.querySelector("#nav-edition-c2-visual-edition").closest(".fui-FluentProvider")],
       ["edition-button", document.querySelector("#nav-edition-c2-visual-edition")],
@@ -5356,7 +5369,7 @@ async function runProjectLifecycleSmoke(
   await clickSelector(window, "#close-settings");
   console.log("[electron-smoke] C6 explicit cancel/confirm migration preserved stories, source bytes, and saved OFF");
   await runResourceIntakeSmoke(window, migrated.projectFilePath);
-  await clickSelector(window, "#nav-project");
+  await clickSelector(window, "#nav-project-overview");
   await setInput(window, ".form-stack input", 0, "Automatically saved project name");
   await clickSelector(window, "#settings-button");
   await waitFor(window, 'document.querySelector("#settings-delete-project")', "delete action for migrated project");
@@ -5434,7 +5447,7 @@ async function runProjectLifecycleSmoke(
     "Default",
     "Removing a default edition must set the chosen replacement."
   );
-  await clickSelector(window, "#nav-project");
+  await clickSelector(window, "#nav-project-overview");
   await setInput(window, ".form-stack input", 0, "Renamed project");
   await save(window);
   const renamedEntries = await evaluate<{ entries: Array<{ name: string; projectFilePath: string }> }>(

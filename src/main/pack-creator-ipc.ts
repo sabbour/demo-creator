@@ -63,6 +63,8 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.selectEvidence(window, args[0], args[1]));
   handle(packCreatorIpcChannels.captureBrowserEvidence, 1, (window, args) =>
     options.workspaces.captureBrowserEvidence(window, args[0]));
+  handle(packCreatorIpcChannels.discardBrowserCapture, 1, (window, args) =>
+    options.workspaces.discardBrowserCapture(window, args[0]));
   handle(packCreatorIpcChannels.reviewBrowserEvidenceRights, 1, (window, args) =>
     options.workspaces.reviewBrowserEvidenceRights(window, args[0]));
   handle(packCreatorIpcChannels.sendDisclosure, 1, (window, args) =>
@@ -96,8 +98,10 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     handle(iconChannels.current, 0, (window) =>
       options.iconCollections!.currentSnapshot(window));
     handle(iconChannels.listDrafts, 0, () => options.iconCollections!.list());
-    handle(iconChannels.close, 1, (window, args) =>
-      options.iconCollections!.close(window, args[0]));
+    handle(iconChannels.close, 1, async (window, args) => {
+      await options.workspaces.cancelIconPackChatForClose(window, args[0]);
+      return options.iconCollections!.close(window, args[0]);
+    });
     handle(iconChannels.addFiles, 1, (window, args) =>
       options.iconCollections!.addFiles(window, args[0]));
     handle(iconChannels.selectAssets, 1, (window, args) =>

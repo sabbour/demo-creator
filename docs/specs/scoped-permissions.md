@@ -57,10 +57,13 @@ view, and local audit records. Network access is not the only permission type.
   Persistent app grants apply across workspaces. Revocation affects the next
   dispatch; it cannot undo an operation that already started. Grants do not
   authorize a changed capability or target.
-- **PERM-5 — Settings:** Add a Permissions section to existing Settings.
-  Display capability, target, scope, and saved grants, with revoke controls and
-  explicit loading, empty, and error states. Show the named technical checks
-  and which operation boundaries use shared permission evaluation.
+- **PERM-5 — Settings:** Add a **Permissions** category to existing Settings.
+  State that the section shows this app's grants and that revocation saves
+  automatically. Display capability, target, scope, and saved grants, with
+  revoke controls and explicit loading, empty, and error states. Keep focus on
+  **Refresh** after refresh. After revocation, focus the next grant or
+  **Refresh** when no grants remain. Show the named technical checks and which
+  operation boundaries use shared permission evaluation.
 - **PERM-6 — Integration:** Apply the shared boundary to concrete network and
   non-network operations, not just a disconnected example. Preserve each
   operation's input validation, author intent, current-owner checks, and
@@ -285,7 +288,7 @@ release, or deployment.
 | Policy is portable and evaluated locally. | Evaluate the actual policy with the selected standard engine; reject invalid or missing artifacts. | Actual OPA WebAssembly policy passes unit and build checks. Packaged Windows acceptance remains pending. |
 | Denial and failures perform no protected side effect. | Inject prompts, policy failures, persistence failures, and stale workspace context. | Passing service and caller tests in `test/permissions.test.ts` and `test/permission-boundaries.test.ts`. |
 | Network and non-network callers use the shared boundary. | Caller tests observe the gate before dispatch and preserve mandatory validation. | Passing in `test/permission-boundaries.test.ts` and `test/external-links.test.ts`. |
-| Settings lists and revokes actual grants. | IPC and renderer tests cover load, empty, error, and revoke states. | Passing fixture tests in `test/permissions-settings.test.ts`; live UI acceptance remains pending. |
+| Settings lists and revokes actual grants and preserves keyboard focus. | IPC and renderer tests cover load, empty, error, refresh focus, revoke focus, and grant states. | Passing fixture tests in `test/permissions-settings.test.ts`; live UI acceptance remains pending. |
 | Audit records contain no sensitive content. | Inspect records from representative URLs and operations, including failure paths. | Sanitized-origin and workspace-hash assertions pass in `test/permissions.test.ts`. |
 | Existing behavior stays valid behind the added permission gate. | Targeted caller tests, type checking, and app build. | Reported passing: the focused tests listed above, `npm run typecheck`, and `npm run build`, including Windows native builds and JavaScript bundles. The previous native build blocker no longer applies to this result. |
 | Technical denial, approval required, and allow are distinct outcomes. | Exercise missing, invalid, stale, and valid facts with and without matching grants; denial must not prompt or dispatch. | Passing in `test/permissions.test.ts` against the compiled OPA policy, including invalid network facts and stale project revisions denied without another prompt despite matching grants. |

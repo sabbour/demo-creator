@@ -95,6 +95,37 @@ function loadComponent(source: string, document: {
   }).outputText;
   const context: TestContext = {
     document,
+    settingsSection: (title: string, description?: string) => {
+      const section = document.createElement("section");
+      section.className = "panel-section settings-subsection";
+      section.append(document.createElement("h3"));
+      section.children[0]!.textContent = title;
+      if (description) {
+        const copy = document.createElement("p");
+        copy.textContent = description;
+        section.append(copy);
+      }
+      return section;
+    },
+    settingsRow: (label: string, description?: string) => {
+      const element = document.createElement("div");
+      element.className = "settings-connection-row";
+      const copy = document.createElement("div");
+      copy.className = "settings-connection-copy";
+      const heading = document.createElement("h4");
+      heading.textContent = label;
+      copy.append(heading);
+      if (description) {
+        const text = document.createElement("p");
+        text.textContent = description;
+        text.className = "settings-row-description";
+        copy.append(text);
+      }
+      const controls = document.createElement("div");
+      controls.className = "settings-row-control";
+      element.append(copy, controls);
+      return { element, copy, controls };
+    },
     fluentText: (tag: string, value: string, className = "") => {
       const element = document.createElement(tag);
       element.textContent = value;
@@ -214,6 +245,11 @@ test("video tools settings shows one status, two setup actions, and a help link 
     findElement(settings.host, (element) => element.id === "video-tools-status")?.textContent,
     "Not set up."
   );
+  const pathRow = findElement(settings.host, (element) => element.className === "settings-connection-row");
+  assert.ok(pathRow, "Video tools use the shared Settings row.");
+  assert.equal(pathRow.children[0]?.className, "settings-connection-copy");
+  assert.equal(pathRow.children[1]?.className, "settings-row-control");
+  assert.match(visibleText(settings.host), /FFmpeg setup/);
   assert.equal(findElement(settings.host, (element) => element.tagName === "details"), undefined);
   assert.match(visibleText(settings.host), /Needs ffmpeg\.exe and ffprobe\.exe in the same folder\./);
   assert.doesNotMatch(allText(settings.host), /SHA-256|GPL|WinGet|trust|license|Not checked/);
@@ -453,20 +489,34 @@ test("video setup keeps verification busy, reports failure simply, and does not 
   let rejectVerification!: (reason: Error) => void;
   const verification = new Promise<never>((_resolve, reject) => { rejectVerification = reject; });
   let selectionCalls = 0;
+  const selectedPaths: string[] = [];
   const saved = {
     state: "ready", mode: "manual", configuredPath: "C:\\Tools\\ffmpeg.exe",
     discoveredPath: null, generation: 1, reason: "internal verification details",
     files: [{ name: "ffmpeg.exe", version: "internal-build-version", sha256: "internal-hash", byteLength: 12345 }],
     candidates: [], issues: [], attemptPath: null
   };
+  let currentStatus = saved;
   const settings = createSettings({
-    getVideoToolsStatus: async () => saved,
+    getVideoToolsStatus: async () => currentStatus,
     browseVideoTools: async () => "C:\\Other\\ffmpeg.exe",
-    selectVideoTools: () => { selectionCalls++; return verification; }
+    selectVideoTools: (filePath: string) => {
+      selectionCalls++;
+      selectedPaths.push(filePath);
+      return verification;
+    }
   }) as { host: MockElement; refresh: () => Promise<void> };
   await settings.refresh();
   assert.equal(findElement(settings.host, (element) => element.id === "video-tools-status")?.textContent, "Ready.");
   assert.doesNotMatch(allText(settings.host), /internal|12345|hash|license/i);
+  currentStatus = { ...saved, state: "failed", reason: "FFprobe is missing." };
+  await settings.refresh();
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-reason")?.textContent,
+    "FFprobe is missing.");
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-path")?.value,
+    saved.configuredPath);
+  currentStatus = saved;
+  await settings.refresh();
   const browse = findElement(settings.host, (element) => element.id === "video-tools-browse");
   assert.ok(browse?.onClick);
   browse.onClick();
@@ -480,6 +530,46 @@ test("video setup keeps verification busy, reports failure simply, and does not 
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(settings.host.getAttribute("aria-busy"), "false");
   assert.equal(findElement(settings.host, (element) => element.id === "video-tools-status")?.textContent,
-    "Could not verify video tools. Choose another file.");
+    "Could not verify video tools.");
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-reason")?.textContent,
+    "Video tools could not be checked. Try again or browse for a file.");
+  assert.deepEqual(selectedPaths, ["C:\\Other\\ffmpeg.exe"]);
+  const retry = findElement(settings.host, (element) => element.id === "video-tools-retry");
+  const recoveredBrowse = findElement(settings.host, (element) => element.id === "video-tools-browse");
+  assert.ok(retry?.onClick);
+  assert.ok(recoveredBrowse?.onClick);
+  retry.onClick();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(selectedPaths, ["C:\\Other\\ffmpeg.exe", "C:\\Other\\ffmpeg.exe"]);
+  assert.equal(selectionCalls, 2);
   assert.doesNotMatch(allText(settings.host), /internal|provenance/);
+});
+
+test("video tools Retry uses the last failed path when the setting is not saved", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "video-tools-settings.ts"), "utf8");
+  const { document } = createDocument();
+  const createSettings = loadComponent(source, document);
+  const attemptedPath = "C:\\Other\\ffmpeg.exe";
+  let selectedPath = "";
+  const settings = createSettings({
+    getVideoToolsStatus: async () => ({
+      state: "failed", mode: "manual", configuredPath: null, discoveredPath: null, generation: 1,
+      reason: "FFprobe is missing.", files: [], candidates: [], issues: [], attemptPath: attemptedPath
+    }),
+    selectVideoTools: async (filePath: string) => {
+      selectedPath = filePath;
+      return {
+        state: "failed", mode: "manual", configuredPath: null, discoveredPath: null, generation: 2,
+        reason: "FFprobe is missing.", files: [], candidates: [], issues: [], attemptPath: attemptedPath
+      };
+    }
+  }) as { host: MockElement; refresh: () => Promise<void> };
+
+  await settings.refresh();
+  assert.equal(findElement(settings.host, (element) => element.id === "video-tools-path")?.value, attemptedPath);
+  const retry = findElement(settings.host, (element) => element.id === "video-tools-retry");
+  assert.ok(retry?.onClick);
+  retry.onClick();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(selectedPath, attemptedPath);
 });

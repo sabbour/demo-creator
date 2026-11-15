@@ -2523,7 +2523,7 @@ test("stopping a Pack request aborts and disconnects its SDK owner even when abo
       evidenceReader: { read: async () => ({
         bytes: evidenceBytes(), mimeType: "text/plain", licenseBytes: new TextEncoder().encode("Fixture license.")
       }) },
-      store: { saveDraft: async () => {}, saveBrief: async () => {} }
+      store: { saveDraft: async () => {}, saveBrief: async () => {}, saveReferenceAndBrief: async () => {} }
     });
     const snapshots: unknown[] = [];
     pack.onSnapshot((next) => snapshots.push(next));
@@ -2681,7 +2681,7 @@ test("Pack request reports a real diagnostic write failure without exposing SDK 
         evidenceReader: { read: async () => ({
           bytes: evidenceBytes(), mimeType: "text/plain", licenseBytes: new TextEncoder().encode("Fixture license.")
         }) },
-        store: { saveDraft: async () => {}, saveBrief: async () => {} }
+        store: { saveDraft: async () => {}, saveBrief: async () => {}, saveReferenceAndBrief: async () => {} }
       });
       const finished = deferred();
       pack.onSnapshot((next) => { if (next.request?.status === "failed") finished.resolve(); });
@@ -2740,7 +2740,7 @@ test("deadline reports a pending diagnostic and a later write failure is safely 
       evidenceReader: { read: async () => ({
         bytes: evidenceBytes(), mimeType: "text/plain", licenseBytes: new TextEncoder().encode("Fixture license.")
       }) },
-      store: { saveDraft: async () => {}, saveBrief: async () => {} }
+      store: { saveDraft: async () => {}, saveBrief: async () => {}, saveReferenceAndBrief: async () => {} }
     });
     const finished = deferred();
     pack.onSnapshot((next) => { if (next.request?.status === "failed") finished.resolve(); });
@@ -2800,7 +2800,7 @@ test("SDK rejection after the deadline reports a failed diagnostic write in the 
       evidenceReader: { read: async () => ({
         bytes: evidenceBytes(), mimeType: "text/plain", licenseBytes: new TextEncoder().encode("Fixture license.")
       }) },
-      store: { saveDraft: async () => {}, saveBrief: async () => {} }
+      store: { saveDraft: async () => {}, saveBrief: async () => {}, saveReferenceAndBrief: async () => {} }
     });
     const finished = deferred();
     pack.onSnapshot(next => { if (next.request?.status === "failed") finished.resolve(); });

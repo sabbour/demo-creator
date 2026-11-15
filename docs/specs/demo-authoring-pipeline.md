@@ -7,6 +7,14 @@ extensions in this specification remain Proposed.
 revision makes actions visible inside each cue and exposes the existing
 plan-review step. All acceptance criteria for this revision are Planned.
 
+**Status of PIPE-PROJECT-UI-8:** Proposed on 2026-11-14. The shared Settings
+layout contract covers the existing Settings sections. Its acceptance criteria
+are Planned.
+
+**Status of PIPE-PROJECT-UI-9:** Proposed on 2026-11-14. App-wide UI reuse
+follows the Settings slice in the order below. Its acceptance criteria are
+Planned.
+
 This specification is for contributors who design and build Demo Creator. It
 defines the logical M1 Demo data contract and the wider authoring pipeline.
 The wider pipeline outside accepted PIPE-RESOURCE-12 and future M2 Pack
@@ -90,7 +98,12 @@ The [M1/M1b completion plan](./milestone-roadmap.md#m1m1b-completion-plan)
 is the single execution plan for remaining authoring work. It assigns owners,
 dependencies, decision gates, tests, and final author acceptance. Resources,
 settings, nested navigation, cross-edition requests, and physical folders
-remain current closeout requests, not implicit M2 deferrals. Detailed
+remain current closeout requests, except for the author's
+[2026-11-13 scope decision](./milestone-roadmap.md#author-directed-scope-and-m2-entry-gate--2026-11-13).
+That decision moves remaining C5 video intake, quality/rights, and end-to-end
+story use alongside M2.4b/M4.1, and final package verification to M4/M5
+delivery. Voice, save/recovery/Undo, and a Resources Impeccable critique stay
+in closeout. C8 and M2 authorization remain open. Detailed
 contracts below remain Proposed where stated; the plan grants no storage
 migration, live-send, or deletion permission.
 
@@ -306,7 +319,9 @@ documents. It does not introduce a parallel `Resource` model.
   on the References page for paste, drop, Browse, or a URL. Detect the type
   without a separate button or required category for each type. Validate file
   content, not only its extension or reported MIME type. Keep the input
-  keyboard accessible. Normal paste and drop behavior in Chat and other
+  keyboard accessible. List paste, drop, Browse, and URL entry beside the
+  input. Enter adds a new line; Ctrl+Enter or **Add** submits the input.
+  Normal paste and drop behavior in Chat and other
   editors must not change. Do not register a global paste shortcut or monitor
   the clipboard outside an explicit Paste action.
 - **PIPE-RESOURCE-2 — Supported inputs:** Accept clipboard image data,
@@ -414,6 +429,8 @@ documents. It does not introduce a parallel `Resource` model.
   until the author explicitly selects image content. Adding a Reference to the
   library alone does not add it to Chat. These controls do not send a request,
   select another model, change edition targets/links, or grant apply authority.
+  Use the same **Add to Chat** and reference-actions menu for each reference
+  type. Keep the preview and open actions available for each supported type.
 
   Reuse `getResourcePreview(referenceId, expectedVersion)` through the existing
   trusted preload/main IPC. Filesystem access, validation, safe SVG conversion,
@@ -495,6 +512,8 @@ documents. It does not introduce a parallel `Resource` model.
   explicit **Retry** action; do not silently retry or split a batch into
   undisclosed model calls. With OFF, Retry must explicitly disclose and
   confirm that one enrichment request without enabling automatic sending.
+  Show **Generate reference details** beside the import status after an
+  import, outside the sending-policy disclosure.
   If no suitable selected model is ready, keep the imports and report that
   enrichment did not run; do not choose a fallback or queue a later send.
 - **PIPE-RESOURCE-9 — Resource-aware authoring:** Supply explicitly selected
@@ -685,6 +704,12 @@ documents. It does not introduce a parallel `Resource` model.
   Phases A–B locally. The author's screen recording is approved as a local test
   input only. Live Azure Speech, model calls with author media, and Azure
   resource changes require separate authorization; Phases C–D remain gated.
+
+  **Sequencing (author decision, 2026-11-13):** Remaining video intake,
+  quality/rights, and end-to-end story-use checks move out of M1/M1b closeout
+  to the [M2.4b/M4.1 video work](./milestone-roadmap.md#m24b--produce-a-review-only-video-draft-and-timing-manifest).
+  This changes the schedule, not the accepted architecture or any evidence
+  or acceptance state.
 
   **Recommended flow**
 
@@ -1199,7 +1224,7 @@ The following requirements extend the recent-project list and the
 Copilot-only Settings baseline in `PIPE-M1-UI-6`. C4 implements
 `PIPE-PROJECT-UI-1`–`4`; its bounded acceptance evidence is recorded in the
 [roadmap](./milestone-roadmap.md#m1m1b-completion-plan). `PIPE-PROJECT-UI-6`
-and `7` remain Proposed.
+through `9` remain Proposed.
 
 - **PIPE-PROJECT-UI-1 — Projects sidebar:** Add a persistent **Projects**
   section with a labelled **+** control and compact project icon/name rows.
@@ -1288,9 +1313,17 @@ and `7` remain Proposed.
   reachable without re-adding its catalog entry.
 
   The project-row Settings action opens this same dialog at that project,
-  not a second settings surface. Keep left navigation independently scrollable,
-  maintain visible selection, label/focus controls, and keep the right pane
-  usable at supported narrow widths. Match the supplied references'
+  not a second settings surface. Search all Settings sections. When the
+  selected section has no match, select the first section with a match. Show
+  the empty state only when no section matches.
+
+  Use the shared Settings layout in `PIPE-PROJECT-UI-8`: one pane heading,
+  a description that names the scope and save behavior, then setting rows
+  with their status and recovery actions.
+  Keep left navigation independently scrollable, maintain visible selection,
+  label/focus controls, and keep the right pane usable at supported narrow
+  widths. Bound the navigation height so a long project list scrolls without
+  pushing the selected section below it. Match the supplied references'
   information hierarchy, not GitHub branding, account data, or unrelated
   options. Because settings-row selection does not switch the active project,
   it must not discard or save dirty project edits. A toggle persists through
@@ -1298,10 +1331,59 @@ and `7` remain Proposed.
   Show Saving/Saved/error state; do not announce a saved value before its
   write succeeds. Stop new automatic enrichment sends immediately when OFF
   is selected. If that write fails, retain the pending OFF locally, show that
-  it was not saved, and suspend automatic enrichment until retry or an explicit
-  reversal. Block leaving that pending settings edit through row selection,
-  close, or project switch until resolved. Never confuse the viewed settings
-  project with the active import or model-request project.
+  it was not saved, and suspend automatic enrichment until Retry succeeds or
+  the author saves the opposite value. Show both recovery actions in the
+  project-settings section. Block switching to another project, deleting the
+  project with the pending edit, closing the dialog, or switching the active
+  project until the pending edit is resolved.
+  Never confuse the viewed settings project with the active import or
+  model-request project.
+- **PIPE-PROJECT-UI-8 — Shared Settings layout (Proposed):** Use the same
+  layout for Copilot, Voice input, Pack preview, Video tools, Permissions,
+  and project settings.
+
+  - **Navigation:** Give every selectable section an icon and a text label.
+    Keep the Copilot mark, use microphone for Voice input, document for Pack
+    preview, video for Video tools, shield for Permissions, and folder for
+    project rows. Align icons in the existing 16px slot. Icons are decorative;
+    text supplies the accessible name. Preserve search, selection, and
+    keyboard activation.
+  - **Pane and rows:** The existing `settings-title` is the single pane
+    heading. Remove the repeated Voice input and Pack preview headings.
+    Use subgroup headings for distinct groups such as Resource metadata and
+    Project lifecycle. Each row places its label, description, and status on
+    the left and its control or action group on the right. Associate the
+    control with its label and description. Use the same spacing and
+    alignment across sections. At narrow widths or 200% zoom, stack controls
+    below their own copy before content overlaps; wrap action groups.
+  - **Controls and actions:** Use the existing Fluent controls. Show visible
+    text on Voice introduction, ZIP/folder installation, Retry, Cancel,
+    Refresh, and Revoke buttons. Keep action icons beside their labels.
+    Retain native `details`/`summary` behavior for Voice setup details and
+    style its disclosure with the existing Fluent chevrons. Put the Pack
+    preview checkbox immediately beside its clickable label at the Fluent
+    control's normal size; it is a compact label/control group within the
+    row, not a detached right-column checkbox. Keep Chat diagnostics equally
+    compact and retain the existing project-enrichment switch.
+  - **Warning:** Put the non-isolated Pack preview warning directly below
+    its setting row. Reuse the existing warning colors, border, and warning
+    icon as one Settings callout treatment. State the consequence:
+    **Pack preview runs without isolation as an ordinary Windows process.**
+    Keep the session scope, default isolated selection, and blocked state
+    when isolation is unavailable.
+  - **Permissions:** Use one row per grant. Show the capability as its label,
+    with target, scope, and applicable workspace detail below. Keep **Revoke**
+    inline on the right. Show **1 active permission.** for one grant,
+    **N active permissions.** for multiple grants, and the existing empty
+    message for zero. After revocation, move focus to the next grant, the
+    previous grant, or Refresh when no grants remain. Keep errors and busy
+    state attached to the current operation.
+  - **Project:** Show **Project file** as a labeled, read-only path field
+    with the complete value accessible. Put **Delete project** in the
+    lifecycle row as a bordered danger button with a delete icon and visible
+    label. Its existing confirmation, ownership, dirty/busy, and pending-save
+    guards still decide whether deletion proceeds. Keep Remove from recent
+    projects visually distinct from deletion.
 - **PIPE-PROJECT-UI-4 — Default edition:** A new project starts with one
   edition named **Default**, a fresh stable ID, `reviewState: draft`, empty
   `referenceIds`, and an empty story. Set the optional project field
@@ -1314,8 +1396,9 @@ and `7` remain Proposed.
   settings when that project is open. For an inactive settings project,
   require an explicit guarded Open action before loading edition choices;
   simply selecting its settings row still reads no project. Both controls
-  change the same working `defaultEditionId` and use the normal dirty/save
-  flow. They do not copy, replace, rename, or regenerate an edition.
+  change the same `defaultEditionId` and save automatically. Use a compact
+  selector in Settings rather than one button per edition. They do not copy,
+  replace, rename, or regenerate an edition.
 
   An explicit project open selects its saved default edition and opens that
   edition's workspace. Restore saved chat/canvas history without replay,
@@ -1465,6 +1548,45 @@ and `7` remain Proposed.
   catalog write can succeed. Preserve app-local chat/settings for potential
   recovery; Remove from list still preserves all data. Recovery uses the OS
   Recycle Bin, not a claimed app undo.
+
+#### App-wide UI reuse (Proposed)
+
+**PIPE-PROJECT-UI-9** makes the existing app patterns reusable across their
+current screens. Settings is the first slice. The ordered follow-up below
+puts repeated message and menu presentation ahead of smaller styling work.
+File names in the table are relative to `src\renderer\`.
+
+| Order and pattern | Shared component today | Duplicate locations | Smallest consolidation step |
+| --- | --- | --- | --- |
+| 1 — Settings sections and rows | `.settings-connection-row`, `.settings-connection-copy`, `.settings-action-row`, and the shell in `index.ts`. | `index.ts`, `permissions-settings.ts`, `video-tools-settings.ts`, `pack-preview.ts`, and `voice-settings.ts` assemble their own section/row content. | Deliver `PIPE-PROJECT-UI-8` with two shared builders and the existing Fluent controls. |
+| 2 — Chat message list and cards | Home, Project, and Pack Chat use the same `#chat-panel`, `#chat-history`, and `#chat-composer` in `index.ts`. They share `ComposerSettings` in `composer-settings.ts`, Markdown in `chat-markdown.ts`, and `fluentChatProgress` in `fluent.ts`. Project Chat also uses `fluentChatError`. | `index.ts` separately builds message articles and bodies in `renderWelcomeChatHistory`, `renderChatHistoryEntry`, and `renderPackChatHistory`; list scrolling/reconciliation is repeated. Welcome proposal, Project proposal, and Pack change-set/live-card functions repeat card frames and action rows. | Extract message-frame, list-update, and card-frame presentation into the proposed `chat-message-view.ts`. Supply domain-specific body, status, details, and actions as slots. Keep the single composer; keep Home, Project, and Pack sessions and Send/approval handlers in their current owners. |
+| 3 — Context and overflow action menus | `fluentDocumentMenu` in `fluent.ts` supplies Fluent Menu behavior for Project actions and document overflow. `documentMenu` in `index.ts` adds right-click and keyboard invocation. | `index.ts` hand-builds active/inactive project-row menus, `renderCueInsertMenu`, and browser overflow in `appendBrowserAgentControls`. Each implements its own opening, Escape, and focus handling. | Extend the existing menu adapter to serve ordinary context and overflow action lists, then reuse it at those callers. Preserve each action's guards. Use Fluent Popover for browser/context panels that contain form controls rather than forcing them into menu items. |
+| 4 — Dropdowns and model menus | `createFluentDropdown` and `fluentField` in `fluent.ts`; `ComposerSettings` uses Fluent Menu and radio items for nested model/effort choices. | `pack-creator.ts:selectField` and `pack-preview.ts:renderPackPreview` independently create native select/option lists. `index.ts` keeps hidden legacy model/effort controls alongside the visible composer menu. | Replace the two Pack select builders with the existing dropdown/field helpers and retain Pack focus keys. Keep one visible `ComposerSettings`; move remaining selection bindings from hidden controls into the existing model-selection state before removing those controls. |
+| 5 — Browser and captured-page presentation | `index.ts:renderSharedBrowserPane` and `createM1dReferenceBrowserPanel` already serve Project and Pack work. Shared layout, cleanup, and dialog guards live in `reference-browser-layout.ts`, `reference-browser-cleanup.ts`, and `reference-browser-dialogs.ts`. | `index.ts:createM1dPageSnapshotPanel` and `pack-creator.ts:renderEvidence` separately compose captured images, source details, and review actions. `reference-browser.ts:mountReferenceBrowser` is a separate V2 synthetic-fixture view used by the test harness. | Keep the live pane. Extract captured image/source/time/action presentation into the proposed `captured-page-view.ts` for Project and Pack review. Keep provenance, redaction, rights review, owner checks, and object-URL cleanup with their current controllers. Reuse the presentation in the fixture view when updating that harness. |
+| 6 — Dialogs and confirmations | `fluentDialogFromElement` in `fluent.ts` is the shell for `index.ts` dialogs; `ReferenceBrowserDialogs` owns native-browser overlay coordination. `image-markup.ts` uses the same Fluent Dialog primitives directly. | `index.ts` repeats heading/body/action markup in static and dynamic confirmation dialogs. `pack-creator.ts:renderCloseConfirmation` repeats it for component and icon Packs. `image-markup.ts` has its own unsaved-edit confirmation content. | Extract repeated DOM confirmation content into `fluent.ts` for the existing modal and inline hosts. Reuse the same title/action treatment in the React markup dialog. Keep save/discard decisions, focus return, and native overlay acknowledgement in their owners. |
+| 7 — Warning callouts | Fluent MessageBar is already used by `fluent.ts:fluentChatError` and `image-markup.ts`; Pack preview has a warning treatment in `styles.css`. | `pack-preview.ts` builds its warning paragraph; `pack-creator.ts` uses `pack-notice-warning` text and its own close-warning box in `pack-creator.css`. There is no shared warning-callout builder. | Promote the Settings warning treatment into one shared warning callout in `fluent.ts` using Fluent MessageBar. Reuse it for full warning blocks; retain ordinary status text and per-item validation messages in place. Preserve severity, consequence, and live-region behavior. |
+| 8 — Empty states | `index.ts:emptyState` already serves Home, Project, and Pack Chat and the live browser. | `pack-creator.ts` separately builds the Pack-library empty panel. Shared empty-state layout is confined to `index.ts`. | Move the existing empty-state builder into `fluent.ts` and use it in the shell and Pack library. Keep each screen's text, actions, and loading/error distinction. |
+| 9 — Buttons | `fluentButton` in `fluent.ts` is the common control. Direct React Button use in `composer-settings.ts` and `image-markup.ts` uses the same Fluent primitive. | `index.ts:button`, `pack-creator.ts:actionButton`, and `reference-browser.ts:createButton` repeat creation defaults and event wiring. They are scope adapters over the shared control, not separate Button implementations. | Reuse `fluentButton` for common appearance, disabled state, and labeling. Keep the small adapters for error handling, Pack focus keys, and fixture state. |
+| 10 — Icon buttons | `fluentButton` accepts an icon; `fluentIcons` and update helpers in `fluent.ts` supply shared icons and state. | `index.ts:browserIconButton` and static shell icon-button markup repeat label/title/class setup. `image-markup.ts` builds its Undo/Redo/Delete icon controls directly. | Reuse the existing icon-capable button and icon helpers for repeated controls. Keep each control's accessible name, tooltip, pressed/expanded state, and disabled reason. |
+| 11 — App menu | The header's Project actions overflow uses `fluentDocumentMenu`. The window controls are buttons. | There is no app-defined application-menu builder in `src\main\index.ts` and no separate renderer app-menu copy. | Retain the shared Project actions menu and window controls. |
+
+The generated-component preview in `pack-preview.ts:renderPackPreview` is a
+helper-process gallery/status panel. The live website pane and captured-image
+review have different inputs and lifetimes; consolidate their repeated
+presentation while retaining those roles.
+
+Shared presentation receives display values, existing content nodes, and
+action callbacks. Controllers remain responsible for session identity,
+request generation, permission checks, stale-result rejection, saves, and
+cleanup. Reuse must preserve Home/Project/Pack draft separation, streaming
+scroll position, inactive historical cards, menu keyboard behavior, and
+browser owner/overlay boundaries.
+
+The [Chat specification](./chat-and-agent-ui.md) owns conversation and approval
+behavior. [Product Packs](./product-packs.md) owns Pack workflows.
+[ADR 0020](../architecture/decisions/0020-shared-browser-workspace-pane.md)
+owns the single live-browser pane. These follow-up extractions retain those
+contracts.
 
 #### M1 model draft and author review
 
@@ -2524,6 +2646,33 @@ proposals.
   | Model/runtime | `src\main\copilot.ts`, `chat-service.ts`, `src\shared\chat.ts`: retain live model capabilities, accept selected and disclosed video evidence frames/text only through verified image support, and original `.docx` attachments only through verified SDK/model support. Keep Azure Speech audio transfer as a separate consent-bound request. Separate enrichment from analysis and story consent, validate results, and reject stale/abandoned work. Keep stored-user sign-in, model choice, and no-tools isolation. |
   | Checks | Extend `test\project-store.test.ts`, `validation.test.ts`, `safe-media.test.ts`, `trusted-app-window.test.ts`, `copilot.test.ts`, `chat.test.ts`, catalog tests, and `src\main\electron-smoke.ts`; add narrow settings/native-attachment/ownership fixtures only where new behavior needs them. |
 
+- **Shared Settings implementation shape (PIPE-PROJECT-UI-8, Proposed).**
+  Extract two stateless DOM builders into the proposed
+  `src\renderer\settings-layout.ts`: `settingsSection` for a subgroup heading
+  and description, and `settingsRow` for copy and control slots. Reuse the
+  Settings use of `makeSection`, `.settings-connection-row`,
+  `.settings-connection-copy`, and `.settings-action-row`. Fluent UI owns
+  the controls; each caller owns values, handlers, busy/error state, and
+  persistence. Builders mount the supplied control nodes and preserve their
+  IDs and event handlers.
+
+  | Target | Change |
+  | --- | --- |
+  | `src\renderer\settings-layout.ts` (proposed) | Two shared builders with the pane's heading hierarchy and row slots. |
+  | `src\renderer\index.ts` | Navigation icons, single pane title, Settings row composition, diagnostics, labeled project path, and explicit secondary appearance for the bordered danger button. Retarget duplicate-title focus hooks to the pane heading. |
+  | `src\renderer\fluent.ts` | Reuse `fluentButton`, `fluentCheckbox`, `fluentSwitch`, `fluentField`, `fluentInput`, and icon helpers. Add shield to the existing icon registry. |
+  | `src\renderer\styles.css` | Consolidate Settings row spacing, wrapping, compact checkbox treatment, disclosure, callout, and danger-button border. Scope overrides to Settings and account for Fluent host wrappers and actual controls; text-field dimensions must not stretch checkbox inputs. |
+  | `src\renderer\permissions-settings.ts`, `src\renderer\video-tools-settings.ts`, `src\renderer\pack-preview.ts` | Consume shared rows; keep grant actions, tool selection, and preview mode state in their current owners. |
+  | `src\renderer\voice-settings.ts` | Use the same layout for its Voice controls while retaining its current controller and installation behavior. |
+
+  Existing typed IPC and persistence contracts remain authoritative:
+  [scoped permissions](./scoped-permissions.md),
+  [video tools](./setup-and-connections-wizard.md#local-ffmpeg-prerequisite-proposed),
+  [local dictation](./chat-and-agent-ui.md), and
+  [Pack preview](./product-packs.md). Settings construction arranges content;
+  existing explicit handlers perform actions and saves. This is routine
+  component extraction within the renderer.
+
 - **Stable targets.** Choreography refers to elements only through
   `data-demo-target` values that a pack declares. See
   [Product packs](./product-packs.md#fixture-schema-and-stable-targets).
@@ -2769,6 +2918,13 @@ does not verify them. Use synthetic projects, fake model responses, and an
 injected trash adapter; do not send author files or recycle real project
 directories.
 
+The author's
+[2026-11-13 scope decision](./milestone-roadmap.md#author-directed-scope-and-m2-entry-gate--2026-11-13)
+assigns the video parts of these criteria to later M2.4b/M4.1 work and final
+package verification to M4/M5 delivery. Their states and evidence remain
+unchanged. Non-video Resources and save/recovery/Undo checks remain in
+M1/M1b closeout.
+
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Paste, drop, and Add files share supported imports without hijacking editors (`PIPE-RESOURCE-1`–`3`, `7`). | Electron fixtures paste a screenshot, copy image/video/document files from real Windows File Explorer, drop multiple files and URL lists, and use the picker. Verify precedence/deduplication, transfer order, visible per-item results, unsupported/title-only input, keyboard access, drag-over/disabled/error states, and no import/navigation for off-target drops. Paste/drop text normally in every editor and Chat. Native Explorer interoperability needs a real Windows check, not only synthetic DOM events. | Partial; fixture/Electron evidence covers resource intake and exact text/image payloads. Real Windows Explorer clipboard/drop interoperability remains unverified. |
@@ -2792,7 +2948,16 @@ directories.
 | The evidence artifact is reproducible and usable for authoring (`PIPE-RESOURCE-12`). | Re-run extraction with the same source hash and settings; verify stable evidence IDs, source timestamps, tool/model/API provenance, cache behavior, and no duplicate cloud call. Re-run after a source or setting change and reject stale output. Inspect storyboard playback, transcript/OCR correction, evidence inclusion/exclusion, artifact deletion, and the separate story Send/Apply flow. Confirm analysis never edits `demo.yaml` or `DemoReference.notes`. | Planned |
 | Processing stays within measured resource, privacy, and cleanup limits (`PIPE-RESOURCE-12`). | Benchmark supported durations/resolutions and derive source-byte, decoded-pixel, adaptive-frame, audio, call-count, response-size, memory, latency, and cost limits. Verify author-configured tool provenance/hash, no shell invocation or implicit PATH execution during extraction, no logs with content, cleanup after success/failure/timeout/cancel/exit, stale-result rejection, and no Azure resource changes. | Planned; the backend handoff reports 77/77 focused tests and typecheck/build passing. The final Settings tool-provider slice reports 86/86 affected tests, typecheck/build, an isolated renderer/preload/IPC/store Electron smoke, and isolated installed-pair verification passing. Evidence: `test-results\video-tools-settings-smoke-1793911254222\handoff.json`, `result.json`, and screenshots; installed-pair check: `test-results\external-video-tools-real-verification\verification.json`. The reported distribution has no decoder executables. No actual network download, app restart, cloud/model call, or release-package rebuild occurred. The GPLv3 decoder pair's exact distribution compliance remains a release review item; the app does not bundle it. Selected `gpt-6.1-sol` accepts one image and 3 MiB per prompt, so the planned request design must bound per-frame calls. Held-out review, semantic near-duplicate grouping, child peak memory, and released package behavior remain open. |
 | Story Send and editor review stay separate from enrichment and page capture (`PIPE-RESOURCE-9`, `11`, `15`). | Assert description-only M1 drafting, its bounded Markdown stream, and exact no-resource `{message, story}` context. For selected URL page snapshots, verify normal Send supplies the selected evidence without a separate page approval. Cancel, Stop, change bound inputs, retry, and reopen. Confirm no unintended request/replay, editor-local structured diffs, PERM-9 Apply/Discard with version checks, and `draft` state. | Planned |
-| Settings has distinct global and per-project navigation (`PIPE-PROJECT-UI-3`). | Open Settings without a project and with same-name known projects. Select inactive project settings while the active project is dirty; assert no project-file read/open/save or model call. Test keyboard/focus, independent scrolling, narrow layout, toggle persistence, pending-save guards, unreadable settings, and OFF-write failure. | Planned |
+| Settings has distinct global and per-project navigation and consistent search, status, and recovery behavior (`PIPE-PROJECT-UI-3`). | Open Settings without a project and with same-name known projects. Select inactive project settings while the active project is dirty; assert no project-file read/open/save or model call. Search across categories and confirm the first match is selected and the empty state appears only when no category matches. Test keyboard focus, independent scrolling, 640px layout, toggle persistence, pending-save Retry and reversal, Close/Escape/project-switch guards, unreadable settings, and OFF-write failure. | Planned |
+| Every Settings destination has an aligned icon and one pane heading (`PIPE-PROJECT-UI-8`). | Renderer fixture: open every global section and a project, search across them, and activate navigation by keyboard. Assert labeled destinations, decorative icons, current selection, one pane heading, meaningful subgroup headings, and working heading focus after duplicate-title removal. | Planned |
+| Shared rows and labeled actions stay usable at narrow widths (`PIPE-PROJECT-UI-8`). | Renderer fixture at normal size, 640px width, and 200% zoom: exercise Voice introduction, ZIP/folder installation, Retry/Cancel, and Voice setup disclosure. Check visible button labels, keyboard disclosure, wrapping action groups, label/control association, independent pane scrolling, and long descriptions and paths without overlap. | Planned |
+| Pack preview and diagnostics use compact adjacent checkboxes (`PIPE-PROJECT-UI-8`). | Renderer fixture: click each label and press Space on its checkbox. Assert one change per activation, normal checkbox sizing, busy state, focus restoration, and diagnostics persistence. For Pack preview, cover isolated, isolation unavailable, non-isolated, and failed-change states; assert the warning follows its row and the session-only preference resets on restart. | Planned |
+| Permissions rows keep Revoke inline and report the correct count (`PIPE-PROJECT-UI-8`). | Extend `test\permissions-settings.test.ts` for zero, one, and multiple grants, long targets/workspace details, loading, and revoke failure. Assert the matching grant ID, singular/plural text, per-row actions, next/previous/Refresh focus, and error recovery. Use the renderer fixture for alignment and wrapping. | Planned |
+| Project path and deletion are clear without weakening recovery (`PIPE-PROJECT-UI-8`). | Extend `test\renderer-project-layout-settings.test.ts` and its renderer fixture for a long read-only path and the bordered danger button. Activate Delete, cancel its confirmation, and exercise dirty/busy and pending-OFF-save guards. Assert the viewed project remains the target and Remove from recent projects retains its separate action. | Planned |
+| Shared Chat presentation preserves all three conversation scopes (`PIPE-PROJECT-UI-9`). | Extend `test\renderer-chat-ui-contract.test.ts` and `test\welcome-chat-renderer.test.ts` with Home, Project, and Pack messages, streamed replies, failures, and proposal cards. Switch scopes with drafts and pending requests; assert unchanged owners and Send gates, stable scroll/focus, inactive historical actions, and no extra request from rendering. | Planned |
+| Shared menus and dropdowns retain their current actions and keyboard behavior (`PIPE-PROJECT-UI-9`). | Renderer fixtures cover Project/document context menus, cue insertion, browser overflow, Pack selectors, and composer model/effort menus. Open by pointer, ContextMenu/Shift+F10, and keyboard trigger; navigate, activate, Escape, and dismiss. Assert focus return, labels, checked/disabled choices, Pack focus keys, and unchanged guarded action targets. | Planned |
+| Captured-page reuse preserves browser ownership and review boundaries (`PIPE-PROJECT-UI-9`). | Extend browser renderer/dialog fixtures and `test\pack-creator-ui.test.ts` for the single live pane, Project snapshots, and Pack evidence. Assert exact image/source/time display, stale-owner rejection, retained redaction/rights actions, URL cleanup, and acknowledged native overlay hide/release. View changes preserve the current owner's page; owner changes use existing cleanup. | Planned |
+| Shared feedback and confirmation content retain local state (`PIPE-PROJECT-UI-9`). | Renderer fixtures cover modal and inline confirmations, warning blocks, empty/loading/error states, buttons, and icon buttons at narrow widths and 200% zoom. Assert visible names, live-region severity, focus return, busy-state guards, and working Save/Discard/Stay outcomes without changing persistence or permissions. | Planned |
 | The main Projects tree and its menu reuse guarded operations (`PIPE-PROJECT-UI-1`, `2`). | Check + create/open, normal row Open, exactly the five approved menu actions, inactive expansion, nested edition selection/create, keyboard expand/collapse, active markers, empty/error states, and no duplicate Editions list. Rename through normal edit/save; confirm only name/catalog display changes, no filesystem move or recency change. Remove retains YAML/assets/chat/settings and does not close or re-add the project. | Planned |
 | Sidebar hierarchy and controls match the requested corrections (`PIPE-PROJECT-UI-7`). | Inspect Projects/Editions text and chevrons at normal size and 200% zoom. With disposable projects, check sibling alignment and project → section → child indentation for a clipboard image and edition rows, including long names and narrow widths. With and without an open project, assert the collapse button is in the top header, Settings remains below, and keyboard collapse/expand, focus, selection, and dirty/busy guards still work. | Planned |
 | Default edition identity and legacy behavior are safe (`PIPE-PROJECT-UI-4`). | Create and reopen a project: expect Default selected, stable `defaultEditionId`, and a draft empty story. Rename it, choose another default, save/reopen with prior canvas state, and test non-default/default/last-edition deletion and cancellation. Legacy projects with zero/multiple editions remain unchanged; dangling IDs fail without rewrite. | Planned |

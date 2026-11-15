@@ -31,6 +31,29 @@ export const packChatResponseSchemaV1 = z.strictObject({
 });
 export type PackChatResponseV1 = z.infer<typeof packChatResponseSchemaV1>;
 
+export const packIconChatChangeSchemaV2 = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("select-icons"),
+    assetIds: z.array(packIdSchema).min(1).max(128)
+      .refine((assetIds) => new Set(assetIds).size === assetIds.length),
+  }),
+  z.strictObject({
+    kind: z.literal("replace-source"),
+    assetId: packIdSchema,
+    sourceLabel: z.string().trim().min(1).max(2048),
+  }),
+]);
+export type PackIconChatChangeV2 = z.infer<typeof packIconChatChangeSchemaV2>;
+
+export const packIconChatResponseSchemaV2 = z.strictObject({
+  message: z.string().min(1).max(16_384).refine((value) => value.trim().length > 0),
+  changeSet: z.strictObject({
+    summary: packTextSchema,
+    change: packIconChatChangeSchemaV2,
+  }).nullable(),
+});
+export type PackIconChatResponseV2 = z.infer<typeof packIconChatResponseSchemaV2>;
+
 export const packChatMessageSchemaV1 = z.strictObject({
   messageId: packIdSchema,
   requestId: packIdSchema,
@@ -52,13 +75,29 @@ export const packChatChangeSetSchemaV1 = z.strictObject({
 });
 export type PackChatChangeSetV1 = z.infer<typeof packChatChangeSetSchemaV1>;
 
+export const packIconChatChangeSetSchemaV2 = z.strictObject({
+  changeSetId: packIdSchema,
+  requestId: packIdSchema,
+  binding: packWorkspaceBindingSchemaV1,
+  summary: packTextSchema,
+  change: packIconChatChangeSchemaV2,
+  changeHash: packHashSchema,
+  status: z.enum(["proposed", "accepted", "rejected", "stale"]),
+});
+export type PackIconChatChangeSetV2 = z.infer<typeof packIconChatChangeSetSchemaV2>;
+
+export const packChatChangeSetSchema = z.union([
+  packChatChangeSetSchemaV1,
+  packIconChatChangeSetSchemaV2,
+]);
+
 export const packChatStateSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   workspaceId: packIdSchema,
   revision: z.number().int().nonnegative(),
   draft: z.string().max(16_384),
   messages: z.array(packChatMessageSchemaV1).max(200),
-  changeSets: z.array(packChatChangeSetSchemaV1).max(50),
+  changeSets: z.array(packChatChangeSetSchema).max(50),
 });
 export type PackChatStateV1 = z.infer<typeof packChatStateSchemaV1>;
 

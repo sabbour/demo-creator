@@ -897,6 +897,17 @@ test("Pack reference uses its own owner, browser controls, and isolated profile"
   await assert.rejects(() => stat(h.profile), { code: "ENOENT" });
 });
 
+test("Pack preview resources cannot use the reference Browser Canvas path", async (t) => {
+  const h = await makePackBrowserHarness(t, async () => "pack-preview://scope/index.html");
+  await assert.rejects(
+    () => h.controller.openPackReference(h.window, h.action),
+    /Open an HTTP or HTTPS reference/,
+  );
+  assert.equal(h.profile, "");
+  assert.equal(h.host.ready, false);
+  assert.equal(h.host.nativeCalls.length, 0);
+});
+
 test("reference-free browser opens only for the current Pack owner", async (t) => {
   const h = await makePackBrowserHarness(t);
   await assert.rejects(() => h.controller.openOwned(h.window, {

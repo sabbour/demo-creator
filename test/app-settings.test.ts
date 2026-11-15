@@ -8,6 +8,7 @@ import * as ts from "typescript";
 import { AppSettingsStore, appSettingsReadErrorMessage } from "../src/main/app-settings-store.js";
 import { registerAppSettingsIpc } from "../src/main/app-settings-ipc.js";
 import { appSettingsChannels } from "../src/shared/app-settings.js";
+import { defaultVoicePreferences, foundryDictationModel } from "../src/shared/voice.js";
 
 async function fixture() {
   const directory = path.resolve("test", ".test-data", `app-settings-${randomUUID()}`);
@@ -191,4 +192,44 @@ test("request diagnostics default off for new and older settings and persist ind
       assert.equal(await new AppSettingsStore(directory).getRequestDiagnostics(), false);
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
+});
+
+test("voice settings persist the microphone, shortcut, push-to-talk, and selected model", async () => {
+  const directory = await fixture();
+  try {
+    const store = new AppSettingsStore(directory);
+    const preferences = {
+      ...defaultVoicePreferences,
+      deviceId: "opaque-microphone-id",
+      shortcut: { key: "m", ctrl: true, alt: false, shift: true, meta: false },
+      pushToTalk: true,
+      selectedModel: foundryDictationModel
+    };
+    await store.setVoicePreferences(preferences);
+    const file = path.join(directory, "app-settings.json");
+    const saved = JSON.parse(await readFile(file, "utf8"));
+    assert.deepEqual(saved.voice, preferences);
+    assert.deepEqual(await new AppSettingsStore(directory).getVoicePreferences(), preferences);
+    assert.throws(() => store.setVoicePreferences({
+      ...preferences,
+      deviceId: `invalid\u0000device`
+    }));
+    assert.throws(() => store.setVoicePreferences({
+      ...preferences,
+      shortcut: { key: "m", ctrl: false, alt: false, shift: false, meta: false }
+    }));
+    assert.throws(() => store.setVoicePreferences({
+      ...preferences,
+      shortcut: { key: "z", ctrl: true, alt: false, shift: false, meta: false }
+    }));
+    assert.throws(() => store.setVoicePreferences({
+      ...preferences,
+      shortcut: { key: "Enter", ctrl: true, alt: false, shift: false, meta: false }
+    }));
+    assert.throws(() => store.setVoicePreferences({
+      ...preferences,
+      shortcut: { key: "Enter", ctrl: true, alt: false, shift: true, meta: false }
+    }));
+    assert.deepEqual(await new AppSettingsStore(directory).getVoicePreferences(), preferences);
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

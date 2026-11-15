@@ -159,6 +159,12 @@ export const packBrowserCaptureRequestSchemaV1 = z.strictObject({
 });
 export type PackBrowserCaptureRequestV1 = z.infer<typeof packBrowserCaptureRequestSchemaV1>;
 
+export const packBrowserCaptureDiscardSchemaV1 = z.strictObject({
+  binding: packWorkspaceBindingSchemaV1,
+  captureId: packIdSchema,
+});
+export type PackBrowserCaptureDiscardV1 = z.infer<typeof packBrowserCaptureDiscardSchemaV1>;
+
 export const packBrowserEvidenceRightsReviewSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   binding: packWorkspaceBindingSchemaV1,

@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 
@@ -38,6 +39,7 @@ async function verify() {
   const { app, BrowserWindow, ipcMain } = require("electron");
   const run = process.env.RENDERER_SHELL_RUN;
   const scenario = process.env.RENDERER_SHELL_SCENARIO ?? "shell";
+  const dist = process.env.RENDERER_SHELL_DIST || path.join(root, "dist");
   assert.ok(run.startsWith(path.join(root, "test", "artifacts") + path.sep));
   app.setPath("userData", path.join(run, "profile"));
   const safeProcessTypes = new Set(["Browser", "GPU", "Utility", "Zygote", "Sandbox helper", "GPU helper",
@@ -62,8 +64,11 @@ async function verify() {
       story: { cues: [{ id: "opening", narration: "Introduce the workspace.", actions: [] }] }
     }]
   };
+  const fixtureVersion = number => scenario === "references"
+    ? createHash("sha256").update(`fixture-v${number}`).digest("hex")
+    : `fixture-v${number}`;
   let state = {
-    schemaVersion: 1, projectId: project.id, projectVersion: "fixture-v1",
+    schemaVersion: 2, projectId: project.id, projectVersion: fixtureVersion(1), sessions: [],
     messages: [
       { id: "u", role: "user", text: "Make the opening clear and brief.", createdAt: new Date().toISOString(), outcome: "sent" },
       { id: "a", role: "assistant", text: "Start with the workspace, then show the first authoring step. Review the proposed story before you apply it.", createdAt: new Date().toISOString(), outcome: "historical" }
@@ -96,7 +101,7 @@ async function verify() {
   const calls = [];
   const savedProjects = [];
   let autosaveFailure = false;
-  let autosaveVersion = "fixture-v1";
+  let autosaveVersion = fixtureVersion(1);
   let storedProject = structuredClone(project);
   let pendingProject = null;
   let saveTimer;
@@ -115,7 +120,7 @@ async function verify() {
         savedProjects.push(structuredClone(storedProject));
         history = history.slice(0, historyIndex + 1);
         history.push(structuredClone(storedProject)); historyIndex++;
-        autosaveVersion = `fixture-v${savedProjects.length + 1}`;
+        autosaveVersion = fixtureVersion(savedProjects.length + 1);
         autosave = { ...autosave, status: "saved", error: null, pending: false, savedAt: Date.now(),
           version: autosaveVersion, canUndo: historyIndex > 0, canRedo: false };
       }
@@ -129,6 +134,27 @@ async function verify() {
     return handler(...args);
   });
   handle("window:get-state", () => ({ maximized: false }));
+  handle("welcome-chat:load", () => ({
+    state: { schemaVersion: 1, messages: [], draft: "", projectName: "", projectDescription: "" },
+    notice: "", contextId: "fixture-home"
+  }));
+  handle("welcome-chat:save", (_contextId, value) => value);
+  handle("welcome-chat:leave", () => {});
+  handle("app-settings:get-chat-model", () => ({
+    preference: null, storageError: null, migrationWarning: null
+  }));
+  handle("app-settings:get-request-diagnostics", () => false);
+  handle("sandbox:status", () => "idle");
+  handle("browser-agent:state", () => ({ browserId: null, sharing: false, error: null }));
+  handle("reference-browser:pending-cleanup", () => []);
+  handle("reference-browser:can-show-overlay", () => true);
+  handle("pack-preview-settings:status", () => ({
+    schemaVersion: 1, mode: "isolated", revision: 0,
+    capability: { state: "supported", reason: "Fixture" }, effectiveMode: "sandboxed"
+  }));
+  handle("copilot:usage", () => ({
+    state: "unavailable", message: "Usage unavailable.", buckets: [], generation: 0, accountEpoch: 0, source: "none"
+  }));
   let recent = scenario === "launch" ? [
     { name: "Product launch", projectFilePath: path.join(run, "first", "demo.yaml") },
     { name: "Missing project", projectFilePath: path.join(run, "missing", "demo.yaml") },
@@ -161,17 +187,23 @@ async function verify() {
     };
   });
   handle("project:open", () => ({
-    snapshot: { project, version: "fixture-v1" },
+    snapshot: { project, version: fixtureVersion(1) },
     projectFilePath: path.join(run, "fixture", "demo.yaml"), warnings: []
   }));
   handle("project:save", (next, expectedVersion) => {
-    assert.ok(expectedVersion.startsWith("fixture-v"));
+    if (scenario === "references") assert.equal(expectedVersion, autosaveVersion);
+    else assert.ok(expectedVersion.startsWith("fixture-v"));
     savedProjects.push(structuredClone(next));
-    return { version: `fixture-v${savedProjects.length + 1}`, warnings: [] };
+    if (scenario === "references") {
+      storedProject = structuredClone(next);
+      autosaveVersion = fixtureVersion(savedProjects.length + 1);
+      autosave = { ...autosave, version: autosaveVersion };
+    }
+    return { version: fixtureVersion(savedProjects.length + 1), warnings: [] };
   });
   handle("chat-state:load", async () => {
     if (scenario === "references") await new Promise(resolve => setTimeout(resolve, 300));
-    return { state, notice: "" };
+    return { state, notice: "", needsRetry: false, status: "restored" };
   });
   handle("chat-state:save", (next) => (state = { ...next, projectVersion: autosaveVersion }));
   handle("project:autosave-state", () => autosave);
@@ -244,7 +276,7 @@ async function verify() {
   let metadataPreviewWrongIdentity = false;
   let metadataPreviewWrongVersion = false;
   const imageId = "11111111-1111-4111-8111-111111111111";
-  const binding = {
+  let binding = {
     schemaVersion: 1, revisionId: "22222222-2222-4222-8222-222222222222",
     sourceSha256: "a".repeat(64), sourceByteLength: 1024, sourceProjectVersion: "b".repeat(64),
     recordUri: `references/${imageId}.annotations.json`, recordSha256: "c".repeat(64), recordByteLength: 256,
@@ -270,7 +302,11 @@ async function verify() {
     return { batchId: "resources", references: selected.filter(item => !storedProject.references.some(saved => saved.id === item.id)),
       failures: [], notice: "Fixture metadata only. No network request was made." };
   });
-  handle("resource:enrich", () => ({ details: null, fields: [], notice: "Automatic enrichment is off. No model request was made." }));
+  const enrichmentRetries = [];
+  handle("resource:enrich", (_batchId, _modelId, _version, retry) => {
+    enrichmentRetries.push(retry);
+    return { details: null, fields: [], notice: "Automatic enrichment is off. No model request was made." };
+  });
   handle("resource:preview", async (id, expectedVersion) => {
     assert.equal(expectedVersion, autosaveVersion);
     const reference = storedProject.references.find(item => item.id === id);
@@ -292,7 +328,9 @@ async function verify() {
     return { referenceId: id, projectVersion: expectedVersion, sourceSha256: currentSourceHash, sourceByteLength: 1024,
       stale: currentSourceHash !== storedProject.references.find(item => item.id === id).sha256,
       width: 800, height: 450, sourceDataUrl: sourceImage, marks: stagedMarks,
-      preview: { referenceId: id, projectVersion: expectedVersion, mode: "image", dataUrl: sourceImage } };
+      preview: { referenceId: id, projectVersion: expectedVersion, mode: "image", mimeType: "image/png",
+        dataUrl: storedProject.references.find(item => item.id === id).annotations ? stagedImage : sourceImage,
+        sourceSha256: currentSourceHash } };
   });
   handle("resource:annotations-stage", async (id, expectedVersion, sourceSha256, marks) => {
     assert.equal(id, imageId); assert.equal(expectedVersion, autosaveVersion); assert.equal(sourceSha256, currentSourceHash);
@@ -310,8 +348,12 @@ async function verify() {
       }
       return canvas.toDataURL("image/png");
     })()`);
-    return { referenceId: id, projectVersion: expectedVersion, binding: { ...binding, sourceSha256: currentSourceHash },
-      preview: { referenceId: id, projectVersion: expectedVersion, mode: "image", dataUrl: stagedImage } };
+    const bytes = Buffer.from(stagedImage.split(",")[1], "base64");
+    binding = { ...binding, sourceSha256: currentSourceHash, sourceProjectVersion: expectedVersion,
+      renderedSha256: createHash("sha256").update(bytes).digest("hex"), renderedByteLength: bytes.length };
+    return { referenceId: id, projectVersion: expectedVersion, binding,
+      preview: { referenceId: id, projectVersion: expectedVersion, mode: "image", mimeType: "image/png",
+        sourceSha256: currentSourceHash, dataUrl: stagedImage } };
   });
   handle("resource:annotations-review", (id, expectedVersion, revision, digest) => {
     assert.equal(id, imageId); assert.equal(expectedVersion, autosaveVersion);
@@ -353,7 +395,7 @@ async function verify() {
   const window = new BrowserWindow({
     width: 1280, height: 900, useContentSize: true, show: true, frame: false,
     webPreferences: {
-      preload: path.join(root, "dist", "preload", "index.cjs"),
+      preload: path.join(dist, "preload", "index.cjs"),
       contextIsolation: true, nodeIntegration: false, sandbox: true
     }
   });
@@ -452,7 +494,7 @@ async function verify() {
   };
   const clickText = async (text) => {
     await evaluate(`
-      const element = [...document.querySelectorAll("button")].find(button => button.textContent.trim() === ${JSON.stringify(text)} &&
+      const element = [...document.querySelectorAll('button, [role="menuitem"]')].find(button => button.textContent.trim() === ${JSON.stringify(text)} &&
         button.getClientRects().length && getComputedStyle(button).visibility === "visible" && !button.closest("[inert]"));
       if (!element) throw new Error("Missing button: " + ${JSON.stringify(text)});
       element.scrollIntoView({ block: "nearest" }); element.focus(); element.click();
@@ -476,7 +518,7 @@ async function verify() {
     window.setContentSize(1442, 921);
     await click("#open-project-button");
     await wait('document.querySelector(".edition-document")');
-    assert.equal(await evaluate('return document.querySelector("#chat-microphone").disabled;'), true);
+    assert.equal(await evaluate('return document.querySelector("#chat-microphone").disabled;'), false);
     assert.equal(await evaluate('return [...document.querySelectorAll(".component-ref-status")].some(element => element.getClientRects().length);'), false);
     await checkNoOverflow();
     assert.deepEqual(await evaluate(`
@@ -624,7 +666,7 @@ async function verify() {
       passed: true, scenario, fixture: "Real renderer and preload; stubbed IPC. No real model sends or native app state.",
       checks: ["welcome and create-project keyboard focus", "empty and long-content editions", "empty Changes",
         "hidden optional state", "context-only reference library", "narrow overflow", "settings error/no-results",
-        "disabled microphone", "no implicit generation or chat Send", "full-width forms",
+        "dictation control", "no implicit generation or chat Send", "full-width forms",
         "non-overlapping document action controls", "inline narration keyboard edit and versioned save",
         "long reference path remains accessible"], calls, savedProjects: savedProjects.length
     }, null, 2));
@@ -632,8 +674,160 @@ async function verify() {
     app.exit(0);
   };
   try {
-    await window.loadFile(path.join(root, "dist", "renderer", "index.html"));
+    await window.loadFile(path.join(dist, "renderer", "index.html"));
     await wait('document.querySelector("#show-projects.fui-Button")');
+    if (scenario === "voice") {
+      const jobId = "11111111-1111-4111-8111-111111111111";
+      let generation = 0;
+      let cleanupFails = false;
+      let finishInstall;
+      handle("voice:setup-status", () => ({
+        schemaVersion: 1, available: true, runtime: "Foundry Local", model: "Nemotron",
+        description: "Local dictation", destination: run, licenseNotes: []
+      }));
+      handle("voice:start", () => ({ schemaVersion: 1, kind: "started", jobId, generation: ++generation }));
+      handle("voice:cancel", request => ({
+        schemaVersion: 1, jobId: request.jobId, generation: request.generation,
+        ...(cleanupFails ? { kind: "error", code: "cleanup-failed" } : { kind: "cancelled" })
+      }));
+      handle("voice:finish-input", request => ({
+        schemaVersion: 1, kind: "transcript", jobId: request.jobId,
+        generation: request.generation, text: "dictated text"
+      }));
+      handle("voice:install-model", () => new Promise(resolve => { finishInstall = resolve; }));
+      handle("voice:cancel-model-install", () => { finishInstall?.({ kind: "cancelled" }); });
+      await click("#open-project-button");
+      await wait('document.querySelector(".edition-document")');
+      await evaluate(`
+        window.voicePermissionDenied = true;
+        const track = { stop() {}, addEventListener() {}, removeEventListener() {} };
+        Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: {
+          async getUserMedia() {
+            if (window.voicePermissionDenied) throw new DOMException("Denied", "NotAllowedError");
+            return { getAudioTracks: () => [track], getTracks: () => [track] };
+          }
+        } });
+        window.AudioContext = class {
+          sampleRate = 16000; state = "running"; destination = {};
+          createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+          createScriptProcessor() { return { connect() {}, disconnect() {} }; }
+          async close() { this.state = "closed"; }
+        };
+      `);
+      const button = async (id, label, visible) => {
+        const value = await evaluate(`
+          const button = document.querySelector(${JSON.stringify(`#${id}`)});
+          return { label: button.getAttribute("aria-label"), text: button.textContent.trim(),
+            icon: button.querySelector("svg")?.outerHTML, visible: Boolean(button.getClientRects().length),
+            disabled: button.disabled };
+        `);
+        assert.equal(value.label, label, id);
+        assert.equal(value.text, "", id);
+        assert.ok(value.icon, `${id} must render a Fluent icon`);
+        if (visible !== undefined) assert.equal(value.visible, visible, id);
+        return value;
+      };
+      const tooltip = async (id, label) => {
+        await evaluate(`document.querySelector(${JSON.stringify(`#${id}`)}).focus();`);
+        await wait(`[...document.querySelectorAll('[role="tooltip"]')].some(item => item.textContent.trim() === ${JSON.stringify(label)})`);
+      };
+      const dictate = async () => {
+        await evaluate('document.querySelector("#chat-microphone").focus();');
+        window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Space" });
+        window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Space" });
+      };
+      const update = (phase, extra = {}) => window.webContents.send("voice:changed", {
+        schemaVersion: 1, jobId, generation, phase, ...extra
+      });
+      const idleMicrophone = await button("chat-microphone", "Dictate", true);
+      await tooltip("chat-microphone", "Dictate");
+      await dictate();
+      await wait('document.querySelector("#chat-voice-status").textContent.includes("permission was denied")');
+      assert.equal(calls.filter(channel => channel === "voice:start").length, 0);
+      assert.equal(await evaluate('return document.querySelector("#chat-voice-introduction").hidden;'), false);
+      await button("chat-voice-model-link", "Model and license", true);
+      await button("chat-voice-settings-link", "Voice settings", true);
+      await button("chat-voice-introduction-close", "Close introduction", true);
+      await evaluate('window.voicePermissionDenied = false;');
+      await dictate();
+      await wait('document.querySelector("#chat-microphone").dataset.voicePhase === "loading"');
+      assert.equal((await button("chat-microphone", "Loading the speech model. Select the microphone to cancel.", true)).icon, idleMicrophone.icon);
+      update("downloading", { progress: 35 });
+      await wait('document.querySelector("#chat-microphone").dataset.voicePhase === "downloading"');
+      const downloading = await button("chat-microphone", "Downloading the speech model: 35%. Select the microphone to cancel.", true);
+      assert.notEqual(downloading.icon, idleMicrophone.icon);
+      const cancel = await button("chat-voice-cancel", "Cancel voice input", true);
+      await tooltip("chat-voice-cancel", "Cancel voice input");
+      cleanupFails = true;
+      await click("#chat-voice-cancel");
+      await wait('document.querySelector("#chat-voice-cancel").getAttribute("aria-label") === "Retry cleanup"');
+      const retry = await button("chat-voice-cancel", "Retry cleanup", true);
+      assert.notEqual(retry.icon, cancel.icon);
+      assert.equal((await button("chat-microphone", "Dictate", true)).disabled, true);
+      await tooltip("chat-voice-cancel", "Retry cleanup");
+      cleanupFails = false;
+      await click("#chat-voice-cancel");
+      await wait('!document.querySelector("#chat-microphone").disabled');
+      await button("chat-voice-cancel", "Cancel voice input", false);
+      await evaluate(`
+        const input = document.querySelector("#chat-message");
+        input.value = "Draft"; input.setSelectionRange(5, 5);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      `);
+      await dictate();
+      await wait('document.querySelector("#chat-microphone").dataset.voicePhase === "loading"');
+      update("ready");
+      await wait('document.querySelector("#chat-microphone").getAttribute("aria-label") === "Stop dictation"');
+      const stop = await button("chat-microphone", "Stop dictation", true);
+      assert.notEqual(stop.icon, idleMicrophone.icon);
+      await tooltip("chat-microphone", "Stop dictation");
+      await evaluate(`
+        const input = document.querySelector("#chat-message");
+        input.value += " changed"; input.setSelectionRange(input.value.length, input.value.length);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      `);
+      await dictate();
+      await wait('!document.querySelector("#chat-voice-review").hidden');
+      await button("chat-voice-insert", "Insert transcript", true);
+      await button("chat-voice-discard", "Discard transcript", true);
+      await tooltip("chat-voice-insert", "Insert transcript");
+      await click("#chat-voice-insert");
+      assert.ok(await evaluate('return document.querySelector("#chat-message").value.includes("dictated text");'));
+      assert.equal(calls.filter(channel => channel === "chat:send-message").length, 0);
+      await dictate();
+      await wait('document.querySelector("#chat-microphone").dataset.voicePhase === "loading"');
+      update("error", { code: "network" });
+      await wait('document.querySelector("#chat-voice-install").getClientRects().length > 0');
+      await button("chat-voice-install", "Install from local package", true);
+      await click("#chat-voice-install");
+      await button("chat-voice-install-cancel", "Cancel installation", true);
+      await tooltip("chat-voice-install-cancel", "Cancel installation");
+      await click("#chat-voice-install-cancel");
+      await wait('!document.querySelector("#chat-voice-install").hidden');
+      for (const [id, label] of [
+        ["settings-local-voice-retry", "Retry status check"],
+        ["settings-local-voice-introduction", "Show dictation introduction"],
+        ["settings-local-voice-install-zip", "Install model ZIP"],
+        ["settings-local-voice-install-folder", "Install model folder"],
+        ["settings-local-voice-install-cancel", "Cancel installation"]
+      ]) await button(id, label);
+      const startsBeforeSettings = calls.filter(channel => channel === "voice:start").length;
+      const installsBeforeSettings = calls.filter(channel => channel === "voice:install-model").length;
+      await click("#settings-button");
+      await click("#settings-category-voice");
+      await wait('document.querySelector("#settings-title").textContent === "Voice input"');
+      await button("settings-local-voice-introduction", "Show dictation introduction", true);
+      await button("settings-local-voice-install-zip", "Install model ZIP", true);
+      await button("settings-local-voice-install-folder", "Install model folder", true);
+      await tooltip("settings-local-voice-install-zip", "Install model ZIP");
+      await tooltip("settings-local-voice-install-folder", "Install model folder");
+      assert.equal(calls.filter(channel => channel === "voice:start").length, startsBeforeSettings);
+      assert.equal(calls.filter(channel => channel === "voice:install-model").length, installsBeforeSettings);
+      assert.deepEqual(errors, []);
+      console.log("PASS voice controls, tooltips, and dictation states.");
+      app.exit(0);
+      return;
+    }
     if (scenario === "launch") {
       await wait('document.querySelectorAll(".recent-project-tree").length === 3');
       assert.equal(await evaluate('return document.querySelectorAll("#content .recent-projects, #content .recent-project-list").length;'), 0);
@@ -745,13 +939,26 @@ async function verify() {
       await wait('document.querySelector("#nav-references") && !document.querySelector("#sidebar").inert');
       await click("#nav-references");
       await wait('document.querySelector("#resource-intake-input") && !document.querySelector("#resource-intake-input").disabled');
+      assert.equal(await evaluate('return document.querySelector("label[for=resource-intake-input]").textContent;'), "Add reference");
+      assert.match(await evaluate('return document.querySelector("#resource-intake-hint").textContent;'), /Paste.*drop.*browse.*URLs/i);
       assert.equal(await evaluate('return [...document.querySelectorAll("#content button")].some(button => ["Add screenshot", "Add walkthrough video", "Add link", "Paste"].includes(button.textContent.trim()));'), false);
       await capture("references-empty-input");
-      await evaluate(`const field = document.querySelector("#resource-intake-input");
-        field.value = "https://www.youtube.com/watch?v=fixture"; field.dispatchEvent(new Event("input", { bubbles: true }));`);
-      await clickText("Add");
+      await click("#resource-intake-input");
+      window.webContents.insertText("https://www.youtube.com/watch?v=fixture");
+      window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Enter" });
+      window.webContents.sendInputEvent({ type: "char", keyCode: "\r" });
+      window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Enter" });
+      assert.equal(await evaluate('return document.querySelector("#resource-intake-input").value;'), "https://www.youtube.com/watch?v=fixture\n");
+      assert.equal(calls.filter(call => call === "resource:acquire").length, 0);
+      window.webContents.sendInputEvent({ type: "keyDown", keyCode: "Enter", modifiers: ["control"] });
+      window.webContents.sendInputEvent({ type: "keyUp", keyCode: "Enter", modifiers: ["control"] });
       await wait('document.querySelectorAll(".reference-row").length === 1 && !document.querySelector("#resource-intake-input").disabled');
       assert.equal(await evaluate('return document.querySelector("#resource-intake-input").value;'), "");
+      assert.equal(await evaluate('return document.querySelector(".resource-sending-policy").open;'), false);
+      assert.equal(await evaluate('return [...document.querySelectorAll("#content button")].some(button => button.textContent.trim() === "Generate reference details" && !button.closest("details"));'), true);
+      await clickText("Generate reference details");
+      await wait('!document.querySelector("#resource-intake-input").disabled');
+      assert.equal(enrichmentRetries.at(-1), true);
       await evaluate(`const transfer = new DataTransfer(); transfer.setData("text/uri-list", "https://www.figma.com/design/fixture");
         document.querySelector("#resource-transfer-target").dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: transfer }));`);
       await wait('document.querySelectorAll(".reference-row").length === 2 && !document.querySelector("#resource-intake-input").disabled');
@@ -761,6 +968,12 @@ async function verify() {
       await clickText("Browse");
       await wait('document.querySelectorAll(".reference-row").length === 4 && !document.querySelector("#resource-intake-input").disabled');
       await wait('document.querySelectorAll(".reference-thumbnail img").length === 2');
+      for (const id of ["youtube-ref", "figma-ref", imageId, "video-ref"]) {
+        assert.deepEqual(await evaluate(`const row = document.querySelector('.reference-row[data-reference-id="${id}"]');
+          return { selection: !![...row.querySelectorAll("button")].find(button => button.textContent.trim() === "Add to Chat"),
+            menu: !!row.querySelector('button[aria-label="Reference actions"]') };`),
+        { selection: true, menu: true });
+      }
       assert.match(await evaluate('return document.querySelector(".reference-list").textContent;'), /YouTube/);
       assert.match(await evaluate('return document.querySelector(".reference-list").textContent;'), /Figma/);
       assert.equal(await evaluate('return document.querySelectorAll(".resource-link-notice.fui-Text").length;'), 1);
@@ -800,8 +1013,8 @@ async function verify() {
       assert.match(await evaluate('return document.querySelector(".resource-preview-thumbnail-status").textContent;'), /No thumbnail was saved/);
       assert.equal(await evaluate('return Boolean(document.querySelector(".resource-preview-thumbnail"));'), false);
       await click("#close-preview");
-      await evaluate(`const row = document.querySelector('.reference-row[data-reference-id="figma-ref"]');
-        [...row.querySelectorAll("button")].find(button => button.textContent.trim() === "Edit").click();`);
+      await click('.reference-row[data-reference-id="figma-ref"] button[aria-label="Reference actions"]');
+      await clickText("Edit reference details");
       await wait('document.querySelector(".form-dialog form input[type=url]")');
       await evaluate(`const field = document.querySelector(".form-dialog form input[type=url]");
         field.value = "https://www.figma.com/design/updated"; field.dispatchEvent(new Event("input", { bubbles: true }));`);
@@ -825,8 +1038,8 @@ async function verify() {
       assert.equal(await evaluate('return Boolean(document.querySelector(".resource-preview-thumbnail"));'), false);
       assert.match(await evaluate('return document.querySelector(".resource-preview-fields").textContent;'), /updated.*fixture/s);
       await click("#close-preview");
-      await evaluate(`const row = document.querySelector('.reference-row[data-reference-id="figma-ref"]');
-        [...row.querySelectorAll("button")].find(button => button.textContent.trim() === "Edit").click();`);
+      await click('.reference-row[data-reference-id="figma-ref"] button[aria-label="Reference actions"]');
+      await clickText("Edit reference details");
       await wait('document.querySelector(".form-dialog form input[type=url]")');
       await evaluate(`const title = Array.from(document.querySelectorAll(".form-dialog form input")).find(input => input.type === "text");
         title.value = "Unsaved Figma title"; title.dispatchEvent(new Event("input", { bubbles: true }));`);
@@ -845,8 +1058,8 @@ async function verify() {
       await clickText("Preview metadata");
       await wait('document.querySelector("#preview-dialog").open && document.querySelector(".resource-preview-thumbnail-status").textContent.includes("Loading saved thumbnail")');
       await click("#close-preview");
-      await evaluate(`const row = document.querySelector('.reference-row[data-reference-id="youtube-ref"]');
-        [...row.querySelectorAll("button")].find(button => button.textContent.trim() === "Remove").click();`);
+      await click('.reference-row[data-reference-id="youtube-ref"] button[aria-label="Reference actions"]');
+      await clickText("Remove reference");
       await wait('!document.querySelector(\'.reference-row[data-reference-id="youtube-ref"]\')');
       for (let attempt = 0; attempt < 30 && storedProject.references.some(item => item.id === "youtube-ref"); attempt++) {
         await new Promise(resolve => setTimeout(resolve, 50));
@@ -860,9 +1073,11 @@ async function verify() {
       await capture("references-image-video-youtube-figma");
       await evaluate('const field = document.querySelector("#chat-message"); field.value = "Use the reviewed image"; field.dispatchEvent(new Event("input", { bubbles: true }));');
       await wait('!document.querySelector("#chat-send").disabled');
-      await clickText("Mark up");
+      await click(`.reference-row[data-reference-id="${imageId}"] .reference-thumbnail-button`);
       await wait('document.querySelector(".markup-image")');
       assert.equal(await evaluate('return document.querySelector("#chat-send").disabled;'), true);
+      await click(".markup-details > summary");
+      await click(".markup-secondary-tools > summary");
       const chooseTool = async name => {
         await evaluate(`const button = [...document.querySelectorAll(".markup-toolbar button")].find(item => item.textContent.trim() === ${JSON.stringify(name)});
           button.focus(); button.click();`);
@@ -889,45 +1104,44 @@ async function verify() {
       await capture("image-markup-keyboard-narrow");
       assert.equal(await evaluate('return document.documentElement.scrollWidth > innerWidth;'), false);
       window.setContentSize(2000, 1124);
-      await clickText("Review outgoing image");
-      await wait('document.querySelector(".markup-review img")');
+      await wait('document.querySelector(".markup-image image").getAttribute("href").startsWith("data:image/png") && !document.querySelector(".image-markup-dialog .fui-MessageBar") && [...document.querySelectorAll(".image-markup-dialog button")].some(button => button.textContent.trim() === "Save" && !button.disabled)');
       assert.equal(reviewed, false);
       assert.equal(storedProject.references.find(item => item.id === imageId).annotations, undefined);
-      assert.equal(await evaluate('return document.querySelector(".markup-review img").src;'), stagedImage);
+      assert.equal(await evaluate('return document.querySelector(".markup-image > image").getAttribute("href");'), stagedImage);
       assert.notEqual(stagedImage, sourceImage);
       await capture("image-markup-exact-outgoing-review");
-      await clickText("Keep editing");
       await chooseTool("Rectangle");
-      assert.equal(await evaluate('return [...document.querySelectorAll(".image-markup-dialog button")].some(button => button.textContent === "Use marked-up image");'), false);
-      await clickText("Review outgoing image");
-      await wait('document.querySelector(".markup-review img")');
-      await clickText("Use marked-up image");
+      await wait('!document.querySelector(".image-markup-dialog .fui-MessageBar") && [...document.querySelectorAll(".image-markup-dialog button")].some(button => button.textContent.trim() === "Save" && !button.disabled)');
+      assert.equal(await evaluate('return document.querySelector(".markup-image > image").getAttribute("href");'), stagedImage);
+      await clickText("Save");
       await wait('!document.querySelector(".image-markup-dialog") && document.querySelector(".reference-list").textContent.includes("Marked up")');
       assert.equal(reviewed, true);
       assert.equal(storedProject.references.find(item => item.id === imageId).annotations.reviewedRenderedSha256, binding.renderedSha256);
       assert.equal(storedProject.references.find(item => item.id === imageId).sha256, "a".repeat(64));
       assert.deepEqual(storedProject.editions[0].story, project.editions[0].story);
       await capture("references-marked-up");
-      await clickText("Mark up");
+      await click(`.reference-row[data-reference-id="${imageId}"] .reference-thumbnail-button`);
       await wait('document.querySelectorAll(".markup-image [data-mark-index]").length === 4');
-      await clickText("Cancel");
+      await clickText("Discard");
       await wait('!document.querySelector(".image-markup-dialog")');
       assert.equal(await evaluate('return document.querySelector("#chat-message").value;'), "Use the reviewed image");
       assert.equal(await evaluate('return document.querySelector("#chat-send").disabled;'), false);
       assert.equal(calls.filter(channel => channel === "resource:annotations-review").length, 1);
       currentSourceHash = "e".repeat(64);
-      await clickText("Mark up");
+      await click(`.reference-row[data-reference-id="${imageId}"] .reference-thumbnail-button`);
       await wait('document.querySelectorAll(".markup-image [data-mark-index]").length === 4');
-      for (let index = 0; index < 4; index++) await clickText("Remove mark");
       markupStageFailure = true;
-      await clickText("Review outgoing image");
+      await click(".markup-details > summary");
+      await chooseTool("Rectangle");
       await wait('document.querySelector(".image-markup-dialog .fui-MessageBar")');
       assert.equal(storedProject.references.find(item => item.id === imageId).annotations.reviewedRenderedSha256, binding.renderedSha256);
-      assert.equal(await evaluate('return document.querySelectorAll(".markup-image [data-mark-index]").length;'), 0);
+      assert.equal(await evaluate('return document.querySelectorAll(".markup-image [data-mark-index]").length;'), 5);
       markupStageFailure = false;
-      await clickText("Review outgoing image");
-      await wait('document.querySelector(".markup-review img")');
-      await clickText("Use original image");
+      await clickText("Retry preview");
+      await wait('!document.querySelector(".image-markup-dialog .fui-MessageBar") && [...document.querySelectorAll(".image-markup-dialog button")].some(button => button.textContent.trim() === "Save" && !button.disabled)');
+      for (let index = 0; index < 5; index++) await click('[aria-label="Delete selected mark"]');
+      assert.equal(await evaluate('return document.querySelectorAll(".markup-image [data-mark-index]").length;'), 0);
+      await clickText("Save");
       await wait('!document.querySelector(".image-markup-dialog") && !document.querySelector(".reference-list").textContent.includes("Marked up")');
       assert.equal(storedProject.references.find(item => item.id === imageId).annotations, undefined);
       assert.equal(storedProject.references.find(item => item.id === imageId).sha256, "a".repeat(64));
@@ -1051,8 +1265,8 @@ async function verify() {
     `);
     assert.ok(composer.rows <= 2);
     assert.ok(composer.radius === "50%" || parseFloat(composer.radius) >= 18);
-    assert.equal(composer.mic, true);
-    assert.match(composer.micLabel, /Whisper.+no local engine/);
+    assert.equal(composer.mic, false);
+    assert.equal(composer.micLabel, "Dictate");
     assert.equal(composer.userBorder, "0px");
     assert.ok(composer.mode.width >= 60 && composer.model.width >= 60, JSON.stringify(composer));
     assert.ok(Math.abs(composer.mode.y - composer.model.y) < 3, JSON.stringify(composer));

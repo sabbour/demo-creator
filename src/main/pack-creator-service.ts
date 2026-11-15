@@ -14,7 +14,10 @@ import {
   packFindingSchemaV1,
   packLimitsV1,
   packEvidenceReceiptSchemaV1,
+  packRightsReviewSchemaV1,
   packRuntimeProfileV1,
+  packValidationArtifactSchemaV1,
+  packValidationChecksV1,
   type PackComponentV1,
   type PackCandidateOutputV1,
   type PackEvidenceReceiptV1,
@@ -22,6 +25,9 @@ import {
   type PackFindingV1,
   type PackManifestV1,
   type PackLibraryRecordV1,
+  type PackRightsReviewV1,
+  type PackValidationArtifactV1,
+  type PackValidationInputHashesV1,
 } from "../shared/packs.js";
 import {
   packLibraryAcceptancePreviewSchemaV1,
@@ -29,7 +35,12 @@ import {
 } from "../shared/pack-creator-api.js";
 import {
   applyPackLocalControl,
+  runPackControlChecksV1,
+  computePackRightsHashV1,
+  computePackRightsSourceHashV1,
   computePackCandidateHash,
+  computePackValidationInputHashesV1,
+  packEvidenceGapsV1,
   stringifyPackManifestYaml,
   validatePackCandidateOutput,
   validatePackPreviewCommand,
@@ -87,6 +98,11 @@ export interface PackCreatorModel {
     attachments: ResourceBlob[],
     signal: AbortSignal,
   ): Promise<unknown>;
+  generateIconPackChatResponse?(
+    prompt: string,
+    modelId: string,
+    signal: AbortSignal,
+  ): Promise<unknown>;
 }
 
 export interface PackCreatorStartV1 {
@@ -94,11 +110,39 @@ export interface PackCreatorStartV1 {
   review: PackSendReviewV1;
 }
 
+export interface PackAcceptanceCheckEvidenceV1 {
+  label: string;
+  mime: "application/json" | "image/png" | "image/jpeg" | "image/webp" | "text/plain";
+  bytes: Uint8Array;
+}
+
+export interface PackExternalAcceptanceCheckResultV1 {
+  status: "passing" | "failing" | "blocked" | "not-run";
+  reason: string | null;
+  evidence: PackAcceptanceCheckEvidenceV1[];
+  details?: Record<string, unknown>;
+  fidelityThreshold?: number | null;
+  profileIds?: string[];
+  effectiveMode?: "sandboxed" | "non-sandboxed" | null;
+}
+
+export interface PackAcceptanceCheckRunnersV1 {
+  runFidelity(
+    draftPackage: PackDraftPackageV1,
+    signal: AbortSignal,
+  ): Promise<PackExternalAcceptanceCheckResultV1>;
+  runIsolation(
+    draftPackage: PackDraftPackageV1,
+    signal: AbortSignal,
+  ): Promise<PackExternalAcceptanceCheckResultV1>;
+}
+
 export interface PackCreatorServiceDependencies {
   model: PackCreatorModel;
   evidenceReader: PackCreatorEvidenceReader;
-  store: Pick<PackStore, "saveDraft" | "saveBrief">;
+  store: Pick<PackStore, "saveDraft" | "saveBrief" | "saveReferenceAndBrief">;
   builder?: Pick<PackBuildService, "build">;
+  acceptanceChecks?: Partial<PackAcceptanceCheckRunnersV1>;
   library?: Pick<PackLibraryStore, "accept">;
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
   sha256?: PackSha256V1;
@@ -136,6 +180,8 @@ interface ActiveAcceptance {
   candidateRevision: number;
   candidateHash: string;
 }
+
+interface ActiveValidation extends ActiveAcceptance {}
 
 interface ActivePreview {
   binding: PackPreviewBindingV1;
@@ -228,6 +274,29 @@ function fileRecord(path: string, role: PackFileV1["role"], mime: PackFileV1["mi
   return { path, role, mime, byteCount: bytes.byteLength, sha256: sha256(bytes) };
 }
 
+function receiptLicensePath(receipt: PackEvidenceReceiptV1): string | null {
+  return receipt.rights.status === "reviewed" ? receipt.rights.licensePath : null;
+}
+
+function productBuildFromEvidence(
+  references: readonly PackEvidenceReceiptV1[],
+): PackManifestV1["productBuild"] {
+  const builds = references.filter((receipt) =>
+    receipt.representation === "screenshot" && receipt.review === "reviewed" &&
+    receipt.provenance?.kind === "public-web").map((receipt) => receipt.productBuild.trim());
+  if (builds.length > 0 && builds[0] &&
+      builds[0] !== "Product build not recorded." &&
+      builds.every((value) => value === builds[0])) {
+    return { status: "captured", value: builds[0] };
+  }
+  return {
+    status: "missing",
+    reason: references.length
+      ? "Record one matching product build from the selected reference captures."
+      : "Capture product reference evidence with a recorded build.",
+  };
+}
+
 function buildDraftPackage(
   output: PackCandidateOutputV1,
   candidateId: string,
@@ -299,33 +368,59 @@ function buildDraftPackage(
     assetHash,
     runtimeManifestHash,
   };
-  const controlsHash = hashJson(output.components.map((component) => [component.componentId, component.controls]), sha256);
-  const referencesHash = hashJson(references, sha256);
-  const profileHash = hashJson(output.compatibility, sha256);
-  const inputHashes = {
-    source: sourceHash,
-    controls: controlsHash,
-    references: referencesHash,
-    profile: profileHash,
-    runtime: runtimeManifestHash,
+  const components: PackManifestV1["components"] = output.components.map((component) => ({
+    ...component,
+    builtEntry: null,
+    sourceHash: inventoryByPath.get(component.sourceEntry)!.sha256,
+    buildHash: null,
+  }));
+  const build: PackManifestV1["build"] = {
+    schemaVersion: 1,
+    status: "not-run",
+    binding,
+    runtime: packRuntimeProfileV1,
+    options: {
+      platform: "browser",
+      format: "esm",
+      target: "chrome132",
+      jsx: "automatic",
+      production: true,
+      splitting: false,
+    },
+    diagnostics: [],
+    outputs: [],
+    reason: "A Pack build has not run.",
   };
+  const rights: PackManifestV1["rights"] = {
+    status: "unresolved",
+    reason: "Pack redistribution rights are not yet reviewed.",
+  };
+  const inputHashes = computePackValidationInputHashesV1({
+    components,
+    files: inventory,
+    references,
+    compatibility: output.compatibility,
+    runtimeManifestHash,
+    rights,
+    build,
+  }, sha256);
   const validation = [
     { check: "schema", status: "passing", reason: null },
     { check: "build", status: "not-run", reason: "A Pack build has not run." },
-    { check: "controls", status: "not-run", reason: "Runtime controls have not been tested." },
-    { check: "evidence", status: "blocked", reason: "Product evidence has not been validated." },
+    { check: "controls", status: "not-run", reason: "Run the declared control contracts after the Pack build." },
+    { check: "evidence", status: "blocked", reason: "Capture product evidence with a recorded product build for every supported profile." },
     { check: "rights", status: "blocked", reason: "Pack redistribution rights have not been reviewed." },
-    { check: "fidelity", status: "blocked", reason: "No fidelity threshold or product capture is available." },
-    { check: "isolation", status: "blocked", reason: "The isolated Pack runtime has not been tested." },
+    { check: "fidelity", status: "blocked", reason: "Run a product-capture comparison for every supported profile." },
+    { check: "isolation", status: "blocked", reason: "Run the packaged native isolation acceptance test." },
   ].map((check) => ({
     validationId: `validation-${check.check}`,
     check: check.check,
-    testId: "pack-creator-v1",
+    testId: `pack-${check.check}-v1`,
     testVersion: "1.0.0",
     status: check.status,
     inputHashes,
     evidencePaths: [],
-    scope: "offline",
+    scope: check.check === "fidelity" ? "product-capture" : check.check === "isolation" ? "native" : "offline",
     fidelityThreshold: null,
     reason: check.reason,
     decisionRecordId: null,
@@ -336,38 +431,140 @@ function buildDraftPackage(
     identity: output.identity,
     compatibility: output.compatibility,
     runtimeManifestHash,
-    productBuild: { status: "missing", reason: "No product capture was performed." },
-    components: output.components.map((component) => ({
-      ...component,
-      builtEntry: null,
-      sourceHash: inventoryByPath.get(component.sourceEntry)!.sha256,
-      buildHash: null,
-    })),
+    productBuild: productBuildFromEvidence(references),
+    components,
     files: inventory,
     references,
     assets,
-    rights: { status: "unresolved", reason: "Pack-level redistribution rights are not yet reviewed." },
+    rights,
     validation,
-    build: {
-      schemaVersion: 1,
-      status: "not-run",
-      binding,
-      runtime: packRuntimeProfileV1,
-      options: {
-        platform: "browser",
-        format: "esm",
-        target: "chrome132",
-        jsx: "automatic",
-        production: true,
-        splitting: false,
-      },
-      diagnostics: [],
-      outputs: [],
-      reason: "A Pack build has not run.",
-    },
+    build,
     blockedReasons: validation.filter((record) => record.status !== "passing").map((record) => record.reason!),
   });
   const manifestYaml = stringifyPackManifestYaml(manifest);
+  validatePackPackageBytes(
+    new TextEncoder().encode(manifestYaml),
+    files.map((file) => ({ ...file, kind: "file" as const })),
+    sha256,
+  );
+  return { manifest, manifestYaml, files };
+}
+
+interface ProducedAcceptanceCheckV1 {
+  status: "passing" | "failing" | "blocked" | "not-run";
+  reason: string | null;
+  scope: PackManifestV1["validation"][number]["scope"];
+  fidelityThreshold: number | null;
+  effectiveMode: "sandboxed" | "non-sandboxed" | null;
+  evidence: PackAcceptanceCheckEvidenceV1[];
+  evidencePaths: string[];
+  details: Record<string, unknown>;
+}
+
+function mimeExtension(mime: PackAcceptanceCheckEvidenceV1["mime"]): string {
+  return mime === "application/json" ? "json"
+    : mime === "image/png" ? "png"
+    : mime === "image/jpeg" ? "jpg"
+    : mime === "image/webp" ? "webp"
+    : "txt";
+}
+
+function jsonEvidence(label: string, value: unknown): PackAcceptanceCheckEvidenceV1 {
+  return { label, mime: "application/json", bytes: new TextEncoder().encode(JSON.stringify(value)) };
+}
+
+function addValidationReport(
+  manifest: PackManifestV1,
+  files: Array<{ path: string; bytes: Uint8Array }>,
+  check: PackManifestV1["validation"][number]["check"],
+  input: ProducedAcceptanceCheckV1,
+  sha256: PackSha256V1,
+): PackManifestV1["validation"][number] {
+  const fileMap = new Map(files.map((file) => [file.path, file.bytes]));
+  const inventory = [...manifest.files];
+  const evidence: PackValidationArtifactV1["evidence"] = [];
+  const evidencePaths = [...new Set(input.evidencePaths)];
+  for (const path of evidencePaths) {
+    const bytes = fileMap.get(path);
+    const record = inventory.find((file) => file.path === path);
+    if (!bytes || !record || bytes.byteLength !== record.byteCount || sha256(bytes) !== record.sha256) {
+      throw new PackCreatorError("required-evidence", `Pack check evidence is missing or changed: ${path}.`);
+    }
+    evidence.push({
+      path,
+      role: record.role,
+      mime: record.mime as PackValidationArtifactV1["evidence"][number]["mime"],
+      byteCount: bytes.byteLength,
+      sha256: record.sha256,
+    });
+  }
+  for (const [index, item] of input.evidence.entries()) {
+    if (!(item.bytes instanceof Uint8Array) || item.bytes.byteLength === 0 ||
+        item.bytes.byteLength > packLimitsV1.outputBytes) {
+      throw new PackCreatorError("required-evidence", "A Pack check returned an empty or oversized evidence file.");
+    }
+    const label = item.label.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "result";
+    const path = `checks/${check}/${sha256(item.bytes).slice(0, 16)}-${index}-${label}.${mimeExtension(item.mime)}`;
+    if (fileMap.has(path)) throw new PackCreatorError("schema-failure", "A Pack check returned a duplicate evidence path.");
+    const bytes = new Uint8Array(item.bytes);
+    const record = fileRecord(path, "test-evidence", item.mime, bytes, sha256);
+    files.push({ path, bytes });
+    inventory.push(record);
+    fileMap.set(path, bytes);
+    evidence.push({
+      path,
+      role: record.role,
+      mime: record.mime as PackValidationArtifactV1["evidence"][number]["mime"],
+      byteCount: record.byteCount,
+      sha256: record.sha256,
+    });
+  }
+  const reportPath = `checks/${check}.json`;
+  const inputHashes: PackValidationInputHashesV1 = computePackValidationInputHashesV1(manifest, sha256);
+  const validationId = `validation-${check}`;
+  const testId = `pack-${check}-v1`;
+  const artifact = packValidationArtifactSchemaV1.parse({
+    schemaVersion: 1,
+    validationId,
+    check,
+    testId,
+    testVersion: "1.0.0",
+    status: input.status,
+    inputHashes,
+    scope: input.scope,
+    fidelityThreshold: input.fidelityThreshold,
+    reason: input.reason,
+    effectiveMode: input.effectiveMode,
+    evidence,
+    details: input.details,
+  });
+  const reportBytes = new TextEncoder().encode(JSON.stringify(artifact));
+  const reportRecord = fileRecord(reportPath, "test-evidence", "application/json", reportBytes, sha256);
+  files.push({ path: reportPath, bytes: reportBytes });
+  inventory.push(reportRecord);
+  manifest.files = inventory;
+  return {
+    validationId,
+    check,
+    testId,
+    testVersion: "1.0.0",
+    status: input.status,
+    inputHashes,
+    evidencePaths: [...evidence.map((item) => item.path), reportPath],
+    scope: input.scope,
+    fidelityThreshold: input.fidelityThreshold,
+    reason: input.reason,
+    decisionRecordId: null,
+  };
+}
+
+function finishDraftPackage(
+  manifestValue: PackManifestV1,
+  files: Array<{ path: string; bytes: Uint8Array }>,
+  sha256: PackSha256V1,
+): PackDraftPackageV1 {
+  const manifest = validatePackManifest(manifestValue, sha256);
+  const manifestYaml = stringifyPackManifestYaml(manifest, sha256);
   validatePackPackageBytes(
     new TextEncoder().encode(manifestYaml),
     files.map((file) => ({ ...file, kind: "file" as const })),
@@ -383,7 +580,9 @@ export class PackCreatorService {
   private activeRequest: ActiveRequest | undefined;
   private activeBuild: ActiveBuild | undefined;
   private activeAcceptance: ActiveAcceptance | undefined;
+  private activeValidation: ActiveValidation | undefined;
   private activePreview: ActivePreview | undefined;
+  private savingReference = false;
   private persisted: PackStoreExpectedV1;
   private readonly sha256: PackSha256V1;
   private readonly snapshotListeners = new Set<(snapshot: PackWorkspaceSnapshotV1) => void>();
@@ -654,6 +853,67 @@ export class PackCreatorService {
     });
   }
 
+  async saveReference(
+    referenceId: string,
+    address: string,
+    binding: PackWorkspaceBindingV1,
+    assertOwnerCurrent?: () => void,
+  ): Promise<PackWorkspaceSnapshotV1> {
+    this.assertNoOperation("Wait for the current Pack operation before saving a reference.");
+    if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for Pack source generation before saving a reference.");
+    if (this.savingReference || this.snapshot.candidate) {
+      throw new PackCreatorError("stale-identity", "Save references before creating a Pack candidate.");
+    }
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack workspace changed before saving the reference.");
+    }
+    if (this.snapshot.brief.sourceIds.includes(referenceId)) return this.currentSnapshot();
+    const savedSnapshot = validatePackWorkspaceSnapshot({
+      ...this.snapshot,
+      revision: this.snapshot.revision + 1,
+      brief: packBriefSchemaV1.parse({
+        ...this.snapshot.brief,
+        sourceIds: [...this.snapshot.brief.sourceIds, referenceId],
+      }),
+    }, this.sha256);
+    const expected = this.persisted;
+    let evidence: Array<PreparedPackEvidenceV1 & { receipt: PackEvidenceReceiptV1 }> = [];
+    this.savingReference = true;
+    try {
+      evidence = await Promise.all(savedSnapshot.selectedEvidence.map(async (receipt) => ({
+        receipt,
+        ...await this.dependencies.evidenceReader.read(receipt),
+      })));
+      if (!same(binding, this.currentBinding())) {
+        throw new PackCreatorError("stale-identity", "The Pack workspace changed before saving the reference.");
+      }
+      assertOwnerCurrent?.();
+      await this.dependencies.store.saveReferenceAndBrief(
+        savedSnapshot,
+        referenceId,
+        address,
+        expected,
+        assertOwnerCurrent,
+        evidence,
+      );
+      assertOwnerCurrent?.();
+      this.persisted = {
+        workspaceRevision: savedSnapshot.revision,
+        candidateId: null,
+        candidateRevision: null,
+        candidateHash: null,
+      };
+      this.setSnapshot(savedSnapshot);
+      return this.currentSnapshot();
+    } finally {
+      for (const item of evidence) {
+        item.bytes.fill(0);
+        item.licenseBytes?.fill(0);
+      }
+      this.savingReference = false;
+    }
+  }
+
   selectEvidence(
     receiptsValue: readonly PackEvidenceReceiptV1[],
     binding: PackWorkspaceBindingV1,
@@ -810,6 +1070,324 @@ export class PackCreatorService {
     active.controller.abort();
   }
 
+  reviewPackRights(reviewValue: unknown, binding: PackWorkspaceBindingV1): PackWorkspaceSnapshotV1 {
+    this.assertNoOperation("Wait for the current Pack operation before reviewing rights.");
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack candidate changed before rights review.");
+    }
+    const candidate = this.snapshot.candidate;
+    const current = this.draftPackage;
+    if (!candidate || !current) {
+      throw new PackCreatorError("required-evidence", "Create a Pack candidate before reviewing rights.");
+    }
+    const review = packRightsReviewSchemaV1.parse(reviewValue);
+    const licensePath = "rights/pack-license.txt";
+    const attestationPath = "rights/pack-attestation.json";
+    const licenseBytes = new TextEncoder().encode(review.licenseText);
+    const licenseRecord = fileRecord(licensePath, "license", "text/plain", licenseBytes, this.sha256);
+    const rightsSourceHash = computePackRightsSourceHashV1(candidate.contentHash, current.manifest.references, this.sha256);
+    const rights = {
+      status: "reviewed" as const,
+      licensePath,
+      restrictions: review.restrictions,
+      attribution: review.attribution,
+      sourceRevisionHash: rightsSourceHash,
+    };
+    const rightsHash = computePackRightsHashV1(rights, licenseRecord.sha256, this.sha256);
+    const attestation = {
+      schemaVersion: 1 as const,
+      authorId: "local-author" as const,
+      candidateHash: candidate.contentHash,
+      rightsSourceHash,
+      rightsHash,
+      licensePath,
+      licenseSha256: licenseRecord.sha256,
+      confirmRedistributionRights: true as const,
+      recordedAt: new Date().toISOString(),
+    };
+    const attestationBytes = new TextEncoder().encode(JSON.stringify(attestation));
+    const attestationRecord = fileRecord(attestationPath, "test-evidence", "application/json", attestationBytes, this.sha256);
+    const previousLicensePath = current.manifest.rights.status === "reviewed"
+      ? current.manifest.rights.licensePath
+      : null;
+    const files = current.files.filter((file) => !file.path.startsWith("checks/") &&
+      file.path !== attestationPath && file.path !== previousLicensePath);
+    if (candidate.output.files.some((file) =>
+      file.path === licensePath || file.path === attestationPath)) {
+      throw new PackCreatorError("schema-failure", "Rename the candidate file at rights/pack-license.txt before reviewing Pack rights.");
+    }
+    files.push({ path: licensePath, bytes: licenseBytes }, { path: attestationPath, bytes: attestationBytes });
+    const manifest = structuredClone(current.manifest);
+    manifest.status = "draft";
+    manifest.blockedReasons = ["Candidate validation is in progress."];
+    manifest.rights = rights;
+    manifest.files = manifest.files.filter((file) => !file.path.startsWith("checks/") &&
+      file.path !== attestationPath && file.path !== previousLicensePath);
+    manifest.files.push(licenseRecord, attestationRecord);
+    manifest.validation = manifest.validation.map((record) => ({
+      ...record,
+      status: record.check === "schema" ||
+        (record.check === "build" && manifest.build.status === "succeeded")
+        ? "passing" as const
+        : "blocked" as const,
+      evidencePaths: [],
+      reason: record.check === "schema" ||
+        (record.check === "build" && manifest.build.status === "succeeded")
+        ? null
+        : "Run candidate validation after reviewing Pack rights.",
+    }));
+    const inputHashes = computePackValidationInputHashesV1(manifest, this.sha256);
+    manifest.validation = manifest.validation.map((record) => ({ ...record, inputHashes }));
+    const rightsRecord = manifest.validation.find((record) => record.check === "rights")!;
+    const allReceiptRightsReviewed = manifest.references.every((receipt) => {
+      const path = receiptLicensePath(receipt);
+      return path !== null && files.some((file) => file.path === path);
+    });
+    const rightsReport = addValidationReport(manifest, files, "rights", {
+      status: allReceiptRightsReviewed ? "passing" : "blocked",
+      reason: allReceiptRightsReviewed
+        ? null
+        : "Review the redistribution rights and add a license file for every selected reference.",
+      scope: "offline",
+      fidelityThreshold: null,
+      effectiveMode: null,
+      evidence: [],
+      evidencePaths: [
+        licensePath,
+        attestationPath,
+        ...manifest.references.flatMap((receipt) => {
+          const path = receiptLicensePath(receipt);
+          return path ? [path] : [];
+        }),
+      ],
+      details: {
+        confirmRedistributionRights: true,
+        licensePath,
+        licenseSha256: licenseRecord.sha256,
+        rightsSourceHash,
+        rightsHash,
+      },
+    }, this.sha256);
+    manifest.validation = manifest.validation.map((record) =>
+      record.check === "rights" ? rightsReport : record);
+    manifest.blockedReasons = manifest.validation.flatMap((record) => record.status === "passing" ? [] : [record.reason!]);
+    this.draftPackage = finishDraftPackage(manifest, files, this.sha256);
+    this.setSnapshot({ ...this.snapshot, revision: this.snapshot.revision + 1 });
+    return this.currentSnapshot();
+  }
+
+  async validateCandidate(binding: PackWorkspaceBindingV1): Promise<PackWorkspaceSnapshotV1> {
+    this.assertNoOperation("Wait for the current Pack operation before validating the candidate.");
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack candidate changed before validation.");
+    }
+    const candidate = this.snapshot.candidate;
+    const current = this.draftPackage;
+    if (!candidate || !current) {
+      throw new PackCreatorError("required-evidence", "Create and save a materialized Pack candidate before validation.");
+    }
+    const active: ActiveValidation = {
+      controller: new AbortController(),
+      workspaceId: this.snapshot.workspaceId,
+      workspaceRevision: this.snapshot.revision,
+      candidateId: candidate.candidateId,
+      candidateRevision: candidate.revision,
+      candidateHash: candidate.contentHash,
+    };
+    this.activeValidation = active;
+    try {
+      const files = current.files.filter((file) => !file.path.startsWith("checks/"));
+      const manifest = structuredClone(current.manifest);
+      manifest.status = "draft";
+      manifest.blockedReasons = ["Candidate validation is in progress."];
+      manifest.files = manifest.files.filter((file) => !file.path.startsWith("checks/"));
+      manifest.validation = manifest.validation.map((record) => ({
+        ...record,
+        status: record.check === "schema" ? "passing" as const : "not-run" as const,
+        evidencePaths: [],
+        reason: record.check === "schema" ? null : "This check has not run.",
+      }));
+      const inputHashes = computePackValidationInputHashesV1(manifest, this.sha256);
+      manifest.validation = manifest.validation.map((record) => ({ ...record, inputHashes }));
+      const outcomes = new Map<string, ProducedAcceptanceCheckV1>();
+      const builtPaths = manifest.build.status === "succeeded"
+        ? manifest.build.outputs.map((output) => output.path)
+        : [];
+      const references = manifest.references;
+      const referencePaths = references.map((receipt) => receipt.filePath);
+      const schemaReason = (() => {
+        try {
+          validatePackManifest(manifest, this.sha256);
+          validatePackCandidateOutput(candidate.output, {
+            evidenceIds: references.map((receipt) => receipt.evidenceId),
+            assetIds: manifest.assets.map((asset) => asset.assetId),
+          });
+          return null;
+        } catch (error) {
+          return error instanceof Error ? error.message : "The Pack schema check failed.";
+        }
+      })();
+      outcomes.set("schema", {
+        status: schemaReason ? "failing" : "passing",
+        reason: schemaReason,
+        scope: "offline",
+        fidelityThreshold: null,
+        effectiveMode: null,
+        evidence: [],
+        evidencePaths: [],
+        details: { candidateHash: candidate.contentHash },
+      });
+      const buildPassing = manifest.build.status === "succeeded" &&
+        manifest.build.binding.candidateHash === candidate.contentHash &&
+        manifest.build.outputs.every((output) => files.some((file) =>
+          file.path === output.path && this.sha256(file.bytes) === output.sha256));
+      const buildReason = manifest.build.status === "succeeded"
+        ? "The current Pack build output does not match the candidate."
+        : manifest.build.reason;
+      outcomes.set("build", {
+        status: buildPassing ? "passing"
+          : manifest.build.status === "failed" || manifest.build.status === "timed-out" ? "failing" : "blocked",
+        reason: buildPassing ? null : buildReason,
+        scope: "offline",
+        fidelityThreshold: null,
+        effectiveMode: null,
+        evidence: [],
+        evidencePaths: builtPaths,
+        details: { buildHash: manifest.build.status === "succeeded" ? manifest.build.buildHash : null },
+      });
+      const controls = runPackControlChecksV1(manifest.components);
+      const controlsReason = controls.reason;
+      outcomes.set("controls", {
+        status: controls.status === "failing" ? "failing" : buildPassing ? "passing" : "blocked",
+        reason: controlsReason ?? (buildPassing ? null : "Build the current Pack candidate before running its controls."),
+        scope: "offline",
+        fidelityThreshold: null,
+        effectiveMode: null,
+        evidence: [jsonEvidence("control-results", controls.results)],
+        evidencePaths: builtPaths,
+        details: { controlCount: controls.results.length, controls: controls.results },
+      });
+      const profileIds = manifest.compatibility.renderProfiles.map((profile) => profile.profileId);
+      const captureProfileIds = new Set(references.filter((receipt) =>
+        receipt.representation === "screenshot" && receipt.renderProfile !== null &&
+        receipt.review === "reviewed" && receipt.provenance?.kind === "public-web")
+        .map((receipt) => receipt.renderProfile!.profileId));
+      const evidenceGaps = packEvidenceGapsV1(manifest);
+      const evidenceReason = evidenceGaps[0] ?? null;
+      outcomes.set("evidence", {
+        status: evidenceReason ? "blocked" : "passing",
+        reason: evidenceReason,
+        scope: "offline",
+        fidelityThreshold: null,
+        effectiveMode: null,
+        evidence: [],
+        evidencePaths: referencePaths,
+        details: { productBuild: manifest.productBuild, profileIds, capturedProfileIds: [...captureProfileIds] },
+      });
+      const rightsAttestationPath = "rights/pack-attestation.json";
+      const reviewedRights = manifest.rights.status === "reviewed" ? manifest.rights : null;
+      const packLicensePath = reviewedRights?.licensePath ?? null;
+      const packLicenseHash = packLicensePath
+        ? manifest.files.find((file) => file.path === packLicensePath)?.sha256 ?? null
+        : null;
+      const packRightsHash = reviewedRights
+        ? computePackRightsHashV1(reviewedRights, packLicenseHash ?? "", this.sha256)
+        : null;
+      const rightsEvidencePaths = [
+        ...(reviewedRights ? [packLicensePath!, rightsAttestationPath] : []),
+        ...manifest.references.flatMap((receipt) => {
+          const path = receiptLicensePath(receipt);
+          return path ? [path] : [];
+        }),
+      ];
+      const rightsPassing = !!reviewedRights &&
+        manifest.references.every((receipt) => receiptLicensePath(receipt) !== null);
+      outcomes.set("rights", {
+        status: rightsPassing ? "passing" : "blocked",
+        reason: rightsPassing ? null : "Review Pack rights and add a license file for every selected reference.",
+        scope: "offline",
+        fidelityThreshold: null,
+        effectiveMode: null,
+        evidence: [],
+        evidencePaths: rightsEvidencePaths,
+        details: reviewedRights
+          ? {
+            confirmRedistributionRights: true,
+            licensePath: packLicensePath,
+            licenseSha256: packLicenseHash,
+            rightsSourceHash: reviewedRights.sourceRevisionHash,
+            rightsHash: packRightsHash,
+          }
+          : { confirmRedistributionRights: false, licensePath: null, licenseSha256: null, rightsSourceHash: null, rightsHash: null },
+      });
+      for (const check of ["fidelity", "isolation"] as const) {
+        const runner = this.dependencies.acceptanceChecks?.[check === "fidelity" ? "runFidelity" : "runIsolation"];
+        if (!runner) {
+          outcomes.set(check, {
+            status: "blocked",
+            reason: check === "fidelity"
+              ? "No product-capture fidelity runner is available. Add a real comparison runner and an approved threshold for each surface."
+              : "No native isolation acceptance runner is available. Add a packaged-runtime test that records sandboxed mode.",
+            scope: check === "fidelity" ? "product-capture" : "native",
+            fidelityThreshold: null,
+            effectiveMode: null,
+            evidence: [],
+            evidencePaths: check === "fidelity" ? referencePaths : builtPaths,
+            details: {},
+          });
+          continue;
+        }
+        const result = await runner(current, active.controller.signal);
+        if (!this.isCurrentValidation(active)) return this.currentSnapshot();
+        const outputEvidence = Array.isArray(result.evidence) ? result.evidence : [];
+        let status = result.status;
+        let reason = status === "passing" ? null : result.reason || `The ${check} check did not pass.`;
+        let threshold = check === "fidelity" && Number.isFinite(result.fidelityThreshold)
+          ? result.fidelityThreshold! : null;
+        let effectiveMode = check === "isolation" ? result.effectiveMode ?? null : null;
+        const details = { ...(result.details ?? {}) };
+        if (check === "fidelity") {
+          details.profileIds = result.profileIds ?? [];
+          const requiredImages = profileIds.length * 2;
+          if (status === "passing" &&
+              (!result.profileIds || !same([...result.profileIds].sort(), [...profileIds].sort()) ||
+               threshold === null || outputEvidence.filter((item) => item.mime === "image/png").length < requiredImages)) {
+            status = "blocked";
+            reason = "The fidelity runner must return current image comparisons and an approved threshold for every supported profile.";
+            threshold = null;
+          }
+        } else if (status === "passing" &&
+            (effectiveMode !== "sandboxed" || !outputEvidence.length)) {
+          status = "blocked";
+          reason = "The isolation runner must return native evidence from sandboxed mode.";
+          effectiveMode = null;
+        }
+        outcomes.set(check, {
+          status,
+          reason,
+          scope: check === "fidelity" ? "product-capture" : "native",
+          fidelityThreshold: threshold,
+          effectiveMode,
+          evidence: outputEvidence,
+          evidencePaths: check === "fidelity" ? referencePaths : builtPaths,
+          details,
+        });
+      }
+      if (!this.isCurrentValidation(active)) return this.currentSnapshot();
+      const validation = manifest.validation.map((record) =>
+        addValidationReport(manifest, files, record.check, outcomes.get(record.check)!, this.sha256));
+      const allPassing = validation.every((record) => record.status === "passing");
+      manifest.validation = validation;
+      manifest.status = allPassing ? "executable-candidate" : "draft";
+      manifest.blockedReasons = validation.flatMap((record) => record.status === "passing" ? [] : [record.reason!]);
+      this.draftPackage = finishDraftPackage(manifest, files, this.sha256);
+      this.setSnapshot({ ...this.snapshot, revision: this.snapshot.revision + 1 });
+      return this.currentSnapshot();
+    } finally {
+      if (this.activeValidation === active) this.activeValidation = undefined;
+    }
+  }
+
   libraryAcceptanceData(binding: PackWorkspaceBindingV1): PackLibraryAcceptancePreviewV1 {
     if (!same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Pack candidate changed before acceptance review.");
@@ -840,10 +1418,9 @@ export class PackCreatorService {
         blockers.push("A successful Pack build is required.");
       }
       if (this.draftPackage.manifest.status !== "executable-candidate") {
-        blockers.push("Pack validation and acceptance gates are incomplete.");
-      }
-      if (this.draftPackage.manifest.validation.some((record) => record.status !== "passing")) {
-        blockers.push("All Pack validation gates must pass.");
+        blockers.push(...this.draftPackage.manifest.validation
+          .filter((record) => record.status !== "passing")
+          .map((record) => `${record.check}: ${record.reason ?? "Run this check on the current candidate."}`));
       }
     }
     if (!this.dependencies.library) blockers.push("The local Pack library is unavailable.");
@@ -895,7 +1472,18 @@ export class PackCreatorService {
         : incomplete?.check === "fidelity" ? "fidelity-unverified"
         : incomplete?.check === "build" ? "build-failure"
         : "required-evidence";
-      throw new PackCreatorError(code, `Pack library acceptance is blocked by the ${incomplete?.check ?? "candidate"} gate.`);
+      throw new PackCreatorError(
+        code,
+        incomplete?.reason ?? "Every Pack validation gate must pass for the current candidate.",
+      );
+    }
+    const actualContentHash = validatePackPackageBytes(
+      new TextEncoder().encode(draftPackage.manifestYaml),
+      draftPackage.files.map((file) => ({ ...file, kind: "file" as const })),
+      this.sha256,
+    ).contentHash;
+    if (actualContentHash !== expectedContentHash) {
+      throw new PackCreatorError("stale-identity", "The Pack package changed. Review the exact version again.");
     }
 
     const active: ActiveAcceptance = {
@@ -1367,13 +1955,21 @@ export class PackCreatorService {
 
   cancelLibraryAcceptance(): void {
     const active = this.activeAcceptance;
-    if (!active) return;
-    this.activeAcceptance = undefined;
-    active.controller.abort();
+    if (active) {
+      this.activeAcceptance = undefined;
+      active.controller.abort();
+    }
+    const validation = this.activeValidation;
+    if (validation) {
+      this.activeValidation = undefined;
+      validation.controller.abort();
+    }
   }
 
   private assertNoOperation(message: string): void {
-    if (this.activeBuild || this.activeAcceptance) throw new PackCreatorError("stale-identity", message);
+    if (this.activeBuild || this.activeAcceptance || this.activeValidation || this.savingReference) {
+      throw new PackCreatorError("stale-identity", message);
+    }
   }
 
   private isCurrentBuild(active: ActiveBuild): boolean {
@@ -1394,6 +1990,17 @@ export class PackCreatorService {
     const candidate = this.snapshot.candidate;
     return !active.controller.signal.aborted &&
       this.activeAcceptance === active &&
+      this.snapshot.workspaceId === active.workspaceId &&
+      this.snapshot.revision === active.workspaceRevision &&
+      candidate?.candidateId === active.candidateId &&
+      candidate.revision === active.candidateRevision &&
+      candidate.contentHash === active.candidateHash;
+  }
+
+  private isCurrentValidation(active: ActiveValidation): boolean {
+    const candidate = this.snapshot.candidate;
+    return !active.controller.signal.aborted &&
+      this.activeValidation === active &&
       this.snapshot.workspaceId === active.workspaceId &&
       this.snapshot.revision === active.workspaceRevision &&
       candidate?.candidateId === active.candidateId &&
@@ -1472,7 +2079,7 @@ export class PackCreatorService {
         : error instanceof Error && error.name === "PackContractError" ? "schema-failure"
         : modelCalled ? "model-failure" : "required-evidence";
       const message = code === "schema-failure"
-        ? "The model output did not match the Pack candidate contract."
+        ? error instanceof Error ? error.message : "The model output did not match the Pack candidate contract."
         : code === "required-evidence"
         ? "Selected evidence was not available for this Pack request."
         : code === "limit-reached"

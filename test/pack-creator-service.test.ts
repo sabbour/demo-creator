@@ -30,7 +30,7 @@ async function waitFor(
     if (snapshot.request?.status === status) return snapshot;
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
-  assert.fail(`Pack request did not reach ${status}.`);
+  assert.fail(`Pack request did not reach ${status}: ${service.currentSnapshot().findings.map((item) => item.message).join("; ")}`);
 }
 
 function createService(options: {

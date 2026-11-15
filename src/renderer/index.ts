@@ -17,10 +17,21 @@ import {
   type VoiceComposerSnapshot
 } from "./voice-controller.js";
 import {
+  createVoiceSettingsLayout,
+  formatVoiceShortcut,
   renderVoiceSetupLoadError,
   renderVoiceSetupStatus,
-  type VoiceSettingsElements
+  testMicrophoneInput,
+  voiceShortcutAction,
+  type VoiceSettingsControls,
+  type VoiceSettingsLayoutElements
 } from "./voice-settings.js";
+import {
+  defaultVoicePreferences,
+  parseVoicePreferences,
+  voiceShortcutSchema,
+  type VoicePreferences
+} from "../shared/voice.js";
 import { renderChatMarkdown } from "./chat-markdown.js";
 import { imageMarkupEditor } from "./image-markup.js";
 import { reviewAndPersistImageMarkup } from "./image-markup-workflow.js";
@@ -36,6 +47,7 @@ import type {
   PackChatReviewV1,
   PackChatStateV1,
 } from "../shared/pack-chat.js";
+import type { PackIconCollectionWorkspaceSnapshotV2 } from "../shared/pack-icon-collection.js";
 import type { PackWorkspaceListItemV1 } from "../shared/pack-creator-api.js";
 import type { PackWorkspaceOwner } from "../shared/pack-workspace-ipc.js";
 import type { StagedImageAnnotations } from "../shared/image-annotations.js";
@@ -72,6 +84,7 @@ import {
   type FluentDialogElement,
   type FluentIconName
 } from "./fluent.js";
+import { settingsRow, settingsSection } from "./settings-layout.js";
 import type {
   A2UIChatAction,
   A2UIChatComponent,
@@ -136,7 +149,7 @@ import type {
   SdkCanvasStatus,
   SdkSessionEventFact
 } from "../shared/sdk-canvas.js";
-import type { VoiceSetupStatus } from "../shared/voice.js";
+import type { LocalVoiceStatus } from "../shared/voice.js";
 import {
   defaultWelcomeChatState,
   type WelcomeChatMessage,
@@ -344,20 +357,26 @@ root.innerHTML = `
                       <button id="copilot-usage-refresh" class="button button-quiet" type="button">Refresh</button>
                     </section>
                   </div>
-                  <button id="chat-microphone" class="button button-quiet icon-button" type="button" aria-label="Set up local voice input" title="Set up local voice input">Mic</button>
-                  <button id="chat-voice-cancel" class="button button-quiet" type="button" hidden>Cancel voice input</button>
+                  <button id="chat-microphone" class="button button-quiet icon-button" type="button" aria-label="Dictate" title="Dictate"></button>
+                  <button id="chat-voice-cancel" class="button button-quiet icon-button" type="button" aria-label="Cancel voice input" title="Cancel voice input" hidden></button>
+                      <button id="chat-voice-inline-download" class="chat-voice-inline-download" type="button" aria-label="Cancel download" hidden>
+                        <span id="chat-voice-download-inline-label">Downloading…</span>
+                        <span id="chat-voice-download-ring" class="chat-voice-download-ring" aria-hidden="true"></span>
+                      </button>
                   <button id="chat-send" class="button button-primary chat-send-button" type="submit" aria-label="Send message" title="Send message">Send</button>
                 </div>
               </div>
-              <p id="chat-voice-status" class="chat-state-status" role="status" aria-live="polite" hidden></p>
+              <p id="chat-voice-status" class="chat-state-status" aria-hidden="true" hidden></p>
+              <p id="chat-voice-announcement" class="visually-hidden" role="status" aria-live="polite"></p>
+              <p id="chat-voice-preview" class="chat-state-status" aria-label="Dictation preview" hidden></p>
               <section id="chat-voice-review" class="settings-results" aria-label="Dictation review" hidden>
                 <label class="field" for="chat-voice-transcript">
                   <span>Review transcript. It has not been sent.</span>
                   <textarea id="chat-voice-transcript" rows="4" maxlength="16000" readonly></textarea>
                 </label>
                 <div class="dialog-actions">
-                  <button id="chat-voice-insert" class="button button-primary" type="button">Insert transcript</button>
-                  <button id="chat-voice-discard" class="button button-quiet" type="button">Discard transcript</button>
+                  <button id="chat-voice-insert" class="button button-primary icon-button" type="button" aria-label="Insert transcript" title="Insert transcript"></button>
+                  <button id="chat-voice-discard" class="button button-quiet icon-button" type="button" aria-label="Discard transcript" title="Discard transcript"></button>
                 </div>
               </section>
               <p id="chat-state-status" class="chat-state-status" role="status" aria-live="polite"></p>
@@ -384,11 +403,20 @@ root.innerHTML = `
           <span id="settings-category-icon" class="nav-icon" aria-hidden="true"></span>
           <span class="nav-label">Copilot</span>
         </div>
+        <div id="settings-category-voice" class="settings-nav-item nav-item" role="button" tabindex="0">
+          <span id="settings-category-voice-icon" class="nav-icon" aria-hidden="true"></span>
+          <span class="nav-label">Voice input</span>
+        </div>
+        <div id="settings-category-pack-preview" class="settings-nav-item nav-item" role="button" tabindex="0">
+          <span id="settings-category-pack-preview-icon" class="nav-icon" aria-hidden="true"></span>
+          <span class="nav-label">Pack preview</span>
+        </div>
         <div id="settings-category-video" class="settings-nav-item nav-item" role="button" tabindex="0">
           <span id="settings-category-video-icon" class="nav-icon" aria-hidden="true"></span>
           <span class="nav-label">Video tools</span>
         </div>
         <div id="settings-category-permissions" class="settings-nav-item nav-item" role="button" tabindex="0">
+          <span id="settings-category-permissions-icon" class="nav-icon" aria-hidden="true"></span>
           <span class="nav-label">Permissions</span>
         </div>
         <p id="settings-projects-heading" class="settings-nav-heading">Projects</p>
@@ -400,48 +428,50 @@ root.innerHTML = `
         </header>
         <div class="settings-content">
           <section id="settings-copilot-results" class="settings-results" aria-label="Copilot settings">
-            <p class="settings-section-description">Uses your stored user sign-in and checks available models.</p>
+            <p class="settings-section-description">App-wide. Uses your stored sign-in to check available models. Status checks do not send project data.</p>
             <div class="settings-connection-row settings-copilot-card">
               <div id="copilot-card-mark" class="settings-copilot-mark" aria-hidden="true"></div>
               <div class="settings-connection-copy">
                 <h3 id="settings-copilot-title">GitHub Copilot</h3>
-                <p>This check does not send project data.</p>
                 <p id="copilot-status" class="settings-status" role="status" aria-live="polite" aria-busy="false">Copilot status: Not checked.</p>
                 <p id="copilot-account" class="settings-account" hidden></p>
               </div>
               <button id="check-copilot-button" class="button button-quiet" type="button" hidden>Retry</button>
             </div>
             <section class="settings-results" aria-label="Chat diagnostics">
+              <h3>Chat diagnostics</h3>
+              <p class="settings-section-description">App-wide. This preference saves automatically.</p>
               <div id="settings-request-diagnostics-control"></div>
               <p>Show model prompts, instructions, and response schemas in Welcome and Story chat.</p>
               <p id="settings-request-diagnostics-status" class="settings-status" role="status" aria-live="polite"></p>
             </section>
-            <section id="settings-local-voice" class="settings-results" aria-labelledby="settings-local-voice-title">
-              <h3 id="settings-local-voice-title" tabindex="-1">Voice input</h3>
-              <p id="settings-local-voice-status" class="settings-status" role="status" aria-live="polite">Checking voice input…</p>
-              <button id="settings-local-voice-download" class="button button-quiet" type="button" disabled title="Voice file download is not available">Download unavailable</button>
-              <details>
-                <summary>Voice setup details</summary>
-                <p id="settings-local-voice-engine"></p>
-                <p id="settings-local-voice-model"></p>
-                <p id="settings-local-voice-verification"></p>
-                <p id="settings-local-voice-policy"></p>
-                <p id="settings-local-voice-destination"></p>
-                <p id="settings-local-voice-disk"></p>
-                <h4>License and dependency notes</h4>
-                <ul id="settings-local-voice-licenses"></ul>
-                <h4>Checks still needed</h4>
-                <ul id="settings-local-voice-gates"></ul>
-              </details>
-            </section>
-            <section class="settings-results" aria-label="Pack preview">
-              <h3>Pack preview</h3>
-              <p>Choose whether Pack previews run with isolation. This choice lasts for this app session only.</p>
-              <div id="settings-pack-preview-control"></div>
-            </section>
+          </section>
+          <section id="settings-local-voice" class="settings-results" aria-label="Voice input settings" hidden>
+            <p id="settings-local-voice-status" class="settings-status" role="status" aria-live="polite">Checking voice input…</p>
+            <div id="settings-local-voice-actions" class="section-actions">
+              <button id="settings-local-voice-retry" class="button button-quiet" type="button" aria-label="Retry status check" title="Retry status check" hidden>Retry</button>
+              <button id="settings-local-voice-install-zip" class="button button-quiet" type="button" aria-label="Install model ZIP" title="Install model ZIP">Install from ZIP</button>
+              <button id="settings-local-voice-install-folder" class="button button-quiet" type="button" aria-label="Install model folder" title="Install model folder">Install from folder</button>
+              <button id="settings-local-voice-install-cancel" class="button button-quiet" type="button" aria-label="Cancel installation" title="Cancel installation" hidden>Cancel</button>
+            </div>
+            <p id="settings-local-voice-install-status" class="settings-status" role="status" aria-live="polite" hidden></p>
+            <details id="settings-local-voice-details">
+              <summary><span id="settings-local-voice-details-icon" class="settings-disclosure-icon" aria-hidden="true"></span>Voice setup details</summary>
+              <p id="settings-local-voice-engine"></p>
+              <p id="settings-local-voice-model"></p>
+              <p id="settings-local-voice-verification"></p>
+              <p id="settings-local-voice-policy"></p>
+              <p id="settings-local-voice-destination"></p>
+              <h4>License and dependency notes</h4>
+              <ul id="settings-local-voice-licenses"></ul>
+            </details>
+          </section>
+          <section id="settings-pack-preview-results" class="settings-results" aria-label="Pack preview settings" hidden>
+            <div id="settings-pack-preview-control"></div>
           </section>
           <section id="settings-project-results" class="settings-results" aria-label="Project settings" hidden>
-            <p id="settings-project-path" class="settings-project-path"></p>
+            <p id="settings-project-empty" class="settings-section-description" hidden>Select a project to view its settings.</p>
+            <div id="settings-project-path" class="settings-project-path"></div>
             <div id="settings-project-controls"></div>
           </section>
           <div id="settings-search-no-results" class="settings-search-no-results" role="status" hidden>
@@ -543,10 +573,16 @@ root.innerHTML = `
 
 installFluentProvider(root);
 upgradeStaticControls(document.body);
+const copilotSettingsIcon = fluentCopilotIcon("nav-icon");
+copilotSettingsIcon.id = "settings-category-icon";
+mustGet<HTMLElement>("#settings-category-icon").replaceWith(copilotSettingsIcon);
 for (const [id, iconName, className] of [
   ["settings-search-icon", "search", "settings-search-icon"],
-  ["settings-category-icon", "settings", "nav-icon"],
-  ["settings-category-video-icon", "video", "nav-icon"]
+  ["settings-category-voice-icon", "microphone", "nav-icon"],
+  ["settings-category-pack-preview-icon", "document", "nav-icon"],
+  ["settings-category-video-icon", "video", "nav-icon"],
+  ["settings-category-permissions-icon", "shield", "nav-icon"],
+  ["settings-local-voice-details-icon", "chevron-right", "settings-disclosure-icon"]
 ] as const) {
   const slot = mustGet<HTMLElement>(`#${id}`);
   const icon = fluentIcon(iconName, className);
@@ -650,34 +686,70 @@ const reloadButton = mustGet<HTMLButtonElement>("#reload-project-button");
 const settingsDialog = mustGet<FluentDialogElement>("#settings-dialog");
 const settingsSearchInput = mustGet<HTMLInputElement>("#settings-search");
 const settingsCategory = mustGet<HTMLElement>("#settings-category-copilot");
+const settingsVoiceCategory = mustGet<HTMLElement>("#settings-category-voice");
+const settingsPackPreviewCategory = mustGet<HTMLElement>("#settings-category-pack-preview");
 const settingsProjectsHeading = mustGet<HTMLElement>("#settings-projects-heading");
 const settingsProjectList = mustGet<HTMLElement>("#settings-project-list");
 const settingsTitle = mustGet<HTMLElement>("#settings-title");
 const settingsCopilotResults = mustGet<HTMLElement>("#settings-copilot-results");
+const settingsVoiceResults = mustGet<HTMLElement>("#settings-local-voice");
+const settingsPackPreviewResults = mustGet<HTMLElement>("#settings-pack-preview-results");
 const settingsProjectResults = mustGet<HTMLElement>("#settings-project-results");
 const settingsProjectPath = mustGet<HTMLElement>("#settings-project-path");
+const settingsProjectEmpty = mustGet<HTMLElement>("#settings-project-empty");
 const settingsProjectControls = mustGet<HTMLElement>("#settings-project-controls");
 const settingsSearchNoResults = mustGet<HTMLElement>("#settings-search-no-results");
 const settingsVideoCategory = mustGet<HTMLElement>("#settings-category-video");
 const settingsPermissionsCategory = mustGet<HTMLElement>("#settings-category-permissions");
-const localVoiceSettingsTitle = mustGet<HTMLElement>("#settings-local-voice-title");
-const voiceSettingsElements: VoiceSettingsElements = {
+const localVoiceRetryButton = mustGet<HTMLButtonElement>("#settings-local-voice-retry");
+const voiceInstallZipButton = mustGet<HTMLButtonElement>("#settings-local-voice-install-zip");
+const voiceInstallFolderButton = mustGet<HTMLButtonElement>("#settings-local-voice-install-folder");
+const voiceInstallCancelButton = mustGet<HTMLButtonElement>("#settings-local-voice-install-cancel");
+const voiceInstallSettingsStatus = mustGet<HTMLElement>("#settings-local-voice-install-status");
+const voiceSettingsElements: VoiceSettingsLayoutElements = {
   status: mustGet<HTMLElement>("#settings-local-voice-status"),
   engine: mustGet<HTMLElement>("#settings-local-voice-engine"),
   model: mustGet<HTMLElement>("#settings-local-voice-model"),
   verification: mustGet<HTMLElement>("#settings-local-voice-verification"),
   policy: mustGet<HTMLElement>("#settings-local-voice-policy"),
   destination: mustGet<HTMLElement>("#settings-local-voice-destination"),
-  disk: mustGet<HTMLElement>("#settings-local-voice-disk"),
   licenseNotes: mustGet<HTMLElement>("#settings-local-voice-licenses"),
-  openGates: mustGet<HTMLElement>("#settings-local-voice-gates"),
-  downloadButton: mustGet<HTMLButtonElement>("#settings-local-voice-download")
+  installStatus: voiceInstallSettingsStatus,
+  actions: mustGet<HTMLElement>("#settings-local-voice-actions"),
+  details: mustGet<HTMLElement>("#settings-local-voice-details")
 };
+const voiceSettingsControls: VoiceSettingsControls = createVoiceSettingsLayout(voiceSettingsElements);
+settingsVoiceResults.replaceChildren(voiceSettingsControls.element);
+const copilotMark = mustGet<HTMLElement>("#copilot-card-mark");
+const copilotTitle = mustGet<HTMLElement>("#settings-copilot-title");
+copilotTitle.classList.add("settings-row-label");
+const settingsCopilotStatus = mustGet<HTMLElement>("#copilot-status");
+const settingsCopilotAccount = mustGet<HTMLElement>("#copilot-account");
+const copilotRetry = mustGet<HTMLButtonElement>("#check-copilot-button");
+const copilotDescription = settingsCopilotResults.querySelector(".settings-section-description")?.textContent ?? "";
+const copilotConnection = settingsSection("Connection", copilotDescription);
+const copilotRow = settingsRow(copilotTitle);
+copilotRow.element.classList.add("settings-copilot-card");
+copilotRow.copy.prepend(copilotMark);
+copilotRow.copy.append(settingsCopilotStatus, settingsCopilotAccount);
+copilotRow.controls.append(copilotRetry);
+copilotConnection.append(copilotRow.element);
+const diagnosticsMarkup = settingsCopilotResults.querySelector<HTMLElement>('[aria-label="Chat diagnostics"]');
+const diagnosticsDescription = diagnosticsMarkup?.querySelector(".settings-section-description")?.textContent ?? "";
+const diagnosticsSection = settingsSection("Chat diagnostics", diagnosticsDescription);
+const diagnosticsRow = settingsRow(
+  "Request diagnostics",
+  "Show model prompts, instructions, and response schemas in Welcome and Story chat."
+);
+diagnosticsRow.controls.append(mustGet<HTMLElement>("#settings-request-diagnostics-control"));
+diagnosticsRow.copy.append(mustGet<HTMLElement>("#settings-request-diagnostics-status"));
+diagnosticsSection.append(diagnosticsRow.element);
+settingsCopilotResults.replaceChildren(copilotConnection, diagnosticsSection);
 const videoToolsPane = videoToolsSettings(window.demoCreator);
 settingsSearchNoResults.before(videoToolsPane.host);
 videoToolsPane.host.hidden = true;
-let videoSettingsSelected = false;
-let permissionSettingsSelected = false;
+type SettingsSection = "copilot" | "voice" | "pack-preview" | "video" | "permissions" | "project";
+let activeSettingsSection: SettingsSection = "copilot";
 const permissionPane = permissionsSettings(window.demoCreator);
 settingsSearchNoResults.before(permissionPane.host);
 permissionPane.host.hidden = true;
@@ -755,6 +827,17 @@ const chatCommandClearOption = mustGet<HTMLButtonElement>("#chat-command-clear")
 const chatMicrophone = mustGet<HTMLButtonElement>("#chat-microphone");
 const chatVoiceCancelButton = mustGet<HTMLButtonElement>("#chat-voice-cancel");
 const chatVoiceStatus = mustGet<HTMLElement>("#chat-voice-status");
+const chatVoiceAnnouncement = mustGet<HTMLElement>("#chat-voice-announcement");
+const chatVoicePreview = mustGet<HTMLElement>("#chat-voice-preview");
+const chatVoiceInlineDownload = mustGet<HTMLButtonElement>("#chat-voice-inline-download");
+const chatVoiceDownloadRing = mustGet<HTMLElement>("#chat-voice-download-ring");
+const chatVoiceDownloadInlineLabel = mustGet<HTMLElement>("#chat-voice-download-inline-label");
+const chatVoiceDownloadButton = voiceSettingsControls.downloadButton;
+const chatVoiceDownloadCancelButton = voiceSettingsControls.cancelDownloadButton;
+const chatVoiceInstallSourceButton = voiceSettingsControls.installSourceButton;
+const chatVoiceInstallOptions = voiceSettingsControls.installOptions;
+const chatVoiceInstallZipTextButton = voiceSettingsControls.installZipButton;
+const chatVoiceInstallFolderTextButton = voiceSettingsControls.installFolderButton;
 const chatVoiceReview = mustGet<HTMLElement>("#chat-voice-review");
 const chatVoiceTranscript = mustGet<HTMLTextAreaElement>("#chat-voice-transcript");
 const chatVoiceInsertButton = mustGet<HTMLButtonElement>("#chat-voice-insert");
@@ -860,12 +943,12 @@ let packView: "editor" | "references" = "editor";
 let packReferenceGeneration = 0;
 let packReferencePanel: HTMLElement | null = null;
 let packEditorPanel: HTMLElement | null = null;
-let packTabs: HTMLButtonElement[] = [];
 let packChatState: PackChatStateV1 | null = null;
 let packChatWorkspaceId = "";
 let packChatReview: PackChatReviewV1 | null = null;
 let packChatRequestId: string | null = null;
 let packChatRequestBinding: PackWorkspaceBindingV1 | null = null;
+let packChatWorkspaceSnapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2 | null = null;
 let packChatRequestActive = false;
 let packChatBusy = false;
 let packChatNotice = "";
@@ -1074,6 +1157,7 @@ let resourceTargetState: "idle" | "unsupported" | "error" = "idle";
 let previewDialogGeneration = 0;
 let resourcePolicy: ProjectSettingsState | null = null;
 let resourcePolicyPath = "";
+let resourcePolicyError = "";
 let resourceNotice = "";
 let resourceIntakeDraft = "";
 let imageMarkupOpen = false;
@@ -1181,6 +1265,20 @@ let settingsProjectError = "";
 let settingsWorkBusy = false;
 let settingsSearchQuery = "";
 let voiceSetupStatusGeneration = 0;
+let localVoiceModelInstalled: boolean | null = null;
+let voiceModelDownloadPending = false;
+let voicePreferences: VoicePreferences = {
+  ...defaultVoicePreferences,
+  shortcut: { ...defaultVoicePreferences.shortcut }
+};
+let voiceShortcutRecording = false;
+let voiceShortcutHeld = false;
+let voiceDeviceNote = "";
+let voiceMicrophoneTestPending = false;
+let voiceInputDevices: MediaDeviceInfo[] = [];
+let voicePreferencesSaveGeneration = 0;
+let voiceModelInstallPending = false;
+let voiceModelInstallMessage = "";
 let pendingDeletePlan: ProjectDeletePlan | null = null;
 let pendingDeletePath: string | null = null;
 let pendingMigrationConfirmationId: string | null = null;
@@ -1306,6 +1404,13 @@ function upgradeStaticControls(container: HTMLElement): void {
     "chat-references-action": "folder",
     "generate-description-draft": "edit",
     "chat-microphone": "microphone",
+    "chat-voice-cancel": "dismiss",
+    "chat-voice-insert": "check",
+    "chat-voice-discard": "dismiss",
+    "settings-local-voice-retry": "sync",
+    "settings-local-voice-install-zip": "document",
+    "settings-local-voice-install-folder": "folder",
+    "settings-local-voice-install-cancel": "dismiss",
     "chat-send": "send",
     "collapse-projects": "panel-left-contract",
     "collapse-canvas": "panel-left-contract",
@@ -1646,7 +1751,7 @@ function lockWorkspace(): void {
   sidebar.inert = locked;
   workspaceBody.inert = saving || generating || projectTransitioning;
   chatPanel.inert = locked && !chatRequestActive && !welcomeRequestActive;
-  content.inert = locked;
+  content.inert = locked && !resourceEnriching;
   workspaceBody.setAttribute("aria-busy", String(locked));
   chatPanel.setAttribute("aria-busy", String(locked));
 }
@@ -2064,6 +2169,7 @@ function applySnapshot(
   if (projectFilePath && projectFilePath !== activeProjectFilePath) {
     resourcePolicy = null;
     resourcePolicyPath = "";
+    resourcePolicyError = "";
     resourceBatch = null;
     resourceDetails = null;
     resourceNotice = "";
@@ -2221,6 +2327,7 @@ async function changeProjectHistory(direction: "undo" | "redo"): Promise<void> {
 }
 
 function render(): void {
+  workspace.classList.toggle("pack-creator-open", packScreen);
   renderSidebar();
   renderCanvasHost();
   renderContent();
@@ -2253,16 +2360,16 @@ function syncPanelLayout(): void {
   openBrowserButton.setAttribute("aria-pressed", String(m1dBrowserTabActive));
   workspace.classList.toggle("projects-collapsed", projectsPanelCollapsed);
   workspaceBody.classList.toggle("canvas-collapsed", canvasPanelCollapsed);
-  workspaceBody.classList.toggle("chat-collapsed", chatPanelCollapsed || packScreen);
+  workspaceBody.classList.toggle("chat-collapsed", chatPanelCollapsed);
 
   sidebar.hidden = projectsPanelCollapsed;
   projectsSplitter.hidden = projectsPanelCollapsed;
   canvasHost.hidden = canvasPanelCollapsed;
-  chatSplitter.hidden = canvasPanelCollapsed || chatPanelCollapsed || packScreen;
-  chatPanel.hidden = chatPanelCollapsed || packScreen;
+  chatSplitter.hidden = canvasPanelCollapsed || chatPanelCollapsed;
+  chatPanel.hidden = chatPanelCollapsed;
   mustGet<HTMLElement>("#projects-rail").hidden = !projectsPanelCollapsed;
   mustGet<HTMLElement>("#canvas-rail").hidden = !canvasPanelCollapsed;
-  mustGet<HTMLElement>("#chat-rail").hidden = !chatPanelCollapsed || packScreen;
+  mustGet<HTMLElement>("#chat-rail").hidden = !chatPanelCollapsed;
   for (const panel of ["canvas", "chat"] as const) {
     const maximized = maximizedPanel === panel;
     const control = mustGet<HTMLButtonElement>(`#maximize-${panel}`);
@@ -2288,7 +2395,7 @@ function syncPanelLayout(): void {
 
   mustGet<HTMLButtonElement>("#show-projects").hidden = !projectsPanelCollapsed;
   mustGet<HTMLButtonElement>("#show-canvas").hidden = !canvasPanelCollapsed;
-  mustGet<HTMLButtonElement>("#show-chat").hidden = !chatPanelCollapsed || packScreen;
+  mustGet<HTMLButtonElement>("#show-chat").hidden = !chatPanelCollapsed;
   mustGet<HTMLButtonElement>("#collapse-canvas").hidden = canvasPanelCollapsed;
   mustGet<HTMLButtonElement>("#collapse-chat").hidden = chatPanelCollapsed;
   mustGet<HTMLButtonElement>("#collapse-canvas").setAttribute("aria-expanded", String(!canvasPanelCollapsed));
@@ -2478,13 +2585,33 @@ function renderCanvasHost(): void {
     ? project.editions.find((edition) => edition.id === selectedEditionId)
     : undefined;
   const browserOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null;
+  const canvasHeader = mustGet<HTMLElement>("#canvas-header");
+  canvasHeader.classList.toggle("pack-mode", packScreen);
+  canvasTitle.hidden = packScreen;
   const ownsActiveCanvas = Boolean(
     selectedEdition &&
     active?.type === "edition" &&
     active.editionId === selectedEdition.id
   );
   const showEditionTabs = Boolean(selectedEdition && ownsActiveCanvas && !packScreen);
-  if (showEditionTabs && selectedEdition) {
+  if (packScreen) {
+    canvasTabs.setAttribute("aria-label", "Pack workspace views");
+    for (const [label, target] of [["Editor", "editor"], ["References", "references"]] as const) {
+      const active = packView === target && !(browserOpen && m1dBrowserTabActive);
+      const tab = button(label, () => {
+        selectPackViewTab(target);
+      }, { className: `canvas-tab${active ? " active" : ""}` });
+      tab.id = `canvas-tab-pack-${target}`;
+      tab.dataset.packView = target;
+      tab.setAttribute("role", "tab");
+      tab.setAttribute("aria-selected", String(active));
+      tab.setAttribute("tabindex", active ? "0" : "-1");
+      tab.setAttribute("aria-controls", "content");
+      if (active) tab.setAttribute("aria-current", "page");
+      canvasTabs.append(tab);
+    }
+  } else if (showEditionTabs && selectedEdition) {
+    canvasTabs.setAttribute("aria-label", "Workspace tabs");
     const tab = button("Editor", () => {
       leaveBrowserBeforeCanvasChange(() => {
         m1dBrowserTabActive = false;
@@ -2503,6 +2630,7 @@ function renderCanvasHost(): void {
     if (!m1dBrowserTabActive) tab.setAttribute("aria-current", "page");
     canvasTabs.append(tab);
   } else if (browserOpen) {
+    canvasTabs.setAttribute("aria-label", "Workspace tabs");
     const workspaceLabel = packScreen ? "Pack workspace"
       : active ? canvasLabel(active)
         : "Workspace";
@@ -2546,7 +2674,7 @@ function renderCanvasHost(): void {
   }
   const homeView = isHomeDestination() && !packScreen;
   const browserVisible = !homeView && browserOpen && m1dBrowserTabActive;
-  canvasTabs.hidden = homeView || (!showEditionTabs && !browserOpen);
+  canvasTabs.hidden = !packScreen && (homeView || (!showEditionTabs && !browserOpen));
   canvasTabs.classList.toggle("has-browser-tab", browserOpen);
   canvasWorkArea.hidden = browserVisible;
   browserHost.hidden = !browserVisible;
@@ -2578,6 +2706,15 @@ function selectWorkspaceCanvasTab(): void {
   });
 }
 
+function selectPackViewTab(target: "editor" | "references"): void {
+  leaveBrowserBeforeCanvasChange(() => {
+    m1dBrowserTabActive = false;
+    packView = target;
+    render();
+    document.getElementById(`canvas-tab-pack-${target}`)?.focus();
+  });
+}
+
 function leaveBrowserBeforeCanvasChange(changeCanvas: () => void): void {
   const browserId = m1dReferenceBrowserState?.browserId;
   if (!m1dBrowserTabActive || !browserId || !m1dBrowserAgentState.sharing ||
@@ -2605,7 +2742,10 @@ function handleEditionCanvasTabKeydown(event: KeyboardEvent): void {
       : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
   event.preventDefault();
   const selectedTab = tabs[next];
-  if (selectedTab?.id === "canvas-tab-browser") {
+  if (packScreen && (selectedTab?.dataset.packView === "editor" ||
+      selectedTab?.dataset.packView === "references")) {
+    selectPackViewTab(selectedTab.dataset.packView);
+  } else if (selectedTab?.id === "canvas-tab-browser") {
     selectBrowserCanvasTab();
   } else if (selectedTab?.id === "canvas-tab-workspace") {
     selectWorkspaceCanvasTab();
@@ -3069,6 +3209,14 @@ function voiceControllerStatusText(): string {
   }
   if (state.notice) return state.notice;
   if (state.phase === "requesting-permission") return "Waiting for microphone permission.";
+  if (state.phase === "preparing") {
+    if (state.preparation === "downloading") {
+      return state.progress === undefined
+        ? "Downloading the speech model."
+        : `Downloading the speech model: ${Math.round(state.progress)}%.`;
+    }
+    return "Loading the speech model.";
+  }
   if (state.phase === "recording") return "Recording. Select Stop when finished.";
   if (state.phase === "transcribing") return "Transcribing locally.";
   if (state.phase === "cancelling") return "Stopping voice input and confirming cleanup.";
@@ -3078,41 +3226,278 @@ function voiceControllerStatusText(): string {
     case "permission-denied": return "Microphone permission was denied. Allow access in Windows settings, then try again.";
     case "device-lost": return "The microphone is not available. Check the device, then try again.";
     case "cleanup-failed": return "Voice cleanup needs confirmation. Voice input is blocked until cleanup succeeds.";
-    case "not-ready": return "Local voice input is not ready. Check its setup in Settings.";
+    case "not-ready": return "Local dictation is not available on this device.";
+    case "model-not-found": return "The speech model was not found. Try again.";
+    case "network": return `Could not download the speech model. Check your connection.${state.detail ? ` ${state.detail}` : ""}`;
+    case "disk": return `Could not save the speech model. Check your available disk space.${state.detail ? ` ${state.detail}` : ""}`;
     case "invalid-audio": return "The audio was not valid. Try again.";
     case "audio-limit": return "The recording reached its audio limit.";
     case "backpressure": return "Audio could not be sent in time. Try again.";
     case "invalid-output": return "The local engine returned invalid text.";
     case "output-limit": return "The local engine returned too much text.";
-    case "timeout": return "Local transcription took too long.";
+    case "timeout": return state.detail ?? "Local transcription took too long.";
     case "resource-limit": return "The local engine reached a resource limit.";
-    case "engine-failed": return "Local transcription failed. Try again.";
+    case "engine-failed": return `Local transcription failed.${state.detail ? ` ${state.detail}` : ""}`;
     case "capture-error": return "Audio capture failed. Check the microphone, then try again.";
     default: return "Local voice input failed. Try again.";
   }
 }
 
+let voiceAnnouncementPhase = "";
+let voiceAnnouncementTimer: ReturnType<typeof setTimeout> | null = null;
+let voiceAnnouncedProgress = -1;
+let voiceModelDownloadSucceeded = false;
+let voiceModelDownloadSuccessTimer: ReturnType<typeof setTimeout> | null = null;
+
+function renderVoiceSettingsControlsUi(downloadActive = false): void {
+  const state = localVoiceController?.state;
+  const progressAvailable = downloadActive && state?.phase === "preparing" &&
+    state.preparation === "downloading" && typeof state.progress === "number" &&
+    Number.isFinite(state.progress);
+  voiceSettingsControls.modelRadio.checked =
+    voicePreferences.selectedModel === voiceSettingsControls.modelRadio.value;
+  voiceSettingsControls.modelStatus.textContent = downloadActive
+    ? progressAvailable ? `Downloading ${Math.round(state!.progress!)}%` : "Downloading…"
+    : localVoiceModelInstalled === true ? "Installed"
+    : localVoiceModelInstalled === false ? "Not installed · about 800 MB"
+    : "Checking…";
+  voiceSettingsControls.downloadButton.hidden = localVoiceModelInstalled === true;
+  updateFluentButton(voiceSettingsControls.downloadButton, {
+    icon: "download",
+    disabled: downloadActive || voiceSetupAttemptPending || voiceModelInstallPending ||
+      Boolean(localVoiceController?.sendBlocked),
+    ariaLabel: "Download Nemotron 3.5 (Multilingual)",
+    tooltip: "Download Nemotron 3.5 (Multilingual)",
+    children: "Download"
+  });
+  voiceSettingsControls.cancelDownloadButton.hidden = !downloadActive;
+  voiceSettingsControls.cancelDownloadButton.disabled = state?.phase === "cancelling";
+  voiceSettingsControls.installSourceButton.disabled = downloadActive || voiceModelInstallPending;
+  if (voiceModelInstallPending || downloadActive) {
+    voiceSettingsControls.installOptions.hidden = true;
+    voiceSettingsControls.installSourceButton.setAttribute("aria-expanded", "false");
+  }
+  voiceSettingsControls.installZipButton.disabled = voiceModelInstallPending || downloadActive;
+  voiceSettingsControls.installFolderButton.disabled = voiceModelInstallPending || downloadActive;
+  voiceSettingsControls.installCancelButton.hidden = !voiceModelInstallPending;
+  voiceSettingsControls.deviceSelect.disabled = voiceMicrophoneTestPending;
+  voiceSettingsControls.deviceSelect.value = voiceInputDevices.some((device) =>
+    device.deviceId === voicePreferences.deviceId) ? voicePreferences.deviceId : "";
+  voiceSettingsControls.deviceNote.textContent = voiceDeviceNote;
+  voiceSettingsControls.deviceNote.hidden = !voiceDeviceNote;
+  voiceSettingsControls.testButton.disabled = voiceMicrophoneTestPending;
+  voiceSettingsControls.testStatus.hidden = !voiceSettingsControls.testStatus.textContent;
+  voiceSettingsControls.pushToTalkSwitch.checked = voicePreferences.pushToTalk;
+  voiceSettingsControls.pushToTalkSwitch.disabled = Boolean(localVoiceController?.sendBlocked);
+  if (voiceShortcutRecording) {
+    voiceSettingsControls.shortcutButton.textContent = "Press a shortcut, or Escape to cancel";
+  } else {
+    const keys = formatVoiceShortcut(voicePreferences.shortcut).split(" + ");
+    voiceSettingsControls.shortcutButton.replaceChildren(...keys.flatMap((key, index) => {
+      const chip = document.createElement("span");
+      chip.className = "voice-shortcut-key";
+      chip.textContent = key;
+      if (index === 0) return [chip];
+      const separator = document.createElement("span");
+      separator.className = "voice-shortcut-joiner";
+      separator.setAttribute("aria-hidden", "true");
+      separator.textContent = "+";
+      return [separator, chip];
+    }));
+  }
+  voiceSettingsControls.shortcutButton.setAttribute("aria-label", voiceShortcutRecording
+    ? "Press a keyboard shortcut, or Escape to cancel"
+    : `Keyboard shortcut: ${formatVoiceShortcut(voicePreferences.shortcut)}`);
+  voiceSettingsControls.shortcutStatus.hidden = !voiceSettingsControls.shortcutStatus.textContent;
+}
+
+async function refreshVoiceInputDevices(): Promise<void> {
+  try {
+    voiceInputDevices = (await navigator.mediaDevices.enumerateDevices())
+      .filter((device) => device.kind === "audioinput" && device.deviceId && device.deviceId !== "default");
+    const select = voiceSettingsControls.deviceSelect;
+    select.replaceChildren(new Option("System default", ""));
+    voiceInputDevices.forEach((device, index) => {
+      const option = new Option(device.label || `Microphone ${index + 1}`, device.deviceId);
+      select.append(option);
+    });
+    const selectedExists = !voicePreferences.deviceId ||
+      voiceInputDevices.some((device) => device.deviceId === voicePreferences.deviceId);
+    if (!selectedExists) {
+      voiceDeviceNote = "The selected microphone is unavailable. System default is in use.";
+    } else if (voiceDeviceNote.startsWith("The selected microphone is unavailable.")) {
+      voiceDeviceNote = "";
+    }
+    renderVoiceSettingsControlsUi();
+  } catch {
+    voiceInputDevices = [];
+    voiceDeviceNote = "Could not list microphones. System default is in use.";
+    renderVoiceSettingsControlsUi();
+  }
+}
+
+async function saveVoicePreferences(value: unknown): Promise<boolean> {
+  let next: VoicePreferences;
+  try {
+    next = parseVoicePreferences(value);
+  } catch {
+    setNotice("Voice settings are not valid.", true);
+    return false;
+  }
+  const previous = voicePreferences;
+  const generation = ++voicePreferencesSaveGeneration;
+  voicePreferences = next;
+  renderVoiceSettingsControlsUi();
+  try {
+    await window.demoCreator.setVoicePreferences(next);
+    return true;
+  } catch {
+    if (generation === voicePreferencesSaveGeneration) {
+      voicePreferences = previous;
+      renderVoiceSettingsControlsUi();
+      setNotice("Voice settings could not be saved.", true);
+    }
+    return false;
+  }
+}
+
+async function loadVoicePreferences(): Promise<void> {
+  try {
+    voicePreferences = parseVoicePreferences(await window.demoCreator.getVoicePreferences());
+  } catch {
+    setNotice("Voice settings could not be loaded.", true);
+  }
+  renderVoiceSettingsControlsUi();
+  await refreshVoiceInputDevices();
+}
+
 function renderVoiceControllerUi(): void {
   const state = localVoiceController?.state ?? { phase: "idle" as const };
   const recording = state.phase === "recording";
-  const microphoneUnavailable = chatRequestActive || chatBusy ||
-    state.phase === "requesting-permission" ||
+  const preparing = state.phase === "preparing";
+  if (voiceModelDownloadPending && state.phase === "recording") {
+    invalidateVoiceSetupStatus();
+    localVoiceModelInstalled = true;
+    voiceModelDownloadPending = false;
+    voiceModelDownloadSucceeded = true;
+    if (voiceModelDownloadSuccessTimer) clearTimeout(voiceModelDownloadSuccessTimer);
+    voiceModelDownloadSuccessTimer = setTimeout(() => {
+      voiceModelDownloadSucceeded = false;
+      voiceModelDownloadSuccessTimer = null;
+      renderChatPanel();
+    }, 3000);
+  } else if (voiceModelDownloadPending && (state.phase === "error" || state.phase === "cancelled")) {
+    voiceModelDownloadPending = false;
+  }
+  if (state.phase !== "recording" && voiceModelDownloadSuccessTimer) {
+    clearTimeout(voiceModelDownloadSuccessTimer);
+    voiceModelDownloadSuccessTimer = null;
+    voiceModelDownloadSucceeded = false;
+  }
+  if (state.phase === "error" && state.error === "model-not-found" && localVoiceModelInstalled !== false) {
+    invalidateVoiceSetupStatus();
+    localVoiceModelInstalled = false;
+  }
+  const downloadActive = voiceModelDownloadPending &&
+    (state.phase === "requesting-permission" || preparing || state.phase === "cancelling");
+  chatVoiceInlineDownload.hidden = !downloadActive;
+  chatVoiceInlineDownload.disabled = state.phase === "cancelling";
+  chatVoiceDownloadCancelButton.disabled = state.phase === "cancelling";
+  const progressAvailable = downloadActive && preparing && state.preparation === "downloading" &&
+    typeof state.progress === "number" && Number.isFinite(state.progress);
+  if (progressAvailable) {
+    const progress = Math.max(0, Math.min(100, state.progress!));
+    const roundedProgress = Math.round(progress);
+    chatVoiceDownloadRing.dataset.indeterminate = "false";
+    chatVoiceDownloadRing.style.setProperty("--voice-download-progress", String(progress / 100));
+    chatVoiceDownloadInlineLabel.textContent = `Downloading ${roundedProgress}%`;
+    chatVoiceInlineDownload.setAttribute("aria-label", `Cancel download, ${roundedProgress}% downloaded`);
+  } else {
+    chatVoiceDownloadRing.dataset.indeterminate = "true";
+    chatVoiceDownloadRing.style.removeProperty("--voice-download-progress");
+    const loading = preparing && state.preparation === "loading";
+    chatVoiceDownloadInlineLabel.textContent = loading ? "Loading speech model…" : "Downloading…";
+    chatVoiceInlineDownload.setAttribute("aria-label", loading ? "Cancel model loading" : "Cancel download");
+  }
+  renderVoiceSettingsControlsUi(downloadActive);
+  const microphoneUnavailable = chatRequestActive || chatBusy || packChatRequestActive || packChatBusy ||
+    welcomeRequestActive || welcomeStopping || welcomeChatLoading || voiceModelInstallPending ||
+    (state.phase === "requesting-permission" && !downloadActive) ||
     state.phase === "transcribing" ||
     state.phase === "cancelling" ||
     state.phase === "review" ||
     (state.phase === "error" && state.error === "cleanup-failed");
+  const microphoneAction = recording ? "stop"
+    : preparing ? "cancel-loading"
+    : "";
+  const microphoneLabel = recording ? "Stop"
+    : preparing ? "Cancel loading"
+    : "";
+  const microphoneAriaLabel = recording ? "Stop dictation"
+    : preparing ? "Cancel loading"
+    : "Dictate";
   updateFluentButton(chatMicrophone, {
-    icon: recording ? "stop" : "microphone",
+    icon: recording ? "stop" : preparing ? "dismiss" : "microphone",
     disabled: microphoneUnavailable,
-    ariaLabel: recording ? "Stop local dictation" : "Set up or start local voice input",
-    tooltip: recording ? "Stop and review dictation" : "Set up or start local voice input"
+    ariaLabel: microphoneAriaLabel,
+    tooltip: microphoneAriaLabel,
+    children: microphoneLabel
   });
+  if (microphoneAction) chatMicrophone.dataset.voiceAction = microphoneAction;
+  else delete chatMicrophone.dataset.voiceAction;
   const cleanupFailed = state.phase === "error" && state.error === "cleanup-failed";
-  chatVoiceCancelButton.hidden = !localVoiceController?.sendBlocked && !cleanupFailed;
-  chatVoiceCancelButton.disabled = state.phase === "cancelling";
-  chatVoiceCancelButton.textContent = cleanupFailed ? "Retry cleanup" : "Cancel voice input";
-  chatVoiceStatus.textContent = voiceControllerStatusText();
+  chatVoiceCancelButton.hidden = downloadActive || (!localVoiceController?.sendBlocked && !cleanupFailed);
+  const cancelLabel = cleanupFailed ? "Retry cleanup" : "Cancel voice input";
+  chatVoiceCancelButton.dataset.voiceAction = cleanupFailed ? "retry-cleanup" : "cancel";
+  updateFluentButton(chatVoiceCancelButton, {
+    icon: cleanupFailed ? "sync" : "dismiss",
+    disabled: state.phase === "cancelling",
+    ariaLabel: cancelLabel,
+    tooltip: cancelLabel,
+    children: cleanupFailed ? "Retry cleanup" : "Cancel"
+  });
+  chatVoiceStatus.dataset.error = String(state.phase === "error");
+  chatVoiceStatus.textContent = voiceModelDownloadSucceeded
+    ? "Speech model downloaded. Recording started."
+    : voiceControllerStatusText();
   chatVoiceStatus.hidden = chatVoiceStatus.textContent.length === 0;
+  chatVoicePreview.textContent = state.preview ?? "";
+  chatVoicePreview.hidden = !state.preview;
+  voiceInstallSettingsStatus.textContent = voiceModelInstallMessage;
+  voiceInstallSettingsStatus.dataset.error = String(voiceModelInstallMessage.startsWith("Could not install"));
+  voiceInstallSettingsStatus.hidden = !voiceModelInstallMessage;
+  const announcementPhase = preparing ? `preparing-${state.preparation}` : `${state.phase}-${state.error ?? ""}`;
+  if (announcementPhase !== voiceAnnouncementPhase) {
+    const alreadyPreparing = voiceAnnouncementPhase.startsWith("preparing-");
+    voiceAnnouncementPhase = announcementPhase;
+    const announce = () => {
+      voiceAnnouncementTimer = null;
+      const current = localVoiceController?.state;
+      if (current?.phase === "preparing" && current.preparation === "downloading") {
+        voiceAnnouncedProgress = current.progress === undefined ? -1 : Math.floor(current.progress / 10);
+        chatVoiceAnnouncement.textContent = current.progress === undefined
+          ? "Downloading the speech model."
+          : `Downloading the speech model: ${Math.round(current.progress)}%.`;
+      } else {
+        voiceAnnouncedProgress = -1;
+        chatVoiceAnnouncement.textContent = current?.phase === "preparing"
+          ? "Loading the speech model."
+          : voiceModelDownloadSucceeded
+            ? "Speech model downloaded. Recording started."
+            : voiceControllerStatusText();
+      }
+    };
+    if (preparing && !alreadyPreparing) {
+      voiceAnnouncementTimer = setTimeout(announce, 500);
+    } else if (!preparing || !voiceAnnouncementTimer) {
+      if (voiceAnnouncementTimer) clearTimeout(voiceAnnouncementTimer);
+      announce();
+    }
+  } else if (preparing && state.preparation === "downloading" && !voiceAnnouncementTimer &&
+      state.progress !== undefined && Math.floor(state.progress / 10) > voiceAnnouncedProgress) {
+    voiceAnnouncedProgress = Math.floor(state.progress / 10);
+    chatVoiceAnnouncement.textContent = `Downloading the speech model: ${Math.round(state.progress)}%.`;
+  }
   chatVoiceReview.hidden = state.phase !== "review";
   chatVoiceTranscript.value = state.phase === "review" ? state.transcript ?? "" : "";
   chatVoiceInsertButton.disabled = state.phase !== "review";
@@ -3127,7 +3512,6 @@ function renderChatPanel(): void {
   chatContextButton.hidden = isPackChat;
   chatMentionTokensContainer.hidden = isPackChat;
   chatImageTiles.hidden = isPackChat;
-  chatMicrophone.hidden = isPackChat;
   chatStateStatus.hidden = isPackChat;
   newChatButton.hidden = isWelcome || isPackChat;
   const newChatDisabledReason = isPackChat ? "Pack Chat uses its Pack workspace history."
@@ -3220,8 +3604,12 @@ function renderChatPanel(): void {
   });
   const effortField = mustGet<HTMLElement>("#chat-effort-field");
   effortField.hidden = !activeModel?.supportsReasoningEffort;
+  if (localVoiceController) {
+    void localVoiceController.onTargetChanged().finally(renderVoiceControllerUi);
+  }
   if (isPackChat) {
     renderPackChatControls();
+    renderVoiceControllerUi();
     return;
   }
   chatModelCapabilityDescription.textContent = [
@@ -3324,9 +3712,6 @@ function renderChatPanel(): void {
         : "No edition story is included.";
   renderChatScopeDisclosure(selection);
 
-  if (localVoiceController) {
-    void localVoiceController.onTargetChanged().finally(renderVoiceControllerUi);
-  }
   const canSend = isClearChatCommand(chatMessageInput.value)
     ? Boolean(
       project &&
@@ -3530,7 +3915,7 @@ async function startNewStoryChat(): Promise<void> {
   } catch (error) {
     metadataNeedsRetry = true;
     retryChatStateButton.classList.remove("hidden");
-    setChatStateMessage("Chat and canvas state not saved. Retry metadata saving.");
+    setChatStateMessage("Chat and canvas state not saved. Retry metadata saving.", true);
     setNotice(error instanceof Error ? error.message : "The new chat could not be saved.", true);
   } finally {
     newChatResetPending = false;
@@ -3609,9 +3994,13 @@ function markComposerDraftChange(previous: string, next: string): void {
 const voiceComposerPort: VoiceComposerPort = {
   snapshot: (): VoiceComposerSnapshot => {
     const selection = getChatSelection();
+    const projectId = project?.id ?? null;
     return {
-      projectId: project?.id ?? null,
-      editionIds: [...selection.editionIds],
+      projectId,
+      editionIds: projectId ? [...selection.editionIds] : [],
+      contextId: packScreen
+        ? `pack:${packChatWorkspaceSnapshot?.workspaceId ?? ""}`
+        : isHomeDestination() ? "home" : `project:${projectId ?? ""}`,
       text: chatMessageInput.value,
       draftRevision: composerDraftRevision,
       selectionRevision: composerSelectionRevision,
@@ -4245,6 +4634,7 @@ function renderSelectedImageTiles(): void {
 
 function removeReferenceFromChat(referenceId: string): void {
   selectedResourceContent.delete(referenceId);
+  syncReferenceImageSelectionButtons();
   const matching = chatMentions
     .filter((mention): mention is Extract<ChatMention, { kind: "reference" }> =>
       mention.kind === "reference" && mention.referenceId === referenceId)
@@ -4432,13 +4822,14 @@ function replacePackChatState(state: PackChatStateV1): void {
 }
 
 function queuePackChatDraftSave(): void {
-  if (!packChatState || !packSnapshot) return;
+  if (!packChatState || !packChatWorkspaceSnapshot ||
+      packChatState.workspaceId !== packChatWorkspaceSnapshot.workspaceId) return;
   packChatState = { ...packChatState, draft: chatMessageInput.value };
   const generation = ++packChatDraftGeneration;
   if (packChatDraftSaveTimer !== null) window.clearTimeout(packChatDraftSaveTimer);
   packChatDraftSaveTimer = window.setTimeout(() => {
     packChatDraftSaveTimer = null;
-    const snapshot = packSnapshot;
+    const snapshot = packChatWorkspaceSnapshot;
     const draft = packChatState?.draft;
     if (!snapshot || draft === undefined || !packScreen) return;
     void window.demoCreator.savePackChatDraft(packChatWorkspaceBinding(snapshot), draft)
@@ -4454,7 +4845,9 @@ function queuePackChatDraftSave(): void {
 }
 
 async function preparePackChatMessage(): Promise<void> {
-  if (!packSnapshot || !packChatState || packChatBusy || !copilotReady || !selectedModelId) return;
+  if (!packChatWorkspaceSnapshot || !packChatState ||
+      packChatState.workspaceId !== packChatWorkspaceSnapshot.workspaceId ||
+      packChatBusy || !copilotReady || !selectedModelId || localVoiceController?.sendBlocked) return;
   const message = chatMessageInput.value.trim();
   if (!message) return;
   packChatBusy = true;
@@ -4466,7 +4859,7 @@ async function preparePackChatMessage(): Promise<void> {
   }
   renderChatPanel();
   try {
-    const binding = packChatWorkspaceBinding(packSnapshot);
+    const binding = packChatWorkspaceBinding(packChatWorkspaceSnapshot);
     packChatReview = await window.demoCreator.preparePackChat({ binding, message, modelId: selectedModelId });
     replacePackChatState(await window.demoCreator.loadPackChat(binding));
   } catch (error) {
@@ -4479,7 +4872,7 @@ async function preparePackChatMessage(): Promise<void> {
 
 async function sendReviewedPackChat(): Promise<void> {
   const review = packChatReview;
-  if (!review || packChatBusy) return;
+  if (!review || packChatBusy || localVoiceController?.sendBlocked) return;
   packChatBusy = true;
   packChatRequestActive = true;
   packChatRequestId = review.reviewId;
@@ -4544,7 +4937,15 @@ async function updatePackChatChangeSet(
       ? await window.demoCreator.acceptPackChatChangeSet(request)
       : await window.demoCreator.rejectPackChatChangeSet(request);
     replacePackChatState(state);
-    if (action === "accept") packSnapshot = await window.demoCreator.getPackWorkspace();
+    if (action === "accept") {
+      if (packChatWorkspaceSnapshot && "kind" in packChatWorkspaceSnapshot) {
+        const snapshot = await window.demoCreator.getPackIconCollection();
+        if (snapshot) await updateIconPackChat(snapshot);
+      } else {
+        packSnapshot = await window.demoCreator.getPackWorkspace();
+        packChatWorkspaceSnapshot = packSnapshot;
+      }
+    }
   } catch (error) {
     packChatNotice = error instanceof Error ? error.message : "The Pack change set could not be updated.";
   } finally {
@@ -4557,19 +4958,22 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   chatHistory.setAttribute("aria-busy", String(packChatRequestActive || packChatBusy));
   chatHistory.setAttribute("aria-live", "polite");
   const nodes: HTMLElement[] = [];
-  if (!packSnapshot) {
+  const snapshot = packChatWorkspaceSnapshot;
+  if (!snapshot) {
     const empty = emptyState("copilot", "Open a Pack to start Pack Chat",
       "Create a Pack or open a saved draft. Pack Chat keeps its history with that workspace.");
     empty.classList.add("chat-empty");
     nodes.push(empty);
-  } else if (!packChatState) {
+  } else if (!packChatState || packChatState.workspaceId !== snapshot.workspaceId) {
     const progress = document.createElement("article");
     progress.className = "chat-message chat-message-assistant chat-progress";
     progress.append(fluentChatProgress("Loading Pack Chat…"));
     nodes.push(progress);
   } else if (!packChatState.messages.length) {
-    const empty = emptyState("copilot", `Ask about ${packSnapshot.brief.product.name}`,
-      "Pack Chat uses this Pack brief, its current candidate, and selected Pack evidence.");
+    const empty = emptyState("copilot", `Ask about ${snapshot.brief.product.name}`,
+      "kind" in snapshot
+        ? "Pack Chat uses this icon collection brief and selected icon details. Original file bytes stay local."
+        : "Pack Chat uses this Pack brief, its current candidate, and selected Pack evidence.");
     empty.classList.add("chat-empty");
     nodes.push(empty);
   }
@@ -4621,7 +5025,9 @@ function renderPackChatChangeSet(changeSet: PackChatStateV1["changeSets"][number
   const card = document.createElement("section");
   card.className = "chat-proposal-summary";
   card.setAttribute("aria-label", "Pack change set");
-  const currentBinding = packSnapshot ? packChatWorkspaceBinding(packSnapshot) : null;
+  const currentBinding = packChatWorkspaceSnapshot
+    ? packChatWorkspaceBinding(packChatWorkspaceSnapshot)
+    : null;
   const stale = !currentBinding || JSON.stringify(changeSet.binding) !== JSON.stringify(currentBinding);
   card.append(
     textElement("h3", "Proposed Pack change"),
@@ -4631,12 +5037,27 @@ function renderPackChatChangeSet(changeSet: PackChatStateV1["changeSets"][number
       : `Status: ${changeSet.status}.`, "chat-message-outcome"),
   );
   const details = document.createElement("details");
-  details.append(
-    textElement("summary", "View candidate details"),
-    textElement("p", `Pack: ${changeSet.candidate.identity.name}`, "chat-card-context"),
-    textElement("p", `Components: ${changeSet.candidate.components.map((item) => item.name).join(", ")}`,
-      "chat-card-context"),
-  );
+  if ("change" in changeSet) {
+    const snapshot = packChatWorkspaceSnapshot;
+    const change = changeSet.change;
+    const detail = change.kind === "select-icons"
+      ? snapshot && "kind" in snapshot
+        ? `Select: ${change.assetIds.map((assetId) =>
+          snapshot.assets.find((asset) => asset.assetId === assetId)?.name ?? assetId).join(", ") || "no icons"}`
+        : "Select icons in this collection."
+      : `Replace the source for ${change.assetId} with originals from ${change.sourceLabel}.`;
+    details.append(
+      textElement("summary", "View proposed icon change"),
+      textElement("p", detail, "chat-card-context"),
+    );
+  } else {
+    details.append(
+      textElement("summary", "View candidate details"),
+      textElement("p", `Pack: ${changeSet.candidate.identity.name}`, "chat-card-context"),
+      textElement("p", `Components: ${changeSet.candidate.components.map((item) => item.name).join(", ")}`,
+        "chat-card-context"),
+    );
+  }
   card.append(details);
   if (changeSet.status === "proposed" && currentBinding) {
     const request: PackChatChangeSetRequestV1 = {
@@ -4681,7 +5102,7 @@ function renderPackChatLiveCard(): void {
     actions.append(
       button("Send reviewed message", () => void run(sendReviewedPackChat), {
         className: "button button-primary",
-        disabled: packChatBusy || packChatRequestActive,
+        disabled: packChatBusy || packChatRequestActive || Boolean(localVoiceController?.sendBlocked),
       }),
       button("Edit message", () => {
         packChatReview = null;
@@ -4699,12 +5120,13 @@ function renderPackChatLiveCard(): void {
         disabled: packChatBusy,
       }),
     );
-  } else if (!packSnapshot) {
+  } else if (!packChatWorkspaceSnapshot) {
     chatLiveCard.append(
       textElement("h3", "Pack Chat"),
       textElement("p", "Create a Pack or open a saved draft to start a workspace conversation.", "chat-card-context"),
     );
-  } else if (!packChatState) {
+  } else if (!packChatState ||
+      (packChatWorkspaceSnapshot && packChatState.workspaceId !== packChatWorkspaceSnapshot.workspaceId)) {
     chatLiveCard.append(fluentChatProgress("Loading Pack Chat…"));
   } else if (!packChatNotice) {
     chatLiveCard.hidden = true;
@@ -4721,35 +5143,36 @@ function renderPackChatControls(): void {
   chatImageTiles.hidden = true;
   mustGet<HTMLElement>("#chat-page-snapshot").replaceChildren();
   mustGet<HTMLElement>("#chat-description-draft").hidden = true;
-  chatMicrophone.hidden = true;
-  chatVoiceCancelButton.hidden = true;
-  chatVoiceStatus.hidden = true;
-  chatVoiceReview.hidden = true;
   retryChatStateButton.classList.add("hidden");
   chatStateStatus.hidden = true;
   chatPreview.hidden = true;
   chatRequestStatus.textContent = "";
-  const draft = packChatState?.draft ?? "";
+  const chatReady = Boolean(packChatWorkspaceSnapshot && packChatState &&
+    packChatState.workspaceId === packChatWorkspaceSnapshot.workspaceId);
+  const draft = chatReady ? packChatState!.draft : "";
   if (chatMessageInput.value !== draft) {
+    markComposerDraftChange(chatMessageInput.value, draft);
     chatMessageInput.value = draft;
     composerValueBeforeInput = draft;
     resizeChatComposer();
   }
-  chatMessageInput.disabled = !packSnapshot || !packChatState || packChatBusy || packChatRequestActive;
+  chatMessageInput.disabled = !chatReady || packChatBusy || packChatRequestActive;
   chatModeSelect.disabled = true;
   const sendButton = mustGet<HTMLButtonElement>("#chat-send");
   const canReview = Boolean(
-    packSnapshot && packChatState && chatMessageInput.value.trim() &&
-    copilotReady && selectedModelId && !packChatBusy && !packChatRequestActive
+    chatReady && chatMessageInput.value.trim() &&
+    copilotReady && selectedModelId && !packChatBusy && !packChatRequestActive &&
+    !localVoiceController?.sendBlocked
   );
   updateFluentButton(sendButton, {
     icon: packChatRequestActive ? "stop" : "send",
     disabled: packChatRequestActive ? packChatBusy : !canReview,
     ariaLabel: packChatRequestActive ? "Stop Pack Chat response" : "Review Pack Chat message",
     tooltip: packChatRequestActive ? "Stop Pack Chat response"
-      : !packSnapshot ? "Open a Pack workspace"
+      : !packChatWorkspaceSnapshot ? "Open a Pack workspace"
       : !copilotReady || !selectedModelId ? "Check Copilot and choose a model"
       : !chatMessageInput.value.trim() ? "Enter a message"
+      : localVoiceController?.sendBlocked ? "Stop local voice input before sending"
       : packChatBusy ? "Wait for the current Pack Chat action"
       : "Review this message before Send"
   });
@@ -5036,7 +5459,7 @@ function retireChatProposal(candidateId: string, outcome: "applied" | "discarded
 function retainChatMetadataError(message: string): void {
   metadataNeedsRetry = true;
   retryChatStateButton.classList.remove("hidden");
-  setChatStateMessage(message);
+  setChatStateMessage(message, true);
   setNotice(message, true);
 }
 
@@ -6791,8 +7214,9 @@ function formatChatTime(value: string): string {
     : timestamp.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-function setChatStateMessage(text: string): void {
+function setChatStateMessage(text: string, isError = false): void {
   chatStateStatus.textContent = text;
+  chatStateStatus.dataset.error = String(isError && text.length > 0);
 }
 
 function appendChatMessage(
@@ -6871,7 +7295,7 @@ function persistChatState(sourceCommitted = false): Promise<boolean> {
     retryChatStateButton.classList.remove("hidden");
     setChatStateMessage(sourceCommitted
       ? "Project saved; chat and canvas state not saved. Retry metadata saving."
-      : "Chat and canvas state not saved. Retry metadata saving.");
+      : "Chat and canvas state not saved. Retry metadata saving.", true);
     if (sourceCommitted) {
       setNotice("Project saved; chat and canvas state not saved.", true);
     }
@@ -6925,7 +7349,7 @@ async function loadChatState(freshProject = false): Promise<string> {
   const notice = freshProject && restored.status === "missing" ? "" : restored.notice;
   if (chatMetadataRestoreFailure) {
     const recovery = notice || "Saved chat and canvas state could not be loaded. Retry loading chat history.";
-    setChatStateMessage(recovery);
+    setChatStateMessage(recovery, true);
     setNotice(recovery, true);
   } else if (notice) {
     setNotice(notice);
@@ -7068,7 +7492,7 @@ async function persistWelcomeChatState(): Promise<boolean> {
       retryChatStateButton.classList.remove("hidden");
       setChatStateMessage(error instanceof Error
         ? `Welcome Chat not saved. Retry saving. ${error.message}`
-        : "Welcome Chat not saved. Retry saving.");
+        : "Welcome Chat not saved. Retry saving.", true);
       updateFluentButton(mustGet<HTMLButtonElement>("#chat-send"), { disabled: true });
     }
     return false;
@@ -8411,7 +8835,8 @@ function renderSettingsProjectList(): void {
         projectPathIdentity(settingsProjectFilePath) === projectPathIdentity(entry.projectFilePath)) {
       row.setAttribute("aria-current", "page");
     }
-    row.disabled = settingsWorkBusy || settingsProjectState?.status === "pending";
+    row.disabled = settingsWorkBusy || (settingsProjectState?.status === "pending" &&
+      projectPathIdentity(settingsProjectFilePath ?? "") !== projectPathIdentity(entry.projectFilePath));
     settingsProjectList.append(row);
   }
   applySettingsSearch();
@@ -8420,28 +8845,99 @@ function renderSettingsProjectList(): void {
 function applySettingsSearch(): void {
   const query = settingsSearchQuery;
   const copilotMatches = !query ||
-    "copilot github stored sign in available models voice local dictation whisper offline microphone model download pack preview isolation sandbox show request diagnostics prompts instructions response schemas".includes(query);
+    "copilot github stored sign in available models account chat diagnostics prompts instructions response schemas".includes(query);
+  const voiceMatches = !query ||
+    "voice input microphone local dictation foundry nemotron offline model download speech".includes(query);
+  const packPreviewMatches = !query ||
+    "pack preview isolation sandbox isolated non-isolated session".includes(query);
   const entries = knownProjects();
   const projectsMatch = !query ||
-    "projects automatically generate resource titles descriptions default edition delete recent".includes(query) ||
+    "projects automatically generate resource titles descriptions default edition delete recent migration".includes(query) ||
     entries.some((entry) => `${entry.name} ${entry.projectFilePath}`.toLocaleLowerCase().includes(query));
-  settingsCategory.hidden = !copilotMatches;
-  settingsProjectsHeading.hidden = !projectsMatch;
-  settingsProjectList.hidden = !projectsMatch;
   const videoMatches = !query || "video ffmpeg ffprobe decoder download binary path local tools".includes(query);
   const permissionsMatch = !query || "permissions grants allow session workspace always network browser clipboard revoke".includes(query);
-  settingsPermissionsCategory.hidden = !permissionsMatch;
-  permissionPane.host.hidden = !permissionSettingsSelected || !permissionsMatch;
-  settingsPermissionsCategory.classList.toggle("active", permissionSettingsSelected);
-  settingsPermissionsCategory.setAttribute("aria-current", permissionSettingsSelected ? "page" : "false");
+  const matches: Record<SettingsSection, boolean> = {
+    copilot: copilotMatches,
+    voice: voiceMatches,
+    "pack-preview": packPreviewMatches,
+    video: videoMatches,
+    permissions: permissionsMatch,
+    project: projectsMatch
+  };
+  const previousSection = activeSettingsSection;
+  if (!matches[activeSettingsSection]) {
+    const firstMatch = (Object.keys(matches) as SettingsSection[]).find((section) => matches[section]);
+    if (firstMatch) activeSettingsSection = firstMatch;
+  }
+
+  settingsCategory.hidden = !copilotMatches;
+  settingsVoiceCategory.hidden = !voiceMatches;
+  settingsPackPreviewCategory.hidden = !packPreviewMatches;
   settingsVideoCategory.hidden = !videoMatches;
-  const hasResults = permissionSettingsSelected ? permissionsMatch : videoSettingsSelected ? videoMatches : settingsProjectFilePath ? projectsMatch : copilotMatches;
-  videoToolsPane.host.hidden = !videoSettingsSelected || !videoMatches;
-  settingsVideoCategory.classList.toggle("active", videoSettingsSelected);
-  settingsVideoCategory.setAttribute("aria-current", videoSettingsSelected ? "page" : "false");
-  settingsCopilotResults.hidden = permissionSettingsSelected || videoSettingsSelected || Boolean(settingsProjectFilePath) || !copilotMatches;
-  settingsProjectResults.hidden = !settingsProjectFilePath || !projectsMatch;
-  settingsSearchNoResults.hidden = hasResults;
+  settingsPermissionsCategory.hidden = !permissionsMatch;
+  settingsProjectsHeading.hidden = !projectsMatch;
+  settingsProjectList.hidden = !projectsMatch;
+  settingsCategory.classList.toggle("active", activeSettingsSection === "copilot");
+  settingsCategory.setAttribute("aria-current", activeSettingsSection === "copilot" ? "page" : "false");
+  settingsVoiceCategory.classList.toggle("active", activeSettingsSection === "voice");
+  settingsVoiceCategory.setAttribute("aria-current", activeSettingsSection === "voice" ? "page" : "false");
+  settingsPackPreviewCategory.classList.toggle("active", activeSettingsSection === "pack-preview");
+  settingsPackPreviewCategory.setAttribute("aria-current", activeSettingsSection === "pack-preview" ? "page" : "false");
+  settingsVideoCategory.classList.toggle("active", activeSettingsSection === "video");
+  settingsVideoCategory.setAttribute("aria-current", activeSettingsSection === "video" ? "page" : "false");
+  settingsPermissionsCategory.classList.toggle("active", activeSettingsSection === "permissions");
+  settingsPermissionsCategory.setAttribute("aria-current", activeSettingsSection === "permissions" ? "page" : "false");
+  settingsProjectsHeading.classList.toggle("active", activeSettingsSection === "project");
+  if (activeSettingsSection === "project" && !settingsProjectFilePath) {
+    settingsProjectsHeading.setAttribute("aria-current", "page");
+  } else {
+    settingsProjectsHeading.removeAttribute("aria-current");
+  }
+  if (activeSettingsSection === "project") {
+    const entry = settingsProjectFilePath ? knownProjects().find((item) =>
+      projectPathIdentity(item.projectFilePath) === projectPathIdentity(settingsProjectFilePath!)
+    ) : undefined;
+    settingsTitle.textContent = settingsProjectFilePath
+      ? isActiveProjectPath(settingsProjectFilePath)
+        ? project?.name ?? entry?.name ?? "Project"
+        : entry?.name ?? "Project"
+      : "Projects";
+  } else {
+    settingsTitle.textContent = ({
+      copilot: "Copilot",
+      voice: "Voice input",
+      "pack-preview": "Pack preview",
+      video: "Video tools",
+      permissions: "Permissions"
+    } as const)[activeSettingsSection];
+  }
+  settingsCopilotResults.hidden = activeSettingsSection !== "copilot" || !copilotMatches;
+  settingsVoiceResults.hidden = activeSettingsSection !== "voice" || !voiceMatches;
+  settingsPackPreviewResults.hidden = activeSettingsSection !== "pack-preview" || !packPreviewMatches;
+  videoToolsPane.host.hidden = activeSettingsSection !== "video" || !videoMatches;
+  permissionPane.host.hidden = activeSettingsSection !== "permissions" || !permissionsMatch;
+  settingsProjectResults.hidden = activeSettingsSection !== "project" || !projectsMatch;
+  settingsProjectEmpty.hidden = activeSettingsSection !== "project" || Boolean(settingsProjectFilePath);
+  settingsSearchNoResults.hidden = Object.values(matches).some(Boolean);
+  if (activeSettingsSection !== previousSection) {
+    refreshSettingsSection(activeSettingsSection);
+  }
+}
+
+function refreshSettingsSection(section: SettingsSection): void {
+  if (section === "copilot") void run(checkCopilot);
+  else if (section === "voice") void refreshLocalVoiceSetupStatus();
+  else if (section === "video") void videoToolsPane.refresh();
+  else if (section === "permissions") void permissionPane.refresh();
+}
+
+function selectSettingsSection(section: Exclude<SettingsSection, "project">, refreshWhenSelected = true): void {
+  activeSettingsSection = section;
+  applySettingsSearch();
+  renderSettingsProjectListSelection();
+  if (activeSettingsSection === section && refreshWhenSelected) {
+    refreshSettingsSection(activeSettingsSection);
+  }
 }
 
 function updateSettingsCloseControl(): void {
@@ -8452,10 +8948,10 @@ function updateSettingsCloseControl(): void {
 }
 
 function renderSettingsProjectPane(): void {
-  settingsTitle.textContent = "Copilot";
   settingsProjectControls.replaceChildren();
-  settingsProjectPath.textContent = "";
+  settingsProjectPath.replaceChildren();
   if (!settingsProjectFilePath) {
+    if (activeSettingsSection === "project") settingsTitle.textContent = "Projects";
     applySettingsSearch();
     return;
   }
@@ -8466,34 +8962,51 @@ function renderSettingsProjectPane(): void {
   const name = isActiveProjectPath(settingsProjectFilePath)
     ? project?.name ?? entry?.name ?? "Project"
     : entry?.name ?? "Project";
-  settingsTitle.textContent = name;
-  settingsProjectPath.textContent = settingsProjectFilePath;
-  settingsProjectPath.setAttribute("aria-label", settingsProjectFilePath);
-  settingsProjectPath.tabIndex = 0;
-  settingsProjectPath.setAttribute("aria-label", `Project file: ${settingsProjectFilePath}`);
+  if (activeSettingsSection === "project") settingsTitle.textContent = name;
+  const projectPathInput = fluentInput({
+    type: "text",
+    value: settingsProjectFilePath,
+    readOnly: true,
+    autoComplete: "off",
+    spellCheck: false,
+    "aria-label": `Project file: ${settingsProjectFilePath}`
+  });
+  projectPathInput.querySelector<HTMLInputElement>("input")?.setAttribute(
+    "aria-describedby",
+    "settings-project-path-help"
+  );
+  const projectPathRow = settingsRow("Project file", "Select and copy the full project file path.");
+  projectPathRow.copy.querySelector(".settings-row-description")?.setAttribute(
+    "id",
+    "settings-project-path-help"
+  );
+  projectPathRow.controls.append(projectPathInput);
+  settingsProjectPath.replaceChildren(projectPathRow.element);
 
-  const enrichment = makeSection(
+  const enrichment = settingsSection(
     "Resource metadata",
-    "This setting is saved separately from the project file."
+    "This project: changes save automatically. The setting is stored separately from the project file."
   );
   const state = settingsProjectState;
   if (settingsWorkBusy && !state) {
-    enrichment.append(textElement("p", "Loading project settings…", "settings-status"));
+    const row = settingsRow("Automatic resource enrichment");
+    row.copy.append(textElement("p", "Loading project settings…", "settings-status"));
+    enrichment.append(row.element);
   } else if (settingsProjectError) {
-    enrichment.append(textElement("p", settingsProjectError, "settings-status settings-status-error"));
+    const row = settingsRow("Automatic resource enrichment");
+    row.copy.append(textElement("p", settingsProjectError, "settings-status settings-status-error"));
     const retry = button("Retry settings read", retryProjectEnrichmentSetting, {
       className: "button button-quiet",
       disabled: settingsWorkBusy
     });
     retry.id = "retry-project-enrichment";
-    enrichment.append(retry);
+    row.controls.append(retry);
+    enrichment.append(row.element);
   } else if (state) {
-    const row = document.createElement("div");
-    row.className = "settings-connection-row";
-    const copy = document.createElement("div");
-    copy.className = "settings-connection-copy";
-    copy.append(textElement("h3", "Automatic resource enrichment"));
-    copy.append(textElement("p", "Generate resource titles and descriptions after import. This setting saves immediately."));
+    const row = settingsRow(
+      "Automatic resource enrichment",
+      "Generate resource titles and descriptions after import. This setting saves immediately."
+    );
     const checkboxField = fluentSwitch(
       "Automatically generate resource titles and descriptions",
       state.autoEnrichResources
@@ -8514,94 +9027,113 @@ function renderSettingsProjectPane(): void {
       `settings-status${state.status === "error" || state.status === "pending" ? " settings-status-error" : ""}`
     );
     status.id = "project-enrichment-status";
-    status.setAttribute("role", "status");
-    status.setAttribute("aria-live", "polite");
-    copy.append(status);
-    if (state.status === "pending" || state.status === "error") {
+    status.setAttribute("role", state.status === "error" || state.status === "pending" ? "alert" : "status");
+    status.setAttribute("aria-live", state.status === "error" || state.status === "pending" ? "assertive" : "polite");
+    row.copy.append(status);
+    if (settingsProjectError) {
+      const error = textElement("p", settingsProjectError, "settings-status settings-status-error");
+      error.setAttribute("role", "alert");
+      error.setAttribute("aria-live", "assertive");
+      row.copy.append(error);
+    }
+    if (state.status === "pending" || state.status === "error" || settingsProjectError) {
       const retry = button(
         state.status === "pending" ? "Retry save" : "Retry settings read",
         retryProjectEnrichmentSetting,
         { className: "button button-quiet", disabled: settingsWorkBusy }
       );
       retry.id = "retry-project-enrichment";
-      copy.append(retry);
+      row.controls.append(retry);
+      if (state.status === "pending" && !state.autoEnrichResources) {
+        row.controls.append(button(
+          "Turn automatic enrichment back on",
+          () => saveProjectEnrichmentSetting(true),
+          { className: "button button-primary", disabled: settingsWorkBusy }
+        ));
+      }
     }
-    row.append(copy, checkboxField);
-    enrichment.append(row);
+    row.controls.append(checkboxField);
+    enrichment.append(row.element);
   }
   settingsProjectControls.append(enrichment);
   if (isActiveProjectPath(settingsProjectFilePath) && activeProjectLayoutVersion === 1) {
-    const layout = makeSection("Physical edition folders",
+    const layout = settingsSection("Physical edition folders",
       "Explicitly migrate the saved project to a manifest and one story file per edition. Opening or saving an older project does not migrate it.");
-    layout.classList.add("settings-action-row");
-    const copy = document.createElement("div");
-    copy.className = "settings-action-copy";
-    copy.append(...Array.from(layout.childNodes));
-    layout.append(copy, button("Migrate storage layout", migrateStorageLayout, {
+    const row = settingsRow("Storage layout");
+    row.controls.append(button("Migrate storage layout", migrateStorageLayout, {
       className: "button button-quiet", disabled: isWorkspaceBusy() || isDirty()
     }));
+    layout.append(row.element);
     settingsProjectControls.append(layout);
   }
 
-  const defaultSection = makeSection(
+  const defaultSection = settingsSection(
     "Default edition",
-    "The default edition opens when you open this project."
+    "This project: the default edition opens when the project opens. Changes save automatically."
   );
   if (!isActiveProjectPath(settingsProjectFilePath)) {
-    defaultSection.append(button(
+    const row = settingsRow("Opening behavior");
+    row.controls.append(button(
       "Open project to choose its default edition",
       () => openSettingsProjectForDefault(settingsProjectFilePath!),
       { className: "button button-quiet" }
     ));
+    defaultSection.append(row.element);
   } else if (!project || project.editions.length === 0) {
-    defaultSection.append(textElement("p", "This project has no editions."));
+    const row = settingsRow("Opening behavior");
+    row.copy.append(textElement("p", "This project has no editions.", "settings-status"));
+    defaultSection.append(row.element);
   } else {
     const activeProject = project;
     const currentDefault = activeProject.editions.find((edition) => edition.id === activeProject.defaultEditionId);
-    defaultSection.append(textElement(
+    const row = settingsRow("Opening behavior");
+    row.copy.append(textElement(
       "p",
       currentDefault
         ? `Current default: ${currentDefault.name}`
         : "No default is saved. Choose an edition to set one.",
       "settings-status"
     ));
-    for (const edition of activeProject.editions) {
-      if (edition.id === activeProject.defaultEditionId) {
-        continue;
-      }
-      defaultSection.append(button(
-        `Make ${edition.name} the default`,
-        () => setDefaultEdition(edition.id),
-        { className: "button button-quiet settings-default-choice" }
-      ));
-    }
-    defaultSection.append(textElement(
-      "p",
-      "Changes to the default edition use the project Save action.",
-      "settings-section-description"
-    ));
+    const editionSelect = createFluentDropdown(
+      activeProject.editions.map((edition) => ({ value: edition.id, label: edition.name })),
+      activeProject.defaultEditionId ?? "",
+      setDefaultEdition,
+      "Default edition"
+    );
+    editionSelect.id = "settings-default-edition";
+    row.controls.append(editionSelect);
+    defaultSection.append(row.element);
   }
   settingsProjectControls.append(defaultSection);
-  const lifecycleSection = makeSection(
+  const lifecycleSection = settingsSection(
     "Project lifecycle",
-    "Remove a project from the recent list without deleting its files, or move an owned project to the Recycle Bin."
+    "This project: remove it from the recent list or move its owned folder to the Recycle Bin after confirmation."
   );
   if (recentProjects.some((item) =>
     projectPathIdentity(item.projectFilePath) === projectPathIdentity(settingsProjectFilePath!)
   )) {
-    lifecycleSection.append(button(
+    const removeRow = settingsRow("Recent project list", "Remove this project from the list. Its files stay saved.");
+    removeRow.controls.append(button(
       "Remove from recent projects",
       () => run(() => removeRecentProject(settingsProjectFilePath!)),
       { className: "button button-quiet", disabled: settingsWorkBusy }
     ));
+    lifecycleSection.append(removeRow.element);
   }
+  const deleteRow = settingsRow("Project deletion", "Move the project folder to the Recycle Bin after confirmation.");
   const deleteProject = button(
     "Delete project",
     () => run(() => requestProjectDelete(settingsProjectFilePath!)),
-    { className: "button button-danger", disabled: settingsWorkBusy }
+    {
+      className: "button button-danger",
+      disabled: settingsWorkBusy,
+      appearance: "secondary",
+      iconName: "delete"
+    }
   );
   deleteProject.id = "settings-delete-project";
-  lifecycleSection.append(deleteProject);
+  deleteRow.controls.append(deleteProject);
+  lifecycleSection.append(deleteRow.element);
   settingsProjectControls.append(lifecycleSection);
   applySettingsSearch();
   renderSettingsProjectListSelection();
@@ -8609,7 +9141,9 @@ function renderSettingsProjectPane(): void {
 
 function projectSettingsStatusText(state: ProjectSettingsState): string {
   if (state.status === "pending") {
-    return "Not saved. Automatic enrichment is suspended until you retry the save or turn it back on.";
+    return state.autoEnrichResources
+      ? "Project settings were not saved. Automatic enrichment is suspended. Retry the save."
+      : "Project settings were not saved. Automatic enrichment is suspended. Retry the save or turn it back on.";
   }
   if (state.status === "error") {
     return state.error ?? "Settings could not be read. Automatic enrichment is suspended.";
@@ -8620,12 +9154,6 @@ function projectSettingsStatusText(state: ProjectSettingsState): string {
 }
 
 function renderSettingsProjectListSelection(): void {
-  settingsCategory.classList.toggle("active", !settingsProjectFilePath && !videoSettingsSelected && !permissionSettingsSelected);
-  if (settingsProjectFilePath || videoSettingsSelected || permissionSettingsSelected) {
-    settingsCategory.removeAttribute("aria-current");
-  } else {
-    settingsCategory.setAttribute("aria-current", "page");
-  }
   for (const row of Array.from(settingsProjectList.querySelectorAll<HTMLButtonElement>(".settings-project-row"))) {
     const selected = settingsProjectFilePath !== null &&
       projectPathIdentity(row.dataset.projectPath ?? "") === projectPathIdentity(settingsProjectFilePath);
@@ -8634,7 +9162,7 @@ function renderSettingsProjectListSelection(): void {
     } else {
       row.removeAttribute("aria-current");
     }
-    row.disabled = settingsWorkBusy || settingsProjectState?.status === "pending";
+    row.disabled = settingsWorkBusy || (settingsProjectState?.status === "pending" && !selected);
   }
   updateSettingsCloseControl();
 }
@@ -8646,11 +9174,16 @@ function setDefaultEdition(editionId: string): void {
   project.defaultEditionId = editionId;
   changed();
   renderSettingsProjectPane();
+  settingsProjectControls.querySelector<HTMLElement>("#settings-default-edition button")?.focus();
   setNotice("Default edition changed. Changes save automatically.");
 }
 
 async function requestProjectDelete(projectFilePath: string): Promise<void> {
-  if (isWorkspaceBusy() || (isActiveProjectPath(projectFilePath) && blockProjectTransitionForSettings())) {
+  const isViewedSettingsProject = settingsProjectFilePath !== null &&
+    projectPathIdentity(settingsProjectFilePath) === projectPathIdentity(projectFilePath);
+  if (isWorkspaceBusy() ||
+      ((isActiveProjectPath(projectFilePath) || isViewedSettingsProject) &&
+        blockProjectTransitionForSettings())) {
     return;
   }
   if (isActiveProjectPath(projectFilePath) && !(await flushBeforeProjectSwitch())) return;
@@ -8918,7 +9451,7 @@ async function openMigratedProject(): Promise<void> {
 }
 
 async function saveProjectEnrichmentSetting(value: boolean): Promise<void> {
-  if (!settingsProjectFilePath || settingsWorkBusy || settingsProjectState?.status === "pending") {
+  if (!settingsProjectFilePath || settingsWorkBusy) {
     return;
   }
   settingsWorkBusy = true;
@@ -8959,12 +9492,13 @@ async function retryProjectEnrichmentSetting(): Promise<void> {
 }
 
 async function selectProjectSettings(filePath: string): Promise<void> {
-  permissionSettingsSelected = false;
-  videoSettingsSelected = false;
-  if (settingsProjectFilePath !== filePath && blockProjectTransitionForSettings()) {
+  const sameProject = settingsProjectFilePath !== null &&
+    projectPathIdentity(settingsProjectFilePath) === projectPathIdentity(filePath);
+  if (!sameProject && blockProjectTransitionForSettings()) {
     renderSettingsProjectListSelection();
     return;
   }
+  activeSettingsSection = "project";
   settingsProjectFilePath = filePath;
   settingsProjectState = null;
   settingsProjectError = "";
@@ -8981,39 +9515,50 @@ async function selectProjectSettings(filePath: string): Promise<void> {
   }
 }
 
-function selectCopilotSettings(): void {
-  permissionSettingsSelected = false;
-  videoSettingsSelected = false;
-  if (settingsProjectFilePath && blockProjectTransitionForSettings()) {
-    return;
-  }
-  settingsProjectFilePath = null;
-  settingsProjectState = null;
-  settingsProjectError = "";
-  settingsTitle.textContent = "Copilot";
-  settingsProjectControls.replaceChildren();
-  settingsProjectPath.textContent = "";
-  renderSettingsProjectList();
-  applySettingsSearch();
-  updateSettingsCloseControl();
-  void refreshLocalVoiceSetupStatus();
+function selectCopilotSettings(refresh = true): void {
+  selectSettingsSection("copilot", refresh);
 }
 
-async function refreshLocalVoiceSetupStatus(): Promise<VoiceSetupStatus | null> {
+async function refreshLocalVoiceSetupStatus(): Promise<LocalVoiceStatus | null> {
   const generation = ++voiceSetupStatusGeneration;
+  localVoiceRetryButton.disabled = true;
   voiceSettingsElements.status.textContent = "Checking voice input…";
   try {
     const status = await window.demoCreator.getLocalVoiceSetupStatus();
     if (generation === voiceSetupStatusGeneration) {
+      localVoiceModelInstalled = status.modelInstalled;
       renderVoiceSetupStatus(status, voiceSettingsElements);
+      localVoiceRetryButton.hidden = true;
+      voiceSettingsElements.status.className =
+        status.available ? "settings-status" : "settings-status settings-status-error";
+      voiceSettingsElements.status.setAttribute(
+        "role",
+        status.available ? "status" : "alert"
+      );
+      voiceSettingsElements.status.setAttribute(
+        "aria-live",
+        status.available ? "polite" : "assertive"
+      );
+      renderVoiceControllerUi();
     }
     return status;
   } catch {
     if (generation === voiceSetupStatusGeneration) {
       renderVoiceSetupLoadError(voiceSettingsElements);
+      localVoiceRetryButton.hidden = false;
+      voiceSettingsElements.status.className = "settings-status settings-status-error";
+      voiceSettingsElements.status.setAttribute("role", "alert");
+      voiceSettingsElements.status.setAttribute("aria-live", "assertive");
     }
     return null;
+  } finally {
+    if (generation === voiceSetupStatusGeneration) localVoiceRetryButton.disabled = false;
   }
+}
+
+function invalidateVoiceSetupStatus(): void {
+  voiceSetupStatusGeneration += 1;
+  localVoiceRetryButton.disabled = false;
 }
 
 function openSettings(
@@ -9026,6 +9571,7 @@ function openSettings(
   }
   settingsSearchInput.value = "";
   settingsSearchQuery = "";
+  activeSettingsSection = projectFilePath ? "project" : "copilot";
   renderSettingsProjectList();
   if (!settingsDialog.open) {
     settingsDialog.showModal();
@@ -9033,7 +9579,7 @@ function openSettings(
   if (projectFilePath) {
     void selectProjectSettings(projectFilePath);
   } else {
-    selectCopilotSettings();
+    selectCopilotSettings(false);
     if (checkCopilotStatus) void run(checkCopilot);
   }
 }
@@ -9514,6 +10060,7 @@ async function openPackWorkspace(): Promise<void> {
     start: chatMessageInput.selectionStart ?? chatMessageInput.value.length,
     end: chatMessageInput.selectionEnd ?? chatMessageInput.value.length,
   };
+  packChatWorkspaceSnapshot = null;
   packChatState = null;
   packChatReview = null;
   packChatNotice = "";
@@ -9543,7 +10090,21 @@ async function runPackOperation(action: () => Promise<void>): Promise<void> {
 }
 
 async function closePackWorkspace(): Promise<boolean> {
-  if (packScreen && packExitGuard && !await packExitGuard()) return false;
+  const previousView = packView;
+  const previousBrowserTabActive = m1dBrowserTabActive;
+  if (packScreen && packExitGuard) {
+    if (packView !== "editor" || m1dBrowserTabActive) {
+      packView = "editor";
+      m1dBrowserTabActive = false;
+      render();
+    }
+    if (!await packExitGuard()) {
+      packView = previousView;
+      m1dBrowserTabActive = previousBrowserTabActive;
+      render();
+      return false;
+    }
+  }
   if (packChatBusy) throw new Error("Wait for Pack Chat to finish this action before leaving.");
   if (packChatRequestActive) await stopPackChatRequest();
   await flushPackChatDraft();
@@ -9567,7 +10128,6 @@ async function closePackWorkspace(): Promise<boolean> {
   packCreatorHost = null;
   packEditorPanel = null;
   packReferencePanel = null;
-  packTabs = [];
   packReferenceGeneration++;
   packView = "editor";
   packSnapshot = null;
@@ -9587,6 +10147,7 @@ async function closePackWorkspace(): Promise<boolean> {
     packReturnComposer = null;
   }
   packChatState = null;
+  packChatWorkspaceSnapshot = null;
   packChatWorkspaceId = "";
   packChatReview = null;
   packChatRequestActive = false;
@@ -9601,9 +10162,9 @@ async function flushPackChatDraft(): Promise<void> {
     window.clearTimeout(packChatDraftSaveTimer);
     packChatDraftSaveTimer = null;
   }
-  if (!packSnapshot || !packChatState) return;
+  if (!packChatWorkspaceSnapshot || !packChatState) return;
   const state = await window.demoCreator.savePackChatDraft(
-    packChatWorkspaceBinding(packSnapshot),
+    packChatWorkspaceBinding(packChatWorkspaceSnapshot),
     chatMessageInput.value,
   );
   replacePackChatState(state);
@@ -9695,7 +10256,20 @@ async function openPackReference(referenceId: string): Promise<void> {
   }
 }
 
-function packChatWorkspaceBinding(snapshot: PackWorkspaceSnapshotV1): PackWorkspaceBindingV1 {
+function packChatWorkspaceBinding(
+  snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2,
+): PackWorkspaceBindingV1 {
+  if ("kind" in snapshot) {
+    return {
+      workspaceId: snapshot.workspaceId,
+      expectedWorkspaceRevision: snapshot.revision,
+      requestId: null,
+      candidateId: snapshot.candidate?.candidateId ?? null,
+      expectedCandidateRevision: snapshot.candidate?.revision ?? null,
+      candidateHash: snapshot.candidate?.contentHash ?? null,
+      browserEpoch: null,
+    };
+  }
   return {
     workspaceId: snapshot.workspaceId,
     expectedWorkspaceRevision: snapshot.revision,
@@ -9714,11 +10288,18 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
   packReferences = [];
   if (!snapshot) {
     packView = "editor";
+    packChatWorkspaceSnapshot = null;
     packChatState = null;
     packChatWorkspaceId = "";
     packChatReview = null;
     if (packScreen) render();
     return;
+  }
+  if (packChatWorkspaceId !== snapshot.workspaceId) {
+    packChatWorkspaceSnapshot = snapshot;
+    packChatState = null;
+    packChatWorkspaceId = "";
+    packChatReview = null;
   }
   try {
     const owner = await window.demoCreator.packWorkspace.owner();
@@ -9735,8 +10316,11 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
     if (generation !== packReferenceGeneration || !packScreen) return;
     packOwner = owner;
     packSnapshot = snapshot;
+    packChatWorkspaceSnapshot = snapshot;
     packReferences = references;
     if (packChatWorkspaceId !== snapshot.workspaceId || !packChatState) {
+      packChatState = null;
+      packChatWorkspaceId = "";
       const state = await window.demoCreator.loadPackChat(packChatWorkspaceBinding(snapshot));
       if (generation !== packReferenceGeneration || !packScreen) return;
       packChatState = state;
@@ -9749,6 +10333,45 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
   } catch (error) {
     if (generation !== packReferenceGeneration || !packScreen) return;
     packNotice = error instanceof Error ? error.message : "The references could not be loaded.";
+  }
+  if (packScreen) render();
+}
+
+async function updateIconPackChat(
+  snapshot: PackIconCollectionWorkspaceSnapshotV2 | null,
+): Promise<void> {
+  const generation = ++packReferenceGeneration;
+  if (!snapshot) {
+    if (packChatWorkspaceSnapshot && "kind" in packChatWorkspaceSnapshot) {
+      packChatWorkspaceSnapshot = null;
+      packChatState = null;
+      packChatWorkspaceId = "";
+      packChatReview = null;
+    }
+    if (packScreen) render();
+    return;
+  }
+  packChatWorkspaceSnapshot = snapshot;
+  packSnapshot = null;
+  packOwner = null;
+  packReferences = [];
+  try {
+    if (packChatWorkspaceId !== snapshot.workspaceId || !packChatState) {
+      packChatState = null;
+      packChatWorkspaceId = "";
+      const state = await window.demoCreator.loadPackChat(packChatWorkspaceBinding(snapshot));
+      if (generation !== packReferenceGeneration || !packScreen ||
+          packChatWorkspaceSnapshot?.workspaceId !== snapshot.workspaceId) return;
+      packChatState = state;
+      packChatWorkspaceId = snapshot.workspaceId;
+      packChatReview = null;
+      chatMessageInput.value = state.draft;
+      composerValueBeforeInput = state.draft;
+      resizeChatComposer();
+    }
+  } catch (error) {
+    if (generation !== packReferenceGeneration || !packScreen) return;
+    packNotice = error instanceof Error ? error.message : "Pack Chat could not load this icon draft.";
   }
   if (packScreen) render();
 }
@@ -9807,26 +10430,11 @@ function renderContent(): void {
     if (!packCreatorHost) {
       packCreatorHost = document.createElement("div");
       packCreatorHost.className = "pack-creator-host";
-      const back = button("Back", () => runPackOperation(async () => { await closePackWorkspace(); }), {
-        className: "button button-quiet"
-      });
       const host = document.createElement("div");
       packEditorPanel = host;
       packReferencePanel = document.createElement("div");
       packReferencePanel.className = "page";
-      const tabs = document.createElement("nav");
-      tabs.setAttribute("aria-label", "Pack workspace views");
-      packTabs = [];
-      for (const [label, target] of [["Editor", "editor"], ["References", "references"]] as const) {
-        const tab = button(label, () => {
-          packView = target;
-          render();
-        });
-        tab.dataset.packView = target;
-        packTabs.push(tab);
-        tabs.append(tab);
-      }
-      packCreatorHost.append(back, tabs, host, packReferencePanel);
+      packCreatorHost.append(host, packReferencePanel);
       disposePackCreator = mountPackCreator(host, {
         api: window.demoCreator,
         getCopilotState: () => ({
@@ -9839,8 +10447,13 @@ function renderContent(): void {
         }),
         refreshCopilot: retryCopilotCheck,
         getDemoTarget: getPackDemoTarget,
-        onWorkspaceChange: (snapshot) => { void updatePackWorkspace(snapshot); },
+        onWorkspaceChange: (snapshot) => {
+          if (snapshot && "kind" in snapshot) void updateIconPackChat(snapshot);
+          else if (snapshot) void updatePackWorkspace(snapshot);
+          else void updatePackWorkspace(null);
+        },
         beforeCloseWorkspace: async () => {
+          await flushPackChatDraft();
           await m1dBrowserOpening;
           if (m1dReferenceBrowserState) await closeM1dReferenceBrowser();
           if (m1dReferenceBrowserState || m1dBrowserCleanup.size ||
@@ -9863,14 +10476,6 @@ function renderContent(): void {
       });
     }
     if (packCreatorHost.parentElement !== content) content.replaceChildren(packCreatorHost);
-    for (const tab of packTabs) {
-      const active = tab.dataset.packView === packView;
-      if (active) {
-        tab.setAttribute("aria-current", "page");
-      } else {
-        tab.removeAttribute("aria-current");
-      }
-    }
     if (packEditorPanel) packEditorPanel.hidden = packView !== "editor";
     if (packReferencePanel) {
       packReferencePanel.hidden = packView === "editor";
@@ -10017,12 +10622,18 @@ function renderReferences(): void {
     )
   );
   page.append(heading);
+  const controls = document.createElement("div");
+  controls.className = "resource-controls";
+  controls.inert = resourceEnriching;
   const model = modelChoices.find((item) => item.id === selectedModelId)?.name || selectedModelId || "No model selected";
   const policyOn = resourcePolicy?.autoEnrichResources && !resourcePolicy.suspendAutomaticEnrichment;
-  const policy = textElement("p", !resourcePolicy ? "Loading resource sending policy…"
+  const policy = textElement("p", !resourcePolicy ? resourcePolicyError
+    ? "Resource sending policy could not be loaded. Imports stay blocked until it loads."
+    : "Loading resource sending policy…"
     : policyOn ? `Automatic enrichment is ON. Added content is sent to ${model} to generate editable titles and descriptions. Links send only their URL. DOCX and video send file metadata only; their contents are not read.`
     : `Automatic enrichment is OFF or suspended. Imports make no model request. Selected model: ${model}.`, "resource-policy");
   policy.id = "resource-policy";
+  if (resourcePolicyError) policy.setAttribute("role", "alert");
   const sendingPolicy = document.createElement("details");
   sendingPolicy.className = "resource-sending-policy";
   sendingPolicy.open = Boolean(policyOn);
@@ -10031,13 +10642,21 @@ function renderReferences(): void {
   sendingPolicy.append(policySummary, policy, button("Project enrichment setting", () => openSettings()));
   if (activeProjectFilePath && resourcePolicyPath !== activeProjectFilePath) {
     const filePath = activeProjectFilePath;
+    resourcePolicy = null;
+    resourcePolicyError = "";
     resourcePolicyPath = filePath;
     void window.demoCreator.getProjectSettings(filePath).then((state) => {
-      if (activeProjectFilePath !== filePath) return;
+      if (activeProjectFilePath !== filePath || resourcePolicyPath !== filePath) return;
       resourcePolicy = state;
+      resourcePolicyError = "";
       if (view.kind === "references") render();
     }).catch((error: unknown) => {
-      resourceNotice = error instanceof Error ? error.message : String(error);
+      if (activeProjectFilePath !== filePath || resourcePolicyPath !== filePath) return;
+      resourcePolicy = null;
+      resourcePolicyError = error instanceof Error && error.message.trim()
+        ? error.message
+        : "Project settings could not be loaded.";
+      resourceNotice = resourcePolicyError;
       if (view.kind === "references") render();
     });
   }
@@ -10046,15 +10665,15 @@ function renderReferences(): void {
   target.className = "resource-transfer-target";
   target.dataset.state = resourceBusy ? "busy" : resourceTargetState;
   target.setAttribute("role", "region");
-  target.setAttribute("aria-label", "Add a file or link");
+  target.setAttribute("aria-label", "Add reference");
   target.setAttribute("aria-describedby", "resource-policy");
   target.setAttribute("aria-busy", String(resourceBusy));
   target.setAttribute("aria-disabled", String(isWorkspaceBusy() || !resourcePolicy || projectConflict));
   const intake = inputField(resourceIntakeDraft, value => { resourceIntakeDraft = value; }, {
-    multiline: true, rows: 2, placeholder: "Add a file or link"
+    multiline: true, rows: 2, placeholder: "Enter URLs"
   });
   intake.id = "resource-intake-input";
-  intake.setAttribute("aria-label", "Add a file or link");
+  intake.setAttribute("aria-describedby", "resource-intake-hint");
   intake.disabled = isWorkspaceBusy() || !resourcePolicy || projectConflict;
   const addInput = async (): Promise<void> => {
     const text = resourceIntakeDraft.trim();
@@ -10064,21 +10683,30 @@ function renderReferences(): void {
     if (view.kind === "references") render();
   };
   intake.addEventListener("keydown", event => {
-    if (event.key === "Enter" && !event.ctrlKey && !event.shiftKey && !event.isComposing) {
+    if (event.key === "Enter" && event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && !event.isComposing) {
       event.preventDefault();
       run(addInput);
     }
   });
   const intakeActions = document.createElement("div");
   intakeActions.className = "resource-intake-actions";
-  intakeActions.append(textElement("span", resourceBusy ? "Adding reference…" : "Paste an image, URL, or text. You can also drop files here.", "resource-intake-hint"));
+  const intakeHint = textElement("span", resourceBusy ? "Adding reference…" : "Paste an image or text, drop files, browse, or enter URLs. Press Ctrl+Enter to add.", "resource-intake-hint");
+  intakeHint.id = "resource-intake-hint";
+  intakeActions.append(intakeHint);
   intakeActions.append(button("Browse", () => acquireResources(undefined, "files"), {
     disabled: isWorkspaceBusy() || !resourcePolicy || projectConflict, iconName: "folder"
   }));
+  if (!resourcePolicy && resourcePolicyError) {
+    intakeActions.append(button("Retry", () => {
+      resourcePolicyPath = "";
+      resourcePolicyError = "";
+      render();
+    }));
+  }
   intakeActions.append(button("Add", addInput, {
     disabled: isWorkspaceBusy() || !resourcePolicy || projectConflict, appearance: "primary", iconName: "add"
   }));
-  target.append(intake, intakeActions);
+  target.append(labelFor("Add reference", intake), intakeActions);
   target.addEventListener("paste", (event) => {
     event.preventDefault();
     const text = event.clipboardData?.getData("text/plain");
@@ -10100,16 +10728,16 @@ function renderReferences(): void {
     const text = data.getData(uriList ? "text/uri-list" : "text/plain");
     run(() => acquireResources({ paths, text, uriList }));
   });
-  page.append(target);
-  page.append(textElement("p", "Demo Creator fetches the title and preview for links you add.", "resource-link-notice"));
-  page.append(sendingPolicy);
+  controls.append(target);
+  controls.append(textElement("p", "Demo Creator fetches the title and preview for links you add.", "resource-link-notice"));
+  controls.append(sendingPolicy);
   const status = textElement("p", resourceNotice, "resource-status");
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
-  page.append(status);
+  controls.append(status);
   if (resourceEnriching) page.append(button("Cancel enrichment", () => window.demoCreator.cancelResourceEnrichment()));
   else if (resourceBatch?.references.length) {
-    sendingPolicy.append(button("Generate reference details", () => enrichResourceBatch(true), { disabled: isWorkspaceBusy() }));
+    controls.append(button("Generate reference details", () => enrichResourceBatch(true), { disabled: isWorkspaceBusy() }));
   }
   if (resourceDetails) {
     const details = document.createElement("details");
@@ -10122,21 +10750,22 @@ function renderReferences(): void {
       image.src = `data:${blob.mimeType};base64,${blob.data}`;
       details.append(image);
     }
-    page.append(details);
+    controls.append(details);
   }
 
   if (project.references.length === 0) {
     const empty = emptyState("folder", "Give your story some context",
       "Add a link or file with the controls above. References stay in your project until you choose how to use them.");
-    page.append(empty);
+    controls.append(empty);
   } else {
     const list = document.createElement("div");
     list.className = "reference-list";
     for (const reference of project.references) {
       list.append(referenceRow(reference));
     }
-    page.append(list);
+    controls.append(list);
   }
+  page.append(controls);
   content.append(page);
 }
 
@@ -11432,6 +12061,16 @@ function focusReferenceInput(): void {
   document.querySelector<HTMLTextAreaElement>("#resource-intake-input")?.focus();
 }
 
+function syncReferenceImageSelectionButtons(): void {
+  for (const action of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-resource-chat-selection]"))) {
+    const selected = selectedResourceContent.has(action.dataset.resourceChatSelection ?? "");
+    updateFluentButton(action, {
+      children: fluentTextElement("span", selected ? "Remove from Chat" : "Add to Chat")
+    });
+    action.setAttribute("aria-pressed", String(selected));
+  }
+}
+
 function referenceRow(reference: DemoReference): HTMLElement {
   const row = document.createElement("article");
   row.className = "reference-row";
@@ -11504,17 +12143,21 @@ function referenceRow(reference: DemoReference): HTMLElement {
       disabled: !unchanged
     }));
   }
-  if (isImage) {
-    const selected = selectedResourceContent.has(reference.id);
-    actions.append(button(selected ? "Remove from Chat" : "Add to Chat", () => {
-      if (selectedResourceContent.has(reference.id)) selectedResourceContent.delete(reference.id);
-      else selectedResourceContent.add(reference.id);
-      renderChatPanel();
-    }, {
-      disabled: !selected && (!unchanged || projectConflict),
-      appearance: selected ? "secondary" : "primary"
-    }));
-  }
+  const selected = selectedResourceContent.has(reference.id);
+  const selectionAction = button(selected ? "Remove from Chat" : "Add to Chat", () => {
+    if (selectedResourceContent.has(reference.id)) selectedResourceContent.delete(reference.id);
+    else selectedResourceContent.add(reference.id);
+    syncReferenceImageSelectionButtons();
+    renderChatPanel();
+  }, {
+    disabled: !selected && (!unchanged || resourceBusy || projectConflict),
+    appearance: selected ? "secondary" : "primary"
+  });
+  const selectionControl = selectionAction.querySelector<HTMLButtonElement>("button");
+  if (!selectionControl) throw new Error("The Chat selection button could not be loaded.");
+  selectionControl.dataset.resourceChatSelection = reference.id;
+  selectionControl.setAttribute("aria-pressed", String(selected));
+  actions.append(selectionAction);
   if (reference.kind === "document" || reference.kind === "walkthroughVideo") {
     details.append(textElement("p", reference.kind === "walkthroughVideo"
       ? "Metadata only for enrichment. Video content-aware Send is unsupported and is blocked."
@@ -11522,28 +12165,11 @@ function referenceRow(reference: DemoReference): HTMLElement {
       ? "Metadata only for enrichment. Explicit chat Send supplies original DOCX bytes to gpt-6.1-sol only."
       : "UTF-8 text content is available for an explicit chat Send.", "resource-availability"));
   }
-  if (!isImage) {
-    const selection = fluentCheckbox("Include content in chat Send",
-      selectedResourceContent.has(reference.id), "resource-content-choice");
-    const checkbox = selection.querySelector<HTMLInputElement>("input")!;
-    checkbox.disabled = !unchanged || resourceBusy;
-    checkbox.addEventListener("change", () => {
-      if (checkbox.checked) selectedResourceContent.add(reference.id);
-      else selectedResourceContent.delete(reference.id);
-      renderChatPanel();
-    });
-    details.append(selection);
-    actions.append(button("Edit", () => editReference(reference.id)));
-    actions.append(button("Remove", () => removeReference(reference.id), {
-      disabled: linkedEditions.length > 0
-    }));
-  } else {
-    actions.append(documentMenu(actions, "Reference actions", [
-      { label: "Edit reference details", onClick: () => editReference(reference.id) },
-      { label: "Remove reference", disabled: linkedEditions.length > 0,
-        onClick: () => removeReference(reference.id) }
-    ]));
-  }
+  actions.append(documentMenu(actions, "Reference actions", [
+    { label: "Edit reference details", onClick: () => editReference(reference.id) },
+    { label: "Remove reference", disabled: linkedEditions.length > 0,
+      onClick: () => removeReference(reference.id) }
+  ]));
   if (linkedEditions.length > 0) {
     actions.append(textElement("small", "Unlink it from each edition before removal.", "action-hint"));
   }
@@ -13919,48 +14545,65 @@ window.addEventListener("resize", repositionCopilotUsageIfOpen);
 mustGet<HTMLButtonElement>("#chat-connection-status").addEventListener("click", () => {
   openSettings();
 });
-settingsCategory.addEventListener("click", () => {
-  selectCopilotSettings();
-  void run(checkCopilot);
-});
-const selectVideoSettings = () => {
-  if (blockProjectTransitionForSettings()) return;
-  selectCopilotSettings();
-  videoSettingsSelected = true;
-  settingsTitle.textContent = "Video tools";
-  settingsCategory.classList.remove("active");
-  settingsCategory.removeAttribute("aria-current");
-  applySettingsSearch();
-  void videoToolsPane.refresh();
-};
+settingsCategory.addEventListener("click", () => selectSettingsSection("copilot"));
+settingsVoiceCategory.addEventListener("click", () => selectSettingsSection("voice"));
+settingsPackPreviewCategory.addEventListener("click", () => selectSettingsSection("pack-preview"));
+const selectVideoSettings = () => selectSettingsSection("video");
 settingsVideoCategory.addEventListener("click", selectVideoSettings);
-const selectPermissionSettings = () => {
-  if (blockProjectTransitionForSettings()) return;
-  selectCopilotSettings();
-  permissionSettingsSelected = true;
-  settingsTitle.textContent = "Permissions";
-  renderSettingsProjectListSelection();
-  applySettingsSearch();
-  void permissionPane.refresh();
-};
+const selectPermissionSettings = () => selectSettingsSection("permissions");
 settingsPermissionsCategory.addEventListener("click", selectPermissionSettings);
-settingsPermissionsCategory.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectPermissionSettings(); }
-});
-settingsVideoCategory.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" || event.key === " ") { event.preventDefault(); selectVideoSettings(); }
-});
-settingsCategory.addEventListener("keydown", (event) => {
-  if (event.key === "Enter" || event.key === " ") {
-    event.preventDefault();
-    selectCopilotSettings();
-    void run(checkCopilot);
-  }
-});
+for (const [category, select] of [
+  [settingsCategory, () => selectSettingsSection("copilot")],
+  [settingsVoiceCategory, () => selectSettingsSection("voice")],
+  [settingsPackPreviewCategory, () => selectSettingsSection("pack-preview")],
+  [settingsVideoCategory, selectVideoSettings],
+  [settingsPermissionsCategory, selectPermissionSettings]
+] as const) {
+  category.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      select();
+    }
+  });
+}
 settingsSearchInput.addEventListener("input", () => {
   settingsSearchQuery = settingsSearchInput.value.trim().toLocaleLowerCase().replace(/[-_\s]+/g, " ");
   applySettingsSearch();
 });
+localVoiceRetryButton.addEventListener("click", () => {
+  void refreshLocalVoiceSetupStatus();
+});
+async function installLocalVoiceModel(source: "zip" | "folder"): Promise<void> {
+  if (voiceModelInstallPending) return;
+  voiceModelInstallPending = true;
+  voiceModelInstallMessage = "Select and install a dictation model…";
+  renderVoiceControllerUi();
+  try {
+    const result = await window.demoCreator.installLocalVoiceModel(source);
+    if (result.kind === "installed") {
+      invalidateVoiceSetupStatus();
+      localVoiceModelInstalled = true;
+      voiceModelInstallMessage = `Installed dictation model version ${result.version}. Select Dictate to start.`;
+    } else if (result.kind === "error") {
+      voiceModelInstallMessage = `Could not install the dictation model. ${result.message}`;
+    } else {
+      voiceModelInstallMessage = "";
+    }
+  } catch (error) {
+    voiceModelInstallMessage = `Could not install the dictation model. ${error instanceof Error ? error.message : ""}`;
+  } finally {
+    voiceModelInstallPending = false;
+    renderVoiceControllerUi();
+  }
+}
+async function cancelLocalVoiceModelInstall(): Promise<void> {
+  voiceModelInstallMessage = "Cancelling model installation…";
+  renderVoiceControllerUi();
+  await window.demoCreator.cancelLocalVoiceModelInstall();
+}
+voiceInstallZipButton.addEventListener("click", () => { void installLocalVoiceModel("zip"); });
+voiceInstallFolderButton.addEventListener("click", () => { void installLocalVoiceModel("folder"); });
+voiceInstallCancelButton.addEventListener("click", () => { void cancelLocalVoiceModelInstall(); });
 mustGet<HTMLButtonElement>("#close-settings").addEventListener("click", requestCloseSettings);
 settingsDialog.addEventListener("cancel", (event) => {
   if (settingsWorkNeedsResolution()) {
@@ -14078,12 +14721,230 @@ chatMessageInput.addEventListener("compositionend", () => {
 });
 localVoiceController = new LocalVoiceController(
   window.demoCreator,
-  new BrowserVoiceCaptureProvider(),
+  new BrowserVoiceCaptureProvider(undefined, () => voicePreferences.deviceId || undefined, () => {
+    voiceDeviceNote = "The selected microphone is unavailable. System default is in use.";
+    renderVoiceSettingsControlsUi();
+  }),
   voiceComposerPort,
   () => renderChatPanel()
 );
 let voiceSetupAttemptPending = false;
 let pendingVoiceGestureSnapshot: VoiceComposerSnapshot | null = null;
+async function startChatDictation(
+  allowDownload: boolean,
+  gestureSnapshot: VoiceComposerSnapshot | null = null
+): Promise<void> {
+  if (!localVoiceController || voiceSetupAttemptPending) return;
+  if (chatRequestActive || chatBusy || packChatRequestActive || packChatBusy ||
+      welcomeRequestActive || welcomeStopping || welcomeChatLoading) {
+    setNotice("Wait for the current chat operation before starting dictation.", true);
+    return;
+  }
+
+  voiceSetupAttemptPending = true;
+  renderChatPanel();
+  try {
+    const snapshot = gestureSnapshot ?? voiceComposerPort.snapshot();
+    if (snapshot.composing) {
+      setNotice("Finish composing the current text before starting dictation.", true);
+      return;
+    }
+    if (!allowDownload && localVoiceModelInstalled !== true) {
+      setNotice("Download the speech model in Voice dictation settings before recording.", true);
+      openSettings(null, false);
+      selectSettingsSection("voice");
+      return;
+    }
+    if (allowDownload) {
+      invalidateVoiceSetupStatus();
+      localVoiceModelInstalled = false;
+    }
+
+    voiceModelInstallMessage = "";
+    if (voiceModelDownloadSuccessTimer) clearTimeout(voiceModelDownloadSuccessTimer);
+    voiceModelDownloadSuccessTimer = null;
+    voiceModelDownloadSucceeded = false;
+    voiceModelDownloadPending = allowDownload;
+    const starting = localVoiceController.start(snapshot, allowDownload);
+    renderChatPanel();
+    if (!await starting) voiceModelDownloadPending = false;
+  } catch (error) {
+    voiceModelDownloadPending = false;
+    setNotice(error instanceof Error ? error.message : "Could not start dictation.", true);
+  } finally {
+    voiceSetupAttemptPending = false;
+    renderChatPanel();
+  }
+}
+void loadVoicePreferences();
+
+async function testSelectedMicrophone(): Promise<void> {
+  if (voiceMicrophoneTestPending) return;
+  voiceMicrophoneTestPending = true;
+  voiceSettingsControls.testStatus.textContent = "Listening…";
+  renderVoiceSettingsControlsUi();
+  const fill = voiceSettingsControls.testMeter.firstElementChild as HTMLElement;
+  try {
+    const result = await testMicrophoneInput(voicePreferences.deviceId, (level) => {
+      voiceSettingsControls.testMeter.setAttribute("aria-valuenow", level.toFixed(2));
+      fill.style.width = `${Math.round(level * 100)}%`;
+    });
+    if (result.deviceFallback) {
+      voiceDeviceNote = "The selected microphone is unavailable. System default is in use.";
+    }
+    voiceSettingsControls.testStatus.textContent = result.detectedSound ? "Voice detected" : "No sound detected";
+  } catch (error) {
+    voiceSettingsControls.testStatus.textContent =
+      error instanceof DOMException && (error.name === "NotAllowedError" || error.name === "SecurityError")
+        ? "Microphone access was denied. Open preferences to allow access."
+        : "Microphone test failed. Check the selected input.";
+  } finally {
+    voiceMicrophoneTestPending = false;
+    renderVoiceSettingsControlsUi();
+  }
+}
+
+voiceSettingsControls.deviceSelect.addEventListener("change", () => {
+  voiceDeviceNote = "";
+  void saveVoicePreferences({ ...voicePreferences, deviceId: voiceSettingsControls.deviceSelect.value });
+});
+voiceSettingsControls.openPreferencesButton.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  void run(() => window.demoCreator.openMicrophonePreferences());
+});
+voiceSettingsControls.testButton.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  void testSelectedMicrophone();
+});
+voiceSettingsControls.pushToTalkSwitch.addEventListener("change", () => {
+  void saveVoicePreferences({ ...voicePreferences, pushToTalk: voiceSettingsControls.pushToTalkSwitch.checked });
+});
+voiceSettingsControls.modelRadio.addEventListener("change", () => {
+  if (!voiceSettingsControls.modelRadio.checked) return;
+  void saveVoicePreferences({ ...voicePreferences, selectedModel: voiceSettingsControls.modelRadio.value });
+});
+voiceSettingsControls.shortcutButton.addEventListener("click", () => {
+  voiceShortcutRecording = true;
+  voiceSettingsControls.shortcutStatus.textContent = "Press a key combination, or Escape to cancel.";
+  renderVoiceSettingsControlsUi();
+});
+
+function isVoiceShortcutKey(event: KeyboardEvent, checkModifiers: boolean): boolean {
+  const shortcut = voicePreferences.shortcut;
+  if (event.key.toLowerCase() !== shortcut.key.toLowerCase()) return false;
+  return !checkModifiers || (
+    event.ctrlKey === shortcut.ctrl &&
+    event.altKey === shortcut.alt &&
+    event.shiftKey === shortcut.shift &&
+    event.metaKey === shortcut.meta
+  );
+}
+
+function runVoiceShortcutAction(action: ReturnType<typeof voiceShortcutAction>): void {
+  if (action === "start") {
+    void startChatDictation(false);
+    return;
+  }
+  if (action === "none" || !localVoiceController) return;
+  void run(async () => {
+    const operation = action === "stop"
+      ? localVoiceController!.stop()
+      : localVoiceController!.cancel();
+    renderChatPanel();
+    await operation;
+    renderChatPanel();
+  });
+}
+
+function handleVoiceShortcutKeyDown(event: KeyboardEvent): void {
+  if (voiceShortcutRecording) {
+    if (!event.isTrusted) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") {
+      voiceShortcutRecording = false;
+      voiceSettingsControls.shortcutStatus.textContent = "";
+      renderVoiceSettingsControlsUi();
+      return;
+    }
+    if (["Control", "Alt", "Shift", "Meta"].includes(event.key)) return;
+    const candidate = {
+      key: event.key.length === 1 ? event.key.toLowerCase() : event.key,
+      ctrl: event.ctrlKey,
+      alt: event.altKey,
+      shift: event.shiftKey,
+      meta: event.metaKey
+    };
+    if (!(candidate.ctrl || candidate.alt || candidate.shift || candidate.meta)) {
+      voiceSettingsControls.shortcutStatus.textContent = "Choose a shortcut with at least one modifier.";
+      return;
+    }
+    const parsed = voiceShortcutSchema.safeParse(candidate);
+    if (!parsed.success) {
+      voiceSettingsControls.shortcutStatus.textContent = "Choose a shortcut that does not conflict with an app command.";
+      return;
+    }
+    voiceShortcutRecording = false;
+    voiceSettingsControls.shortcutStatus.textContent = "";
+    void saveVoicePreferences({ ...voicePreferences, shortcut: parsed.data });
+    renderVoiceSettingsControlsUi();
+    return;
+  }
+  if (!event.isTrusted || event.repeat || event.isComposing || !document.hasFocus() ||
+      !isVoiceShortcutKey(event, true) ||
+      !chatMicrophone.isConnected || chatPanel.hidden || chatMicrophone.hidden || chatMicrophone.disabled) return;
+  if (voicePreferences.pushToTalk && voiceShortcutHeld) return;
+  const phase = localVoiceController?.state.phase ?? "idle";
+  const action = voiceShortcutAction(voicePreferences.pushToTalk, true, phase);
+  if (action === "none") return;
+  event.preventDefault();
+  if (voicePreferences.pushToTalk) voiceShortcutHeld = true;
+  runVoiceShortcutAction(action);
+}
+
+function handleVoiceShortcutKeyUp(event: KeyboardEvent): void {
+  if (!voiceShortcutHeld || !isVoiceShortcutKey(event, false)) return;
+  voiceShortcutHeld = false;
+  const phase = localVoiceController?.state.phase ?? "idle";
+  runVoiceShortcutAction(voiceShortcutAction(true, false, phase));
+}
+
+document.addEventListener("keydown", handleVoiceShortcutKeyDown);
+document.addEventListener("keyup", handleVoiceShortcutKeyUp);
+if (navigator.mediaDevices?.addEventListener) {
+  navigator.mediaDevices.addEventListener("devicechange", () => void refreshVoiceInputDevices());
+  navigator.mediaDevices.addEventListener("devicemodechange", () => void refreshVoiceInputDevices());
+}
+
+chatVoiceDownloadButton.addEventListener("click", (event) => {
+  if (!event.isTrusted) return;
+  run(() => startChatDictation(true));
+});
+function cancelVoiceModelDownload(event: Event): void {
+  if (!event.isTrusted || !localVoiceController || !voiceModelDownloadPending) return;
+  void run(async () => {
+    const cancellation = localVoiceController.cancel();
+    renderChatPanel();
+    await cancellation;
+    renderChatPanel();
+  });
+}
+chatVoiceDownloadCancelButton.addEventListener("click", cancelVoiceModelDownload);
+chatVoiceInlineDownload.addEventListener("click", cancelVoiceModelDownload);
+chatVoiceInstallSourceButton.addEventListener("click", () => {
+  chatVoiceInstallOptions.hidden = !chatVoiceInstallOptions.hidden;
+  chatVoiceInstallSourceButton.setAttribute("aria-expanded", String(!chatVoiceInstallOptions.hidden));
+});
+chatVoiceInstallZipTextButton.addEventListener("click", () => {
+  chatVoiceInstallOptions.hidden = true;
+  chatVoiceInstallSourceButton.setAttribute("aria-expanded", "false");
+  void installLocalVoiceModel("zip");
+});
+chatVoiceInstallFolderTextButton.addEventListener("click", () => {
+  chatVoiceInstallOptions.hidden = true;
+  chatVoiceInstallSourceButton.setAttribute("aria-expanded", "false");
+  void installLocalVoiceModel("folder");
+});
 const rememberVoiceGestureSnapshot = () => {
   pendingVoiceGestureSnapshot = voiceComposerPort.snapshot();
 };
@@ -14104,45 +14965,16 @@ chatMicrophone.addEventListener("click", (event) => {
       renderChatPanel();
       return;
     }
+    if (localVoiceController.state.phase === "preparing" ||
+        (localVoiceController.state.phase === "requesting-permission" && voiceModelDownloadPending)) {
+      await localVoiceController.cancel();
+      return;
+    }
     if (localVoiceController.state.phase === "review") {
       setNotice("Insert or discard the current transcript before starting another recording.", true);
       return;
     }
-    if (voiceSetupAttemptPending) return;
-    if (chatRequestActive || chatBusy) {
-      setNotice("Wait for the current chat operation before starting dictation.", true);
-      return;
-    }
-
-    voiceSetupAttemptPending = true;
-    renderChatPanel();
-    try {
-      const status = await window.demoCreator.getLocalVoiceSetupStatus();
-      renderVoiceSetupStatus(status, voiceSettingsElements);
-      if (!status.ready || !status.executionEnabled) {
-        openSettings(null, false);
-        localVoiceSettingsTitle.focus();
-        return;
-      }
-      const snapshot = gestureSnapshot ?? voiceComposerPort.snapshot();
-      if (
-        snapshot.composing ||
-        !snapshot.projectId ||
-        snapshot.editionIds.length === 0
-      ) {
-        setNotice("Open a project and select a target edition before using voice input.", true);
-        return;
-      }
-      const starting = localVoiceController.start(snapshot);
-      renderChatPanel();
-      await starting;
-    } catch (error) {
-      renderVoiceSetupLoadError(voiceSettingsElements);
-      setNotice(error instanceof Error ? error.message : "Could not check local voice setup.", true);
-    } finally {
-      voiceSetupAttemptPending = false;
-      renderChatPanel();
-    }
+    await startChatDictation(false, gestureSnapshot);
   });
 });
 chatVoiceCancelButton.addEventListener("click", () => {
@@ -14171,6 +15003,11 @@ chatVoiceInsertButton.addEventListener("click", () => {
 chatVoiceDiscardButton.addEventListener("click", () => {
   localVoiceController?.discardReview();
   renderChatPanel();
+});
+chatPanel.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented || !localVoiceController?.sendBlocked) return;
+  event.preventDefault();
+  void localVoiceController.cancel();
 });
 function handleChatMessageKeydown(event: KeyboardEvent): void {
   if (event.isComposing || chatImeComposing || event.keyCode === 229) {
@@ -14357,6 +15194,10 @@ window.demoCreator.onWelcomeChatRequestStarted((request: WelcomeChatRequestStart
   if (welcomeStopping) cancelActiveWelcomeRequest();
 });
 window.addEventListener("blur", () => {
+  if (voiceShortcutHeld) {
+    voiceShortcutHeld = false;
+    runVoiceShortcutAction(voiceShortcutAction(true, false, localVoiceController?.state.phase ?? "idle"));
+  }
   if (project && isDirty() && !isWorkspaceBusy()) void flushProjectEdits().catch(() => updateHeader());
 });
 document.addEventListener("keydown", event => {
@@ -14413,6 +15254,7 @@ void welcomeChatLoadPromise.catch((error: unknown) => {
   setNotice(error instanceof Error ? error.message : String(error), true);
 });
 render();
+void refreshLocalVoiceSetupStatus();
 void refreshRecentProjects();
 void run(checkCopilot);
 

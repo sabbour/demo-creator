@@ -19,12 +19,16 @@ export class VoiceCaptureError extends Error {
 }
 
 export interface VoiceCapturePlatform {
-  getUserMedia(): Promise<MediaStream>;
+  getUserMedia(deviceId?: string): Promise<MediaStream>;
   createAudioContext(): AudioContext;
 }
 
 export class BrowserVoiceCaptureProvider implements VoiceCaptureProvider {
-  constructor(private readonly platform: VoiceCapturePlatform = browserPlatform()) {}
+  constructor(
+    private readonly platform: VoiceCapturePlatform = browserPlatform(),
+    private readonly selectedDeviceId: () => string | undefined = () => undefined,
+    private readonly onDeviceFallback: () => void = () => undefined
+  ) {}
 
   async start(
     onPcm: (pcm: ArrayBuffer) => Promise<void>,
@@ -34,7 +38,14 @@ export class BrowserVoiceCaptureProvider implements VoiceCaptureProvider {
     let stream: MediaStream | null = null;
     let context: AudioContext | null = null;
     try {
-      stream = await this.platform.getUserMedia();
+      const deviceId = this.selectedDeviceId();
+      try {
+        stream = await this.platform.getUserMedia(deviceId);
+      } catch (error) {
+        if (!deviceId || !isMissingDevice(error)) throw error;
+        this.onDeviceFallback();
+        stream = await this.platform.getUserMedia();
+      }
       if (stream.getAudioTracks().length === 0) throw new VoiceCaptureError("device-lost");
       context = this.platform.createAudioContext();
       if (!Number.isFinite(context.sampleRate) || context.sampleRate < 8_000 || context.sampleRate > 192_000) {
@@ -322,9 +333,18 @@ function mapCaptureError(error: unknown): VoiceCaptureError {
   return new VoiceCaptureError("capture-error");
 }
 
+function isMissingDevice(error: unknown): boolean {
+  const name = error && typeof error === "object" && "name" in error
+    ? String((error as { name?: unknown }).name)
+    : "";
+  return name === "NotFoundError" || name === "OverconstrainedError";
+}
+
 function browserPlatform(): VoiceCapturePlatform {
   return {
-    getUserMedia: () => navigator.mediaDevices.getUserMedia({ audio: true }),
+    getUserMedia: (deviceId) => navigator.mediaDevices.getUserMedia({
+      audio: deviceId ? { deviceId: { exact: deviceId } } : true
+    }),
     createAudioContext: () => new AudioContext()
   };
 }

@@ -31,12 +31,14 @@ function harness() {
     listEvidence: (...args: unknown[]) => { calls.push({ name: "listEvidence", args }); return "evidence"; },
     selectEvidence: (...args: unknown[]) => { calls.push({ name: "selectEvidence", args }); return "selected"; },
     captureBrowserEvidence: (...args: unknown[]) => { calls.push({ name: "captureBrowserEvidence", args }); return "captured"; },
+    discardBrowserCapture: (...args: unknown[]) => { calls.push({ name: "discardBrowserCapture", args }); return true; },
     reviewBrowserEvidenceRights: (...args: unknown[]) => { calls.push({ name: "reviewBrowserEvidenceRights", args }); return "rights-reviewed"; },
     getSendDisclosure: (...args: unknown[]) => { calls.push({ name: "sendDisclosure", args }); return "disclosure"; },
     getLibraryAcceptanceData: (...args: unknown[]) => { calls.push({ name: "acceptanceData", args }); return "acceptance-data"; },
     acceptLibrary: (...args: unknown[]) => { calls.push({ name: "acceptLibrary", args }); return "accepted"; },
     cancelBuild: (...args: unknown[]) => { calls.push({ name: "cancelBuild", args }); return "build-cancelled"; },
     loadPackChat: (...args: unknown[]) => { calls.push({ name: "loadPackChat", args }); return "chat"; },
+    cancelIconPackChatForClose: async () => {},
     savePackChatDraft: (...args: unknown[]) => { calls.push({ name: "savePackChatDraft", args }); return "chat-draft"; },
     preparePackChat: (...args: unknown[]) => { calls.push({ name: "preparePackChat", args }); return "chat-review"; },
     sendPackChat: (...args: unknown[]) => { calls.push({ name: "sendPackChat", args }); return "chat-response"; },
@@ -78,7 +80,7 @@ function harness() {
 
 test("registers trusted Pack IPC calls with exact channel arguments", async () => {
   const { handlers, calls, window, unregister, removed } = harness();
-  assert.equal(handlers.size, 42);
+  assert.equal(handlers.size, 43);
   assert.equal(await handlers.get(packCreatorIpcChannels.create)!(
     "trusted",
     { schemaVersion: 1 },
@@ -125,6 +127,10 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "trusted",
     { schemaVersion: 1, binding: { workspaceId: "workspace-1" }, browserId: "browser-1" },
   ), "captured");
+  assert.equal(await handlers.get(packCreatorIpcChannels.discardBrowserCapture)!(
+    "trusted",
+    { binding: { workspaceId: "workspace-1" }, captureId: "capture-1" },
+  ), true);
   assert.equal(await handlers.get(packCreatorIpcChannels.reviewBrowserEvidenceRights)!(
     "trusted",
     { schemaVersion: 1, captureId: "capture-1" },
@@ -234,7 +240,8 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
   assert.deepEqual(calls.map(({ name }) => name), [
     "create", "load", "current", "command", "close", "listWorkspaces", "listAcceptedPacks",
     "loadAcceptedPack", "saveBrief", "saveCandidate",
-    "listEvidence", "selectEvidence", "captureBrowserEvidence", "reviewBrowserEvidenceRights",
+    "listEvidence", "selectEvidence", "captureBrowserEvidence", "discardBrowserCapture",
+    "reviewBrowserEvidenceRights",
     "sendDisclosure", "acceptanceData", "acceptLibrary", "cancelBuild",
     "loadPackChat", "savePackChatDraft", "preparePackChat", "sendPackChat", "stopPackChat",
     "acceptPackChatChangeSet", "rejectPackChatChangeSet",
@@ -262,6 +269,7 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     packCreatorIpcChannels.listEvidence,
     packCreatorIpcChannels.selectEvidence,
     packCreatorIpcChannels.captureBrowserEvidence,
+    packCreatorIpcChannels.discardBrowserCapture,
     packCreatorIpcChannels.reviewBrowserEvidenceRights,
     packCreatorIpcChannels.sendDisclosure,
     packCreatorIpcChannels.acceptanceData,
@@ -322,6 +330,10 @@ test("rejects untrusted callers, extra arguments, and invalid workspace IDs", as
     "untrusted",
     { schemaVersion: 1 },
   ), /untrusted/i);
+  await assert.rejects(handlers.get(packCreatorIpcChannels.discardBrowserCapture)!(
+    "untrusted",
+    { captureId: "capture-1" },
+  ), /untrusted/i);
   await assert.rejects(handlers.get(packCreatorIpcChannels.captureBrowserEvidence)!(
     "trusted",
     { schemaVersion: 1 },
@@ -330,6 +342,11 @@ test("rejects untrusted callers, extra arguments, and invalid workspace IDs", as
   await assert.rejects(handlers.get(packCreatorIpcChannels.reviewBrowserEvidenceRights)!(
     "trusted",
     { schemaVersion: 1 },
+    "unexpected",
+  ), /invalid arguments/i);
+  await assert.rejects(handlers.get(packCreatorIpcChannels.discardBrowserCapture)!(
+    "trusted",
+    { captureId: "capture-1" },
     "unexpected",
   ), /invalid arguments/i);
   await assert.rejects(handlers.get(packCreatorIpcChannels.acceptLibrary)!(
