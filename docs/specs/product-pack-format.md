@@ -1,6 +1,9 @@
 # Specification: Validate and reuse versioned Product Pack artifacts
 
-**Status:** Proposed for the wider Pack format. PACKFMT-11/12 and the
+**Status:** Approved for standalone local v1: PACKFMT-1–4, 6, 8, 13 and 14.
+Ahmed Sabbour approved this scope on 2026-11-16, choosing
+"Option 1: full standalone local v1 scope (Recommended)".
+The wider Pack format remains Proposed. PACKFMT-11/12 and the
 generated React/TSX interactive gallery in
 [ADR 0017](../architecture/decisions/0017-isolated-pack-preview-helper.md)
 were accepted on 2026-11-10. Implementation and native acceptance remain
@@ -12,7 +15,7 @@ It defines the missing Pack format and Demo compatibility prerequisite in
 [Product Packs](./product-packs.md#pack-creator-workflow-proposed) owns creation
 and author review. This document owns the serialized artifact, validation,
 version compatibility, and later exchange rules. No implementation or
-validation evidence is claimed for the accepted amendment.
+validation evidence is claimed for the approved and accepted scope.
 
 ## Problem and goals
 
@@ -39,8 +42,8 @@ Goals:
 
 ## Intended behavior and requirements
 
-Requirement IDs use the prefix `PACKFMT`. Field and file names below are
-proposals, not an implemented schema.
+Requirement IDs use the prefix `PACKFMT`. Field and file names below describe
+intended behavior, not an implemented schema.
 
 ### Package and manifest
 
@@ -325,14 +328,15 @@ and [ADR 0021](../architecture/decisions/0021-icon-only-pack-collections.md).
   [ADR 0004](../architecture/decisions/0004-packs-built-from-live-product-captures.md).
   Publishing/delivery permissions remain in
   [Render and delivery](./render-and-delivery.md).
-- For standalone Pack creation, settle PACKFMT-1 through PACKFMT-4,
-  PACKFMT-8, PACKFMT-6's immutable-version/change rules, and PACKFMT-11 through
-  PACKFMT-14, including the local fixture/control/preview subset and
-  version/hash rules. The later Demo lock, recipe, published runtime, and
-  Demo Preview contracts are required only before implementation depends on
-  them. ZIP/Git exchange is not in this
-  slice. No broader approval is inferred. M1 continues to preserve
-  `PackComponentRef` without resolving or editing it.
+- The standalone local v1 approval covers PACKFMT-1 through PACKFMT-4,
+  PACKFMT-6, PACKFMT-8, PACKFMT-13 and PACKFMT-14, alongside the already
+  accepted PACKFMT-11/12 and ADR 0017. It unblocks shared validators,
+  candidate save and reopen, immutable library installation, and exact-version
+  acceptance records. Approval covers standalone local behavior only,
+  including where these requirements also mention later consumers.
+  Demo pins, the production recipe/lock, published runtime controls,
+  Demo Preview feedback, ZIP/Git exchange, and icon-only v2 remain Proposed.
+  M1 continues to preserve `PackComponentRef` without resolving or editing it.
 
 ## Failure and recovery
 
@@ -371,13 +375,14 @@ acceptance journey is available. Existing v1 component Packs remain v1.
 
 ## Open questions and decisions
 
-1. Lead: approve or revise the remaining minimum standalone v1 manifest,
-   local control subset, and workspace/library boundary before dependent
-   implementation. ADR 0017 accepts a generated React/TSX gallery with an
-   isolated helper; intake does not execute source and preview does not
-   install dependencies.
-   Exact published-runtime compatibility is a separate downstream contract,
-   not a blocker for unrelated standalone creation.
+1. **Resolved — 2026-11-16, Ahmed Sabbour:** Approved
+   "Option 1: full standalone local v1 scope (Recommended)" for
+   PACKFMT-1–4, 6, 8, 13 and 14. See the standalone local approval boundary
+   in [Contracts and boundaries](#contracts-and-boundaries).
+   PACKFMT-11/12 and ADR 0017 remain Accepted.
+   [Product Packs questions 7, 8 and 9](./product-packs.md#open-questions-and-decisions)
+   remain open for source discovery, non-isolated library validation, and
+   first-Pack rights evidence.
 2. Lead and Quality: set fidelity thresholds and archive size/count/expansion
    limits before the relevant acceptance checks can pass.
 3. Lead and Integrations: confirm redistribution and hosted-use rights for

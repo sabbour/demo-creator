@@ -1107,12 +1107,12 @@ the existing icon-collection, review, and library boundaries.
 
 ## Contracts and boundaries
 
-- **Pack format.** The proposed local package, manifest, compatibility, and
-  later ZIP/Git exchange contract is in
-  [Product Pack format](./product-pack-format.md). Approval is required before
-  implementation depends on that schema. For standalone creation, settle the
-  Pack v1 manifest/bundle, fixture/state/control subset, workspace/Send/browser
-  ownership, and candidate/library records first. The later Demo lock,
+- **Pack format.** The local package, manifest, compatibility, and later
+  ZIP/Git exchange contract is in
+  [Product Pack format](./product-pack-format.md). On 2026-11-16, Ahmed
+  Sabbour approved PACKFMT-1–4, 6, 8, 13 and 14 for standalone local v1 (see
+  open question 3). The other parts of that contract remain Proposed, and
+  implementation that depends on them needs approval first. The later Demo lock,
   production recipe, published runtime, and dual-mode Demo Preview contracts
   do not block coding unrelated standalone creation. Pack preview uses the
   declared local control subset; it does not claim published-runtime
@@ -1324,16 +1324,15 @@ reopenable outside the accepted library.
 1. What differing-pixel threshold applies to image diffs, and does it differ by
    surface type?
 2. Which Microsoft Foundry screens does the first Foundry pack include?
-3. Approve or revise the remaining local manifest/directory contract in
-   [Product Pack format](./product-pack-format.md), including the details of
-   the generated React/TSX v1 component bundle and local control subset in
-   PACKFMT-11/12. ADR 0017 records the default isolated gallery and the
-   explicitly selected non-isolated mode.
-   This is the bounded shared-contract choice before dependent implementation,
-   not a request to approve all downstream production contracts. Pipeline and
-   Experience can use the resulting common types without a published Demo
-   runtime. Remote registry hosting is not required for M2; ZIP/Git exchange
-   belongs to Pack Exchange.
+3. **Resolved — 2026-11-16, Ahmed Sabbour:** Approved
+   "Option 1: full standalone local v1 scope (Recommended)" in
+   [Product Pack format](./product-pack-format.md): PACKFMT-1–4, 6, 8, 13 and 14.
+   PACKFMT-11/12 and ADR 0017 remain Accepted. This approval unblocks shared
+   validators, candidate save and reopen, immutable library installation,
+   and exact-version acceptance records. Demo pins, the production
+   recipe/lock, published runtime controls, Demo Preview feedback, ZIP/Git
+   exchange, and icon-only v2 remain Proposed. Implementation acceptance
+   remains Planned. Questions 7, 8 and 9 remain open.
 4. How often does drift watch run for each pack?
 5. Which sandbox subscription runs CLI structure checks, and who owns it?
 6. Do the Microsoft product UI terms allow a hosted demo site that people
