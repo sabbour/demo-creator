@@ -11,6 +11,7 @@ import {
   type PackLocalSchemaV1, type PackJsonValue, type PackComponentV1, type PackFileV1,
   type PackBuildResultV1, type PackEvidenceReceiptV1,
   packValidationArtifactSchemaV1, packRightsAttestationSchemaV1, type PackValidationInputHashesV1,
+  packVersionSchema,
 } from "./packs.js";
 import {
   packWorkspaceSnapshotSchemaV1, packCreatorWorkflowOutputSchemaV1, packSendReviewSchemaV1,
@@ -937,6 +938,146 @@ export function computePackContentHashV2IconCollection(
     .map((f) => [f.path, f.byteCount, f.sha256]);
   return sha256(utf8(JSON.stringify([2, sha256(manifestBytes), tuples])));
 }
+
+interface PackSemverParts {
+  major: bigint;
+  minor: bigint;
+  patch: bigint;
+  prerelease: string[] | null;
+}
+
+function packSemverParts(value: string): PackSemverParts {
+  requireThat(packVersionSchema.safeParse(value).success, "identity.version", "A semantic version is required.");
+  const withoutBuild = value.split("+", 1)[0]!;
+  const prereleaseIndex = withoutBuild.indexOf("-");
+  const core = prereleaseIndex < 0 ? withoutBuild : withoutBuild.slice(0, prereleaseIndex);
+  const [major, minor, patch] = core.split(".");
+  return {
+    major: BigInt(major!),
+    minor: BigInt(minor!),
+    patch: BigInt(patch!),
+    prerelease: prereleaseIndex < 0 ? null : withoutBuild.slice(prereleaseIndex + 1).split("."),
+  };
+}
+
+function comparePrerelease(left: string[] | null, right: string[] | null): number {
+  if (left === null) return right === null ? 0 : 1;
+  if (right === null) return -1;
+  for (let index = 0; index < Math.min(left.length, right.length); index++) {
+    const a = left[index]!;
+    const b = right[index]!;
+    const aNumeric = /^\d+$/u.test(a);
+    const bNumeric = /^\d+$/u.test(b);
+    if (aNumeric && bNumeric) {
+      const order = BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0;
+      if (order !== 0) return order;
+    } else if (aNumeric !== bNumeric) {
+      return aNumeric ? -1 : 1;
+    } else if (a !== b) {
+      return a < b ? -1 : 1;
+    }
+  }
+  return left.length - right.length;
+}
+
+export function comparePackVersionPrecedence(left: string, right: string): number {
+  const a = packSemverParts(left);
+  const b = packSemverParts(right);
+  if (a.major !== b.major) return a.major < b.major ? -1 : 1;
+  if (a.minor !== b.minor) return a.minor < b.minor ? -1 : 1;
+  if (a.patch !== b.patch) return a.patch < b.patch ? -1 : 1;
+  return comparePrerelease(a.prerelease, b.prerelease);
+}
+
+function packControlTransition(control: PackComponentV1["controls"][number]) {
+  return {
+    targetId: control.targetId,
+    operation: control.operation,
+    preconditions: control.preconditions,
+    assignments: control.assignments,
+    visibleResult: { stateFields: control.visibleResult.stateFields },
+    semanticTags: control.semanticTags,
+  };
+}
+
+export function validatePackVersionChange(
+  previousValue: unknown,
+  nextValue: unknown,
+  sha256?: PackSha256V1,
+): void {
+  const previous = validatePackManifest(previousValue, sha256);
+  const next = validatePackManifest(nextValue, sha256);
+  requireThat(previous.identity.packId === next.identity.packId,
+    "identity.packId", "A Pack version change must keep the same Pack ID.");
+  const priorVersion = packSemverParts(previous.identity.version);
+  const nextVersion = packSemverParts(next.identity.version);
+  requireThat(comparePackVersionPrecedence(next.identity.version, previous.identity.version) > 0,
+    "identity.version", "A new accepted Pack version must have higher semantic precedence.");
+
+  let breaking = !equalJson(previous.compatibility.runtime, next.compatibility.runtime);
+  let additive = false;
+  const priorProfiles = new Map(previous.compatibility.renderProfiles.map((profile) => [profile.profileId, profile]));
+  const nextProfiles = new Map(next.compatibility.renderProfiles.map((profile) => [profile.profileId, profile]));
+  for (const profile of previous.compatibility.renderProfiles) {
+    if (!equalJson(profile, nextProfiles.get(profile.profileId))) breaking = true;
+  }
+  if (next.compatibility.renderProfiles.some((profile) => !priorProfiles.has(profile.profileId))) additive = true;
+
+  const priorComponents = new Map(previous.components.map((component) => [component.componentId, component]));
+  const nextComponents = new Map(next.components.map((component) => [component.componentId, component]));
+  for (const component of previous.components) {
+    const updated = nextComponents.get(component.componentId);
+    if (!updated) {
+      breaking = true;
+      continue;
+    }
+    for (const [before, after] of [
+      [component.fixtureSchema, updated.fixtureSchema],
+      [component.stateSchema, updated.stateSchema],
+    ] as const) {
+      if (!assignable(before, after)) breaking = true;
+      else if (!assignable(after, before)) additive = true;
+    }
+    const oldTargets = new Set(component.targets);
+    const newTargets = new Set(updated.targets);
+    if (component.targets.some((target) => !newTargets.has(target))) breaking = true;
+    if (updated.targets.some((target) => !oldTargets.has(target))) additive = true;
+
+    const oldStates = new Map(component.supportedStates.map((state) => [state.stateId, state]));
+    const newStates = new Map(updated.supportedStates.map((state) => [state.stateId, state]));
+    for (const state of component.supportedStates) {
+      if (!equalJson(state, newStates.get(state.stateId))) breaking = true;
+    }
+    if (updated.supportedStates.some((state) => !oldStates.has(state.stateId))) additive = true;
+
+    const oldControls = new Map(component.controls.map((control) => [control.controlId, control]));
+    const newControls = new Map(updated.controls.map((control) => [control.controlId, control]));
+    for (const control of component.controls) {
+      const nextControl = newControls.get(control.controlId);
+      if (!nextControl || !equalJson(packControlTransition(control), packControlTransition(nextControl))) {
+        breaking = true;
+        continue;
+      }
+      if (!assignable(control.payloadSchema, nextControl.payloadSchema)) breaking = true;
+      else if (!assignable(nextControl.payloadSchema, control.payloadSchema)) additive = true;
+    }
+    if (updated.controls.some((control) => !oldControls.has(control.controlId))) additive = true;
+  }
+  if (next.components.some((component) => !priorComponents.has(component.componentId))) additive = true;
+
+  const majorBump = nextVersion.major > priorVersion.major;
+  const minorBump = nextVersion.major === priorVersion.major && nextVersion.minor > priorVersion.minor;
+  const patchBump = nextVersion.major === priorVersion.major &&
+    nextVersion.minor === priorVersion.minor && nextVersion.patch > priorVersion.patch;
+  const prereleaseBump = nextVersion.major === priorVersion.major &&
+    nextVersion.minor === priorVersion.minor && nextVersion.patch === priorVersion.patch;
+  requireThat(!breaking || majorBump, "identity.version", "Breaking Pack contract changes require a major version bump.");
+  requireThat(breaking || !additive || majorBump || minorBump,
+    "identity.version", "Additive Pack contract changes require a minor version bump.");
+  requireThat(breaking || additive || majorBump || minorBump || patchBump || prereleaseBump,
+    "identity.version", "Compatible Pack changes require a patch version bump.");
+}
+
 export interface PackSuppliedFileV1 { path: string; kind: "file" | "link" | "reparse"; bytes: Uint8Array }
 export interface PackIntegrityResultV1 { manifest: PackManifestV1; manifestHash: string; contentHash: string }
 export function validatePackPackageBytes(

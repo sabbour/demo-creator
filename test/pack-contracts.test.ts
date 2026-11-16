@@ -6,9 +6,9 @@ import {
   packCandidateOutputJsonSchemaV1, packCandidateOutputSchemaV1, packRuntimeProfileV1, packStaticImportsV1,
   packRuntimePinsV1, packLimitsV1, packLibraryRecordSchemaV1, packCandidateOutputSchemaV2IconCollection,
   packCandidateOutputJsonSchemaV2IconCollection,
-  packManifestSchemaV2IconCollection, packAssetRefSchema, packAssetFormatCompatibilityV2,
+  packManifestSchemaV2IconCollection, packAssetRefSchema,
   type PackCandidateOutputV1, type PackManifestV1, type PackLocalSchemaV1, type PackFileV1,
-  type PackLibraryRecordV1, type PackEvidenceReceiptV1, type PackIconSourceFileEvidenceReceiptV2,
+  type PackLibraryRecordV1, type PackEvidenceReceiptV1,
 } from "../src/shared/packs.js";
 import {
   PackContractError, validatePackCandidateOutput, validatePackLocalSchema, validatePackLocalValue,
@@ -22,10 +22,12 @@ import {
   validatePackWorkspaceSnapshot as validateWorkspace, validatePackCreatorWorkflowOutput, validatePackSendReview,
   validatePackCreatorToolRequest, validatePackCreatorCommand, validatePackSurfaceSnapshot, validatePackLocalControlRequest,
   validatePackPreviewCommand, validatePackPreviewEvent, applyPackLocalControl, computePackCandidateHash as candidateHash,
+  validatePackVersionChange,
   type PackSuppliedFileV1, type PackIntegrityResultV1,
 } from "../src/shared/pack-validation.js";
 import { type PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import { type PackPreviewBindingV1 } from "../src/shared/pack-runtime.js";
+import { createPackIconCollectionManifestV2 } from "./pack-creator-fixtures.js";
 
 function packSha256(bytes: Uint8Array | string): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -143,60 +145,6 @@ function createPackIconCollectionCandidateV2() {
     selectedEvidenceIds: ["icon-evidence"],
     selectedAssetIds: ["icon-record"],
   };
-}
-
-function createPackIconCollectionManifestV2() {
-  const iconBytes = Buffer.from("offline icon bytes");
-  const licenseBytes = Buffer.from("offline license terms");
-  const validationBytes = Buffer.from("offline icon validation evidence");
-  const hashBytes = (bytes: Uint8Array) => packSha256(bytes);
-  const files: PackFileV1[] = [
-    { path: "icons/original.png", role: "icon-original", mime: "image/png", byteCount: iconBytes.length, sha256: hashBytes(iconBytes) },
-    { path: "licenses/icon.txt", role: "license", mime: "text/plain", byteCount: licenseBytes.length, sha256: hashBytes(licenseBytes) },
-    { path: "validation/icons.txt", role: "test-evidence", mime: "text/plain", byteCount: validationBytes.length, sha256: hashBytes(validationBytes) },
-  ];
-  const rights = {
-    status: "reviewed" as const, licensePath: "licenses/icon.txt",
-    restrictions: ["Offline fixture terms"], attribution: "Offline fixture source",
-    sourceRevisionHash: hashBytes(iconBytes),
-  };
-  const input = {
-    assetInventory: hash, originals: hash, evidenceRights: hash,
-    transformVersion: "1.0.0", assetVerifierCompatibility: "1.0.0",
-  };
-  const references: PackIconSourceFileEvidenceReceiptV2[] = [{
-    schemaVersion: 2, evidenceId: "icon-evidence", sourceId: "fixture-source", assetId: "icon-record",
-    representation: "icon", filePath: "icons/original.png", byteCount: iconBytes.length, sha256: hashBytes(iconBytes),
-    locator: { kind: "opaque", value: "fixture-source-revision" }, recordedAt: "2026-11-06T00:00:00Z",
-    redaction: "not-required", review: "reviewed", rights, supplyPurposes: ["pack-asset"],
-    provenance: { kind: "source-file", sourceRevisionHash: hashBytes(iconBytes) },
-  }];
-  const validation = ["schema", "asset-safety", "source-evidence", "rights", "icon-identity"].map((check) => ({
-    validationId: `check-${check}`, check, testId: `offline-${check}`, testVersion: "1.0.0",
-    status: "passing" as const, input: { ...input },
-    evidencePaths: check === "schema" ? []
-      : check === "source-evidence" ? ["icons/original.png"]
-        : check === "rights" ? ["licenses/icon.txt"] : ["validation/icons.txt"],
-    reason: null, decisionRecordId: null,
-  }));
-  const manifest = packManifestSchemaV2IconCollection.parse({
-    schemaVersion: 2 as const, kind: "icon-collection" as const,
-    status: "validated-candidate" as const,
-    identity: {
-      packId: "icon-fixture", version: "0.1.0", name: "Offline icon collection",
-      product: { productId: "fixture-product", name: "Fixture Product" },
-    },
-    assetFormatCompatibility: packAssetFormatCompatibilityV2,
-    transformVersion: "1.0.0", assetVerifierCompatibility: "1.0.0",
-    components: [], files, references,
-    assets: [{ assetId: "icon-record", filePath: "icons/original.png", evidenceId: "icon-evidence" }],
-    rights, validation, blockedReasons: [],
-  });
-  const inputBinding = computePackIconCollectionValidationBindingV2(manifest, packSha256);
-  return validatePackManifestV2IconCollection({
-    ...manifest,
-    validation: manifest.validation.map((record) => ({ ...record, input: { ...inputBinding } })),
-  }, packSha256);
 }
 
 export function createPackWorkspaceFixtureV1(): PackWorkspaceSnapshotV1 {
@@ -385,6 +333,87 @@ test("unknown keys, future versions, semver ranges, and dishonest model bytes fa
   rejectedCandidate((c) => { c.identity.version = "^1.0.0"; }, /version/);
   rejectedCandidate((c) => { c.identity.version = "1.0.0-01"; }, /version/);
   rejectedCandidate((c) => { c.files[0] = { ...c.files[0]!, sha256: hash } as never; }, /Unrecognized key/);
+});
+
+test("accepted Pack version changes require patch, minor, or major bumps for their contract changes", () => {
+  const previous = createPackDraftFixtureV1().manifest;
+
+  const patch = structuredClone(previous);
+  patch.identity.name = "Updated label";
+  patch.components[0]!.controls[0]!.visibleResult.description = "Show the changed copy.";
+  const initialState = patch.components[0]!.initialState;
+  assert.ok(initialState && typeof initialState === "object" && !Array.isArray(initialState));
+  if (!initialState || typeof initialState !== "object" || Array.isArray(initialState)) {
+    throw new Error("The initial state must be an object.");
+  }
+  initialState.query = "updated initial query";
+  patch.identity.version = "0.1.1";
+  assert.doesNotThrow(() => validatePackVersionChange(previous, patch, packSha256));
+
+  const additive = structuredClone(previous);
+  const additionalControl = structuredClone(additive.components[0]!.controls[0]!);
+  additionalControl.controlId = "set-query-again";
+  additive.components[0]!.controls.push(additionalControl);
+  additive.identity.version = "0.1.1";
+  assert.throws(() => validatePackVersionChange(previous, additive, packSha256), /minor version bump/i);
+  additive.identity.version = "0.2.0";
+  assert.doesNotThrow(() => validatePackVersionChange(previous, additive, packSha256));
+
+  const assertMinorBumpRequired = (change: (manifest: typeof previous) => void) => {
+    const next = structuredClone(previous);
+    change(next);
+    next.identity.version = "0.1.1";
+    assert.throws(() => validatePackVersionChange(previous, next, packSha256), /minor version bump/i);
+    next.identity.version = "0.2.0";
+    assert.doesNotThrow(() => validatePackVersionChange(previous, next, packSha256));
+  };
+  assertMinorBumpRequired((next) => {
+    const state = next.components[0]!.stateSchema;
+    assert.equal(state.type, "object");
+    if (state.type !== "object") throw new Error("The state schema must be an object.");
+    const query = state.properties.query;
+    assert.ok(query && query.type === "string");
+    if (!query || query.type !== "string") throw new Error("The query state must be a string.");
+    query.maxLength = 100;
+  });
+  assertMinorBumpRequired((next) => {
+    next.compatibility.renderProfiles.push({ ...next.compatibility.renderProfiles[0]!, profileId: "test-dark" });
+  });
+  assertMinorBumpRequired((next) => {
+    next.components[0]!.targets.push("status");
+  });
+
+  const breaking = structuredClone(previous);
+  const assignment = breaking.components[0]!.controls[0]!.assignments[0]!;
+  assignment.from = { kind: "literal", value: "A different transition." };
+  breaking.identity.version = "0.2.0";
+  assert.throws(() => validatePackVersionChange(previous, breaking, packSha256), /major version bump/i);
+  breaking.identity.version = "1.0.0";
+  assert.doesNotThrow(() => validatePackVersionChange(previous, breaking, packSha256));
+
+  const narrowed = structuredClone(previous);
+  const payload = narrowed.components[0]!.controls[0]!.payloadSchema;
+  assert.equal(payload.type, "object");
+  if (payload.type !== "object") throw new Error("The control payload must be an object.");
+  const value = payload.properties.value;
+  assert.ok(value && value.type === "string");
+  if (!value || value.type !== "string") throw new Error("The control value must be a string.");
+  value.maxLength = 40;
+  narrowed.identity.version = "0.2.0";
+  assert.throws(() => validatePackVersionChange(previous, narrowed, packSha256), /major version bump/i);
+  narrowed.identity.version = "1.0.0";
+  assert.doesNotThrow(() => validatePackVersionChange(previous, narrowed, packSha256));
+
+  patch.identity.version = "0.1.0+build.1";
+  assert.throws(() => validatePackVersionChange(previous, patch, packSha256), /higher semantic precedence/i);
+
+  const prerelease = structuredClone(previous);
+  prerelease.identity.version = "0.1.1-alpha.1";
+  const prereleaseNext = structuredClone(prerelease);
+  prereleaseNext.identity.version = "0.1.1-alpha.2";
+  assert.doesNotThrow(() => validatePackVersionChange(prerelease, prereleaseNext, packSha256));
+  prereleaseNext.identity.version = "0.1.1";
+  assert.doesNotThrow(() => validatePackVersionChange(prerelease, prereleaseNext, packSha256));
 });
 
 test("escaping, Windows devices, aliases, directory collisions, and unsafe config paths fail", () => {

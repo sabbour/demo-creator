@@ -9,11 +9,13 @@ import {
 } from "../shared/packs.js";
 import {
   computePackContentHashV2IconCollection,
+  comparePackVersionPrecedence,
   parsePackManifestYamlForFormat,
   parsePackManifestYaml,
   validatePackLibraryRecord,
   validatePackManifestV2IconCollection,
   validatePackPackageBytes,
+  validatePackVersionChange,
   type PackSha256V1,
 } from "../shared/pack-validation.js";
 import {
@@ -205,8 +207,9 @@ export class PackLibraryStore {
       throw new Error("The Pack changed before library acceptance.");
     }
     const key = packageKey(inspected.manifest.identity.packId, inspected.manifest.identity.version, this.sha256);
-    if (this.writing.has(key)) throw new Error("Another library write is in progress for this Pack version.");
-    this.writing.add(key);
+    const lockKey = `pack:${inspected.manifest.identity.packId}`;
+    if (this.writing.has(lockKey)) throw new Error("Another library write is in progress for this Pack.");
+    this.writing.add(lockKey);
     try {
       const record = this.makeRecord(inspected, authorId, acceptedAt, key);
       const validatedRecord = validatePackLibraryRecord(record, inspected, this.sha256);
@@ -234,6 +237,7 @@ export class PackLibraryStore {
         return validated;
       }
 
+      await this.validateNewVersion(inspected.manifest);
       await this.ensureDirectory(this.packageRoot);
       await this.ensureDirectory(this.recordRoot);
       await this.ensureDirectory(this.stagingRoot);
@@ -273,7 +277,7 @@ export class PackLibraryStore {
       await this.atomicWrite(recordPath, Buffer.from(JSON.stringify(validatedRecord), "utf8"), signal);
       return validatedRecord;
     } finally {
-      this.writing.delete(key);
+      this.writing.delete(lockKey);
     }
   }
 
@@ -290,8 +294,9 @@ export class PackLibraryStore {
     }
     const { manifest } = inspected;
     const key = packageKey(manifest.identity.packId, manifest.identity.version, this.sha256);
-    if (this.writing.has(key)) throw new Error("Another library write is in progress for this Pack version.");
-    this.writing.add(key);
+    const lockKey = `pack:${manifest.identity.packId}`;
+    if (this.writing.has(lockKey)) throw new Error("Another library write is in progress for this Pack.");
+    this.writing.add(lockKey);
     try {
       const record = packLibraryRecordSchemaV1.parse({
         schemaVersion: 1,
@@ -358,7 +363,7 @@ export class PackLibraryStore {
       await this.atomicWrite(recordPath, Buffer.from(JSON.stringify(validatedRecord), "utf8"), signal);
       return validatedRecord;
     } finally {
-      this.writing.delete(key);
+      this.writing.delete(lockKey);
     }
   }
 
@@ -441,6 +446,29 @@ export class PackLibraryStore {
       Date.parse(right.acceptance.acceptedAt) - Date.parse(left.acceptance.acceptedAt) ||
       left.packId.localeCompare(right.packId) ||
       left.version.localeCompare(right.version));
+  }
+
+  private async validateNewVersion(manifest: PackManifestV1): Promise<void> {
+    const records = (await this.listRecords()).filter((record) => record.packId === manifest.identity.packId);
+    if (records.length === 0) return;
+    const latest = records.reduce((current, record) =>
+      comparePackVersionPrecedence(record.version, current.version) > 0 ? record : current);
+    if (comparePackVersionPrecedence(manifest.identity.version, latest.version) <= 0) {
+      throw new Error("A new Pack version must be higher than the latest accepted version.");
+    }
+    const latestKey = packageKey(latest.packId, latest.version, this.sha256);
+    const latestManifestBytes = await this.readRegularFile(path.join(this.packageRoot, latestKey, "manifest.yaml"));
+    if (!latestManifestBytes) throw new Error("The latest accepted Pack manifest is missing.");
+    const latestManifest = parsePackManifestYamlForFormat(
+      new TextDecoder("utf-8", { fatal: true }).decode(latestManifestBytes),
+      this.sha256,
+    );
+    if (latestManifest.schemaVersion !== 1) {
+      throw new Error("A component Pack cannot follow an accepted icon collection.");
+    }
+    const previous = await this.load(manifest.identity.packId, latest.version);
+    if (!previous) throw new Error("The latest accepted Pack version is missing.");
+    validatePackVersionChange(previous.manifest, manifest, this.sha256);
   }
 
   private makeRecord(

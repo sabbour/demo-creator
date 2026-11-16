@@ -14,6 +14,7 @@ import { packRuntimeProfileV1 } from "../src/shared/packs.js";
 import {
   computePackContentHash,
   stringifyPackManifestYaml,
+  stringifyPackManifestYamlForFormat,
   validatePackPackageBytes,
 } from "../src/shared/pack-validation.js";
 import {
@@ -22,6 +23,7 @@ import {
   makeReview,
   makeReceipt,
   makeWorkspace,
+  createPackIconCollectionManifestV2,
   sha256,
 } from "./pack-creator-fixtures.js";
 
@@ -33,6 +35,18 @@ class MemoryFileSystem implements PackLibraryFileSystem {
 
   addSymlink(target: string): void {
     this.symlinks.add(path.resolve(target));
+  }
+
+  seedFile(file: string, data: Uint8Array): void {
+    const resolved = path.resolve(file);
+    this.files.set(resolved, Buffer.from(data));
+    let directory = path.dirname(resolved);
+    for (;;) {
+      this.directories.add(directory);
+      const parent = path.dirname(directory);
+      if (parent === directory) break;
+      directory = parent;
+    }
   }
 
   async mkdir(directory: string): Promise<void> {
@@ -320,6 +334,16 @@ async function makeExecutableFixture(): Promise<{
   };
 }
 
+function withPackVersion(draft: PackDraftPackageV1, version: string): PackDraftPackageV1 {
+  const manifest = structuredClone(draft.manifest);
+  manifest.identity.version = version;
+  return {
+    ...draft,
+    manifest,
+    manifestYaml: stringifyPackManifestYaml(manifest, sha256),
+  };
+}
+
 test("publishes the accepted record last and recovers a verified package after record-write failure", async () => {
   const { snapshot, sourceDraft, builtSnapshot, builtDraft, executableDraft: packageDraft } = await makeExecutableFixture();
   const workspaceStore = new PackStore("C:\\pack-draft-test-root", new MemoryFileSystem());
@@ -380,4 +404,90 @@ test("publishes the accepted record last and recovers a verified package after r
     product: packageDraft.manifest.identity.product,
     components: packageDraft.manifest.components.map(({ componentId, name }) => ({ componentId, name })),
   });
+});
+
+test("keeps accepted Pack bytes immutable and checks version order", async () => {
+  const { executableDraft } = await makeExecutableFixture();
+  const library = new PackLibraryStore("C:\\pack-library-version-test-root", new MemoryFileSystem());
+  const packageHash = (draft: PackDraftPackageV1) => computePackContentHash(
+    new TextEncoder().encode(draft.manifestYaml),
+    draft.manifest.files,
+    sha256,
+  );
+  const firstHash = packageHash(executableDraft);
+  const first = await library.accept(executableDraft, firstHash, "local-author", "2026-01-01T00:00:00.000Z");
+  assert.equal(first.version, "0.1.0");
+
+  const changedAtSameVersion = withPackVersion(executableDraft, "0.1.0");
+  changedAtSameVersion.manifest.identity.name = "Changed under the accepted version";
+  changedAtSameVersion.manifestYaml = stringifyPackManifestYaml(changedAtSameVersion.manifest, sha256);
+  await assert.rejects(
+    library.accept(changedAtSameVersion, packageHash(changedAtSameVersion), "local-author", "2026-01-02T00:00:00.000Z"),
+    /different Pack version is already accepted/i,
+  );
+  assert.equal((await library.load("sample-pack", "0.1.0"))?.record.contentHash, firstHash);
+
+  const lowerVersion = withPackVersion(executableDraft, "0.0.9");
+  await assert.rejects(
+    library.accept(lowerVersion, packageHash(lowerVersion), "local-author", "2026-01-03T00:00:00.000Z"),
+    /higher than the latest accepted version/i,
+  );
+
+  const patchVersion = withPackVersion(executableDraft, "0.1.1");
+  const patch = await library.accept(patchVersion, packageHash(patchVersion), "local-author", "2026-01-04T00:00:00.000Z");
+  assert.equal(patch.version, "0.1.1");
+
+  const additiveVersion = withPackVersion(executableDraft, "0.1.2");
+  additiveVersion.manifest.components[0]!.targets.push("additional-target");
+  additiveVersion.manifestYaml = stringifyPackManifestYaml(additiveVersion.manifest, sha256);
+  await assert.rejects(
+    library.accept(additiveVersion, packageHash(additiveVersion), "local-author", "2026-01-05T00:00:00.000Z"),
+    /minor version bump/i,
+  );
+  additiveVersion.manifest.identity.version = "0.2.0";
+  additiveVersion.manifestYaml = stringifyPackManifestYaml(additiveVersion.manifest, sha256);
+  const minor = await library.accept(additiveVersion, packageHash(additiveVersion), "local-author", "2026-01-06T00:00:00.000Z");
+  assert.equal(minor.version, "0.2.0");
+  assert.deepEqual((await library.listRecords()).map((record) => record.version).sort(), ["0.1.0", "0.1.1", "0.2.0"]);
+});
+
+test("component Pack acceptance rejects a latest icon collection version", async () => {
+  const { executableDraft } = await makeExecutableFixture();
+  const fileSystem = new MemoryFileSystem();
+  const userDataRoot = "C:\\pack-library-format-test-root";
+  const library = new PackLibraryStore(userDataRoot, fileSystem);
+  const packId = executableDraft.manifest.identity.packId;
+  const iconManifest = createPackIconCollectionManifestV2(packId, "0.2.0");
+  const manifestYaml = stringifyPackManifestYamlForFormat(iconManifest, sha256);
+  const key = sha256(new TextEncoder().encode(JSON.stringify([packId, iconManifest.identity.version])));
+  const contentHash = sha256(new TextEncoder().encode("icon package hash"));
+  const record = {
+    schemaVersion: 1,
+    status: "accepted",
+    packId,
+    version: iconManifest.identity.version,
+    contentHash,
+    packageLocator: `pack-${key.slice(0, 48)}`,
+    acceptance: {
+      actor: "local-author",
+      authorId: "local-author",
+      acceptedAt: "2026-01-01T00:00:00.000Z",
+      contentHash,
+    },
+    inspectedValidationHashes: [{ validationId: "icon-check", sha256: contentHash }],
+  };
+  const libraryRoot = path.join(userDataRoot, "pack-library");
+  fileSystem.seedFile(path.join(libraryRoot, "records", `${key}.json`), Buffer.from(JSON.stringify(record)));
+  fileSystem.seedFile(path.join(libraryRoot, "packages", key, "manifest.yaml"), Buffer.from(manifestYaml));
+
+  const nextVersion = withPackVersion(executableDraft, "0.2.1");
+  const packageHash = computePackContentHash(
+    new TextEncoder().encode(nextVersion.manifestYaml),
+    nextVersion.manifest.files,
+    sha256,
+  );
+  await assert.rejects(
+    library.accept(nextVersion, packageHash, "local-author", "2026-01-02T00:00:00.000Z"),
+    /component Pack cannot follow an accepted icon collection/i,
+  );
 });
