@@ -41,7 +41,14 @@ export interface VoiceComposerSnapshot {
 
 export interface VoiceComposerPort {
   snapshot(): VoiceComposerSnapshot;
-  insertPlainText(text: string, start: number, end: number): boolean;
+  insertPlainText(
+    text: string,
+    start: number,
+    end: number,
+    selectionMode?: "end" | "preserve",
+    voiceEdit?: "live" | "restore"
+  ): boolean;
+  finishLiveText?(): void;
   focus(): void;
 }
 
@@ -66,10 +73,10 @@ export interface VoiceControllerState {
   phase: VoicePhase;
   error?: VoiceControllerError;
   notice?: string;
+  modelDownloaded?: boolean;
   transcript?: string;
   preparation?: "loading" | "downloading";
   progress?: number;
-  preview?: string;
   detail?: string;
 }
 
@@ -84,16 +91,33 @@ interface CapturedDraft {
   selectionEnd: number;
 }
 
+interface LiveInsertion {
+  start: number;
+  end: number;
+  text: string | null;
+  observedDraft: string;
+  draftRevision: number;
+  selectionRevision: number;
+  invalidated: boolean;
+  damaged: boolean;
+}
+
 interface ActiveJob {
   jobId: string;
   generation: number;
   localRun: number;
+  downloadOnly?: boolean;
+  finishingDownload?: boolean;
+  finishResponse?: Promise<VoiceTerminalResponse>;
 }
 
 export class LocalVoiceController {
   private currentState: VoiceControllerState = { phase: "idle" };
   private suppressNotifications = false;
   private capturedDraft: CapturedDraft | null = null;
+  private liveInsertion: LiveInsertion | null = null;
+  private pendingRestoration: { captured: CapturedDraft; insertion: LiveInsertion } | null = null;
+  private writingTranscript = false;
   private activeJob: ActiveJob | null = null;
   private captureSession: VoiceCaptureSession | null = null;
   private pendingStartResponse: Promise<VoiceStartResponse> | null = null;
@@ -134,7 +158,7 @@ export class LocalVoiceController {
   }
 
   get sendBlocked(): boolean {
-    return this.cleanupBlocked ||
+    return this.cleanupBlocked || Boolean(this.pendingRestoration) ||
       this.current.phase === "requesting-permission" ||
       this.current.phase === "preparing" ||
       this.current.phase === "recording" ||
@@ -142,16 +166,45 @@ export class LocalVoiceController {
       this.current.phase === "cancelling";
   }
 
-  async start(snapshot = this.composer.snapshot(), allowDownload = false): Promise<boolean> {
-    if (this.activeJob || this.sendBlocked || this.current.phase === "review") return false;
-    const captured = captureDraft(snapshot);
+  start(snapshot = this.composer.snapshot(), allowDownload = false): Promise<boolean> {
+    return this.startRequest(snapshot, allowDownload, false);
+  }
+
+  downloadModel(snapshot = this.composer.snapshot()): Promise<boolean> {
+    return this.startRequest({ ...snapshot, composing: false, selectionStart: 0, selectionEnd: 0 }, true, true);
+  }
+
+  private async startRequest(
+    snapshot: VoiceComposerSnapshot,
+    allowDownload: boolean,
+    downloadOnly: boolean
+  ): Promise<boolean> {
+    this.onComposerChanged();
+    if (this.activeJob || this.sendBlocked || this.current.phase === "review" || this.pendingRestoration) return false;
+    if (downloadOnly && !this.api.onDictationChanged) {
+      this.current = { phase: "error", error: "not-ready" };
+      return false;
+    }
+    const captured = captureDraft(snapshot, downloadOnly);
     if (!captured) {
       this.current = { phase: "error", error: "capture-error" };
       return false;
     }
 
-    this.current = { phase: "requesting-permission" };
+    this.current = downloadOnly
+      ? { phase: "preparing", preparation: "loading" }
+      : { phase: "requesting-permission" };
     this.capturedDraft = captured;
+    this.liveInsertion = downloadOnly ? null : {
+      start: captured.selectionStart,
+      end: captured.selectionEnd,
+      text: null,
+      observedDraft: captured.text,
+      draftRevision: captured.draftRevision,
+      selectionRevision: captured.selectionRevision,
+      invalidated: false,
+      damaged: false
+    };
     this.targetInvalidated = false;
     this.nextSequence = 0;
     this.acceptedPcmBytes = 0;
@@ -163,43 +216,47 @@ export class LocalVoiceController {
     const localRun = ++this.localRun;
     const startRequest: VoiceStartRequest = {
       schemaVersion: 1,
-      ...(captured.projectId ? {
+      // Downloads use the shared model cache, not a project version.
+      ...(captured.projectId && !downloadOnly ? {
         projectId: captured.projectId,
         editionIds: [...captured.editionIds]
       } : {}),
       draftRevision: captured.draftRevision,
       selectionRevision: captured.selectionRevision,
-      allowDownload
+      allowDownload,
+      ...(downloadOnly ? { downloadOnly: true } : {})
     };
 
-    let captureStart: Promise<VoiceCaptureSession> | null = null;
-    try {
-      captureStart = this.capture.start(
-        (pcm) => this.queueAudio(localRun, pcm),
-        (error) => {
-          if (this.localRun !== localRun) return;
-          if (this.activeJob) void this.cancelActive(this.activeJob, error.code);
-          else void this.cancelPending(error.code);
-        },
-        () => {
-          if (this.activeJob && this.localRun === localRun) {
-            this.current = { ...this.current, notice: "Maximum recording length reached" };
-            void this.stop();
+    if (!downloadOnly) {
+      let captureStart: Promise<VoiceCaptureSession> | null = null;
+      try {
+        captureStart = this.capture.start(
+          (pcm) => this.queueAudio(localRun, pcm),
+          (error) => {
+            if (this.localRun !== localRun) return;
+            if (this.activeJob) void this.cancelActive(this.activeJob, error.code);
+            else void this.cancelPending(error.code);
+          },
+          () => {
+            if (this.activeJob && this.localRun === localRun) {
+              this.current = { ...this.current, notice: "Maximum recording length reached" };
+              void this.stop();
+            }
           }
+        );
+        this.pendingCaptureStart = captureStart;
+        const session = await captureStart;
+        if (this.localRun !== localRun) return false;
+        this.captureSession = session;
+      } catch (error) {
+        if (this.localRun === localRun) {
+          this.capturedDraft = null;
+          this.current = { phase: "error", error: captureFailureCode(error) };
         }
-      );
-      this.pendingCaptureStart = captureStart;
-      const session = await captureStart;
-      if (this.localRun !== localRun) return false;
-      this.captureSession = session;
-    } catch (error) {
-      if (this.localRun === localRun) {
-        this.capturedDraft = null;
-        this.current = { phase: "error", error: captureFailureCode(error) };
+        return false;
+      } finally {
+        if (captureStart && this.pendingCaptureStart === captureStart) this.pendingCaptureStart = null;
       }
-      return false;
-    } finally {
-      if (captureStart && this.pendingCaptureStart === captureStart) this.pendingCaptureStart = null;
     }
 
     if (!sameTarget(captured, this.composer.snapshot())) {
@@ -228,7 +285,8 @@ export class LocalVoiceController {
     const job: ActiveJob = {
       jobId: response.jobId,
       generation: response.generation,
-      localRun
+      localRun,
+      downloadOnly
     };
     this.activeJob = job;
     this.current = this.api.onDictationChanged
@@ -273,13 +331,16 @@ export class LocalVoiceController {
     if (result.kind === "transcript") {
       this.acceptTranscript(result.text);
     } else if (result.kind === "no-speech") {
+      this.restoreLiveTranscript();
       this.clearJob(job);
       this.current = { phase: "idle", notice: "No speech detected" };
     } else if (result.kind === "error") {
+      this.restoreLiveTranscript();
       this.cleanupBlocked = result.code === "cleanup-failed";
       if (!this.cleanupBlocked) this.clearJob(job);
       this.current = { phase: "error", error: result.code };
     } else {
+      this.restoreLiveTranscript();
       this.clearJob(job);
       this.current = { phase: "cancelled" };
     }
@@ -289,7 +350,8 @@ export class LocalVoiceController {
   async cancel(): Promise<void> {
     const job = this.activeJob;
     if (!job) {
-      if (this.current.phase === "requesting-permission") {
+      if (this.current.phase === "cancelling") return;
+      if (this.current.phase === "requesting-permission" || this.pendingStartResponse) {
         await this.cancelPending("cancelled");
         return;
       }
@@ -309,7 +371,7 @@ export class LocalVoiceController {
   }
 
   async onTargetChanged(): Promise<void> {
-    if (this.targetInvalidated) return;
+    if (this.targetInvalidated || this.writingTranscript) return;
     const snapshot = this.composer.snapshot();
     const target = this.activeJob || this.pendingStartResponse || this.pendingCaptureStart ||
       this.current.phase === "requesting-permission"
@@ -320,28 +382,58 @@ export class LocalVoiceController {
     this.suppressNotifications = true;
     try {
       this.discardReview();
-      if (this.activeJob || this.current.phase === "requesting-permission") await this.cancel();
+      if (this.activeJob || this.pendingStartResponse || this.current.phase === "requesting-permission") {
+        await this.cancel();
+      }
     } finally {
       this.suppressNotifications = false;
       this.onChange();
     }
   }
 
+  onComposerChanged(): void {
+    if (this.writingTranscript) return;
+    const snapshot = this.composer.snapshot();
+    const pending = this.pendingRestoration;
+    if (pending) {
+      if (!sameComposer(pending.captured, snapshot)) {
+        this.pendingRestoration = null;
+        this.composer.finishLiveText?.();
+      } else {
+        updateLiveInsertion(pending.insertion, snapshot);
+        if (!snapshot.composing) {
+          this.pendingRestoration = null;
+          this.restoreInsertion(pending.captured, pending.insertion, snapshot);
+          this.composer.finishLiveText?.();
+        }
+      }
+    }
+    if (this.liveInsertion && this.capturedDraft && sameComposer(this.capturedDraft, snapshot)) {
+      const wasDamaged = this.liveInsertion.damaged;
+      updateLiveInsertion(this.liveInsertion, snapshot);
+      if (!wasDamaged && this.liveInsertion.damaged) {
+        this.composer.finishLiveText?.();
+        this.onChange();
+      }
+    }
+  }
+
   insertTranscript(): boolean {
     const transcript = this.current.transcript;
     const target = this.reviewTarget;
-    if (this.current.phase !== "review" || !transcript || !target) return false;
+    if (this.current.phase !== "review" || !transcript || !target || this.pendingRestoration) return false;
     const snapshot = this.composer.snapshot();
     if (!sameTarget(target, snapshot) || snapshot.composing || !validSelection(snapshot)) {
       this.discardReview();
       this.current = { phase: "idle" };
       return false;
     }
-    if (resultLength(snapshot.text, snapshot.selectionStart, snapshot.selectionEnd, transcript) >
+    const insertion = spaceTranscript(snapshot.text, snapshot.selectionStart, snapshot.selectionEnd, transcript);
+    if (resultLength(snapshot.text, snapshot.selectionStart, snapshot.selectionEnd, insertion) >
         voiceLimits.maxComposerCodeUnits) {
       return false;
     }
-    if (!this.composer.insertPlainText(transcript, snapshot.selectionStart, snapshot.selectionEnd)) {
+    if (!this.composer.insertPlainText(insertion, snapshot.selectionStart, snapshot.selectionEnd)) {
       return false;
     }
     this.discardReview();
@@ -405,22 +497,72 @@ export class LocalVoiceController {
       return;
     }
     if (event.jobId !== job.jobId || event.generation !== job.generation || this.localRun !== job.localRun) return;
-    if (event.phase === "error") {
+    if (event.phase === "cancelled") {
+      if (event.code === "cleanup-failed") {
+        this.restoreLiveTranscript();
+        this.cleanupBlocked = true;
+        this.current = { phase: "error", error: "cleanup-failed" };
+      } else {
+        void this.cancelActive(job, "cancelled");
+      }
+    } else if (event.phase === "error") {
       void this.cancelActive(job, event.code ?? "engine-failed", event.message);
     } else if (event.phase === "transcript") {
-      this.current = { ...this.current, preview: event.text ?? "" };
+      if (!job.downloadOnly) {
+        const text = event.text ?? "";
+        if (text.length > voiceLimits.maxTranscriptCodeUnits) {
+          void this.cancelActive(job, "output-limit");
+        } else {
+          this.updateLiveTranscript(text);
+        }
+      }
     } else if (event.phase === "ready") {
       if (this.current.phase === "preparing") {
-        this.current = { phase: "recording", ...(this.current.preview === undefined ? {} : { preview: this.current.preview }) };
+        if (job.downloadOnly) {
+          if (!job.finishingDownload) {
+            job.finishingDownload = true;
+            this.current = { phase: "preparing", preparation: "loading" };
+            void this.finishModelDownload(job);
+          }
+        } else {
+          this.current = { phase: "recording" };
+        }
       }
-      if (event.captureCommand === "finish") void this.stop();
+      if (!job.downloadOnly && event.captureCommand === "finish") void this.stop();
     } else if (this.current.phase === "preparing") {
       this.current = {
         phase: "preparing",
         preparation: event.phase,
-        ...(event.progress === undefined ? {} : { progress: event.progress }),
-        ...(this.current.preview === undefined ? {} : { preview: this.current.preview })
+        ...(event.progress === undefined ? {} : { progress: event.progress })
       };
+    }
+  }
+
+  private async finishModelDownload(job: ActiveJob): Promise<void> {
+    try {
+      job.finishResponse = this.api.finishDictationInput({
+        schemaVersion: 1,
+        jobId: job.jobId,
+        generation: job.generation,
+        chunkCount: 0,
+        totalPcmBytes: 0
+      });
+      const result = await job.finishResponse;
+      if (this.activeJob !== job || this.localRun !== job.localRun) return;
+      if (result.kind === "error") {
+        this.cleanupBlocked = result.code === "cleanup-failed";
+        if (!this.cleanupBlocked) this.clearJob(job);
+        this.current = { phase: "error", error: result.code };
+      } else {
+        this.clearJob(job);
+        this.current = result.kind === "cancelled"
+          ? { phase: "cancelled" }
+          : { phase: "idle", modelDownloaded: true };
+      }
+    } catch {
+      if (this.activeJob === job && this.localRun === job.localRun) {
+        await this.cancelActive(job, "engine-failed");
+      }
     }
   }
 
@@ -481,32 +623,36 @@ export class LocalVoiceController {
     const job = this.activeJob;
     const captured = this.capturedDraft;
     if (!job || !captured || text.length > voiceLimits.maxTranscriptCodeUnits) {
+      this.restoreLiveTranscript();
       if (job) this.clearJob(job);
       this.current = { phase: "error", error: "output-limit" };
       return;
     }
+    if (!text.trim()) {
+      this.restoreLiveTranscript();
+      this.clearJob(job);
+      this.current = { phase: "idle", notice: "No speech detected" };
+      return;
+    }
     const current = this.composer.snapshot();
     if (!sameTarget(captured, current)) {
+      this.restoreLiveTranscript();
       this.clearJob(job);
       this.current = { phase: "idle" };
       return;
     }
 
-    const unchanged = current.draftRevision === captured.draftRevision &&
-      current.selectionRevision === captured.selectionRevision &&
-      !current.composing;
-    if (
-      unchanged &&
-      resultLength(captured.text, captured.selectionStart, captured.selectionEnd, text) <=
-        voiceLimits.maxComposerCodeUnits &&
-      this.composer.insertPlainText(text, captured.selectionStart, captured.selectionEnd)
-    ) {
+    const inserted = this.updateLiveTranscript(text);
+    if (this.activeJob !== job || this.localRun !== job.localRun) return;
+    if (inserted) {
+      this.liveInsertion = null;
       this.composer.focus();
       this.clearJob(job);
       this.current = { phase: "idle" };
       return;
     }
 
+    this.restoreLiveTranscript();
     this.reviewTarget = {
       projectId: captured.projectId,
       editionIds: [...captured.editionIds],
@@ -514,6 +660,76 @@ export class LocalVoiceController {
     };
     this.clearJob(job);
     this.current = { phase: "review", transcript: text };
+  }
+
+  private updateLiveTranscript(text: string): boolean {
+    const captured = this.capturedDraft;
+    const insertion = this.liveInsertion;
+    const snapshot = this.composer.snapshot();
+    if (!captured || !insertion || !sameTarget(captured, snapshot)) return false;
+    updateLiveInsertion(insertion, snapshot);
+    if (insertion.invalidated || snapshot.composing) return false;
+
+    const replacement = text
+      ? spaceTranscript(captured.text, captured.selectionStart, captured.selectionEnd, text)
+      : captured.text.slice(captured.selectionStart, captured.selectionEnd);
+    if (resultLength(snapshot.text, insertion.start, insertion.end, replacement) > voiceLimits.maxComposerCodeUnits) {
+      return false;
+    }
+    if (insertion.text === replacement || (insertion.text === null && !text)) return true;
+    this.writingTranscript = true;
+    let inserted: boolean;
+    try {
+      inserted = this.composer.insertPlainText(
+        replacement, insertion.start, insertion.end, "end", text ? "live" : "restore"
+      );
+    } finally {
+      this.writingTranscript = false;
+    }
+    if (!inserted) return false;
+    const updated = this.composer.snapshot();
+    insertion.end = insertion.start + replacement.length;
+    insertion.text = text ? replacement : null;
+    insertion.observedDraft = updated.text;
+    insertion.draftRevision = updated.draftRevision;
+    insertion.selectionRevision = updated.selectionRevision;
+    if (!sameTarget(captured, updated)) {
+      void this.onTargetChanged();
+      return false;
+    }
+    return true;
+  }
+
+  private restoreLiveTranscript(): void {
+    const captured = this.capturedDraft;
+    const insertion = this.liveInsertion;
+    this.liveInsertion = null;
+    if (!captured || !insertion || insertion.text === null) return;
+    const snapshot = this.composer.snapshot();
+    if (!sameComposer(captured, snapshot)) return;
+    updateLiveInsertion(insertion, snapshot);
+    if (snapshot.composing) {
+      this.pendingRestoration = { captured, insertion };
+      return;
+    }
+    this.restoreInsertion(captured, insertion, snapshot);
+  }
+
+  private restoreInsertion(captured: CapturedDraft, insertion: LiveInsertion, snapshot: VoiceComposerSnapshot): void {
+    if (insertion.text === null || insertion.damaged ||
+        snapshot.text.slice(insertion.start, insertion.end) !== insertion.text) return;
+    this.writingTranscript = true;
+    try {
+      this.composer.insertPlainText(
+        captured.text.slice(captured.selectionStart, captured.selectionEnd),
+        insertion.start,
+        insertion.end,
+        "preserve",
+        "restore"
+      );
+    } finally {
+      this.writingTranscript = false;
+    }
   }
 
   private cancelActive(
@@ -549,6 +765,7 @@ export class LocalVoiceController {
     this.localRun += 1;
     this.queuedAudio = [];
     this.queuedAudioBytes = 0;
+    this.restoreLiveTranscript();
     this.current = { phase: "cancelling" };
 
     const cancelRequest: VoiceCancelRequest = {
@@ -585,6 +802,19 @@ export class LocalVoiceController {
       this.cleanupBlocked = true;
       this.current = { phase: "error", error: "cleanup-failed" };
       return false;
+    }
+    if (cancellation?.kind === "error" && cancellation.code === "stale-job" && job.finishResponse) {
+      const result = await job.finishResponse.catch(() => null);
+      if (result && result.jobId === job.jobId && result.generation === job.generation &&
+          (result.kind !== "error" || result.code !== "cleanup-failed")) {
+        this.cleanupBlocked = false;
+        this.clearJob(job);
+        this.current = result.kind === "error"
+          ? { phase: "error", error: result.code, ...(detail ? { detail } : {}) }
+          : result.kind === "cancelled" ? { phase: "cancelled" }
+          : { phase: "idle", modelDownloaded: true };
+        return true;
+      }
     }
     if (!cancellation || cancellation.kind === "error") {
       this.cleanupBlocked = true;
@@ -626,6 +856,7 @@ export class LocalVoiceController {
     };
     const [released, cancelled] = await Promise.allSettled([release(), cancelStart()]);
     this.capturedDraft = null;
+    this.liveInsertion = null;
     if (released.status === "rejected" || cancelled.status === "rejected") {
       this.cleanupBlocked = true;
       this.current = { phase: "error", error: "cleanup-failed" };
@@ -639,9 +870,11 @@ export class LocalVoiceController {
   private clearJob(job: ActiveJob): void {
     if (this.activeJob !== job) return;
     this.activeJob = null;
+    if (!this.pendingRestoration) this.composer.finishLiveText?.();
     this.captureSession = null;
     this.pendingCaptureStart = null;
     this.capturedDraft = null;
+    this.liveInsertion = null;
     this.nextSequence = 0;
     this.acceptedPcmBytes = 0;
     this.appendPending = false;
@@ -650,10 +883,10 @@ export class LocalVoiceController {
   }
 }
 
-function captureDraft(snapshot: VoiceComposerSnapshot): CapturedDraft | null {
+function captureDraft(snapshot: VoiceComposerSnapshot, downloadOnly: boolean): CapturedDraft | null {
   const hasProjectTarget = snapshot.projectId !== null || snapshot.editionIds.length > 0;
   if (
-    (hasProjectTarget && (!snapshot.projectId || snapshot.editionIds.length === 0)) ||
+    (!downloadOnly && hasProjectTarget && (!snapshot.projectId || snapshot.editionIds.length === 0)) ||
     !Number.isSafeInteger(snapshot.draftRevision) ||
     snapshot.draftRevision < 0 ||
     !Number.isSafeInteger(snapshot.selectionRevision) ||
@@ -691,6 +924,53 @@ function sameTarget(
     target.contextId === snapshot.contextId &&
     target.editionIds.length === snapshot.editionIds.length &&
     target.editionIds.every((editionId, index) => editionId === snapshot.editionIds[index]);
+}
+
+function sameComposer(
+  target: { projectId: string | null; contextId?: string },
+  snapshot: VoiceComposerSnapshot
+): boolean {
+  return target.projectId === snapshot.projectId && target.contextId === snapshot.contextId;
+}
+
+function updateLiveInsertion(insertion: LiveInsertion, snapshot: VoiceComposerSnapshot): void {
+  if (snapshot.draftRevision !== insertion.draftRevision ||
+      snapshot.selectionRevision !== insertion.selectionRevision ||
+      snapshot.text !== insertion.observedDraft) {
+    insertion.invalidated = true;
+  }
+  const previous = insertion.observedDraft;
+  const next = snapshot.text;
+  if (previous !== next && insertion.text !== null && !insertion.damaged) {
+    let prefix = 0;
+    while (prefix < previous.length && prefix < next.length && previous[prefix] === next[prefix]) prefix += 1;
+    let suffix = 0;
+    while (suffix < previous.length - prefix && suffix < next.length - prefix &&
+        previous[previous.length - 1 - suffix] === next[next.length - 1 - suffix]) suffix += 1;
+    const oldEnd = previous.length - suffix;
+    const newEnd = next.length - suffix;
+    if (oldEnd <= insertion.start) {
+      const shift = newEnd - oldEnd;
+      insertion.start += shift;
+      insertion.end += shift;
+    } else if (prefix < insertion.end) {
+      insertion.damaged = true;
+    }
+  }
+  insertion.observedDraft = next;
+}
+
+function spaceTranscript(draft: string, start: number, end: number, transcript: string): string {
+  if (!transcript) return "";
+  const before = draft.slice(start - 1, start);
+  const after = draft.slice(end, end + 1);
+  const first = transcript.slice(0, 1);
+  const last = transcript.slice(-1);
+  const prefix = before && !/\s/u.test(before) && !/[(\[{]/u.test(before) &&
+    !/[\s.,!?;:%)\]}]/u.test(first) ? " " : "";
+  const suffix = after && !/[\s.,!?;:%)\]}]/u.test(after) &&
+    !/\s/u.test(last) && !/[(\[{]/u.test(last) ? " " : "";
+  return prefix + transcript + suffix;
 }
 
 function resultLength(text: string, start: number, end: number, transcript: string): number {

@@ -1,4 +1,4 @@
-import { realpathSync, watch, type FSWatcher } from "node:fs";
+import { readdirSync, realpathSync, statSync, watch, type FSWatcher } from "node:fs";
 import { createInterface } from "node:readline";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -44,7 +44,7 @@ export class FoundryModelRuntime {
   constructor(
     private readonly createManager: () => Promise<Manager>,
     private readonly onInvalidated: () => void = () => undefined,
-    private readonly watchModelPath: (modelPath: string, onChange: () => void) => FSWatcher[] = watchModelPath
+    private readonly watchModelPath: (modelPath: string, onChange: () => void) => FSWatcher[] = watchModelFiles
   ) {}
 
   getModel(emit: (event: FoundryWorkerEvent) => void, allowDownload: boolean): Promise<Model> {
@@ -91,6 +91,7 @@ export class FoundryModelRuntime {
             }
           });
           emit({ type: "model-status", modelInstalled: true });
+          emit({ type: "loading" });
         }
         await withTimeout(model.load(), modelStartupTimeoutMs, "Loading the speech model timed out.");
         if (!await withTimeout(model.isLoaded(), sdkOperationTimeoutMs, "Checking the speech model timed out.")) {
@@ -309,13 +310,30 @@ function withTimeout<T>(promise: Promise<T>, milliseconds: number, message: stri
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function watchModelPath(modelPath: string, onChange: () => void): FSWatcher[] {
+export function watchModelFiles(modelPath: string, onChange: () => void): FSWatcher[] {
+  // On Windows, fs.watch also reports last-access-time updates, for example when the runtime
+  // first opens a model file. Report a change only when the model files are really different.
+  const initial = modelFilesSnapshot(modelPath);
+  const check = () => {
+    if (modelFilesSnapshot(modelPath) !== initial) onChange();
+  };
   const watchers = [
-    watch(path.dirname(modelPath), onChange),
-    watch(modelPath, { recursive: true }, onChange)
+    watch(path.dirname(modelPath), check),
+    watch(modelPath, { recursive: true }, check)
   ];
   for (const watcher of watchers) watcher.on("error", onChange);
   return watchers;
+}
+
+function modelFilesSnapshot(modelPath: string): string {
+  try {
+    return readdirSync(modelPath, { recursive: true, encoding: "utf8" }).sort().map((name) => {
+      const stats = statSync(path.join(modelPath, name));
+      return `${name}:${stats.isDirectory() ? "dir" : `${stats.size}:${stats.mtimeMs}`}`;
+    }).join("\n");
+  } catch {
+    return "";
+  }
 }
 
 interface WorkerIdentity {

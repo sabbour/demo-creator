@@ -336,12 +336,12 @@ retire a warm worker before changing its model or package.
 
 ![Reference screenshot from another app: composer toolbar with Downloading 15%, a circular progress indicator, and Send.](./images/0012-composer-download-reference.png)
 
-During a model download, show **Downloading N%** and a circular progress
-indicator beside Send. Do not show a separate setup card. Selecting the
-indicator area offers **Cancel download**, with pointer and keyboard access.
-Cancellation preserves the draft and uses the existing process-tree cleanup
-boundary. Keep accessible phase announcements, loading feedback, and the
-existing Send gate during voice work.
+During a model download, show the percentage and one **Cancel download**
+control in the status row below the composer. Do not add a second download
+indicator in the toolbar. During a model-only download, keep the microphone
+disabled and labelled **Dictate**. Cancellation preserves the draft and uses
+the existing process-tree cleanup boundary. Keep accessible phase
+announcements, loading feedback, and the existing Send gate during voice work.
 
 ## Consequences
 
@@ -356,8 +356,8 @@ existing Send gate during voice work.
 - The previous Whisper files remain in the user-data folder and are not used
   by Foundry Local.
 - The proposed UX groups microphone setup and model installation in one
-  Settings pane. Download progress stays beside Send instead of occupying a
-  separate setup card; microphone and shortcut device checks remain Planned.
+  Settings pane. Download progress uses one composer status row; microphone
+  and shortcut device checks remain Planned.
 
 ## Related decisions
 

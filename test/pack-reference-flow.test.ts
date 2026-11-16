@@ -97,6 +97,7 @@ function harness() {
     packReferencePanel: null, packTabs: [],
     packAddress: "https://example.test/", packBusy: false, packOperation: null,
     flushPackChatDraft: async () => {},
+    cancelVoiceBeforeComposerSwitch: () => true,
     document: { createElement: () => new FakeElement() },
     textElement: (_tag: string, text: string) => new FakeElement(text),
     makeSection: (name: string) => new FakeElement(name),

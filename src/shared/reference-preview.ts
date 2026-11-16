@@ -74,9 +74,10 @@ export type ImageAnnotationBinding = z.infer<typeof imageAnnotationBindingSchema
 export interface ResourcePreview {
   referenceId: string;
   projectVersion: string;
-  mode: "image" | "video-poster" | "link-thumbnail" | "icon";
+  mode: "image" | "video-poster" | "link-thumbnail" | "document-text" | "icon";
   mimeType?: string;
   dataUrl?: string;
+  text?: string;
   sourceSha256?: string;
   notice?: string;
   link?: ReferenceLinkMetadata;

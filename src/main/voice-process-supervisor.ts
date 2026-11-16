@@ -191,6 +191,7 @@ export class WindowsVoiceProcessSupervisor implements VoiceProcessSupervisor {
         return;
       }
       controlSocket = socket;
+      socket.on("error", ignorePipeError);
       resolveControl(socket);
     });
     await new Promise<void>((resolve, reject) => {
@@ -206,6 +207,11 @@ export class WindowsVoiceProcessSupervisor implements VoiceProcessSupervisor {
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"]
     });
+    // A pipe error after the helper exits must not become an uncaught exception.
+    child.on("error", ignorePipeError);
+    child.stdin.on("error", ignorePipeError);
+    child.stdout.on("error", ignorePipeError);
+    child.stderr.on("error", ignorePipeError);
     const closed = new Promise<{ code: number | null }>((resolve) => {
       child.once("close", (code) => resolve({ code }));
     });
@@ -217,9 +223,8 @@ export class WindowsVoiceProcessSupervisor implements VoiceProcessSupervisor {
     const terminate = () => {
       if (terminationRequested || child.exitCode !== null || child.signalCode !== null) return;
       terminationRequested = true;
-      if (controlSocket && !controlSocket.destroyed) {
-        controlSocket.write("T");
-        controlSocket.end();
+      if (controlSocket && controlSocket.writable) {
+        controlSocket.end("T");
       } else {
         child.kill();
       }
@@ -267,6 +272,8 @@ export class WindowsVoiceProcessSupervisor implements VoiceProcessSupervisor {
     };
   }
 }
+
+function ignorePipeError(): void {}
 
 function waitForChild(
   closed: Promise<{ code: number | null }>,

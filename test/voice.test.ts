@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
+import * as ts from "typescript";
 import {
   parseVoiceAppendAudioRequest,
   parseVoiceStartRequest,
@@ -190,6 +193,7 @@ class FakeAdapter {
 class FakeStreamingExecution extends FakeExecution implements VoiceStreamingExecution {
   readonly appends: Array<{ sequence: number; bytes: Uint8Array }> = [];
   finishCalls = 0;
+  finishOutcome: VoiceProcessOutcome = { kind: "no-speech", cleanupConfirmed: true };
   private resolveResult!: (outcome: VoiceProcessOutcome) => void;
 
   constructor() {
@@ -204,7 +208,7 @@ class FakeStreamingExecution extends FakeExecution implements VoiceStreamingExec
 
   async finish(): Promise<void> {
     this.finishCalls += 1;
-    this.resolveResult({ kind: "no-speech", cleanupConfirmed: true });
+    this.resolveResult(this.finishOutcome);
   }
 
   override async cancelAndWait(): Promise<boolean> {
@@ -216,14 +220,16 @@ class FakeStreamingExecution extends FakeExecution implements VoiceStreamingExec
 class FakeStreamingAdapter extends FakeAdapter {
   readonly starts: Array<{ allowDownload: boolean; jobId: string; generation: number }> = [];
   readonly streams: FakeStreamingExecution[] = [];
+  readonly updates: Array<(update: Omit<VoiceDictationChangedEvent, "schemaVersion" | "jobId" | "generation">) => void> = [];
 
   startStream(
-    _onUpdate: (update: Omit<VoiceDictationChangedEvent, "schemaVersion" | "jobId" | "generation">) => void,
+    onUpdate: (update: Omit<VoiceDictationChangedEvent, "schemaVersion" | "jobId" | "generation">) => void,
     allowDownload: boolean,
     jobId: string,
     generation: number
   ): VoiceStreamingExecution {
     this.starts.push({ allowDownload, jobId, generation });
+    this.updates.push(onUpdate);
     const execution = new FakeStreamingExecution();
     this.streams.push(execution);
     return execution;
@@ -255,6 +261,8 @@ test("voice protocol rejects unknown fields and accepts only bounded typed PCM",
   assert.deepEqual(parseVoiceStartRequest(noProjectStartRequest), noProjectStartRequest);
   assert.throws(() => parseVoiceStartRequest({ ...startRequest, allowDownload: undefined }));
   assert.throws(() => parseVoiceStartRequest({ ...startRequest, allowDownload: "yes" }));
+  assert.throws(() => parseVoiceStartRequest({ ...startRequest, downloadOnly: true }));
+  assert.throws(() => parseVoiceStartRequest({ ...startRequest, downloadOnly: "yes" }));
   assert.throws(() => parseVoiceStartRequest({ ...startRequest, extra: true }));
   assert.throws(() => parseVoiceStartRequest({ ...noProjectStartRequest, editionIds: ["edition-a"] }));
   const valid = appendRequest("00000000-0000-4000-8000-000000000001", 0, 0);
@@ -318,6 +326,133 @@ test("main asks capture to finish at 20 minutes and keeps the model for finaliza
   assert.equal(stalledAdapter.streams[0]?.cancelCalls, 1);
   assert.equal(stalled.service.busy, false);
   assert.equal(stalledUpdates.at(-1)?.code, "timeout");
+});
+
+test("a model-only download is not stopped by the recording duration limit", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const updates: VoiceDictationChangedEvent[] = [];
+  const adapter = new FakeStreamingAdapter();
+  const { service } = createService({ adapter, updates });
+  const started = service.start("window-a", {
+    ...noProjectStartRequest, allowDownload: true, downloadOnly: true
+  });
+  assert.equal(started.kind, "started");
+  if (started.kind !== "started") return;
+  t.mock.timers.tick(voiceLimits.maxAudioSeconds * 1_000 + voiceLimits.processDeadlineMs);
+  assert.deepEqual(updates, []);
+  assert.equal(adapter.streams[0]?.cancelCalls, 0);
+  assert.equal(service.busy, true);
+  assert.equal((await service.finish("window-a", finishRequest(started.jobId, started.generation, 0, 0))).kind, "no-speech");
+});
+
+test("a model-only download rejects audio and needs a streaming adapter", async () => {
+  const request = { ...noProjectStartRequest, allowDownload: true, downloadOnly: true };
+  assert.deepEqual(createService().service.start("window-a", request), {
+    schemaVersion: 1, kind: "error", code: "not-ready"
+  });
+  const adapter = new FakeStreamingAdapter();
+  const { service } = createService({ adapter });
+  const started = service.start("window-a", request);
+  assert.equal(started.kind, "started");
+  if (started.kind !== "started") return;
+  const response = await service.append("window-a", appendRequest(started.jobId, started.generation, 0));
+  assert.equal(response.kind, "error");
+  if (response.kind === "error") assert.equal(response.code, "invalid-audio");
+  assert.equal(adapter.streams[0]?.appends.length, 0);
+  assert.equal(adapter.streams[0]?.cancelCalls, 1);
+  const second = service.start("window-a", request);
+  assert.equal(second.kind, "started");
+  if (second.kind !== "started") return;
+  const finish = await service.finish("window-a", finishRequest(second.jobId, second.generation, 1, 2));
+  assert.equal(finish.kind, "error");
+  if (finish.kind === "error") assert.equal(finish.code, "invalid-audio");
+  assert.equal(adapter.streams[1]?.finishCalls, 0);
+  assert.equal(adapter.streams[1]?.cancelCalls, 1);
+});
+
+test("a model-only download does not return transcription text", async () => {
+  const updates: VoiceDictationChangedEvent[] = [];
+  const adapter = new FakeStreamingAdapter();
+  const { service } = createService({ adapter, updates });
+  const started = service.start("window-a", {
+    ...noProjectStartRequest, allowDownload: true, downloadOnly: true
+  });
+  assert.equal(started.kind, "started");
+  if (started.kind !== "started") return;
+  adapter.updates[0]?.({ phase: "transcript", text: "unexpected" });
+  assert.deepEqual(updates, []);
+  adapter.streams[0]!.finishOutcome = { kind: "transcript", text: "unexpected", cleanupConfirmed: true };
+  assert.equal((await service.finish("window-a", finishRequest(started.jobId, started.generation, 0, 0))).kind, "no-speech");
+});
+
+test("project saves preserve model downloads, but owner shutdown reports cancellation", async () => {
+  const source = await readFile(path.join("src", "main", "index.ts"), "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const listener = file.statements.find((statement) =>
+    ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) &&
+    statement.expression.expression.getText(file) === "projectStore.onDidChange"
+  );
+  assert.ok(listener && ts.isExpressionStatement(listener) && ts.isCallExpression(listener.expression));
+  const handler = listener.expression.arguments[0];
+  assert.ok(handler && ts.isArrowFunction(handler));
+  const updates: VoiceDictationChangedEvent[] = [];
+  const adapter = new FakeStreamingAdapter();
+  const { service } = createService({ adapter, updates });
+  const context = {
+    permissionGeneration: 0,
+    mainWindow: { isDestroyed: () => false },
+    referenceBrowser: { projectSaved: () => true },
+    projectReferenceOwners: { associate: () => undefined },
+    localVoiceService: service,
+    voiceOwnerForWindow: () => "window-a",
+    copilot: { retireCanvasOwner: async () => undefined },
+    console
+  };
+  runInNewContext(ts.transpile(`globalThis.projectChanged = ${handler.getText(file)};`), context);
+  const changed = (context as typeof context & {
+    projectChanged(change: { kind: string; context: object }): void
+  }).projectChanged;
+  const changeProject = async (kind: string) => {
+    changed({ kind, context: {} });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  const started = service.start("window-a", {
+    ...noProjectStartRequest, allowDownload: true, downloadOnly: true
+  });
+  assert.equal(started.kind, "started");
+  if (started.kind !== "started") return;
+  await changeProject("saved");
+  assert.equal(service.busy, true);
+  assert.equal(adapter.streams[0]?.cancelCalls, 0);
+  await changeProject("opened");
+  assert.equal(service.busy, false);
+  assert.deepEqual(updates.at(-1), {
+    schemaVersion: 1, jobId: started.jobId, generation: started.generation, phase: "cancelled"
+  });
+  assert.equal((await service.cancel("window-a", {
+    schemaVersion: 1, jobId: started.jobId, generation: started.generation
+  })).kind, "cancelled");
+
+  const recording = service.start("window-a", noProjectStartRequest);
+  assert.equal(recording.kind, "started");
+  await changeProject("saved");
+  assert.equal(service.busy, false);
+  assert.equal(adapter.streams[1]?.cancelCalls, 1);
+
+  const failing = service.start("window-a", {
+    ...noProjectStartRequest, allowDownload: true, downloadOnly: true
+  });
+  assert.equal(failing.kind, "started");
+  if (failing.kind !== "started") return;
+  adapter.streams[2]!.cancelAndWait = async () => false;
+  await changeProject("closed");
+  assert.equal(service.busy, true);
+  assert.deepEqual(updates.at(-1), {
+    schemaVersion: 1, jobId: failing.jobId, generation: failing.generation,
+    phase: "cancelled", code: "cleanup-failed"
+  });
+  adapter.streams[2]!.cancelAndWait = async () => true;
+  assert.equal(await service.cancelOwner("window-a"), true);
 });
 
 test("PCM chunks are copied and WAV uses the fixed mono 16 kHz PCM format", () => {
@@ -848,15 +983,24 @@ class FakeComposer implements VoiceComposerPort {
   snapshot(): VoiceComposerSnapshot {
     return { ...this.value, editionIds: [...this.value.editionIds] };
   }
-  insertPlainText(text: string, start: number, end: number): boolean {
+  insertPlainText(text: string, start: number, end: number, selectionMode: "end" | "preserve" = "end"): boolean {
+    if (this.value.composing || start < 0 || end < start || end > this.value.text.length ||
+        this.value.text.length - (end - start) + text.length > voiceLimits.maxComposerCodeUnits) return false;
     this.inserted.push({ text, start, end });
+    const shift = text.length - (end - start);
+    const selectionStart = selectionMode === "end" ? start + text.length
+      : this.value.selectionStart > end ? this.value.selectionStart + shift
+      : this.value.selectionStart > start ? start : this.value.selectionStart;
+    const selectionEnd = selectionMode === "end" ? start + text.length
+      : this.value.selectionEnd > end ? this.value.selectionEnd + shift
+      : this.value.selectionEnd > start ? start + text.length : this.value.selectionEnd;
     this.value = {
       ...this.value,
       text: this.value.text.slice(0, start) + text + this.value.text.slice(end),
       draftRevision: this.value.draftRevision + 1,
       selectionRevision: this.value.selectionRevision + 1,
-      selectionStart: start + text.length,
-      selectionEnd: start + text.length
+      selectionStart,
+      selectionEnd
     };
     return true;
   }
@@ -895,6 +1039,197 @@ class FakeCapture implements VoiceCaptureProvider {
   }
 }
 
+function streamingVoiceFixture() {
+  let update!: (event: VoiceDictationChangedEvent) => void;
+  const api = Object.assign(new FakeVoiceApi(), {
+    onDictationChanged: (listener: (event: VoiceDictationChangedEvent) => void) => {
+      update = listener;
+      return () => {};
+    }
+  });
+  const composer = new FakeComposer();
+  const capture = new FakeCapture();
+  const controller = new LocalVoiceController(api, capture, composer);
+  const identity = { schemaVersion: 1 as const, jobId: "00000000-0000-4000-8000-000000000001", generation: 1 };
+  return {
+    api, composer, capture, controller,
+    emit: (event: Omit<VoiceDictationChangedEvent, "schemaVersion" | "jobId" | "generation">) =>
+      update({ ...identity, ...event })
+  };
+}
+
+test("live transcripts replace earlier words and commit at the original caret", async () => {
+  const { api, composer, capture, controller, emit } = streamingVoiceFixture();
+  composer.value = { ...composer.value, text: "Does this work", selectionStart: 14, selectionEnd: 14 };
+  await controller.start();
+  emit({ phase: "ready" });
+  emit({ phase: "transcript", text: "Hello" });
+  assert.equal(composer.value.text, "Does this work Hello");
+  emit({ phase: "transcript", text: "Hello, can you hear" });
+  assert.equal(composer.value.text, "Does this work Hello, can you hear");
+  api.finishResponse = { ...api.finishResponse, kind: "transcript", text: "Hello, can you hear me?" };
+  await capture.onPcm?.(pcm(2));
+  await controller.stop();
+  assert.equal(composer.value.text, "Does this work Hello, can you hear me?");
+  assert.equal(controller.state.phase, "idle");
+  emit({ phase: "transcript", text: "late" });
+  assert.equal(composer.value.text, "Does this work Hello, can you hear me?");
+});
+
+test("live transcripts replace a selection, preserve surrounding text, and restore it on cancel", async () => {
+  const { composer, controller, emit } = streamingVoiceFixture();
+  composer.value = { ...composer.value, text: "Before SELECT after", selectionStart: 7, selectionEnd: 13 };
+  await controller.start();
+  emit({ phase: "transcript", text: "live" });
+  assert.equal(composer.value.text, "Before live after");
+  emit({ phase: "transcript", text: "live words" });
+  assert.equal(composer.value.text, "Before live words after");
+  await controller.cancel();
+  assert.equal(composer.value.text, "Before SELECT after");
+  emit({ phase: "transcript", text: "late" });
+  assert.equal(composer.value.text, "Before SELECT after");
+});
+
+test("dictation separates adjacent words without adding spaces before punctuation", async () => {
+  const { api, composer, controller, emit } = streamingVoiceFixture();
+  composer.value = { ...composer.value, text: "alphaBeta!", selectionStart: 5, selectionEnd: 5 };
+  await controller.start();
+  emit({ phase: "transcript", text: "hello" });
+  assert.equal(composer.value.text, "alpha hello Beta!");
+  api.finishResponse = { ...api.finishResponse, kind: "transcript", text: "hello." };
+  await controller.stop();
+  assert.equal(composer.value.text, "alpha hello. Beta!");
+
+  composer.value = { ...composer.value, text: "Say, now", selectionStart: 3, selectionEnd: 3 };
+  await controller.start();
+  emit({ phase: "transcript", text: "hello" });
+  assert.equal(composer.value.text, "Say hello, now");
+  await controller.cancel();
+  assert.equal(composer.value.text, "Say, now");
+});
+
+test("cancelling live dictation preserves edits outside the dictated range", async () => {
+  const { composer, controller, emit } = streamingVoiceFixture();
+  composer.value = { ...composer.value, text: "left SELECT right", selectionStart: 5, selectionEnd: 11 };
+  await controller.start();
+  emit({ phase: "transcript", text: "live" });
+  composer.value = {
+    ...composer.value,
+    text: `new ${composer.value.text}`,
+    draftRevision: composer.value.draftRevision + 1
+  };
+  controller.onComposerChanged();
+  composer.value = {
+    ...composer.value,
+    text: `${composer.value.text}!`,
+    draftRevision: composer.value.draftRevision + 1
+  };
+  controller.onComposerChanged();
+  emit({ phase: "transcript", text: "live words" });
+  assert.equal(composer.value.text, "new left live right!");
+  await controller.cancel();
+  assert.equal(composer.value.text, "new left SELECT right!");
+});
+
+test("changed selection enters review without duplicating live text", async () => {
+  const { composer, controller, emit } = streamingVoiceFixture();
+  composer.value = { ...composer.value, text: "alpha beta", selectionStart: 6, selectionEnd: 10 };
+  await controller.start();
+  emit({ phase: "transcript", text: "live" });
+  composer.value = {
+    ...composer.value,
+    selectionStart: 0,
+    selectionEnd: 5,
+    selectionRevision: composer.value.selectionRevision + 1
+  };
+  await controller.stop();
+  assert.equal(controller.state.phase, "review");
+  assert.equal(composer.value.text, "alpha beta");
+  assert.deepEqual([composer.value.selectionStart, composer.value.selectionEnd], [0, 5]);
+  assert.equal(controller.insertTranscript(), true);
+  assert.equal(composer.value.text, "Hello beta");
+});
+
+test("a target change during final insertion keeps cleanup blocked", async () => {
+  const { api, composer, controller } = streamingVoiceFixture();
+  let finishCancel!: (result: VoiceCancelResponse) => void;
+  api.cancelWait = new Promise((resolve) => { finishCancel = resolve; });
+  const insert = composer.insertPlainText.bind(composer);
+  composer.insertPlainText = (...args) => {
+    const result = insert(...args);
+    composer.value = { ...composer.value, projectId: "project-b", text: "other draft" };
+    return result;
+  };
+  await controller.start();
+  await controller.stop();
+  assert.equal(composer.value.text, "other draft");
+  assert.equal(controller.sendBlocked, true);
+  assert.equal(await controller.start(), false);
+  finishCancel(api.cancelResponse);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(controller.sendBlocked, false);
+});
+
+test("edits inside live text are not overwritten on cancel or final review", async () => {
+  for (const action of ["cancel", "stop"] as const) {
+    const { composer, controller, emit } = streamingVoiceFixture();
+    composer.value = { ...composer.value, text: "before after", selectionStart: 7, selectionEnd: 7 };
+    await controller.start();
+    emit({ phase: "transcript", text: "live" });
+    composer.value = {
+      ...composer.value,
+      text: composer.value.text.replace("live", "lXive"),
+      draftRevision: composer.value.draftRevision + 1
+    };
+    controller.onComposerChanged();
+    if (action === "cancel") await controller.cancel();
+    else await controller.stop();
+    assert.equal(composer.value.text, "before lXive after");
+    if (action === "stop") assert.equal(controller.state.phase, "review");
+  }
+});
+
+test("no speech, errors, and the composer limit remove safe live text", async () => {
+  for (const outcome of ["no-speech", "error", "limit"] as const) {
+    const { api, composer, controller, emit } = streamingVoiceFixture();
+    composer.value = {
+      ...composer.value,
+      text: outcome === "limit" ? "a".repeat(11_995) : "draft",
+      selectionStart: outcome === "limit" ? 11_995 : 5,
+      selectionEnd: outcome === "limit" ? 11_995 : 5
+    };
+    const original = composer.value.text;
+    await controller.start();
+    emit({ phase: "transcript", text: "hi" });
+    if (outcome === "error") {
+      emit({ phase: "error", code: "network", message: "Connection failed." });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(controller.state.error, "network");
+    } else {
+      api.finishResponse = outcome === "no-speech"
+        ? { ...api.finishResponse, kind: "no-speech" }
+        : { ...api.finishResponse, kind: "transcript", text: "too many words" };
+      await controller.stop();
+      assert.equal(controller.state.phase, outcome === "limit" ? "review" : "idle");
+    }
+    assert.equal(composer.value.text, original);
+  }
+});
+
+test("cancel waits for IME composition to end before restoring live text", async () => {
+  const { composer, controller, emit } = streamingVoiceFixture();
+  await controller.start();
+  emit({ phase: "transcript", text: "live" });
+  composer.value = { ...composer.value, composing: true };
+  await controller.cancel();
+  assert.equal(composer.value.text, "draft live");
+  assert.equal(controller.sendBlocked, true);
+  composer.value = { ...composer.value, composing: false };
+  controller.onComposerChanged();
+  assert.equal(composer.value.text, "draft");
+  assert.equal(controller.sendBlocked, false);
+});
+
 test("controller defaults model downloads off and passes an explicit permission", async () => {
   const api = new FakeVoiceApi();
   const controller = new LocalVoiceController(api, new FakeCapture(), new FakeComposer());
@@ -904,6 +1239,194 @@ test("controller defaults model downloads off and passes an explicit permission"
   assert.equal(await controller.start(undefined, true), true);
   assert.equal(api.startRequests.at(-1)?.allowDownload, true);
   await controller.cancel();
+});
+
+test("a model download reports early progress and completes without microphone capture", async () => {
+  let update!: (event: VoiceDictationChangedEvent) => void;
+  const api = Object.assign(new FakeVoiceApi(), {
+    onDictationChanged: (listener: (event: VoiceDictationChangedEvent) => void) => {
+      update = listener;
+      return () => {};
+    }
+  });
+  let resolveStart!: (response: VoiceStartResponse) => void;
+  api.startWait = new Promise((resolve) => { resolveStart = resolve; });
+  api.finishResponse = {
+    schemaVersion: 1, kind: "no-speech",
+    jobId: "00000000-0000-4000-8000-000000000001", generation: 1
+  };
+  const finishRequests: VoiceFinishInputRequest[] = [];
+  const finish = api.finishDictationInput.bind(api);
+  api.finishDictationInput = async (request) => {
+    finishRequests.push(request);
+    return finish(request);
+  };
+  const capture = new FakeCapture();
+  const composer = new FakeComposer();
+  composer.value = { ...composer.value, composing: true };
+  const controller = new LocalVoiceController(api, capture, composer);
+  const identity = {
+    schemaVersion: 1 as const, jobId: "00000000-0000-4000-8000-000000000001", generation: 1
+  };
+
+  const starting = controller.downloadModel();
+  assert.equal(api.startRequests[0]?.allowDownload, true);
+  assert.equal(api.startRequests[0]?.downloadOnly, true);
+  assert.equal(api.startRequests[0]?.projectId, undefined);
+  assert.equal(api.startRequests[0]?.editionIds, undefined);
+  assert.deepEqual(capture.startOrder, []);
+  update({ ...identity, phase: "downloading", progress: 42 });
+  resolveStart(api.startResponse);
+  assert.equal(await starting, true);
+  assert.equal(controller.state.preparation, "downloading");
+  assert.equal(controller.state.progress, 42);
+  update({ ...identity, phase: "ready" });
+  update({ ...identity, phase: "ready" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(finishRequests, [{
+    ...identity, chunkCount: 0, totalPcmBytes: 0
+  }]);
+  assert.equal(controller.state.phase, "idle");
+  assert.equal(controller.state.modelDownloaded, true);
+  assert.equal(controller.sendBlocked, false);
+  assert.deepEqual(composer.inserted, []);
+  assert.deepEqual(api.calls, ["start", "finish"]);
+});
+
+test("a model download needs no selected edition and stops on a context change", async () => {
+  const api = Object.assign(new FakeVoiceApi(), {
+    onDictationChanged: (_listener: (event: VoiceDictationChangedEvent) => void) => () => {}
+  });
+  const composer = new FakeComposer();
+  composer.value = { ...composer.value, editionIds: [] };
+  const controller = new LocalVoiceController(api, new FakeCapture(), composer);
+  assert.equal(await controller.downloadModel(), true);
+  assert.equal(api.startRequests[0]?.projectId, undefined);
+  assert.equal(api.startRequests[0]?.editionIds, undefined);
+  composer.value = { ...composer.value, editionIds: ["edition-a"] };
+  await controller.onTargetChanged();
+  assert.equal(controller.state.phase, "cancelled");
+  assert.equal(api.cancelRequests.length, 1);
+});
+
+test("cancelling a pending model download cancels the late worker exactly once", async () => {
+  let update!: (event: VoiceDictationChangedEvent) => void;
+  const api = Object.assign(new FakeVoiceApi(), {
+    onDictationChanged: (listener: (event: VoiceDictationChangedEvent) => void) => {
+      update = listener;
+      return () => {};
+    }
+  });
+  let resolveStart!: (response: VoiceStartResponse) => void;
+  api.startWait = new Promise((resolve) => { resolveStart = resolve; });
+  const capture = new FakeCapture();
+  const controller = new LocalVoiceController(api, capture, new FakeComposer());
+  const starting = controller.downloadModel();
+  const cancelling = controller.cancel();
+  const repeatedCancel = controller.cancel();
+  resolveStart(api.startResponse);
+  assert.equal(await starting, false);
+  await Promise.all([cancelling, repeatedCancel]);
+  update({
+    schemaVersion: 1, jobId: "00000000-0000-4000-8000-000000000001", generation: 1,
+    phase: "downloading", progress: 80
+  });
+  assert.equal(controller.state.phase, "cancelled");
+  assert.equal(api.cancelRequests.length, 1);
+  assert.deepEqual(api.calls, ["start", "cancel"]);
+  assert.deepEqual(capture.startOrder, []);
+});
+
+test("a cancelled download ignores a late completion and requires progress events", async () => {
+  const unavailableApi = new FakeVoiceApi();
+  const unavailable = new LocalVoiceController(unavailableApi, new FakeCapture(), new FakeComposer());
+  assert.equal(await unavailable.downloadModel(), false);
+  assert.equal(unavailable.state.error, "not-ready");
+  assert.deepEqual(unavailableApi.calls, []);
+
+  let update!: (event: VoiceDictationChangedEvent) => void;
+  const api = Object.assign(new FakeVoiceApi(), {
+    onDictationChanged: (listener: (event: VoiceDictationChangedEvent) => void) => {
+      update = listener;
+      return () => {};
+    }
+  });
+  let resolveFinish!: (response: VoiceTerminalResponse) => void;
+  api.finishDictationInput = async () => {
+    api.calls.push("finish");
+    return new Promise((resolve) => { resolveFinish = resolve; });
+  };
+  const controller = new LocalVoiceController(api, new FakeCapture(), new FakeComposer());
+  assert.equal(await controller.downloadModel(), true);
+  update({
+    schemaVersion: 1, jobId: "00000000-0000-4000-8000-000000000001", generation: 1, phase: "ready"
+  });
+  await controller.cancel();
+  resolveFinish({
+    schemaVersion: 1, kind: "no-speech",
+    jobId: "00000000-0000-4000-8000-000000000001", generation: 1
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(controller.state.phase, "cancelled");
+  assert.equal(controller.state.modelDownloaded, undefined);
+  assert.deepEqual(api.calls, ["start", "finish", "cancel"]);
+});
+
+test("cancelling after the model finishes does not report a cleanup failure", async () => {
+  let update!: (event: VoiceDictationChangedEvent) => void;
+  const api = Object.assign(new FakeVoiceApi(), {
+    onDictationChanged: (listener: (event: VoiceDictationChangedEvent) => void) => {
+      update = listener;
+      return () => {};
+    }
+  });
+  let resolveFinish!: (response: VoiceTerminalResponse) => void;
+  api.finishDictationInput = async () => new Promise((resolve) => { resolveFinish = resolve; });
+  api.cancelWait = Promise.resolve({
+    schemaVersion: 1, kind: "error", jobId: "00000000-0000-4000-8000-000000000001",
+    generation: 1, code: "stale-job"
+  });
+  const controller = new LocalVoiceController(api, new FakeCapture(), new FakeComposer());
+  assert.equal(await controller.downloadModel(), true);
+  update({
+    schemaVersion: 1, jobId: "00000000-0000-4000-8000-000000000001", generation: 1, phase: "ready"
+  });
+  const cancelling = controller.cancel();
+  resolveFinish({
+    schemaVersion: 1, kind: "no-speech",
+    jobId: "00000000-0000-4000-8000-000000000001", generation: 1
+  });
+  await cancelling;
+  assert.equal(controller.state.modelDownloaded, true);
+  assert.equal(controller.sendBlocked, false);
+});
+
+test("a download error that finishes before cancellation stays actionable", async () => {
+  let update!: (event: VoiceDictationChangedEvent) => void;
+  const api = Object.assign(new FakeVoiceApi(), {
+    onDictationChanged: (listener: (event: VoiceDictationChangedEvent) => void) => {
+      update = listener;
+      return () => {};
+    }
+  });
+  let resolveFinish!: (response: VoiceTerminalResponse) => void;
+  api.finishDictationInput = async () => new Promise((resolve) => { resolveFinish = resolve; });
+  api.cancelWait = Promise.resolve({
+    schemaVersion: 1, kind: "error", jobId: "00000000-0000-4000-8000-000000000001",
+    generation: 1, code: "stale-job"
+  });
+  const controller = new LocalVoiceController(api, new FakeCapture(), new FakeComposer());
+  assert.equal(await controller.downloadModel(), true);
+  const identity = {
+    schemaVersion: 1 as const, jobId: "00000000-0000-4000-8000-000000000001", generation: 1
+  };
+  update({ ...identity, phase: "ready" });
+  update({ ...identity, phase: "error", code: "network", message: "Connection failed." });
+  resolveFinish({ ...identity, kind: "error", code: "network" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(controller.state.error, "network");
+  assert.equal(controller.state.detail, "Connection failed.");
+  assert.equal(controller.sendBlocked, false);
 });
 
 test("controller starts dictation without project or edition IDs", async () => {
@@ -1002,7 +1525,8 @@ test("a capture finish command stops recording and transcribes the captured audi
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.deepEqual(api.calls, ["start", "append", "finish"]);
   assert.equal(capture.stopped, 1);
-  assert.deepEqual(composer.inserted, [{ text: "Hello", start: 5, end: 5 }]);
+  assert.deepEqual(composer.inserted, [{ text: " Hello", start: 5, end: 5 }]);
+  assert.equal(composer.value.text, "draft Hello");
   assert.equal(controller.state.phase, "idle");
 });
 
@@ -1047,7 +1571,8 @@ test("renderer opens capture before starting the worker and inserts into the cap
   const result = await controller.stop();
   assert.equal(result?.kind, "transcript");
   assert.equal(capture.stopped, 1);
-  assert.deepEqual(composer.inserted, [{ text: "Hello", start: 5, end: 5 }]);
+  assert.deepEqual(composer.inserted, [{ text: " Hello", start: 5, end: 5 }]);
+  assert.equal(composer.value.text, "draft Hello");
   assert.equal(composer.focused, 1);
   assert.equal(controller.sendBlocked, false);
   assert.deepEqual(api.calls, ["start", "append", "finish"]);

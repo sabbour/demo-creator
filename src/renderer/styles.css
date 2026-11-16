@@ -2249,42 +2249,26 @@ summary:focus-visible {
   border-radius: var(--borderRadiusMedium);
 }
 
-.chat-voice-inline-download {
-  display: inline-flex;
-  min-width: max-content;
+.chat-voice-status-row {
+  display: flex;
+  min-width: 0;
   align-items: center;
   gap: var(--size80);
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--colorNeutralForeground2);
-  font: inherit;
-  cursor: pointer;
+  padding-inline: calc(var(--size120) + 1px);
 }
 
-.chat-voice-inline-download:disabled {
-  cursor: default;
+.chat-voice-status-row > .fluent-react-root > .fui-FluentProvider {
+  display: flex;
+  flex: 0 0 auto;
 }
 
-.chat-voice-download-ring {
-  width: 16px;
-  height: 16px;
-  flex: 0 0 16px;
-  border-radius: 50%;
-  background: conic-gradient(
-    var(--colorBrandBackground) 0 var(--voice-download-progress, 0%),
-    var(--colorNeutralStroke2) var(--voice-download-progress, 0%) 100%
-  );
-  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 1px));
-}
-
-.chat-voice-download-ring[data-indeterminate="true"] {
-  background: conic-gradient(var(--colorBrandBackground) 0 25%, var(--colorNeutralStroke2) 25% 100%);
-  animation: voice-download-spin 900ms linear infinite;
-}
-
-@keyframes voice-download-spin {
-  to { transform: rotate(1turn); }
+#chat-voice-status {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .voice-test-controls,
@@ -2444,10 +2428,6 @@ summary:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .chat-voice-download-ring[data-indeterminate="true"] {
-    animation-duration: 2.4s;
-  }
-
   .voice-push-to-talk-switch,
   .voice-push-to-talk-switch::before {
     transition: none;
@@ -2475,6 +2455,9 @@ summary:focus-visible {
     padding-left: var(--size80);
   }
 
+  .chat-voice-status-row {
+    padding-inline: calc(var(--size80) + 1px);
+  }
 }
 
 .chat-send-button:not(:disabled):hover {
@@ -5593,9 +5576,16 @@ svg.empty-state-icon {
   outline: 2px solid var(--colorFocusRing);
   background: var(--colorNeutralBackground2);
 }
-.resource-policy, .resource-status, .resource-availability { overflow-wrap: anywhere; }
+.resource-policy, .resource-status, .resource-live-status, .resource-availability { overflow-wrap: anywhere; }
+.resource-live-status:empty { display: none; }
+.resource-live-status .fui-Spinner { margin-block: var(--size120); }
 .resource-request-details { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; }
 .resource-supplied-image { max-width: 100%; max-height: 360px; object-fit: contain; }
+.reference-preview-wrap { display: grid; flex: 0 0 88px; gap: var(--size40); }
+.reference-preview-failure { display: grid; gap: var(--size40); justify-items: start; color: var(--colorStatusDangerForeground1); font-size: var(--fontSizeCaption); }
+.reference-preview-failure[hidden] { display: none; }
+.resource-document-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.resource-preview-refresh { display: grid; justify-items: start; gap: var(--size80); }
 
 .image-markup-dialog.fui-DialogSurface {
   width: min(1200px, calc(100vw - var(--size240)));
@@ -5640,6 +5630,8 @@ svg.empty-state-icon {
   background: var(--colorNeutralBackground1);
   box-shadow: 0 2px 6px rgb(0 0 0 / 18%);
 }
+.markup-toolbar-toggle { justify-self: start; }
+.markup-status { font-weight: var(--fontWeightSemibold); }
 .markup-color-field { width: 104px; min-width: 84px; }
 .markup-color-field .fui-Dropdown { min-width: 0; width: 100%; }
 .markup-secondary-tools { position: relative; }

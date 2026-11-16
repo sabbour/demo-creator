@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { access, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
+import { build } from "esbuild";
+import { chromium } from "playwright-core";
 import * as ts from "typescript";
 import { voiceShortcutAction } from "../src/renderer/voice-settings.js";
 
@@ -32,8 +35,8 @@ test("the microphone starts dictation without opening Settings and cancels prepa
   );
   assert.ok(startHelper && ts.isFunctionDeclaration(startHelper));
   const settings = await readFile(path.join("src", "renderer", "voice-settings.ts"), "utf8");
-  assert.match(source, /id="chat-voice-inline-download"/u);
-  assert.ok(source.indexOf('id="chat-voice-inline-download"') < source.indexOf('id="chat-send"'));
+  assert.doesNotMatch(source, /id="chat-voice-inline-download"/u);
+  assert.match(source, /<div class="chat-voice-status-row"[^>]*>\s*<p id="chat-voice-status"[^>]*><\/p>\s*<button id="chat-voice-cancel"/u);
   assert.doesNotMatch(source, /chat-voice-introduction|chat-voice-download-progress-row/u);
   for (const label of [
     "Input device", "Microphone permissions", "Test microphone", "Shortcut", "Push to talk",
@@ -93,7 +96,6 @@ test("the microphone starts dictation without opening Settings and cancels prepa
   await pending;
   assert.deepEqual(actions, ["start"]);
   state.phase = "preparing";
-  context.voiceModelDownloadPending = true;
   api.microphoneClick({ isTrusted: true });
   await pending;
   assert.deepEqual(actions, ["start", "cancel"]);
@@ -129,6 +131,7 @@ test("a missing model opens Voice dictation settings until the user starts a dow
     text: "", draftRevision: 0, selectionRevision: 0, selectionStart: 0, selectionEnd: 0
   };
   const startRequests: Array<{ allowDownload: boolean }> = [];
+  const modelDownloads: Array<typeof snapshot> = [];
   const actions: string[] = [];
   let pending: Promise<void> = Promise.resolve();
   const context = {
@@ -136,6 +139,10 @@ test("a missing model opens Voice dictation settings until the user starts a dow
       state: { phase: "idle" },
       start: async (_snapshot: typeof snapshot, allowDownload: boolean) => {
         startRequests.push({ allowDownload });
+        return true;
+      },
+      downloadModel: async (target: typeof snapshot) => {
+        modelDownloads.push(target);
         return true;
       },
       cancel: async () => {}
@@ -186,7 +193,61 @@ test("a missing model opens Voice dictation settings until the user starts a dow
 
   api.downloadClick({ isTrusted: true });
   await pending;
-  assert.deepEqual(startRequests, [{ allowDownload: true }]);
+  assert.deepEqual(startRequests, []);
+  assert.deepEqual(modelDownloads, [snapshot]);
+
+  context.chatBusy = true;
+  api.downloadClick({ isTrusted: true });
+  await pending;
+  assert.equal(context.voiceModelInstallMessage, "Wait for the current chat operation to finish, then download the speech model.");
+  assert.deepEqual(modelDownloads, [snapshot]);
+
+  context.chatBusy = false;
+  context.localVoiceController.state.phase = "review";
+  api.downloadClick({ isTrusted: true });
+  await pending;
+  assert.equal(context.voiceModelInstallMessage, "In Chat, insert or discard the transcript, then download the speech model.");
+  assert.deepEqual(modelDownloads, [snapshot]);
+
+  context.localVoiceController.state.phase = "idle";
+  context.localVoiceController.downloadModel = async () => { throw new Error("Unexpected failure"); };
+  api.downloadClick({ isTrusted: true });
+  await pending;
+  assert.equal(context.voiceModelInstallMessage, "Could not start the model download. Try again.");
+});
+
+test("static button upgrade keeps every element that startup looks up", async () => {
+  const source = await readFile(path.join("src", "renderer", "index.ts"), "utf8");
+  const lookedUp = new Set([...source.matchAll(/mustGet(?:<[^>]+>)?\("#([\w-]+)"\)/gu)].map((match) => match[1]));
+  for (const [, attributes, children] of source.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/gu)) {
+    if (attributes?.includes("data-native-button")) {
+      continue;
+    }
+    for (const [, id] of (children ?? "").matchAll(/\bid="([\w-]+)"/gu)) {
+      assert.ok(!lookedUp.has(id), `#${id} is inside an upgraded button, so mustGet("#${id}") stops startup`);
+    }
+  }
+
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const upgrade = file.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "upgradeStaticControls"
+  );
+  assert.ok(upgrade);
+  const replaced: string[] = [];
+  const button = (id: string, native: boolean) => ({
+    id, isConnected: true, className: "", type: "button", disabled: false, hidden: false, textContent: "",
+    attributes: [{ name: "id", value: id }],
+    hasAttribute: (name: string) => native && name === "data-native-button",
+    replaceWith: () => replaced.push(id)
+  });
+  const buttons = [button("native", true), button("fluent", false)];
+  const context = {
+    Array,
+    fluentButton: () => ({ querySelector: () => null }),
+    container: { querySelectorAll: (selector: string) => selector === "button" ? buttons : [] }
+  };
+  runInNewContext(`${ts.transpile(upgrade.getText(file))}\nupgradeStaticControls(container);`, context);
+  assert.deepEqual(replaced, ["fluent"]);
 });
 
 test("dictation controls have icon buttons with accessible names and tooltips", async () => {
@@ -230,10 +291,11 @@ test("dictation controls have icon buttons with accessible names and tooltips", 
     "settings-voice-open-preferences", "settings-voice-test-mic", "settings-voice-shortcut",
     "settings-local-voice-download", "settings-local-voice-download-cancel"
   ]) assert.ok(settings.includes(id), `${id} must be present in Voice dictation settings`);
-  assert.match(source, /<button id="chat-voice-inline-download"[^>]*aria-label="Cancel download"/u);
+  assert.doesNotMatch(source, /id="chat-voice-inline-download"/u);
+  assert.doesNotMatch(source, /id="chat-voice-preview"/u);
 });
 
-test("inline composer progress follows download, loading, and recording", async () => {
+test("the bottom voice status follows download, loading, and recording", async () => {
   const source = await readFile(path.join("src", "renderer", "index.ts"), "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
   const names = new Set([
@@ -247,29 +309,19 @@ test("inline composer progress follows download, loading, and recording", async 
   const render = file.statements.find((statement) =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === "renderVoiceControllerUi"
   );
+  const statusText = file.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "voiceControllerStatusText"
+  );
   assert.equal(declarations.length, 6);
   assert.ok(render);
-  const state: { phase: string; preparation?: string; progress?: number; error?: string; transcript?: string } = {
+  assert.ok(statusText);
+  const state: { phase: string; preparation?: string; progress?: number; error?: string; transcript?: string; modelDownloaded?: boolean } = {
     phase: "preparing", preparation: "downloading", progress: 12
   };
-  const element = () => ({ hidden: false, disabled: false, textContent: "", value: "", dataset: {} as Record<string, string> });
+  const element = () => ({ hidden: false, disabled: false, textContent: "", title: "", value: "", dataset: {} as Record<string, string> });
   const announcement = element();
   const microphone = element();
   const cancel = element();
-  const inlineAttributes = new Map<string, string>();
-  const downloadProgressRow = {
-    ...element(),
-    setAttribute(name: string, value: string) { inlineAttributes.set(name, value); }
-  };
-  const progressVariables = new Map<string, string>();
-  const downloadProgress = {
-    ...element(),
-    style: {
-      setProperty(name: string, value: string) { progressVariables.set(name, value); },
-      removeProperty(name: string) { progressVariables.delete(name); }
-    }
-  };
-  const downloadProgressValue = element();
   const downloadCancel = element();
   const review = element();
   const transcript = element();
@@ -288,17 +340,14 @@ test("inline composer progress follows download, loading, and recording", async 
     voiceModelInstallCompleted: false, voiceModelInstallMessage: "",
     chatMicrophone: microphone,
     chatVoiceDownloadCancelButton: downloadCancel,
-    chatVoiceInlineDownload: downloadProgressRow,
-    chatVoiceDownloadRing: downloadProgress,
-    chatVoiceDownloadInlineLabel: downloadProgressValue,
-    chatVoiceCancelButton: cancel, chatVoiceStatus: element(), chatVoicePreview: element(),
+    chatVoiceStatusRow: element(),
+    chatVoiceCancelButton: cancel, chatVoiceStatus: element(),
     voiceInstallSettingsStatus: element(),
     chatVoiceAnnouncement: announcement, chatVoiceReview: review, chatVoiceTranscript: transcript,
     chatVoiceInsertButton: insert, chatVoiceDiscardButton: discard,
     renderVoiceSettingsControlsUi() {},
     invalidateVoiceSetupStatus() {},
     updateFluentButton: (control: object, update: Record<string, unknown>) => updates.set(control, update),
-    voiceControllerStatusText: () => state.phase,
     setTimeout: (callback: () => void, delay: number) => {
       timers.set(delay, callback);
       return delay;
@@ -307,6 +356,7 @@ test("inline composer progress follows download, loading, and recording", async 
     renderChatPanel() {}
   };
   const code = `${declarations.map((statement) => statement.getText(file)).join("\n")}
+    ${statusText.getText(file)}
     ${render.getText(file)}
     globalThis.beginVoiceDownload = () => { voiceModelDownloadPending = true; };
     globalThis.voiceModelDownloadState = () => ({ pending: voiceModelDownloadPending, succeeded: voiceModelDownloadSucceeded });
@@ -321,23 +371,20 @@ test("inline composer progress follows download, loading, and recording", async 
   };
   api.beginVoiceDownload();
   api.render();
-  assert.equal(downloadProgressRow.hidden, false);
-  assert.equal(downloadProgressRow.disabled, false);
-  assert.equal(inlineAttributes.get("aria-label"), "Cancel download, 12% downloaded");
-  assert.equal(downloadProgressRow.textContent, "");
-  assert.equal(downloadProgress.dataset.indeterminate, "false");
-  assert.equal(progressVariables.get("--voice-download-progress"), "0.12");
-  assert.equal(downloadProgressValue.textContent, "Downloading 12%");
-  assert.equal(downloadCancel.hidden, false);
-  assert.equal(updates.get(microphone)?.icon, "dismiss");
-  assert.equal(updates.get(microphone)?.children, "Cancel loading");
-  assert.equal(updates.get(microphone)?.ariaLabel, "Cancel loading");
-  assert.equal(updates.get(microphone)?.disabled, false);
+  assert.equal(context.chatVoiceStatus.textContent, "Downloading the speech model: 12%.");
+  assert.equal(context.chatVoiceStatus.title, "Downloading the speech model: 12%.");
+  assert.equal(context.chatVoiceStatus.hidden, false);
+  assert.equal(context.chatVoiceStatusRow.hidden, false);
+  assert.equal(updates.get(microphone)?.icon, "microphone");
+  assert.equal(updates.get(microphone)?.children, "");
+  assert.equal(updates.get(microphone)?.ariaLabel, "Dictate");
+  assert.equal(updates.get(microphone)?.disabled, true);
+  assert.equal(microphone.dataset.voiceAction, undefined);
   assert.equal(updates.get(microphone)?.ariaLabel, updates.get(microphone)?.tooltip);
-  assert.equal(cancel.hidden, true);
+  assert.equal(cancel.hidden, false);
   assert.equal(updates.get(cancel)?.icon, "dismiss");
-  assert.equal(updates.get(cancel)?.ariaLabel, "Cancel voice input");
-  assert.equal(updates.get(cancel)?.tooltip, "Cancel voice input");
+  assert.equal(updates.get(cancel)?.ariaLabel, "Cancel download");
+  assert.equal(updates.get(cancel)?.tooltip, "Cancel download");
   assert.equal(updates.get(cancel)?.disabled, false);
   assert.equal(announcement.textContent, "");
   assert.ok(timers.has(500));
@@ -346,71 +393,652 @@ test("inline composer progress follows download, loading, and recording", async 
   assert.equal(announcement.textContent, "Downloading the speech model: 12%.");
   state.progress = 19;
   api.render();
-  assert.equal(downloadProgressValue.textContent, "Downloading 19%");
+  assert.equal(context.chatVoiceStatus.textContent, "Downloading the speech model: 19%.");
   assert.equal(announcement.textContent, "Downloading the speech model: 12%.");
   state.progress = 20;
   api.render();
-  assert.equal(downloadProgressValue.textContent, "Downloading 20%");
+  assert.equal(context.chatVoiceStatus.textContent, "Downloading the speech model: 20%.");
   assert.equal(announcement.textContent, "Downloading the speech model: 20%.");
   delete state.progress;
   api.render();
-  assert.equal(downloadProgress.dataset.indeterminate, "true");
-  assert.equal(downloadProgressValue.textContent, "Downloading…");
+  assert.equal(context.chatVoiceStatus.textContent, "Downloading the speech model.");
   state.progress = 20;
   state.preparation = "loading";
   api.render();
   assert.equal(context.localVoiceModelInstalled, false);
-  assert.equal(downloadProgress.dataset.indeterminate, "true");
-  assert.equal(downloadProgressValue.textContent, "Loading speech model…");
-  assert.equal(inlineAttributes.get("aria-label"), "Cancel model loading");
-  assert.equal(updates.get(microphone)?.ariaLabel, "Cancel loading");
+  assert.equal(context.chatVoiceStatus.textContent, "Loading the speech model.");
+  assert.equal(updates.get(microphone)?.ariaLabel, "Dictate");
+  assert.equal(updates.get(microphone)?.disabled, true);
+  assert.equal(microphone.dataset.voiceAction, undefined);
+  state.phase = "cancelling";
+  api.render();
+  assert.equal(cancel.hidden, false);
+  assert.equal(updates.get(cancel)?.disabled, true);
+  assert.equal(context.chatVoiceStatus.textContent, "Stopping voice input and confirming cleanup.");
   delete state.preparation;
-  state.phase = "recording";
+  state.phase = "idle";
+  state.modelDownloaded = true;
+  controller.sendBlocked = false;
   api.render();
   assert.equal(context.localVoiceModelInstalled, true);
   assert.equal(api.voiceModelDownloadState().pending, false);
   assert.equal(api.voiceModelDownloadState().succeeded, true);
-  assert.equal(context.chatVoiceStatus.textContent, "Speech model downloaded. Recording started.");
+  assert.equal(context.chatVoiceStatus.textContent, "Speech model downloaded. Select Dictate to start.");
   assert.equal(context.chatVoiceStatus.dataset.error, "false");
   assert.ok(timers.has(3000));
-  assert.equal(downloadProgressRow.hidden, true);
+  assert.equal(cancel.hidden, true);
+  timers.get(3000)?.();
+  timers.delete(3000);
+  assert.equal(api.voiceModelDownloadState().succeeded, false);
+  delete state.modelDownloaded;
+  api.render();
+  assert.equal(context.chatVoiceStatusRow.hidden, true);
+  state.phase = "preparing";
+  state.preparation = "loading";
+  controller.sendBlocked = true;
+  api.render();
+  assert.equal(updates.get(microphone)?.icon, "dismiss");
+  assert.equal(updates.get(microphone)?.children, "Cancel loading");
+  assert.equal(updates.get(microphone)?.ariaLabel, "Cancel loading");
+  assert.equal(updates.get(microphone)?.disabled, false);
+  assert.equal(microphone.dataset.voiceAction, "cancel-loading");
+  state.phase = "recording";
+  delete state.preparation;
+  api.render();
   assert.equal(updates.get(microphone)?.icon, "stop");
   assert.equal(updates.get(microphone)?.children, "Stop");
   assert.equal(updates.get(microphone)?.ariaLabel, "Stop dictation");
   assert.equal(updates.get(microphone)?.tooltip, "Stop dictation");
-  timers.get(3000)?.();
-  timers.delete(3000);
-  assert.equal(api.voiceModelDownloadState().succeeded, false);
+  assert.equal(context.chatVoiceStatus.textContent, "Recording. Select Stop when finished.");
+
+  state.phase = "error";
+  state.error = "cleanup-failed";
+  controller.sendBlocked = false;
+  api.beginVoiceDownload();
   api.render();
-  assert.equal(context.chatVoiceStatus.textContent, "recording");
-  assert.equal(downloadProgressRow.hidden, true);
+  assert.equal(context.voiceModelInstallMessage, "Voice cleanup failed. Close and reopen Demo Creator, then try again.");
+  assert.equal(cancel.hidden, true);
+  controller.sendBlocked = true;
+  api.beginVoiceDownload();
+  api.render();
+  assert.equal(context.voiceModelInstallMessage, "Voice cleanup failed. Close Settings and select Retry cleanup in Chat.");
+  assert.equal(cancel.hidden, false);
 });
 
-test("the inline download control cancels only a trusted active download", async () => {
+test("active voice input blocks Chat send and clear while preserving Stop", async () => {
+  const source = await readFile(path.join("src", "renderer", "index.ts"), "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const send = file.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "sendCurrentChatRequest"
+  );
+  assert.ok(send && ts.isFunctionDeclaration(send));
+  const calls: string[] = [];
+  const controller = { sendBlocked: true };
+  const context = {
+    localVoiceController: controller,
+    packScreen: false,
+    packChatRequestActive: false,
+    chatRequestActive: false,
+    welcomeRequestActive: false,
+    home: true,
+    chatMessageInput: { value: "draft live words" },
+    isClearChatCommand: (value: string) => value === "/clear",
+    isHomeDestination: () => context.home,
+    clearCurrentChat: async () => { calls.push("clear"); },
+    preparePackChatMessage: async () => { calls.push("prepare-pack"); },
+    stopPackChatRequest: async () => { calls.push("stop-pack"); },
+    stopChatRequest: async () => { calls.push("stop-chat"); },
+    sendWelcomeChatMessage: async () => { calls.push("welcome"); },
+    sendM1dReviewedPage: async () => { calls.push("page"); },
+    sendChatRequest: async () => { calls.push("chat"); },
+    setNotice: (message: string) => { calls.push(message); },
+    renderChatPanel: () => { calls.push("render"); },
+    m1dPageEvidence: { requestId: "page" },
+    m1dPageReview: { maySend: true },
+    m1dPageReviewDirty: false
+  };
+  runInNewContext(ts.transpileModule(
+    `${send.getText(file)}\nglobalThis.send = sendCurrentChatRequest;`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }
+  ).outputText, context);
+  const run = (context as typeof context & { send(): Promise<void> }).send;
+
+  for (const mode of ["home", "clear", "project", "pack"] as const) {
+    context.home = mode === "home" || mode === "clear";
+    context.packScreen = mode === "pack";
+    context.chatMessageInput.value = mode === "clear" ? "/clear" : "draft live words";
+    await run();
+    assert.deepEqual(calls.splice(0), ["Stop local voice input before you send.", "render"], mode);
+  }
+
+  context.packScreen = false;
+  context.chatRequestActive = true;
+  await run();
+  assert.deepEqual(calls.splice(0), ["stop-chat"]);
+  context.chatRequestActive = false;
+  context.home = true;
+  context.welcomeRequestActive = true;
+  await run();
+  assert.deepEqual(calls.splice(0), ["welcome"]);
+  context.welcomeRequestActive = false;
+  context.packScreen = true;
+  context.packChatRequestActive = true;
+  await run();
+  assert.deepEqual(calls.splice(0), ["stop-pack"]);
+  context.packChatRequestActive = false;
+  context.packScreen = false;
+  controller.sendBlocked = false;
+  await run();
+  assert.deepEqual(calls, ["welcome"]);
+
+  const render = file.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "renderChatPanel"
+  );
+  assert.ok(render && ts.isFunctionDeclaration(render) && render.body);
+  const welcome = render.body.statements.find((statement) =>
+    ts.isIfStatement(statement) && statement.expression.getText(file) === "isWelcome"
+  );
+  assert.ok(welcome && ts.isIfStatement(welcome) && ts.isBlock(welcome.thenStatement));
+  const availability = welcome.thenStatement.statements.find((statement) =>
+    ts.isVariableStatement(statement) && statement.declarationList.declarations.some(
+      (declaration) => declaration.name.getText(file) === "canSend"
+    )
+  );
+  const update = welcome.thenStatement.statements.find((statement) =>
+    ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) &&
+    statement.expression.expression.getText(file) === "updateFluentButton"
+  );
+  assert.ok(availability && update);
+  let sendButton: Record<string, unknown> = {};
+  const welcomeContext = {
+    localVoiceController: controller,
+    isClearChatCommand: context.isClearChatCommand,
+    chatMessageInput: context.chatMessageInput,
+    welcomeChatLoading: false, welcomeChatContextId: "home", welcomeChatLoadError: "",
+    welcomeSetupContinuationInFlight: false, welcomeMetadataNeedsRetry: false,
+    welcomeChatState: { draft: "draft live words", creationAttempt: null },
+    welcomeRequestActive: false, welcomeStopping: false, welcomeProposal: null,
+    copilotReady: true, selectedModelId: "model",
+    updateFluentButton: (_button: unknown, options: Record<string, unknown>) => { sendButton = options; }
+  };
+  runInNewContext(ts.transpileModule(
+    `function renderSend() { ${availability.getText(file)} const sendButton = {}; ${update.getText(file)} }
+     globalThis.renderSend = renderSend;`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }
+  ).outputText, welcomeContext);
+  const renderSend = (welcomeContext as typeof welcomeContext & { renderSend(): void }).renderSend;
+  controller.sendBlocked = true;
+  renderSend();
+  assert.equal(sendButton.disabled, true);
+  assert.equal(sendButton.tooltip, "Stop local voice input before sending");
+  welcomeContext.welcomeRequestActive = true;
+  renderSend();
+  assert.equal(sendButton.disabled, false);
+  assert.equal(sendButton.ariaLabel, "Stop setup request");
+  welcomeContext.welcomeRequestActive = false;
+  controller.sendBlocked = false;
+  renderSend();
+  assert.equal(sendButton.disabled, false);
+
+  const reviewedPage = file.statements.find((statement) =>
+    ts.isFunctionDeclaration(statement) && statement.name?.text === "sendM1dReviewedPage"
+  );
+  assert.ok(reviewedPage && ts.isFunctionDeclaration(reviewedPage));
+  calls.length = 0;
+  const pageContext = {
+    localVoiceController: controller,
+    setNotice: context.setNotice,
+    renderChatPanel: context.renderChatPanel,
+    runM1dBrowserOperation: async () => { calls.push("reviewed-page"); }
+  };
+  runInNewContext(ts.transpileModule(
+    `${reviewedPage.getText(file)}\nglobalThis.sendPage = sendM1dReviewedPage;`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }
+  ).outputText, pageContext);
+  const sendPage = (pageContext as typeof pageContext & { sendPage(): Promise<void> }).sendPage;
+  controller.sendBlocked = true;
+  await sendPage();
+  assert.deepEqual(calls.splice(0), ["Stop local voice input before you send.", "render"]);
+  controller.sendBlocked = false;
+  await sendPage();
+  assert.deepEqual(calls, ["reviewed-page"]);
+});
+
+test("the real composer preserves mentions and aligns voice status", async (t) => {
+  const edge = path.join(
+    process.env["ProgramFiles(x86)"] ?? "C:\\Program Files (x86)",
+    "Microsoft", "Edge", "Application", "msedge.exe"
+  );
+  if (process.platform !== "win32" || !(await access(edge).then(() => true, () => false))) {
+    t.skip("Microsoft Edge is not available.");
+    return;
+  }
+  const source = await readFile(path.join("src", "renderer", "index.ts"), "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const variables = new Set([
+    "chatMentions", "voiceMentionState", "voiceTextEdit", "composerValueBeforeInput",
+    "composerDraftRevision", "composerSelectionRevision", "chatImeComposing", "lastComposerSelection",
+    "localVoiceController", "voiceComposerPort"
+  ]);
+  const functions = new Set([
+    "cancelVoiceBeforeComposerSwitch", "markComposerDraftChange", "voiceComposerContextId",
+    "recordComposerSelection", "updateMentionRanges", "restoreVoiceMentions", "getChatSelection"
+  ]);
+  const declarations = file.statements.filter((statement) =>
+    (ts.isVariableStatement(statement) && statement.declarationList.declarations.some(
+      (declaration) => variables.has(declaration.name.getText(file))
+    )) || (ts.isFunctionDeclaration(statement) && Boolean(statement.name && functions.has(statement.name.text)))
+  );
+  const listeners = file.statements.filter((statement) =>
+    ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) &&
+    ((statement.expression.expression.getText(file) === "chatMessageInput.addEventListener" &&
+      ['"input"', '"select"', '"compositionstart"', '"compositionend"'].includes(
+        statement.expression.arguments[0]?.getText(file) ?? ""
+      )) || (statement.expression.expression.getText(file) === "document.addEventListener" &&
+        statement.expression.arguments[0]?.getText(file) === '"selectionchange"'))
+  );
+  assert.equal(declarations.length, variables.size + functions.size);
+  assert.equal(listeners.length, 5);
+  const bundle = await build({
+    entryPoints: [path.join("src", "renderer", "voice-controller.ts")],
+    bundle: true, write: false, platform: "browser", format: "iife", globalName: "VoiceFixture"
+  });
+  const fluentBundle = await build({
+    stdin: {
+      contents: `export * from ${JSON.stringify(path.resolve("src", "renderer", "fluent.ts"))};
+        export { createVoiceSettingsLayout, formatVoiceShortcut } from
+          ${JSON.stringify(path.resolve("src", "renderer", "voice-settings.ts"))};`,
+      resolveDir: process.cwd(),
+      loader: "ts"
+    },
+    bundle: true, write: false, platform: "browser", format: "iife", globalName: "FluentFixture"
+  });
+  const program = ts.transpileModule(`
+    const chatMessageInput = document.querySelector("#chat-message");
+    let project = { id: "p", editions: [{ id: "edition-a" }, { id: "edition-b" }], references: [] };
+    let packScreen = false, packChatWorkspaceSnapshot = null, chatSelectedEditionId = "edition-b";
+    let chatSessionScopeOverride = null, selectedResourceContent = new Set(), selectedModelId = "";
+    let chatCommandPickerDismissed = false, mentionPickerCount = 0, voiceModelDownloadPending = false, notice = "";
+    function isHomeDestination() { return false; }
+    function resizeChatComposer() {}
+    function openMentionPicker() { mentionPickerCount++; }
+    function setNotice(message) { notice = message; }
+    function renderChatPanel() { if (localVoiceController) void localVoiceController.onTargetChanged(); }
+    ${declarations.map((statement) => statement.getText(file)).join("\n")}
+    ${listeners.map((statement) => statement.getText(file)).join("\n")}
+    let receive, cancelCount = 0, finalText = "final words";
+    const identity = { schemaVersion: 1, jobId: "00000000-0000-4000-8000-000000000001", generation: 1 };
+    const api = {
+      onDictationChanged(listener) { receive = listener; return () => {}; },
+      async startDictation() { return { ...identity, kind: "started" }; },
+      async cancelDictation() { cancelCount++; return { ...identity, kind: "cancelled" }; },
+      async finishDictationInput() { return { ...identity, kind: "transcript", text: finalText }; }
+    };
+    const capture = { async start() { return { async stopAndRelease() {}, async cancelAndRelease() {} }; } };
+    localVoiceController = new VoiceFixture.LocalVoiceController(api, capture, voiceComposerPort, renderChatPanel);
+    globalThis.fixture = {
+      setup() {
+        chatMessageInput.value = "Ask @Marketing today";
+        composerValueBeforeInput = chatMessageInput.value;
+        chatMentions.push({ kind: "edition", editionId: "edition-a", label: "Marketing", start: 4, end: 14 });
+        this.select();
+      },
+      plainDraft() {
+        chatMessageInput.value = "Say ";
+        composerValueBeforeInput = chatMessageInput.value;
+        chatMessageInput.focus();
+        chatMessageInput.setSelectionRange(4, 4);
+        recordComposerSelection();
+      },
+      select() { chatMessageInput.focus(); chatMessageInput.setSelectionRange(4, 14); recordComposerSelection(); },
+      start() { return localVoiceController.start(); },
+      update(text) { receive({ ...identity, phase: "transcript", text }); },
+      cancel() { return localVoiceController.cancel(); },
+      stop() { return localVoiceController.stop(); },
+      switchComposer() { return cancelVoiceBeforeComposerSwitch(); },
+      composeStart() { chatMessageInput.dispatchEvent(new CompositionEvent("compositionstart")); },
+      composeEnd() { chatMessageInput.dispatchEvent(new CompositionEvent("compositionend")); },
+      blocked() { return localVoiceController.sendBlocked; },
+      notice() { return notice; },
+      state() {
+        return { text: chatMessageInput.value, scope: voiceComposerPort.snapshot().editionIds,
+          mentions: chatMentions.map((mention) => mention.label), phase: localVoiceController.state.phase,
+          cancelCount, mentionPickerCount };
+      }
+    };
+  `, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
+  const profile = path.resolve("test", "artifacts", `voice-dom-${randomUUID()}`);
+  await mkdir(path.dirname(profile), { recursive: true });
+  await mkdir(profile);
+  try {
+    const browser = await chromium.launchPersistentContext(profile, {
+      executablePath: edge, headless: true,
+      env: { ...process.env, TEMP: profile, TMP: profile },
+      args: [
+        "--disable-background-networking", "--disable-component-update", "--disable-sync",
+        "--no-first-run", "--no-default-browser-check", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost"
+      ]
+    });
+    try {
+      const page = browser.pages()[0] ?? await browser.newPage();
+      await page.setContent('<textarea id="chat-message"></textarea>');
+      await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+      await page.addScriptTag({ content: program });
+      const run = (script: string) => page.evaluate((code) => eval(code) as unknown, script);
+      await run("fixture.setup(); fixture.start()");
+      await run('fixture.update("live");');
+      await run('fixture.update("live words");');
+      assert.deepEqual(await run("fixture.state()"), {
+        text: "Ask live words today", scope: ["edition-a"], mentions: [], phase: "preparing",
+        cancelCount: 0, mentionPickerCount: 0
+      });
+      await run("fixture.cancel()");
+      assert.deepEqual(await run("fixture.state()"), {
+        text: "Ask @Marketing today", scope: ["edition-a"], mentions: ["Marketing"], phase: "cancelled",
+        cancelCount: 1, mentionPickerCount: 0
+      });
+      await run("fixture.select(); fixture.start()");
+      await run('fixture.update("live"); fixture.switchComposer();');
+      assert.deepEqual(await run("fixture.state()"), {
+        text: "Ask @Marketing today", scope: ["edition-a"], mentions: ["Marketing"], phase: "cancelled",
+        cancelCount: 2, mentionPickerCount: 0
+      });
+      await run("fixture.select(); fixture.start()");
+      await run('fixture.update("live");');
+      await run("fixture.stop()");
+      assert.deepEqual(await run("fixture.state()"), {
+        text: "Ask final words today", scope: ["edition-b"], mentions: [], phase: "idle",
+        cancelCount: 2, mentionPickerCount: 0
+      });
+      await run("fixture.plainDraft(); fixture.start()");
+      await run('fixture.update("@");');
+      assert.deepEqual(await run("fixture.state()"), {
+        text: "Say @", scope: ["edition-b"], mentions: [], phase: "preparing", cancelCount: 2, mentionPickerCount: 0
+      });
+      await run("fixture.cancel()");
+
+      await run("fixture.start();");
+      await run('fixture.update("live"); fixture.composeStart();');
+      assert.equal(await run("fixture.switchComposer()"), false);
+      assert.equal(await run("fixture.notice()"), "Finish typing before switching chats.");
+      await run("fixture.cancel()");
+      assert.equal(await run("fixture.blocked()"), true);
+      assert.equal(await run("fixture.switchComposer()"), false);
+      assert.equal((await run("fixture.state()") as { text: string }).text, "Say live");
+      await run("fixture.composeEnd()");
+      assert.equal(await run("fixture.blocked()"), false);
+      assert.equal((await run("fixture.state()") as { text: string }).text, "Say ");
+      assert.equal(await run("fixture.switchComposer()"), true);
+
+      const form = source.match(/<form id="chat-form"[\s\S]*?<\/form>/u)?.[0];
+      assert.ok(form);
+      const styles = await readFile(path.join("src", "renderer", "styles.css"), "utf8");
+      await page.setContent(`<div class="chat-panel" style="width: 420px">${form}</div>`);
+      await page.addStyleTag({ content: styles });
+      await page.addScriptTag({ content: fluentBundle.outputFiles[0]!.text });
+      const geometry = await run(`(() => {
+        const panel = document.querySelector(".chat-panel");
+        panel.style.cssText += ";--size40:4px;--size80:8px;--size120:12px;--fontSizeCaption:12px;--lineHeightCaption:16px";
+        for (const [id, label, icon] of [
+          ["chat-microphone", "Dictate", "microphone"],
+          ["chat-voice-cancel", "Cancel voice input", "dismiss"]
+        ]) {
+          const original = document.getElementById(id);
+          const host = FluentFixture.fluentButton("", {
+            id, title: label, type: "button", className: original.className,
+            appearance: "secondary", size: "small"
+          }, icon);
+          original.replaceWith(host);
+        }
+        const microphone = document.getElementById("chat-microphone");
+        const cancel = document.getElementById("chat-voice-cancel");
+        const row = document.querySelector(".chat-voice-status-row");
+        const status = document.getElementById("chat-voice-status");
+        const toolbar = document.querySelector(".chat-composer-toolbar");
+        const before = microphone.getBoundingClientRect();
+        FluentFixture.updateFluentButton(microphone, {
+          icon: "microphone", disabled: true, ariaLabel: "Dictate", tooltip: "Dictate", children: ""
+        });
+        FluentFixture.updateFluentButton(cancel, {
+          icon: "dismiss", ariaLabel: "Cancel download", tooltip: "Cancel download", children: "Cancel download"
+        });
+        cancel.dataset.voiceAction = "cancel-download";
+        row.hidden = false;
+        status.hidden = false;
+        status.textContent = "Downloading the speech model: 0%.";
+        const first = {
+          microphone: microphone.getBoundingClientRect().toJSON(),
+          toolbar: toolbar.getBoundingClientRect().toJSON(),
+          status: status.getBoundingClientRect().toJSON(),
+          cancel: cancel.getBoundingClientRect().toJSON()
+        };
+        status.textContent = "Downloading the speech model: 100%.";
+        const last = {
+          status: status.getBoundingClientRect().toJSON(),
+          cancel: cancel.getBoundingClientRect().toJSON()
+        };
+        status.textContent = "A long voice status ".repeat(20);
+        return {
+          before: before.toJSON(), first, last,
+          truncated: status.scrollWidth > status.clientWidth,
+          overflow: getComputedStyle(status).textOverflow,
+          wrapping: getComputedStyle(status).whiteSpace
+        };
+      })()`) as {
+        before: DOMRect;
+        first: { microphone: DOMRect; toolbar: DOMRect; status: DOMRect; cancel: DOMRect };
+        last: { status: DOMRect; cancel: DOMRect };
+        truncated: boolean; overflow: string; wrapping: string;
+      };
+      assert.equal(geometry.first.microphone.width, 24);
+      assert.equal(geometry.first.microphone.x, geometry.before.x);
+      assert.equal(geometry.first.status.x, geometry.first.toolbar.x);
+      assert.equal(geometry.first.status.width, geometry.last.status.width);
+      assert.equal(geometry.first.cancel.x, geometry.last.cancel.x);
+      assert.ok(Math.abs(
+        geometry.first.status.y + geometry.first.status.height / 2 -
+        geometry.first.cancel.y - geometry.first.cancel.height / 2
+      ) < 1);
+      assert.equal(geometry.truncated, true);
+      assert.equal(geometry.overflow, "ellipsis");
+      assert.equal(geometry.wrapping, "nowrap");
+
+      const requiredFunctions = [
+        "voiceControllerStatusText", "renderVoiceSettingsControlsUi", "renderVoiceControllerUi",
+        "startChatDictation", "cancelVoiceModelDownload"
+      ].map((name) => {
+        const declaration = file.statements.find((statement) =>
+          ts.isFunctionDeclaration(statement) && statement.name?.text === name
+        );
+        assert.ok(declaration, `Missing ${name}.`);
+        return declaration.getText(file);
+      });
+      const clickListeners = ["chatVoiceDownloadButton", "chatVoiceCancelButton"].map((name) => {
+        const listener = file.statements.find((statement) =>
+          ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) &&
+          statement.expression.expression.getText(file) === `${name}.addEventListener` &&
+          statement.expression.arguments[0]?.getText(file) === '"click"'
+        );
+        assert.ok(listener, `Missing ${name} click handler.`);
+        return listener.getText(file);
+      });
+      await page.setContent(form);
+      await page.addScriptTag({ content: bundle.outputFiles[0]!.text });
+      await page.addScriptTag({ content: fluentBundle.outputFiles[0]!.text });
+      const downloadProgram = ts.transpileModule(`(() => {
+        const chatMessageInput = document.querySelector("#chat-message");
+        chatMessageInput.value = "Keep this draft.";
+        const actions = document.createElement("div");
+        actions.innerHTML = ["zip", "folder", "cancel", "retry"].map(
+          (name) => '<button id="settings-local-voice-' +
+            (name === "retry" ? "retry" : "install-" + name) + '"></button>'
+        ).join("");
+        const element = () => document.createElement("p");
+        const elements = {
+          status: element(), engine: element(), model: element(), verification: element(),
+          policy: element(), destination: element(), licenseNotes: element(),
+          installStatus: element(), actions, details: document.createElement("details")
+        };
+        const voiceSettingsControls = FluentFixture.createVoiceSettingsLayout(elements);
+        document.body.append(voiceSettingsControls.element);
+        for (const [id, label, icon] of [
+          ["chat-microphone", "Dictate", "microphone"],
+          ["chat-voice-cancel", "Cancel voice input", "dismiss"]
+        ]) {
+          const original = document.getElementById(id);
+          const host = FluentFixture.fluentButton("", {
+            id, title: label, type: "button", className: original.className,
+            appearance: "secondary", size: "small"
+          }, icon);
+          original.replaceWith(host);
+        }
+        const chatMicrophone = document.getElementById("chat-microphone");
+        const chatVoiceCancelButton = document.getElementById("chat-voice-cancel");
+        const chatVoiceStatus = document.getElementById("chat-voice-status");
+        const chatVoiceStatusRow = document.querySelector(".chat-voice-status-row");
+        const chatVoiceAnnouncement = document.getElementById("chat-voice-announcement");
+        const chatVoiceReview = document.getElementById("chat-voice-review");
+        const chatVoiceTranscript = document.getElementById("chat-voice-transcript");
+        const chatVoiceInsertButton = document.getElementById("chat-voice-insert");
+        const chatVoiceDiscardButton = document.getElementById("chat-voice-discard");
+        const chatVoiceDownloadButton = voiceSettingsControls.downloadButton;
+        const chatVoiceDownloadCancelButton = voiceSettingsControls.cancelDownloadButton;
+        const voiceInstallSettingsStatus = elements.installStatus;
+        const updateFluentButton = FluentFixture.updateFluentButton;
+        const formatVoiceShortcut = FluentFixture.formatVoiceShortcut;
+        const voicePreferences = {
+          selectedModel: voiceSettingsControls.modelRadio.value, deviceId: "", pushToTalk: false,
+          shortcut: { key: " ", ctrl: true, alt: false, shift: true, meta: false }
+        };
+        let voiceModelDownloadPending = false, voiceModelDownloadSucceeded = false;
+        let voiceModelDownloadSuccessTimer = null, voiceModelInstallMessage = "", voiceModelInstallPending = false;
+        let voiceSetupAttemptPending = false, localVoiceModelInstalled = false;
+        let voiceAnnouncementPhase = "", voiceAnnouncementTimer = null, voiceAnnouncedProgress = -1;
+        let voiceMicrophoneTestPending = false, voiceDeviceNote = "", voiceShortcutRecording = false;
+        let voiceInputDevices = [], chatRequestActive = false, chatBusy = false;
+        let packChatRequestActive = false, packChatBusy = false;
+        let welcomeRequestActive = false, welcomeStopping = false, welcomeChatLoading = false;
+        let localVoiceController, receive, generation = 0, cancels = 0, captures = 0;
+        const starts = [];
+        const identity = () => ({
+          schemaVersion: 1, jobId: "00000000-0000-4000-8000-000000000001", generation
+        });
+        const api = {
+          onDictationChanged(listener) { receive = listener; return () => {}; },
+          async startDictation(request) { starts.push(request); generation++; return { ...identity(), kind: "started" }; },
+          async cancelDictation() { cancels++; return { ...identity(), kind: "cancelled" }; }
+        };
+        const composer = {
+          snapshot() { return { projectId: null, editionIds: [], contextId: "home",
+            text: chatMessageInput.value, draftRevision: 0, selectionRevision: 0,
+            selectionStart: 0, selectionEnd: 0, composing: false }; },
+          insertPlainText() { throw new Error("A download must not edit the draft."); },
+          focus() {}
+        };
+        const voiceComposerPort = composer;
+        const capture = { async start() { captures++; throw new Error("A download must not start capture."); } };
+        function invalidateVoiceSetupStatus() {}
+        function setNotice() {}
+        function run(callback) { return Promise.resolve().then(callback); }
+        function renderChatPanel() { renderVoiceControllerUi(); }
+        ${requiredFunctions.join("\n")}
+        localVoiceController = new VoiceFixture.LocalVoiceController(api, capture, composer, renderChatPanel);
+        const originalButton = chatVoiceDownloadButton.querySelector("button");
+        ${clickListeners.join("\n")}
+        renderChatPanel();
+        globalThis.downloadFixture = {
+          buttonSurvived() { return originalButton === document.querySelector("#settings-local-voice-download"); },
+          state() { return { starts, cancels, captures, phase: localVoiceController.state.phase }; },
+          update(phase, extra = {}) { receive({ ...identity(), phase, ...extra }); },
+          showSettings(show) { voiceSettingsControls.element.hidden = !show; }
+        };
+      })();`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
+      await page.addScriptTag({ content: downloadProgram });
+      assert.equal(await run("downloadFixture.buttonSurvived()"), true);
+      await run('document.querySelector("#settings-local-voice-download").click()');
+      assert.equal((await run("downloadFixture.state()") as { starts: unknown[] }).starts.length, 0);
+      await page.locator("#settings-local-voice-download").click();
+      await page.waitForFunction("downloadFixture.state().starts.length === 1");
+      const download = await run("downloadFixture.state()") as {
+        starts: Array<{ allowDownload: boolean; downloadOnly: boolean }>; captures: number;
+      };
+      assert.equal(download.starts[0]?.allowDownload, true);
+      assert.equal(download.starts[0]?.downloadOnly, true);
+      assert.equal(download.captures, 0);
+      await run('downloadFixture.update("downloading", { progress: 35 })');
+      assert.equal(await page.locator("#chat-voice-status").textContent(), "Downloading the speech model: 35%.");
+      assert.equal(await page.locator("#chat-microphone").isDisabled(), true);
+      assert.equal(await page.locator("#chat-microphone").getAttribute("data-voice-action"), null);
+      const chatCancels = page.locator("#chat-form").getByRole("button", { name: /^Cancel (download|loading)$/ });
+      assert.equal(await chatCancels.count(), 1);
+      assert.equal(await chatCancels.getAttribute("id"), "chat-voice-cancel");
+      await run("downloadFixture.showSettings(false)");
+      await page.locator("#chat-voice-cancel").click();
+      await page.waitForFunction('downloadFixture.state().phase === "cancelled"');
+      assert.equal((await run("downloadFixture.state()") as { cancels: number }).cancels, 1);
+      assert.equal(await page.locator("#chat-message").inputValue(), "Keep this draft.");
+      await run("downloadFixture.showSettings(true)");
+      await page.locator("#settings-local-voice-download").click();
+      await page.waitForFunction("downloadFixture.state().starts.length === 2");
+      await run('downloadFixture.update("error", { code: "network", message: "Connection failed." })');
+      await page.waitForFunction('downloadFixture.state().phase === "error"');
+      assert.match(await page.locator("#chat-voice-status").textContent() ?? "", /Check your connection/);
+
+      const originalBundle = fluentBundle.outputFiles[0]!.text;
+      const mutant = originalBundle.replace('title: "Download Nemotron 3.5 (Multilingual)"', "");
+      assert.notEqual(mutant, originalBundle);
+      const mutationPage = await browser.newPage();
+      try {
+        await mutationPage.setContent(form);
+        await mutationPage.addScriptTag({ content: bundle.outputFiles[0]!.text });
+        await mutationPage.addScriptTag({ content: mutant });
+        await mutationPage.addScriptTag({ content: downloadProgram });
+        assert.equal(await mutationPage.evaluate("downloadFixture.buttonSurvived()"), false);
+        await mutationPage.locator(".voice-model-row button").click();
+        assert.equal(await mutationPage.evaluate("downloadFixture.state().starts.length"), 0);
+      } finally {
+        await mutationPage.close();
+      }
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test("the chat cancel control cancels only a trusted active download", async () => {
   const source = await readFile(path.join("src", "renderer", "index.ts"), "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
   const listener = file.statements.find((statement) =>
     ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) &&
-    statement.expression.expression.getText(file) === "chatVoiceInlineDownload.addEventListener" &&
+    statement.expression.expression.getText(file) === "chatVoiceCancelButton.addEventListener" &&
     statement.expression.arguments[0]?.getText(file) === '"click"'
   );
   assert.ok(listener && ts.isExpressionStatement(listener) && ts.isCallExpression(listener.expression));
-  assert.equal(listener.expression.arguments[1]?.getText(file), "cancelVoiceModelDownload");
+  const handler = listener.expression.arguments[1];
+  assert.ok(handler && ts.isArrowFunction(handler));
   const cancel = file.statements.find((statement) =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === "cancelVoiceModelDownload"
   );
   assert.ok(cancel && ts.isFunctionDeclaration(cancel));
   let cancelCalls = 0;
+  let retryCalls = 0;
   let renders = 0;
   let pending: Promise<void> = Promise.resolve();
   const context = {
     voiceModelDownloadPending: true,
-    localVoiceController: { cancel: async () => { cancelCalls += 1; } },
+    localVoiceController: {
+      state: { error: "" },
+      cancel: async () => { cancelCalls += 1; },
+      retryCleanup: async () => { retryCalls += 1; return true; }
+    },
+    voiceModelInstallMessage: "",
     run: (callback: () => void | Promise<void>) => { pending = Promise.resolve().then(callback); },
     renderChatPanel: () => { renders += 1; }
   };
   const javascript = ts.transpileModule(
-    `${cancel.getText(file)}\nglobalThis.cancelDownload = cancelVoiceModelDownload;`,
+    `${cancel.getText(file)}\nglobalThis.cancelDownload = ${handler.getText(file)};`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }
   ).outputText;
   runInNewContext(javascript, context);
@@ -424,6 +1052,15 @@ test("the inline download control cancels only a trusted active download", async
   await pending;
   assert.equal(cancelCalls, 1);
   assert.equal(renders, 2);
+  context.voiceModelDownloadPending = false;
+  context.localVoiceController.state.error = "cleanup-failed";
+  api.cancelDownload({ isTrusted: true });
+  await pending;
+  assert.equal(retryCalls, 1);
+  context.localVoiceController.state.error = "";
+  api.cancelDownload({ isTrusted: true });
+  await pending;
+  assert.equal(cancelCalls, 2);
 });
 
 test("loading, download, and recording statuses match the visible voice controls", async () => {
@@ -451,9 +1088,11 @@ test("loading, download, and recording statuses match the visible voice controls
   state.phase = "error";
   state.error = "timeout";
   state.detail = "Loading the speech model timed out.";
-  assert.equal(api.status(), "Loading the speech model timed out.");
+  assert.equal(api.status(), "Loading the speech model timed out. Try again.");
   delete state.detail;
-  assert.equal(api.status(), "Local transcription took too long.");
+  assert.equal(api.status(), "Local voice input timed out. Try again.");
+  state.error = "engine-failed";
+  assert.equal(api.status(), "Local voice input failed. Try again.");
 });
 
 test("dictation controls stay available in Home and Pack Chat", async () => {
@@ -484,8 +1123,19 @@ test("dictation controls stay available in Home and Pack Chat", async () => {
   assert.match(functionText("sendReviewedPackChat"), /localVoiceController\?\.sendBlocked/);
   assert.match(styles, /\.chat-state-status\[data-error="true"\]:not\(:empty\)/);
   assert.doesNotMatch(styles, /\.chat-state-status:not\(:empty\)\s*\{\s*color:\s*var\(--colorStatusWarningForeground1\)/);
+  const statusRow = styles.match(/\.chat-voice-status-row\s*\{([^}]*)\}/u)?.[1] ?? "";
+  const status = styles.match(/#chat-voice-status\s*\{([^}]*)\}/u)?.[1] ?? "";
+  assert.match(statusRow, /align-items:\s*center/u);
+  assert.match(statusRow, /padding-inline:\s*calc\(var\(--size120\)\s*\+\s*1px\)/u);
+  assert.match(status, /flex:\s*1/u);
+  assert.match(status, /min-width:\s*0/u);
+  assert.match(status, /font-variant-numeric:\s*tabular-nums/u);
+  assert.match(status, /overflow:\s*hidden/u);
+  assert.match(status, /text-overflow:\s*ellipsis/u);
+  assert.match(status, /white-space:\s*nowrap/u);
+  assert.match(styles, /@container chat \(inline-size <= 460px\)[\s\S]*?\.chat-voice-status-row\s*\{[^}]*padding-inline:\s*calc\(var\(--size80\)\s*\+\s*1px\)/u);
   assert.doesNotMatch(styles, /#chat-microphone\[data-voice-phase=/);
   assert.doesNotMatch(renderer, /Select the microphone to cancel/);
   assert.doesNotMatch(renderer, /Demo Creator downloads it/);
-  assert.match(renderer, /id="chat-voice-inline-download"[^>]*aria-label="Cancel download"/);
+  assert.doesNotMatch(renderer, /id="chat-voice-inline-download"/);
 });

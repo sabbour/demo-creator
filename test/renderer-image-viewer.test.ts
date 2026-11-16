@@ -335,14 +335,17 @@ function makeEditorHarness(component: ReactFunction, props: unknown, context: Te
   const effects: Array<{ dependencies: unknown[]; cleanup?: () => void } | undefined> = [];
   let hookIndex = 0;
   let updateCount = 0;
+  let focusCount = 0;
   let pendingEffects: Array<() => void> = [];
-  const h = (type: unknown, values: Record<string, unknown> | null, ...children: unknown[]): TestElement => ({
-    type,
-    props: {
+  const h = (type: unknown, values: Record<string, unknown> | null, ...children: unknown[]): TestElement => {
+    return {
+      type,
+      props: {
       ...(values ?? {}),
       ...(children.length ? { children: children.length === 1 ? children[0] : children } : {})
-    }
-  });
+      }
+    };
+  };
   const useState = (initial: unknown) => {
     const index = hookIndex++;
     if (!(index in state)) state[index] = typeof initial === "function" ? (initial as () => unknown)() : initial;
@@ -381,6 +384,7 @@ function makeEditorHarness(component: ReactFunction, props: unknown, context: Te
     useState,
     useRef,
     useEffect,
+    document: { getElementById: () => ({ focus: () => { focusCount++; } }) },
     ImageMarkupWorkflow,
     Button: "Button",
     Dialog: "Dialog",
@@ -414,7 +418,7 @@ function makeEditorHarness(component: ReactFunction, props: unknown, context: Te
     }
     return output;
   };
-  return { context, render, state };
+  return { context, render, state, get focusCount() { return focusCount; } };
 }
 
 class DeferredImage {
@@ -493,6 +497,20 @@ test("the viewer starts in Select mode and stages a completed pointer gesture, n
     }
     assert.equal(reactText(tree).includes("Pencil"), false);
     assert.equal(reactText(tree).includes("Comment"), false);
+    const hideTools = controls.find(item => item.props["aria-label"] === "Hide image tools");
+    assert.ok(hideTools);
+    (hideTools.props.onClick as () => void)();
+    tree = harness.render();
+    let showTools = reactElements(tree).find(item => item.type === "Button" && item.props["aria-label"] === "Show image tools");
+    assert.ok(showTools);
+    const scene = reactElements(tree).find(item => item.props.className === "markup-scene");
+    assert.ok(scene);
+    assert.equal(reactElements(scene).some(item => item.props["aria-label"] === "Show image tools"), false);
+    assert.equal(harness.focusCount, 1, "Hiding the toolbar must move focus to its replacement control.");
+    (showTools.props.onClick as () => void)();
+    tree = harness.render();
+    assert.ok(reactElements(tree).some(item => item.type === "Button" && item.props["aria-label"] === "Hide image tools"));
+    assert.equal(harness.focusCount, 2, "Showing the toolbar must return focus to its hide control.");
 
     (rectangle?.props.onClick as () => void)();
     tree = harness.render();
@@ -535,12 +553,14 @@ test("the viewer starts in Select mode and stages a completed pointer gesture, n
     assert.equal(target.captured, true);
     assert.equal(DeferredImage.instances.length, 1);
     tree = harness.render();
+    assert.equal(reactText(tree).includes("Preparing image preview"), true);
     let save = reactElements(tree).find(item => item.type === "Button" && reactText(item) === "Save");
     assert.equal(save?.props.disabled, true, "Save must wait for the exact rendered image to load.");
     DeferredImage.instances[0]?.finish();
-    await waitFor(() => Boolean((harness.state[6] as { previewLoaded: boolean }).previewLoaded),
+    await waitFor(() => Boolean((harness.state[8] as { previewLoaded: boolean }).previewLoaded),
       "The staged raster load did not complete.");
     tree = harness.render();
+    assert.equal(reactText(tree).includes("Preview ready"), true);
     save = reactElements(tree).find(item => item.type === "Button" && reactText(item) === "Save");
     assert.equal(save?.props.disabled, false);
     const displayedImage = reactElements(tree).find(item => item.type === "image");
@@ -556,7 +576,7 @@ test("the viewer starts in Select mode and stages a completed pointer gesture, n
     assert.equal(stageCalls.length, 1, "Keyboard movement must also wait for the movement to finish.");
     await waitFor(() => stageCalls.length === 2, "The completed keyboard edit was not staged.");
     DeferredImage.instances[1]?.finish();
-    await waitFor(() => Boolean((harness.state[6] as { previewLoaded: boolean }).previewLoaded),
+    await waitFor(() => Boolean((harness.state[8] as { previewLoaded: boolean }).previewLoaded),
       "The keyboard-edited raster did not load.");
     tree = harness.render();
     const undo = reactElements(tree).find(item => item.type === "Button" && item.props["aria-label"] === "Undo image mark");
@@ -564,7 +584,7 @@ test("the viewer starts in Select mode and stages a completed pointer gesture, n
     (undo?.props.onClick as () => void)();
     await waitFor(() => stageCalls.length === 3, "Undo did not stage the restored mark.");
     DeferredImage.instances[2]?.finish();
-    await waitFor(() => Boolean((harness.state[6] as { previewLoaded: boolean }).previewLoaded),
+    await waitFor(() => Boolean((harness.state[8] as { previewLoaded: boolean }).previewLoaded),
       "The restored raster did not load.");
     tree = harness.render();
     const redoAfterUndo = reactElements(tree).find(item =>
@@ -597,6 +617,8 @@ class MockNode {
   focused = false;
   checked = false;
   value = "";
+  selectionStart = 0;
+  selectionEnd = 0;
   alt = "";
   src = "";
   isConnected = true;
@@ -648,6 +670,7 @@ class MockNode {
 
   setAttribute(name: string, value: string): void { this.attributes.set(name, value); }
   focus(): void { this.focused = true; }
+  setSelectionRange(start: number, end: number): void { this.selectionStart = start; this.selectionEnd = end; }
 
   querySelector(selector: string): MockNode | null {
     if (selector.startsWith("#")) return findNode(this, node => node.id === selector.slice(1)) ?? null;
@@ -715,11 +738,13 @@ function makeRendererContext(reference = makeReference()) {
     savedProject: structuredClone(project),
     version: projectVersion,
     activeProjectFilePath: "C:\\project\\demo.json",
+    m1dReferenceBrowserState: null,
     projectConflict: false,
     resourceBusy: false,
     isWorkspaceBusy: () => false,
     selectedResourceContent: new Set<string>(),
     chatMentions: [],
+    voiceMentionState: null,
     chatSelectedEditionId: "edition-1",
     chatSessionScopeOverride: null,
     selectedModelId: "unsupported-model",
@@ -751,6 +776,7 @@ function makeRendererContext(reference = makeReference()) {
       value.notes?.trim() ? { type: "text", content: value.notes } : { type: "resource" },
     supportsNativeDocx: () => { throw new Error("Image selection must not query model compatibility."); },
     renderChatPanel: () => { renderCount++; },
+    render: () => { renderCount++; },
     updateFluentButton: (action: MockNode, update: { children?: MockNode }) => {
       if (update.children) action.textContent = update.children.textContent;
     },
@@ -784,9 +810,100 @@ function makeRendererContext(reference = makeReference()) {
   return { context, project, opens, previewCalls, get renderCount() { return renderCount; } };
 }
 
+function makeResourceIntakeContext(acquire: () => Promise<unknown>, draft = "https://example.test/guide") {
+  let intake = new MockNode("textarea");
+  intake.value = draft;
+  intake.selectionStart = 3;
+  intake.selectionEnd = 8;
+  const row = new MockNode("article");
+  const context: TestContext = {
+    project: { references: [], editions: [] },
+    activeProjectFilePath: "C:\\project\\demo.yaml",
+    version: projectVersion,
+    view: { kind: "references" },
+    resourcePolicy: {},
+    resourceBusy: false,
+    resourceBatch: null,
+    resourceDetails: null,
+    resourceNotice: "",
+    resourceTargetState: "idle",
+    resourceEnrichmentFailed: false,
+    resourceIntakeDraft: draft,
+    resourceFocusGeneration: 1,
+    selectedResourceContent: new Set<string>(),
+    projectConflict: false,
+    structuredClone,
+    document: {
+      querySelector: (selector: string) => selector === "#resource-intake-input" ? intake : null,
+      querySelectorAll: (selector: string) => selector === ".reference-row" ? [row] : []
+    },
+    window: { demoCreator: { acquireResources: async () => acquire() } },
+    isWorkspaceBusy: () => false,
+    render: () => {
+      intake = new MockNode("textarea");
+      intake.value = String(context.resourceIntakeDraft);
+    },
+    lockWorkspace() {},
+    flushChatMetadataBeforeProjectSwitch: async () => {},
+    flushProjectEdits: async () => {},
+    changed() {},
+    enrichResourceBatch: async () => {},
+    setNotice() {}
+  };
+  return { context, get intake() { return intake; }, row };
+}
+
+test("resource intake restores draft focus, focuses imported files, and respects newer focus", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const draft = "https://example.test/guide";
+  const reference = makeReference("intake-image");
+  const batch = { references: [reference], failures: [], notice: "" };
+
+  const submitted = makeResourceIntakeContext(async () => batch, draft);
+  const enrichmentStarted = deferred<void>();
+  const enrichment = deferred<void>();
+  submitted.context.enrichResourceBatch = () => {
+    enrichmentStarted.resolve(undefined);
+    return enrichment.promise;
+  };
+  const acquireSubmitted = loadFunction(source, "acquireResources", submitted.context);
+  const submittedOperation = acquireSubmitted({ text: draft }, undefined, undefined, true) as Promise<void>;
+  await enrichmentStarted.promise;
+  assert.equal(submitted.intake.focused, true);
+  assert.deepEqual([submitted.intake.selectionStart, submitted.intake.selectionEnd], [0, 0]);
+  assert.equal(submitted.context.resourceIntakeDraft, "");
+  enrichment.resolve(undefined);
+  await submittedOperation;
+
+  const failed = makeResourceIntakeContext(async () => { throw new Error("Intake failed."); }, draft);
+  const acquireFailed = loadFunction(source, "acquireResources", failed.context);
+  await assert.rejects(async () => await acquireFailed({ text: draft }, undefined, undefined, true), /Intake failed/);
+  assert.equal(failed.intake.focused, true);
+  assert.deepEqual([failed.intake.selectionStart, failed.intake.selectionEnd], [3, 8]);
+  assert.equal(failed.context.resourceIntakeDraft, draft);
+
+  const imported = makeResourceIntakeContext(async () => batch);
+  imported.row.dataset.referenceId = reference.id;
+  const acquireFile = loadFunction(source, "acquireResources", imported.context);
+  await acquireFile(undefined, "files");
+  assert.equal(imported.row.focused, true);
+  assert.equal(imported.intake.focused, false);
+
+  const waiting = deferred<unknown>();
+  const moved = makeResourceIntakeContext(() => waiting.promise);
+  const acquireMoved = loadFunction(source, "acquireResources", moved.context);
+  const operation = acquireMoved(undefined, "files") as Promise<void>;
+  moved.context.resourceFocusGeneration = Number(moved.context.resourceFocusGeneration) + 1;
+  waiting.resolve(batch);
+  await operation;
+  assert.equal(moved.row.focused, false);
+  assert.equal(moved.intake.focused, false);
+});
+
 test("captured screenshot is saved and selected without enrichment or Send", async () => {
   const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
   const reference = makeReference("captured");
+  const intake = new MockNode("textarea");
   const calls: unknown[] = [];
   const project = { references: [] as Array<typeof reference> };
   const selected = new Set<string>();
@@ -794,6 +911,8 @@ test("captured screenshot is saved and selected without enrichment or Send", asy
     project,
     activeProjectFilePath: "C:\\project\\demo.json",
     version: projectVersion,
+    view: { kind: "references" },
+    resourceFocusGeneration: 0,
     resourcePolicy: {},
     projectConflict: false,
     resourceBusy: false,
@@ -810,6 +929,10 @@ test("captured screenshot is saved and selected without enrichment or Send", asy
     flushProjectEdits: async () => {},
     flushChatMetadataBeforeProjectSwitch: async () => {},
     enrichResourceBatch: () => { throw new Error("Capture must not send image content."); },
+    document: {
+      querySelector: () => intake,
+      querySelectorAll: () => []
+    },
     setNotice: () => {},
     window: {
       demoCreator: {
@@ -825,6 +948,37 @@ test("captured screenshot is saved and selected without enrichment or Send", asy
   assert.deepEqual(project.references, [reference]);
   assert.deepEqual([...selected], [reference.id]);
   assert.equal(context.resourceBatch, null);
+});
+
+test("failed link thumbnails leave the cache and expose named retry and row actions", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
+  const uri = "https://example.test/guide";
+  const reference = {
+    id: "link-1", kind: "webPage", uri, title: "Guide",
+    preview: {
+      schemaVersion: 1, sourceUrl: uri, kind: "page", status: "ready", treatment: "text-only",
+      thumbnail: { uri: "references/thumb.png", mimeType: "image/png", sha256: hash(Buffer.from("thumb")), byteLength: 5 }
+    }
+  } as unknown as ReturnType<typeof makeReference>;
+  const ui = makeRendererContext(reference);
+  const previewApi = (ui.context.window as { demoCreator: { getResourcePreview: (...args: unknown[]) => Promise<unknown> } }).demoCreator;
+  previewApi.getResourcePreview = async (...args: unknown[]) => ({
+    referenceId: String(args[0]),
+    projectVersion, mode: "icon", notice: "Thumbnail read failed."
+  });
+  const row = loadFunction(source, "referenceRow", ui.context)(reference) as MockNode;
+  await waitFor(() => Boolean(findNode(row, node => node.textContent === "Retry preview" && !node.hidden)),
+    "A failed thumbnail did not show its retry action.");
+
+  assert.equal(row.attributes.get("aria-labelledby"), "reference-title-link-1");
+  const open = findNode(row, node => node.textContent === "Open link");
+  assert.equal(open?.attributes.get("aria-label"), "Open Guide");
+  const selection = findNode(row, node => node.textContent === "Add to Chat");
+  assert.equal(selection?.attributes.get("aria-label"), "Add Guide to Chat");
+  assert.equal((ui.context.referencePreviews as Map<string, Promise<unknown>>).size, 0);
+  const retry = findNode(row, node => node.textContent === "Retry preview");
+  retry?.click();
+  assert.equal(ui.renderCount, 1);
 });
 
 test("a failed browser capture refreshes the toolbar for retry and close", async () => {
@@ -1096,15 +1250,18 @@ test("reference types share Chat selection and guarded edit and remove actions",
     assert.equal((ui.context.selectedResourceContent as Set<string>).has(kind), false);
     const menu = findNode(row, node => node.className.includes("reference-menu"));
     assert.ok(menu);
-    assert.deepEqual(Array.from(menu.menuItems ?? [], item => item.label), ["Edit reference details", "Remove reference"]);
-    assert.equal(menu.menuItems?.[1]?.disabled, true, `${kind} linked removal must be blocked`);
+    const removeIndex = kind === "webPage" || kind === "figma" ? 2 : 1;
+    assert.deepEqual(Array.from(menu.menuItems ?? [], item => item.label), kind === "webPage" || kind === "figma"
+      ? ["Edit reference details", "Refresh link metadata", "Remove reference"]
+      : ["Edit reference details", "Remove reference"]);
+    assert.equal(menu.menuItems?.[removeIndex]?.disabled, true, `${kind} linked removal must be blocked`);
     menu.menuItems?.[0]?.onClick();
     assert.deepEqual(edits, [kind]);
     ui.project.editions[0]!.referenceIds = [];
     const unlinked = rowFn(reference) as MockNode;
     const unlinkedMenu = findNode(unlinked, node => node.className.includes("reference-menu"));
-    assert.equal(unlinkedMenu?.menuItems?.[1]?.disabled, false);
-    unlinkedMenu?.menuItems?.[1]?.onClick();
+    assert.equal(unlinkedMenu?.menuItems?.[removeIndex]?.disabled, false);
+    unlinkedMenu?.menuItems?.[removeIndex]?.onClick();
     assert.deepEqual(removals, [kind]);
   }
 });

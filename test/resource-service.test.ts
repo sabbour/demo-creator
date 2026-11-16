@@ -145,6 +145,33 @@ test("metadata request supplies exact UTF-8/URL/image payloads but never extract
   } finally { await f.copilot.stop(); await f.directory.cleanup(); }
 });
 
+test("model-facing link payloads strip credentials, query, fragment, and secret path segments", async () => {
+  const uri = "https://author:credential@example.test/docs/access_token/query-value/guide/token/path-value?token=query-value#fragment-value";
+  const reference = {
+    id: randomUUID(), kind: "webPage" as const, uri, title: "Saved title", notes: "Saved description",
+    preview: {
+      schemaVersion: 1 as const, sourceUrl: uri, kind: "page" as const, status: "ready" as const,
+      treatment: "text-only" as const, title: "Fetched title", description: "Fetched description"
+    }
+  };
+  const prepared = await prepareResourceContent("", [reference], "metadata");
+  const payload = JSON.parse(prepared.resources[0]!.text!) as { url: string; title: string; description: string };
+  assert.equal(reference.uri, uri, "The library keeps the source URL for navigation.");
+  assert.equal(prepared.resources[0]!.url, "https://example.test/docs/guide");
+  assert.deepEqual(payload, {
+    scope: "Public link metadata only, not full page content",
+    url: "https://example.test/docs/guide",
+    kind: "page",
+    title: "Saved title",
+    description: "Saved description"
+  });
+  assert.equal(JSON.stringify(prepared).includes("credential"), false);
+  assert.equal(JSON.stringify(prepared).includes("access_token"), false);
+  assert.equal(JSON.stringify(prepared).includes("token"), false);
+  assert.equal(JSON.stringify(prepared).includes("query-value"), false);
+  assert.equal(JSON.stringify(prepared).includes("fragment-value"), false);
+});
+
 test("saved intake references remain bound to their committed revision for enrichment and retry", async () => {
   const f = await fixture();
   try {

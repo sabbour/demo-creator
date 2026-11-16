@@ -93,7 +93,11 @@ export class FoundryVoiceAdapter {
     generation: number
   ): VoiceStreamingExecution {
     if (!this.ready || this.installing || this.shuttingDown || this.cleanupBlocked || this.active) {
-      return this.failedExecution(this.cleanupBlocked ? "cleanup-failed" : "busy");
+      const code = this.cleanupBlocked ? "cleanup-failed" : "busy";
+      queueMicrotask(() => {
+        try { onUpdate({ phase: "error", code }); } catch {}
+      });
+      return this.failedExecution(code);
     }
 
     let resolveResult!: (outcome: VoiceProcessOutcome) => void;
@@ -528,6 +532,16 @@ export class FoundryVoiceAdapter {
       stderrTask: Promise.resolve(),
       finished: Promise.resolve({ exitCode: null, cleanupConfirmed: false })
     };
+    // A write to an exited worker emits "write EOF". Fail the job instead of
+    // letting the error become an uncaught main-process exception.
+    child.stdin.on("error", (error: unknown) => {
+      const job = this.active;
+      if (job?.worker === worker && !job.done) {
+        void this.failRecording(job, "engine-failed", errorMessage(error));
+      } else {
+        child.terminate();
+      }
+    });
     worker.outputTask = readWorkerOutput(child.stdout, (message) => {
       worker.hasOutput = true;
       this.receive(worker, message);

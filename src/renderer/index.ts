@@ -72,11 +72,13 @@ import {
   fluentIconContainerElement,
   fluentIconElement,
   fluentInput,
+  fluentWarningCallout,
   updateFluentButton,
   fluentText,
   fluentTextElement,
   fluentTextarea,
   fluentSwitch,
+  fluentResourceError,
   installFluentProvider,
   type FluentDropdownElement,
   type FluentMentionListElement,
@@ -358,17 +360,14 @@ root.innerHTML = `
                     </section>
                   </div>
                   <button id="chat-microphone" class="button button-quiet icon-button" type="button" aria-label="Dictate" title="Dictate"></button>
-                  <button id="chat-voice-cancel" class="button button-quiet icon-button" type="button" aria-label="Cancel voice input" title="Cancel voice input" hidden></button>
-                      <button id="chat-voice-inline-download" class="chat-voice-inline-download" type="button" aria-label="Cancel download" hidden>
-                        <span id="chat-voice-download-inline-label">Downloading…</span>
-                        <span id="chat-voice-download-ring" class="chat-voice-download-ring" aria-hidden="true"></span>
-                      </button>
                   <button id="chat-send" class="button button-primary chat-send-button" type="submit" aria-label="Send message" title="Send message">Send</button>
                 </div>
               </div>
-              <p id="chat-voice-status" class="chat-state-status" aria-hidden="true" hidden></p>
+              <div class="chat-voice-status-row" hidden>
+                <p id="chat-voice-status" class="chat-state-status" aria-hidden="true" hidden></p>
+                <button id="chat-voice-cancel" class="button button-quiet icon-button" type="button" aria-label="Cancel voice input" title="Cancel voice input" hidden></button>
+              </div>
               <p id="chat-voice-announcement" class="visually-hidden" role="status" aria-live="polite"></p>
-              <p id="chat-voice-preview" class="chat-state-status" aria-label="Dictation preview" hidden></p>
               <section id="chat-voice-review" class="settings-results" aria-label="Dictation review" hidden>
                 <label class="field" for="chat-voice-transcript">
                   <span>Review transcript. It has not been sent.</span>
@@ -631,6 +630,7 @@ async function selectHomeDestination(): Promise<void> {
 async function selectProjectDestination(): Promise<void> {
   if (!project || isWorkspaceBusy()) return;
   if (homeSelected) {
+    if (!cancelVoiceBeforeComposerSwitch()) return;
     if (welcomeSaveTimer) {
       clearTimeout(welcomeSaveTimer);
       welcomeSaveTimer = null;
@@ -732,7 +732,7 @@ const copilotRow = settingsRow(copilotTitle);
 copilotRow.element.classList.add("settings-copilot-card");
 copilotRow.copy.prepend(copilotMark);
 copilotRow.copy.append(settingsCopilotStatus, settingsCopilotAccount);
-copilotRow.controls.append(copilotRetry);
+copilotRow.controls.append(copilotRetry.closest<HTMLElement>(".fluent-react-root") ?? copilotRetry);
 copilotConnection.append(copilotRow.element);
 const diagnosticsMarkup = settingsCopilotResults.querySelector<HTMLElement>('[aria-label="Chat diagnostics"]');
 const diagnosticsDescription = diagnosticsMarkup?.querySelector(".settings-section-description")?.textContent ?? "";
@@ -826,12 +826,9 @@ const chatCommandPicker = mustGet<HTMLElement>("#chat-command-picker");
 const chatCommandClearOption = mustGet<HTMLButtonElement>("#chat-command-clear");
 const chatMicrophone = mustGet<HTMLButtonElement>("#chat-microphone");
 const chatVoiceCancelButton = mustGet<HTMLButtonElement>("#chat-voice-cancel");
+const chatVoiceStatusRow = mustGet<HTMLElement>(".chat-voice-status-row");
 const chatVoiceStatus = mustGet<HTMLElement>("#chat-voice-status");
 const chatVoiceAnnouncement = mustGet<HTMLElement>("#chat-voice-announcement");
-const chatVoicePreview = mustGet<HTMLElement>("#chat-voice-preview");
-const chatVoiceInlineDownload = mustGet<HTMLButtonElement>("#chat-voice-inline-download");
-const chatVoiceDownloadRing = mustGet<HTMLElement>("#chat-voice-download-ring");
-const chatVoiceDownloadInlineLabel = mustGet<HTMLElement>("#chat-voice-download-inline-label");
 const chatVoiceDownloadButton = voiceSettingsControls.downloadButton;
 const chatVoiceDownloadCancelButton = voiceSettingsControls.cancelDownloadButton;
 const chatVoiceInstallSourceButton = voiceSettingsControls.installSourceButton;
@@ -1153,6 +1150,8 @@ let saving = false;
 let projectTransitioning = false;
 let resourceBusy = false;
 let resourceEnriching = false;
+let resourceRefreshingMetadata = false;
+let resourceEnrichmentFailed = false;
 let resourceTargetState: "idle" | "unsupported" | "error" = "idle";
 let previewDialogGeneration = 0;
 let resourcePolicy: ProjectSettingsState | null = null;
@@ -1160,6 +1159,8 @@ let resourcePolicyPath = "";
 let resourcePolicyError = "";
 let resourceNotice = "";
 let resourceIntakeDraft = "";
+let resourceFocusGeneration = 0;
+document.addEventListener("focusin", () => { resourceFocusGeneration++; });
 let imageMarkupOpen = false;
 let imageMarkupViewerInstance = 0;
 const referencePreviews = new Map<string, Promise<ResourcePreview>>();
@@ -1243,6 +1244,13 @@ type ChatMention =
   | { kind: "edition"; editionId: string; label: string; start: number; end: number }
   | { kind: "reference"; referenceId: string; label: string; start: number; end: number };
 const chatMentions: ChatMention[] = [];
+let voiceMentionState: {
+  projectId: string | null;
+  contextId: string;
+  order: ChatMention[];
+  suspended: Array<{ mention: ChatMention; startOffset: number; endOffset: number }>;
+} | null = null;
+let voiceTextEdit: { kind: "live" | "restore"; start: number } | null = null;
 let mentionInsertionRange: { start: number; end: number } | null = null;
 let changesFilter = "";
 const editionReviewExpanded = new Set<string>();
@@ -1423,7 +1431,8 @@ function upgradeStaticControls(container: HTMLElement): void {
     "maximize-chat": "panel-maximize"
   };
   for (const original of buttons) {
-    if (!original.isConnected) {
+    // The Fluent button keeps only text, so buttons with live child elements stay native.
+    if (!original.isConnected || original.hasAttribute("data-native-button")) {
       continue;
     }
     const className = original.className;
@@ -1751,7 +1760,7 @@ function lockWorkspace(): void {
   sidebar.inert = locked;
   workspaceBody.inert = saving || generating || projectTransitioning;
   chatPanel.inert = locked && !chatRequestActive && !welcomeRequestActive;
-  content.inert = locked && !resourceEnriching;
+  content.inert = locked && !resourceEnriching && !resourceBusy;
   workspaceBody.setAttribute("aria-busy", String(locked));
   chatPanel.setAttribute("aria-busy", String(locked));
 }
@@ -2300,6 +2309,7 @@ async function flushProjectEdits(): Promise<void> {
 }
 
 async function flushBeforeProjectSwitch(): Promise<boolean> {
+  if (!cancelVoiceBeforeComposerSwitch()) return false;
   if (!project) return true;
   if (actionFormDraft) {
     setNotice("Save or cancel the open action before changing projects.", true);
@@ -3225,8 +3235,11 @@ function voiceControllerStatusText(): string {
   switch (state.error) {
     case "permission-denied": return "Microphone permission was denied. Allow access in Windows settings, then try again.";
     case "device-lost": return "The microphone is not available. Check the device, then try again.";
-    case "cleanup-failed": return "Voice cleanup needs confirmation. Voice input is blocked until cleanup succeeds.";
-    case "not-ready": return "Local dictation is not available on this device.";
+    case "cleanup-failed": return localVoiceController?.sendBlocked
+      ? "Voice cleanup needs confirmation. Voice input is blocked until cleanup succeeds."
+      : "Voice cleanup failed. Close and reopen Demo Creator, then try again.";
+    case "not-ready": return "Local voice input is unavailable. Close and reopen Demo Creator, then try again.";
+    case "busy": return "Another voice operation is running. Wait for it to finish, then try again.";
     case "model-not-found": return "The speech model was not found. Try again.";
     case "network": return `Could not download the speech model. Check your connection.${state.detail ? ` ${state.detail}` : ""}`;
     case "disk": return `Could not save the speech model. Check your available disk space.${state.detail ? ` ${state.detail}` : ""}`;
@@ -3235,9 +3248,9 @@ function voiceControllerStatusText(): string {
     case "backpressure": return "Audio could not be sent in time. Try again.";
     case "invalid-output": return "The local engine returned invalid text.";
     case "output-limit": return "The local engine returned too much text.";
-    case "timeout": return state.detail ?? "Local transcription took too long.";
-    case "resource-limit": return "The local engine reached a resource limit.";
-    case "engine-failed": return `Local transcription failed.${state.detail ? ` ${state.detail}` : ""}`;
+    case "timeout": return `${state.detail ?? "Local voice input timed out."} Try again.`;
+    case "resource-limit": return "Local voice input reached a resource limit. Close other apps, then try again.";
+    case "engine-failed": return `Local voice input failed.${state.detail ? ` ${state.detail}` : ""} Try again.`;
     case "capture-error": return "Audio capture failed. Check the microphone, then try again.";
     default: return "Local voice input failed. Try again.";
   }
@@ -3249,15 +3262,19 @@ let voiceAnnouncedProgress = -1;
 let voiceModelDownloadSucceeded = false;
 let voiceModelDownloadSuccessTimer: ReturnType<typeof setTimeout> | null = null;
 
-function renderVoiceSettingsControlsUi(downloadActive = false): void {
+function renderVoiceSettingsControlsUi(): void {
   const state = localVoiceController?.state;
+  const downloadActive = voiceModelDownloadPending &&
+    (state?.phase === "requesting-permission" || state?.phase === "preparing" || state?.phase === "cancelling");
   const progressAvailable = downloadActive && state?.phase === "preparing" &&
     state.preparation === "downloading" && typeof state.progress === "number" &&
     Number.isFinite(state.progress);
   voiceSettingsControls.modelRadio.checked =
     voicePreferences.selectedModel === voiceSettingsControls.modelRadio.value;
   voiceSettingsControls.modelStatus.textContent = downloadActive
-    ? progressAvailable ? `Downloading ${Math.round(state!.progress!)}%` : "Downloading…"
+    ? state?.phase === "cancelling" ? "Cancelling…"
+      : progressAvailable ? `Downloading ${Math.round(state!.progress!)}%`
+      : state?.preparation === "loading" ? "Loading…" : "Downloading…"
     : localVoiceModelInstalled === true ? "Installed"
     : localVoiceModelInstalled === false ? "Not installed · about 800 MB"
     : "Checking…";
@@ -3265,7 +3282,7 @@ function renderVoiceSettingsControlsUi(downloadActive = false): void {
   updateFluentButton(voiceSettingsControls.downloadButton, {
     icon: "download",
     disabled: downloadActive || voiceSetupAttemptPending || voiceModelInstallPending ||
-      Boolean(localVoiceController?.sendBlocked),
+      Boolean(localVoiceController?.sendBlocked) || (state?.phase === "error" && state.error === "cleanup-failed"),
     ariaLabel: "Download Nemotron 3.5 (Multilingual)",
     tooltip: "Download Nemotron 3.5 (Multilingual)",
     children: "Download"
@@ -3375,11 +3392,12 @@ function renderVoiceControllerUi(): void {
   const state = localVoiceController?.state ?? { phase: "idle" as const };
   const recording = state.phase === "recording";
   const preparing = state.phase === "preparing";
-  if (voiceModelDownloadPending && state.phase === "recording") {
+  if (voiceModelDownloadPending && state.modelDownloaded) {
     invalidateVoiceSetupStatus();
     localVoiceModelInstalled = true;
     voiceModelDownloadPending = false;
     voiceModelDownloadSucceeded = true;
+    voiceModelInstallMessage = "Speech model downloaded. Select Dictate to start.";
     if (voiceModelDownloadSuccessTimer) clearTimeout(voiceModelDownloadSuccessTimer);
     voiceModelDownloadSuccessTimer = setTimeout(() => {
       voiceModelDownloadSucceeded = false;
@@ -3387,9 +3405,18 @@ function renderVoiceControllerUi(): void {
       renderChatPanel();
     }, 3000);
   } else if (voiceModelDownloadPending && (state.phase === "error" || state.phase === "cancelled")) {
+    if (state.phase === "error") {
+      voiceModelInstallMessage = state.error === "cleanup-failed"
+        ? localVoiceController?.sendBlocked
+          ? "Voice cleanup failed. Close Settings and select Retry cleanup in Chat."
+          : "Voice cleanup failed. Close and reopen Demo Creator, then try again."
+        : voiceControllerStatusText();
+    } else {
+      voiceModelInstallMessage = "Model download cancelled. Select Download to try again.";
+    }
     voiceModelDownloadPending = false;
   }
-  if (state.phase !== "recording" && voiceModelDownloadSuccessTimer) {
+  if (!state.modelDownloaded && voiceModelDownloadSuccessTimer) {
     clearTimeout(voiceModelDownloadSuccessTimer);
     voiceModelDownloadSuccessTimer = null;
     voiceModelDownloadSucceeded = false;
@@ -3400,44 +3427,27 @@ function renderVoiceControllerUi(): void {
   }
   const downloadActive = voiceModelDownloadPending &&
     (state.phase === "requesting-permission" || preparing || state.phase === "cancelling");
-  chatVoiceInlineDownload.hidden = !downloadActive;
-  chatVoiceInlineDownload.disabled = state.phase === "cancelling";
+  const preparingDictation = preparing && !downloadActive;
   chatVoiceDownloadCancelButton.disabled = state.phase === "cancelling";
-  const progressAvailable = downloadActive && preparing && state.preparation === "downloading" &&
-    typeof state.progress === "number" && Number.isFinite(state.progress);
-  if (progressAvailable) {
-    const progress = Math.max(0, Math.min(100, state.progress!));
-    const roundedProgress = Math.round(progress);
-    chatVoiceDownloadRing.dataset.indeterminate = "false";
-    chatVoiceDownloadRing.style.setProperty("--voice-download-progress", String(progress / 100));
-    chatVoiceDownloadInlineLabel.textContent = `Downloading ${roundedProgress}%`;
-    chatVoiceInlineDownload.setAttribute("aria-label", `Cancel download, ${roundedProgress}% downloaded`);
-  } else {
-    chatVoiceDownloadRing.dataset.indeterminate = "true";
-    chatVoiceDownloadRing.style.removeProperty("--voice-download-progress");
-    const loading = preparing && state.preparation === "loading";
-    chatVoiceDownloadInlineLabel.textContent = loading ? "Loading speech model…" : "Downloading…";
-    chatVoiceInlineDownload.setAttribute("aria-label", loading ? "Cancel model loading" : "Cancel download");
-  }
-  renderVoiceSettingsControlsUi(downloadActive);
+  renderVoiceSettingsControlsUi();
   const microphoneUnavailable = chatRequestActive || chatBusy || packChatRequestActive || packChatBusy ||
-    welcomeRequestActive || welcomeStopping || welcomeChatLoading || voiceModelInstallPending ||
-    (state.phase === "requesting-permission" && !downloadActive) ||
+    welcomeRequestActive || welcomeStopping || welcomeChatLoading || voiceModelInstallPending || downloadActive ||
+    state.phase === "requesting-permission" ||
     state.phase === "transcribing" ||
     state.phase === "cancelling" ||
     state.phase === "review" ||
     (state.phase === "error" && state.error === "cleanup-failed");
   const microphoneAction = recording ? "stop"
-    : preparing ? "cancel-loading"
+    : preparingDictation ? "cancel-loading"
     : "";
   const microphoneLabel = recording ? "Stop"
-    : preparing ? "Cancel loading"
+    : preparingDictation ? "Cancel loading"
     : "";
   const microphoneAriaLabel = recording ? "Stop dictation"
-    : preparing ? "Cancel loading"
+    : preparingDictation ? "Cancel loading"
     : "Dictate";
   updateFluentButton(chatMicrophone, {
-    icon: recording ? "stop" : preparing ? "dismiss" : "microphone",
+    icon: recording ? "stop" : preparingDictation ? "dismiss" : "microphone",
     disabled: microphoneUnavailable,
     ariaLabel: microphoneAriaLabel,
     tooltip: microphoneAriaLabel,
@@ -3446,25 +3456,27 @@ function renderVoiceControllerUi(): void {
   if (microphoneAction) chatMicrophone.dataset.voiceAction = microphoneAction;
   else delete chatMicrophone.dataset.voiceAction;
   const cleanupFailed = state.phase === "error" && state.error === "cleanup-failed";
-  chatVoiceCancelButton.hidden = downloadActive || (!localVoiceController?.sendBlocked && !cleanupFailed);
-  const cancelLabel = cleanupFailed ? "Retry cleanup" : "Cancel voice input";
-  chatVoiceCancelButton.dataset.voiceAction = cleanupFailed ? "retry-cleanup" : "cancel";
+  chatVoiceCancelButton.hidden = !downloadActive && !localVoiceController?.sendBlocked;
+  const cancelLabel = cleanupFailed ? "Retry cleanup" : downloadActive ? "Cancel download" : "Cancel voice input";
+  chatVoiceCancelButton.dataset.voiceAction = cleanupFailed ? "retry-cleanup" : downloadActive ? "cancel-download" : "cancel";
   updateFluentButton(chatVoiceCancelButton, {
     icon: cleanupFailed ? "sync" : "dismiss",
     disabled: state.phase === "cancelling",
     ariaLabel: cancelLabel,
     tooltip: cancelLabel,
-    children: cleanupFailed ? "Retry cleanup" : "Cancel"
+    children: cleanupFailed ? "Retry cleanup" : downloadActive ? "Cancel download" : "Cancel"
   });
   chatVoiceStatus.dataset.error = String(state.phase === "error");
   chatVoiceStatus.textContent = voiceModelDownloadSucceeded
-    ? "Speech model downloaded. Recording started."
+    ? "Speech model downloaded. Select Dictate to start."
     : voiceControllerStatusText();
+  chatVoiceStatus.title = chatVoiceStatus.textContent;
   chatVoiceStatus.hidden = chatVoiceStatus.textContent.length === 0;
-  chatVoicePreview.textContent = state.preview ?? "";
-  chatVoicePreview.hidden = !state.preview;
+  chatVoiceStatusRow.hidden = chatVoiceStatus.hidden && chatVoiceCancelButton.hidden;
   voiceInstallSettingsStatus.textContent = voiceModelInstallMessage;
-  voiceInstallSettingsStatus.dataset.error = String(voiceModelInstallMessage.startsWith("Could not install"));
+  voiceInstallSettingsStatus.dataset.error = String(
+    voiceModelInstallMessage.startsWith("Could not ") || (state.phase === "error" && Boolean(voiceModelInstallMessage))
+  );
   voiceInstallSettingsStatus.hidden = !voiceModelInstallMessage;
   const announcementPhase = preparing ? `preparing-${state.preparation}` : `${state.phase}-${state.error ?? ""}`;
   if (announcementPhase !== voiceAnnouncementPhase) {
@@ -3483,7 +3495,7 @@ function renderVoiceControllerUi(): void {
         chatVoiceAnnouncement.textContent = current?.phase === "preparing"
           ? "Loading the speech model."
           : voiceModelDownloadSucceeded
-            ? "Speech model downloaded. Recording started."
+            ? "Speech model downloaded. Select Dictate to start."
             : voiceControllerStatusText();
       }
     };
@@ -3629,7 +3641,7 @@ function renderChatPanel(): void {
     chatLiveCard.hidden = true;
     chatPreview.hidden = !showRequestDiagnostics || !welcomeRequestDetails;
     chatMessageInput.disabled = welcomeBusy || !welcomeChatContextId || Boolean(welcomeChatLoadError);
-    const canSend = isClearChatCommand(chatMessageInput.value)
+    const canSend = !localVoiceController?.sendBlocked && (isClearChatCommand(chatMessageInput.value)
       ? Boolean(
         !welcomeChatLoading &&
         welcomeChatContextId &&
@@ -3651,7 +3663,7 @@ function renderChatPanel(): void {
         welcomeChatState.draft.trim() &&
         !welcomeRequestActive &&
         !welcomeStopping
-      );
+      ));
     const sendButton = mustGet<HTMLButtonElement>("#chat-send");
     updateFluentButton(sendButton, {
       icon: welcomeRequestActive ? "stop" : "send",
@@ -3663,6 +3675,7 @@ function renderChatPanel(): void {
         : welcomeMetadataNeedsRetry ? "Retry saving Welcome Chat before sending"
         : welcomeChatState.creationAttempt ? "Retry or resolve the saved project creation first"
         : welcomeProposal ? "Review or discard the project proposal first"
+        : localVoiceController?.sendBlocked ? "Stop local voice input before sending"
         : !copilotReady || !selectedModelId ? "Check Copilot and choose an available model"
         : !welcomeChatState.draft.trim() ? "Enter a message to send"
         : welcomeStopping ? "Wait for the stopped request to finish"
@@ -3670,6 +3683,7 @@ function renderChatPanel(): void {
     });
     retryChatStateButton.textContent = "Retry saving Welcome Chat";
     retryChatStateButton.classList.toggle("hidden", !welcomeMetadataNeedsRetry);
+    renderVoiceControllerUi();
     return;
   }
 
@@ -3987,8 +4001,27 @@ let lastComposerSelection = {
 };
 let localVoiceController: LocalVoiceController | null = null;
 
+function cancelVoiceBeforeComposerSwitch(): boolean {
+  if (localVoiceController?.sendBlocked && chatImeComposing && !voiceModelDownloadPending) {
+    setNotice("Finish typing before switching chats.", true);
+    return false;
+  }
+  const phase = localVoiceController?.state.phase;
+  if (phase === "requesting-permission" || phase === "preparing" ||
+      phase === "recording" || phase === "transcribing") {
+    void localVoiceController?.cancel();
+  }
+  return true;
+}
+
 function markComposerDraftChange(previous: string, next: string): void {
   if (previous !== next) composerDraftRevision += 1;
+}
+
+function voiceComposerContextId(): string {
+  return packScreen
+    ? `pack:${packChatWorkspaceSnapshot?.workspaceId ?? ""}`
+    : isHomeDestination() ? "home" : `project:${project?.id ?? ""}`;
 }
 
 const voiceComposerPort: VoiceComposerPort = {
@@ -3998,9 +4031,7 @@ const voiceComposerPort: VoiceComposerPort = {
     return {
       projectId,
       editionIds: projectId ? [...selection.editionIds] : [],
-      contextId: packScreen
-        ? `pack:${packChatWorkspaceSnapshot?.workspaceId ?? ""}`
-        : isHomeDestination() ? "home" : `project:${projectId ?? ""}`,
+      contextId: voiceComposerContextId(),
       text: chatMessageInput.value,
       draftRevision: composerDraftRevision,
       selectionRevision: composerSelectionRevision,
@@ -4009,19 +4040,33 @@ const voiceComposerPort: VoiceComposerPort = {
       composing: chatImeComposing
     };
   },
-  insertPlainText: (text, start, end) => {
+  insertPlainText: (text, start, end, selectionMode = "end", voiceEdit) => {
     if (chatImeComposing || start < 0 || end < start || end > chatMessageInput.value.length ||
         chatMessageInput.value.length - (end - start) + text.length > 12_000) {
       return false;
     }
-    chatMessageInput.setRangeText(text, start, end, "end");
-    chatMessageInput.dispatchEvent(new InputEvent("input", {
-      bubbles: true,
-      inputType: "insertText",
-      data: text
-    }));
+    if (voiceEdit === "live" && !voiceMentionState) {
+      voiceMentionState = {
+        projectId: project?.id ?? null,
+        contextId: voiceComposerContextId(),
+        order: [...chatMentions],
+        suspended: []
+      };
+    }
+    voiceTextEdit = voiceEdit ? { kind: voiceEdit, start } : null;
+    try {
+      chatMessageInput.setRangeText(text, start, end, selectionMode);
+      chatMessageInput.dispatchEvent(new InputEvent("input", {
+        bubbles: true,
+        inputType: "insertReplacementText",
+        data: text
+      }));
+    } finally {
+      voiceTextEdit = null;
+    }
     return true;
   },
+  finishLiveText: () => { voiceMentionState = null; },
   focus: () => chatMessageInput.focus()
 };
 
@@ -4059,8 +4104,36 @@ function updateMentionRanges(previousValue: string, nextValue: string): void {
       mention.end += shift;
     } else if (prefix < mention.end && oldEnd > mention.start) {
       chatMentions.splice(index, 1);
+      if (voiceTextEdit?.kind === "live" && voiceMentionState) {
+        voiceMentionState.suspended.push({
+          mention,
+          startOffset: mention.start - voiceTextEdit.start,
+          endOffset: mention.end - voiceTextEdit.start
+        });
+      }
     }
   }
+}
+
+function restoreVoiceMentions(text: string, start: number): void {
+  const state = voiceMentionState;
+  voiceMentionState = null;
+  if (!state || state.projectId !== (project?.id ?? null) || state.contextId !== voiceComposerContextId()) return;
+  for (const suspended of state.suspended) {
+    const mentionStart = start + suspended.startOffset;
+    const mentionEnd = start + suspended.endOffset;
+    if (text.slice(mentionStart, mentionEnd) === `@${suspended.mention.label}`) {
+      suspended.mention.start = mentionStart;
+      suspended.mention.end = mentionEnd;
+      chatMentions.push(suspended.mention);
+    }
+  }
+  chatMentions.sort((left, right) => {
+    const leftIndex = state.order.indexOf(left);
+    const rightIndex = state.order.indexOf(right);
+    return (leftIndex < 0 ? state.order.length : leftIndex) -
+      (rightIndex < 0 ? state.order.length : rightIndex);
+  });
 }
 
 function getReferenceRepresentation(
@@ -4158,7 +4231,15 @@ function getChatSelection(): {
     return { editionIds: [], referenceContexts: [], error: null };
   }
   const currentProject = project;
-  const mentionedEditionIds = [...new Set(chatMentions
+  const voiceMentions = voiceMentionState?.projectId === currentProject.id &&
+      voiceMentionState.contextId === voiceComposerContextId()
+    ? [
+        ...voiceMentionState.order.filter((mention) => chatMentions.includes(mention) ||
+          voiceMentionState?.suspended.some((entry) => entry.mention === mention)),
+        ...chatMentions.filter((mention) => !voiceMentionState?.order.includes(mention))
+      ]
+    : chatMentions;
+  const mentionedEditionIds = [...new Set(voiceMentions
     .filter((mention): mention is Extract<ChatMention, { kind: "edition" }> =>
       mention.kind === "edition")
     .map((mention) => mention.editionId))];
@@ -4167,7 +4248,7 @@ function getChatSelection(): {
     : chatSessionScopeOverride?.filter((id) =>
       currentProject.editions.some((edition) => edition.id === id)
     ) ?? (chatSelectedEditionId ? [chatSelectedEditionId] : []);
-  const referenceIds = [...new Set(chatMentions
+  const referenceIds = [...new Set(voiceMentions
     .filter((mention): mention is Extract<ChatMention, { kind: "reference" }> =>
       mention.kind === "reference")
     .map((mention) => mention.referenceId).concat([...selectedResourceContent]))];
@@ -10107,6 +10188,7 @@ async function closePackWorkspace(): Promise<boolean> {
   }
   if (packChatBusy) throw new Error("Wait for Pack Chat to finish this action before leaving.");
   if (packChatRequestActive) await stopPackChatRequest();
+  if (!cancelVoiceBeforeComposerSwitch()) return false;
   await flushPackChatDraft();
   await m1dBrowserOpening;
   if (m1dReferenceBrowserState) {
@@ -10624,13 +10706,13 @@ function renderReferences(): void {
   page.append(heading);
   const controls = document.createElement("div");
   controls.className = "resource-controls";
-  controls.inert = resourceEnriching;
+  controls.inert = resourceBusy;
   const model = modelChoices.find((item) => item.id === selectedModelId)?.name || selectedModelId || "No model selected";
   const policyOn = resourcePolicy?.autoEnrichResources && !resourcePolicy.suspendAutomaticEnrichment;
   const policy = textElement("p", !resourcePolicy ? resourcePolicyError
     ? "Resource sending policy could not be loaded. Imports stay blocked until it loads."
     : "Loading resource sending policy…"
-    : policyOn ? `Automatic enrichment is ON. Added content is sent to ${model} to generate editable titles and descriptions. Links send only their URL. DOCX and video send file metadata only; their contents are not read.`
+    : policyOn ? `Automatic enrichment is ON. Added content is sent to ${model} to generate editable titles and descriptions. Links send a sanitized URL (origin and path without query, fragment, or secret-like path segments), plus available title and description. DOCX and video send file metadata only; their contents are not read.`
     : `Automatic enrichment is OFF or suspended. Imports make no model request. Selected model: ${model}.`, "resource-policy");
   policy.id = "resource-policy";
   if (resourcePolicyError) policy.setAttribute("role", "alert");
@@ -10678,9 +10760,7 @@ function renderReferences(): void {
   const addInput = async (): Promise<void> => {
     const text = resourceIntakeDraft.trim();
     if (!text) { intake.focus(); return; }
-    await acquireResources({ text });
-    if (resourceBatch?.references.length && resourceIntakeDraft.trim() === text) resourceIntakeDraft = "";
-    if (view.kind === "references") render();
+    await acquireResources({ text }, undefined, undefined, true);
   };
   intake.addEventListener("keydown", event => {
     if (event.key === "Enter" && event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && !event.isComposing) {
@@ -10690,7 +10770,7 @@ function renderReferences(): void {
   });
   const intakeActions = document.createElement("div");
   intakeActions.className = "resource-intake-actions";
-  const intakeHint = textElement("span", resourceBusy ? "Adding reference…" : "Paste an image or text, drop files, browse, or enter URLs. Press Ctrl+Enter to add.", "resource-intake-hint");
+  const intakeHint = textElement("span", "Paste images or URLs. Drop files or browse. Press Ctrl+Enter to add.", "resource-intake-hint");
   intakeHint.id = "resource-intake-hint";
   intakeActions.append(intakeHint);
   intakeActions.append(button("Browse", () => acquireResources(undefined, "files"), {
@@ -10708,10 +10788,13 @@ function renderReferences(): void {
   }));
   target.append(labelFor("Add reference", intake), intakeActions);
   target.addEventListener("paste", (event) => {
+    const clipboard = event.clipboardData;
+    const hasFileRepresentation = Boolean(clipboard &&
+      (clipboard.files.length > 0 || clipboard.types.includes("Files") ||
+        Array.from(clipboard.items).some(item => item.kind === "file")));
+    if (!hasFileRepresentation) return;
     event.preventDefault();
-    const text = event.clipboardData?.getData("text/plain");
-    run(() => text && !event.clipboardData?.files.length
-      ? acquireResources({ text }) : acquireResources(undefined, "paste"));
+    run(() => acquireResources(undefined, "paste"));
   });
   target.addEventListener("dragover", (event) => {
     event.preventDefault();
@@ -10729,15 +10812,31 @@ function renderReferences(): void {
     run(() => acquireResources({ paths, text, uriList }));
   });
   controls.append(target);
-  controls.append(textElement("p", "Demo Creator fetches the title and preview for links you add.", "resource-link-notice"));
+  controls.append(textElement("p", "Demo Creator fetches link metadata without sign-in. Refresh link metadata performs an anonymous fetch.",
+    "resource-link-notice"));
   controls.append(sendingPolicy);
-  const status = textElement("p", resourceNotice, "resource-status");
+  page.append(controls);
+  const status = document.createElement("div");
+  status.className = "resource-live-status";
+  status.id = "resource-status";
   status.setAttribute("role", "status");
   status.setAttribute("aria-live", "polite");
-  controls.append(status);
+  if (resourceBusy) {
+    const phase = resourceRefreshingMetadata ? "Refreshing link metadata"
+      : resourceEnriching ? "Generating reference details" : "Adding references";
+    status.append(fluentChatProgress(phase));
+  } else if (resourceTargetState === "error" || resourceEnrichmentFailed) {
+    status.append(fluentResourceError(resourceNotice));
+  } else if (resourceTargetState === "unsupported") {
+    status.append(fluentWarningCallout(resourceNotice));
+  } else {
+    status.textContent = resourceNotice;
+  }
+  page.append(status);
   if (resourceEnriching) page.append(button("Cancel enrichment", () => window.demoCreator.cancelResourceEnrichment()));
   else if (resourceBatch?.references.length) {
-    controls.append(button("Generate reference details", () => enrichResourceBatch(true), { disabled: isWorkspaceBusy() }));
+    controls.append(button(resourceEnrichmentFailed ? "Retry reference details" : "Generate reference details",
+      () => enrichResourceBatch(true), { disabled: isWorkspaceBusy() }));
   }
   if (resourceDetails) {
     const details = document.createElement("details");
@@ -11774,6 +11873,11 @@ function parseTextRedactionRanges(value: string): Array<{ start: number; end: nu
 }
 
 async function sendM1dReviewedPage(): Promise<void> {
+  if (localVoiceController?.sendBlocked) {
+    setNotice("Stop local voice input before you send.", true);
+    renderChatPanel();
+    return;
+  }
   await runM1dBrowserOperation(async () => {
     const review = m1dPageReview;
     const evidence = m1dPageEvidence;
@@ -12064,9 +12168,11 @@ function focusReferenceInput(): void {
 function syncReferenceImageSelectionButtons(): void {
   for (const action of Array.from(document.querySelectorAll<HTMLButtonElement>("[data-resource-chat-selection]"))) {
     const selected = selectedResourceContent.has(action.dataset.resourceChatSelection ?? "");
+    const title = action.dataset.resourceChatSelectionTitle ?? "reference";
     updateFluentButton(action, {
       children: fluentTextElement("span", selected ? "Remove from Chat" : "Add to Chat")
     });
+    action.setAttribute("aria-label", selected ? `Remove ${title} from Chat` : `Add ${title} to Chat`);
     action.setAttribute("aria-pressed", String(selected));
   }
 }
@@ -12075,12 +12181,16 @@ function referenceRow(reference: DemoReference): HTMLElement {
   const row = document.createElement("article");
   row.className = "reference-row";
   row.dataset.referenceId = reference.id;
+  row.tabIndex = -1;
   const details = document.createElement("div");
   details.className = "reference-details";
   const title = reference.title?.trim() || reference.uri.split("/").at(-1) || reference.uri;
   const heading = document.createElement("div");
   heading.className = "reference-title-row";
-  heading.append(textElement("h2", title));
+  const titleHeading = textElement("h2", title);
+  titleHeading.id = `reference-title-${reference.id}`;
+  row.setAttribute("aria-labelledby", titleHeading.id);
+  heading.append(titleHeading);
   const isLinkReference = reference.kind === "webPage" || reference.kind === "figma";
   const linkMetadataCurrent = !isLinkReference || reference.preview?.sourceUrl === reference.uri;
   const kind = linkMetadataCurrent ? reference.preview?.kind ?? reference.kind : reference.kind;
@@ -12123,24 +12233,30 @@ function referenceRow(reference: DemoReference): HTMLElement {
   if (reference.kind === "webPage" || reference.kind === "figma") {
     const metadataPreviewButton = button("Preview metadata", () => showResourceMetadataPreview(reference), {
       disabled: !savedMetadataUnchanged,
-      ariaLabel: "Preview metadata"
+      ariaLabel: `Preview metadata for ${title}`
     });
     metadataPreviewButton.title = "Preview saved metadata and thumbnail without opening the link.";
     actions.append(metadataPreviewButton);
     actions.append(button("Open link", () => window.demoCreator.openReference(reference.id), {
-      disabled: !unchanged
+      disabled: !unchanged, ariaLabel: `Open ${title}`
     }));
     const appBrowserButton = button("Open in app browser", () => {
       void openM1dReferenceBrowser(reference.id);
     }, {
       disabled: !unchanged || isWorkspaceBusy() || projectConflict ||
         Boolean(m1dReferenceBrowserState && m1dReferenceBrowserState.kind === "ready"),
+      ariaLabel: `Open ${title} in app browser`,
       title: "Open this saved link in the app-owned browser."
     });
     actions.append(appBrowserButton);
+  } else if (reference.kind === "document" &&
+      [".md", ".markdown", ".txt"].includes(reference.uri.toLowerCase().slice(reference.uri.lastIndexOf(".")))) {
+    actions.append(button("Preview text", () => showDocumentTextPreview(reference), {
+      disabled: !unchanged, ariaLabel: `Preview text for ${title}`
+    }));
   } else if (reference.kind !== "document" && !isImage) {
     actions.append(button("Preview", () => showPreview(reference), {
-      disabled: !unchanged
+      disabled: !unchanged, ariaLabel: `Preview ${title}`
     }));
   }
   const selected = selectedResourceContent.has(reference.id);
@@ -12151,11 +12267,13 @@ function referenceRow(reference: DemoReference): HTMLElement {
     renderChatPanel();
   }, {
     disabled: !selected && (!unchanged || resourceBusy || projectConflict),
-    appearance: selected ? "secondary" : "primary"
+    appearance: selected ? "secondary" : "primary",
+    ariaLabel: selected ? `Remove ${title} from Chat` : `Add ${title} to Chat`
   });
   const selectionControl = selectionAction.querySelector<HTMLButtonElement>("button");
   if (!selectionControl) throw new Error("The Chat selection button could not be loaded.");
   selectionControl.dataset.resourceChatSelection = reference.id;
+  selectionControl.dataset.resourceChatSelectionTitle = title;
   selectionControl.setAttribute("aria-pressed", String(selected));
   actions.append(selectionAction);
   if (reference.kind === "document" || reference.kind === "walkthroughVideo") {
@@ -12163,24 +12281,28 @@ function referenceRow(reference: DemoReference): HTMLElement {
       ? "Metadata only for enrichment. Video content-aware Send is unsupported and is blocked."
       : reference.uri.toLowerCase().endsWith(".docx")
       ? "Metadata only for enrichment. Explicit chat Send supplies original DOCX bytes to gpt-6.1-sol only."
-      : "UTF-8 text content is available for an explicit chat Send.", "resource-availability"));
+      : "UTF-8 text is available for preview and explicit chat Send.", "resource-availability"));
   }
-  actions.append(documentMenu(actions, "Reference actions", [
-    { label: "Edit reference details", onClick: () => editReference(reference.id) },
-    { label: "Remove reference", disabled: linkedEditions.length > 0,
+  const menuActions = [
+    { label: "Edit reference details", ariaLabel: `Edit ${title} details`,
+      onClick: () => editReference(reference.id) },
+    ...(isLinkReference ? [{ label: "Refresh link metadata",
+      ariaLabel: `Refresh link metadata for ${title}; performs an anonymous metadata fetch`,
+      onClick: () => refreshLinkMetadata(reference.id) }] : []),
+    { label: "Remove reference", ariaLabel: `Remove ${title}`, disabled: linkedEditions.length > 0,
       onClick: () => removeReference(reference.id) }
-  ]));
+  ];
+  actions.append(documentMenu(actions, `Reference actions for ${title}`, menuActions));
   if (linkedEditions.length > 0) {
     actions.append(textElement("small", "Unlink it from each edition before removal.", "action-hint"));
   }
   const preview = isImage ? document.createElement("button") : document.createElement("div");
   if (isImage) {
-    const imageName = getMentionDisplayLabel("reference", reference.id) ?? title;
     (preview as HTMLButtonElement).type = "button";
     preview.className = "reference-thumbnail reference-thumbnail-button";
     preview.dataset.referenceId = reference.id;
     preview.dataset.imageViewerOrigin = "library";
-    preview.setAttribute("aria-label", `Open ${imageName} image`);
+    preview.setAttribute("aria-label", `Open ${title} image`);
     preview.setAttribute("aria-busy", "true");
     (preview as HTMLButtonElement).disabled = !unchanged || Boolean(projectConflict);
     preview.addEventListener("click", () => {
@@ -12188,48 +12310,69 @@ function referenceRow(reference: DemoReference): HTMLElement {
     });
   } else {
     preview.className = "reference-thumbnail";
-    preview.append(fluentIcon(reference.kind === "walkthroughVideo" ? "video" : "link"));
-    preview.setAttribute("aria-label", `${kindLabel} preview`);
+    preview.append(fluentIcon(reference.kind === "walkthroughVideo" ? "video"
+      : reference.kind === "document" ? "document" : "link"));
+    preview.setAttribute("aria-label", `${title} preview`);
   }
   if (isImage) preview.append(fluentIcon("image"));
-  if (unchanged && linkMetadataCurrent) {
-    const projectPath = activeProjectFilePath;
-    const expectedVersion = version;
-    const identity = resourcePreviewIdentity(reference);
-    const cacheKey = JSON.stringify([projectPath, expectedVersion, identity]);
-    let request = referencePreviews.get(cacheKey);
+  const previewWrap = document.createElement("div");
+  previewWrap.className = "reference-preview-wrap";
+  previewWrap.append(preview);
+  const previewFailure = document.createElement("div");
+  previewFailure.className = "reference-preview-failure";
+  previewFailure.hidden = true;
+  previewFailure.append(textElement("span", "Preview unavailable"));
+  const projectPath = activeProjectFilePath;
+  const expectedVersion = version;
+  const identity = resourcePreviewIdentity(reference);
+  const cacheKey = JSON.stringify([projectPath, expectedVersion, identity]);
+  let request: Promise<ResourcePreview> | undefined;
+  const retryPreview = button("Retry preview", () => {
+    referencePreviews.delete(cacheKey);
+    render();
+  }, { ariaLabel: `Retry preview for ${title}` });
+  retryPreview.hidden = true;
+  previewFailure.append(retryPreview);
+  previewWrap.append(previewFailure);
+  const shouldLoadThumbnail = isImage || reference.kind === "walkthroughVideo" ||
+    (isLinkReference && Boolean(reference.preview?.thumbnail));
+  if (unchanged && linkMetadataCurrent && shouldLoadThumbnail) {
+    const showPreviewFailure = (): void => {
+      previewFailure.hidden = false;
+      retryPreview.hidden = false;
+      if (isImage) preview.setAttribute("aria-busy", "false");
+      if (referencePreviews.get(cacheKey) === request) referencePreviews.delete(cacheKey);
+    };
+    request = referencePreviews.get(cacheKey);
     if (!request) {
       request = window.demoCreator.getResourcePreview(reference.id, expectedVersion);
       referencePreviews.set(cacheKey, request);
       void request.catch(() => referencePreviews.delete(cacheKey));
     }
     void request.then(result => {
-      if (!preview.isConnected || !isCurrentResourcePreview(reference.id, projectPath, expectedVersion, identity) ||
-          result.referenceId !== reference.id || result.projectVersion !== expectedVersion ||
-          (isImage && (result.mode !== "image" || !result.dataUrl ||
-            (reference.sha256 && result.sourceSha256 !== reference.sha256)))) {
-        if (isImage && preview.isConnected) {
-          preview.setAttribute("aria-busy", "false");
-          preview.title = "Image preview unavailable. The original reference is unchanged.";
-        }
+      if (!preview.isConnected ||
+          !isCurrentResourcePreview(reference.id, projectPath, expectedVersion, identity)) return;
+      const expectedMode = isImage ? "image" : reference.kind === "walkthroughVideo" ? "video-poster" : "link-thumbnail";
+      if (result.referenceId !== reference.id || result.projectVersion !== expectedVersion ||
+          result.mode !== expectedMode || !result.dataUrl ||
+          (isImage && reference.sha256 && result.sourceSha256 !== reference.sha256)) {
+        showPreviewFailure();
         return;
       }
-      if (!result.dataUrl) return;
       const image = document.createElement("img");
       image.alt = isImage ? title : `${title} preview`;
       image.src = result.dataUrl;
       image.addEventListener("error", () => {
         if (image.parentElement) image.remove();
-        if (isImage) preview.title = "Image preview unavailable. The original reference is unchanged.";
+        showPreviewFailure();
       }, { once: true });
       preview.append(image);
       if (isImage) preview.setAttribute("aria-busy", "false");
     }).catch(() => {
-      preview.title = "Preview unavailable. The original reference is unchanged.";
-      if (isImage) preview.setAttribute("aria-busy", "false");
+      if (preview.isConnected) showPreviewFailure();
     });
   }
-  row.append(preview, details, actions);
+  row.append(previewWrap, details, actions);
   return row;
 }
 
@@ -12249,6 +12392,98 @@ function isCurrentResourcePreview(
   const current = project?.references.find(reference => reference.id === referenceId);
   return activeProjectFilePath === projectPath && version === expectedVersion &&
     Boolean(current && resourcePreviewIdentity(current) === identity);
+}
+
+async function refreshLinkMetadata(referenceId: string): Promise<void> {
+  if (!project || !activeProjectFilePath || isWorkspaceBusy() || projectConflict) return;
+  const initial = project.references.find(reference => reference.id === referenceId);
+  if (!initial || !["webPage", "figma"].includes(initial.kind)) return;
+  try { await flushProjectEdits(); }
+  catch (error) {
+    resourceTargetState = "error";
+    resourceNotice = error instanceof Error ? error.message : String(error);
+    if (view.kind === "references") render();
+    return;
+  }
+  const filePath = activeProjectFilePath;
+  const expectedVersion = version;
+  const reference = project?.references.find(item => item.id === referenceId);
+  if (!filePath || !reference || !["webPage", "figma"].includes(reference.kind)) return;
+  const identity = resourcePreviewIdentity(reference);
+  resourceBusy = true;
+  resourceRefreshingMetadata = true;
+  resourceNotice = "Refreshing link metadata with an anonymous metadata fetch.";
+  render();
+  lockWorkspace();
+  try {
+    const updated = await window.demoCreator.refreshResourceLink(referenceId, expectedVersion, false);
+    const current = project?.references.find(item => item.id === referenceId);
+    if (activeProjectFilePath !== filePath || version !== expectedVersion ||
+        !current || resourcePreviewIdentity(current) !== identity) {
+      throw new Error("The reference changed before metadata refresh completed.");
+    }
+    const index = project!.references.findIndex(item => item.id === referenceId);
+    project!.references[index] = updated;
+    changed();
+    await flushProjectEdits();
+    resourceTargetState = "idle";
+    if (!resourceEnrichmentFailed) resourceNotice = "Link metadata refreshed with an anonymous metadata fetch.";
+  } catch (error) {
+    resourceTargetState = "error";
+    resourceNotice = `Link metadata refresh failed: ${error instanceof Error ? error.message : String(error)}`;
+  } finally {
+    resourceBusy = false;
+    resourceRefreshingMetadata = false;
+    lockWorkspace();
+    render();
+  }
+}
+
+function showDocumentTextPreview(reference: DemoReference): void {
+  const generation = ++previewDialogGeneration;
+  const projectPath = activeProjectFilePath;
+  const expectedVersion = version;
+  const identity = resourcePreviewIdentity(reference);
+  const title = reference.title?.trim() || reference.uri;
+  previewTitle.textContent = `${title} — text`;
+  previewContent.classList.add("resource-preview-content");
+  previewContent.replaceChildren();
+  previewContent.setAttribute("aria-busy", "true");
+  previewError.textContent = "";
+  const panel = document.createElement("section");
+  panel.className = "resource-preview-panel";
+  const state = textElement("p", "Loading text preview…", "resource-preview-state");
+  state.setAttribute("role", "status");
+  state.setAttribute("aria-live", "polite");
+  panel.append(state);
+  previewContent.append(panel);
+  if (!previewDialog.open) previewDialog.showModal();
+  void window.demoCreator.getResourcePreview(reference.id, expectedVersion).then(result => {
+    if (generation !== previewDialogGeneration) return;
+    if (!isCurrentResourcePreview(reference.id, projectPath, expectedVersion, identity)) {
+      state.textContent = "This preview is no longer current. Close it and open the saved reference again.";
+      previewContent.setAttribute("aria-busy", "false");
+      return;
+    }
+    if (result.referenceId !== reference.id || result.projectVersion !== expectedVersion ||
+        result.mode !== "document-text" || typeof result.text !== "string") {
+      throw new Error(result.notice || "The text preview is unavailable.");
+    }
+    const text = document.createElement("pre");
+    text.className = "resource-document-text";
+    text.textContent = result.text;
+    panel.append(text);
+    state.textContent = "Text preview";
+    previewContent.setAttribute("aria-busy", "false");
+  }).catch(error => {
+    if (generation !== previewDialogGeneration) return;
+    state.textContent = "Text preview unavailable.";
+    previewError.textContent = error instanceof Error ? error.message : String(error);
+    panel.append(button("Retry preview", () => showDocumentTextPreview(reference), {
+      ariaLabel: `Retry text preview for ${title}`
+    }));
+    previewContent.setAttribute("aria-busy", "false");
+  });
 }
 
 function showResourceMetadataPreview(reference: DemoReference): void {
@@ -12281,9 +12516,26 @@ function showResourceMetadataPreview(reference: DemoReference): void {
   const state = textElement("p", stateText, "resource-preview-state");
   state.setAttribute("role", "status");
   state.setAttribute("aria-live", "polite");
+  const refreshControl = (): HTMLElement => {
+    const group = document.createElement("div");
+    group.className = "resource-preview-refresh";
+    group.append(textElement("p", "Refresh link metadata performs an anonymous metadata fetch.",
+      "resource-preview-notice"));
+    group.append(button("Refresh link metadata", () => {
+      closePreviewDialog();
+      run(() => refreshLinkMetadata(reference.id));
+    }, { disabled: isWorkspaceBusy() || projectConflict,
+      ariaLabel: `Refresh link metadata for ${title}; performs an anonymous metadata fetch` }));
+    return group;
+  };
   panel.append(state, textElement("p",
     "This preview shows saved details only. It does not open the link or read its page.",
     "resource-preview-boundary"));
+  let hasRefreshControl = false;
+  if (isLinkReference && (!metadataMatchesLink || metadata?.status === "failed")) {
+    panel.append(refreshControl());
+    hasRefreshControl = true;
+  }
 
   const fields = document.createElement("dl");
   fields.className = "resource-preview-fields";
@@ -12337,7 +12589,11 @@ function showResourceMetadataPreview(reference: DemoReference): void {
         result.link?.thumbnail?.uri !== currentThumbnail.uri ||
         result.link?.thumbnail?.sha256 !== currentThumbnail.sha256) {
       previewError.textContent = result.notice || "The saved thumbnail is not available for this reference version.";
-      thumbnailStatus.textContent = "Saved thumbnail unavailable.";
+      thumbnailStatus.textContent = "Preview unavailable.";
+      panel.append(button("Retry preview", () => showResourceMetadataPreview(reference), {
+        ariaLabel: `Retry preview for ${title}`
+      }));
+      if (!hasRefreshControl) panel.append(refreshControl());
       previewContent.setAttribute("aria-busy", "false");
       return;
     }
@@ -12348,8 +12604,12 @@ function showResourceMetadataPreview(reference: DemoReference): void {
     image.addEventListener("error", () => {
       if (generation !== previewDialogGeneration) return;
       image.remove();
-      thumbnailStatus.textContent = "Saved thumbnail unavailable.";
+      thumbnailStatus.textContent = "Preview unavailable.";
       previewError.textContent = "The saved thumbnail could not be displayed.";
+      panel.append(button("Retry preview", () => showResourceMetadataPreview(reference), {
+        ariaLabel: `Retry preview for ${title}`
+      }));
+      if (!hasRefreshControl) panel.append(refreshControl());
       previewContent.setAttribute("aria-busy", "false");
     });
     panel.append(image);
@@ -12360,8 +12620,12 @@ function showResourceMetadataPreview(reference: DemoReference): void {
     if (!isCurrentResourcePreview(reference.id, projectPath, expectedVersion, identity)) {
       thumbnailStatus.textContent = "This preview is no longer current. Close it and open the saved reference again.";
     } else {
-      thumbnailStatus.textContent = "Saved thumbnail unavailable.";
+      thumbnailStatus.textContent = "Preview unavailable.";
       previewError.textContent = error instanceof Error ? error.message : String(error);
+      panel.append(button("Retry preview", () => showResourceMetadataPreview(reference), {
+        ariaLabel: `Retry preview for ${title}`
+      }));
+      if (!hasRefreshControl) panel.append(refreshControl());
     }
     previewContent.setAttribute("aria-busy", "false");
   });
@@ -12674,49 +12938,82 @@ function removeReference(referenceId: string): void {
 }
 
 async function acquireResources(
-  transfer?: ResourceTransfer, source?: "files" | "paste" | "browser", initialMetadata?: Pick<DemoReference, "title" | "notes">
+  transfer?: ResourceTransfer, source?: "files" | "paste" | "browser", initialMetadata?: Pick<DemoReference, "title" | "notes">,
+  draftSubmitted = false
 ): Promise<void> {
   if (!project || !activeProjectFilePath || isWorkspaceBusy() || projectConflict || !resourcePolicy) {
     throw new Error("Open a project and wait for its sending policy and current operations. Resolve any external edit conflict before importing.");
   }
   const filePath = activeProjectFilePath;
-  resourceBusy = true;
-  render();
-  lockWorkspace();
-  try {
-    await flushChatMetadataBeforeProjectSwitch();
-    const batch = await window.demoCreator.acquireResources(version, transfer, source);
-    if (activeProjectFilePath !== filePath) throw new Error("The project changed. No late resources were attached.");
-    const references = structuredClone(batch.references);
-    if (references[0] && initialMetadata) {
-      if (initialMetadata.title) references[0].title = initialMetadata.title;
-      if (initialMetadata.notes) references[0].notes = initialMetadata.notes;
-    }
-    project.references.push(...references);
-    resourceBatch = source === "browser" ? null : batch;
-    resourceTargetState = batch.references.length === 0 && batch.failures.length > 0 ? "unsupported" : "idle";
-    resourceDetails = null;
-    resourceNotice = [`${batch.references.length} added.`, batch.notice, batch.failures.map((item) => `${item.displayName ?? `Item ${item.inputIndex + 1}`}: ${item.message}`).join(" ")].filter(Boolean).join(" ");
-    if (batch.references.length) {
-      changed();
-      await flushProjectEdits();
-      if (source === "browser") {
-        for (const reference of batch.references) selectedResourceContent.add(reference.id);
-      } else {
-        resourceBatch = batch;
+  const focusGeneration = resourceFocusGeneration;
+  const intake = document.querySelector<HTMLTextAreaElement>("#resource-intake-input");
+  const selectionStart = intake?.selectionStart ?? 0;
+  const selectionEnd = intake?.selectionEnd ?? selectionStart;
+  let focusReferenceId: string | undefined;
+  let focusRestored = false;
+  const restoreFocus = (): void => {
+    if (focusRestored || view.kind !== "references" || resourceFocusGeneration !== focusGeneration) return;
+    focusRestored = true;
+    const row = focusReferenceId && Array.from(document.querySelectorAll<HTMLElement>(".reference-row"))
+      .find(item => item.dataset.referenceId === focusReferenceId);
+    if (row) row.focus();
+    else {
+      const replacement = document.querySelector<HTMLTextAreaElement>("#resource-intake-input");
+      replacement?.focus();
+      if (replacement) {
+        const start = Math.min(selectionStart, replacement.value.length);
+        const end = Math.max(start, Math.min(selectionEnd, replacement.value.length));
+        replacement.setSelectionRange(start, end);
       }
     }
-  } catch (error) {
-    resourceTargetState = "error";
-    resourceNotice = error instanceof Error ? error.message : String(error);
-    throw error;
-  } finally {
-    resourceBusy = false;
-    lockWorkspace();
+  };
+  try {
+    resourceBusy = true;
     render();
+    lockWorkspace();
+    try {
+      await flushChatMetadataBeforeProjectSwitch();
+      const batch = await window.demoCreator.acquireResources(version, transfer, source);
+      if (activeProjectFilePath !== filePath) throw new Error("The project changed. No late resources were attached.");
+      const references = structuredClone(batch.references);
+      if (references[0] && initialMetadata) {
+        if (initialMetadata.title) references[0].title = initialMetadata.title;
+        if (initialMetadata.notes) references[0].notes = initialMetadata.notes;
+      }
+      project.references.push(...references);
+      resourceBatch = source === "browser" ? null : batch;
+      resourceTargetState = batch.references.length === 0 && batch.failures.length > 0 ? "unsupported" : "idle";
+      resourceEnrichmentFailed = false;
+      resourceDetails = null;
+      resourceNotice = [`${batch.references.length} added.`, batch.notice, batch.failures.map((item) => `${item.displayName ?? `Item ${item.inputIndex + 1}`}: ${item.message}`).join(" ")].filter(Boolean).join(" ");
+      if (batch.references.length) {
+        changed();
+        await flushProjectEdits();
+        if (source === "browser") {
+          for (const reference of batch.references) selectedResourceContent.add(reference.id);
+        } else {
+          resourceBatch = batch;
+        }
+        if (draftSubmitted && transfer?.text?.trim() === resourceIntakeDraft.trim()) resourceIntakeDraft = "";
+        if (source === "files" || source === "paste" || transfer?.paths?.length) {
+          focusReferenceId = references[0]?.id;
+        }
+      }
+    } catch (error) {
+      resourceTargetState = "error";
+      resourceNotice = error instanceof Error ? error.message : String(error);
+      throw error;
+    } finally {
+      resourceBusy = false;
+      lockWorkspace();
+      render();
+      restoreFocus();
+    }
+    if (resourceBatch?.references.length) await enrichResourceBatch(false);
+    setNotice(resourceNotice);
+  } finally {
+    restoreFocus();
   }
-  if (resourceBatch?.references.length) await enrichResourceBatch(false);
-  setNotice(resourceNotice);
 }
 
 async function enrichResourceBatch(retry: boolean): Promise<void> {
@@ -12734,8 +13031,10 @@ async function enrichResourceBatch(retry: boolean): Promise<void> {
     if (filePath !== activeProjectFilePath) return;
     if (applyResourceMetadata(project.references, batch.references, result.fields)) changed();
     resourceNotice = [result.notice, failureNotice].filter(Boolean).join(" ");
+    resourceEnrichmentFailed = false;
   } catch (error) {
-    resourceNotice = `Imports retained. Enrichment did not complete: ${error instanceof Error ? error.message : String(error)} Use Retry to send again. ${failureNotice}`;
+    resourceNotice = `Imports retained. Enrichment did not complete: ${error instanceof Error ? error.message : String(error)} Use Retry reference details to send again. ${failureNotice}`;
+    resourceEnrichmentFailed = true;
   } finally {
     resourceBusy = false;
     resourceEnriching = false;
@@ -14157,6 +14456,16 @@ async function openProject(): Promise<void> {
 }
 
 async function sendCurrentChatRequest(): Promise<void> {
+  if (localVoiceController?.sendBlocked) {
+    const stopping = packScreen ? packChatRequestActive
+      : !isClearChatCommand(chatMessageInput.value) &&
+        (chatRequestActive || (isHomeDestination() && welcomeRequestActive));
+    if (!stopping) {
+      setNotice("Stop local voice input before you send.", true);
+      renderChatPanel();
+      return;
+    }
+  }
   if (packScreen) {
     if (packChatRequestActive) await stopPackChatRequest();
     else await preparePackChatMessage();
@@ -14687,13 +14996,16 @@ chatMessageInput.addEventListener("input", (event) => {
     packChatReview = null;
     queuePackChatDraftSave();
     renderChatPanel();
+    localVoiceController?.onComposerChanged();
     return;
   }
   updateMentionRanges(previous, next);
+  if (voiceTextEdit?.kind === "restore") restoreVoiceMentions(next, voiceTextEdit.start);
   if (isHomeDestination()) {
     welcomeChatState.draft = next;
     scheduleWelcomeChatSave();
     renderChatPanel();
+    localVoiceController?.onComposerChanged();
     return;
   }
   renderChatPanel();
@@ -14708,6 +15020,7 @@ chatMessageInput.addEventListener("input", (event) => {
       openMentionPicker(cursor - 1, cursor);
     }
   }
+  localVoiceController?.onComposerChanged();
 });
 chatMessageInput.addEventListener("select", recordComposerSelection);
 document.addEventListener("selectionchange", () => {
@@ -14718,6 +15031,10 @@ chatMessageInput.addEventListener("compositionstart", () => {
 });
 chatMessageInput.addEventListener("compositionend", () => {
   chatImeComposing = false;
+  queueMicrotask(() => {
+    localVoiceController?.onComposerChanged();
+    renderChatPanel();
+  });
 });
 localVoiceController = new LocalVoiceController(
   window.demoCreator,
@@ -14737,7 +15054,17 @@ async function startChatDictation(
   if (!localVoiceController || voiceSetupAttemptPending) return;
   if (chatRequestActive || chatBusy || packChatRequestActive || packChatBusy ||
       welcomeRequestActive || welcomeStopping || welcomeChatLoading) {
-    setNotice("Wait for the current chat operation before starting dictation.", true);
+    if (allowDownload) {
+      voiceModelInstallMessage = "Wait for the current chat operation to finish, then download the speech model.";
+      renderChatPanel();
+    } else {
+      setNotice("Wait for the current chat operation before starting dictation.", true);
+    }
+    return;
+  }
+  if (allowDownload && localVoiceController.state.phase === "review") {
+    voiceModelInstallMessage = "In Chat, insert or discard the transcript, then download the speech model.";
+    renderChatPanel();
     return;
   }
 
@@ -14745,7 +15072,7 @@ async function startChatDictation(
   renderChatPanel();
   try {
     const snapshot = gestureSnapshot ?? voiceComposerPort.snapshot();
-    if (snapshot.composing) {
+    if (snapshot.composing && !allowDownload) {
       setNotice("Finish composing the current text before starting dictation.", true);
       return;
     }
@@ -14765,12 +15092,15 @@ async function startChatDictation(
     voiceModelDownloadSuccessTimer = null;
     voiceModelDownloadSucceeded = false;
     voiceModelDownloadPending = allowDownload;
-    const starting = localVoiceController.start(snapshot, allowDownload);
+    const starting = allowDownload
+      ? localVoiceController.downloadModel(snapshot)
+      : localVoiceController.start(snapshot, false);
     renderChatPanel();
     if (!await starting) voiceModelDownloadPending = false;
   } catch (error) {
     voiceModelDownloadPending = false;
-    setNotice(error instanceof Error ? error.message : "Could not start dictation.", true);
+    if (allowDownload) voiceModelInstallMessage = "Could not start the model download. Try again.";
+    else setNotice(error instanceof Error ? error.message : "Could not start dictation.", true);
   } finally {
     voiceSetupAttemptPending = false;
     renderChatPanel();
@@ -14930,7 +15260,6 @@ function cancelVoiceModelDownload(event: Event): void {
   });
 }
 chatVoiceDownloadCancelButton.addEventListener("click", cancelVoiceModelDownload);
-chatVoiceInlineDownload.addEventListener("click", cancelVoiceModelDownload);
 chatVoiceInstallSourceButton.addEventListener("click", () => {
   chatVoiceInstallOptions.hidden = !chatVoiceInstallOptions.hidden;
   chatVoiceInstallSourceButton.setAttribute("aria-expanded", String(!chatVoiceInstallOptions.hidden));
@@ -14977,8 +15306,12 @@ chatMicrophone.addEventListener("click", (event) => {
     await startChatDictation(false, gestureSnapshot);
   });
 });
-chatVoiceCancelButton.addEventListener("click", () => {
+chatVoiceCancelButton.addEventListener("click", (event) => {
   if (!localVoiceController) return;
+  if (voiceModelDownloadPending) {
+    cancelVoiceModelDownload(event);
+    return;
+  }
   void run(async () => {
     const cleanupRetry = localVoiceController?.state.error === "cleanup-failed";
     const cancellation = cleanupRetry
@@ -14988,6 +15321,7 @@ chatVoiceCancelButton.addEventListener("click", () => {
     if (cleanupRetry) {
       const cleaned = await cancellation;
       if (!cleaned) setNotice("Voice cleanup needs confirmation. Voice input remains blocked.", true);
+      else voiceModelInstallMessage = "";
     } else {
       await cancellation;
     }

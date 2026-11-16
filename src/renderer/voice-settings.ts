@@ -164,7 +164,11 @@ export function createVoiceSettingsLayout(elements: VoiceSettingsLayoutElements)
   modelStatus.className = "voice-model-status";
   modelStatus.setAttribute("role", "status");
   modelStatus.setAttribute("aria-live", "polite");
-  const downloadButton = fluentButton("Download", { appearance: "outline", type: "button" }, "download");
+  const downloadButton = fluentButton("Download", {
+    appearance: "outline",
+    type: "button",
+    title: "Download Nemotron 3.5 (Multilingual)"
+  }, "download");
   downloadButton.id = "settings-local-voice-download";
   downloadButton.className = "button button-quiet";
   downloadButton.setAttribute("aria-label", "Download Nemotron 3.5 (Multilingual)");

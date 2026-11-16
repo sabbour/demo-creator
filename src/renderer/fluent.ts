@@ -132,7 +132,7 @@ let activeTheme = colorScheme?.matches
   : webLightTheme;
 const mountedRoots = new Set<MountedRoot>();
 const themeProviders = new Set<HTMLElement>();
-type DocumentMenuAction = { label: string; disabled?: boolean; onClick(): void };
+type DocumentMenuAction = { label: string; ariaLabel?: string; disabled?: boolean; onClick(): void };
 const documentMenuUpdates = new WeakMap<HTMLElement, (actions: DocumentMenuAction[]) => void>();
 const buttonUpdates = new WeakMap<HTMLButtonElement, {
   setTooltip(value: string): void;
@@ -389,7 +389,8 @@ export function fluentDocumentMenu(
     React.createElement(MenuPopover, { key: "menu" },
       React.createElement(MenuList, { "aria-label": label },
         ...currentActions.map(action => React.createElement(MenuItem, {
-          key: action.label, disabled: action.disabled ?? false, onClick: action.onClick
+          key: action.label, disabled: action.disabled ?? false, onClick: action.onClick,
+          "aria-label": action.ariaLabel
         }, action.label))))
   ] }));
   documentMenuUpdates.set(host, (nextActions) => {
@@ -425,6 +426,11 @@ export function fluentWarningCallout(text: string): HTMLElement {
     { intent: "warning", layout: "multiline", className: "settings-warning-callout", role: "alert" },
     React.createElement(MessageBarBody, null, text)
   ));
+}
+
+export function fluentResourceError(text: string): HTMLElement {
+  return fluentNode(React.createElement(MessageBar, { intent: "error", layout: "multiline", role: "alert" },
+    React.createElement(MessageBarBody, null, text)));
 }
 
 export function fluentChatProgress(label: string): HTMLElement {

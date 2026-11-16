@@ -104,10 +104,11 @@ export const voiceStartRequestSchema = z.object({
   editionIds: z.array(identifier).min(1).max(100).optional(),
   draftRevision: safeInteger,
   selectionRevision: safeInteger,
-  allowDownload: z.boolean()
+  allowDownload: z.boolean(),
+  downloadOnly: z.boolean().optional()
 }).strict().refine(({ projectId, editionIds }) =>
   (projectId === undefined) === (editionIds === undefined)
-);
+).refine(({ allowDownload, downloadOnly }) => !downloadOnly || allowDownload);
 
 export const voiceAppendAudioRequestSchema = z.object({
   schemaVersion: z.literal(1),
@@ -261,7 +262,7 @@ export interface VoiceDictationChangedEvent {
   schemaVersion: 1;
   jobId: string;
   generation: number;
-  phase: "loading" | "downloading" | "ready" | "transcript" | "error";
+  phase: "loading" | "downloading" | "ready" | "transcript" | "cancelled" | "error";
   captureCommand?: "finish";
   progress?: number;
   text?: string;

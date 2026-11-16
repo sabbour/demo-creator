@@ -39,6 +39,8 @@ export function ImageMarkupEditor({ title, snapshot, stage, save, draftChanged, 
   const [selected, setSelected] = useState(snapshot.marks.length ? 0 : -1);
   const [tool, setTool] = useState<Tool>("select");
   const [color, setColor] = useState("#d32f2f");
+  const [toolsVisible, setToolsVisible] = useState(true);
+  const pendingToolsFocus = useRef<"show" | "hide" | null>(null);
   const [workflowState, setWorkflowState] = useState<ImageMarkupWorkflowState>({
     revision: 0, pending: false, saving: false, staged: null, stagedRevision: null,
     previewLoaded: false, error: ""
@@ -58,6 +60,12 @@ export function ImageMarkupEditor({ title, snapshot, stage, save, draftChanged, 
   }
   const workflow = workflowRef.current;
   useEffect(() => () => workflow.destroy(), [workflow]);
+  useEffect(() => {
+    const targetId = pendingToolsFocus.current === "show" ? "markup-toolbar-toggle"
+      : pendingToolsFocus.current === "hide" ? "markup-tools-hide" : null;
+    if (targetId) document.getElementById(targetId)?.focus();
+    pendingToolsFocus.current = null;
+  }, [toolsVisible]);
   useEffect(() => {
     if (workflowState.previewLoaded && workflowState.stagedRevision === workflowState.revision) {
       setEditing(false);
@@ -227,6 +235,10 @@ export function ImageMarkupEditor({ title, snapshot, stage, save, draftChanged, 
     h(DialogContent, { className: "image-markup-content" },
       workflowState.error ? h(MessageBar, { intent: "error", role: "alert" },
         h(MessageBarBody, null, workflowState.error)) : null,
+      h(Text, { as: "p", className: "markup-status", role: "status", "aria-live": "polite" },
+        workflowState.pending ? "Preparing image preview"
+          : !dirty || (workflowState.previewLoaded && workflowState.stagedRevision === workflowState.revision)
+            ? "Preview ready" : ""),
       snapshot.preview.notice ? h(Text, { as: "p", className: "markup-notice" }, snapshot.preview.notice) : null,
       h("div", { className: "markup-scene" },
         h("svg", {
@@ -310,7 +322,7 @@ export function ImageMarkupEditor({ title, snapshot, stage, save, draftChanged, 
           h("feGaussianBlur", { stdDeviation: Math.max(3, width * 0.01) }))),
         h("image", { href: exactDataUrl ?? snapshot.sourceDataUrl, width, height }),
         ...renderedMarks),
-        h("div", { className: "markup-toolbar", role: "toolbar", "aria-label": "Image tools" },
+        toolsVisible ? h("div", { id: "markup-tools", className: "markup-toolbar", role: "toolbar", "aria-label": "Image tools" },
           ...(["select", "arrow", "rectangle", "text"] as Tool[]).map(type => {
             const name = tools.find(([toolName]) => toolName === type)![1];
             return h(Button, { key: type, size: "small", appearance: tool === type ? "primary" : "subtle",
@@ -340,8 +352,13 @@ export function ImageMarkupEditor({ title, snapshot, stage, save, draftChanged, 
                 icon: h(ArrowUndoRegular), "aria-label": "Undo image mark", onClick: undo }),
               h(Button, { size: "small", disabled: workflowState.saving || !future.length,
                 icon: h(ArrowRedoRegular), "aria-label": "Redo image mark", onClick: redo }))),
-      ),
-      ),
+          h(Button, { id: "markup-tools-hide", size: "small", appearance: "subtle",
+            "aria-label": "Hide image tools", "aria-controls": "markup-tools", "aria-expanded": true,
+            onClick: () => { pendingToolsFocus.current = "show"; setToolsVisible(false); } }, "Hide tools"))
+          : null),
+      !toolsVisible ? h(Button, { className: "markup-toolbar-toggle", size: "small", appearance: "subtle",
+        id: "markup-toolbar-toggle", "aria-label": "Show image tools", "aria-expanded": false,
+        onClick: () => { pendingToolsFocus.current = "hide"; setToolsVisible(true); } }, "Show tools") : null,
       marks.some(mark => mark.type === "blur") || tool === "blur"
         ? h(Text, { as: "p", className: "markup-notice" }, "Blur is not secure redaction. Use Redact to hide sensitive text.")
         : null,

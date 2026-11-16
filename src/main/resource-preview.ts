@@ -2,7 +2,7 @@ import path from "node:path";
 import type { ResourcePreview } from "../shared/reference-preview.js";
 import type { ProjectStore } from "./project-store.js";
 import type { VideoToolsStore } from "./video-tools-store.js";
-import { assertMediaFile, renderSafeSvg } from "./safe-media.js";
+import { assertMediaFile, decodeResourceText, renderSafeSvg } from "./safe-media.js";
 import { readRetainedFile } from "./retained-resource-files.js";
 import { parseVideoMetadata, runVideoProcess, videoLimits, type VideoRunner } from "./video-context.js";
 import { readAnnotatedImage } from "./image-annotations.js";
@@ -55,6 +55,22 @@ export class ResourcePreviewService {
           const mimeType = extension === ".jpg" || extension === ".jpeg" ? "image/jpeg" : extension === ".webp" ? "image/webp" : "image/png";
           result.mode = "image"; result.mimeType = mimeType;
           result.dataUrl = `data:${mimeType};base64,${bytes.toString("base64")}`;
+        }
+      } else if (reference.kind === "document") {
+        const extension = path.extname(reference.uri).toLowerCase();
+        if (extension === ".docx") {
+          result.notice = "DOCX files are available as metadata only.";
+        } else if ([".md", ".markdown", ".txt"].includes(extension)) {
+          const retained = await readRetainedFile(context.filePath, reference.uri,
+            reference.byteLength ?? Number.MAX_SAFE_INTEGER);
+          if ((reference.sha256 && retained.sha256 !== reference.sha256) ||
+              (reference.byteLength !== undefined && retained.byteLength !== reference.byteLength)) {
+            throw new Error("The retained document changed. Import it again.");
+          }
+          result.mode = "document-text";
+          result.text = decodeResourceText(retained.bytes);
+        } else {
+          throw new Error("This document format cannot be previewed.");
         }
       } else if (reference.kind === "walkthroughVideo") {
         const source = await readRetainedFile(context.filePath, reference.uri, videoLimits.sourceBytes);

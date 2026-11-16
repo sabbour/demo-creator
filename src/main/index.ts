@@ -765,7 +765,9 @@ projectStore.onDidChange((change) => {
   }
   if (change.kind === "saved" || change.kind === "opened" || change.kind === "closed") {
     if (mainWindow && !mainWindow.isDestroyed()) {
-      void localVoiceService.cancelOwner(voiceOwnerForWindow(mainWindow));
+      void localVoiceService.cancelOwner(voiceOwnerForWindow(mainWindow), {
+        preserveDownload: change.kind === "saved"
+      });
     }
     void copilot.retireCanvasOwner().catch((error: unknown) =>
       console.error("SDK canvas owner cleanup after project change failed:", error)

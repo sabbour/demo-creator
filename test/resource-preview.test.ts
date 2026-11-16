@@ -44,6 +44,33 @@ test("local image and retained thumbnail previews use verified local bytes and r
   } finally { await directory.cleanup(); }
 });
 
+test("retained text documents preview as inert text while DOCX remains metadata-only", async () => {
+  const directory = await makeTestDirectory();
+  try {
+    await mkdir(path.join(directory.path, "references"));
+    const text = Buffer.from("# Guide\n<script>untrusted text</script>\n");
+    const docx = Buffer.from("opaque DOCX bytes");
+    const textUri = "references/guide.md", docxUri = "references/guide.docx";
+    await writeFile(path.join(directory.path, ...textUri.split("/")), text);
+    await writeFile(path.join(directory.path, ...docxUri.split("/")), docx);
+    const textId = randomUUID(), docxId = randomUUID();
+    const project = sampleProject();
+    project.references = [
+      { id: textId, kind: "document", uri: textUri, byteLength: text.length, sha256: hash(text), formatStatus: "not-inspected" },
+      { id: docxId, kind: "document", uri: docxUri, byteLength: docx.length, sha256: hash(docx), formatStatus: "not-inspected" }
+    ];
+    const store = new ProjectStore(), created = await store.create(directory.path, project);
+    const service = new ResourcePreviewService(store, { requireReady: async () => { throw new Error("not configured"); } });
+    const textPreview = await service.get(textId, created.snapshot.version);
+    const docxPreview = await service.get(docxId, created.snapshot.version);
+    assert.equal(textPreview.mode, "document-text");
+    assert.equal(textPreview.text, text.toString("utf8"));
+    assert.equal(textPreview.dataUrl, undefined);
+    assert.equal(docxPreview.mode, "icon");
+    assert.match(docxPreview.notice ?? "", /metadata only/i);
+  } finally { await directory.cleanup(); }
+});
+
 test("different video references preview concurrently and a same-version project switch makes work stale", async () => {
   const directory = await makeTestDirectory();
   const other = await makeTestDirectory();

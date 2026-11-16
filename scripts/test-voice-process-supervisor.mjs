@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { lstat, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { WindowsVoiceProcessSupervisor } from "../src/main/voice-process-supervisor.js";
+import { foundryVoiceMemoryBytes, WindowsVoiceProcessSupervisor } from "../src/main/voice-process-supervisor.js";
 import { ProductionWhisperAdapter } from "../src/main/voice-process-adapter.js";
 
 if (process.platform !== "win32" || process.arch !== "x64") {
@@ -116,4 +117,45 @@ if (Number.isSafeInteger(childPid) && childPid > 0) {
 await rm(modelPath, { force: true });
 await rm(pidPath, { force: true });
 await lstat(helperPath);
-console.log("Passed: 2 GiB Job Object memory limit and process-tree cleanup.");
+
+const foundryRoot = await mkdtemp(path.join(tmpdir(), "demo-creator-foundry-argv-"));
+try {
+  const workerPath = path.join(foundryRoot, "voice-foundry-worker.mjs");
+  const dataDirectory = path.join(foundryRoot, "data");
+  const modelCacheDirectory = path.join(foundryRoot, "models");
+  await mkdir(dataDirectory);
+  await mkdir(modelCacheDirectory);
+  await writeFile(workerPath, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
+  const foundryPaths = {
+    executablePath: path.join(root, "node_modules", "electron", "dist", "electron.exe"),
+    workerPath,
+    dataDirectory,
+    modelCacheDirectory
+  };
+  const foundrySupervisor = new WindowsVoiceProcessSupervisor(helperPath, manifestPath, foundryPaths);
+  const launched = await foundrySupervisor.launch({
+    executablePath: foundryPaths.executablePath,
+    args: [workerPath, dataDirectory, modelCacheDirectory],
+    cwd: foundryRoot,
+    env: {
+      SystemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT,
+      ELECTRON_RUN_AS_NODE: "1"
+    },
+    shell: false,
+    createSuspended: true,
+    killOnJobClose: true,
+    inferenceThreads: 1,
+    committedMemoryBytes: foundryVoiceMemoryBytes
+  }, new AbortController().signal);
+  launched.stdin.end();
+  let output = "";
+  launched.stdout.setEncoding("utf8");
+  launched.stdout.on("data", (chunk) => { output += chunk; });
+  launched.stderr.resume();
+  assert.equal(await launched.waitForExit(30_000), true, "Foundry worker fixture did not exit in time");
+  assert.equal(await launched.processTreeExitCode, 0);
+  assert.deepEqual(JSON.parse(output), [dataDirectory, modelCacheDirectory]);
+} finally {
+  await rm(foundryRoot, { recursive: true, force: true });
+}
+console.log("Passed: 2 GiB Job Object memory limit, process-tree cleanup, and Foundry worker arguments.");

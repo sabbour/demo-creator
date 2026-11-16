@@ -143,6 +143,7 @@ test("switching to Home and back preserves project Chat and its unsent draft sel
   const projectChat = { messages: [{ id: "project-message", text: "Keep this turn." }] };
   const projectDraft = "Keep this project draft.";
   const selected = { start: 5, end: 12 };
+  let cancelledDraft = "";
   const context: TestContext = {
     project,
     homeSelected: false,
@@ -151,6 +152,10 @@ test("switching to Home and back preserves project Chat and its unsent draft sel
     isWorkspaceBusy: () => false,
     flushBeforeProjectSwitch: async () => true,
     flushChatMetadataBeforeProjectSwitch: async () => {},
+    localVoiceController: {
+      state: { phase: "recording" },
+      cancel: async () => { cancelledDraft = (context.chatMessageInput as { value: string }).value; }
+    },
     chatMetadataRestoreFailure: false,
     chatMessageInput: {
       value: projectDraft,
@@ -191,7 +196,8 @@ test("switching to Home and back preserves project Chat and its unsent draft sel
   };
   const api = loadFunctions(rendererSource, [
     "selectHomeDestination",
-    "selectProjectDestination"
+    "selectProjectDestination",
+    "cancelVoiceBeforeComposerSwitch"
   ], context);
   const chatMessageInput = context.chatMessageInput as {
     value: string;
@@ -212,6 +218,7 @@ test("switching to Home and back preserves project Chat and its unsent draft sel
   assert.deepEqual(context.view, { kind: "edition", id: "edition-one" });
 
   await api.selectProjectDestination();
+  assert.equal(cancelledDraft, "Home draft.");
   assert.equal(context.project, project);
   assert.equal(context.homeSelected, false);
   assert.equal(context.welcomeChatContextId, "");
@@ -391,6 +398,7 @@ test("submitting /clear clears the session instead of sending a model request", 
   let clearCalls = 0;
   const context: TestContext = {
     packScreen: false,
+    localVoiceController: null,
     chatMessageInput: { value: "/clear" },
     clearCurrentChat: async () => { clearCalls += 1; },
     chatRequestActive: true

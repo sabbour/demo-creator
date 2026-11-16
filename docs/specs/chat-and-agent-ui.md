@@ -1322,22 +1322,22 @@ Normal Send sends the disclosed request without a second approval.
   the app.
 
   **Progress and cancellation — Proposed UX.** During a model download, show
-  **Downloading N%** and a circular progress indicator beside Send. Replace
-  the introduction with this inline status; do not show a separate setup card.
-  Selecting the indicator area offers **Cancel download** by pointer or
-  keyboard. Show a spinner while the model loads. The microphone control
-  names the current state and cancels preparation when selected again.
-  An accessible status announces preparation after 500 ms, then reports
-  phase changes and download progress. Capture begins while preparation runs;
-  audio is buffered locally and sent to the model in order.
+  the percentage and one **Cancel download** control in the status row below
+  the composer. Do not show a second download indicator in the toolbar.
+  During a model-only download, keep the microphone disabled and labelled
+  **Dictate**. During dictation preparation, the microphone offers
+  **Cancel loading**. An accessible status announces preparation after
+  500 ms, then reports phase changes and download progress. For dictation,
+  capture begins while preparation runs; audio is buffered locally and sent
+  to the model in order.
 
   Composer dictation controls use icons with accessible names and tooltips.
   Settings uses labelled controls for microphone selection, permissions,
   testing, shortcuts, push-to-talk, downloads, and local-package installation.
 
-  **Cancel voice input** and Escape stop capture and the worker and discard
-  the current session's uninserted text. Closing or hiding the window, losing
-  the renderer, or changing the project or edition also stops the job. A
+  **Cancel voice input** and Escape stop capture and the worker and preserve
+  the author's edits. Closing or hiding the window, losing the renderer, or
+  changing the project or edition also stops the job. A
   cleanup failure blocks another recording until cleanup succeeds. Network
   and missing-model errors offer **Install from local package**. Selecting
   **Dictate** again starts a new session.
@@ -1418,19 +1418,21 @@ Normal Send sends the disclosed request without a second approval.
   **Composer text and session lifetime.** Stop releases capture and finalizes
   the streaming session. A 20-minute automatic stop keeps the transcript.
 
-  Demo Creator retains final-only insertion into the composer; show interim
-  text in a bounded local dictation preview. VS Code streams text into its
-  input. This preserves Demo Creator's changed-draft protection while using
-  the same local runtime and setup flow.
   At the Dictate gesture, capture the target, draft revision, selection
-  revision/range, and insertion point before toolbar focus moves.
-  Any intervening edit or logical selection change invalidates automatic
-  insertion, even when the previous text or caret returns. Do not insert
-  during IME composition.
+  revision/range, and insertion point before toolbar focus moves. Show
+  cumulative interim text as editable plain text at that selection in the
+  message box. Replace the previous interim text on each update and add
+  spaces where adjacent words need them. Stop replaces the interim text with
+  the final transcript. Cancel, silence, or failure restores the original
+  selection when that does not overwrite the author's edits. If the author
+  edits the dictated text, keep the edited text. Defer restoration until IME
+  composition ends.
 
-  Insert a successful final transcript as editable plain text at the captured
-  selection. Dictation does not submit, save a story, create a candidate,
-  select References from spoken mentions, or execute spoken instructions.
+  Any intervening edit or logical selection change invalidates further
+  automatic insertion, even when the previous text or caret returns. Do not
+  insert during IME composition. Dictation does not submit, save a story,
+  create a candidate, select References from spoken mentions, or execute
+  spoken instructions.
   For a changed draft/selection, offer **Insert transcript** and
   **Discard transcript**. Explicit Insert rechecks the current target,
   selection, and length, applies once through the normal composer edit path,
@@ -3709,7 +3711,7 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Copilot and GitHub icons stay distinct; the Copilot badge is slightly overlaid and truthful (CHAT-36). | Verify the Copilot product icon appears on Copilot-specific surfaces instead of a generic Fluent bot. Verify GitHub icons remain unchanged on GitHub-specific surfaces. Drive checking, ready, and failure states with a fake SDK; assert the green badge slightly overlaps the Copilot logo's lower-right edge only for confirmed readiness and the yellow badge appears on issue. Check the icon's accessible status and Settings action. | Planned |
 | The Fluent migration preserves existing behavior (CHAT-46). | Re-run the existing project save/reload/close, media/reference, model-readiness, canvas/history, responsive, keyboard, and source/metadata failure scenarios against the migrated renderer. Check dialogs, tooltips, dropdown search/selection, theme updates, focus, and screen-reader names. No resource/navigation feature expansion. | Planned |
 | First Dictate starts setup after microphone access (CHAT-45). | Check the introduction, permission denial, cache miss, and cached load. Confirm startup and Settings do not start a download. | Partially verified: `test/voice-settings-entry.test.ts`, `test/voice.test.ts`, and `test/voice-foundry.test.ts`; Windows x64 model-download smoke on 2026-11-14. |
-| Download and load progress are visible and accessible (CHAT-45). | Check the progress ring, loading state, accessible announcement, icon names and tooltips, cancellation, and preserved draft. Exercise the flow with a screen reader. | Partially verified: `test/voice-settings-entry.test.ts`, `test/voice.test.ts`, and `scripts/renderer-shell-smoke.cjs --scenario=voice`. Screen-reader device check Planned. |
+| Download and load progress are visible and accessible (CHAT-45). | Check the bottom status, loading state, accessible announcement, icon names and tooltips, cancellation, and preserved draft. Exercise the flow with a screen reader. | Partially verified: `test/voice-settings-entry.test.ts`, `test/voice.test.ts`, and `scripts/renderer-shell-smoke.cjs --scenario=voice`. Screen-reader device check Planned. |
 | Failures and cancellation preserve the draft and support recovery (CHAT-45). | Exercise permission, network, model, disk, and process errors; cancel and retry; deliver late events. Check local-package recovery and cleanup. | Partially verified: `test/voice.test.ts`, `test/voice-foundry.test.ts`, and a real download cancellation and retry on Windows x64. |
 | Local packages and cached models load (CHAT-45). | Import a CPU ZIP and folder, reject bad checksums and paths, cancel installation, retain an existing model, reject incomplete cache metadata without changing bytes, and create an SDK target immediately before publication. Test recognition without network. | Partially verified: `test/voice-model-import.test.ts` and real CPU-folder import and transcription on Windows x64. Network-disconnected recognition Planned. |
 | Dictation is local, bounded, and never auto-sends (CHAT-45). | Check streaming, Stop, silence, invalid audio, backpressure, changed draft and target, and Insert/Discard. Confirm no automatic Send. | Partially verified: `test/voice.test.ts`, `test/voice-foundry.test.ts`, and Windows x64 synthetic-speech transcription. |
@@ -3720,7 +3722,8 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Microphone selection, permissions, and testing use the chosen local input (CHAT-45 UX amendment). | Select System default and a specific device, then test and dictate. Exercise denied permission and a removed device. Verify Open preferences opens OS microphone privacy settings. Check live levels, capture release on test end and pane close, no simultaneous test/dictation, no retained sample, no stored or sent audio, and no model preparation or download during testing. | Planned |
 | The configurable shortcut and push-to-talk preserve dictation safeguards (CHAT-45 UX amendment). | Save and reload a shortcut, check key chips, and reject an unusable combination. With push-to-talk enabled, hold to record and release to stop/transcribe; with it disabled, press to start and press again to stop. Exercise key repeats, preparation cancellation, denied permission, focus/window/target loss, changed drafts, IME, and cleanup failure. Assert one job, released capture, preserved typed text, and no automatic Send. | Planned |
 | Model rows reflect resolvable catalog entries and explicit installation (CHAT-45 UX amendment). | Resolve each offered alias through the bundled runtime. Verify English-only language/platform support and size before showing that option; omit an unresolved option. Exercise Not installed · size, Downloading N%, Installed, radio selection without transfer, explicit Download without capture, disabled Download during transfer, ZIP/folder import, cancellation, duplicate and concurrent imports, and an import during an SDK download. Assert that existing model files remain unchanged. | Planned |
-| Composer downloads stay inline beside Send (CHAT-45 UX amendment). | Compare the composer with the cropped reference during a real download and controlled progress events. Assert Downloading N% plus a circular progress indicator beside Send, no separate setup card, pointer/keyboard access to Cancel download, accessible announcements, draft preservation, cleanup before retry, and the existing Send gate. | Planned |
+| Composer downloads use one bottom status row (CHAT-45 UX amendment). | During a real download and controlled progress events, check the percentage, one Cancel download control, the disabled microphone, stable alignment, accessible announcements, draft preservation, cleanup before retry, and the existing Send gate. | Planned |
+| Live dictation appears in the message box (CHAT-45 UX amendment). | Check cumulative updates, selection replacement, spacing, final text, cancellation, silence, errors, changed drafts and targets, IME composition, and the composer limit. Verify typed edits and mention scope are preserved and dictation never sends the message. | Planned |
 | All three panels collapse, reopen, and resize without losing work (CHAT-47). | In Electron, collapse and reopen Projects, canvas workspace, and Chat. Resize each splitter by pointer and keyboard; check bounds, accessible values, minimum sizes, focus, recoverability, and no overflow at 640/720/800/1280 CSS pixels and 200% zoom. Confirm editor and composer state remains intact. | Planned |
 | One edition canvas preserves editing and Browser navigation (amended CHAT-48). | Assert no edition Changes tab. Open and close in-editor review while an edit buffer, selected item, and scroll position exist; preserve all three. Follow single-edition, batch, A2UI, and restored review navigation to the same Editor identity. Switch to Browser and back without losing work. Show no inactive Activity, Preview, Renders, or history controls. | Planned |
 | Editor review retains the separate Changes view's functions (amended CHAT-49). | Use a candidate with added, changed, removed, moved, and moved-and-edited items. Verify grouped filtering, complete values, counts, Before/Proposed and Before/Saved labels, Next/Previous, and inline field/order decorations. Test no matches, collapsed parents, removed-item fallback, retained applied review, and no-change results. Follow Chat and batch review links, close the list, and close the edition; check opener focus and unchanged candidate/source. | Planned |

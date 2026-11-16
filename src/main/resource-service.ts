@@ -23,17 +23,21 @@ export async function prepareResourceContent(
   const resources: ResourcePayload[] = [];
   const attachments: ResourceBlob[] = [];
   for (const reference of references) {
-    const base = { referenceId: reference.id, displayName: reference.title || reference.uri.split("/").at(-1)! };
+    const isLink = reference.kind === "webPage" || reference.kind === "figma";
+    const modelUrl = isLink ? sanitizeResourceUrl(reference.uri) : undefined;
+    const parsedModelUrl = modelUrl ? new URL(modelUrl) : undefined;
+    const base = { referenceId: reference.id, displayName: reference.title ||
+      (parsedModelUrl ? parsedModelUrl.pathname.split("/").filter(Boolean).at(-1) || parsedModelUrl.hostname
+        : reference.uri.split("/").at(-1)!) };
     if (reference.kind === "webPage" || reference.kind === "figma") {
-      const url = new URL(reference.uri);
-      if (!["http:", "https:"].includes(url.protocol)) throw new Error("Resource URLs must use HTTP or HTTPS.");
+      const url = modelUrl!;
       if (reference.preview?.status === "ready") {
-        resources.push({ ...base, availability: "text", url: reference.uri,
+        resources.push({ ...base, availability: "text", url,
           text: JSON.stringify({ scope: "Public link metadata only, not full page content",
-            url: reference.uri, kind: reference.preview.kind,
+            url, kind: reference.preview.kind,
             title: reference.title ?? reference.preview.title ?? "",
             description: reference.notes ?? reference.preview.description ?? "" }) });
-      } else resources.push({ ...base, availability: "url-only", url: reference.uri });
+      } else resources.push({ ...base, availability: "url-only", url });
       continue;
     }
     if (!isProjectReferencePath(reference.uri)) throw new Error("The resource path is not safe.");
@@ -82,6 +86,34 @@ export async function prepareResourceContent(
     }
   }
   return { resources, attachments };
+}
+
+export function sanitizeResourceUrl(value: string): string {
+  const url = new URL(value);
+  if (!["http:", "https:"].includes(url.protocol)) throw new Error("Resource URLs must use HTTP or HTTPS.");
+  const segments = url.pathname.split("/");
+  const safeSegments: string[] = [];
+  let removeNext = false;
+  for (const segment of segments) {
+    let decoded: string;
+    try { decoded = decodeURIComponent(segment); } catch { decoded = segment; }
+    const sensitiveName = /(?:^|[^a-z0-9])(?:access[-_]?token|refresh[-_]?token|token|secret|api[-_]?key|client[-_]?key|signature|sig|auth|session|credential|password)(?:$|[^a-z0-9])/iu.test(decoded);
+    if (sensitiveName) {
+      removeNext = true;
+      continue;
+    }
+    if (removeNext) {
+      removeNext = false;
+      continue;
+    }
+    if (/^(?:[a-f0-9]{32,}|[A-Za-z0-9_-]{40,}|[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]*)$/iu.test(decoded)) {
+      continue;
+    }
+    safeSegments.push(segment);
+  }
+  url.search = "";
+  url.hash = "";
+  return `${url.origin}${safeSegments.join("/") || "/"}`;
 }
 
 interface PendingBatch {
@@ -176,7 +208,7 @@ export class ResourceService {
         await this.store.assertCurrentVersion(expectedVersion);
         const reference = context.project.references.find((item) => item.id === referenceId);
         if (!reference) throw new Error("The reference no longer exists.");
-        const url = reference.preview?.sourceUrl ?? (["webPage", "figma"].includes(reference.kind) ? reference.uri : undefined);
+        const url = ["webPage", "figma"].includes(reference.kind) ? reference.uri : reference.preview?.sourceUrl;
         if (!url) throw new Error("This reference has no source link to refresh.");
         const updated = structuredClone(reference);
         applyLinkPreview(updated, await this.linkMetadata!.resolve(url, path.dirname(context.filePath),

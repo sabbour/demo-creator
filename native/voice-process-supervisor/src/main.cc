@@ -73,8 +73,9 @@ bool IsExpectedControlPipeName(const std::wstring& pipeName) {
 }
 
 bool IsExpectedFoundryInvocation(int argc, wchar_t** argv, std::wstring* executable) {
-  if (argc != 5 || !IsAbsoluteDrivePath(argv[1]) ||
-      !IsAbsoluteDrivePath(argv[2]) || !IsAbsoluteDrivePath(argv[3])) {
+  if (argc != 6 || !IsAbsoluteDrivePath(argv[1]) ||
+      !IsAbsoluteDrivePath(argv[2]) || !IsAbsoluteDrivePath(argv[3]) ||
+      !IsAbsoluteDrivePath(argv[4])) {
     return false;
   }
   const std::filesystem::path executablePath(argv[1]);
@@ -84,7 +85,7 @@ bool IsExpectedFoundryInvocation(int argc, wchar_t** argv, std::wstring* executa
       Lower(workerPath.filename().wstring()) != L"voice-foundry-worker.mjs") {
     return false;
   }
-  if (!IsExpectedControlPipeName(argv[4])) return false;
+  if (!IsExpectedControlPipeName(argv[5])) return false;
   std::error_code error;
   const auto workingDirectory = std::filesystem::current_path(error);
   if (error || Lower(workerPath.parent_path().lexically_normal().wstring()) !=
@@ -403,7 +404,7 @@ DWORD WaitForJobProcesses(HANDLE job, DWORD timeoutMs) {
 
 DWORD RunFoundry(int argc, wchar_t** argv, const std::wstring& executable) {
   UniqueHandle controlPipe(CreateFileW(
-      argv[4], GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+      argv[5], GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
   if (!controlPipe.get()) return GetLastError();
 
   DWORD serverProcessId = 0;
@@ -513,7 +514,7 @@ DWORD RunFoundry(int argc, wchar_t** argv, const std::wstring& executable) {
   startup.StartupInfo.hStdError = childErrorWrite.get();
   startup.lpAttributeList = attributes;
   std::wstring commandLine = QuoteArgument(executable);
-  for (int index = 2; index < 4; ++index) {
+  for (int index = 2; index < 5; ++index) {
     commandLine.push_back(L' ');
     commandLine += QuoteArgument(argv[index]);
   }

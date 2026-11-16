@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { pathToFileURL } from "node:url";
@@ -20,6 +22,7 @@ import {
   classifyError,
   foundryDictationModel,
   isWorkerEntryPoint,
+  watchModelFiles,
   type FoundryWorkerEvent
 } from "../src/main/voice-foundry-worker.mjs";
 
@@ -80,6 +83,36 @@ function fakeRuntime(options: { cached: boolean; cachedVariant?: boolean; pauseL
   return { worker, runtime, calls, audio, appends, events, session, releaseLoad, model };
 }
 
+test("the model runtime uses the default model file watcher", () => {
+  assert.doesNotThrow(() => new FoundryModelRuntime(async () => ({}) as never));
+});
+
+test("the model file watcher ignores access-time updates and reports real changes", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "voice-watch-"));
+  const modelPath = path.join(root, "model");
+  mkdirSync(modelPath);
+  const file = path.join(modelPath, "silero_vad.onnx");
+  writeFileSync(file, "model");
+  writeFileSync(path.join(root, "sibling.json"), "{}");
+  const mtime = new Date(Date.now() - 60_000);
+  utimesSync(file, mtime, mtime);
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 300));
+  let changes = 0;
+  const watchers = watchModelFiles(modelPath, () => { changes += 1; });
+  try {
+    utimesSync(file, new Date(), mtime);
+    utimesSync(path.join(root, "sibling.json"), new Date(Date.now() + 60_000), new Date());
+    await settle();
+    assert.equal(changes, 0);
+    writeFileSync(file, "changed model");
+    await settle();
+    assert.ok(changes > 0);
+  } finally {
+    for (const watcher of watchers) watcher.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("worker entry check resolves a junction path to the real worker path", () => {
   const realPath = "Q:\\app\\dist\\main\\voice-foundry-worker.mjs";
   const junctionPath = "C:\\Users\\user\\.copilot\\dist\\main\\voice-foundry-worker.mjs";
@@ -106,6 +139,8 @@ test("a cache miss downloads with progress and drains buffered audio in order", 
   assert.deepEqual(session.settings, { sampleRate: 16_000, channels: 1, bitsPerSample: 16 });
   assert.deepEqual(events.filter((event) => event.type === "downloading").map((event) =>
     event.type === "downloading" ? event.progress : -1), [0, 5, 50, 100]);
+  const installed = events.findIndex((event) => event.type === "model-status" && event.modelInstalled);
+  assert.equal(events[installed + 1]?.type, "loading");
   assert.ok(events.some((event) => event.type === "ready"));
   assert.deepEqual(calls, ["download", "load", "start", "stop", "dispose-session"]);
   await runtime.dispose();
@@ -324,6 +359,7 @@ function fakeSupervisedWorker(options: {
   return {
     adapter,
     stdout: () => children.at(-1)?.stdout,
+    stdin: () => children.at(-1)?.stdin,
     updates,
     launched,
     launchAttempted,
@@ -463,6 +499,18 @@ test("a worker exit without stdout reports a distinct error", requiresWindows, a
   assert.equal(runtime.updates.at(-1)?.message, "The local speech process exited without output.");
 });
 
+test("a write EOF on worker input fails the job instead of throwing", requiresWindows, async () => {
+  const runtime = fakeSupervisedWorker();
+  const execution = runtime.start();
+  await runtime.launched;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const eof = Object.assign(new Error("write EOF"), { code: "EOF" });
+  assert.doesNotThrow(() => runtime.stdin()!.emit("error", eof));
+  assert.deepEqual(await execution.result, { kind: "error", code: "engine-failed", cleanupConfirmed: true });
+  assert.equal(runtime.terminationCount(), 1);
+  assert.deepEqual(runtime.updates.at(-1), { phase: "error", code: "engine-failed", message: "write EOF" });
+});
+
 test("the adapter passes download permission and reads model cache status", requiresWindows, async () => {
   const runtime = fakeSupervisedWorker();
   const query = runtime.adapter.modelInstalled();
@@ -488,6 +536,21 @@ test("the adapter passes download permission and reads model cache status", requ
   assert.equal(downloadRuntime.requests[0]?.allowDownload, true);
   downloadRuntime.complete(0, '{"type":"result","jobId":"job-1","generation":1,"text":""}\n');
   assert.deepEqual(await downloadExecution.result, { kind: "no-speech", cleanupConfirmed: true });
+});
+
+test("a rejected streaming start reports its error before any model progress", requiresWindows, async () => {
+  const runtime = fakeSupervisedWorker();
+  const first = runtime.start();
+  await runtime.launched;
+  try {
+    const updates: Array<Omit<VoiceDictationChangedEvent, "schemaVersion" | "jobId" | "generation">> = [];
+    const second = runtime.adapter.startStream((update) => updates.push(update), true, "second-job", 2);
+    assert.deepEqual(await second.result, { kind: "error", code: "busy", cleanupConfirmed: true });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(updates, [{ phase: "error", code: "busy" }]);
+  } finally {
+    assert.equal(await first.cancelAndWait(), true);
+  }
 });
 
 test("the adapter reuses one warm worker and isolates sequential recording identities", requiresWindows, async () => {

@@ -470,10 +470,12 @@ class ResourceTestNode {
   disabled = false;
   inert = false;
   checked = false;
+  focused = false;
   parentElement: ResourceTestNode | null = null;
   dataset: Record<string, string> = {};
   children: ResourceTestNode[] = [];
   attributes = new Map<string, string>();
+  listeners = new Map<string, (...args: unknown[]) => void>();
   action?: () => unknown;
 
   constructor(readonly tagName: string) {}
@@ -494,7 +496,12 @@ class ResourceTestNode {
     this.attributes.set(name, value);
   }
 
-  addEventListener(): void {}
+  addEventListener(name: string, callback: (...args: unknown[]) => void): void {
+    this.listeners.set(name, callback);
+  }
+
+  focus(): void { this.focused = true; }
+  setSelectionRange(): void {}
 
   click(): void {
     if (!this.disabled) this.action?.();
@@ -548,6 +555,7 @@ function makeResourceRendererContext(
     modelChoices: [],
     selectedModelId: "",
     resourceBusy: false,
+    resourceFocusGeneration: 0,
     resourceEnriching: false,
     resourceTargetState: "idle",
     resourcePolicy: null,
@@ -557,6 +565,8 @@ function makeResourceRendererContext(
     resourceIntakeDraft: "",
     resourceBatch: null,
     resourceDetails: null,
+    resourceRefreshingMetadata: false,
+    resourceEnrichmentFailed: false,
     projectConflict: false,
     content,
     isWorkspaceBusy: () => context.resourceBusy,
@@ -582,12 +592,23 @@ function makeResourceRendererContext(
       node.className = className;
       return node;
     },
+    fluentChatProgress: (label: string) => {
+      const node = new ResourceTestNode("span");
+      node.textContent = label;
+      return node;
+    },
     emptyState: (_icon: string, title: string, description: string) => {
       const node = new ResourceTestNode("section");
       node.textContent = `${title} ${description}`;
       return node;
     },
-    document: { createElement: (tag: string) => new ResourceTestNode(tag) },
+    document: {
+      createElement: (tag: string) => new ResourceTestNode(tag),
+      querySelector: (selector: string) => selector === "#resource-intake-input"
+        ? findResourceTestNode(content, node => node.id === "resource-intake-input") ?? null : null,
+      querySelectorAll: (selector: string) => selector === ".reference-row"
+        ? resourceTestNodes(content).filter(node => node.className.split(/\s+/).includes("reference-row")) : []
+    },
     window: { demoCreator: {
       getProjectSettings: (filePath: unknown) => getProjectSettings(String(filePath)),
       acquireResources,
@@ -756,6 +777,37 @@ test("resource settings failure offers Retry and blocks imports until the retry 
   assert.ok(loadedAdd && !loadedAdd.disabled);
   await acquireResources({ text: "https://example.test" });
   assert.equal(imports.length, 1, "Resource intake starts after the settings retry succeeds.");
+});
+
+test("plain-text paste stays in the draft and file/image paste reaches the main selector", async () => {
+  const source = await readRendererSource();
+  const imports: unknown[][] = [];
+  let pending: Promise<unknown> | undefined;
+  const context = makeResourceRendererContext(async () => ({}), async (...args) => {
+    imports.push(args);
+    return {};
+  });
+  context.resourcePolicy = { autoEnrichResources: false, suspendAutomaticEnrichment: false };
+  context.resourcePolicyPath = context.activeProjectFilePath;
+  context.acquireResources = async (...args: unknown[]) => { imports.push(args); };
+  context.run = (work: () => Promise<unknown>) => { pending = work(); };
+  context.document = { createElement: (tag: string) => new ResourceTestNode(tag) };
+  loadFunction(source, "renderReferences", context as unknown as RendererContext)();
+
+  const target = findResourceTestNode(context.content, node => node.id === "resource-transfer-target");
+  const paste = target?.listeners.get("paste");
+  assert.ok(paste);
+  let prevented = false;
+  paste({ clipboardData: { files: [], types: ["text/plain"], items: [] },
+    preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.deepEqual(imports, []);
+
+  paste({ clipboardData: { files: [{}], types: ["Files"], items: [{ kind: "file" }] },
+    preventDefault: () => { prevented = true; } });
+  await pending;
+  assert.equal(prevented, true);
+  assert.deepEqual(imports, [[undefined, "paste"]]);
 });
 
 test("Cancel enrichment stays reachable while Resources controls are inert", async () => {

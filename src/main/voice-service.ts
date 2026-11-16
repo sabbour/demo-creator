@@ -34,6 +34,7 @@ interface VoiceJob {
   jobId: string;
   generation: number;
   target: VoiceTarget | null;
+  downloadOnly: boolean;
   chunks: Uint8Array[];
   nextSequence: number;
   acceptedPcmBytes: number;
@@ -116,7 +117,8 @@ export class LocalVoiceService {
     const targetGeneration = hasTarget
       ? this.currentTargetGeneration(owner, request.projectId!, request.editionIds!)
       : "";
-    if (!this.adapter?.ready || (hasTarget && targetGeneration === null)) {
+    if (!this.adapter?.ready || (request.downloadOnly && !this.adapter.startStream) ||
+        (hasTarget && targetGeneration === null)) {
       return { schemaVersion: 1, kind: "error", code: "not-ready" };
     }
 
@@ -136,6 +138,7 @@ export class LocalVoiceService {
         editionIds: [...request.editionIds!],
         generation: targetGeneration!
       } : null,
+      downloadOnly: request.downloadOnly === true,
       chunks: [],
       nextSequence: 0,
       acceptedPcmBytes: 0,
@@ -150,6 +153,7 @@ export class LocalVoiceService {
       try {
         const execution = this.adapter.startStream((update) => {
           if (this.active !== job || job.invalidated || !this.targetIsCurrent(job)) return;
+          if (job.downloadOnly && update.phase === "transcript") return;
           this.onUpdate(owner, { schemaVersion: 1, jobId, generation, ...update });
         }, request.allowDownload, jobId, generation);
         job.execution = execution;
@@ -159,7 +163,7 @@ export class LocalVoiceService {
         return { schemaVersion: 1, kind: "error", code: "engine-failed" };
       }
     }
-    if (job.streaming) {
+    if (job.streaming && !job.downloadOnly) {
       job.recordingTimer = this.setTimer(() => {
         delete job.recordingTimer;
         if (this.active !== job || job.invalidated) return;
@@ -200,6 +204,10 @@ export class LocalVoiceService {
     if (!this.targetIsCurrent(job)) {
       await this.invalidateAndStop(job, "stale-job");
       return appendError(request.jobId, request.generation, "stale-job");
+    }
+    if (job.downloadOnly) {
+      const stopped = await this.invalidateAndStop(job, "invalid-audio");
+      return appendError(request.jobId, request.generation, stopped.kind === "error" ? stopped.code : "invalid-audio");
     }
     if (job.appendPending) {
       await this.invalidateAndStop(job, "backpressure");
@@ -274,6 +282,9 @@ export class LocalVoiceService {
     if (!this.targetIsCurrent(job)) {
       return this.invalidateAndStop(job, "stale-job");
     }
+    if (job.downloadOnly && (request.chunkCount !== 0 || request.totalPcmBytes !== 0)) {
+      return this.invalidateAndStop(job, "invalid-audio");
+    }
     if (job.finishCounts) {
       if (job.finishCounts.chunkCount === request.chunkCount &&
           job.finishCounts.totalPcmBytes === request.totalPcmBytes &&
@@ -341,10 +352,21 @@ export class LocalVoiceService {
     };
   }
 
-  async cancelOwner(owner: string): Promise<boolean> {
+  async cancelOwner(owner: string, options: { preserveDownload?: boolean } = {}): Promise<boolean> {
     const job = this.active;
-    if (job?.owner === owner) {
+    if (job?.owner === owner && !(options.preserveDownload && job.downloadOnly)) {
       const result = await this.invalidateAndStop(job, "cancelled");
+      if (job.downloadOnly) {
+        try {
+          this.onUpdate(owner, {
+            schemaVersion: 1,
+            jobId: job.jobId,
+            generation: job.generation,
+            phase: "cancelled",
+            ...(result.kind === "cancelled" ? {} : { code: "cleanup-failed" as const })
+          });
+        } catch {}
+      }
       return result.kind === "cancelled";
     }
     return true;
@@ -371,7 +393,9 @@ export class LocalVoiceService {
           await job.streaming.finish();
           const outcome = await job.streaming.result;
           if (job.invalidated || this.active !== job) return;
-          this.resolveTerminal(job, this.toTerminal(job, outcome), outcome.cleanupConfirmed);
+          const result = job.downloadOnly && outcome.kind === "transcript"
+            ? terminalNoSpeech(job) : this.toTerminal(job, outcome);
+          this.resolveTerminal(job, result, outcome.cleanupConfirmed);
           return;
         }
         this.resolveTerminal(job, terminalNoSpeech(job));

@@ -320,7 +320,8 @@ documents. It does not introduce a parallel `Resource` model.
   without a separate button or required category for each type. Validate file
   content, not only its extension or reported MIME type. Keep the input
   keyboard accessible. List paste, drop, Browse, and URL entry beside the
-  input. Enter adds a new line; Ctrl+Enter or **Add** submits the input.
+  input. Plain-text paste edits the URL draft; it does not submit it. Enter
+  adds a new line; Ctrl+Enter or **Add** submits the input.
   Normal paste and drop behavior in Chat and other
   editors must not change. Do not register a global paste shortcut or monitor
   the clipboard outside an explicit Paste action.
@@ -337,7 +338,8 @@ documents. It does not introduce a parallel `Resource` model.
   formats are not supported unless a later proposal names and validates them.
 - **PIPE-RESOURCE-3 — Payload selection and results:** Prefer a native
   copied-file list or dropped files over image and text representations of
-  the same transfer. Otherwise prefer clipboard image data, then URL text.
+  the same transfer. Otherwise prefer clipboard image data, then URL text. Use
+  this order for file/image paste before considering text fallback data.
   Import one representation, not an image plus its HTML/URL fallback. For
   multiple files, handle each file once in transfer order and report successes
   and named failures. Keep successful imports if another file fails; do not
@@ -388,9 +390,13 @@ documents. It does not introduce a parallel `Resource` model.
   saved verification state is Ready; otherwise show a fallback video icon.
   Show a bounded safe thumbnail for a link when one is available. Apply a
   document allowlist; treat Word files as inert data, never launch Office or
-  execute document content. Render Markdown/text previews as plain text, not
-  active HTML. Do not enable a document preview that has not been implemented
-  safely. A stored document is not evidence that the model can interpret it.
+  execute document content. Name each reference row from its heading. Include
+  the reference title in repeated action names while keeping visible labels
+  short. Offer **Preview text** for retained `.md`,
+  `.markdown`, and `.txt` files through trusted preview IPC. Validate and decode
+  the retained bytes, then show them as inert plain text with a document icon.
+  Keep `.docx` metadata-only in the local preview. A stored document is not
+  evidence that the model can interpret it.
   Check supported encoding for Markdown/plain text. For `.docx`, retain the
   allowlist, regular-file/path checks, post-copy byte-integrity checks, and
   documented SDK/model constraints, but do not parse ZIP/XML, inspect container
@@ -450,7 +456,8 @@ documents. It does not introduce a parallel `Resource` model.
   metadata or create object URLs. A cached thumbnail is not a live filesystem
   watcher or an immutable outgoing-request preview; retain exact content
   validation at Send. Show loading, then the real image or **Preview
-  unavailable**, keeping its name and recovery/removal controls usable.
+  unavailable**, keeping its name and recovery/removal controls usable. Evict
+  failed thumbnail requests and provide a named **Retry preview** action.
   Preview failures never authorize omitting selected content. Local previews
   remain available without Copilot or model image support. Do not invoke
   enrichment, model calls, uploads, new document rendering, or video decoding
@@ -465,7 +472,13 @@ documents. It does not introduce a parallel `Resource` model.
   the project ID; copied projects can share an ID. Serialize intake against
   save, reload, and project switching. A late result must never attach to a
   different project. Preserve dirty/discard checks, pending chat/canvas
-  metadata saves, and the shared Save/Discard/Cancel close gate.
+  metadata saves, and the shared Save/Discard/Cancel close gate. Keep a live
+  status region outside inert intake controls. Name the intake and enrichment
+  phases **Adding references** and **Generating reference details**. After
+  intake, return focus to the replacement input and restore its selection, or
+  focus the new row after an explicit file import. On failure, keep the draft
+  and return focus to the input. Do not move focus after the author moves it
+  elsewhere.
 
 **Generated metadata and runtime supply:**
 
@@ -509,8 +522,8 @@ documents. It does not introduce a parallel `Resource` model.
   Generated fields join the normal dirty/save flow; enrichment must not
   silently save unrelated edits. Failure, cancellation, or invalid output
   keeps every imported resource and existing field. Show the failure and an
-  explicit **Retry** action; do not silently retry or split a batch into
-  undisclosed model calls. With OFF, Retry must explicitly disclose and
+  explicit **Retry reference details** action; do not silently retry or split
+  a batch into undisclosed model calls. With OFF, Retry must explicitly disclose and
   confirm that one enrichment request without enabling automatic sending.
   Show **Generate reference details** beside the import status after an
   import, outside the sending-policy disclosure.
@@ -1044,7 +1057,9 @@ documents. It does not introduce a parallel `Resource` model.
   contains a recognized sign-in-required page, do not store login-page
   metadata; mark the reference **Needs sign-in to read**. On failure, keep
   the reference and show the reason; do not retry silently or treat the URL
-  as page content. Any additional decoded-size limits remain open.
+  as page content. Provide **Refresh link metadata** on the reference row and
+  on failed or mismatched metadata previews. State that refresh performs an
+  anonymous metadata fetch. Any additional decoded-size limits remain open.
 - **PIPE-RESOURCE-14 — Image annotations:** Let the author add a rectangle,
   arrow, highlight, text label, redact, or blur mark to a retained image. Keep
   the original bytes unchanged. Store marks in a versioned sidecar bound to
@@ -1084,6 +1099,8 @@ documents. It does not introduce a parallel `Resource` model.
   selected-mark deletion, and accessible selection controls. Keep the other
   supported tools and Undo/Redo in compact secondary controls; keep **Redact**
   named and discoverable. Show **Blur is not secure redaction** when relevant.
+  Let the author hide and show the toolbar so every image area remains
+  reachable without closing the viewer.
   Keep numeric position/size fields, keyboard mark creation, and mark selection
   available through **Mark details**, not as the default layout. Preserve
   pointer-cancel behavior and keyboard movement/delete/Undo/Redo. All controls
@@ -1091,7 +1108,9 @@ documents. It does not introduce a parallel `Resource` model.
 
   Use **Discard** and **Save** for the local edit, not a second review dialog.
   For a draft with marks, prepare the flattened preview through the existing
-  stage operation after a completed edit gesture. Serialize staging; do not
+  stage operation after a completed edit gesture. Announce **Preparing image
+  preview** while staging and **Preview ready** when the current rendered image
+  loads. Serialize staging; do not
   stage every pointer movement. Show the exact returned raster in the same viewer; keep
   Save disabled until that raster loads successfully and matches the latest
   draft. Editing again invalidates its ready-to-save state. Staging alone

@@ -9,6 +9,13 @@ const root = path.resolve(__dirname, "..");
 async function launchScenario(scenario) {
   const run = path.join(root, "test", "artifacts", `renderer-${scenario}-${Date.now()}`);
   await fs.mkdir(run, { recursive: true });
+  if (scenario.startsWith("voice-download")) {
+    await require("esbuild").build({
+      entryPoints: ["voice-service.ts", "voice-ipc.ts"].map(name => path.join(root, "src", "main", name)),
+      bundle: true, platform: "node", format: "cjs", target: "node20.19",
+      outdir: path.join(run, "voice-fixture"), outExtension: { ".js": ".cjs" }
+    });
+  }
   const env = { ...process.env, RENDERER_SHELL_RUN: run, RENDERER_SHELL_SCENARIO: scenario };
   delete env.ELECTRON_RUN_AS_NODE;
   const child = spawn(require("electron"), [__filename], {
@@ -29,7 +36,9 @@ async function launchScenario(scenario) {
 
 async function launch() {
   const selected = process.argv.find(value => value.startsWith("--scenario="))?.split("=")[1];
-  for (const scenario of selected ? [selected] : process.argv.includes("--polish") ? ["empty", "long", "offline"] : ["launch", "draft", "shell", "references"]) {
+  for (const scenario of selected ? [selected] : process.argv.includes("--polish")
+    ? ["empty", "long", "offline"]
+    : ["launch", "draft", "shell", "references", "voice-download", "voice-download-project"]) {
     await launchScenario(scenario);
     if (process.exitCode) break;
   }
@@ -133,6 +142,23 @@ async function verify() {
     calls.push(channel);
     return handler(...args);
   });
+  const voiceDownloadStarts = [];
+  const voiceDownloadCancels = [];
+  const voiceDownloadFinishes = [];
+  const voiceDownloadWorkers = [];
+  let voiceDownloadGeneration = 0;
+  let voiceDownloadInstalled = false;
+  let voiceDownloadStartError = "";
+  let voiceDownloadAdapterError = "";
+  let voiceDownloadCleanupFails = false;
+  let voiceDownloadTargetCurrent = true;
+  let voiceDownloadService;
+  if (scenario.startsWith("voice-download")) {
+    handle("app-settings:get-voice-preferences", () => ({
+      deviceId: "", shortcut: { key: " ", ctrl: true, alt: false, shift: true, meta: false },
+      pushToTalk: false, selectedModel: "nemotron-3.5-asr-streaming-0.6b"
+    }));
+  }
   handle("window:get-state", () => ({ maximized: false }));
   handle("welcome-chat:load", () => ({
     state: { schemaVersion: 1, messages: [], draft: "", projectName: "", projectDescription: "" },
@@ -399,6 +425,80 @@ async function verify() {
       contextIsolation: true, nodeIntegration: false, sandbox: true
     }
   });
+  if (scenario.startsWith("voice-download")) {
+    const { LocalVoiceService } = require(path.join(run, "voice-fixture", "voice-service.cjs"));
+    const { registerLocalVoiceIpc } = require(path.join(run, "voice-fixture", "voice-ipc.cjs"));
+    const service = new LocalVoiceService({
+      adapter: {
+        ready: true,
+        startStream(onUpdate, allowDownload, jobId, generation) {
+          if (voiceDownloadAdapterError) {
+            const code = voiceDownloadAdapterError;
+            voiceDownloadAdapterError = "";
+            queueMicrotask(() => onUpdate({ phase: "error", code }));
+            return {
+              result: Promise.resolve({ kind: "error", code, cleanupConfirmed: true }),
+              append: async () => { throw new Error("The voice worker did not start."); },
+              finish: async () => {},
+              cancelAndWait: async () => true
+            };
+          }
+          let resolveResult;
+          const result = new Promise(resolve => { resolveResult = resolve; });
+          voiceDownloadGeneration = generation;
+          voiceDownloadWorkers.push({ onUpdate, allowDownload, jobId, generation });
+          return {
+            result,
+            append: async () => { throw new Error("A model download must not send audio."); },
+            finish: async () => {
+              voiceDownloadInstalled = true;
+              resolveResult({ kind: "no-speech", cleanupConfirmed: true });
+            },
+            cancelAndWait: async () => {
+              if (voiceDownloadCleanupFails) {
+                voiceDownloadCleanupFails = false;
+                return false;
+              }
+              resolveResult({ kind: "cancelled", cleanupConfirmed: true });
+              return true;
+            }
+          };
+        }
+      },
+      createJobId: () => "11111111-1111-4111-8111-111111111111",
+      isTargetCurrent: () => voiceDownloadTargetCurrent,
+      canStart: () => {
+        if (!voiceDownloadStartError) return true;
+        voiceDownloadStartError = "";
+        return false;
+      },
+      onUpdate: (_owner, event) => window.webContents.send("voice:changed", event)
+    });
+    voiceDownloadService = service;
+    registerLocalVoiceIpc({
+      ipcMain: {
+        handle: (channel, handler) => ipcMain.handle(channel, (event, ...args) => {
+          calls.push(channel);
+          if (channel === "voice:start") voiceDownloadStarts.push(args[0]);
+          if (channel === "voice:cancel") voiceDownloadCancels.push(args[0]);
+          if (channel === "voice:finish-input") voiceDownloadFinishes.push(args[0]);
+          return handler(event, ...args);
+        })
+      },
+      requireTrustedWindow: event => {
+        assert.equal(event.sender, window.webContents);
+        return window;
+      },
+      ownerForWindow: () => "voice-fixture",
+      service,
+      getSetupStatus: async () => ({
+        schemaVersion: 1, available: true, modelInstalled: voiceDownloadInstalled,
+        runtime: "Foundry Local", model: "Nemotron", description: "Local dictation",
+        destination: run, licenseNotes: []
+      }),
+      openMicrophonePreferences: async () => {}
+    });
+  }
   window.webContents.on("console-message", (event) => {
     if (event.level === "error") errors.push(event.message);
   });
@@ -676,6 +776,211 @@ async function verify() {
   try {
     await window.loadFile(path.join(dist, "renderer", "index.html"));
     await wait('document.querySelector("#show-projects.fui-Button")');
+    if (scenario.startsWith("voice-download")) {
+      await evaluate(`
+        window.voiceCaptureRequests = 0;
+        Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: {
+          async enumerateDevices() { return []; },
+          async getUserMedia() {
+            window.voiceCaptureRequests++;
+            throw new DOMException("Microphone access is not part of this test.", "NotAllowedError");
+          }
+        } });
+      `);
+      const trustedClick = async (selector) => {
+        const point = await evaluate(`
+          const element = document.querySelector(${JSON.stringify(selector)});
+          if (!element) throw new Error("Missing control: " + ${JSON.stringify(selector)});
+          element.scrollIntoView({ block: "nearest", inline: "nearest" });
+          const rect = element.getBoundingClientRect();
+          if (!rect.width || !rect.height) throw new Error("Hidden control: " + ${JSON.stringify(selector)});
+          element.focus();
+          return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
+        `);
+        window.webContents.sendInputEvent({ type: "mouseMove", ...point });
+        window.webContents.sendInputEvent({ type: "mouseDown", button: "left", clickCount: 1, ...point });
+        window.webContents.sendInputEvent({ type: "mouseUp", button: "left", clickCount: 1, ...point });
+        await new Promise(resolve => setTimeout(resolve, 100));
+      };
+      const expectDownloadStarts = async (count, message) => {
+        for (let attempt = 0; attempt < 100 && voiceDownloadStarts.length < count; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        assert.equal(voiceDownloadStarts.length, count, message);
+      };
+      const update = (phase, extra = {}, generation = voiceDownloadGeneration) => {
+        const worker = voiceDownloadWorkers.find(item => item.generation === generation);
+        assert.ok(worker, `Missing voice worker for generation ${generation}.`);
+        worker.onUpdate({ phase, ...extra });
+      };
+      if (scenario === "voice-download-project") {
+        await click("#open-project-button");
+        await wait('document.querySelector(".edition-document")');
+      }
+      await wait('document.querySelector("#chat-microphone") && !document.querySelector("#chat-microphone").disabled');
+      await evaluate(`
+        const input = document.querySelector("#chat-message");
+        input.value = "Keep my unsent draft";
+        input.setSelectionRange(input.value.length, input.value.length);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      `);
+      await trustedClick("#chat-microphone");
+      await wait('document.querySelector("#settings-title").textContent === "Voice input"');
+      await wait('document.querySelector(".voice-model-status").textContent.includes("Not installed")');
+      assert.equal(voiceDownloadStarts.length, 0);
+      await evaluate('document.querySelector(".voice-model-row button").click();');
+      assert.equal(voiceDownloadStarts.length, 0);
+      await evaluate(`
+        const button = document.querySelector(".voice-model-row button");
+        button.addEventListener("click", event => { window.voiceDownloadClickTrusted = event.isTrusted; }, { once: true });
+      `);
+      const button = await evaluate(`
+        const button = document.querySelector(".voice-model-row button");
+        return { id: button.id, disabled: button.disabled, text: button.textContent.trim() };
+      `);
+      await trustedClick(".voice-model-row button");
+      assert.equal(await evaluate("return window.voiceDownloadClickTrusted;"), true);
+      const captureRequests = await evaluate("return window.voiceCaptureRequests;");
+      await expectDownloadStarts(1,
+        `Download did not reach voice:start: ${JSON.stringify({ button, captureRequests })}`);
+      assert.equal(voiceDownloadStarts[0].allowDownload, true);
+      assert.equal(voiceDownloadStarts[0].downloadOnly, true);
+      assert.equal(voiceDownloadWorkers[0].allowDownload, true);
+      assert.equal(voiceDownloadStarts[0].projectId, undefined);
+      assert.equal(voiceDownloadStarts[0].editionIds, undefined);
+      if (scenario === "voice-download-project") {
+        voiceDownloadTargetCurrent = false;
+        assert.equal(await voiceDownloadService.cancelOwner("voice-fixture", { preserveDownload: true }), true);
+        assert.equal(voiceDownloadService.busy, true);
+      }
+      assert.equal(captureRequests, 0);
+      update("downloading", { progress: 35 });
+      await wait('document.querySelector(".voice-model-status").textContent === "Downloading 35%"');
+      assert.equal(await evaluate('return document.querySelector("#settings-local-voice-download").disabled;'), true);
+      assert.equal(await evaluate('return document.querySelector("#settings-local-voice-download-cancel").hidden;'), false);
+      await click("#close-settings");
+      await wait('document.querySelector("#chat-voice-status").textContent === "Downloading the speech model: 35%."');
+      assert.equal(await evaluate('return document.querySelector("#chat-voice-status").getClientRects().length > 0;'), true);
+      assert.equal(await evaluate('return document.querySelector("#chat-voice-inline-download");'), null);
+      await wait('document.querySelector("#chat-voice-announcement").textContent === "Downloading the speech model: 35%."');
+      assert.equal(await evaluate('return document.querySelector("#chat-voice-announcement").getAttribute("aria-live");'), "polite");
+      assert.equal(await evaluate('return document.querySelector("#chat-voice-cancel").getAttribute("aria-label");'), "Cancel download");
+      assert.equal(await evaluate('return document.querySelector("#chat-voice-cancel").closest(".chat-voice-status-row") === document.querySelector("#chat-voice-status").parentElement;'), true);
+      await evaluate('document.querySelector("#chat-voice-cancel").click();');
+      assert.equal(voiceDownloadCancels.length, 0);
+      await trustedClick("#chat-voice-cancel");
+      await wait('document.querySelector("#chat-voice-cancel").hidden');
+      assert.equal(voiceDownloadCancels.length, 1);
+      update("downloading", { progress: 90 }, 1);
+      assert.equal(await evaluate('return document.querySelector("#chat-message").value;'), "Keep my unsent draft");
+      assert.equal(await evaluate('return document.querySelector("#chat-voice-status").textContent;'), "Voice input was cancelled.");
+
+      await click("#settings-button");
+      await click("#settings-category-voice");
+      await wait('document.querySelector(".voice-model-status").textContent.includes("Not installed")');
+      await wait('!document.querySelector("#settings-local-voice-download").disabled');
+      await trustedClick("#settings-local-voice-download");
+      await expectDownloadStarts(2);
+      assert.equal(await voiceDownloadService.cancelOwner("voice-fixture"), true);
+      await wait('document.querySelector("#settings-local-voice-install-status").textContent.includes("Model download cancelled")');
+      assert.equal(voiceDownloadCancels.length, 2);
+      assert.equal(voiceDownloadService.busy, false);
+
+      await trustedClick("#settings-local-voice-download");
+      await expectDownloadStarts(3);
+      voiceDownloadCleanupFails = true;
+      assert.equal(await voiceDownloadService.cancelOwner("voice-fixture"), false);
+      await wait('document.querySelector("#settings-local-voice-install-status").textContent.includes("Close Settings and select Retry cleanup in Chat")');
+      assert.equal(voiceDownloadService.busy, true);
+      assert.equal(voiceDownloadCancels.length, 2);
+      assert.equal(await evaluate('return document.querySelector("#settings-local-voice-download").disabled;'), true);
+      await click("#close-settings");
+      await wait('document.querySelector("#chat-voice-cancel").getAttribute("aria-label") === "Retry cleanup"');
+      await trustedClick("#chat-voice-cancel");
+      await wait('!document.querySelector("#chat-microphone").disabled');
+      assert.equal(voiceDownloadCancels.length, 3);
+      await click("#settings-button");
+      await click("#settings-category-voice");
+
+      await trustedClick("#settings-local-voice-download");
+      await expectDownloadStarts(4);
+      update("error", { code: "network", message: "Connection failed." });
+      await wait('document.querySelector("#settings-local-voice-install-status").textContent.includes("Check your connection")');
+      assert.equal(await evaluate('return document.querySelector("#settings-local-voice-install-status").dataset.error;'), "true");
+      assert.equal(await evaluate('return document.querySelector("#settings-local-voice-download").disabled;'), false);
+      assert.equal(voiceDownloadCancels.length, 4);
+
+      voiceDownloadStartError = "busy";
+      await trustedClick("#settings-local-voice-download");
+      await wait('document.querySelector("#settings-local-voice-install-status").textContent.includes("Another voice operation is running")');
+      await expectDownloadStarts(5);
+      assert.equal(voiceDownloadCancels.length, 4);
+
+      voiceDownloadAdapterError = "busy";
+      await trustedClick("#settings-local-voice-download");
+      await expectDownloadStarts(6);
+      await wait('document.querySelector("#settings-local-voice-install-status").textContent.includes("Another voice operation is running")');
+      assert.equal(voiceDownloadCancels.length, 5);
+      assert.equal(await evaluate('return document.querySelector("#settings-local-voice-download").disabled;'), false);
+
+      await trustedClick("#settings-local-voice-download");
+      await expectDownloadStarts(7);
+      update("error", { code: "timeout", message: "The model download stopped making progress." });
+      await wait('document.querySelector("#settings-local-voice-install-status").textContent === "The model download stopped making progress. Try again."');
+      assert.equal(await evaluate('return document.querySelector("#chat-voice-status").textContent;'),
+        "The model download stopped making progress. Try again.");
+      assert.equal(voiceDownloadCancels.length, 6);
+
+      await wait('!document.querySelector("#settings-local-voice-download").disabled');
+      await trustedClick("#settings-local-voice-download");
+      await expectDownloadStarts(8);
+      update("error", { code: "engine-failed" });
+      await wait('document.querySelector("#settings-local-voice-install-status").textContent === "Local voice input failed. Try again."');
+      assert.equal(voiceDownloadCancels.length, 7);
+
+      await trustedClick("#settings-local-voice-download");
+      await expectDownloadStarts(9);
+      voiceDownloadCleanupFails = true;
+      await trustedClick("#settings-local-voice-download-cancel");
+      await wait('document.querySelector("#settings-local-voice-install-status").textContent.includes("Close Settings and select Retry cleanup in Chat")');
+      assert.equal(await evaluate('return document.querySelector("#settings-local-voice-download").disabled;'), true);
+      await click("#close-settings");
+      await wait('document.querySelector("#chat-voice-cancel").getAttribute("aria-label") === "Retry cleanup"');
+      await trustedClick("#chat-voice-cancel");
+      await wait('!document.querySelector("#chat-microphone").disabled');
+      assert.equal(voiceDownloadCancels.length, 9);
+      await click("#settings-button");
+      await click("#settings-category-voice");
+      await wait('document.querySelector(".voice-model-status").textContent.includes("Not installed")');
+      assert.equal(await evaluate('return document.querySelector("#settings-local-voice-install-status").hidden;'), true);
+
+      await trustedClick("#settings-local-voice-download");
+      await expectDownloadStarts(10);
+      update("downloading", { progress: 100 });
+      await wait('document.querySelector(".voice-model-status").textContent === "Downloading 100%"');
+      update("loading");
+      await wait('document.querySelector(".voice-model-status").textContent === "Loading…"');
+      await click("#close-settings");
+      await wait('document.querySelector("#chat-voice-status").textContent === "Loading the speech model."');
+      update("ready");
+      await wait('document.querySelector("#chat-voice-status").textContent === "Speech model downloaded. Select Dictate to start."');
+      assert.equal(await evaluate('return document.querySelector("#chat-voice-cancel").hidden;'), true);
+      assert.equal(voiceDownloadFinishes.length, 1);
+      assert.equal(voiceDownloadFinishes[0].chunkCount, 0);
+      assert.equal(voiceDownloadFinishes[0].totalPcmBytes, 0);
+      assert.equal(await evaluate('return window.voiceCaptureRequests;'), 0);
+      assert.equal(await evaluate('return document.querySelector("#chat-message").value;'), "Keep my unsent draft");
+      assert.equal(calls.filter(channel => channel === "chat:send-message").length, 0);
+      await click("#settings-button");
+      await click("#settings-category-voice");
+      await wait('document.querySelector(".voice-model-status").textContent === "Installed"');
+      assert.equal(await evaluate('return document.querySelector("#settings-local-voice-install-status").textContent;'),
+        "Speech model downloaded. Select Dictate to start.");
+      assert.deepEqual(errors, []);
+      console.log("PASS trusted Settings download, composer progress, cancellation, errors, and completion.");
+      app.exit(0);
+      return;
+    }
     if (scenario === "voice") {
       const jobId = "11111111-1111-4111-8111-111111111111";
       let generation = 0;
