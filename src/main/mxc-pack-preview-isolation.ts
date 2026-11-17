@@ -651,9 +651,12 @@ export class MxcPackPreviewIsolation implements PackPreviewIsolationPortV1 {
       throw new PackPreviewIsolationUnavailableError("unsupported-backend", "The MXC backend is not processcontainer.");
     }
     const containment = policy.request.containment;
-    if (containment?.type !== "processcontainer" || containment.config?.learningMode !== false ||
-        containment.config?.capabilities?.length !== 0) {
-      throw new PackPreviewIsolationUnavailableError("unsupported-mode", "The MXC request is not an explicit non-learning processcontainer request.");
+    const config = containment.config;
+    if (!config || Object.getPrototypeOf(config) !== Object.prototype ||
+        config.learningMode !== false || !Array.isArray(config.capabilities) ||
+        config.capabilities.length !== 0 ||
+        Reflect.ownKeys(config).some((key) => key !== "learningMode" && key !== "capabilities")) {
+      throw new PackPreviewIsolationUnavailableError("unsupported-mode", "The MXC request does not match the Pack process-container policy.");
     }
     if (policy.spawnOptions.telemetry?.enabled !== false) {
       throw new PackPreviewIsolationUnavailableError("telemetry-required", "The MXC runtime requires telemetry.");

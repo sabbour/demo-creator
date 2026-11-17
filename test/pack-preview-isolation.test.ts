@@ -12,8 +12,10 @@ import {
   type MxcReviewedBackendPortV1,
   type MxcSdkPackPreviewBackendOptionsV1,
 } from "../src/main/mxc-pack-preview-isolation.js";
+import { PackPreviewLauncherV1 } from "../src/main/pack-preview-launcher.js";
+import { PackPreviewSettingsStore } from "../src/main/pack-preview-settings-store.js";
 import type { PackPreviewBindingV1 } from "../src/shared/pack-runtime.js";
-import type { ContainerRequest, ProbeOutput } from "@microsoft/mxc-sdk/v1";
+import type { ContainerRequest, ProbeOutput, ProcessContainerConfig } from "@microsoft/mxc-sdk/v1";
 
 const binding: PackPreviewBindingV1 = {
   workspaceId: "workspace-main",
@@ -351,6 +353,139 @@ test("adapter rejects unsupported request policy and cleans the process tree", a
     }), errorWithCode(code));
     assert.equal(terminated, 1, `${code} must terminate the rejected process tree`);
   }
+});
+
+const unapprovedProcessContainerOptions: Array<{
+  name: string;
+  apply(config: ProcessContainerConfig): ProcessContainerConfig;
+}> = [
+  {
+    name: "permissive denial capture",
+    apply: (config) => ({ ...config, captureDenials: { mode: "allow" } }),
+  },
+  {
+    name: "host directory enumeration",
+    apply: (config) => ({ ...config, filesystem: { enumeratePaths: ["C:\\host-sentinel"] } }),
+  },
+  {
+    name: "inherited denial capture",
+    apply: (config) => Object.assign(Object.create({ captureDenials: { mode: "allow" } }), config),
+  },
+  {
+    name: "hidden denial capture",
+    apply: (config) => Object.defineProperty({ ...config }, "captureDenials", {
+      value: { mode: "allow" },
+    }),
+  },
+  {
+    name: "invalid capabilities",
+    apply: (config) => ({ ...config, capabilities: { length: 0 } }) as unknown as ProcessContainerConfig,
+  },
+];
+for (const override of unapprovedProcessContainerOptions) {
+  test(`isolated dispatcher rejects ${override.name}`, async () => {
+    const original = policy();
+    const containment = original.request.containment;
+    assert.equal(containment?.type, "processcontainer");
+    if (containment?.type !== "processcontainer") throw new Error("Missing process-container policy.");
+    assert.ok(containment.config);
+    const review = {
+      ...original,
+      request: {
+        ...original.request,
+        containment: {
+          ...containment,
+          config: override.apply(containment.config),
+        },
+      },
+    };
+    let launched: MxcOwnedHelperProcessPortV1 | undefined;
+    let terminated = 0;
+    let writes = 0;
+    let ordinaryLaunches = 0;
+    const backend: MxcReviewedBackendPortV1 = {
+      async launchHelper() {
+        launched = {
+          ...makeProcess(review),
+          pipe: {
+            read: async () => null,
+            write: async () => { writes += 1; },
+            close: async () => undefined,
+          },
+        };
+        return launched;
+      },
+      async inspectRequestedPolicy(process) { return process.policy; },
+      async terminateTreeAndWait(process) {
+        assert.equal(process, launched);
+        terminated += 1;
+        return true;
+      },
+    };
+    const launcher = new PackPreviewLauncherV1(
+      new PackPreviewSettingsStore("win32", "26.13.0", async () => ({
+        state: "supported",
+        reason: "Synthetic capability.",
+      })),
+      new MxcPackPreviewIsolation(backend),
+      { async launch() { ordinaryLaunches += 1; throw new Error("Unexpected ordinary launch."); } },
+    );
+
+    await assert.rejects(
+      launcher.launch({
+        binding,
+        generation: 1,
+        signal: new AbortController().signal,
+      }),
+      errorWithCode("unsupported-mode"),
+      override.name,
+    );
+    assert.equal(terminated, 1, "The rejected helper must be terminated.");
+    assert.equal(writes, 0, "The rejected helper must not receive preview data.");
+    assert.equal(ordinaryLaunches, 0, "The isolated route must not fall back to an ordinary process.");
+  });
+}
+
+test("rejected process with unconfirmed cleanup blocks replacement and fallback", async () => {
+  const original = policy();
+  const containment = original.request.containment;
+  assert.equal(containment?.type, "processcontainer");
+  if (containment?.type !== "processcontainer") throw new Error("Missing process-container policy.");
+  const review = {
+    ...original,
+    request: {
+      ...original.request,
+      containment: {
+        ...containment,
+        config: { ...containment.config, captureDenials: { mode: "allow" as const } },
+      },
+    },
+  };
+  let launches = 0;
+  let cleanupAttempts = 0;
+  let ordinaryLaunches = 0;
+  const isolation = new MxcPackPreviewIsolation({
+    async launchHelper() { launches += 1; return makeProcess(review); },
+    async inspectRequestedPolicy(process) { return process.policy; },
+    async terminateTreeAndWait() { cleanupAttempts += 1; return false; },
+  });
+  const launcher = new PackPreviewLauncherV1(
+    new PackPreviewSettingsStore("win32", "26.13.0", async () => ({
+      state: "supported",
+      reason: "Synthetic capability.",
+    })),
+    isolation,
+    { async launch() { ordinaryLaunches += 1; throw new Error("Unexpected ordinary launch."); } },
+  );
+  for (const generation of [1, 2]) {
+    await assert.rejects(
+      launcher.launch({ binding, generation, signal: new AbortController().signal }),
+      errorWithCode("cleanup-unconfirmed"),
+    );
+  }
+  assert.equal(launches, 1);
+  assert.equal(cleanupAttempts, 2);
+  assert.equal(ordinaryLaunches, 0);
 });
 
 test("adapter retries unconfirmed tree cleanup before it permits another launch", async () => {

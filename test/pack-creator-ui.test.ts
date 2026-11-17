@@ -31,10 +31,10 @@ import type {
 } from "../src/shared/pack-creator-api.js";
 import type { PackCreatorOptions, PackDemoTarget } from "../src/renderer/pack-creator.js";
 import {
-  createPackPreviewSettingsControl,
   packPreviewExecutionModeText,
   packPreviewStatusText,
 } from "../src/renderer/pack-preview.js";
+import { settingsRow, settingsSection } from "../src/renderer/settings-layout.js";
 import { packPreviewStateSchemaV1 } from "../src/shared/pack-runtime.js";
 import type { PackPreviewSettingsStatusV1 } from "../src/shared/pack-preview-settings.js";
 
@@ -1217,6 +1217,48 @@ test("Pack preview controls share the current-session mode and show the warning 
     else Object.defineProperty(globalThis, "document", { configurable: true, value: previousDocument });
   });
 
+  const source = await readFile(path.join(process.cwd(), "src", "renderer", "pack-preview.ts"), "utf8");
+  const javascript = ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const module = { exports: {} as Record<string, unknown> };
+  runInNewContext(javascript, {
+    exports: module.exports,
+    module,
+    document: activeDocument,
+    require: (specifier: string) => {
+      if (specifier === "./settings-layout.js") return { settingsRow, settingsSection };
+      if (specifier === "./fluent.js") {
+        return {
+          fluentButton(label: string) {
+            const button = activeDocument.createElement("button");
+            button.textContent = label;
+            return button;
+          },
+          fluentCheckbox(label: string, checked: boolean) {
+            const wrapper = activeDocument.createElement("label");
+            const input = activeDocument.createElement("input");
+            const text = activeDocument.createElement("span");
+            input.checked = checked;
+            text.textContent = label;
+            wrapper.append(input, text);
+            return wrapper;
+          },
+          fluentWarningCallout(text: string) {
+            const warning = activeDocument.createElement("div");
+            warning.setAttribute("role", "alert");
+            warning.textContent = text;
+            return warning;
+          },
+        };
+      }
+      throw new Error(`Unexpected preview import: ${specifier}`);
+    },
+  });
+  const { createPackPreviewSettingsControl } = module.exports as typeof import("../src/renderer/pack-preview.js");
+  const warning = (host: HTMLElement) =>
+    (host as unknown as MockElement).descendants().find((element) => element.getAttribute("role") === "alert");
+
   let settings: PackPreviewSettingsStatusV1 = {
     schemaVersion: 1,
     mode: "isolated",
@@ -1257,8 +1299,10 @@ test("Pack preview controls share the current-session mode and show the warning 
   assert.ok(settingsToggle);
   assert.equal(previewToggle.checked, false);
   assert.equal(settingsToggle.checked, false);
-  assert.equal(previewControl.host.querySelector(".pack-preview-warning"), null);
-  assert.equal(settingsControl.host.querySelector(".pack-preview-warning"), null);
+  assert.match(previewControl.host.textContent ?? "", /Run Pack previews without isolation/);
+  assert.match(settingsControl.host.textContent ?? "", /Run Pack previews without isolation/);
+  assert.equal(warning(previewControl.host), undefined);
+  assert.equal(warning(settingsControl.host), undefined);
 
   previewToggle.focus();
   previewToggle.checked = true;
@@ -1268,8 +1312,8 @@ test("Pack preview controls share the current-session mode and show the warning 
   assert.equal((previewControl.host.querySelector("input") as unknown as MockElement).checked, true);
   assert.equal((settingsControl.host.querySelector("input") as unknown as MockElement).checked, true);
   assert.equal(activeDocument.activeElement, previewControl.host.querySelector("input"));
-  assert.match(previewControl.host.querySelector(".pack-preview-warning")?.textContent ?? "", /ordinary Windows process/);
-  assert.match(settingsControl.host.querySelector(".pack-preview-warning")?.textContent ?? "", /ordinary Windows process/);
+  assert.match(warning(previewControl.host)?.textContent ?? "", /ordinary Windows process/);
+  assert.match(warning(settingsControl.host)?.textContent ?? "", /ordinary Windows process/);
 
   const updatedSettingsToggle = settingsControl.host.querySelector("input") as unknown as MockElement;
   updatedSettingsToggle.focus();
@@ -1280,8 +1324,8 @@ test("Pack preview controls share the current-session mode and show the warning 
   assert.equal((previewControl.host.querySelector("input") as unknown as MockElement).checked, false);
   assert.equal((settingsControl.host.querySelector("input") as unknown as MockElement).checked, false);
   assert.equal(activeDocument.activeElement, settingsControl.host.querySelector("input"));
-  assert.equal(previewControl.host.querySelector(".pack-preview-warning"), null);
-  assert.equal(settingsControl.host.querySelector(".pack-preview-warning"), null);
+  assert.equal(warning(previewControl.host), undefined);
+  assert.equal(warning(settingsControl.host), undefined);
 });
 
 test("build status reports backend result without claiming a preview", () => {

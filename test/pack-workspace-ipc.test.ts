@@ -11,6 +11,7 @@ import { PackCreatorWorkspaceService } from "../src/main/pack-creator-workspace.
 import { registerPackWorkspaceIpc } from "../src/main/pack-workspace-ipc.js";
 import { PackStore } from "../src/main/pack-store.js";
 import type { ReferenceBrowserController, ReferenceBrowserWindow } from "../src/main/reference-browser.js";
+import type { PackWorkspaceOwner } from "../src/shared/pack-workspace-ipc.js";
 import { makeBinding, makeBrief, makeIntake } from "./pack-creator-fixtures.js";
 
 test("trusted IPC creates a saved workspace and opens its saved reference", async (t) => {
@@ -200,15 +201,20 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
   });
   const call = (name: string, ...args: unknown[]) => handlers.get(`pack-workspace:${name}`)!(trusted, ...args);
   const snapshot = await call("create", makeIntake()) as { workspaceId: string };
-  const oldOwner = await call("owner");
+  const oldOwner = await call("owner") as PackWorkspaceOwner;
   const referenceId = await call("add-reference", "https://example.test/", oldOwner) as string;
-  assert.equal(await call("open-reference", referenceId, oldOwner), "https://example.test/");
+  const referenceOwner = await call("owner") as PackWorkspaceOwner;
+  assert.equal(referenceOwner.workspaceId, oldOwner.workspaceId);
+  assert.equal(referenceOwner.revision, oldOwner.revision + 1);
+  assert.ok(referenceOwner.ownerGeneration > oldOwner.ownerGeneration);
+  await assert.rejects(async () => call("open-reference", referenceId, oldOwner), /owner changed/i);
+  assert.equal(await call("open-reference", referenceId, referenceOwner), "https://example.test/");
   assert.throws(() => handlers.get("pack-workspace:references")!({} as IpcMainInvokeEvent), /Untrusted/);
   await call("close");
   assert.ok(await call("load", snapshot.workspaceId));
   assert.deepEqual(await call("references", await call("owner")), [{ referenceId, url: "https://example.test/" }]);
-  await assert.rejects(async () => call("open-reference", referenceId, oldOwner), /owner changed/i);
-  await assert.rejects(async () => call("add-reference", "https://example.test/stale", oldOwner), /owner changed/i);
+  await assert.rejects(async () => call("open-reference", referenceId, referenceOwner), /owner changed/i);
+  await assert.rejects(async () => call("add-reference", "https://example.test/stale", referenceOwner), /owner changed/i);
   assert.equal(await call("open-reference", referenceId, await call("owner")), "https://example.test/");
   workspaces.close(window);
   remove();

@@ -1171,8 +1171,8 @@ export class PackCreatorService {
     manifest.validation = manifest.validation.map((record) =>
       record.check === "rights" ? rightsReport : record);
     manifest.blockedReasons = manifest.validation.flatMap((record) => record.status === "passing" ? [] : [record.reason!]);
-    this.draftPackage = finishDraftPackage(manifest, files, this.sha256);
-    this.setSnapshot({ ...this.snapshot, revision: this.snapshot.revision + 1 });
+    const draftPackage = finishDraftPackage(manifest, files, this.sha256);
+    this.publishDraftAndSnapshot(draftPackage, this.snapshotAfterDraftRevision());
     return this.currentSnapshot();
   }
 
@@ -1380,8 +1380,8 @@ export class PackCreatorService {
       manifest.validation = validation;
       manifest.status = allPassing ? "executable-candidate" : "draft";
       manifest.blockedReasons = validation.flatMap((record) => record.status === "passing" ? [] : [record.reason!]);
-      this.draftPackage = finishDraftPackage(manifest, files, this.sha256);
-      this.setSnapshot({ ...this.snapshot, revision: this.snapshot.revision + 1 });
+      const draftPackage = finishDraftPackage(manifest, files, this.sha256);
+      this.publishDraftAndSnapshot(draftPackage, this.snapshotAfterDraftRevision());
       return this.currentSnapshot();
     } finally {
       if (this.activeValidation === active) this.activeValidation = undefined;
@@ -2128,8 +2128,21 @@ export class PackCreatorService {
     };
   }
 
+  private publishDraftAndSnapshot(
+    draftPackage: PackDraftPackageV1,
+    value: unknown,
+  ): void {
+    const snapshot = validatePackWorkspaceSnapshot(value, this.sha256);
+    this.draftPackage = draftPackage;
+    this.publishSnapshot(snapshot);
+  }
+
   private setSnapshot(value: unknown): void {
-    this.snapshot = validatePackWorkspaceSnapshot(value, this.sha256);
+    this.publishSnapshot(validatePackWorkspaceSnapshot(value, this.sha256));
+  }
+
+  private publishSnapshot(snapshot: PackWorkspaceSnapshotV1): void {
+    this.snapshot = snapshot;
     const active = this.activePreview;
     if (active && !this.isCurrentPreviewBinding(active.binding)) {
       this.activePreview = undefined;
@@ -2143,6 +2156,27 @@ export class PackCreatorService {
         console.error("Pack workspace snapshot listener failed:", error);
       }
     }
+  }
+
+  private snapshotAfterDraftRevision(): PackWorkspaceSnapshotV1 {
+    const preview = this.snapshot.preview;
+    let nextPreview = preview;
+    if (preview.status === "initializing" || preview.status === "ready") {
+      nextPreview = packPreviewStateSchemaV1.parse({
+        schemaVersion: 1,
+        status: "closed",
+        binding: null,
+        findings: [finding("stale-identity", "The Pack changed while the preview was open.", "info")],
+      });
+    } else if (preview.status !== "not-run" && preview.binding) {
+      nextPreview = packPreviewStateSchemaV1.parse({ ...preview, binding: null });
+    }
+    return {
+      ...this.snapshot,
+      revision: this.snapshot.revision + 1,
+      preview: nextPreview,
+      browser: null,
+    };
   }
 
   private packageEvidence(draftPackage: PackDraftPackageV1): Map<string, PreparedPackEvidenceV1> {
