@@ -250,6 +250,16 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   rejectPackChatChangeSet(
     request: import("./pack-chat.js").PackChatChangeSetRequestV1,
   ): Promise<import("./pack-chat.js").PackChatStateV1>;
+  startPackIntake(intakeId: string): Promise<import("./pack-intake.js").PackIntakeStateV1>;
+  getPackIntake(): Promise<import("./pack-intake.js").PackIntakeStateV1 | null>;
+  savePackIntakeDraft(intakeId: string, draft: string): Promise<import("./pack-intake.js").PackIntakeStateV1>;
+  preparePackIntake(request: import("./pack-intake.js").PackIntakePrepareRequestV1): Promise<import("./pack-intake.js").PackIntakeReviewV1>;
+  sendPackIntake(request: import("./pack-intake.js").PackIntakeSendRequestV1): Promise<import("./pack-intake.js").PackIntakeStateV1>;
+  stopPackIntake(request: import("./pack-intake.js").PackIntakeStopRequestV1): Promise<import("./pack-intake.js").PackIntakeStateV1>;
+  answerPackIntakeQuestion(request: import("./pack-intake.js").PackIntakeAnswerRequestV1): Promise<import("./pack-intake.js").PackIntakeStateV1>;
+  addPackIntakeReference(request: import("./pack-intake.js").PackIntakeReferenceRequestV1): Promise<import("./pack-intake.js").PackIntakeStateV1>;
+  cancelPackIntake(intakeId: string): Promise<void>;
+  createPackWorkspaceFromIntake(request: import("./pack-intake.js").PackIntakeCreateRequestV1): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
   onPackWorkspaceChanged(listener: (snapshot: import("./pack-creator.js").PackWorkspaceSnapshotV1) => void): () => void;
   packWorkspace: import("./pack-workspace-ipc.js").PackWorkspaceApi;
   referenceBrowser: ReferenceBrowserApi;

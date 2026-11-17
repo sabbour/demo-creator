@@ -23,6 +23,7 @@ import {
   packChatSendRequestSchemaV1,
   packChatStateSchemaV1,
   packChatStopRequestSchemaV1,
+  createPackChatState,
   samePackChatBinding,
   type PackChatChangeSetV1,
   type PackIconChatChangeSetV2,
@@ -69,6 +70,7 @@ import {
 } from "../shared/pack-validation.js";
 import {
   packCreatorInstructions,
+  packIntakeInstructions,
 } from "../shared/pack-creator-prompt.js";
 import {
   packBriefHash,
@@ -97,6 +99,22 @@ import type {
   PackIconCollectionWorkspaceSnapshotV2,
 } from "../shared/pack-icon-collection.js";
 import type { PackIconCollectionWorkspaceService } from "./pack-icon-collection-workspace.js";
+import {
+  createPackIntakeState,
+  isPackIntakeAnswerComponent,
+  packIntakeAnswerRequestSchemaV1,
+  packIntakeCreateRequestSchemaV1,
+  packIntakePrepareRequestSchemaV1,
+  packIntakeReferenceRequestSchemaV1,
+  packIntakeResponseSchemaV1,
+  packIntakeReviewSchemaV1,
+  packIntakeSendRequestSchemaV1,
+  packIntakeStateSchemaV1,
+  packIntakeStopRequestSchemaV1,
+  type PackIntakeReviewV1,
+  type PackIntakeStateV1,
+} from "../shared/pack-intake.js";
+import { validateA2UIBatch } from "./a2ui.js";
 
 interface OpenPackWorkspace {
   service: PackCreatorService;
@@ -129,6 +147,22 @@ interface PendingPackChatReview {
 interface ActivePackChatRequest extends PendingPackChatReview {
   controller: AbortController;
   completion: Promise<PackChatStateV1> | null;
+}
+
+interface PendingPackIntakeReview {
+  review: PackIntakeReviewV1;
+}
+
+interface ActivePackIntakeRequest extends PendingPackIntakeReview {
+  controller: AbortController;
+  completion: Promise<PackIntakeStateV1> | null;
+}
+
+interface PendingPackIntakeWorkspace {
+  intakeId: string;
+  revision: number;
+  snapshot: PackWorkspaceSnapshotV1;
+  messages: PackChatStateV1["messages"];
 }
 
 const sha256: PackSha256V1 = (bytes) =>
@@ -272,6 +306,7 @@ function briefFromIntake(value: unknown): {
 export interface PackCreatorWorkspaceOptions {
   store: PackStore;
   model: PackCreatorModel;
+  isCopilotReady(): boolean;
   createEvidenceStore(window: ReferenceBrowserWindow): PackCreatorEvidenceStore;
   browserOwners: PackCreatorBrowserOwnerRegistry;
   workspaceOwnerDirectory: string | ((workspaceId: string) => string);
@@ -300,8 +335,306 @@ export class PackCreatorWorkspaceService {
   private readonly pendingPackChatReviews = new WeakMap<ReferenceBrowserWindow, PendingPackChatReview>();
   private readonly activePackChatRequests = new WeakMap<ReferenceBrowserWindow, ActivePackChatRequest>();
   private readonly packChatMutations = new WeakMap<ReferenceBrowserWindow, Promise<void>>();
+  private readonly packIntakes = new WeakMap<ReferenceBrowserWindow, PackIntakeStateV1>();
+  private readonly pendingPackIntakeReviews = new WeakMap<ReferenceBrowserWindow, PendingPackIntakeReview>();
+  private readonly activePackIntakeRequests = new WeakMap<ReferenceBrowserWindow, ActivePackIntakeRequest>();
+  private readonly pendingPackIntakeWorkspaces = new WeakMap<ReferenceBrowserWindow, PendingPackIntakeWorkspace>();
 
   constructor(private readonly options: PackCreatorWorkspaceOptions) {}
+
+  startPackIntake(window: ReferenceBrowserWindow, intakeIdValue: unknown): PackIntakeStateV1 {
+    const intakeId = packIdSchema.parse(intakeIdValue);
+    if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
+    if (window.isDestroyed() || this.openWorkspaces.has(window) ||
+        this.activePackIntakeRequests.has(window)) {
+      throw new Error("Close the current Pack workspace before starting a new Pack.");
+    }
+    this.clearPackIntake(window);
+    const state = createPackIntakeState(intakeId);
+    this.packIntakes.set(window, state);
+    return structuredClone(state);
+  }
+
+  currentPackIntake(window: ReferenceBrowserWindow): PackIntakeStateV1 | null {
+    const state = this.packIntakes.get(window);
+    return state ? structuredClone(state) : null;
+  }
+
+  savePackIntakeDraft(
+    window: ReferenceBrowserWindow,
+    intakeIdValue: unknown,
+    draftValue: unknown,
+  ): PackIntakeStateV1 {
+    const intakeId = packIdSchema.parse(intakeIdValue);
+    const draft = z.string().max(16_384).parse(draftValue);
+    const state = this.requirePackIntake(window, intakeId);
+    const updated = packIntakeStateSchemaV1.parse({ ...state, draft });
+    this.packIntakes.set(window, updated);
+    return structuredClone(updated);
+  }
+
+  async preparePackIntake(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackIntakeReviewV1> {
+    const request = packIntakePrepareRequestSchemaV1.parse(requestValue);
+    const state = this.requirePackIntake(window, request.intakeId);
+    if (request.revision !== state.revision) throw new Error("The Pack intake changed. Review it again before sending.");
+    if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
+    if (!this.options.model.isModelAvailable(request.modelId) || !this.options.model.generatePackIntakeResponse) {
+      throw new Error("Select a current available model before sending Pack Chat.");
+    }
+    const updated = packIntakeStateSchemaV1.parse({ ...state, draft: request.message });
+    this.packIntakes.set(window, updated);
+    const contextSummary = [
+      `Product: ${state.scope.productName || "not confirmed"}`,
+      `Intended surfaces: ${state.scope.surfaces.length ? state.scope.surfaces.join("; ") : "not confirmed"}`,
+      `Reference URLs: ${state.scope.references.length}`,
+    ].join("\n");
+    const prompt = JSON.stringify({
+      conversation: state.messages.filter((message) => message.status === "complete").slice(-40)
+        .map(({ role, text }) => ({ role, text })),
+      currentScope: state.scope,
+      message: request.message,
+    });
+    const review = packIntakeReviewSchemaV1.parse({
+      schemaVersion: 1,
+      reviewId: `request-${randomUUID()}`,
+      intakeId: state.intakeId,
+      revision: state.revision,
+      message: request.message,
+      modelId: request.modelId,
+      contextSummary,
+      prompt,
+    });
+    this.pendingPackIntakeReviews.set(window, { review });
+    return review;
+  }
+
+  async sendPackIntake(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackIntakeStateV1> {
+    const request = packIntakeSendRequestSchemaV1.parse(requestValue);
+    const pending = this.pendingPackIntakeReviews.get(window);
+    const state = this.requirePackIntake(window, request.intakeId);
+    if (!pending || pending.review.reviewId !== request.reviewId ||
+        pending.review.revision !== state.revision || state.draft !== pending.review.message) {
+      throw new Error("Review the current Pack Chat message before sending.");
+    }
+    if (this.activePackIntakeRequests.has(window)) throw new Error("A Pack Chat request is already running.");
+    const active: ActivePackIntakeRequest = {
+      ...pending,
+      controller: new AbortController(),
+      completion: null,
+    };
+    this.pendingPackIntakeReviews.delete(window);
+    this.activePackIntakeRequests.set(window, active);
+    const userMessage = {
+      messageId: `message-${randomUUID()}`,
+      requestId: pending.review.reviewId,
+      role: "user" as const,
+      text: pending.review.message,
+      status: "sending" as const,
+      createdAt: new Date().toISOString(),
+    };
+    const sending = packIntakeStateSchemaV1.parse({
+      ...state,
+      messages: [...state.messages, userMessage].slice(-200),
+    });
+    this.packIntakes.set(window, sending);
+    active.completion = this.runPackIntakeRequest(window, active, userMessage.messageId);
+    return active.completion;
+  }
+
+  async stopPackIntake(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackIntakeStateV1> {
+    const request = packIntakeStopRequestSchemaV1.parse(requestValue);
+    const active = this.activePackIntakeRequests.get(window);
+    if (!active || active.review.intakeId !== request.intakeId ||
+        active.review.reviewId !== request.requestId) {
+      throw new Error("The Pack Chat request changed before it could stop.");
+    }
+    active.controller.abort();
+    return active.completion ? active.completion : this.requirePackIntake(window, request.intakeId);
+  }
+
+  answerPackIntakeQuestion(window: ReferenceBrowserWindow, requestValue: unknown): PackIntakeStateV1 {
+    const request = packIntakeAnswerRequestSchemaV1.parse(requestValue);
+    const state = this.requirePackIntake(window, request.intakeId);
+    if (state.revision !== request.revision || this.activePackIntakeRequests.has(window)) {
+      throw new Error("This Pack Chat question is no longer current.");
+    }
+    const message = state.messages.find((item) =>
+      item.requestId === request.requestId && item.a2uiSurface?.surfaceId === request.surfaceId);
+    if (!message?.a2uiSurface || message.a2uiSurface.intakeRevision !== state.revision) {
+      throw new Error("This Pack Chat question is no longer current.");
+    }
+    const components = new Map(message.a2uiSurface.components.map((component) => [component.id, component]));
+    const button = components.get(request.buttonId);
+    if (!button || !isPackIntakeAnswerComponent(button)) throw new Error("This Pack Chat answer is unavailable.");
+    const label = components.get(button.child);
+    if (!label || label.component !== "Text") throw new Error("This Pack Chat answer is unavailable.");
+    const updated = packIntakeStateSchemaV1.parse({ ...state, draft: label.text });
+    this.packIntakes.set(window, updated);
+    return structuredClone(updated);
+  }
+
+  addPackIntakeReference(window: ReferenceBrowserWindow, requestValue: unknown): PackIntakeStateV1 {
+    const request = packIntakeReferenceRequestSchemaV1.parse(requestValue);
+    const state = this.requirePackIntake(window, request.intakeId);
+    if (!isAllowedPublicReferenceUrl(request.url)) throw new Error("Enter an HTTP or HTTPS reference URL.");
+    const url = new URL(request.url).toString();
+    if (state.scope.references.includes(url)) return structuredClone(state);
+    const updated = packIntakeStateSchemaV1.parse({
+      ...state,
+      revision: state.revision + 1,
+      scope: { ...state.scope, references: [...state.scope.references, url].slice(-64) },
+    });
+    this.packIntakes.set(window, updated);
+    this.pendingPackIntakeReviews.delete(window);
+    return structuredClone(updated);
+  }
+
+  async cancelPackIntake(window: ReferenceBrowserWindow, intakeIdValue: unknown): Promise<void> {
+    const intakeId = packIdSchema.parse(intakeIdValue);
+    const state = this.packIntakes.get(window);
+    if (!state || state.intakeId !== intakeId) return;
+    const active = this.activePackIntakeRequests.get(window);
+    if (active) {
+      active.controller.abort();
+      if (active.completion) await active.completion;
+    }
+    this.clearPackIntake(window);
+  }
+
+  private requirePackIntake(window: ReferenceBrowserWindow, intakeId: string): PackIntakeStateV1 {
+    const state = this.packIntakes.get(window);
+    if (window.isDestroyed() || !state || state.intakeId !== intakeId) {
+      throw new Error("The Pack intake changed.");
+    }
+    return state;
+  }
+
+  private async runPackIntakeRequest(
+    window: ReferenceBrowserWindow,
+    active: ActivePackIntakeRequest,
+    messageId: string,
+  ): Promise<PackIntakeStateV1> {
+    const review = active.review;
+    try {
+      if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
+      if (!this.options.model.generatePackIntakeResponse ||
+          !this.options.model.isModelAvailable(review.modelId)) {
+        throw new Error("Select a current available model before sending Pack Chat.");
+      }
+      const raw = await this.options.model.generatePackIntakeResponse(
+        review.prompt,
+        review.modelId,
+        active.controller.signal,
+      );
+      if (active.controller.signal.aborted) throw new Error("Pack Chat request stopped.");
+      const response = packIntakeResponseSchemaV1.parse(raw);
+      let a2uiSurface: PackIntakeStateV1["messages"][number]["a2uiSurface"];
+      let a2uiUnavailable = false;
+      if (response.a2uiMessages.length) {
+        try {
+          const batch = response.a2uiMessages.map((message) => JSON.parse(message) as unknown);
+          const validated = validateA2UIBatch(batch, review.reviewId, String(review.revision));
+          if (validated.surface) {
+            a2uiSurface = {
+              requestId: review.reviewId,
+              intakeId: review.intakeId,
+              intakeRevision: review.revision,
+              sequence: validated.surface.sequence,
+              surfaceId: validated.surface.surfaceId,
+              root: "root",
+              components: validated.surface.components,
+            };
+          }
+        } catch {
+          a2uiUnavailable = true;
+        }
+      }
+      const current = this.requirePackIntake(window, review.intakeId);
+      if (current.revision !== review.revision ||
+          !current.messages.some((message) => message.messageId === messageId && message.status === "sending")) {
+        throw new Error("The Pack intake changed before the response arrived.");
+      }
+      const explicitReferences = this.extractPackIntakeReferences(review.message);
+      const references = Array.from(new Set([...current.scope.references, ...explicitReferences])).slice(-64);
+      const productName = response.scope.productName ?? current.scope.productName;
+      const surfaces = response.scope.surfaces ?? current.scope.surfaces;
+      const scopeChanged = productName !== current.scope.productName ||
+        JSON.stringify(surfaces) !== JSON.stringify(current.scope.surfaces) ||
+        JSON.stringify(references) !== JSON.stringify(current.scope.references);
+      if (a2uiSurface) {
+        a2uiSurface.intakeRevision = current.revision + (scopeChanged ? 1 : 0);
+      }
+      const assistantMessage: PackIntakeStateV1["messages"][number] = {
+        messageId: `message-${randomUUID()}`,
+        requestId: review.reviewId,
+        role: "assistant",
+        text: response.message,
+        status: "complete",
+        createdAt: new Date().toISOString(),
+        ...(a2uiSurface ? { a2uiSurface } : {}),
+        ...(a2uiUnavailable ? { a2uiUnavailable: true } : {}),
+      };
+      const updated = packIntakeStateSchemaV1.parse({
+        ...current,
+        revision: current.revision + (scopeChanged ? 1 : 0),
+        draft: "",
+        scope: { productName, surfaces, references },
+        messages: [
+          ...current.messages.map((message) => message.messageId === messageId
+            ? { ...message, status: "complete" as const }
+            : message),
+          assistantMessage,
+        ].slice(-200),
+      });
+      this.packIntakes.set(window, updated);
+      return structuredClone(updated);
+    } catch (error) {
+      const current = this.packIntakes.get(window);
+      if (!current || current.intakeId !== review.intakeId) {
+        throw error;
+      }
+      const stopped = active.controller.signal.aborted;
+      const message = stopped ? "Pack Chat request stopped."
+        : error instanceof Error ? error.message : "Pack Chat request failed.";
+      const updated = packIntakeStateSchemaV1.parse({
+        ...current,
+        draft: review.message,
+        messages: [
+          ...current.messages.map((entry) => entry.messageId === messageId
+            ? { ...entry, status: stopped ? "stopped" as const : "failed" as const }
+            : entry),
+          {
+            messageId: `message-${randomUUID()}`,
+            requestId: review.reviewId,
+            role: "assistant",
+            text: message,
+            status: stopped ? "stopped" : "failed",
+            createdAt: new Date().toISOString(),
+          },
+        ].slice(-200),
+      });
+      this.packIntakes.set(window, updated);
+      return structuredClone(updated);
+    } finally {
+      if (this.activePackIntakeRequests.get(window) === active) this.activePackIntakeRequests.delete(window);
+    }
+  }
+
+  private extractPackIntakeReferences(text: string): string[] {
+    return Array.from(text.matchAll(/https?:\/\/[^\s<>"']+/giu), ([match]) => {
+      const candidate = match.replace(/[),.;\]}]+$/u, "");
+      if (!isAllowedPublicReferenceUrl(candidate)) return "";
+      try { return new URL(candidate).toString(); }
+      catch { return ""; }
+    }).filter(Boolean);
+  }
+
+  private clearPackIntake(window: ReferenceBrowserWindow): void {
+    const active = this.activePackIntakeRequests.get(window);
+    if (active) active.controller.abort();
+    this.pendingPackIntakeReviews.delete(window);
+    this.packIntakes.delete(window);
+  }
 
   create(window: ReferenceBrowserWindow, briefValue: unknown): PackWorkspaceSnapshotV1 {
     return this.createWorkspace(window, briefValue, true);
@@ -338,6 +671,78 @@ export class PackCreatorWorkspaceService {
       evidenceStore.clear();
       throw error;
     }
+  }
+
+  async createPackWorkspaceFromIntake(
+    window: ReferenceBrowserWindow,
+    requestValue: unknown,
+  ): Promise<PackWorkspaceSnapshotV1> {
+    const request = packIntakeCreateRequestSchemaV1.parse(requestValue);
+    const state = this.requirePackIntake(window, request.intakeId);
+    const pending = this.pendingPackIntakeWorkspaces.get(window);
+    if (pending) {
+      if (pending.intakeId !== request.intakeId || pending.revision !== request.revision ||
+          state.revision !== request.revision) {
+        throw new Error("The Pack scope changed. Review it again before creating the Pack.");
+      }
+      return this.finishPackIntakeWorkspaceMigration(window, state, pending);
+    }
+    if (state.revision !== request.revision || this.activePackIntakeRequests.has(window) ||
+        this.openWorkspaces.has(window)) {
+      throw new Error("The Pack scope changed. Review it again before creating the Pack.");
+    }
+    if (!state.scope.productName.trim() || !state.scope.surfaces.length) {
+      throw new Error("Confirm a product name and at least one intended surface in Pack Chat before creating the Pack.");
+    }
+    const intake = packWorkspaceIntakeSchemaV1.parse({
+      schemaVersion: 1,
+      productName: state.scope.productName,
+      surfaces: state.scope.surfaces,
+      references: state.scope.references,
+    });
+    const snapshot = await this.createSaved(window, intake);
+    const messages = state.messages
+      .filter((message) => message.status !== "sending")
+      .map(({ messageId, requestId, role, text, status, createdAt }) => ({
+        messageId,
+        requestId,
+        role,
+        text,
+        status,
+        createdAt,
+      }));
+    const migration: PendingPackIntakeWorkspace = {
+      intakeId: request.intakeId,
+      revision: request.revision,
+      snapshot,
+      messages,
+    };
+    this.pendingPackIntakeWorkspaces.set(window, migration);
+    return this.finishPackIntakeWorkspaceMigration(window, state, migration);
+  }
+
+  private async finishPackIntakeWorkspaceMigration(
+    window: ReferenceBrowserWindow,
+    state: PackIntakeStateV1,
+    pending: PendingPackIntakeWorkspace,
+  ): Promise<PackWorkspaceSnapshotV1> {
+    const currentChat = await this.options.store.loadChat(pending.snapshot.workspaceId);
+    const existingIds = new Set(currentChat.messages.map((message) => message.messageId));
+    const additions = pending.messages.filter((message) => !existingIds.has(message.messageId));
+    if (additions.length) {
+      await this.options.store.saveChat({
+        ...currentChat,
+        revision: currentChat.revision + 1,
+        messages: [...currentChat.messages, ...additions].slice(-200),
+      }, currentChat.revision);
+    }
+    if (this.pendingPackIntakeWorkspaces.get(window) !== pending ||
+        this.requirePackIntake(window, pending.intakeId).revision !== pending.revision) {
+      throw new Error("The Pack intake changed before Chat history was saved.");
+    }
+    this.pendingPackIntakeWorkspaces.delete(window);
+    this.clearPackIntake(window);
+    return pending.snapshot;
   }
 
   async createSaved(window: ReferenceBrowserWindow, intakeValue: unknown): Promise<PackWorkspaceSnapshotV1> {

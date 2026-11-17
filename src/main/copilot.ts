@@ -47,7 +47,8 @@ import {
   packChatResponseSchemaV1,
   packIconChatResponseSchemaV2,
 } from "../shared/pack-chat.js";
-import { packCreatorInstructions } from "../shared/pack-creator-prompt.js";
+import { packIntakeResponseSchemaV1 } from "../shared/pack-intake.js";
+import { packCreatorInstructions, packIntakeInstructions } from "../shared/pack-creator-prompt.js";
 import { copilotErrorMessage, copilotRequestFailedMessage, unsupportedModelMessage } from "../shared/copilot-errors.js";
 import { CopilotDiagnostics, DiagnosticLoggingError, diagnosticLoggingNotices } from "./copilot-diagnostics.js";
 import { StructuredMessageStream } from "./structured-message-stream.js";
@@ -1437,6 +1438,10 @@ export class CopilotService {
       this.client !== undefined && this.readyModels.has(modelId);
   }
 
+  isReady(): boolean {
+    return !this.readinessPromise && this.readinessSnapshot.ready && this.client !== undefined;
+  }
+
   assertReviewedPageTransportAvailable(): void {
     if (!this.client) throw new Error("The Copilot transport is unavailable.");
     if (this.requestInFlight) throw new Error("Wait for the current Copilot request to finish.");
@@ -1580,6 +1585,7 @@ export class CopilotService {
     if (typeof prompt !== "string" || !prompt.trim()) {
       throw new Error("Review a Pack Chat message before sending.");
     }
+
     this.assertImageAttachments(modelId, attachments);
     return this.generateWithSchema(
       prompt,
@@ -1589,6 +1595,30 @@ export class CopilotService {
       (value) => packChatResponseSchemaV1.parse(value),
       undefined,
       attachments,
+      undefined,
+      undefined,
+      undefined,
+      false,
+      signal
+    );
+  }
+
+  async generatePackIntakeResponse(
+    prompt: string,
+    modelId: string,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    if (typeof prompt !== "string" || !prompt.trim()) {
+      throw new Error("Review a Pack Chat message before sending.");
+    }
+    return this.generateWithSchema(
+      prompt,
+      modelId,
+      packIntakeInstructions,
+      packIntakeResponseSchemaV1,
+      (value) => packIntakeResponseSchemaV1.parse(value),
+      undefined,
+      [],
       undefined,
       undefined,
       undefined,

@@ -12,6 +12,8 @@ import {
 } from "../src/shared/pack-icon-collection.js";
 import { packIconCollectionIpcChannels } from "../src/shared/pack-icon-collection-ipc.js";
 import { packCreatorIpcChannels } from "../src/shared/pack-creator-ipc.js";
+import { a2uiCatalogId } from "../src/shared/a2ui.js";
+import type { PackIntakeResponseV1 } from "../src/shared/pack-intake.js";
 import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js";
 import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { packBriefHash } from "../src/main/pack-creator-tools.js";
@@ -48,6 +50,7 @@ function createHarness(
   generatePackChatResponse?: NonNullable<PackCreatorModel["generatePackChatResponse"]>,
   generateIconPackChatResponse?: NonNullable<PackCreatorModel["generateIconPackChatResponse"]>,
   getIconCollections?: () => PackIconCollectionWorkspaceService | null,
+  generatePackIntakeResponse?: NonNullable<PackCreatorModel["generatePackIntakeResponse"]>,
 ) {
   const sent: PackWorkspaceSnapshotV1[] = [];
   const ownerChanges: Array<string | null> = [];
@@ -97,6 +100,7 @@ function createHarness(
       },
       ...(generatePackChatResponse ? { generatePackChatResponse } : {}),
       ...(generateIconPackChatResponse ? { generateIconPackChatResponse } : {}),
+      ...(generatePackIntakeResponse ? { generatePackIntakeResponse } : {}),
     },
     createEvidenceStore: (ownerWindow) =>
       ownerWindow === window ? evidenceStore : new PackCreatorEvidenceStore(),
@@ -113,6 +117,7 @@ function createHarness(
     sent,
     ownerChanges,
     browserOwners,
+    references,
     chatStates,
     store,
     evidenceStore,
@@ -141,6 +146,131 @@ test("workspace routes rights review and candidate validation to the main servic
     kind: "validate-candidate",
     binding,
   }), /Create and save a materialized Pack candidate before validation/i);
+});
+
+test("Pack Chat reflects confirmed scope, binds A2UI answers, and creates the saved brief", async () => {
+  const a2uiMessage = {
+    version: "1.0",
+    createSurface: {
+      surfaceId: "intake-question",
+      catalogId: a2uiCatalogId,
+      components: [
+        { id: "root", component: "Column", children: ["question", "choice"] },
+        { id: "question", component: "Text", text: "Which overview should the Pack include?" },
+        {
+          id: "choice",
+          component: "Button",
+          child: "choice-label",
+          action: {
+            functionCall: {
+              "@call": "answerQuestion",
+              catalogId: a2uiCatalogId,
+              args: {},
+            },
+          },
+        },
+        { id: "choice-label", component: "Text", text: "Resource overview" },
+      ],
+    },
+  };
+  const responses: PackIntakeResponseV1[] = [
+    {
+      message: "I will prepare an overview. Which view should it use?",
+      scope: { productName: "Sample product", surfaces: ["Overview"] },
+      a2uiMessages: [JSON.stringify(a2uiMessage)],
+    },
+    {
+      message: "I added the resource overview to the scope.",
+      scope: { productName: "Sample product", surfaces: ["Overview"] },
+      a2uiMessages: [],
+    },
+  ];
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async () => {
+      const response = responses.shift();
+      assert.ok(response);
+      return response;
+    },
+  );
+  const intakeId = "intake-service-test";
+  let state = harness.service.startPackIntake(harness.window, intakeId);
+  const firstReview = await harness.service.preparePackIntake(harness.window, {
+    intakeId,
+    revision: state.revision,
+    message: "Build a Pack for Sample product with an overview.",
+    modelId: "model-live",
+  });
+  state = await harness.service.sendPackIntake(harness.window, {
+    intakeId,
+    reviewId: firstReview.reviewId,
+  });
+
+  assert.deepEqual(state.scope, {
+    productName: "Sample product",
+    surfaces: ["Overview"],
+    references: [],
+  });
+  const question = state.messages.find((message) => message.role === "assistant")?.a2uiSurface;
+  assert.ok(question);
+  assert.equal(question.intakeRevision, state.revision);
+  state = harness.service.answerPackIntakeQuestion(harness.window, {
+    intakeId,
+    revision: state.revision,
+    requestId: firstReview.reviewId,
+    surfaceId: question.surfaceId,
+    buttonId: "choice",
+  });
+  assert.equal(state.draft, "Resource overview");
+
+  const answerReview = await harness.service.preparePackIntake(harness.window, {
+    intakeId,
+    revision: state.revision,
+    message: state.draft,
+    modelId: "model-live",
+  });
+  state = await harness.service.sendPackIntake(harness.window, {
+    intakeId,
+    reviewId: answerReview.reviewId,
+  });
+  assert.deepEqual(state.scope.surfaces, ["Overview"]);
+  state = harness.service.addPackIntakeReference(harness.window, {
+    intakeId,
+    url: "https://example.com/product/",
+  });
+  await assert.rejects(harness.service.createPackWorkspaceFromIntake(harness.window, {
+    intakeId,
+    revision: state.revision - 1,
+  }), /scope changed/i);
+
+  const created = await harness.service.createPackWorkspaceFromIntake(harness.window, {
+    intakeId,
+    revision: state.revision,
+  });
+  assert.equal(created.brief.product.name, "Sample product");
+  assert.deepEqual(created.brief.surfaces.map((surface) => surface.description), ["Overview"]);
+  assert.equal(created.brief.sourceIds.length, 1);
+  assert.equal(
+    harness.references.get(`${created.workspaceId}:${created.brief.sourceIds[0]}`),
+    "https://example.com/product/",
+  );
+  assert.deepEqual(
+    harness.chatStates.get(created.workspaceId)?.messages.map((message) => message.text),
+    [
+      "Build a Pack for Sample product with an overview.",
+      "I will prepare an overview. Which view should it use?",
+      "Resource overview",
+      "I added the resource overview to the scope.",
+    ],
+  );
+  harness.destroy();
 });
 
 function makeIconChatSnapshot(): PackIconCollectionWorkspaceSnapshotV2 {

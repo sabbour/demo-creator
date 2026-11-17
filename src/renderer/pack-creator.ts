@@ -6,6 +6,11 @@ import {
   type PackWorkspaceBindingV1,
   type PackWorkspaceSnapshotV1,
 } from "../shared/pack-creator.js";
+import type {
+  PackIntakeCreateRequestV1,
+  PackIntakeReferenceRequestV1,
+  PackIntakeStateV1,
+} from "../shared/pack-intake.js";
 import {
   packCandidateOutputSchemaV1,
   packRuntimeProfileV1,
@@ -81,6 +86,11 @@ export interface PackCreatorOptions {
     | "referenceBrowser"
   >;
   getCopilotState(): PackCreatorCopilotState;
+  getPackIntakeState?(): PackIntakeStateV1 | null;
+  onStartPackIntake?(): Promise<PackIntakeStateV1>;
+  onCancelPackIntake?(intakeId: string): Promise<void>;
+  onAddPackIntakeReference?(request: PackIntakeReferenceRequestV1): Promise<PackIntakeStateV1>;
+  onCreatePackIntake?(request: PackIntakeCreateRequestV1): Promise<PackWorkspaceSnapshotV1>;
   refreshCopilot(): Promise<void>;
   getDemoTarget(): PackDemoTarget | null;
   onWorkspaceChange?(
@@ -120,16 +130,6 @@ export interface PackWorkspaceOperation {
   workspaceId: string | null;
 }
 
-interface CreateBriefFields {
-  productName: string;
-  surfaces: string;
-  references: string;
-  request: string;
-  width: string;
-  height: string;
-  theme: "light" | "dark";
-}
-
 interface IconCollectionFields {
   productName: string;
   version: string;
@@ -150,16 +150,6 @@ const initialIconCollectionFields: IconCollectionFields = {
   licenseText: "",
   restrictions: "",
   attribution: "",
-};
-
-const initialCreateFields: CreateBriefFields = {
-  productName: "",
-  surfaces: "",
-  references: "",
-  request: "",
-  width: "1280",
-  height: "800",
-  theme: "light",
 };
 
 const candidateEditorJsonMode = "__candidate-json__";
@@ -324,21 +314,6 @@ function lines(value: string): string[] {
   return value.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
 }
 
-function createIntake(fields: CreateBriefFields): import("../shared/pack-creator.js").PackWorkspaceIntakeV1 {
-  return {
-    schemaVersion: 1,
-    productName: fields.productName.trim(),
-    surfaces: lines(fields.surfaces),
-    references: lines(fields.references),
-    advanced: {
-      ...(fields.request.trim() ? { request: fields.request.trim() } : {}),
-      width: Number(fields.width),
-      height: Number(fields.height),
-      theme: fields.theme,
-    },
-  };
-}
-
 function sameCandidate(
   left: PackWorkspaceSnapshotV1["candidate"],
   right: PackWorkspaceSnapshotV1["candidate"],
@@ -408,7 +383,9 @@ function disclosureEvidenceCanBeReviewed(item: PackSendDisclosureV1["evidence"][
   return item.mimeType.startsWith("text/") || item.mimeType === "application/json";
 }
 
-export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions): () => void {
+export type PackCreatorDisposer = (() => void) & { refresh(): void };
+
+export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions): PackCreatorDisposer {
   let mounted = true;
   let generation = 0;
   let current: PackWorkspaceSnapshotV1 | null = null;
@@ -474,7 +451,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let notice = "";
   let noticeIsError = false;
   let loading = true;
-  let createFields = { ...initialCreateFields };
   let briefDraft: string | null = null;
   let briefBase = "";
   let briefIsStale = false;
@@ -560,8 +536,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   function hasUnsavedWorkspaceChanges(): boolean {
     if (iconSnapshot) return false;
     if (!current) {
-      return JSON.stringify(createFields) !== JSON.stringify(initialCreateFields) ||
-        JSON.stringify(iconFields) !== JSON.stringify(initialIconCollectionFields);
+      if (selectedKind !== "icons") {
+        const intake = options.getPackIntakeState?.();
+        return Boolean(intake &&
+          (intake.draft.trim() || intake.scope.productName || intake.scope.surfaces.length ||
+            intake.scope.references.length || intake.messages.length));
+      }
+      return JSON.stringify(iconFields) !== JSON.stringify(initialIconCollectionFields);
     }
     return Boolean(
       candidateDraft ||
@@ -615,12 +596,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
     try {
       if (!current) {
-        const intake = createIntake(createFields);
-        const created = await options.api.createPackWorkspace(intake);
-        if (!mounted || generation !== tokenGeneration) return;
+        const intake = options.getPackIntakeState?.();
+        if (!intake || !options.onCreatePackIntake) {
+          throw new Error("The Pack intake is no longer available.");
+        }
+        const created = await options.onCreatePackIntake({
+          intakeId: intake.intakeId,
+          revision: intake.revision,
+        });
+        if (!operationIsCurrent(token)) return;
         initializeOperationWorkspace(created, "saved", tokenGeneration);
-        draftsLoaded = false;
-        void refreshDrafts();
         finishExitDecision(true);
         return;
       }
@@ -726,10 +711,19 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         return;
       }
     }
+    const intake = options.getPackIntakeState?.();
+    if (selectedKind !== "icons" && intake) {
+      try {
+        await options.onCancelPackIntake?.(intake.intakeId);
+      } catch (error) {
+        setNotice(errorText(error), true);
+        render();
+        return;
+      }
+    }
     createOpen = false;
     selectedKind = null;
     iconMode = false;
-    createFields = { ...initialCreateFields };
     iconFields = { ...initialIconCollectionFields };
     setNotice("");
     render();
@@ -1882,7 +1876,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       titleBlock.append(node(
         "p",
         createOpen
-          ? "Choose what to create, then add a name and scope."
+          ? selectedKind === "icons"
+            ? "Review the icon collection details before saving a draft."
+            : "Describe the Pack in Chat, then confirm its scope in the Canvas."
           : "Create reusable product screens, controls, or icon collections for your demos.",
         "pack-intro",
       ));
@@ -1891,14 +1887,28 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (!current && !iconSnapshot && !createOpen) {
       pageHeader.append(actionButton("New Pack", () => {
         createOpen = true;
-        selectedKind = null;
+        selectedKind = "components";
         iconMode = false;
         setNotice("");
         render();
+        void options.onStartPackIntake?.().then(() => render()).catch((error: unknown) => {
+          setNotice(errorText(error), true);
+          render();
+        });
       }, {
         appearance: "primary",
         disabled: Boolean(busy),
         focusKey: "new-pack",
+      }));
+      pageHeader.append(actionButton("New icon collection", () => {
+        createOpen = true;
+        selectedKind = "icons";
+        iconMode = true;
+        setNotice("");
+        render();
+      }, {
+        disabled: Boolean(busy),
+        focusKey: "new-icon-collection",
       }));
     } else if (createOpen && !current && !iconSnapshot) {
       pageHeader.append(actionButton("Cancel", () => { void cancelCreate(); }, {
@@ -1932,6 +1942,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           disabled: Boolean(busy),
           focusKey: "refresh-workspace",
         }));
+        if (options.getPackIntakeState?.() && options.onCreatePackIntake) {
+          root.append(actionButton("Retry saving Pack Chat", () => {
+            void retryPackIntakeMigration();
+          }, {
+            disabled: Boolean(busy),
+            focusKey: "retry-pack-intake-migration",
+          }));
+        }
       }
     }
 
@@ -1966,44 +1984,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
 
-    const section = node("section", undefined, "pack-create-view");
-    const choices = node("fieldset", undefined, "pack-kind-choice");
-    choices.append(node("legend", "Choose a Pack type"));
-    for (const [kind, title, description] of [
-      ["components", "Product or website", "Build reusable screens and controls."],
-      ["icons", "Icon collection", "Review and package reusable icon files."],
-    ] as const) {
-      const option = node("label", undefined, "pack-kind-option");
-      if (selectedKind === kind) option.classList.add("is-selected");
-      const radio = node("input");
-      radio.type = "radio";
-      radio.name = "pack-kind";
-      radio.value = kind;
-      radio.id = `pack-kind-${kind}`;
-      radio.checked = selectedKind === kind;
-      radio.disabled = Boolean(busy);
-      radio.addEventListener("change", () => {
-        if (selectedKind !== kind && hasUnsavedWorkspaceChanges()) {
-          setNotice("Save or discard this setup before changing Pack type.", true);
-          render();
-          return;
-        }
-        selectedKind = kind;
-        iconMode = kind === "icons";
-        setNotice("");
-        render();
-        root.querySelector<HTMLInputElement>(`#pack-kind-${kind}`)?.focus();
-      });
-      const copy = node("span", undefined, "pack-kind-copy");
-      copy.append(node("strong", title), node("span", description));
-      option.append(radio, copy);
-      choices.append(option);
-    }
-    section.append(choices);
+    const section = node("section", undefined, "pack-create-view pack-panel");
 
     if (selectedKind === null) {
-      host.append(section);
-      return;
+      selectedKind = "components";
     }
     if (selectedKind === "icons") {
       renderIconStart(section);
@@ -2011,82 +1995,57 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
 
-    const form = node("form");
-    form.className = "pack-create-form";
-    form.noValidate = true;
-    form.addEventListener("submit", (event) => {
+    const intake = options.getPackIntakeState?.() ?? null;
+    section.append(node("h2", "Pack scope"));
+    section.append(node(
+      "p",
+      "Pack Chat gathers the details. Review the confirmed scope here before creating the Pack.",
+      "pack-field-help",
+    ));
+    const scope = node("dl", undefined, "pack-intake-scope");
+    const addScopeItem = (label: string, value: string) => {
+      scope.append(node("dt", label), node("dd", value || "Not confirmed"));
+    };
+    addScopeItem("Product", intake?.scope.productName ?? "");
+    addScopeItem("Intended surfaces", intake?.scope.surfaces.join(", ") ?? "");
+    addScopeItem("Reference URLs", intake?.scope.references.join(", ") ?? "");
+    section.append(scope);
+    const referenceForm = node("form");
+    referenceForm.className = "pack-intake-reference-form";
+    referenceForm.addEventListener("submit", (event) => {
       event.preventDefault();
-      if (form.reportValidity()) void createWorkspace();
+      const input = referenceForm.querySelector<HTMLInputElement>("input");
+      const url = input?.value.trim();
+      if (!intake || !url || !options.onAddPackIntakeReference) return;
+      void options.onAddPackIntakeReference({ intakeId: intake.intakeId, url })
+        .then(() => {
+          if (input) input.value = "";
+          render();
+        })
+        .catch((error: unknown) => {
+          setNotice(errorText(error), true);
+          render();
+        });
     });
-    const grid = node("div", undefined, "pack-field-grid");
-    grid.append(field("Product or website name", createFields.productName, {
-      name: "create-product-name",
-      required: true,
-      disabled: Boolean(busy),
-      onInput: (value) => { createFields.productName = value; },
-    }));
-    grid.append(field("Intended surfaces", createFields.surfaces, {
-      name: "create-surfaces",
-      multiline: true,
-      required: true,
-      disabled: Boolean(busy),
-      onInput: (value) => { createFields.surfaces = value; },
-    }));
-    grid.lastElementChild?.append(node("span", "Add one surface per line.", "pack-field-help"));
-    grid.append(field("Reference URLs", createFields.references, {
-      name: "create-references",
-      multiline: true,
-      disabled: Boolean(busy),
-      onInput: (value) => { createFields.references = value; },
-    }));
-    grid.lastElementChild?.append(node("span", "Optional. Add one public HTTPS URL per line.", "pack-field-help"));
-    form.append(grid);
-
-    const advanced = node("details", undefined, "pack-advanced-settings");
-    advanced.append(node("summary", "Advanced settings"));
-    advanced.append(field("Creation request", createFields.request, {
-      name: "create-advanced-request",
-      multiline: true,
-      disabled: Boolean(busy),
-      placeholder: "Optional. Describe goals, states, and reusable elements.",
-      onInput: (value) => { createFields.request = value; },
-    }));
-    const advancedGrid = node("div", undefined, "pack-field-grid");
-    advancedGrid.append(field("Render width", createFields.width, {
-      name: "create-width",
-      type: "number",
-      min: "320",
-      max: "7680",
-      required: true,
-      disabled: Boolean(busy),
-      onInput: (value) => { createFields.width = value; },
-    }));
-    advancedGrid.append(field("Render height", createFields.height, {
-      name: "create-height",
-      type: "number",
-      min: "200",
-      max: "4320",
-      required: true,
-      disabled: Boolean(busy),
-      onInput: (value) => { createFields.height = value; },
-    }));
-    advancedGrid.append(selectField("Theme", createFields.theme, [
-      { value: "light", label: "Light" },
-      { value: "dark", label: "Dark" },
-    ], (value) => { createFields.theme = value === "dark" ? "dark" : "light"; }, Boolean(busy)));
-    advanced.append(advancedGrid);
-    form.append(advanced);
-
-    const createActions = node("div", undefined, "pack-actions");
-    const create = actionButton("Create Pack", undefined, {
-      appearance: "primary",
-      disabled: Boolean(busy),
-      focusKey: "create-pack",
+    const referenceInput = node("input") as HTMLInputElement;
+    referenceInput.type = "url";
+    referenceInput.name = "pack-intake-reference";
+    referenceInput.placeholder = "Add a reference URL";
+    referenceInput.disabled = Boolean(busy || !intake);
+    referenceInput.setAttribute("aria-label", "Reference URL");
+    referenceForm.append(referenceInput, actionButton("Add reference", undefined, {
       type: "submit",
-    });
-    createActions.append(create);
-    form.append(createActions);
-    section.append(form);
+      disabled: Boolean(busy || !intake),
+    }));
+    section.append(referenceForm);
+    const createActions = node("div", undefined, "pack-actions");
+    createActions.append(actionButton("Create Pack", () => { void createWorkspace(); }, {
+      appearance: "primary",
+      disabled: Boolean(busy || !intake?.scope.productName.trim() || !intake.scope.surfaces.length ||
+        !options.onCreatePackIntake),
+      focusKey: "create-pack",
+    }));
+    section.append(createActions);
     host.append(section);
   }
 
@@ -2602,8 +2561,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       briefIsStale = false;
       candidateDraft = null;
       candidateDraftIsStale = false;
-    } else {
-      createFields = { ...initialCreateFields };
     }
     finishExitDecision(true);
   }
@@ -3776,12 +3733,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   async function createWorkspace(): Promise<void> {
-    if (current || busy) return;
-    let intake: import("../shared/pack-creator.js").PackWorkspaceIntakeV1;
-    try {
-      intake = createIntake(createFields);
-    } catch (error) {
-      setNotice(errorText(error), true);
+    const intake = options.getPackIntakeState?.();
+    if (current || busy || !intake || !options.onCreatePackIntake ||
+        !intake.scope.productName.trim() || !intake.scope.surfaces.length) {
+      setNotice("Confirm a product name and at least one intended surface in Pack Chat before creating the Pack.", true);
       render();
       return;
     }
@@ -3790,10 +3745,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     setNotice("");
     render();
     try {
-      const created = await options.api.createPackWorkspace(intake);
+      const created = await options.onCreatePackIntake({
+        intakeId: intake.intakeId,
+        revision: intake.revision,
+      });
       initializeOperationWorkspace(created, "saved", tokenGeneration);
       draftsLoaded = false;
       void refreshDrafts();
+      busy = "";
+      render();
+      if (selectedModelId) await startCreationTask();
     } catch (error) {
       if (mounted && generation === tokenGeneration) setNotice(errorText(error), true);
     } finally {
@@ -3801,6 +3762,33 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         busy = "";
         render();
         if (!current) void refreshDrafts();
+      }
+    }
+  }
+
+  async function retryPackIntakeMigration(): Promise<void> {
+    const intake = options.getPackIntakeState?.();
+    if (!current || !intake || !options.onCreatePackIntake || busy) return;
+    const token = operation();
+    const tokenGeneration = generation;
+    busy = "Saving Pack Chat history…";
+    setNotice("");
+    render();
+    try {
+      const snapshot = await options.onCreatePackIntake({
+        intakeId: intake.intakeId,
+        revision: intake.revision,
+      });
+      if (!operationIsCurrent(token) || snapshot.workspaceId !== current.workspaceId) return;
+      installSnapshot(snapshot, "saved");
+      candidateSaved = "saved";
+      setNotice("Pack Chat history saved.");
+    } catch (error) {
+      if (mounted && generation === tokenGeneration) setNotice(errorText(error), true);
+    } finally {
+      if (mounted && generation === tokenGeneration) {
+        busy = "";
+        render();
       }
     }
   }
@@ -3898,7 +3886,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       createOpen = false;
       selectedKind = null;
       iconFields = { ...initialIconCollectionFields };
-      createFields = { ...initialCreateFields };
       iconContentReviewed = false;
       iconAllowPackAsset = false;
       closeConfirmation = false;
@@ -4158,7 +4145,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   });
 
   render();
-  return () => {
+  const dispose = () => {
     mounted = false;
     generation += 1;
     iconGeneration += 1;
@@ -4170,4 +4157,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     unsubscribeIcon();
     previewSettingsControl.dispose();
   };
+  dispose.refresh = render;
+  return dispose;
 }

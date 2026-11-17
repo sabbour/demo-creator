@@ -325,10 +325,13 @@ function validateComponentTree(
       const actionName = component.action.functionCall["@call"];
       const expectedLabel = actionName === "reviewStory"
         ? "Review in editor"
+        : actionName === "answerQuestion"
+          ? null
         : actionName === "submitProjectSetup"
           ? "Create project"
           : "Open edition editor";
-      if (label?.component !== "Text" || label.text !== expectedLabel) {
+      if (label?.component !== "Text" || !label.text.trim() ||
+          (expectedLabel !== null && label.text !== expectedLabel)) {
         throw new Error("A2UI action label is invalid.");
       }
     }

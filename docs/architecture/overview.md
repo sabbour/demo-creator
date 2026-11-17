@@ -38,8 +38,8 @@ wider system remains proposed, it tailors them for a target system:
 | [Playback and stage mode](../specs/playback-and-stage-mode.md) | Narrated, record, and stage modes, and motion rules |
 | [Render and delivery](../specs/render-and-delivery.md) | Hosted site, safe deploy, films, OneDrive and SharePoint delivery, editions, and presenter assets |
 | [Quality gates](../specs/quality-gates.md) | Deterministic gates and guardrails |
-| [Setup and connections wizard](../specs/setup-and-connections-wizard.md) | Connections, least privilege, and connection health |
-| [Chat and agent UI](../specs/chat-and-agent-ui.md) | Chat steering, A2UI cards, canvases, and background job visibility |
+| [Setup and connections wizard](../specs/setup-and-connections-wizard.md) | Copilot-required Chat/A2UI setup, connections, least privilege, and connection health |
+| [Chat and agent UI](../specs/chat-and-agent-ui.md) | Product-wide no-static-form interaction contract: A2UI-driven Chat, two-way-bound Canvas, and agent awareness of edits; background job visibility |
 
 ## 1. Introduction and Goals
 
@@ -401,8 +401,8 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0004](./decisions/0004-packs-built-from-live-product-captures.md) | Build product packs from live product captures | Proposed; ADR 0017 gallery preview amendment accepted |
 | [ADR 0005](./decisions/0005-app-owned-capture-browser-profile.md) | Capture live references with an app-owned browser profile | Proposed |
 | [ADR 0006](./decisions/0006-frame-driven-zoom-and-virtual-cursor.md) | Drive zoom and cursor motion from frames on a virtual clock | Proposed |
-| [ADR 0007](./decisions/0007-connections-wizard-and-least-privilege-identities.md) | Connect services through a wizard with least-privilege identities | Proposed |
-| [ADR 0008](./decisions/0008-chat-with-a2ui-surfaces-and-canvases.md) | Steer demos through chat with A2UI surfaces and canvases | Accepted for bounded M1b and the question-only A2UI amendment; other chat/Fluent and wider capabilities remain Proposed |
+| [ADR 0007](./decisions/0007-connections-wizard-and-least-privilege-identities.md) | Connect services through a wizard with least-privilege identities | Wider connection architecture Proposed; Copilot setup prerequisite Accepted; implementation and acceptance Planned |
+| [ADR 0008](./decisions/0008-chat-with-a2ui-surfaces-and-canvases.md) | Steer demos through chat with A2UI surfaces and canvases | Accepted for bounded M1b, bounded A2UI amendments, the product-wide no-static-form interaction model, and the Copilot setup prerequisite; [task-state synchronization](./decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#task-state-synchronization--proposed) and other wider capabilities remain Proposed |
 | [ADR 0009](./decisions/0009-m1-project-file-layout.md) | Store M1 projects in a local YAML file; replaces the unapproved JSON proposal | Accepted for M1 YAML storage; implementation and fixture tests are present; full UI acceptance remains open |
 | [ADR 0010](./decisions/0010-m1-electron-and-copilot-sdk.md) | Use Windows Electron/TypeScript/Node.js and the official Copilot SDK for description-only M1 drafting | Accepted for the explicit M1 desktop and generation choices; package and fake-SDK checks pass; live SDK and full UI acceptance remain open |
 | [ADR 0011](./decisions/0011-bounded-resource-context-and-enrichment.md) | Supply bounded resource representations with purpose-specific story consent and default-ON metadata enrichment | Accepted 2026-11-05 for the prior resource architecture and PIPE-RESOURCE-12; the two-stage reference, image-annotation, and authenticated-capture amendments remain Proposed |
@@ -412,7 +412,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0015](./decisions/0015-windows-video-tool-path-boundary.md) | Validate local video-tool paths and the fixed WinGet alias with an independent Windows-only Node-API helper | Proposed; native implementation, package checks and acceptance remain Planned |
 | [ADR 0016](./decisions/0016-local-portable-permission-policy.md) | Evaluate scoped permissions locally with portable OPA/Rego policy | Accepted, including inline approval and the Pack-preview-specific gate; implementation evidence is tracked in the shared-permissions specification |
 | [ADR 0017](./decisions/0017-isolated-pack-preview-helper.md) | Show an isolated interactive Pack gallery | Accepted; implementation and packaged native acceptance remain Planned |
-| [ADR 0018](./decisions/0018-pack-authoring-in-shared-workspace.md) | Author Packs with shared chat controls and canvases | Accepted; browser-canvas placement superseded by ADR 0020; other implementation and validation remain Planned |
+| [ADR 0018](./decisions/0018-pack-authoring-in-shared-workspace.md) | Author Packs with shared chat controls and canvases | Accepted; aligned with ADR 0008's product-wide A2UI/two-way Canvas contract; browser-canvas placement superseded by ADR 0020; implementation and validation remain Planned |
 | [ADR 0019](./decisions/0019-main-owned-live-browser-control.md) | Control an explicitly shared WebView2 page with Playwright over loopback CDP | Accepted; implementation validation and packaged-app acceptance remain Planned |
 | [ADR 0020](./decisions/0020-shared-browser-workspace-pane.md) | Keep the live browser in a shared workspace pane | Accepted on 2026-11-11; implementation and acceptance remain Planned |
 | [ADR 0021](./decisions/0021-icon-only-pack-collections.md) | Represent icon-only Packs as asset collections | Proposed; implementation and acceptance Planned |

@@ -2,6 +2,11 @@
 
 **Status:** Proposed.
 
+**Status of the Copilot setup prerequisite:** Accepted on 2026-11-16 under
+[CHAT-73](./chat-and-agent-ui.md#product-wide-interaction-contract--accepted).
+SET-36 records the scoped decision. The wider connection architecture
+remains Proposed; implementation and acceptance remain Planned.
+
 This specification is for contributors who build Demo Creator's setup and
 connections wizard. The wizard makes sure the app can reach GitHub and GitHub
 Copilot, Microsoft 365, Azure, and Microsoft Foundry, with the least privilege
@@ -54,10 +59,35 @@ Goals:
 
 Requirement IDs use the prefix `SET`.
 
+### Copilot setup prerequisite — Accepted
+
+- **SET-36:** Apply CHAT-69 through CHAT-73 to setup. The wizard is a
+  progressive Chat/A2UI workflow with a two-way-bound setup Canvas, not a
+  static form. Starting or advancing it requires current host-confirmed
+  Copilot readiness. While disconnected, preserve setup drafts and show
+  **Connect Copilot to continue setup.** Host-authored A2UI or an available
+  Foundry deployment does not satisfy this prerequisite.
+
+  Keep Copilot connection guidance and existing host readiness/retry actions
+  reachable before setup. Provider sign-in and OS permission prompts retain
+  their current boundaries; credentials stay outside Chat/Canvas and model
+  context. The broader provider choices in SET-5 remain Proposed.
+
+  Existing local editing, saving, recovery, and deterministic local checks
+  remain available under their current contracts, including authorized local
+  tool discovery and verification. A successful local check neither advances
+  blocked setup nor authorizes a model request or resource change. Preserve
+  SET-31 through SET-35's explicit-action and executable-identity guards.
+
+  Reconnection requires deliberate setup continuation after readiness and
+  task/approval revalidation. It never retries a model request, billable
+  operation, or uncertain creation automatically.
+
 ### Wizard behavior
 
 - **SET-1:** The wizard runs on first start. The author can run it again at any
-  time from **Settings**.
+  time from **Settings**. SET-36 gates its progress; Copilot connection and
+  readiness actions remain reachable while setup is blocked.
 - **SET-2:** The wizard shows each connection with one of these statuses:
 
   | Status | Meaning |
@@ -462,6 +492,11 @@ pair-wide or native boundary. No new test pass is claimed here.
 
 ## Contracts and boundaries
 
+- **Setup interaction and readiness.** SET-36 applies the shared CHAT-73
+  prerequisite to setup, while service-specific checks and explicit
+  permissions remain authoritative for their effects. Foundry's proposed
+  alternative generation routing does not replace the required Copilot
+  setup connection.
 - **Identities.** Every connection uses the author's delegated identity. The
   first version supports no service principal or managed identity.
 - **Token storage.** The operating system credential store holds tokens and
@@ -577,6 +612,11 @@ using the store's saved manifest, not PATH lookup.
 
 ## Failure and recovery
 
+- A lost Copilot connection pauses further setup and preserves answers,
+  selections, and draft state. Show the SET-36 connection-required message.
+  Keep existing local editing and deterministic checks available. Reconcile
+  already-started effects through their existing recovery rules; reconnecting
+  never substitutes for an approval or a deliberate continuation.
 - A failed check sets the connection to Error with the failing request and
   reason. The wizard doesn't retry a resource creation automatically. If a
   creation request's outcome is uncertain, the wizard looks for the resource
@@ -602,6 +642,7 @@ using the store's saved manifest, not PATH lookup.
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
+| SET-36 requires connected Copilot for setup while preserving local work and checks. | Cover first start, Settings entry, saved setup, failed/checking readiness, disconnect before an effect, and reconnect. Assert the connection-required message, reachable Copilot connection/check actions, no host-authored offline setup fallback, no Foundry substitution for the setup prerequisite, preserved drafts, and deliberate continuation with current approvals. Run existing guarded local editing, saving, recovery, and deterministic tool checks while disconnected; assert no automatic model call or resource effect. | Planned |
 | Each connection's **Test** reports Needs sign-in when signed out, Missing permission when a required action is denied, Missing resource when a required resource is absent, and Connected when all checks pass. | Integration test per connection with test accounts set up for each state. | Planned |
 | A denied sharing link (`logicalPermissionAccessDenied`) with working read and write shows Connected with a warning and manual sharing guidance. | Test with a stubbed Graph response. | Planned |
 | No token, key, or secret appears in workspace files, project files, logs, or review metadata. | Scan after a full setup and a sample publish, with seeded known secrets. | Planned |
@@ -624,6 +665,11 @@ using the store's saved manifest, not PATH lookup.
 
 ## Rollout and compatibility
 
+Deliver SET-36 as the accepted setup interaction amendment. Preserve existing
+local work, deterministic checks, saved tool selections, and credential
+boundaries during the transition. Its approval is separate from the wider
+Proposed wizard architecture and from implementation, release, and deployment.
+
 The wizard is part of the first version, and every other feature depends on
 its connection service. Workspace settings files start at schema version 1.
 A later version that needs a new permission asks for it through the wizard;
@@ -638,6 +684,11 @@ and byte-preserving; explicit successful Save or mode change writes schema 2.
 This document records no implementation, test pass or runtime enablement.
 
 ## Open questions and decisions
+
+**Resolved — Copilot for setup:** The product owner selected the connected
+Copilot prerequisite, not host-authored offline A2UI setup. SET-36 applies
+the decision recorded in CHAT-73. Local editing and deterministic checks
+retain their existing contracts.
 
 1. Should the app use a single Microsoft Entra app registration for Microsoft
    365, Azure, and Microsoft Foundry, or separate registrations with consent

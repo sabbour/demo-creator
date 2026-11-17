@@ -1,5 +1,12 @@
 # Specification: Steer demos through chat with A2UI cards and canvases
 
+**Status of CHAT-69 through CHAT-73:** Accepted for the author's product-wide
+interaction direction: no static workflow forms, A2UI-driven Chat, two-way
+Canvas binding, agent awareness of Canvas edits before its next action,
+and a Copilot connection prerequisite for setup.
+Detailed implementation architecture remains open. Implementation,
+acceptance, release, and deployment remain Planned for this amendment.
+
 **Status:** Proposed for the user-directed revision in CHAT-40 through CHAT-55:
 one-step sending, editor-local diffs, A2UI protocol support, a three-panel
 workspace, dynamic canvas/session integration, bundled skills, a skills
@@ -104,8 +111,8 @@ anyone noticing.
 
 Goals:
 
-1. Chat is the primary way to steer a demo, and the structured editors stay
-   available. Both change the same story model.
+1. All app workflows use A2UI-driven Chat and a two-way-bound Canvas.
+   Purpose-built editors remain Canvas views of the same task state.
 2. Every change made from chat is a reviewable diff that the author can undo.
 3. The agent can show rich, safe UI in the conversation without sending code.
 4. The agent and the author can work in the same persistent editors.
@@ -121,7 +128,8 @@ project's empty chat history is a normal starting state.
 
 ## Non-goals
 
-- Chat doesn't replace the structured editors or bypass their validation.
+- Canvas editors retain their validation and direct-edit capability within
+  the shared Chat/A2UI workflow.
 - The chat client never runs code that an agent supplies.
 - Chat doesn't change gate results. See
   [Quality gates](./quality-gates.md).
@@ -140,6 +148,133 @@ project's empty chat history is a normal starting state.
 
 Requirement IDs use the prefix `CHAT`.
 
+### Product-wide interaction contract — Accepted
+
+This section is the source of truth for interaction across Demo Creator.
+It expands the accepted Pack intake direction to every app workflow.
+It replaces older static-form placements, standalone setup forms, and
+one-way Canvas summaries in this and the capability specifications.
+Capability specifications retain authority for their data, validation,
+permissions, approvals, and external effects. Historical implementation
+evidence below remains tied to its original version.
+
+- **CHAT-69 — Start and steer every workflow in Chat.** Use A2UI in Chat
+  to gather input, offer choices, configure work, and present the next
+  action. Reflect the task's current values, unresolved inputs, findings,
+  and progress in the relevant Canvas. Apply this contract to Welcome and
+  project creation, project and edition authoring, references, Pack creation
+  and refinement, icon collection setup and intake, Settings and connections,
+  capture setup, validation, rendering, publishing, and delivery.
+  Reference collection includes Pack intake URLs, saved Pack references,
+  project references, and their metadata.
+
+  Do not use static data-entry forms or fixed setup wizards in any app
+  workflow, including optional and recovery paths. Do not require raw
+  schema/JSON entry to start, complete, or recover a workflow.
+  An A2UI surface presents the inputs needed for the current task; it is
+  not a renamed static setup screen. Authors can answer in the composer
+  and edit the relevant Canvas directly. Navigation, Send, Stop, attachment
+  controls, and direct Canvas manipulation keep their host-owned roles.
+  Fixed Create, Save, review, acceptance, and approval controls are actions,
+  not static data-entry forms. Preserve their approved placement and
+  authorization contract while moving data collection to Chat/A2UI and
+  bound Canvas state.
+
+- **CHAT-70 — Bind Chat/A2UI and Canvas in both directions.** Use one
+  app-owned task state for confirmed Chat answers, A2UI actions, and direct
+  Canvas edits. Keep task drafts, saved source, pending agent proposals,
+  and accepted outputs distinct. Reflect each accepted update in the other
+  view without requiring the author to repeat it in Chat. Preserve unsaved
+  work, selection, and focus. Show rejected values and conflicts beside
+  the affected input; retain the author's edit for correction.
+
+  Before its next planning, tool, or change action, the agent receives
+  the current permitted task state or the relevant edit updates. A Canvas
+  repaint, an SDK RPC acknowledgement, or a saved transcript alone does
+  not satisfy agent awareness. Bind awareness to the current task,
+  owner, and state revision. An edit made while work is running makes
+  actions based on the older affected state stale. Hold those actions
+  until the agent has received the current permitted state and reconciled
+  its plan. Reject late results that would overwrite newer author edits.
+
+  Canvas editing updates local task state without starting a model request.
+  Preserve each capability's exact outbound disclosure and explicit Send contract.
+  If the current request cannot carry an edit within that contract,
+  pause the dependent work, preserve the edit, and offer a fresh disclosed
+  Send with the current permitted state. Never inject undisclosed Canvas
+  data into an active turn or replay an old approval to resume.
+
+- **CHAT-71 — Ask for missing or ambiguous inputs.** Reuse confirmed task
+  values. Ask focused A2UI questions for the information still needed;
+  keep typed replies available. Show unresolved values as questions in
+  the Canvas. Distinguish an agent suggestion from an author-confirmed
+  value. For a broad request, propose a bounded scope for the author to
+  confirm or revise. Do not invent required facts, evidence, identities,
+  targets, rights, or approvals. Missing generation inputs pause
+  generation, not the conversation or draft recovery. Preserve the
+  capability's explicit defaults and optional inputs.
+
+- **CHAT-72 — Keep authority in the host.** Validate A2UI data and bind
+  each action to the current task, owner, revision, and required host-held
+  request. A Canvas edit updates task state; approval requires the explicit
+  author action specified by the capability's existing approval contract.
+  Keep model Send, local change acceptance, capture and evidence review,
+  rights, library acceptance, resource creation, publishing, and destructive
+  decisions separate. A changed bound input invalidates the affected
+  approval or validation result.
+
+  Preserve scoped permissions, normal-mode inline acceptance, privacy,
+  deterministic gates, credential storage, and browser/preview isolation.
+  Credentials stay in the OS or provider sign-in flow and credential
+  store. Chat, A2UI, Canvas task state, and agent context contain permitted
+  status and identifiers, not credentials. Platform-owned sign-in,
+  permission prompts, and file pickers retain their existing authorization
+  boundaries; their results return through validated host operations.
+  Generated UI and preview code receive no new host authority.
+
+- **CHAT-73 — Require Copilot for setup.** Accepted on 2026-11-16 through
+  decision `0e666e59-d3b0-4666-8096-e769e4bfb825`: **Require Copilot for
+  setup**. Starting or advancing setup requires the host's current Copilot
+  readiness result to be connected and ready. This covers Welcome/new-project
+  setup, new component/icon Pack setup, and Settings/connection setup.
+  Host-authored A2UI, a restored surface, or another model provider cannot
+  advance setup while Copilot is disconnected.
+
+  Show **Connect Copilot to continue setup.** beside the blocked step and
+  reflect the reason in Chat and Canvas. Keep Copilot connection guidance
+  and existing host readiness/retry actions reachable before setup;
+  connecting Copilot must not depend on completing setup. A check or
+  reconnection starts no model request and grants no setup approval.
+
+  On disconnection, pause further setup steps and preserve answers,
+  references, draft edits, and recovery records. Recheck readiness, current
+  task state, and existing approval bindings before the author deliberately
+  continues. Never replay a model request, project creation, or external
+  effect merely because the connection returns.
+
+  Preserve existing local editing, saving, draft and transaction recovery,
+  author browsing, and deterministic local checks under their existing
+  contracts while Copilot is disconnected. Local validation and packaging
+  remain local operations; do not add artificial model requests or use a
+  successful check to advance blocked setup. Reconcile already-started
+  effects through their existing recovery rules.
+
+The following capability contracts apply this shared rule:
+
+| Workflow | Canonical capability contract | Required interaction change |
+| --- | --- | --- |
+| Welcome and project creation | CHAT-55 and CHAT-64 through CHAT-68 below | Replace the standalone setup-form placement with A2UI in Chat bound to a project-setup Canvas. Retain required name/description validation, explicit Create, folder selection, and guarded creation. |
+| Project, edition, and reference authoring | [Demo authoring pipeline](./demo-authoring-pipeline.md) and CHAT-34/54 | Use Canvas editors and contextual A2UI over the same typed operations, source revisions, and review boundaries. |
+| Pack creation, reference collection, and icon setup | [PACK-25 and PACK-37 through PACK-43](./product-packs.md#pack-creator-workflow-accepted) | Preserve Chat → A2UI → Pack Canvas for component and icon workflows, reference URLs, source details, and rights data. Keep explicit scope confirmation before generation and separate draft/library acceptance. |
+| Settings, connections, and prerequisites | [Setup and connections](./setup-and-connections-wizard.md) | Present progressive A2UI setup in Chat with a bound Settings/connection Canvas, rather than a static wizard or settings form. Preserve sign-in, secrets, cost disclosure, and resource approvals. |
+| Capture and evidence | [Live capture browser](./live-capture-browser.md) | Drive app-owned setup and review through Chat/A2UI and bound task state while retaining native browser controls, takeover, exact-byte selection, and Send boundaries. |
+| Validation, render, publish, and delivery | [Quality gates](./quality-gates.md) and [Render and delivery](./render-and-delivery.md) | Gather workflow inputs in Chat/A2UI, reflect edits and actual results in Canvas, and retain deterministic gates and explicit external-effect approvals. |
+
+This contract does not select a state schema, synchronization transport,
+SDK session lifetime, or catalog expansion. The architectural boundary and
+remaining design work are recorded in
+[ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#product-wide-interaction-amendment--accepted).
+
 ### M1b foundation and later capabilities
 
 M1b adds a chat panel and a persistent canvas host for the existing M1 project
@@ -151,8 +286,10 @@ saved context, and shared updates from the author and agent.
 This section records the approved implementation contract for the existing M1b
 baseline. The proposed revision below explicitly replaces its preview-confirm
 send flow, chat-only diff placement, and native-card-only limit. Other M1b
-save, isolation, and persistence rules remain unchanged. The baseline takes
-precedence over the broader requirements below where their scope differs.
+save, isolation, and persistence rules remain unchanged. CHAT-69 through
+CHAT-73 govern the new product-wide interaction direction; the baseline
+otherwise takes precedence over the broader requirements below where their
+scope differs.
 M1b chat requests changes to one selected edition's story; it is not a
 general-purpose agent or question-answering service.
 
@@ -834,7 +971,7 @@ below changes these three boundaries through the existing
   reason. Preserve the draft on preflight/send failure. In Story Chat, allow
   one active request and follow CHAT-61 for a pending proposal and follow-up
   Send. Pack Chat can refine an unaccepted Pack draft as
-  specified in [Pack Creator](./product-packs.md#unified-pack-authoring-experience-proposed);
+  specified in [Pack Creator](./product-packs.md#unified-pack-authoring-experience-accepted);
   it still allows only one active request at a time.
 
   While a request runs, the circular Send control becomes **Stop response**.
@@ -845,6 +982,16 @@ below changes these three boundaries through the existing
   A retry is a new deliberate Send with current disclosed context.
 
 #### Create a project from Welcome Chat — Proposed
+
+**Product-wide amendment — Accepted:** CHAT-69 through CHAT-72 replace this
+section's standalone form placement and fixed setup-template requirement
+with contextual A2UI in Chat and a two-way-bound project-setup Canvas.
+The required name/description, explicit Create, native folder selection,
+ownership, persistence, and recovery gates below remain in force. The
+earlier form-specific details record the previous bounded design.
+CHAT-73 now requires connected Copilot before setup starts or advances.
+It replaces the earlier offline manual-creation path, while existing-project
+opening, local editing, and recovery keep their existing contracts.
 
 The current Welcome path has its own app-local conversation and setup request.
 The model returns `message` and a nullable `project`; a non-null project
@@ -858,8 +1005,9 @@ project-owned state.
   project. The accepted CHAT-64 amendment resolves its app-level backend
   context even while a project remains loaded. This state applies whether
   the saved-project list is empty or populated. Keep the existing Welcome
-  screen, Projects list, and manual create/open actions. Displaying saved
-  projects must not open or inspect their project files.
+  screen, Projects list, New project entry, and existing-project Open.
+  New or continued setup follows CHAT-73. Displaying saved projects must
+  not open or inspect their project files.
 
   Show **Create a project in Chat** with the guidance **Describe the demo you
   want to create. Review the project details, then choose a folder.** Use
@@ -870,6 +1018,8 @@ project-owned state.
   mode, an available selected model, nonblank text, and an idle workspace
   before Send. Do not require an edition. Keep edition mentions, Reference
   selection, and description-only story generation unavailable in this state.
+  Require current Copilot readiness before enabling setup continuation,
+  Create, or a new folder-selection step under CHAT-73.
 
   Typing, loading history, choosing a model, and displaying saved projects
   start no model request. A deliberate Send starts exactly one isolated
@@ -1102,14 +1252,14 @@ must be approved and tested before enabling them. Unknown, stale, malformed,
 or historical actions do nothing. Except for an explicit CHAT-57 question
 answer, no A2UI action starts a model request; no A2UI action grants capture,
 edit, rights, or acceptance. A broken surface cannot hide the candidate or chat.
-See [Pack Creator](./product-packs.md#unified-pack-authoring-experience-proposed)
+See [Pack Creator](./product-packs.md#unified-pack-authoring-experience-accepted)
 and [ADR 0018](../architecture/decisions/0018-pack-authoring-in-shared-workspace.md).
 The proposed default model selection for generation is in
 [AI-22](./ai-decision-layer.md#generation-model-default-proposed); it does not
 offer the SDK `Auto` model or replace an explicit valid author choice.
 The optional Pack component/control context chip follows the binding and
 stale-target behavior in
-[Pack Creator](./product-packs.md#unified-pack-authoring-experience-proposed).
+[Pack Creator](./product-packs.md#unified-pack-authoring-experience-accepted).
 Normal Send sends the disclosed request without a second approval.
 
 #### Unified composer
@@ -2688,6 +2838,8 @@ validated actions.
   Reject stale or conflicting changes instead of silently overwriting them.
   A local canvas edit updates app state but does not start an LLM turn. Only
   an explicit message path, such as `session.send`, starts a turn.
+  CHAT-70 adds the accepted agent-awareness requirement before the next
+  action, including edits made during an active request.
 - **CHAT-19:** Canvas edits use the same typed edit operations as the
   structured editors and produce change sets with guarded Apply, Discard,
   and Undo. A user canvas action returns a validated typed event or result to
@@ -2709,6 +2861,8 @@ validated actions.
 
 - **CHAT-22:** A2UI surfaces are lightweight, transient UI in the message
   stream. Canvases are rich, persistent, purpose-built editors.
+  Both are views of shared task state under CHAT-69/70; a transient surface
+  is not the source of truth for an answer or edit.
 - **CHAT-23:** An A2UI card can open or deep-link a canvas through the
   `openCanvas` function, for example **Open in timeline** on a GateTable row
   that opens the choreography timeline at the failing action.
@@ -2796,6 +2950,12 @@ new orchestration runtime.
   data. Text inside it can't trigger an action or an approval.
 
 ## Contracts and boundaries
+
+CHAT-69 through CHAT-72 define the accepted product-wide interaction
+contract. The host owns shared task state, revision validation, and action
+authorization; Chat/A2UI and Canvas are views over that state. Agent-visible
+updates remain within the task's disclosed input and privacy contract.
+The synchronization representation and transport remain open.
 
 For the implemented M1b baseline, CHAT-32 through CHAT-39 define the approved
 native host, consent, typed replacement, and persistence contract. CHAT-40
@@ -3231,6 +3391,14 @@ warning drain, or compaction action is authorized by this first slice.
 
 ### Welcome setup contract — Proposed
 
+CHAT-73 gates setup continuation and creation as well as model Send.
+Recheck the host's current Copilot readiness before admitting a setup
+action. A restored form or saved legacy proposal grants no disconnected
+setup path. Preserve the draft and show **Connect Copilot to continue setup.**
+Read-only outcome reconciliation and opening an already-created matching
+project retain their local recovery contract; new creation writes or a new
+folder choice require the setup prerequisite.
+
 Under the accepted CHAT-64 amendment, main owns a request ID and a Home
 destination epoch for CHAT-55, separate from the retained loaded-project
 identity. Validate both before dispatch, after asynchronous preparation, and
@@ -3352,10 +3520,12 @@ action authority. Continue moves keyboard focus to **Project name**;
 Read existing version-1 Welcome records without a saved form. They already
 contain `projectName`, `projectDescription`, an optional `proposalMessageId`,
 and an optional creation attempt. Preserve these values and use the existing
-app-owned Continue/Review flow for those legacy proposals; do not invent a
-model-generated form or send a request during restoration. Allow Continue
-for a saved proposal marker or either saved field, even when details are
-partial. A pending creation attempt keeps its existing recovery path.
+guarded recovery path for those legacy proposals. Continue/Review follows
+CHAT-69's contextual A2UI/Canvas model and CHAT-73's connection prerequisite;
+do not invent a model-generated form or send a request during restoration.
+Offer Continue for a saved proposal marker or either saved field, even when details are
+partial, and keep it blocked while Copilot is disconnected. A pending
+creation attempt keeps its existing outcome-reconciliation path.
 
 Bind each creation attempt to a main-held, single-use operation identity.
 Save a creation marker with the attempt ID, project ID, name, and description
@@ -3517,6 +3687,18 @@ the wider CHAT-13 function list.
 
 ## Failure and recovery
 
+- Under CHAT-73, a lost or unavailable Copilot connection blocks setup
+  advancement, not existing local editing, saving, recovery, or deterministic
+  local checks. Preserve the task and show **Connect Copilot to continue
+  setup.** Connection recovery requires a deliberate continuation with
+  current state and approval bindings; it never replays effects.
+- Under CHAT-69 through CHAT-72, failed or unavailable A2UI preserves the
+  task, Canvas edits, and composer text. Show the failure and the available
+  Retry or Stop action. Keep supported local Canvas editing usable; do not
+  replace the workflow with a static form. Failed synchronization pauses
+  dependent agent actions until current state reaches the agent through
+  the authorized request path. Revalidate the task and revision before
+  resuming. Missing or ambiguous input follows CHAT-71.
 - Home context resolution keeps Send disabled until the backend destination
   is ready. A failure offers **Retry** and, when a project is loaded,
   **Return to project**, preserving each conversation and local work
@@ -3619,6 +3801,16 @@ Failure and recovery checks remain Planned.
 
 ## Acceptance and validation
 
+### Product-wide interaction contract — all checks Planned
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Every app workflow uses Chat/A2UI and a bound Canvas, with no static data-entry forms (CHAT-69). | Inventory Welcome, project/edition/reference authoring, component and icon Pack creation/refinement, Settings/connections/prerequisites, capture/evidence, validation, render, publish, and delivery. Cover reference URLs before and after Pack creation, icon collection scope/source/rights, optional paths, and recovery. Reject static data-entry forms and required raw schema entry; retain host action and approval controls. Exercise keyboard and screen-reader input, narrow layouts, typed replies, and direct Canvas editing. | Planned |
+| Chat/A2UI and Canvas share task state, and the agent receives Canvas edits before its next action (CHAT-70). | Edit through each view and inspect the other view and the next agent-visible state. Edit while planning, a tool call, or generation is pending; hold dependent dispatch, reject stale results, preserve newer edits, and resume from the current revision. Cover unsaved edits, owner switches, duplicate/out-of-order updates, failed synchronization, and stale A2UI. | Planned |
+| Missing or ambiguous input produces focused questions without inventing scope (CHAT-71). | Start incomplete and broad requests in each workflow. Answer through A2UI, typed Chat, and Canvas; assert confirmed answers are reused, optional inputs stay optional, suggestions remain distinct, and dependent work pauses without blocking conversation or losing a draft. | Planned |
+| Two-way binding preserves exact disclosure and host-held approval boundaries (CHAT-70/72). | Make Canvas edits outside an active request's disclosed payload; assert no automatic Send or hidden tool-result context and a paused next action with a fresh disclosed request path. Exercise changed approval inputs, denied permissions, normal-mode acceptance, credentials, capture, rights, validation, library acceptance, publish, and destructive decisions. Invalid or stale actions perform no protected effect. | Planned |
+| Setup requires connected Copilot; existing local work remains available (CHAT-73). | Exercise signed-out, disconnected, failed/checking readiness, mid-setup disconnect, saved A2UI/legacy proposals, and reconnect across Welcome, new component/icon Packs, and Settings/connections. Assert the connection-required message, no host-authored offline setup path, no new setup effect, preserved drafts, reachable Copilot connection/check actions, and deliberate continuation after a current readiness check. Keep existing-project opening, editing/saving, transaction reconciliation, author browsing, deterministic local validation, and local icon packaging available under their existing guards. Assert no artificial model request, automatic Send, or replayed creation/approval after reconnect. | Planned |
+
 ### Accepted Home and first-story fixes — all checks Planned
 
 | Criterion | How to verify | State or evidence |
@@ -3671,7 +3863,7 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Accounting-only quota reads use one owned session (CHAT-56). | Inject SDK, IPC, and clock fixtures and fail on real-client construction. Without a ready client or stored-user authentication, assert unavailable and zero session creation. With a ready client and no eligible owner, assert one coalesced session in an isolated non-project directory, no model turn or tools, the existing account-binding checks, and exact-session disconnect. After disconnect, assert non-recursive removal of that session's empty `session-state\<id>` and unused `session-state\.session-operation-locks\<id>.lock`, followed by empty `session-state\.session-operation-locks`, `session-state`, and its `accounting\config\<sessionId>` root in order. On creation failure without a returned session, assert removal of the empty config root under the same conditions. Require app ownership and unused, unlinked paths; leave unowned, foreign, nonempty, in-use, and linked paths, other files, and shared parents untouched. Do not stop a working client or depend on `deleteSession`. A genuine eligible owner needs no new session. Reject cold resume, account enumeration/switching, credential reads, and source writes. | Planned |
 | Native accounting-session behavior supports the read (CHAT-56). | In an authorized isolated native SDK check, create a no-turn accounting session, read its credential-free active account, request quota with its selected ID, and disconnect it. Inspect `session-state\<id>`, its operation lock, `session-state\.session-operation-locks`, `session-state`, and the session's `accounting\config\<sessionId>` root. Verify permitted cleanup, including removal of an empty config root after session creation fails, without stopping a working client or requiring `deleteSession` success. | Planned |
 | The quota control preserves readiness and accessible Chat controls (CHAT-56). | Renderer fixtures: checking, ready quota, unlimited, stale, missing binding, failure, and timeout. Verify labelled Fluent control/popover, keyboard activation, Escape, focus return, readable non-color status, narrow layout, unchanged readiness/Settings, and usable Send/Stop and editing when quota is unavailable. | Planned |
-| Welcome Chat works without an active project, regardless of saved-project count (CHAT-55). | Renderer fixtures with zero and two saved entries. Assert a usable composer, correct disclosure, no edition requirement, and no project-file reads. Keep manual creation usable without Copilot readiness. | Planned |
+| Welcome Chat works without an active project, regardless of saved-project count (CHAT-55/73). | Renderer fixtures with zero and two saved entries. Assert correct disclosure, no edition requirement, and no project-file reads. With connected Copilot, exercise the usable setup composer and explicit Create; while disconnected, assert the connection-required message, blocked setup advancement, preserved draft, reachable connection/check actions, and usable existing-project opening/local work. | Planned |
 | Only deliberate Send dispatches one setup request (CHAT-55). | Fake SDK: exercise typing, startup, settings, button/Enter, repeat, IME, Stop, and timeout. Assert the exact `{message}` input for the first request, `{history, message}` with only earlier sent Welcome turns for a follow-up, selected model/settings, one call, and no tools, edition chat history, or other-project data. A creation request returns a complete model-generated form even with missing details. | Planned |
 | Welcome A2UI validates the whole bounded form (CHAT-55). | Inspect fixed model instructions for the exact valid message template and validate it against the pinned schemas and Welcome profile. Supply blank, partial, and populated field values with only the two `dataModel` values changed. Assert exact field labels, paths, local action, displayed values, and `sendDataModel: false`. For a creation request, reject an empty `a2uiMessages` array with an app-owned error and retained draft, not a plain-text success or native-form fallback; a complete form with blank values remains valid. Other replies can use an empty array. Reject malformed JSON, unknown fields/actions/paths, extra or duplicate controls, wrong labels, cycles, deleted surfaces, stale context, and each size/tree limit before display. Verify the Story and question profiles still reject Welcome fields and bindings. | Planned |
 | Project setup reuses the trusted creation flow (CHAT-55). | Renderer and IPC fixtures: edit the validated form, activate **Create project**, choose a parent, and inspect the saved layout, Default edition, ownership, active snapshot, and catalog entry. Defer or fail the latest field save; assert no stale submission or picker, and retain visible edits on failure. Assert no project write before author activation and folder choice, no second model call, and no adoption of existing contents. | Planned |
@@ -3803,6 +3995,79 @@ initial helper failure and the completed verification results.
 
 ## Rollout and compatibility
 
+**Product-wide interaction amendment — Accepted.** Deliver CHAT-69 through
+CHAT-72 across the workflow inventory above. Replace static setup and
+workflow forms with contextual A2UI in Chat and bound Canvas views; preserve
+existing saved source, drafts, and capability-specific gates. The older
+Welcome form/template, manual-form recovery, and Pack fixed-form fallback
+placements are migration baselines, not alternate target workflows.
+Keep local editing, draft recovery, and deterministic local checks available
+during model or connection failure. Apply CHAT-73's accepted Copilot
+prerequisite to setup entry and continuation; replace the older offline
+manual-creation path while preserving existing local work. Architecture,
+implementation, acceptance,
+release, and deployment are separate work.
+
+### Static data-entry migration inventory
+
+The current renderer contains the following fixed data-entry workflows.
+Each must use contextual Chat/A2UI and two-way Canvas state under CHAT-69
+through CHAT-72. Source locations identify the current worktree, including
+the pending Pack patch; they are migration targets, not acceptance evidence.
+
+| User task | Confirmed source location | Current data-entry surface |
+| --- | --- | --- |
+| Create a project manually | `src\renderer\index.ts:536–554`, `14662–14700` | New-project dialog with required name and description, followed by Choose folder. |
+| Continue saved Welcome setup without an A2UI surface | `src\renderer\index.ts:5865–5975`, `7970–7983` | The no-surface review branch constructs a native name/description form. The A2UI branch uses its separate renderer. |
+| Edit project context | `src\renderer\index.ts:10876–10912` | Fixed Project details fields for name and description. |
+| Add project references | `src\renderer\index.ts:11018–11053` | Standalone URL intake and Add, outside Chat/A2UI. Browse, paste, and drop also enter the reference workflow. |
+| Add a reference before Pack creation | `src\renderer\pack-creator.ts:1994–2019` | Static reference URL form in the otherwise Chat-led Pack intake. |
+| Add a reference to a saved Pack workspace | `src\renderer\index.ts:10690–10721` | Fixed Website address field and Add reference action. |
+| Edit reference metadata | `src\renderer\index.ts:13088–13181` | Modal form for URL, title, and description; file-backed references retain title/description entry. |
+| Set up an icon collection | `src\renderer\pack-creator.ts:2033–2079` | `renderIconStart` collects collection name, version, intended contents, and public source pages in a static form. |
+| Name an icon source and record rights data | `src\renderer\pack-creator.ts:2109–2121`, `2212–2256` | Source-label entry before file selection, then license text, restrictions, and attribution fields. Explicit rights confirmations remain separate host-held decisions. |
+| Revise a component Pack brief | `src\renderer\pack-creator.ts:2549–2605` | Fixed Product name and Creation request fields with Apply brief. |
+| Configure capture and record evidence rights | `src\renderer\pack-creator.ts:2982–3001`, `3223–3243` | Saved-reference/surface/profile choices and page state, then license terms, restrictions, and attribution entry. Capture, content-review, and model-use decisions retain their existing gates. |
+| Add or edit a planned action | `src\renderer\index.ts:13749–13813` | Fixed action type, summary, and target form with Save/Cancel, built as a `div` rather than a `<form>`. |
+
+#### Controls and editors that need binding, not a form count
+
+The Chat composer (`src\renderer\index.ts:301–354`) and validated A2UI
+`TextField` rendering (`6339–6398`) are input mechanisms, not static
+data-entry workflows. Search fields, browser address/navigation controls
+(`11387–11420`), and fixed Create, Send, Stop, review, approval, and
+acceptance actions keep their distinct roles.
+
+Direct edition/narration editing (`src\renderer\index.ts:13423–13536`,
+`14089–14106`), optional Pack source/JSON editing
+(`src\renderer\pack-creator.ts:2621–2735`), image markup
+(`src\renderer\image-markup.ts`), capture redaction controls
+(`src\renderer\index.ts:11659–11678` and
+`src\renderer\pack-creator.ts:3120–3168`), and gallery selectors
+(`src\renderer\pack-preview.ts:178–230`) are purpose-built editing or
+selection surfaces. Their input elements alone do not classify them as
+static forms. They remain subject to contextual A2UI access, shared task
+state, and agent awareness before the next action.
+
+Settings also remain in scope. Voice device/shortcut/model configuration
+(`src\renderer\voice-settings.ts:66–225`), FFmpeg discovery and file
+selection (`src\renderer\video-tools-settings.ts:29–119`), project
+enrichment (`src\renderer\index.ts:9243–9345`), and preview mode
+(`src\renderer\pack-preview.ts:41–96`) need the shared interaction model.
+Read-only path displays, permission revocation
+(`src\renderer\permissions-settings.ts:18–63`), and configuration switches
+are not static text-entry forms.
+
+Copilot readiness reads stored user authentication and returns a signed-out
+state before model availability
+(`src\main\copilot.ts:700–742`). CHAT-73 resolves the setup boundary:
+connect Copilot before setup can advance. Project folder selection is a
+trusted main-process picker
+(`src\main\index.ts:1343–1348`); microphone preferences open Windows Settings
+(`src\main\index.ts:812`). Chat/A2UI initiates these platform handoffs and
+Canvas reflects permitted results. Credentials and OS consent remain with
+their existing provider/OS boundaries.
+
 **Cue-canvas amendment — Proposed.** Deliver the in-editor review region
 before removing the edition Changes tab. Reuse the existing edition canvas
 identity, proposal/applied-change state, diff data, guarded actions, and
@@ -3847,10 +4112,12 @@ uses the existing main/preload/renderer ownership and needs no new ADR.
 **Welcome project creation — Proposed.** CHAT-55 changes Welcome Chat routing
 and app-local UI metadata only. It does not change the project schema,
 physical-layout decision, existing-project opening behavior, model-selection
-persistence, or edition request/result contracts. Keep manual creation
-available without Copilot readiness. Existing version-1 Welcome records with
-no saved A2UI form keep their existing Continue/Review path and creation
-attempts; no synthetic form or automatic model request is needed. A saved
+persistence, or edition request/result contracts. CHAT-73 supersedes the
+earlier manual-creation availability without Copilot. Existing version-1
+Welcome records retain saved fields and creation attempts; Continue/Review
+requires the current setup connection prerequisite, while reconciliation
+and opening a matching committed project remain local. No synthetic form
+or automatic model request is needed. A saved
 form is an optional addition to the Welcome record. The current strict
 version-1 reader cannot read a record containing that new field; its IPC
 update path preserves an unreadable record. Require the targeted offline
@@ -3892,6 +4159,27 @@ requires an explicit reviewed catalog revision and compatibility fixtures;
 never silently enable a component or action that a newer model emits.
 
 ## Open questions and decisions
+
+**Resolved — setup connection prerequisite, 2026-11-16:** The product owner
+chose **Require Copilot for setup** through decision
+`0e666e59-d3b0-4666-8096-e769e4bfb825`. CHAT-73 records the accepted contract.
+Host-authored A2UI alone cannot advance disconnected setup. This supersedes
+the earlier offline manual-creation rule in CHAT-55; existing local editing,
+saving, recovery, and deterministic checks retain their contracts.
+Implementation and acceptance remain Planned.
+
+**State synchronization — Lead/Integrations:** Define the task/draft revision
+contract, acknowledgement and ordering rules, and how the agent receives
+permitted edits before its next action. Reconcile CHAT-70 with CHAT-50's
+single-turn immutable requests and no-unsent-context rule.
+[ADR 0008's synchronization proposal](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#task-state-synchronization--proposed)
+compares snapshots and typed edit updates. It recommends typed local commands
+with revisioned snapshots, whole-task conflict rejection, and a fresh
+disclosed Send after an edit invalidates running model work. The approach
+awaits product-owner approval; acceptance remains Planned. Capability
+envelopes that cannot represent a required edit need an explicit context
+amendment before dependent model work proceeds. The proposal does not
+silently change SDK ownership, outbound context, or persistence.
 
 **Project history entry point — Lead/product owner:** PVH-14/15 currently
 name a Changes canvas. The proposed removal is for edition Changes tabs.

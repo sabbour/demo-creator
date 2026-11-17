@@ -5,6 +5,15 @@
 The author approved this direction on 2026-11-10. Implementation and
 validation remain Planned.
 
+**Product-wide interaction amendment:** The accepted
+[CHAT-69 through CHAT-72](../../specs/chat-and-agent-ui.md#product-wide-interaction-contract--accepted)
+contract replaces static workflow forms and the earlier fixed-form fallback.
+Detailed synchronization architecture remains open.
+
+**Copilot setup prerequisite — Accepted on 2026-11-16:** CHAT-73 also gates
+new or continued component/icon Pack setup. Implementation and acceptance
+remain Planned.
+
 ## Context
 
 At the time of this decision, Pack creation had its own form and browser
@@ -61,24 +70,44 @@ The accepted CHAT-57 question surface may start a disclosed model request
 only when the author explicitly activates a host-bound answer control.
 Do not relabel existing native cards as A2UI.
 
-The author approved the Pack action placements. Keep New/Create, reference
-add/remove/open, and app-owned browser navigation, takeover, return, and close
-as fixed host controls. Use A2UI in Pack Chat for capture, rights, and evidence
-where supported, with fixed host fallback. Questions and refinement use Pack
-Chat/A2UI; Send, Stop, and attachments reuse fixed Chat controls.
+Apply the accepted product-wide interaction contract to Pack action
+placements. New Pack opens Pack Chat. Fixed host Create confirms the
+current Pack Canvas scope. Reference, icon collection, capture, and rights
+data collection use contextual A2UI and two-way-bound Canvas state.
+Fixed add/remove/open and approval actions keep their approved roles.
+Unavailable A2UI data collection pauses the affected workflow and preserves
+work instead of opening a static fallback form.
+CHAT-73 requires connected Copilot for setup advancement and a visible
+connection-required reason while disconnected. Preserve existing local
+draft editing, saving/recovery, deterministic validation, and icon packaging
+under their existing gates; no artificial model request is required for
+those local operations. Reconnection needs deliberate continuation with
+current state and approvals, not replayed creation or acceptance.
+App-owned browser navigation, takeover, return, and close remain host
+controls. Questions and refinement use Pack Chat/A2UI; Send, Stop, and
+attachments reuse fixed Chat controls.
 
 Keep target select/remove as fixed gallery/list controls with a revision-bound
 Chat chip. Put draft change acceptance or rejection on an inline Pack Chat
-card. Keep fixture, theme, and scale controls fixed in the gallery. Use
+card. Bind fixture, theme, and scale edits from A2UI and gallery Canvas
+controls to the same task state. Use
 contextual A2UI for validate/retry and a fixed **Review findings** control in
-the candidate header; library acceptance stays fixed in the candidate header.
+the candidate header. Library acceptance stays fixed in the candidate
+header, with exact-version review reflected in Canvas and the existing
+hash-bound validation gates.
 Save, discard, close, and delete remain fixed host controls. Required one-time
 confirmations are inline, never modal; destructive consent is never remembered.
 The host validates and authorizes A2UI actions. These placements do not merge
 Pack and Project conversations or weaken their Canvas, permission, and
 acceptance boundaries. Implementation and validation remain Planned; the
-[Pack specification](../../specs/product-packs.md#unified-pack-authoring-experience-proposed)
+[Pack specification](../../specs/product-packs.md#unified-pack-authoring-experience-accepted)
 defines the complete placement contract.
+
+Pack Canvas edits and Chat/A2UI answers update the same app-owned task
+state. The agent receives permitted edits before its next action under
+CHAT-70. Preserve separate Pack/Project ownership and immutable request
+disclosure; pause stale dependent work rather than silently changing an
+active request or discarding newer author edits.
 
 This accepts a Pack-scoped extension to ADR 0008's later canvas/session
 design, not a change to its accepted M1b foundation. Preserve its one explicit
@@ -87,7 +116,7 @@ may perform bounded tool exchanges within its disclosed request; later chat
 Sends use a new owner. Newly selected evidence follows existing review rules,
 and protected actions keep their own approvals. Normal Send authorizes its
 disclosed model request without a second approval. The
-[Pack specification](../../specs/product-packs.md#pack-creator-workflow-proposed)
+[Pack specification](../../specs/product-packs.md#pack-creator-workflow-accepted)
 defines the interaction and failure states.
 
 ## Consequences

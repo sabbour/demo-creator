@@ -107,6 +107,17 @@ const api: DesktopApi = {
   stopPackChat: (request) => ipcRenderer.invoke(packChannels.chatStop, request),
   acceptPackChatChangeSet: (request) => ipcRenderer.invoke(packChannels.chatAcceptChangeSet, request),
   rejectPackChatChangeSet: (request) => ipcRenderer.invoke(packChannels.chatRejectChangeSet, request),
+  startPackIntake: (intakeId) => ipcRenderer.invoke(packChannels.intakeStart, intakeId),
+  getPackIntake: () => ipcRenderer.invoke(packChannels.intakeCurrent),
+  savePackIntakeDraft: (intakeId, draft) =>
+    ipcRenderer.invoke(packChannels.intakeSaveDraft, intakeId, draft),
+  preparePackIntake: (request) => ipcRenderer.invoke(packChannels.intakePrepare, request),
+  sendPackIntake: (request) => ipcRenderer.invoke(packChannels.intakeSend, request),
+  stopPackIntake: (request) => ipcRenderer.invoke(packChannels.intakeStop, request),
+  answerPackIntakeQuestion: (request) => ipcRenderer.invoke(packChannels.intakeAnswer, request),
+  addPackIntakeReference: (request) => ipcRenderer.invoke(packChannels.intakeAddReference, request),
+  cancelPackIntake: (intakeId) => ipcRenderer.invoke(packChannels.intakeCancel, intakeId),
+  createPackWorkspaceFromIntake: (request) => ipcRenderer.invoke(packChannels.intakeCreate, request),
   onPackWorkspaceChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, snapshot: PackWorkspaceSnapshotV1) => listener(snapshot);
     ipcRenderer.on(packChannels.changed, handler);

@@ -8,7 +8,6 @@ import type {
   PackCreatorCommandV1,
   PackBriefV1,
   PackCreationTaskV1,
-  PackWorkspaceIntakeV1,
   PackWorkspaceSnapshotV1,
 } from "../src/shared/pack-creator.js";
 import { packBriefSchemaV1 } from "../src/shared/pack-creator.js";
@@ -37,6 +36,11 @@ import {
 import { settingsRow, settingsSection } from "../src/renderer/settings-layout.js";
 import { packPreviewStateSchemaV1 } from "../src/shared/pack-runtime.js";
 import type { PackPreviewSettingsStatusV1 } from "../src/shared/pack-preview-settings.js";
+import {
+  createPackIntakeState,
+  type PackIntakeCreateRequestV1,
+  type PackIntakeStateV1,
+} from "../src/shared/pack-intake.js";
 
 let packCreatorUi: typeof import("../src/renderer/pack-creator.js");
 let rendererContext: Record<string, unknown>;
@@ -363,6 +367,11 @@ before(async () => {
 });
 
 function createMounted(options: {
+  getPackIntakeState?: PackCreatorOptions["getPackIntakeState"];
+  onStartPackIntake?: PackCreatorOptions["onStartPackIntake"];
+  onCancelPackIntake?: PackCreatorOptions["onCancelPackIntake"];
+  onAddPackIntakeReference?: PackCreatorOptions["onAddPackIntakeReference"];
+  onCreatePackIntake?: PackCreatorOptions["onCreatePackIntake"];
   getPackWorkspace?: PackCreatorOptions["api"]["getPackWorkspace"];
   createPackWorkspace?: PackCreatorOptions["api"]["createPackWorkspace"];
   listPackWorkspaces?: PackCreatorOptions["api"]["listPackWorkspaces"];
@@ -558,6 +567,13 @@ function createMounted(options: {
   };
   const dispose = packCreatorUi.mountPackCreator(root as unknown as HTMLElement, {
     api,
+    ...(options.getPackIntakeState ? { getPackIntakeState: options.getPackIntakeState } : {}),
+    ...(options.onStartPackIntake ? { onStartPackIntake: options.onStartPackIntake } : {}),
+    ...(options.onCancelPackIntake ? { onCancelPackIntake: options.onCancelPackIntake } : {}),
+    ...(options.onAddPackIntakeReference
+      ? { onAddPackIntakeReference: options.onAddPackIntakeReference }
+      : {}),
+    ...(options.onCreatePackIntake ? { onCreatePackIntake: options.onCreatePackIntake } : {}),
     getCopilotState: () => copilotState,
     refreshCopilot: async () => {},
     getDemoTarget: options.getDemoTarget ?? (() => null),
@@ -600,33 +616,8 @@ function findButton(root: MockElement, label: string): MockElement {
   return button;
 }
 
-function selectComponentPackKind(root: MockElement): void {
-  findButton(root, "New Pack").click();
-  const choice = findById(root, "pack-kind-components");
-  assert.ok(choice);
-  choice.checked = true;
-  choice.dispatch("change");
-}
-
 function selectIconPackKind(root: MockElement): void {
-  findButton(root, "New Pack").click();
-  const choice = findById(root, "pack-kind-icons");
-  assert.ok(choice);
-  choice.checked = true;
-  choice.dispatch("change");
-}
-
-function fillCreateForm(root: MockElement): void {
-  selectComponentPackKind(root);
-  for (const [id, value] of [
-    ["pack-create-product-name", "Product New"],
-    ["pack-create-surfaces", "Website home\nReusable button collection"],
-  ] as const) {
-    const control = findById(root, id);
-    assert.ok(control);
-    control.value = value;
-    control.dispatch("input");
-  }
+  findButton(root, "New icon collection").click();
 }
 
 function deferred<T>() {
@@ -635,6 +626,21 @@ function deferred<T>() {
     resolve = resolvePromise;
   });
   return { promise, resolve };
+}
+
+function makePackIntake(
+  intakeId: string,
+  productName = "",
+  surfaces: string[] = [],
+  references: string[] = [],
+  revision = 0,
+): PackIntakeStateV1 {
+  const state = createPackIntakeState(intakeId);
+  return {
+    ...state,
+    revision,
+    scope: { productName, surfaces, references },
+  };
 }
 
 async function flushPromises(): Promise<void> {
@@ -1359,19 +1365,56 @@ test("build status reports backend result without claiming a preview", () => {
   assert.equal(packCreatorUi.packBuildStatusText(blocked), "Build blocked: Fixture build is blocked.");
 });
 
-test("technical intake settings stay inside Advanced settings", async () => {
-  const mounted = createMounted({ getPackWorkspace: async () => null });
+test("New Pack starts a Chat intake without a blocking product or surface form", async () => {
+  let intake: PackIntakeStateV1 | null = null;
+  let starts = 0;
+  const intakeMounted = createMounted({
+    getPackIntakeState: () => intake,
+    onStartPackIntake: async () => {
+      starts++;
+      intake = createPackIntakeState("intake-ui");
+      return intake;
+    },
+  });
   await flushPromises();
-  selectComponentPackKind(mounted.root);
-  const advanced = mounted.root.descendants().find((element) => element.tagName === "details");
-  assert.ok(advanced);
-  assert.equal(advanced.contains(findById(mounted.root, "pack-create-width")), true);
-  assert.equal(advanced.contains(findById(mounted.root, "pack-create-height")), true);
-  mounted.dispose();
+  findButton(intakeMounted.root, "New Pack").click();
+  await flushPromises();
+
+  assert.equal(starts, 1);
+  assert.match(intakeMounted.root.textContent, /Pack Chat gathers the details/u);
+  assert.match(intakeMounted.root.textContent, /Not confirmed/u);
+  assert.equal(findById(intakeMounted.root, "pack-create-product-name"), undefined);
+  assert.equal(findById(intakeMounted.root, "pack-create-surfaces"), undefined);
+  assert.equal(findButton(intakeMounted.root, "Create Pack").disabled, true);
+  intakeMounted.dispose();
 });
 
-test("Packs opens to a library-first empty state with one New Pack path", async () => {
-  const mounted = createMounted();
+test("Packs reflects Chat-confirmed scope in the Canvas before creating the Pack", async () => {
+  let intake: PackIntakeStateV1 | null = null;
+  let requested: PackIntakeCreateRequestV1 | null = null;
+  const createdBase = makeSnapshot("workspace-created-from-intake", 0, null);
+  const created: PackWorkspaceSnapshotV1 = {
+    ...createdBase,
+    brief: {
+      ...createdBase.brief,
+      product: { productId: "product-confirmed", name: "Confirmed product" },
+      surfaces: [
+        { surfaceId: "overview", description: "Overview" },
+        { surfaceId: "list", description: "List" },
+      ],
+    },
+  };
+  const mounted = createMounted({
+    getPackIntakeState: () => intake,
+    onStartPackIntake: async () => {
+      intake = makePackIntake("intake-confirmed");
+      return intake;
+    },
+    onCreatePackIntake: async (request) => {
+      requested = request;
+      return created;
+    },
+  });
   await flushPromises();
 
   assert.equal(mounted.root.querySelectorAll("h1").length, 1);
@@ -1382,18 +1425,26 @@ test("Packs opens to a library-first empty state with one New Pack path", async 
   assert.equal(mounted.root.descendants().some((element) => element.textContent === "Refresh"), false);
 
   findButton(mounted.root, "New Pack").click();
+  await flushPromises();
   assert.equal(mounted.root.querySelector("h1")?.textContent, "New Pack");
-  assert.ok(findById(mounted.root, "pack-kind-components"));
-  assert.ok(findById(mounted.root, "pack-kind-icons"));
   assert.equal(findById(mounted.root, "pack-create-product-name"), undefined);
+  assert.equal(findButton(mounted.root, "Create Pack").disabled, true);
+  intake = makePackIntake("intake-confirmed", "Confirmed product",
+    ["Overview", "List"], ["https://example.com/docs/"], 3);
+  mounted.dispose.refresh();
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Confirmed product/u);
+  assert.match(mounted.root.textContent, /Overview, List/u);
+  assert.match(mounted.root.textContent, /https:\/\/example\.com\/docs\//u);
+  assert.equal(findButton(mounted.root, "Create Pack").disabled, false);
 
-  const componentChoice = findById(mounted.root, "pack-kind-components");
-  assert.ok(componentChoice);
-  componentChoice.checked = true;
-  componentChoice.dispatch("change");
-  assert.ok(findById(mounted.root, "pack-create-product-name"));
-  const createButton = findButton(mounted.root, "Create Pack");
-  assert.equal(createButton.parentElement?.parentElement?.className, "pack-actions");
+  findButton(mounted.root, "Create Pack").click();
+  await flushPromises();
+  assert.deepEqual(JSON.parse(JSON.stringify(requested)), {
+    intakeId: "intake-confirmed",
+    revision: 3,
+  });
+  assert.equal(mounted.root.querySelector("h1")?.textContent, "Confirmed product");
   assert.equal(mounted.root.querySelectorAll("h1").length, 1);
   mounted.dispose();
 });
@@ -1727,31 +1778,35 @@ test("saved drafts open by name and keep a newer workspace event", async () => {
 
 test("a create event before its result allows the authoritative same-workspace result", async () => {
   const createResult = deferred<PackWorkspaceSnapshotV1>();
-  let requestedIntake: PackWorkspaceIntakeV1 | null = null;
+  const intake = makePackIntake("intake-create-race", "Product New",
+    ["Website home", "Reusable button collection"], [], 2);
+  let requestedIntake: PackIntakeCreateRequestV1 | null = null;
   const mounted = createMounted({
-    createPackWorkspace: (intake) => {
-      requestedIntake = intake;
+    getPackIntakeState: () => intake,
+    onStartPackIntake: async () => intake,
+    onCreatePackIntake: (request) => {
+      requestedIntake = request;
       return createResult.promise;
     },
   });
   await flushPromises();
-  fillCreateForm(mounted.root);
+  findButton(mounted.root, "New Pack").click();
+  await flushPromises();
+  mounted.dispose.refresh();
+  await flushPromises();
   findButton(mounted.root, "Create Pack").click();
 
   mounted.emit(makeSnapshot("workspace-create-race", 0, null));
-  const actualIntake = requestedIntake as PackWorkspaceIntakeV1 | null;
+  const actualIntake = requestedIntake as PackIntakeCreateRequestV1 | null;
   assert.ok(actualIntake);
   assert.deepEqual(JSON.parse(JSON.stringify(actualIntake)), {
-    schemaVersion: 1,
-    productName: "Product New",
-    surfaces: ["Website home", "Reusable button collection"],
-    references: [],
-    advanced: { width: 1280, height: 800, theme: "light" },
+    intakeId: "intake-create-race",
+    revision: 2,
   });
   const createdBrief: PackBriefV1 = {
     ...makeSnapshot("workspace-create-race", 1, null).brief,
-    product: { productId: "product-new", name: actualIntake.productName },
-    surfaces: actualIntake.surfaces.map((description, index) => ({
+    product: { productId: "product-new", name: intake.scope.productName },
+    surfaces: intake.scope.surfaces.map((description, index) => ({
       surfaceId: `surface-${index + 1}`,
       description,
     })),
@@ -1826,11 +1881,17 @@ test("the creation task starts and stops from the Pack workspace", async () => {
 
 test("a late create result cannot replace a different workspace event", async () => {
   const createResult = deferred<PackWorkspaceSnapshotV1>();
+  const intake = makePackIntake("intake-late-create", "Product New", ["Website home"]);
   const mounted = createMounted({
-    createPackWorkspace: () => createResult.promise,
+    getPackIntakeState: () => intake,
+    onStartPackIntake: async () => intake,
+    onCreatePackIntake: () => createResult.promise,
   });
   await flushPromises();
-  fillCreateForm(mounted.root);
+  findButton(mounted.root, "New Pack").click();
+  await flushPromises();
+  mounted.dispose.refresh();
+  await flushPromises();
   findButton(mounted.root, "Create Pack").click();
   const newerBase = makeSnapshot("workspace-newer", 7, null);
   const newer = {

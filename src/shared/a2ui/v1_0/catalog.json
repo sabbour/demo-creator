@@ -93,6 +93,18 @@
       },
       "required": ["@call", "args"]
     },
+    "answerQuestion": {
+      "type": "object",
+      "description": "Select a suggested answer in the current Pack Chat.",
+      "returnType": "void",
+      "allowedCallers": "rendererOnly",
+      "requiresUserActivation": true,
+      "properties": {
+        "@call": { "const": "answerQuestion" },
+        "args": { "type": "object", "properties": {}, "additionalProperties": false }
+      },
+      "required": ["@call", "args"]
+    },
     "submitProjectSetup": {
       "type": "object",
       "description": "Submit the current Welcome project setup form for app-owned validation and project creation.",
@@ -120,6 +132,7 @@
       "oneOf": [
         { "$ref": "#/functions/reviewStory" },
         { "$ref": "#/functions/openCurrentEditor" },
+        { "$ref": "#/functions/answerQuestion" },
         { "$ref": "#/functions/submitProjectSetup" }
       ]
     }

@@ -76,7 +76,7 @@ const buttonComponent = z.object({
   variant: z.enum(["default", "primary", "borderless"]).optional(),
   action: z.object({
     functionCall: z.object({
-      "@call": z.enum(["reviewStory", "openCurrentEditor"]),
+      "@call": z.enum(["reviewStory", "openCurrentEditor", "answerQuestion"]),
       catalogId: z.literal(a2uiCatalogId).optional(),
       args: emptyArguments
     }).strict()
@@ -240,7 +240,7 @@ export const a2uiWelcomeMessagesSchema = z.array(a2uiWelcomeMessageSchema).max(3
 export type A2UIChatComponent = z.infer<typeof a2uiChatComponentSchema>;
 export type A2UIChatMessage = z.infer<typeof a2uiChatMessageSchema>;
 export type A2UIChatMessages = z.infer<typeof a2uiChatMessagesSchema>;
-export type A2UIChatAction = "reviewStory" | "openCurrentEditor";
+export type A2UIChatAction = "reviewStory" | "openCurrentEditor" | "answerQuestion";
 export type A2UIWelcomeComponent = z.infer<typeof a2uiWelcomeComponentSchema>;
 export type A2UIWelcomeMessage = z.infer<typeof a2uiWelcomeMessageSchema>;
 export type A2UIWelcomeForm = {

@@ -2,6 +2,11 @@
 
 **Status:** Proposed.
 
+**Copilot setup prerequisite:** Accepted on 2026-11-16 under CHAT-73 and
+[ADR 0008](./0008-chat-with-a2ui-surfaces-and-canvases.md#copilot-setup-prerequisite--accepted-on-2026-11-16).
+The wider per-provider connection architecture remains Proposed.
+Implementation and acceptance remain Planned.
+
 ## Context
 
 Demo Creator calls four groups of services: GitHub and GitHub Copilot,
@@ -44,6 +49,17 @@ Decision drivers:
 
 ## Decision
 
+**Accepted interaction amendment:** Setup uses contextual A2UI in Chat and
+a two-way-bound Canvas under CHAT-69 through CHAT-73. Current host-confirmed
+Copilot readiness is required before setup starts or advances. Show
+**Connect Copilot to continue setup.** while disconnected; host-authored
+A2UI alone cannot advance setup. Keep Copilot connection/sign-in and
+readiness checks reachable, with credentials in their existing provider/OS
+boundaries. Preserve existing local editing, saving, recovery, and
+deterministic local checks; successful checks cannot advance blocked setup.
+Reconnection requires deliberate continuation and current approvals.
+
+**Wider connection architecture — Proposed:**
 Choose option 4. A setup and connections wizard runs on first start and from
 **Settings**. It shows each connection's status, tests it, and disables
 dependent features with a reason. Every connection uses the author's delegated

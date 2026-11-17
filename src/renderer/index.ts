@@ -50,6 +50,14 @@ import type {
 import type { PackIconCollectionWorkspaceSnapshotV2 } from "../shared/pack-icon-collection.js";
 import type { PackWorkspaceListItemV1 } from "../shared/pack-creator-api.js";
 import type { PackWorkspaceOwner } from "../shared/pack-workspace-ipc.js";
+import type {
+  PackIntakeAnswerRequestV1,
+  PackIntakeA2UISurfaceV1,
+  PackIntakeCreateRequestV1,
+  PackIntakeReferenceRequestV1,
+  PackIntakeReviewV1,
+  PackIntakeStateV1,
+} from "../shared/pack-intake.js";
 import type { StagedImageAnnotations } from "../shared/image-annotations.js";
 import type { AutosaveState } from "../shared/autosave.js";
 import {
@@ -928,7 +936,7 @@ let m1dLayoutSequence = 0;
 let packScreen = false;
 let packExitGuard: (() => Promise<boolean>) | null = null;
 let packCreatorHost: HTMLElement | null = null;
-let disposePackCreator: (() => void) | null = null;
+let disposePackCreator: (((() => void) & { refresh(): void }) | null) = null;
 let packBusy = false;
 let packOperation: Promise<void> | null = null;
 let packNotice = "";
@@ -941,6 +949,10 @@ let packReferenceGeneration = 0;
 let packReferencePanel: HTMLElement | null = null;
 let packEditorPanel: HTMLElement | null = null;
 let packChatState: PackChatStateV1 | null = null;
+let packIntakeState: PackIntakeStateV1 | null = null;
+let packIntakeReview: PackIntakeReviewV1 | null = null;
+let packIntakeRequestId: string | null = null;
+let packIntakeRequestActive = false;
 let packChatWorkspaceId = "";
 let packChatReview: PackChatReviewV1 | null = null;
 let packChatRequestId: string | null = null;
@@ -3542,10 +3554,12 @@ function renderChatPanel(): void {
   renderM1dPageSnapshotChip();
   if (isPackChat) mustGet<HTMLElement>("#chat-page-snapshot").replaceChildren();
   const messageLabel = chatMessageInput.closest("label")?.querySelector("span");
+  const isPackIntake = isPackChat && Boolean(packIntakeState && !packChatWorkspaceSnapshot);
   if (messageLabel) messageLabel.textContent = isPackChat ? "Message Pack Chat" : isWelcome
     ? "Message to help set up a project"
     : "Describe the story change";
-  chatMessageInput.placeholder = isPackChat ? "Ask about this Pack or describe a change…"
+  chatMessageInput.placeholder = isPackIntake ? "Describe the Pack you want…"
+    : isPackChat ? "Ask about this Pack or describe a change…"
     : isWelcome
     ? "Describe the project you want to create…"
     : "Describe the story change…";
@@ -4903,25 +4917,31 @@ function replacePackChatState(state: PackChatStateV1): void {
 }
 
 function queuePackChatDraftSave(): void {
-  if (!packChatState || !packChatWorkspaceSnapshot ||
-      packChatState.workspaceId !== packChatWorkspaceSnapshot.workspaceId) return;
-  packChatState = { ...packChatState, draft: chatMessageInput.value };
+  const intake = packIntakeState && !packChatWorkspaceSnapshot ? packIntakeState : null;
+  if (!intake && (!packChatState || !packChatWorkspaceSnapshot ||
+      packChatState.workspaceId !== packChatWorkspaceSnapshot.workspaceId)) return;
+  if (intake) packIntakeState = { ...intake, draft: chatMessageInput.value };
+  else packChatState = { ...packChatState!, draft: chatMessageInput.value };
   const generation = ++packChatDraftGeneration;
   if (packChatDraftSaveTimer !== null) window.clearTimeout(packChatDraftSaveTimer);
   packChatDraftSaveTimer = window.setTimeout(() => {
     packChatDraftSaveTimer = null;
     const snapshot = packChatWorkspaceSnapshot;
-    const draft = packChatState?.draft;
-    if (!snapshot || draft === undefined || !packScreen) return;
-    void window.demoCreator.savePackChatDraft(packChatWorkspaceBinding(snapshot), draft)
-      .then((state) => {
-        if (generation === packChatDraftGeneration) replacePackChatState(state);
-      })
-      .catch((error: unknown) => {
-        if (generation !== packChatDraftGeneration) return;
-        packChatNotice = error instanceof Error ? error.message : "Pack Chat draft could not be saved.";
-        renderChatPanel();
-      });
+    const intakeId = packIntakeState && !snapshot ? packIntakeState.intakeId : null;
+    const draft = intakeId ? packIntakeState?.draft : packChatState?.draft;
+    if (draft === undefined || !packScreen) return;
+    const save = intakeId
+      ? window.demoCreator.savePackIntakeDraft(intakeId, draft)
+      : snapshot ? window.demoCreator.savePackChatDraft(packChatWorkspaceBinding(snapshot), draft) : null;
+    void save?.then((state) => {
+      if (generation !== packChatDraftGeneration) return;
+      if ("intakeId" in state) packIntakeState = state;
+      else replacePackChatState(state);
+    }).catch((error: unknown) => {
+      if (generation !== packChatDraftGeneration) return;
+      packChatNotice = error instanceof Error ? error.message : "Pack Chat draft could not be saved.";
+      renderChatPanel();
+    });
   }, 300);
 }
 
@@ -4947,6 +4967,108 @@ async function preparePackChatMessage(): Promise<void> {
     packChatNotice = error instanceof Error ? error.message : "Pack Chat could not prepare this message.";
   } finally {
     packChatBusy = false;
+    renderChatPanel();
+  }
+}
+
+async function preparePackIntakeMessage(): Promise<void> {
+  const intake = packIntakeState;
+  if (!intake || packChatWorkspaceSnapshot || packChatBusy || !copilotReady ||
+      !selectedModelId || localVoiceController?.sendBlocked) return;
+  const message = chatMessageInput.value.trim();
+  if (!message) return;
+  packChatBusy = true;
+  packChatNotice = "";
+  packIntakeReview = null;
+  if (packChatDraftSaveTimer !== null) {
+    window.clearTimeout(packChatDraftSaveTimer);
+    packChatDraftSaveTimer = null;
+  }
+  renderChatPanel();
+  try {
+    packIntakeReview = await window.demoCreator.preparePackIntake({
+      intakeId: intake.intakeId,
+      revision: intake.revision,
+      message,
+      modelId: selectedModelId,
+    });
+    packIntakeState = await window.demoCreator.getPackIntake() ?? packIntakeState;
+  } catch (error) {
+    packChatNotice = error instanceof Error ? error.message : "Pack Chat could not prepare this message.";
+  } finally {
+    packChatBusy = false;
+    disposePackCreator?.refresh();
+    renderChatPanel();
+  }
+}
+
+async function sendReviewedPackIntake(): Promise<void> {
+  const review = packIntakeReview;
+  if (!review || packChatBusy || localVoiceController?.sendBlocked) return;
+  packChatBusy = true;
+  packIntakeRequestActive = true;
+  packIntakeRequestId = review.reviewId;
+  packChatNotice = "";
+  packIntakeReview = null;
+  renderChatPanel();
+  packChatBusy = false;
+  try {
+    const state = await window.demoCreator.sendPackIntake({
+      intakeId: review.intakeId,
+      reviewId: review.reviewId,
+    });
+    packIntakeState = state;
+    chatMessageInput.value = state.draft;
+    composerValueBeforeInput = state.draft;
+    resizeChatComposer();
+  } catch (error) {
+    packChatNotice = error instanceof Error ? error.message : "Pack Chat could not send this message.";
+  } finally {
+    packChatBusy = false;
+    packIntakeRequestActive = false;
+    packIntakeRequestId = null;
+    disposePackCreator?.refresh();
+    renderChatPanel();
+  }
+}
+
+async function stopPackIntakeRequest(): Promise<void> {
+  const intake = packIntakeState;
+  if (!intake || !packIntakeRequestId || packChatBusy) return;
+  packChatBusy = true;
+  renderChatPanel();
+  try {
+    const state = await window.demoCreator.stopPackIntake({
+      intakeId: intake.intakeId,
+      requestId: packIntakeRequestId,
+    });
+    packIntakeState = state;
+    chatMessageInput.value = state.draft;
+    composerValueBeforeInput = state.draft;
+    resizeChatComposer();
+  } catch (error) {
+    packChatNotice = error instanceof Error ? error.message : "Pack Chat could not stop the request.";
+  } finally {
+    packChatBusy = false;
+    packIntakeRequestActive = false;
+    packIntakeRequestId = null;
+    disposePackCreator?.refresh();
+    renderChatPanel();
+  }
+}
+
+async function answerPackIntakeQuestion(request: PackIntakeAnswerRequestV1): Promise<void> {
+  if (!packIntakeState || packChatBusy || packIntakeRequestActive) return;
+  try {
+    const state = await window.demoCreator.answerPackIntakeQuestion(request);
+    packIntakeState = state;
+    packIntakeReview = null;
+    chatMessageInput.value = state.draft;
+    composerValueBeforeInput = state.draft;
+    resizeChatComposer();
+    renderChatPanel();
+  } catch (error) {
+    packChatNotice = error instanceof Error ? error.message : "This Pack Chat answer is no longer available.";
     renderChatPanel();
   }
 }
@@ -5036,29 +5158,39 @@ async function updatePackChatChangeSet(
 }
 
 function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean): void {
-  chatHistory.setAttribute("aria-busy", String(packChatRequestActive || packChatBusy));
+  chatHistory.setAttribute("aria-busy", String(
+    packChatRequestActive || packIntakeRequestActive || packChatBusy,
+  ));
   chatHistory.setAttribute("aria-live", "polite");
   const nodes: HTMLElement[] = [];
   const snapshot = packChatWorkspaceSnapshot;
-  if (!snapshot) {
+  const intake = !snapshot ? packIntakeState : null;
+  const messages = snapshot
+    ? packChatState?.workspaceId === snapshot.workspaceId ? packChatState.messages : []
+    : intake?.messages ?? [];
+  if (!snapshot && !intake) {
     const empty = emptyState("copilot", "Open a Pack to start Pack Chat",
       "Create a Pack or open a saved draft. Pack Chat keeps its history with that workspace.");
     empty.classList.add("chat-empty");
     nodes.push(empty);
-  } else if (!packChatState || packChatState.workspaceId !== snapshot.workspaceId) {
+  } else if (snapshot && (!packChatState || packChatState.workspaceId !== snapshot.workspaceId)) {
     const progress = document.createElement("article");
     progress.className = "chat-message chat-message-assistant chat-progress";
     progress.append(fluentChatProgress("Loading Pack Chat…"));
     nodes.push(progress);
-  } else if (!packChatState.messages.length) {
-    const empty = emptyState("copilot", `Ask about ${snapshot.brief.product.name}`,
-      "kind" in snapshot
+  } else if (!messages.length) {
+    const empty = emptyState("copilot", snapshot
+      ? `Ask about ${snapshot.brief.product.name}`
+      : "Describe the Pack",
+      snapshot && "kind" in snapshot
         ? "Pack Chat uses this icon collection brief and selected icon details. Original file bytes stay local."
-        : "Pack Chat uses this Pack brief, its current candidate, and selected Pack evidence.");
+        : snapshot
+          ? "Pack Chat uses this Pack brief, its current candidate, and selected Pack evidence."
+          : "Describe the Pack you want. Pack Chat will ask for missing details.");
     empty.classList.add("chat-empty");
     nodes.push(empty);
   }
-  for (const entry of packChatState?.messages ?? []) {
+  for (const entry of messages) {
     const item = document.createElement("article");
     item.className = `chat-message chat-message-${entry.role}`;
     item.setAttribute("aria-label", entry.role === "user" ? "Pack Chat message" : "Pack Chat response");
@@ -5069,6 +5201,13 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
     } else {
       body.append(renderChatMarkdown(entry.text, (url) =>
         run(() => window.demoCreator.openExternalLink(url))));
+      if (!snapshot && intake && "a2uiSurface" in entry && entry.a2uiSurface) {
+        body.append(renderPackIntakeA2UISurface(entry.a2uiSurface as PackIntakeA2UISurfaceV1));
+      }
+      if (!snapshot && intake && "a2uiUnavailable" in entry && entry.a2uiUnavailable) {
+        body.append(textElement("p", "Answer in Chat. The interactive choices are unavailable.",
+          "chat-message-outcome"));
+      }
     }
     if (entry.status !== "complete") {
       body.append(textElement("span",
@@ -5076,14 +5215,14 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
           : entry.status === "stopped" ? "Stopped" : "Failed",
         "chat-message-outcome"));
     }
-    for (const changeSet of packChatState?.changeSets.filter((item) =>
+    for (const changeSet of (snapshot ? packChatState?.changeSets : [])?.filter((item) =>
       item.requestId === entry.requestId) ?? []) {
       body.append(renderPackChatChangeSet(changeSet));
     }
     item.append(body);
     nodes.push(item);
   }
-  if (packChatRequestActive) {
+  if (packChatRequestActive || packIntakeRequestActive) {
     const progress = document.createElement("article");
     progress.className = "chat-message chat-message-assistant chat-progress";
     progress.setAttribute("role", "status");
@@ -5170,7 +5309,50 @@ function renderPackChatLiveCard(): void {
     notice.setAttribute("role", "status");
     chatLiveCard.append(notice);
   }
-  if (packChatReview) {
+  if (packIntakeReview) {
+    const model = modelChoices.find((choice) => choice.id === packIntakeReview?.modelId);
+    const exactRequest = document.createElement("details");
+    exactRequest.append(
+      textElement("summary", "Show exact request"),
+      textElement("pre", packIntakeReview.prompt, "chat-message-text"),
+    );
+    chatLiveCard.append(
+      textElement("h3", "Review Pack Chat message"),
+      textElement("p", packIntakeReview.contextSummary, "chat-card-context"),
+      textElement("p", `Model: ${model?.name ?? "Selected model"}.`, "chat-card-context"),
+      textElement("p", packIntakeReview.message, "chat-message-text"),
+      exactRequest,
+    );
+    const actions = document.createElement("div");
+    actions.className = "chat-card-actions";
+    actions.append(
+      button("Send reviewed message", () => void run(sendReviewedPackIntake), {
+        className: "button button-primary",
+        disabled: packChatBusy || packIntakeRequestActive || Boolean(localVoiceController?.sendBlocked),
+      }),
+      button("Edit message", () => {
+        packIntakeReview = null;
+        renderChatPanel();
+        chatMessageInput.focus();
+      }, { className: "button button-quiet", disabled: packChatBusy }),
+    );
+    chatLiveCard.append(actions);
+  } else if (packIntakeRequestActive) {
+    chatLiveCard.append(
+      textElement("h3", "Pack Chat is responding"),
+      textElement("p", "Pack Chat uses this Pack intake only.", "chat-card-context"),
+      button("Stop response", () => void run(stopPackIntakeRequest), {
+        className: "button button-quiet",
+        disabled: packChatBusy,
+      }),
+    );
+  } else if (packIntakeState && !packChatWorkspaceSnapshot) {
+    chatLiveCard.append(
+      textElement("h3", "Pack Chat"),
+      textElement("p", "Describe the Pack you want. Chat will ask for missing details and update the scope in the Canvas.",
+        "chat-card-context"),
+    );
+  } else if (packChatReview) {
     const model = modelChoices.find((choice) => choice.id === packChatReview?.modelId);
     chatLiveCard.append(
       textElement("h3", "Review Pack Chat message"),
@@ -5228,29 +5410,32 @@ function renderPackChatControls(): void {
   chatStateStatus.hidden = true;
   chatPreview.hidden = true;
   chatRequestStatus.textContent = "";
-  const chatReady = Boolean(packChatWorkspaceSnapshot && packChatState &&
+  const intakeReady = Boolean(packIntakeState && !packChatWorkspaceSnapshot);
+  const workspaceChatReady = Boolean(packChatWorkspaceSnapshot && packChatState &&
     packChatState.workspaceId === packChatWorkspaceSnapshot.workspaceId);
-  const draft = chatReady ? packChatState!.draft : "";
+  const chatReady = intakeReady || workspaceChatReady;
+  const draft = intakeReady ? packIntakeState!.draft : workspaceChatReady ? packChatState!.draft : "";
   if (chatMessageInput.value !== draft) {
     markComposerDraftChange(chatMessageInput.value, draft);
     chatMessageInput.value = draft;
     composerValueBeforeInput = draft;
     resizeChatComposer();
   }
-  chatMessageInput.disabled = !chatReady || packChatBusy || packChatRequestActive;
+  const requestActive = intakeReady ? packIntakeRequestActive : packChatRequestActive;
+  chatMessageInput.disabled = !chatReady || packChatBusy || requestActive;
   chatModeSelect.disabled = true;
   const sendButton = mustGet<HTMLButtonElement>("#chat-send");
   const canReview = Boolean(
     chatReady && chatMessageInput.value.trim() &&
-    copilotReady && selectedModelId && !packChatBusy && !packChatRequestActive &&
+    copilotReady && selectedModelId && !packChatBusy && !requestActive &&
     !localVoiceController?.sendBlocked
   );
   updateFluentButton(sendButton, {
-    icon: packChatRequestActive ? "stop" : "send",
-    disabled: packChatRequestActive ? packChatBusy : !canReview,
-    ariaLabel: packChatRequestActive ? "Stop Pack Chat response" : "Review Pack Chat message",
-    tooltip: packChatRequestActive ? "Stop Pack Chat response"
-      : !packChatWorkspaceSnapshot ? "Open a Pack workspace"
+    icon: requestActive ? "stop" : "send",
+    disabled: requestActive ? packChatBusy : !canReview,
+    ariaLabel: requestActive ? "Stop Pack Chat response" : "Review Pack Chat message",
+    tooltip: requestActive ? "Stop Pack Chat response"
+      : !chatReady ? "Open a Pack workspace"
       : !copilotReady || !selectedModelId ? "Check Copilot and choose a model"
       : !chatMessageInput.value.trim() ? "Enter a message"
       : localVoiceController?.sendBlocked ? "Stop local voice input before sending"
@@ -6082,10 +6267,37 @@ function renderA2UIChatSurface(surface: NonNullable<ChatCandidate["a2uiSurface"]
   return renderA2UISurface(surface.root, surface.components, {
     ariaLabel: "Interactive response",
     isActionCurrent: (action) =>
-      action !== "submitProjectSetup" && isA2UIChatSurfaceCurrent(surface),
+      action !== "submitProjectSetup" && action !== "answerQuestion" &&
+      isA2UIChatSurfaceCurrent(surface),
     onAction: (action) => {
-      if (action !== "submitProjectSetup") void activateA2UIAction(surface, action);
+      if (action !== "submitProjectSetup" && action !== "answerQuestion") {
+        void activateA2UIAction(surface, action);
+      }
     }
+  });
+}
+
+function renderPackIntakeA2UISurface(surface: PackIntakeA2UISurfaceV1): HTMLElement {
+  const isCurrent = () => Boolean(
+    packIntakeState?.intakeId === surface.intakeId &&
+    packIntakeState.revision === surface.intakeRevision &&
+    packIntakeState.messages.some((message) =>
+      message.requestId === surface.requestId && message.a2uiSurface?.surfaceId === surface.surfaceId),
+  );
+  return renderA2UISurface(surface.root, surface.components, {
+    ariaLabel: "Pack Chat question",
+    isActionCurrent: (action) => action === "answerQuestion" && isCurrent() &&
+      !packIntakeRequestActive && !packChatBusy,
+    onAction: (action, componentId) => {
+      if (action !== "answerQuestion" || !packIntakeState) return;
+      void answerPackIntakeQuestion({
+        intakeId: surface.intakeId,
+        revision: surface.intakeRevision,
+        requestId: surface.requestId,
+        surfaceId: surface.surfaceId,
+        buttonId: componentId,
+      });
+    },
   });
 }
 
@@ -6129,8 +6341,8 @@ function renderA2UISurface(
   componentList: RenderableA2UIComponent[],
   options: {
     ariaLabel: string;
-    isActionCurrent(action: RenderableA2UIAction): boolean;
-    onAction(action: RenderableA2UIAction): void;
+    isActionCurrent(action: RenderableA2UIAction, componentId: string): boolean;
+    onAction(action: RenderableA2UIAction, componentId: string): void;
     isFieldCurrent?(): boolean;
     fieldValue?(component: Extract<A2UIWelcomeComponent, { component: "TextField" }>): string;
     fieldError?(component: Extract<A2UIWelcomeComponent, { component: "TextField" }>): string;
@@ -6198,8 +6410,8 @@ function renderA2UISurface(
           : "outline";
       const action = component.action.functionCall["@call"] as RenderableA2UIAction;
       const button = fluentButton(label.text, { appearance, type: "button" });
-      button.disabled = !options.isActionCurrent(action);
-      button.addEventListener("click", () => options.onAction(action));
+      button.disabled = !options.isActionCurrent(action, component.id);
+      button.addEventListener("click", () => options.onAction(action, component.id));
       return button;
     }
 
@@ -6318,7 +6530,7 @@ async function activateA2UIAction(
   surface: NonNullable<ChatCandidate["a2uiSurface"]>,
   action: A2UIChatAction
 ): Promise<void> {
-  if (!isA2UIChatSurfaceCurrent(surface)) {
+  if (action === "answerQuestion" || !isA2UIChatSurfaceCurrent(surface)) {
     return;
   }
   try {
@@ -10186,7 +10398,10 @@ async function closePackWorkspace(): Promise<boolean> {
       return false;
     }
   }
-  if (packChatBusy) throw new Error("Wait for Pack Chat to finish this action before leaving.");
+  if (packChatBusy && !packIntakeRequestActive) {
+    throw new Error("Wait for Pack Chat to finish this action before leaving.");
+  }
+  if (packIntakeRequestActive) await stopPackIntakeRequest();
   if (packChatRequestActive) await stopPackChatRequest();
   if (!cancelVoiceBeforeComposerSwitch()) return false;
   await flushPackChatDraft();
@@ -10205,6 +10420,13 @@ async function closePackWorkspace(): Promise<boolean> {
   }
   const closed = await window.demoCreator.packWorkspace.close(owner);
   if (!closed) throw new Error("The Pack workspace owner changed.");
+  if (packIntakeState) {
+    await window.demoCreator.cancelPackIntake(packIntakeState.intakeId);
+    packIntakeState = null;
+    packIntakeReview = null;
+    packIntakeRequestActive = false;
+    packIntakeRequestId = null;
+  }
   disposePackCreator?.();
   disposePackCreator = null;
   packCreatorHost = null;
@@ -10243,6 +10465,13 @@ async function flushPackChatDraft(): Promise<void> {
   if (packChatDraftSaveTimer !== null) {
     window.clearTimeout(packChatDraftSaveTimer);
     packChatDraftSaveTimer = null;
+  }
+  if (packIntakeState && !packChatWorkspaceSnapshot) {
+    packIntakeState = await window.demoCreator.savePackIntakeDraft(
+      packIntakeState.intakeId,
+      chatMessageInput.value,
+    );
+    return;
   }
   if (!packChatWorkspaceSnapshot || !packChatState) return;
   const state = await window.demoCreator.savePackChatDraft(
@@ -10519,6 +10748,41 @@ function renderContent(): void {
       packCreatorHost.append(host, packReferencePanel);
       disposePackCreator = mountPackCreator(host, {
         api: window.demoCreator,
+        getPackIntakeState: () => packIntakeState,
+        onStartPackIntake: async () => {
+          const state = await window.demoCreator.startPackIntake(newId());
+          packIntakeState = state;
+          packIntakeReview = null;
+          packChatNotice = "";
+          chatMessageInput.value = state.draft;
+          composerValueBeforeInput = state.draft;
+          resizeChatComposer();
+          disposePackCreator?.refresh();
+          renderChatPanel();
+          return state;
+        },
+        onCancelPackIntake: async (intakeId) => {
+          await window.demoCreator.cancelPackIntake(intakeId);
+          if (packIntakeState?.intakeId === intakeId) packIntakeState = null;
+          packIntakeReview = null;
+          disposePackCreator?.refresh();
+          renderChatPanel();
+        },
+        onAddPackIntakeReference: async (request: PackIntakeReferenceRequestV1) => {
+          const state = await window.demoCreator.addPackIntakeReference(request);
+          packIntakeState = state;
+          disposePackCreator?.refresh();
+          renderChatPanel();
+          return state;
+        },
+        onCreatePackIntake: async (request: PackIntakeCreateRequestV1) => {
+          const snapshot = await window.demoCreator.createPackWorkspaceFromIntake(request);
+          packIntakeState = null;
+          packIntakeReview = null;
+          disposePackCreator?.refresh();
+          renderChatPanel();
+          return snapshot;
+        },
         getCopilotState: () => ({
           state: copilotStatusIsError ? "failed" : copilotReady ? "ready" : "unchecked",
           ready: copilotReady,
@@ -14467,7 +14731,10 @@ async function sendCurrentChatRequest(): Promise<void> {
     }
   }
   if (packScreen) {
-    if (packChatRequestActive) await stopPackChatRequest();
+    if (packIntakeState && !packChatWorkspaceSnapshot) {
+      if (packIntakeRequestActive) await stopPackIntakeRequest();
+      else await preparePackIntakeMessage();
+    } else if (packChatRequestActive) await stopPackChatRequest();
     else await preparePackChatMessage();
     return;
   }

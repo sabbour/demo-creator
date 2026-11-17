@@ -151,6 +151,36 @@
   gap: var(--size120);
 }
 
+.pack-intake-scope {
+  display: grid;
+  grid-template-columns: minmax(120px, 0.3fr) minmax(0, 1fr);
+  gap: var(--size80) var(--size120);
+  margin: var(--size160) 0;
+}
+
+.pack-intake-scope dt {
+  color: var(--colorNeutralForeground2);
+  font-weight: 600;
+}
+
+.pack-intake-scope dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.pack-intake-reference-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--size80);
+  margin: var(--size160) 0;
+}
+
+.pack-intake-reference-form input {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
 .pack-field {
   display: flex;
   min-width: 0;

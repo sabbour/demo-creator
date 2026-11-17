@@ -9,6 +9,10 @@ contract below is accepted for its bounded C1 scope; the wider user-directed
 chat revision remains Proposed. The chat specification retains the
 implemented baseline's evidence separately from planned revision checks.
 
+**Product-wide interaction amendment:** Accepted for the author's direction
+in CHAT-69 through CHAT-73. The synchronization approach below is Proposed
+and awaits approval; implementation and acceptance remain Planned.
+
 ## Context
 
 **Accepted Pack extension:** [ADR 0018](./0018-pack-authoring-in-shared-workspace.md)
@@ -66,6 +70,286 @@ Decision drivers:
    protocol and orchestration choices.
 
 ## Decision
+
+### Product-wide interaction amendment — Accepted
+
+Extend the Chat/A2UI and Canvas interaction model to every Demo Creator
+workflow. Use contextual A2UI in Chat and two-way-bound Canvas views of
+app-owned task state instead of static workflow forms. The agent receives
+permitted Canvas edits before its next action. Missing or ambiguous input
+produces focused questions while confirmed answers and drafts remain
+available. The canonical product contract is
+[CHAT-69 through CHAT-73](../../specs/chat-and-agent-ui.md#product-wide-interaction-contract--accepted).
+
+This amendment replaces the earlier standalone Welcome form placement and
+Pack static-form fallback. It preserves typed operations, source/draft
+revision guards, exact outbound disclosure, explicit Send, and host-held
+permissions and approvals. A Canvas edit updates task state; protected
+effects still require their existing explicit author decision and gates.
+Reference bytes, credentials, other tasks, and conversation history follow
+their existing privacy boundaries.
+
+The author chose the shared interaction model, not a synchronization
+implementation. Keep CHAT-50's single-turn SDK owner and no-unsent-context
+boundary in force. When that boundary prevents an active turn from
+receiving a Canvas edit, pause dependent work and offer a fresh disclosed
+request under CHAT-70. Do not select a longer-lived SDK session, new
+schema, event transport, or persistence model through this amendment.
+The [synchronization proposal](#task-state-synchronization--proposed) below
+records the implementation choice for approval.
+
+The app must replace static workflow forms across capabilities, propagate
+edits in both directions, and stop stale agent actions without losing user
+work. Synchronization design remains open in the
+[specification's decision list](../../specs/chat-and-agent-ui.md#open-questions-and-decisions).
+
+### Copilot setup prerequisite — Accepted on 2026-11-16
+
+The product owner selected **Require Copilot for setup**, recorded with the
+decision ID in CHAT-73. Require current host-confirmed Copilot readiness
+before setup starts or advances, including restored setup. Reject
+host-authored A2UI as a disconnected setup path and show **Connect Copilot
+to continue setup.**
+
+Keep connection guidance and existing host readiness/retry actions reachable
+before setup. Preserve local editing, saving, recovery, author browsing,
+and deterministic checks under their existing contracts. The connection
+prerequisite does not add model calls to local checks or packaging.
+Reconnecting requires deliberate continuation with current state and
+approval bindings, never automatic replay of requests or effects.
+
+This supersedes the earlier offline manual-creation rule in CHAT-55.
+The [setup specification](../../specs/setup-and-connections-wizard.md#copilot-setup-prerequisite--accepted)
+applies the requirement to Settings/connections; the wider provider
+architecture in ADR 0007 remains Proposed. Detailed synchronization design,
+implementation, and acceptance remain separate work; acceptance is Planned.
+
+### Task-state synchronization — Proposed
+
+**Approval choice:** Recommend typed local edit commands and revisioned
+snapshots, with one main-owned ordering boundary per task. Send a bounded
+snapshot of permitted current inputs in each fresh, disclosed model request.
+Reject conflicting edits at the whole-task input revision. Invalidate and
+stop an affected in-flight request after an edit; resume model work through
+a fresh explicit Send. The product owner must approve this combination and
+its conflict/restart costs. CHAT-69 through CHAT-73 and the accepted
+single-turn ownership boundary remain in force.
+
+#### Context and existing boundaries
+
+CHAT-70 needs shared current state, not a second conversation or editor
+store. Chat/A2UI and Canvas must use the same domain operations. The
+[Pack contract](../../specs/product-packs.md#unified-pack-authoring-experience-accepted)
+applies this rule to scope, references, icons, generation, and review.
+Reference collection and icon setup remain contextual A2UI data collection;
+Create, Send, Save, and approval controls keep their host-owned roles.
+
+The existing code supplies bounded patterns, not a product-wide sync layer:
+
+| Source | Relevant boundary |
+| --- | --- |
+| [Copilot adapter](../../../src/main/copilot.ts), `DraftSession` and `generateWithSchema` | A request passes a prepared prompt and attachments to one structured send. The adapter exposes abort, not a revision-aware pause before each internal model planning step. `beforeSend` and `beforeDispatch` provide host dispatch checks. |
+| [SDK Canvas adapter](../../../src/main/sdk-canvas-adapter.ts), `handleSelect`, `assertBinding`, and `invalidateOwner` | Current callbacks validate owner and source bindings, return bounded navigation results, and invalidate an epoch before pending navigation cleanup. A selection RPC does not deliver edited task content to the model. |
+| [Pack types](../../../src/shared/pack-creator.ts), `packWorkspaceBindingSchemaV1` and `packCreatorCommandSchemaV1` | Typed commands already carry workspace, request, candidate revision/hash, and browser bindings. Snapshot, progress sequence, and task sequence are distinct values. |
+| [Pack service](../../../src/main/pack-creator-service.ts), `updateBrief`, `generate`, and `isCurrent` | Snapshots are cloned for readers and late generation is revision-guarded. Brief edits currently reject an active request; accepting concurrent Canvas edits requires follow-up work. |
+| [Pack workspace](../../../src/main/pack-creator-workspace.ts), `preparePackIntake`, `sendPackIntake`, and `runPackIntakeRequest` | Intake prepares request bytes, checks review/revision bindings, and rejects a response after a scope revision changes. This is capability-local state, not a shared synchronization contract. |
+| [A2UI validator](../../../src/main/a2ui.ts), `validateA2UIBatch` | The host validates a bounded ordered surface lifecycle. Its message count/sequence is not a task-input revision or a model-awareness receipt. |
+
+#### Alternatives and trade-offs
+
+| Approach | Benefits | Costs and constraints |
+| --- | --- | --- |
+| Revisioned snapshots in both directions | Simple resynchronization and no edit replay. A base-revision comparison prevents a stale whole-state replacement. | Each edit submits a full replacement. Validation must distinguish editable data from host-owned state. Concurrent writers conflict even when they change different fields; large drafts increase local traffic. |
+| Typed edit updates for views and agent context | Narrow validation and smaller payloads. Updates identify the changed field or operation. | The agent needs a known base plus every ordered update. Gaps, duplicates, restart, and retained history require replay or a checkpoint protocol. Live updates into an active request conflict with CHAT-50; a fresh turn still needs a complete disclosed base. |
+| **Typed local commands plus revisioned read/request snapshots — recommended** | Reuses existing typed IPC and domain services. Local views recover from one current snapshot; each model request is self-contained and auditable. | Requires small capability adapters and stale-binding checks at each host dispatch/commit. Whole-task conflicts require correction or resubmission. An edit during generation costs cancellation and another deliberate Send; repeated snapshots consume request space. |
+
+Use the third approach without an event store, CRDT, or general patch bus.
+Those mechanisms add history, merge, and recovery work that the current
+single-author task contract does not need. Keep typed edit updates as a
+future optimization when a capability's measured request size warrants an
+approved base/update disclosure contract.
+
+#### Task ownership and local ordering
+
+Main owns each task's current input state and orders its mutations. Reuse
+the capability's store, owner, and typed operations; do not copy project
+source or Pack candidates into a second generic authority. Bind Chat/A2UI
+and Canvas projections to that task. Keep task drafts, saved source,
+pending proposals, and accepted output separate.
+
+Use the following proposed app binding concepts; these are not new SDK
+fields or callable APIs:
+
+| Binding | Purpose |
+| --- | --- |
+| Task ID and domain scope | Identify the task and its project/edition, Pack workspace, or setup target. Preserve existing domain identities. |
+| Host owner and owner epoch | Identify the current task lifecycle. New task ownership or restart invalidates old callbacks, even when a restored revision has the same number. SDK owner epochs, session IDs, and panel IDs remain separate. |
+| Task-input revision | A monotonic revision for accepted input changes. Progress, transcript display, focus, and selection do not advance it. Map existing source/draft revisions explicitly rather than treating every workspace snapshot update as an input edit. |
+| View-snapshot sequence | Order every published task projection, including progress and surface changes at the same input revision. This sequence advances independently of the input revision. |
+| Command ID and expected input revision | Deduplicate a local edit retry and reject a stale write. Main assigns trusted provenance from IPC or the SDK callback, not a claimed origin in model data. |
+| Source/candidate versions and hashes | Retain each capability's existing save, review, evidence, and acceptance bindings alongside the task revision. |
+| Request ID and disclosed-input digest | Bind one SDK owner and its immutable outbound bytes to the task, epoch, input revision, selected model, and permitted evidence. |
+
+For each mutation, validate the trusted sender, schema, target, owner, and
+expected revision. Serialize validation/commit with other mutations for
+that task; recheck bindings after asynchronous work. Commit one accepted
+change and advance the input revision once. Publish the resulting validated
+snapshot to both views. Model results enter as proposals or the capability's
+already-authorized result transition, never as user-approved edits.
+
+Accept edits while model work is running. On edit admission, block dependent
+dispatch before asynchronous validation and invalidate the affected request
+binding. Keep invalid text and unresolved values visible for correction;
+an invalid edit must not leave the agent eligible against an older value.
+Before a new action, flush pending editor changes and require a host
+acknowledgement of the current valid revision. Local buffers awaiting that
+acknowledgement are visibly pending, not another authoritative state.
+
+For two writers at revision R, accept the first valid command as R+1.
+Reject the second with the current snapshot and retain its attempted value
+beside the conflict. Do not silently overwrite or merge it, including a
+change to a different field. The author resolves or resubmits the edit
+against R+1. This coarse rule trades extra conflict prompts for a small,
+deterministic first implementation.
+
+A duplicate command returns its original outcome without applying it again.
+After a newer revision, the caller also obtains the current snapshot.
+This deduplication applies to local edits, not replay of Sends, approvals,
+creation, or external effects.
+
+#### A2UI ordering and view recovery
+
+Bind a live A2UI surface and each action to the task, host epoch, request,
+input revision, surface ID, and validated surface version. Process the
+bounded A2UI batch in wire order, validate its lifecycle, and publish its
+projection together with the corresponding accepted task state. Assign
+surface versions in the host; keep them separate from task revisions.
+Agent suggestions stay proposals or questions until the author confirms them.
+
+An action names its displayed surface version and expected task revision.
+Reject a duplicate, superseded, deleted, foreign-owner, or stale action
+before a domain mutation or effect. A valid action still needs its existing
+host permission and approval. A2UI data-model updates affect permitted
+bindings through typed operations; they cannot set arbitrary state paths,
+approval flags, or credentials.
+
+Views validate the owner epoch and apply increasing view-snapshot sequences,
+including updates at the same input revision. Keep input revision and
+progress/surface sequence separate. On a missed update, inconsistent surface
+sequence, or reconnect, disable affected actions and fetch the current host
+snapshot. Rebuild the validated local projection rather than replaying model
+output or asking the model to repair the view. Preserve unsent text, pending
+edits, focus, and selection.
+
+#### Model awareness, dispatch, and in-flight work
+
+Model eligibility belongs to one disclosed request binding, not to the
+Canvas connection. Main records the exact permitted projection handed to
+that owner's sole structured send. Correlate subsequent model results and
+host tool calls with that request and revision. A repaint, transcript save,
+surface acknowledgement, or Canvas RPC result cannot mark a newer revision
+as received by the agent.
+
+1. Flush editor updates and resolve invalid or conflicting inputs. Build
+   the capability's bounded request projection from the current revision.
+   Show its exact outbound inputs through the existing disclosure. Local
+   preparation starts no model request.
+2. At explicit Send, or the capability's existing disclosed Create/answer
+   action, check readiness, current revision, source versions, model,
+   selected evidence bytes, and approval bindings again. If preparation
+   became stale, retain the input and prepare fresh disclosure instead of
+   sending the old request.
+3. Create a fresh single-turn owner under CHAT-50. Bind dispatch to the
+   immutable bytes and current input revision. Pending or failed dispatch
+   leaves model awareness pending; an SDK Canvas acknowledgement cannot
+   substitute for request submission.
+4. Before each host-dispatched model stage, tool operation, change commit,
+   or external effect, check the binding and absence of pending edits.
+   Repeat the check after asynchronous work and immediately before commit.
+   During a turn, tool results use that request's permitted inputs and
+   bounded acknowledgements, never fresh unsent Canvas state.
+5. An admitted input edit makes the old request ineligible. Invalidate its
+   app binding before requesting abort, stop further dependent dispatch,
+   and reject late deltas, A2UI actions, proposals, and results from that
+   binding. Local editing and unrelated local operations remain available.
+6. Preserve the edit and show the paused task with a fresh disclosed Send.
+   Retire the old owner and resolve outstanding effects before replacement.
+   The new owner receives the current permitted snapshot and replans from
+   it. Never send another model turn to the retired or retained old owner.
+
+The adapter cannot suspend private model planning between internal steps.
+An edit therefore invalidates the whole affected turn and requests
+asynchronous SDK abort. Host dispatch and commit guards prevent remaining
+remote computation from taking further app actions or overwriting newer
+work. Do not describe a running edited turn as synchronized. This proposal
+preserves CHAT-70 through invalidation and a fresh request, not hidden context
+injection or a longer-lived session.
+
+#### Disclosure, approvals, and recovery
+
+The local task snapshot and the outbound model projection are different.
+Each capability selects its approved fields and size limits. Retain the
+exact request boundary for project/edition Chat, Pack intake/refinement,
+and M1's separate description-only generation. Do not serialize the whole
+task record, all conversations, other tasks, raw references, Activity, or
+credentials as a global context payload. Oversized permitted input pauses
+the request for a focused scope choice; do not silently truncate it.
+
+Some current envelopes, including the saved-story project request, cannot
+represent every unsaved Canvas edit. Hold model work that depends on an
+unrepresentable edit. Its capability specification and versioned request
+schema need an explicit context amendment before that edit can be sent.
+Do not silently save, expose a live-state tool, or broaden an envelope to
+bypass that decision. This is a capability integration prerequisite, not a
+reason to restore static forms or discard the product-wide contract.
+
+Host approvals stay separate from task inputs. Recheck the existing target,
+source/evidence hash, scope, and authority before a protected effect; changed
+bound inputs invalidate the affected approval. A local edit retry, snapshot
+refresh, reconnection, or model suggestion grants no approval. Credentials
+and platform sign-in/file-picker results retain CHAT-72's host boundaries.
+CHAT-73 still blocks setup without connected Copilot and keeps connection
+guidance reachable. Existing local editing, saving, recovery, deterministic
+checks, and icon packaging keep their current gates and need no added Send.
+
+Track local application, durable save, model submission, and result
+validation separately. An edit acknowledgement does not claim a save or a
+model update. On an uncertain local edit result, read the current snapshot
+and resolve the same command ID; preserve the author's value during
+recovery. Persist recoverable drafts through the capability's save/recovery
+contract, with source-first ordering where source and metadata are separate.
+Restore saved state with a fresh owner epoch and inactive historical
+controls. Do not resume an interrupted model request or replay an approval.
+
+On failed model submission or an uncertain response, preserve the current
+draft and require deliberate retry with current disclosure. On failed abort
+or cleanup, keep the old binding invalid and dependent work blocked; expose
+the existing cleanup/recovery action. A previously dispatched external
+effect follows its receipt/reconciliation contract before dependent work
+resumes. Preserve a completed receipt as historical evidence, not as success
+for a newer revision. Reconnection alone starts neither a Send nor an effect.
+
+#### Consequences and approval work
+
+The recommendation needs narrow capability adapters, a main-owned mutation
+order, request/result revision guards, and view resynchronization. It avoids
+an edit replay protocol and leaves existing domain stores authoritative.
+Its visible costs are coarse conflict resolution and a fresh Send when an
+edit invalidates generation. The Pack-specific implementation can continue
+using existing bounded patterns; it must not introduce shared infrastructure
+or claim this proposal is accepted.
+
+The following architecture checks remain **Planned**. Implementation,
+release, and deployment are separate from approval of this proposal.
+
+| Criterion | How to verify | State |
+| --- | --- | --- |
+| Chat/A2UI and Canvas share one valid task revision while retaining pending/invalid edits. | Exercise both edit paths, duplicate commands, and concurrent writes at the same revision. | Planned |
+| Surface order and actions remain bound to current state. | Deliver stale/deleted surfaces, duplicate actions, missed updates, progress at an unchanged input revision, and wrong-owner snapshots. | Planned |
+| An edit blocks stale model/tool/change actions and late results. | Race edits against preparation, SDK dispatch, each host tool boundary, cancellation, and result commit. | Planned |
+| A fresh request carries current permitted state without active-turn injection. | Inspect exact submitted bytes and owner bindings across edit, abort, fresh Send, and an unsupported capability envelope. | Planned |
+| Recovery preserves work and never replays authority. | Interrupt IPC, save, model submission, cleanup, and reconnect; reconcile an already-dispatched effect. | Planned |
+| Setup, local operations, privacy, and approvals retain their contracts. | Exercise disconnection, local checks/packaging, changed approval inputs, and excluded outbound data. | Planned |
 
 ### Accepted M1b foundation
 

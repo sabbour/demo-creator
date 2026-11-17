@@ -521,6 +521,7 @@ let packIconCollections!: PackIconCollectionWorkspaceService;
 const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceService({
   store: packStore,
   model: copilot,
+  isCopilotReady: () => copilot.isReady(),
   getIconCollections: () => packIconCollections,
   createEvidenceStore: () => new PackCreatorEvidenceStore(),
   browserOwners: packOwners,

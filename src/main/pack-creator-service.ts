@@ -103,6 +103,11 @@ export interface PackCreatorModel {
     modelId: string,
     signal: AbortSignal,
   ): Promise<unknown>;
+  generatePackIntakeResponse?(
+    prompt: string,
+    modelId: string,
+    signal: AbortSignal,
+  ): Promise<unknown>;
 }
 
 export interface PackCreatorStartV1 {

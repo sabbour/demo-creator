@@ -89,6 +89,26 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.acceptPackChatChangeSet(window, args[0]));
   handle(packCreatorIpcChannels.chatRejectChangeSet, 1, (window, args) =>
     options.workspaces.rejectPackChatChangeSet(window, args[0]));
+  handle(packCreatorIpcChannels.intakeStart, 1, (window, args) =>
+    options.workspaces.startPackIntake(window, args[0]));
+  handle(packCreatorIpcChannels.intakeCurrent, 0, (window) =>
+    options.workspaces.currentPackIntake(window));
+  handle(packCreatorIpcChannels.intakeSaveDraft, 2, (window, args) =>
+    options.workspaces.savePackIntakeDraft(window, args[0], args[1]));
+  handle(packCreatorIpcChannels.intakePrepare, 1, (window, args) =>
+    options.workspaces.preparePackIntake(window, args[0]));
+  handle(packCreatorIpcChannels.intakeSend, 1, (window, args) =>
+    options.workspaces.sendPackIntake(window, args[0]));
+  handle(packCreatorIpcChannels.intakeStop, 1, (window, args) =>
+    options.workspaces.stopPackIntake(window, args[0]));
+  handle(packCreatorIpcChannels.intakeAnswer, 1, (window, args) =>
+    options.workspaces.answerPackIntakeQuestion(window, args[0]));
+  handle(packCreatorIpcChannels.intakeAddReference, 1, (window, args) =>
+    options.workspaces.addPackIntakeReference(window, args[0]));
+  handle(packCreatorIpcChannels.intakeCancel, 1, (window, args) =>
+    options.workspaces.cancelPackIntake(window, args[0]));
+  handle(packCreatorIpcChannels.intakeCreate, 1, (window, args) =>
+    options.workspaces.createPackWorkspaceFromIntake(window, args[0]));
 
   if (options.iconCollections) {
     handle(iconChannels.create, 1, (window, args) =>
