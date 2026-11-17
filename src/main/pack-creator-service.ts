@@ -1768,7 +1768,9 @@ export class PackCreatorService {
       });
       if (hasErrors) {
         this.activePreview = undefined;
-        void this.dependencies.previewHost?.closeBinding(active.binding, "policy");
+        void this.dependencies.previewHost?.closeBinding(active.binding, "policy").catch(() => {
+          console.error("Pack preview cleanup could not be confirmed.");
+        });
       }
     } else if (event.kind === "closed") {
       this.finishPreview(
@@ -2146,8 +2148,12 @@ export class PackCreatorService {
     const active = this.activePreview;
     if (active && !this.isCurrentPreviewBinding(active.binding)) {
       this.activePreview = undefined;
-      if (active.handle) void active.handle.close();
-      else void this.dependencies.previewHost?.closeBinding(active.binding, "stale");
+      const cleanup = active.handle
+        ? active.handle.close()
+        : this.dependencies.previewHost?.closeBinding(active.binding, "stale");
+      void cleanup?.catch(() => {
+        console.error("Pack preview cleanup could not be confirmed.");
+      });
     }
     for (const listener of this.snapshotListeners) {
       try {

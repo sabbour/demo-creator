@@ -1905,7 +1905,9 @@ export class PackCreatorWorkspaceService {
     if (request?.status === "generating") workspace.service.cancel(request.requestId);
     workspace.service.cancelBuild();
     workspace.service.cancelLibraryAcceptance();
-    void workspace.service.closePreviewForWorkspace();
+    void workspace.service.closePreviewForWorkspace().catch(() => {
+      console.error("Pack preview cleanup could not be confirmed.");
+    });
     workspace.evidenceStore.clear();
     return true;
   }

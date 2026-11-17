@@ -117,8 +117,8 @@ export class PackPreviewHost {
   private openGeneration = 0;
   private openingBinding: PackPreviewBindingV1 | undefined;
   private openingController: AbortController | undefined;
-  private openingCleanup: Promise<void> | undefined;
-  private finishOpening: (() => void) | undefined;
+  private openingCleanup: Promise<boolean> | undefined;
+  private finishOpening: ((confirmed: boolean) => void) | undefined;
   private cleanupBlocked = false;
   private blockedLease: PackPreviewProcessLeaseV1 | undefined;
   private readonly isolation: PackPreviewIsolationPortV1;
@@ -131,9 +131,6 @@ export class PackPreviewHost {
     if (this.active || this.opening) {
       throw new PackPreviewIsolationError("Close the current Pack preview before opening another.");
     }
-    if (this.cleanupBlocked && (!this.blockedLease || !await this.terminateUnclaimed(this.blockedLease))) {
-      throw new PackPreviewIsolationError("The previous Pack preview may still be running.", "cleanup-unconfirmed");
-    }
     const input = this.copyAndValidateInput(inputValue);
     const binding = input.binding;
     this.opening = true;
@@ -141,7 +138,7 @@ export class PackPreviewHost {
     const controller = new AbortController();
     this.openingController = controller;
     this.openingBinding = binding;
-    this.openingCleanup = new Promise<void>((resolve) => { this.finishOpening = resolve; });
+    this.openingCleanup = new Promise<boolean>((resolve) => { this.finishOpening = resolve; });
     const startedAt = this.now();
     const openingTimer = (this.options.setInterval ?? setInterval)(() => {
       if (generation !== this.openGeneration || !this.options.isCurrent(binding) ||
@@ -149,8 +146,13 @@ export class PackPreviewHost {
         controller.abort();
       }
     }, 250);
+    let cleanupUnconfirmed = false;
     try {
-      if (!this.options.isCurrent(binding)) {
+      if (this.cleanupBlocked && (!this.blockedLease || !await this.terminateUnclaimed(this.blockedLease))) {
+        throw new PackPreviewIsolationError("The previous Pack preview may still be running.", "cleanup-unconfirmed");
+      }
+      if (controller.signal.aborted || generation !== this.openGeneration ||
+          this.now() >= startedAt + packLimitsV1.previewDeadlineMs || !this.options.isCurrent(binding)) {
         throw new PackPreviewIsolationError("The Pack preview identity is stale.", "stale-binding");
       }
       let lease: PackPreviewProcessLeaseV1;
@@ -163,7 +165,9 @@ export class PackPreviewHost {
         throw new PackPreviewIsolationError("The Pack preview isolation adapter did not start.", "inspection-unknown");
       }
       if (!this.isLeaseCurrent(lease, binding, generation, controller, startedAt)) {
-        await this.terminateUnclaimed(lease);
+        if (!await this.terminateUnclaimed(lease)) {
+          throw new PackPreviewIsolationError("The Pack preview may still be running.", "cleanup-unconfirmed");
+        }
         throw new PackPreviewIsolationError("The Pack preview identity changed before resource transfer.", "stale-binding");
       }
       const active: ActivePreview = {
@@ -207,14 +211,18 @@ export class PackPreviewHost {
         );
         void this.receive(active).catch(() => undefined);
       } catch (error) {
-        await this.closeActive(active, "policy");
-        if (error instanceof PackPreviewIsolationError) {
-          throw new PackPreviewIsolationError(error.message, error.code, candidateMayHaveRun || error.candidateMayHaveRun);
+        const mayHaveRun = candidateMayHaveRun ||
+          (error instanceof PackPreviewIsolationError && error.candidateMayHaveRun);
+        let failure = error;
+        try { await this.closeActive(active, "policy"); }
+        catch (cleanupError) { failure = cleanupError; }
+        if (failure instanceof PackPreviewIsolationError) {
+          throw new PackPreviewIsolationError(failure.message, failure.code, mayHaveRun || failure.candidateMayHaveRun);
         }
         throw new PackPreviewIsolationError(
-          error instanceof Error ? error.message : "The isolated Pack helper stopped while receiving preview data.",
+          failure instanceof Error ? failure.message : "The isolated Pack helper stopped while receiving preview data.",
           "process-failure",
-          candidateMayHaveRun,
+          mayHaveRun,
         );
       }
       return {
@@ -222,6 +230,9 @@ export class PackPreviewHost {
         send: (command) => this.send(active, command),
         close: () => this.closeActive(active, "closed"),
       };
+    } catch (error) {
+      cleanupUnconfirmed = error instanceof PackPreviewIsolationError && error.code === "cleanup-unconfirmed";
+      throw error;
     } finally {
       (this.options.clearInterval ?? clearInterval)(openingTimer);
       if (this.openingController === controller) {
@@ -229,7 +240,7 @@ export class PackPreviewHost {
         this.openingBinding = undefined;
         this.openingController = undefined;
         this.openingCleanup = undefined;
-        this.finishOpening?.();
+        this.finishOpening?.(!cleanupUnconfirmed && !this.cleanupBlocked);
         this.finishOpening = undefined;
       }
     }
@@ -238,9 +249,12 @@ export class PackPreviewHost {
   async close(reason: "stale" | "timeout" | "crash" | "policy" | "closed" = "closed"): Promise<void> {
     this.openGeneration += 1;
     this.openingController?.abort();
-    const cleanup = this.openingCleanup;
+    const cleanup = this.openingCleanup ?? Promise.resolve(true);
     const activeCleanup = this.active ? this.closeActive(this.active, reason) : Promise.resolve();
-    await Promise.all([activeCleanup, cleanup]);
+    const [, confirmed] = await Promise.all([activeCleanup, cleanup]);
+    if (!confirmed || this.cleanupBlocked) {
+      throw new PackPreviewIsolationError("The Pack preview may still be running.", "cleanup-unconfirmed");
+    }
   }
 
   closeBinding(
@@ -254,7 +268,14 @@ export class PackPreviewHost {
     if (this.openingBinding && same(this.openingBinding, binding)) {
       this.openGeneration += 1;
       this.openingController?.abort();
-      return this.openingCleanup ?? Promise.resolve();
+      return (this.openingCleanup ?? Promise.resolve(true)).then((confirmed) => {
+        if (!confirmed || this.cleanupBlocked) {
+          throw new PackPreviewIsolationError("The Pack preview may still be running.", "cleanup-unconfirmed");
+        }
+      });
+    }
+    if (this.cleanupBlocked && this.blockedLease && same(this.blockedLease.binding, binding)) {
+      return Promise.reject(new PackPreviewIsolationError("The Pack preview may still be running.", "cleanup-unconfirmed"));
     }
     return Promise.resolve();
   }

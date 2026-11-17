@@ -59,6 +59,7 @@ export interface PackPreviewIsolationRequestV1 {
 }
 
 export interface PackPreviewIsolationPortV1 {
+  ensureReady?(): Promise<void>;
   launch(request: PackPreviewIsolationRequestV1): Promise<PackPreviewProcessLeaseV1>;
 }
 
@@ -82,6 +83,7 @@ export interface MxcRequestedPolicyV1 {
 }
 
 export interface MxcReviewedBackendPortV1 {
+  ensureReady?(): Promise<void>;
   checkCapability?(): Promise<{ state: "supported" | "unsupported" | "failed"; reason: string }>;
   launchHelper(input: {
     helperIdentity: typeof packPreviewHelperIdentityV1;
@@ -196,6 +198,18 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
       ((path) => rm(path, { recursive: true, force: true }));
   }
 
+  async ensureReady(): Promise<void> {
+    if (this.launching) {
+      throw new PackPreviewIsolationUnavailableError("inspection-unknown", "An MXC process launch is already active.");
+    }
+    this.launching = true;
+    try {
+      await this.cleanOrphans();
+    } finally {
+      this.launching = false;
+    }
+  }
+
   async launchHelper(input: {
     helperIdentity: typeof packPreviewHelperIdentityV1;
     signal: AbortSignal;
@@ -222,26 +236,13 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
     if (this.launching) {
       throw new PackPreviewIsolationUnavailableError("inspection-unknown", "An MXC process launch is already active.");
     }
-    if (this.orphan && !await this.terminateRecord(this.orphan)) {
-      throw new PackPreviewIsolationUnavailableError(
-        "cleanup-unconfirmed",
-        "A previous MXC process may still be running.",
-      );
-    }
-    if (this.orphanScratch) {
-      try {
-        await this.removeScratchDirectory(this.orphanScratch);
-        this.orphanScratch = undefined;
-      } catch {
-        throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "A previous MXC scratch directory could not be removed.");
-      }
-    }
-
     this.launching = true;
     let scratchDirectory: string | undefined;
     let process: MxcProcessHandleV1 | undefined;
     let record: MxcOwnedProcessRecordV1 | undefined;
     try {
+      await this.cleanOrphans();
+      if (input.signal.aborted) throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
       const paths = this.options.getRuntimePaths();
       const tempDirectory = resolve(paths.tempDirectory);
       const appRuntimeRoot = paths.appRuntimePaths[0];
@@ -334,40 +335,52 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
         reason: "The app's embedded Node.js runtime does not meet the MXC Windows stdio requirement.",
       };
     }
-    let scratchDirectory: string | undefined;
-    let result: { state: "supported" | "unsupported" | "failed"; reason: string };
+    if (this.launching) {
+      return { state: "failed", reason: "An MXC process launch is already active." };
+    }
+    this.launching = true;
     try {
-      const paths = this.options.getRuntimePaths();
-      scratchDirectory = await this.makeScratchDirectory(resolve(paths.tempDirectory));
-      const request = createMxcPackPreviewRequestV1(
-        `${quoteWindowsArgument(paths.executablePath)} ${quoteWindowsArgument(paths.helperScriptPath)}`,
-        paths,
-        scratchDirectory,
-      );
-      const sdk = await this.loadSdk();
-      if (!sdk.getPlatformSupport().isSupported) {
-        result = { state: "unsupported", reason: "The MXC SDK does not support this host." };
-      } else {
-        const probe = sdk.probe(request);
-        this.requireProbe(probe);
-        result = {
-          state: "supported",
-          reason: this.options.runtimeAcceptance === "pending"
-            ? "MXC requested; capability checked. Runtime acceptance is pending."
-            : "MXC requested; capability checked.",
-        };
+      let scratchDirectory: string | undefined;
+      let result: { state: "supported" | "unsupported" | "failed"; reason: string };
+      try {
+        await this.cleanOrphans();
+        const paths = this.options.getRuntimePaths();
+        scratchDirectory = await this.makeScratchDirectory(resolve(paths.tempDirectory));
+        const request = createMxcPackPreviewRequestV1(
+          `${quoteWindowsArgument(paths.executablePath)} ${quoteWindowsArgument(paths.helperScriptPath)}`,
+          paths,
+          scratchDirectory,
+        );
+        const sdk = await this.loadSdk();
+        if (!sdk.getPlatformSupport().isSupported) {
+          result = { state: "unsupported", reason: "The MXC SDK does not support this host." };
+        } else {
+          const probe = sdk.probe(request);
+          this.requireProbe(probe);
+          result = {
+            state: "supported",
+            reason: this.options.runtimeAcceptance === "pending"
+              ? "MXC requested; capability checked. Runtime acceptance is pending."
+              : "MXC requested; capability checked.",
+          };
+        }
+      } catch (error) {
+        const reason = error instanceof PackPreviewIsolationUnavailableError
+          ? error.message
+          : "The MXC capability check failed.";
+        result = { state: "failed", reason };
       }
-    } catch (error) {
-      const reason = error instanceof PackPreviewIsolationUnavailableError
-        ? error.message
-        : "The MXC capability check failed.";
-      result = { state: "failed", reason };
+      if (scratchDirectory) {
+        try { await this.removeScratchDirectory(scratchDirectory); }
+        catch {
+          this.orphanScratch = scratchDirectory;
+          result = { state: "failed", reason: "The MXC capability check could not remove its scratch directory." };
+        }
+      }
+      return result;
+    } finally {
+      this.launching = false;
     }
-    if (scratchDirectory) {
-      try { await this.removeScratchDirectory(scratchDirectory); }
-      catch { result = { state: "failed", reason: "The MXC capability check could not remove its scratch directory." }; }
-    }
-    return result;
   }
 
   async inspectRequestedPolicy(
@@ -382,6 +395,23 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
     const record = this.records.get(process);
     if (!record) return false;
     return this.terminateRecord(record);
+  }
+
+  private async cleanOrphans(): Promise<void> {
+    if (this.orphan && !await this.terminateRecord(this.orphan)) {
+      throw new PackPreviewIsolationUnavailableError(
+        "cleanup-unconfirmed",
+        "A previous MXC process may still be running.",
+      );
+    }
+    if (this.orphanScratch) {
+      try {
+        await this.removeScratchDirectory(this.orphanScratch);
+        this.orphanScratch = undefined;
+      } catch {
+        throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "A previous MXC scratch directory could not be removed.");
+      }
+    }
   }
 
   private requireProbe(probe: ProbeOutput): void {
@@ -532,6 +562,18 @@ export class MxcPackPreviewIsolation implements PackPreviewIsolationPortV1 {
 
   constructor(private readonly backend?: MxcReviewedBackendPortV1) {}
 
+  async ensureReady(): Promise<void> {
+    if (this.launching) {
+      throw new PackPreviewIsolationUnavailableError("inspection-unknown", "A Pack preview process lease is already active.");
+    }
+    this.launching = true;
+    try {
+      await this.prepareLaunch();
+    } finally {
+      this.launching = false;
+    }
+  }
+
   async launch(request: PackPreviewIsolationRequestV1): Promise<PackPreviewProcessLeaseV1> {
     const binding = packPreviewBindingSchemaV1.parse(request.binding);
     if (!Number.isSafeInteger(request.generation) || request.generation < 1) {
@@ -543,25 +585,19 @@ export class MxcPackPreviewIsolation implements PackPreviewIsolationPortV1 {
     if (this.launching) {
       throw new PackPreviewIsolationUnavailableError("inspection-unknown", "A Pack preview process lease is already active.");
     }
-    if (this.orphan && !await this.cleanOrphan()) {
-      throw new PackPreviewIsolationUnavailableError(
-        "cleanup-unconfirmed",
-        "The previous Pack preview may still be running.",
-      );
-    }
-    if (this.activeProcess) {
-      throw new PackPreviewIsolationUnavailableError("inspection-unknown", "A Pack preview process lease is already active.");
-    }
-    if (!this.backend) {
-      throw new PackPreviewIsolationUnavailableError(
-        "enforcement-unverifiable",
-        "A verified MXC Windows process-container backend is unavailable.",
-      );
-    }
-
     this.launching = true;
     let process: MxcOwnedHelperProcessPortV1 | undefined;
     try {
+      await this.prepareLaunch();
+      if (!this.backend) {
+        throw new PackPreviewIsolationUnavailableError(
+          "enforcement-unverifiable",
+          "A verified MXC Windows process-container backend is unavailable.",
+        );
+      }
+      if (request.signal.aborted) {
+        throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
+      }
       process = await this.backend.launchHelper({
         helperIdentity: packPreviewHelperIdentityV1,
         signal: request.signal,
@@ -639,6 +675,19 @@ export class MxcPackPreviewIsolation implements PackPreviewIsolationPortV1 {
     } finally {
       this.launching = false;
     }
+  }
+
+  private async prepareLaunch(): Promise<void> {
+    if (this.orphan && !await this.cleanOrphan()) {
+      throw new PackPreviewIsolationUnavailableError(
+        "cleanup-unconfirmed",
+        "The previous Pack preview may still be running.",
+      );
+    }
+    if (this.activeProcess) {
+      throw new PackPreviewIsolationUnavailableError("inspection-unknown", "A Pack preview process lease is already active.");
+    }
+    await this.backend?.ensureReady?.();
   }
 
   private requireRequestedPolicy(

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import type { PackEvidenceReceiptV1 } from "../src/shared/packs.js";
-import { PackCreatorService } from "../src/main/pack-creator-service.js";
+import { PackCreatorService, type PackCreatorServiceDependencies } from "../src/main/pack-creator-service.js";
 import type { PackBuildService, PackBuildOutcomeV1 } from "../src/main/pack-build-service.js";
 import type { PackStore } from "../src/main/pack-store.js";
 import {
@@ -40,6 +40,7 @@ function createService(options: {
   responsePromise?: Promise<unknown>;
   store?: PackStore;
   builder?: Pick<PackBuildService, "build">;
+  previewHost?: PackCreatorServiceDependencies["previewHost"];
 } = {}) {
   const snapshot = options.snapshot ?? makeWorkspace(options.receipts);
   const reads: string[] = [];
@@ -80,6 +81,7 @@ function createService(options: {
     evidenceReader,
     store,
     ...(options.builder ? { builder: options.builder } : {}),
+    ...(options.previewHost ? { previewHost: options.previewHost } : {}),
   });
   return {
     service,
@@ -93,6 +95,47 @@ function createService(options: {
     setResponsePromise(value: Promise<unknown>) { resolveResponse = value; },
   };
 }
+
+test("stale preview cleanup failures are reported without changing the new workspace", async () => {
+  for (const hasHandle of [false, true]) {
+    const workspace = makeWorkspace();
+    const failure = Promise.reject(new Error("Synthetic cleanup failure."));
+    void failure.catch(() => undefined);
+    let cleanupCalls = 0;
+    const previewHost = {
+      async open() { throw new Error("The preview must not open."); },
+      closeBinding() { cleanupCalls += 1; return failure; },
+    };
+    const { service } = createService({ snapshot: workspace, previewHost });
+    const binding = {
+      workspaceId: workspace.workspaceId,
+      workspaceRevision: workspace.revision,
+      requestId: "request-synthetic",
+      candidateId: "candidate-synthetic",
+      candidateRevision: 1,
+      candidateHash: "a".repeat(64),
+      buildHash: "b".repeat(64),
+      epoch: 1,
+    };
+    (service as unknown as { activePreview: unknown }).activePreview = {
+      binding,
+      ...(hasHandle ? { handle: { close() { cleanupCalls += 1; return failure; } } } : {}),
+    };
+    const reports: unknown[] = [];
+    const previousError = console.error;
+    console.error = (message) => { reports.push(message); };
+    try {
+      const updated = service.updateBrief(workspace.brief, makeBinding(workspace));
+      await Promise.resolve();
+      assert.equal(cleanupCalls, 1);
+      assert.deepEqual(reports, ["Pack preview cleanup could not be confirmed."]);
+      assert.equal(service.currentSnapshot().revision, updated.revision);
+      assert.equal(service.currentSnapshot().preview.status, "not-run");
+    } finally {
+      console.error = previousError;
+    }
+  }
+});
 
 test("generates and materializes a validated editable draft from reviewed selected evidence", async () => {
   const receipts = [

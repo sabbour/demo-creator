@@ -53,7 +53,11 @@ export class PackPreviewLauncherV1 implements PackPreviewIsolationPortV1 {
           status.capability.reason,
         );
       }
+      await this.sandboxed.ensureReady?.();
       await this.ordinary.ensureReady?.();
+      if (request.signal.aborted) {
+        throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
+      }
       const lease = await (status.effectiveMode === "sandboxed"
         ? this.sandboxed.launch(request)
         : this.ordinary.launch(request));
@@ -69,7 +73,7 @@ export class PackPreviewLauncherV1 implements PackPreviewIsolationPortV1 {
         mode: status.effectiveMode,
         preferenceRevision: status.revision,
       };
-    });
+    }, request.signal);
   }
 }
 

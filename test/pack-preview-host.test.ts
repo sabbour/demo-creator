@@ -26,6 +26,8 @@ import {
   type PackPreviewProcessHeaderV1,
   type PackPreviewProcessLeaseV1,
 } from "../src/shared/pack-preview-process.js";
+import { PackPreviewLauncherV1 } from "../src/main/pack-preview-launcher.js";
+import { PackPreviewSettingsStore } from "../src/main/pack-preview-settings-store.js";
 
 type Listener = (...args: any[]) => void;
 
@@ -566,6 +568,206 @@ test("closing a pending launch invalidates it before candidate transfer", async 
   assert.equal(terminated, 1);
 });
 
+function unclaimedCleanupHarness() {
+  const input = fixture();
+  let resolveRetry!: (confirmed: boolean) => void;
+  let markRetryStarted!: () => void;
+  let launches = 0;
+  let cleanupAttempts = 0;
+  let writes = 0;
+  const retry = new Promise<boolean>((resolve) => { resolveRetry = resolve; });
+  const retryStarted = new Promise<void>((resolve) => { markRetryStarted = resolve; });
+  const host = new IsolatedPackPreviewHost({
+    isolation: {
+      async launch(request) {
+        const first = ++launches === 1;
+        return {
+          binding: request.binding,
+          generation: request.generation + (first ? 1 : 0),
+          identity: `synthetic-helper-${launches}`,
+          pipe: {
+            read: async () => new Promise<Uint8Array | null>(() => undefined),
+            write: async () => { writes += 1; },
+            close: async () => undefined,
+          },
+          async terminateAndWait() {
+            if (!first) return true;
+            cleanupAttempts += 1;
+            if (cleanupAttempts === 1) return false;
+            markRetryStarted();
+            return retry;
+          },
+        };
+      },
+    },
+    isCurrent: () => true,
+    onEvent: () => undefined,
+    onClosed: () => undefined,
+    setInterval: () => 1 as unknown as ReturnType<typeof setInterval>,
+    clearInterval: () => undefined,
+  });
+  return {
+    host, input, retryStarted, resolveRetry,
+    get launches() { return launches; },
+    get cleanupAttempts() { return cleanupAttempts; },
+    get writes() { return writes; },
+  };
+}
+
+for (const closeMethod of ["close", "closeBinding"] as const) {
+  test(`${closeMethod} cancels an open waiting for previous cleanup`, async () => {
+    const harness = unclaimedCleanupHarness();
+    await assert.rejects(harness.host.open(harness.input), PackPreviewIsolationError);
+    const opening = harness.host.open(harness.input);
+    await harness.retryStarted;
+    const closing = closeMethod === "close"
+      ? harness.host.close()
+      : harness.host.closeBinding(harness.input.binding);
+    const results = Promise.allSettled([opening, closing]);
+    harness.resolveRetry(true);
+    const [opened, closed] = await results;
+    if (opened.status === "fulfilled") await opened.value.close();
+    assert.equal(opened.status, "rejected");
+    if (opened.status === "rejected") assert.equal(opened.reason.code, "stale-binding");
+    assert.equal(closed.status, "fulfilled");
+    assert.equal(harness.launches, 1);
+    assert.equal(harness.writes, 0);
+  });
+}
+
+test("concurrent opens cannot both pass a pending cleanup retry", async () => {
+  const harness = unclaimedCleanupHarness();
+  await assert.rejects(harness.host.open(harness.input), PackPreviewIsolationError);
+  const first = harness.host.open(harness.input);
+  await harness.retryStarted;
+  const second = harness.host.open(harness.input);
+  const resultsPromise = Promise.allSettled([first, second]);
+  harness.resolveRetry(true);
+  const results = await resultsPromise;
+  for (const result of results) {
+    if (result.status === "fulfilled") await result.value.close();
+  }
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  assert.equal(harness.launches, 2);
+  assert.equal(harness.cleanupAttempts, 2);
+});
+
+for (const closeMethod of ["close", "closeBinding"] as const) {
+  test(`${closeMethod} reports an unconfirmed cleanup during a pending launch`, async () => {
+    const harness = unclaimedCleanupHarness();
+    const opening = harness.host.open(harness.input);
+    const closing = closeMethod === "close"
+      ? harness.host.close()
+      : harness.host.closeBinding(harness.input.binding);
+    const [opened, closed] = await Promise.allSettled([opening, closing]);
+    assert.equal(opened.status, "rejected");
+    if (opened.status === "rejected") assert.equal(opened.reason.code, "cleanup-unconfirmed");
+    assert.equal(closed.status, "rejected");
+    if (closed.status === "rejected") assert.equal(closed.reason.code, "cleanup-unconfirmed");
+    assert.equal(harness.launches, 1);
+    assert.equal(harness.writes, 0);
+  });
+}
+
+test("a settings change cancels a preview queued for launch admission", async () => {
+  let launches = 0;
+  const settings = new PackPreviewSettingsStore("win32", "26.13.0", async () => ({
+    state: "supported",
+    reason: "Synthetic capability.",
+  }));
+  const launcher = new PackPreviewLauncherV1(settings, {
+    async launch() { launches += 1; throw new Error("The isolated helper must not start."); },
+  }, {
+    async launch() { launches += 1; throw new Error("The ordinary helper must not start."); },
+  });
+  const host = new IsolatedPackPreviewHost({
+    isolation: launcher,
+    isCurrent: () => true,
+    onEvent: () => undefined,
+    onClosed: () => undefined,
+    setInterval: () => 1 as unknown as ReturnType<typeof setInterval>,
+    clearInterval: () => undefined,
+  });
+  settings.setOnChange(() => host.close("stale"));
+
+  const changing = settings.setEnabled(0, false);
+  const opening = host.open(fixture());
+  let timer!: ReturnType<typeof setTimeout>;
+  const [changed, opened] = await Promise.race([
+    Promise.allSettled([changing, opening]),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Settings and preview admission deadlocked.")), 2_000);
+    }),
+  ]).finally(() => clearTimeout(timer));
+  assert.equal(changed.status, "fulfilled");
+  assert.equal(opened.status, "rejected");
+  if (opened.status === "rejected") assert.equal(opened.reason.code, "cancelled");
+  await settings.withLaunchAdmission(async () => undefined);
+  assert.equal(launches, 0);
+});
+
+test("a failed cleanup does not leave a rejected mode change enabled", async () => {
+  const harness = unclaimedCleanupHarness();
+  await assert.rejects(harness.host.open(harness.input), PackPreviewIsolationError);
+  const settings = new PackPreviewSettingsStore("win32", "26.13.0", async () => ({
+    state: "supported",
+    reason: "Synthetic capability.",
+  }));
+  settings.setOnChange(() => harness.host.close("stale"));
+
+  await assert.rejects(settings.setEnabled(0, false), (error: unknown) =>
+    error instanceof PackPreviewIsolationError && error.code === "cleanup-unconfirmed");
+  const status = await settings.getStatus();
+  assert.equal(status.mode, "isolated");
+  assert.equal(status.effectiveMode, "sandboxed");
+  assert.equal(settings.isLeaseCurrent("sandboxed", 0), false);
+  assert.equal(harness.launches, 1);
+});
+
+for (const cleanupConfirmed of [true, false]) test(`close waits for admitted cleanup: ${cleanupConfirmed ? "confirmed" : "unconfirmed"}`, async () => {
+  let markStarted!: () => void;
+  let finishCleanup!: () => void;
+  let failCleanup!: (error: Error) => void;
+  const started = new Promise<void>((resolve) => { markStarted = resolve; });
+  const cleanup = new Promise<void>((resolve, reject) => { finishCleanup = resolve; failCleanup = reject; });
+  let launches = 0;
+  const settings = new PackPreviewSettingsStore("win32", "26.13.0", async () => ({
+    state: "supported",
+    reason: "Synthetic capability.",
+  }));
+  const launcher = new PackPreviewLauncherV1(settings, {
+    async ensureReady() { markStarted(); await cleanup; },
+    async launch() { launches += 1; throw new Error("The isolated helper must not start."); },
+  }, {
+    async launch() { launches += 1; throw new Error("The ordinary helper must not start."); },
+  });
+  const host = new IsolatedPackPreviewHost({
+    isolation: launcher,
+    isCurrent: () => true,
+    onEvent: () => undefined,
+    onClosed: () => undefined,
+    setInterval: () => 1 as unknown as ReturnType<typeof setInterval>,
+    clearInterval: () => undefined,
+  });
+
+  const opening = host.open(fixture());
+  await started;
+  const closing = host.close();
+  let closeFinished = false;
+  void closing.then(() => { closeFinished = true; }, () => { closeFinished = true; });
+  const results = Promise.allSettled([opening, closing]);
+  await Promise.resolve();
+  assert.equal(closeFinished, false);
+  if (cleanupConfirmed) finishCleanup();
+  else failCleanup(new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "Synthetic cleanup failure."));
+  const [opened, closed] = await results;
+  assert.equal(opened.status, "rejected");
+  if (opened.status === "rejected") assert.equal(opened.reason.code, cleanupConfirmed ? "cancelled" : "cleanup-unconfirmed");
+  assert.equal(closed.status, cleanupConfirmed ? "fulfilled" : "rejected");
+  if (closed.status === "rejected") assert.equal(closed.reason.code, "cleanup-unconfirmed");
+  assert.equal(launches, 0);
+});
+
 test("main transfers immutable resources only through the binding-held process lease", async () => {
   const input = assetFixture(".logo{}");
   const decoder = new PackPreviewProcessDecoderV1();
@@ -689,4 +891,42 @@ test("main blocks replacement previews when process-tree cleanup is unconfirmed"
   const handle = await host.open(input);
   await assert.rejects(handle.close(), /may still be running/i);
   await assert.rejects(host.open(input), /current Pack preview/i);
+});
+
+test("failed cleanup preserves that the component load request may have run", async () => {
+  const decoder = new PackPreviewProcessDecoderV1();
+  const host = new IsolatedPackPreviewHost({
+    isolation: {
+      async launch(request) {
+        return {
+          binding: request.binding,
+          generation: request.generation,
+          identity: "synthetic-helper",
+          pipe: {
+            read: async () => new Promise<Uint8Array | null>(() => undefined),
+            write: async (bytes) => {
+              if (decoder.push(bytes).some((frame) => frame.header.kind === "open")) {
+                throw new Error("Synthetic pipe failure after the load request.");
+              }
+            },
+            close: async () => undefined,
+          },
+          terminateAndWait: async () => false,
+        };
+      },
+    },
+    isCurrent: () => true,
+    onEvent: () => undefined,
+    onClosed: () => undefined,
+    setInterval: () => 1 as unknown as ReturnType<typeof setInterval>,
+    clearInterval: () => undefined,
+  });
+
+  await assert.rejects(host.open(fixture()), (error: unknown) => {
+    assert.ok(error instanceof PackPreviewIsolationError);
+    assert.equal(error.code, "cleanup-unconfirmed");
+    assert.equal(error.candidateMayHaveRun, true);
+    return true;
+  });
+  await assert.rejects(host.open(fixture()), /current Pack preview/i);
 });

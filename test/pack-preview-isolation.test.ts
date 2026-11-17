@@ -11,6 +11,7 @@ import {
   type MxcRequestedPolicyV1,
   type MxcReviewedBackendPortV1,
   type MxcSdkPackPreviewBackendOptionsV1,
+  type PackPreviewIsolationRequestV1,
 } from "../src/main/mxc-pack-preview-isolation.js";
 import { PackPreviewLauncherV1 } from "../src/main/pack-preview-launcher.js";
 import { PackPreviewSettingsStore } from "../src/main/pack-preview-settings-store.js";
@@ -70,6 +71,21 @@ function makeProcess(review = policy()): MxcOwnedHelperProcessPortV1 {
       read: async () => null,
       write: async () => undefined,
       close: async () => undefined,
+    },
+  };
+}
+
+function ordinaryLauncher(onLaunch: () => void) {
+  return {
+    async launch(request: PackPreviewIsolationRequestV1) {
+      onLaunch();
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "ordinary-synthetic",
+        pipe: makeProcess().pipe,
+        terminateAndWait: async () => true,
+      };
     },
   };
 }
@@ -486,6 +502,233 @@ test("rejected process with unconfirmed cleanup blocks replacement and fallback"
   assert.equal(launches, 1);
   assert.equal(cleanupAttempts, 2);
   assert.equal(ordinaryLaunches, 0);
+});
+
+test("cross-mode cleanup blocks an ordinary launch until the rejected MXC helper stops", async () => {
+  let helperLaunches = 0;
+  let cleanupAttempts = 0;
+  let ordinaryLaunches = 0;
+  let cleanupConfirmed = false;
+  const review = policy({ spawnOptions: {} });
+  const isolation = new MxcPackPreviewIsolation({
+    async launchHelper() { helperLaunches += 1; return makeProcess(review); },
+    async inspectRequestedPolicy(process) { return process.policy; },
+    async terminateTreeAndWait() { cleanupAttempts += 1; return cleanupConfirmed; },
+  });
+  const settings = new PackPreviewSettingsStore("win32", "26.13.0", async () => ({
+    state: "supported",
+    reason: "Synthetic capability.",
+  }));
+  const launcher = new PackPreviewLauncherV1(settings, isolation, ordinaryLauncher(() => { ordinaryLaunches += 1; }));
+  const request = (generation: number) => ({
+    binding, generation, signal: new AbortController().signal,
+  });
+
+  await assert.rejects(launcher.launch(request(1)), errorWithCode("cleanup-unconfirmed"));
+  await settings.setEnabled(0, false);
+  await assert.rejects(launcher.launch(request(2)), errorWithCode("cleanup-unconfirmed"));
+  assert.equal(ordinaryLaunches, 0);
+  assert.equal(helperLaunches, 1);
+  assert.equal(cleanupAttempts, 2);
+
+  cleanupConfirmed = true;
+  const lease = await launcher.launch(request(3));
+  assert.equal(lease.mode, "non-sandboxed");
+  assert.equal(cleanupAttempts, 3);
+  assert.equal(helperLaunches, 1);
+  assert.equal(ordinaryLaunches, 1);
+  assert.equal(await lease.terminateAndWait(), true);
+});
+
+test("cross-mode cleanup retries an MXC process that failed before a lease was returned", async () => {
+  let cleanupConfirmed = false;
+  let waits = 0;
+  let disposed = 0;
+  let removed = 0;
+  let ordinaryLaunches = 0;
+  const fakeProcess = {
+    id: 64,
+    standardInput: new PassThrough(),
+    standardOutput: new PassThrough(),
+    warnings: ["Synthetic launch warning."],
+    kill() {},
+    async wait() { waits += 1; return { exitCode: 1, timedOut: !cleanupConfirmed }; },
+    dispose() { disposed += 1; },
+  };
+  const backend = new MxcSdkPackPreviewBackend({
+    getRuntimePaths: () => runtimePaths,
+    runtimeAcceptance: "accepted",
+    platform: "win32",
+    nodeVersion: "26.13.0",
+    makeScratchDirectory: async () => scratchDirectory,
+    removeScratchDirectory: async () => { removed += 1; },
+    loadSdk: async () => ({
+      getPlatformSupport: () => ({ isSupported: true }),
+      probe: () => probe,
+      async spawn() { return fakeProcess as never; },
+    }),
+  });
+  const settings = new PackPreviewSettingsStore("win32", "26.13.0", async () => ({
+    state: "supported",
+    reason: "Synthetic capability.",
+  }));
+  const launcher = new PackPreviewLauncherV1(
+    settings, new MxcPackPreviewIsolation(backend), ordinaryLauncher(() => { ordinaryLaunches += 1; }),
+  );
+  const request = (generation: number) => ({
+    binding, generation, signal: new AbortController().signal,
+  });
+
+  await assert.rejects(launcher.launch(request(1)), errorWithCode("cleanup-unconfirmed"));
+  await settings.setEnabled(0, false);
+  await assert.rejects(launcher.launch(request(2)), errorWithCode("cleanup-unconfirmed"));
+  assert.equal(ordinaryLaunches, 0);
+  assert.equal(removed, 0);
+
+  cleanupConfirmed = true;
+  const lease = await launcher.launch(request(3));
+  assert.equal(lease.mode, "non-sandboxed");
+  assert.ok(waits >= 3);
+  assert.equal(disposed, 1);
+  assert.equal(removed, 1);
+  assert.equal(ordinaryLaunches, 1);
+  assert.equal(await lease.terminateAndWait(), true);
+});
+
+test("cross-mode cleanup retains scratch when the capability check cannot remove it", async () => {
+  let cleanupConfirmed = false;
+  let cleanupAttempts = 0;
+  let ordinaryLaunches = 0;
+  const backend = new MxcSdkPackPreviewBackend({
+    getRuntimePaths: () => runtimePaths,
+    runtimeAcceptance: "pending",
+    platform: "win32",
+    nodeVersion: "26.13.0",
+    makeScratchDirectory: async () => scratchDirectory,
+    removeScratchDirectory: async (path) => {
+      assert.equal(path, scratchDirectory);
+      cleanupAttempts += 1;
+      if (!cleanupConfirmed) throw new Error("Synthetic cleanup failure.");
+    },
+    loadSdk: async () => ({
+      getPlatformSupport: () => ({ isSupported: true }),
+      probe: () => probe,
+      async spawn() { throw new Error("The capability check must not spawn."); },
+    }),
+  });
+  const settings = new PackPreviewSettingsStore("win32", "26.13.0", () => backend.checkCapability());
+  const launcher = new PackPreviewLauncherV1(
+    settings, new MxcPackPreviewIsolation(backend), ordinaryLauncher(() => { ordinaryLaunches += 1; }),
+  );
+  const request = (generation: number) => ({
+    binding, generation, signal: new AbortController().signal,
+  });
+
+  const status = await settings.getStatus();
+  assert.equal(status.capability.state, "failed");
+  await settings.setEnabled(status.revision, false);
+  await assert.rejects(launcher.launch(request(1)), errorWithCode("cleanup-unconfirmed"));
+  assert.equal(cleanupAttempts, 2);
+  assert.equal(ordinaryLaunches, 0);
+
+  cleanupConfirmed = true;
+  const lease = await launcher.launch(request(2));
+  assert.equal(lease.mode, "non-sandboxed");
+  assert.equal(cleanupAttempts, 3);
+  assert.equal(ordinaryLaunches, 1);
+  assert.equal(await lease.terminateAndWait(), true);
+});
+
+test("cross-mode cleanup blocks an ordinary launch while the isolated lease is active", async () => {
+  let ordinaryLaunches = 0;
+  const settings = new PackPreviewSettingsStore("win32", "26.13.0", async () => ({
+    state: "supported",
+    reason: "Synthetic capability.",
+  }));
+  const launcher = new PackPreviewLauncherV1(
+    settings, new MxcPackPreviewIsolation(backendFor()), ordinaryLauncher(() => { ordinaryLaunches += 1; }),
+  );
+  const request = (generation: number) => ({
+    binding, generation, signal: new AbortController().signal,
+  });
+
+  const isolated = await launcher.launch(request(1));
+  await settings.setEnabled(0, false);
+  await assert.rejects(launcher.launch(request(2)), errorWithCode("inspection-unknown"));
+  assert.equal(ordinaryLaunches, 0);
+  assert.equal(await isolated.terminateAndWait(), true);
+  const ordinary = await launcher.launch(request(3));
+  assert.equal(ordinary.mode, "non-sandboxed");
+  assert.equal(ordinaryLaunches, 1);
+  assert.equal(await ordinary.terminateAndWait(), true);
+});
+
+test("adapter reserves a cleanup retry and honors cancellation before a new launch", async () => {
+  let helperLaunches = 0;
+  let cleanupAttempts = 0;
+  let resolveCleanup!: (confirmed: boolean) => void;
+  let markCleanupStarted!: () => void;
+  const cleanup = new Promise<boolean>((resolve) => { resolveCleanup = resolve; });
+  const started = new Promise<void>((resolve) => { markCleanupStarted = resolve; });
+  const isolation = new MxcPackPreviewIsolation({
+    async launchHelper() { helperLaunches += 1; return makeProcess(policy({ spawnOptions: {} })); },
+    async inspectRequestedPolicy(process) { return process.policy; },
+    async terminateTreeAndWait() {
+      cleanupAttempts += 1;
+      if (cleanupAttempts === 1) return false;
+      markCleanupStarted();
+      return cleanup;
+    },
+  });
+  await assert.rejects(isolation.launch({
+    binding, generation: 1, signal: new AbortController().signal,
+  }), errorWithCode("cleanup-unconfirmed"));
+
+  const controller = new AbortController();
+  const retry = isolation.launch({ binding, generation: 2, signal: controller.signal });
+  await started;
+  await assert.rejects(isolation.launch({
+    binding, generation: 3, signal: new AbortController().signal,
+  }), errorWithCode("inspection-unknown"));
+  controller.abort();
+  resolveCleanup(true);
+  await assert.rejects(retry, errorWithCode("cancelled"));
+  assert.equal(helperLaunches, 1);
+  assert.equal(cleanupAttempts, 2);
+});
+
+test("capability checks reserve the MXC backend until scratch cleanup finishes", async () => {
+  let resolveScratch!: (path: string) => void;
+  let markScratchStarted!: () => void;
+  let removals = 0;
+  let spawns = 0;
+  const scratch = new Promise<string>((resolve) => { resolveScratch = resolve; });
+  const started = new Promise<void>((resolve) => { markScratchStarted = resolve; });
+  const backend = new MxcSdkPackPreviewBackend({
+    getRuntimePaths: () => runtimePaths,
+    runtimeAcceptance: "accepted",
+    platform: "win32",
+    nodeVersion: "26.13.0",
+    makeScratchDirectory: async () => { markScratchStarted(); return scratch; },
+    removeScratchDirectory: async () => { removals += 1; },
+    loadSdk: async () => ({
+      getPlatformSupport: () => ({ isSupported: true }),
+      probe: () => probe,
+      async spawn() { spawns += 1; throw new Error("The capability check must not spawn."); },
+    }),
+  });
+
+  const checking = backend.checkCapability();
+  await started;
+  await assert.rejects(backend.launchHelper({
+    helperIdentity: packPreviewHelperIdentityV1,
+    signal: new AbortController().signal,
+  }), errorWithCode("inspection-unknown"));
+  assert.equal((await backend.checkCapability()).state, "failed");
+  resolveScratch(scratchDirectory);
+  assert.equal((await checking).state, "supported");
+  assert.equal(removals, 1);
+  assert.equal(spawns, 0);
 });
 
 test("adapter retries unconfirmed tree cleanup before it permits another launch", async () => {
