@@ -99,7 +99,9 @@ intended behavior, not an implemented schema.
   a narrowed fixture/payload schema, or changed transition semantics requires
   a major version. Additive compatible controls/components use a minor
   version; compatible fidelity/asset fixes use a patch version. Every new
-  version needs current validation and author acceptance.
+  version needs current validation and author acceptance. A newly accepted
+  version must be newer than the latest accepted version for that Pack. Reject
+  lower versions; for example, reject `1.0.1` after `2.0.0`.
 - **PACKFMT-7:** Updating a pin is an explicit author change. Show the version,
   content, control/schema, and fidelity differences. Revalidate component
   mappings, edition fixtures, compiled actions, gate results, and output
