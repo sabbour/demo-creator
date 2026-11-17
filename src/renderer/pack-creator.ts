@@ -1,6 +1,5 @@
 import type { CopilotStatus, DesktopApi } from "../shared/ipc.js";
 import {
-  packBriefSchemaV1,
   type PackBriefV1,
   type PackCreationTaskV1,
   type PackWorkspaceBindingV1,
@@ -9,17 +8,19 @@ import {
 import type {
   PackIntakeCreateRequestV1,
   PackIntakeReferenceRequestV1,
+  PackIntakeScopeV1,
+  PackIntakeScopeUpdateRequestV1,
   PackIntakeStateV1,
 } from "../shared/pack-intake.js";
+import type { PackChatStateV1, PackChatWorkspaceChangeV1 } from "../shared/pack-chat.js";
+import type { PackIconChatChangeV2 } from "../shared/pack-chat.js";
 import {
-  packCandidateOutputSchemaV1,
   packRuntimeProfileV1,
   type PackLibraryRecordV1,
-  type PackCandidateOutputV1,
   type PackManifestV2IconCollection,
+  type PackCandidateOutputV1,
 } from "../shared/packs.js";
 import {
-  packIconCollectionIntakeSchemaV2,
   type PackIconCollectionDraftListItemV2,
   type PackIconCollectionWorkspaceSnapshotV2,
 } from "../shared/pack-icon-collection.js";
@@ -43,7 +44,6 @@ export interface PackCreatorOptions {
   api: Pick<
     DesktopApi,
     | "createPackWorkspace"
-    | "createPackIconCollection"
     | "loadPackIconCollection"
     | "getPackIconCollection"
     | "listPackIconCollectionDrafts"
@@ -69,6 +69,9 @@ export interface PackCreatorOptions {
     | "onPackPreviewSettingsChanged"
     | "listPackEvidence"
     | "listPackWorkspaces"
+    | "updatePackChatFromCanvas"
+    | "openPackIntake"
+    | "savePackIntake"
     | "savePackBrief"
     | "savePackCandidate"
     | "listAcceptedPacks"
@@ -87,10 +90,19 @@ export interface PackCreatorOptions {
   >;
   getCopilotState(): PackCreatorCopilotState;
   getPackIntakeState?(): PackIntakeStateV1 | null;
-  onStartPackIntake?(): Promise<PackIntakeStateV1>;
+  getPackChatState?(): PackChatStateV1 | null;
+  onPackChatStateChange?(state: PackChatStateV1): void;
+  onBeforeCanvasEdit?(): Promise<void>;
+  onFocusPackChat?(context?: string): void;
+  onStartPackIntake?(kind?: PackIntakeStateV1["kind"]): Promise<PackIntakeStateV1>;
+  onOpenPackIntake?(intakeId: string): Promise<PackIntakeStateV1>;
+  onSavePackIntake?(intakeId: string): Promise<PackIntakeStateV1>;
+  onUpdatePackIntakeScope?(request: PackIntakeScopeUpdateRequestV1): Promise<PackIntakeStateV1>;
   onCancelPackIntake?(intakeId: string): Promise<void>;
   onAddPackIntakeReference?(request: PackIntakeReferenceRequestV1): Promise<PackIntakeStateV1>;
-  onCreatePackIntake?(request: PackIntakeCreateRequestV1): Promise<PackWorkspaceSnapshotV1>;
+  onCreatePackIntake?(
+    request: PackIntakeCreateRequestV1,
+  ): Promise<PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2>;
   refreshCopilot(): Promise<void>;
   getDemoTarget(): PackDemoTarget | null;
   onWorkspaceChange?(
@@ -130,30 +142,6 @@ export interface PackWorkspaceOperation {
   workspaceId: string | null;
 }
 
-interface IconCollectionFields {
-  productName: string;
-  version: string;
-  intendedContents: string;
-  references: string;
-  sourceLabel: string;
-  licenseText: string;
-  restrictions: string;
-  attribution: string;
-}
-
-const initialIconCollectionFields: IconCollectionFields = {
-  productName: "",
-  version: "1.0.0",
-  intendedContents: "",
-  references: "",
-  sourceLabel: "",
-  licenseText: "",
-  restrictions: "",
-  attribution: "",
-};
-
-const candidateEditorJsonMode = "__candidate-json__";
-
 export function packWorkspaceBinding(snapshot: PackWorkspaceSnapshotV1): PackWorkspaceBindingV1 {
   return {
     workspaceId: snapshot.workspaceId,
@@ -190,21 +178,10 @@ export function isCurrentPackWorkspaceOperation(
   return operation.generation === generation && operation.workspaceId === workspaceId;
 }
 
-export function hasUnappliedBriefDraft(draft: string | null, brief: PackBriefV1): boolean {
-  return draft !== null && draft !== JSON.stringify(brief, null, 2);
-}
-
 export function packBuildStatusText(build: PackWorkspaceSnapshotV1["build"]): string {
   if (!build) return "Build has not run.";
   if (build.status === "succeeded") return `Build succeeded with ${build.outputs.length} output files.`;
   return `Build ${build.status}: ${build.reason}`;
-}
-
-export function setGeneratedSourceText(
-  editor: Pick<HTMLTextAreaElement, "value">,
-  source: string,
-): void {
-  editor.value = source;
 }
 
 function node<K extends keyof HTMLElementTagNameMap>(
@@ -250,43 +227,6 @@ function actionButton(
   return button;
 }
 
-function field(
-  labelText: string,
-  value: string,
-  options: {
-    name: string;
-    multiline?: boolean;
-    required?: boolean;
-    disabled?: boolean;
-    readOnly?: boolean;
-    type?: string;
-    min?: string;
-    max?: string;
-    placeholder?: string;
-    onInput(value: string): void;
-  },
-): HTMLLabelElement {
-  const label = node("label", undefined, "pack-field");
-  label.dataset.packField = options.name;
-  const title = node("span", labelText);
-  const control = options.multiline ? node("textarea") : node("input");
-  control.id = `pack-${options.name}`;
-  control.dataset.packFocus = options.name;
-  if (control instanceof HTMLInputElement && options.type) control.type = options.type;
-  if (control instanceof HTMLInputElement && options.min) control.min = options.min;
-  if (control instanceof HTMLInputElement && options.max) control.max = options.max;
-  if (options.placeholder) control.placeholder = options.placeholder;
-  control.required = options.required ?? false;
-  control.disabled = options.disabled ?? false;
-  control.readOnly = options.readOnly ?? false;
-  if (control instanceof HTMLInputElement || control instanceof HTMLTextAreaElement) {
-    control.value = value;
-    control.addEventListener("input", () => options.onInput(control.value));
-  }
-  label.append(title, control);
-  return label;
-}
-
 function selectField(
   labelText: string,
   value: string,
@@ -308,6 +248,24 @@ function selectField(
   select.addEventListener("change", () => onChange(select.value));
   label.append(title, select);
   return label;
+}
+
+function textField(
+  labelText: string,
+  value: string,
+  options: { multiline?: boolean; rows?: number; disabled?: boolean; maxLength?: number; focusKey?: string } = {},
+): { label: HTMLLabelElement; input: HTMLInputElement | HTMLTextAreaElement } {
+  const label = node("label", undefined, "pack-field");
+  const title = node("span", labelText);
+  const input = node(options.multiline ? "textarea" : "input");
+  if (!options.multiline) (input as HTMLInputElement).type = "text";
+  input.value = value;
+  input.disabled = options.disabled ?? false;
+  if (options.rows && input instanceof HTMLTextAreaElement) input.rows = options.rows;
+  if (options.maxLength !== undefined) input.maxLength = options.maxLength;
+  if (options.focusKey) input.dataset.packFocus = options.focusKey;
+  label.append(title, input);
+  return { label, input };
 }
 
 function lines(value: string): string[] {
@@ -389,12 +347,12 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let mounted = true;
   let generation = 0;
   let current: PackWorkspaceSnapshotV1 | null = null;
+  let canvasEditBoundary: Promise<void> | null = null;
   let iconSnapshot: PackIconCollectionWorkspaceSnapshotV2 | null = null;
   let iconMode = false;
   let createOpen = false;
   let selectedKind: "components" | "icons" | null = null;
   let iconGeneration = 0;
-  let iconFields = { ...initialIconCollectionFields };
   let iconContentReviewed = false;
   let iconAllowPackAsset = false;
   let iconDrafts: PackIconCollectionDraftListItemV2[] = [];
@@ -410,16 +368,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let evidenceItems: PackEvidenceReviewItemV1[] = [];
   let evidenceLoading = false;
   let capturePreview: PackBrowserCapturePreviewV1 | null = null;
-  let captureReferenceId = "";
-  let captureSurfaceId = "";
-  let captureProfileId = "";
-  let captureState = "Default state";
   let captureRedactions: Array<{ x: number; y: number; width: number; height: number }> = [];
   let captureRedactionMode = false;
   let captureContentReviewed = false;
-  let captureLicenseText = "";
-  let captureRestrictions = "";
-  let captureAttribution = "";
   let captureAllowModelContext = false;
   let sendDisclosure: PackSendDisclosureV1 | null = null;
   let sendApprovalChecked = false;
@@ -451,19 +402,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let notice = "";
   let noticeIsError = false;
   let loading = true;
-  let briefDraft: string | null = null;
-  let briefBase = "";
-  let briefIsStale = false;
-  let candidateDraft: {
-    mode: string;
-    value: string;
-    candidateId: string;
-    candidateRevision: number;
-    candidateHash: string;
-  } | null = null;
-  let candidateDraftIsStale = false;
   let candidateSaved: "unknown" | "unsaved" | "saved" = "unknown";
-  let editorMode = candidateEditorJsonMode;
   let closeConfirmation = false;
   let exitDecision: Promise<boolean> | null = null;
   let resolveExitDecision: ((allow: boolean) => void) | null = null;
@@ -474,8 +413,160 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     return { generation, workspaceId: current?.workspaceId ?? null };
   }
 
+  function beforeCanvasEdit(): Promise<void> {
+    if (!canvasEditBoundary) {
+      canvasEditBoundary = Promise.resolve(options.onBeforeCanvasEdit?.()).finally(() => {
+        canvasEditBoundary = null;
+      });
+    }
+    return canvasEditBoundary;
+  }
+
+  async function applyCanvasChatChange(
+    change: PackChatWorkspaceChangeV1 | PackIconChatChangeV2,
+    summary: string,
+  ): Promise<void> {
+    const snapshot = current ?? iconSnapshot;
+    if (!snapshot || busy) return;
+    busy = "Updating Pack task values…";
+    setNotice("");
+    render();
+    try {
+      await beforeCanvasEdit();
+      const state = await options.api.updatePackChatFromCanvas({
+        binding: current ? packWorkspaceBinding(current) : iconWorkspaceBinding(iconSnapshot!),
+        summary,
+        change,
+      });
+      options.onPackChatStateChange?.(state);
+      setNotice("Pack task values updated in the Canvas.");
+    } catch (error) {
+      setNotice(errorText(error), true);
+    } finally {
+      busy = "";
+      render();
+    }
+  }
+
+  async function saveCanvasBrief(brief: PackBriefV1): Promise<void> {
+    if (!current || busy) return;
+    await beforeCanvasEdit();
+    const token = operation();
+    const binding = packWorkspaceBinding(current);
+    busy = "Saving Pack brief edits…";
+    setNotice("");
+    render();
+    try {
+      const updated = await options.api.sendPackCreatorCommand({
+        schemaVersion: 1,
+        kind: "update-brief",
+        binding,
+        brief,
+      });
+      if (!operationIsCurrent(token)) return;
+      candidateSaved = "unsaved";
+      installSnapshot(updated);
+      setNotice("Pack brief updated in the Canvas.");
+    } catch (error) {
+      if (operationIsCurrent(token)) setNotice(errorText(error), true);
+    } finally {
+      if (operationIsCurrent(token)) {
+        busy = "";
+        render();
+      }
+    }
+  }
+
+  async function saveCanvasCandidate(candidate: PackCandidateOutputV1): Promise<void> {
+    if (!current?.candidate || busy) return;
+    await beforeCanvasEdit();
+    const token = operation();
+    const binding = packWorkspaceBinding(current);
+    busy = "Saving candidate edits…";
+    setNotice("");
+    render();
+    try {
+      const updated = await options.api.sendPackCreatorCommand({
+        schemaVersion: 1,
+        kind: "replace-source",
+        binding,
+        candidate,
+      });
+      if (!operationIsCurrent(token)) return;
+      candidateSaved = "unsaved";
+      installSnapshot(updated);
+      setNotice("Candidate updated in the Canvas.");
+    } catch (error) {
+      if (operationIsCurrent(token)) setNotice(errorText(error), true);
+    } finally {
+      if (operationIsCurrent(token)) {
+        busy = "";
+        render();
+      }
+    }
+  }
+
+  async function addWorkspaceReference(url: string): Promise<void> {
+    if (!current || busy) return;
+    await beforeCanvasEdit();
+    const token = operation();
+    busy = "Adding Pack reference…";
+    setNotice("");
+    render();
+    try {
+      const owner = await options.api.packWorkspace.owner();
+      await options.api.packWorkspace.addReference(url, owner);
+      if (!operationIsCurrent(token)) return;
+      const updated = await options.api.getPackWorkspace();
+      if (!operationIsCurrent(token)) return;
+      if (!updated || updated.workspaceId !== current.workspaceId) {
+        throw new Error("The Pack workspace changed before the reference was saved.");
+      }
+      installSnapshot(updated);
+      setNotice("Reference added to the Pack Canvas.");
+    } catch (error) {
+      if (operationIsCurrent(token)) setNotice(errorText(error), true);
+    } finally {
+      if (operationIsCurrent(token)) {
+        busy = "";
+        render();
+      }
+    }
+  }
+
   function iconOperation(): PackWorkspaceOperation {
     return { generation: iconGeneration, workspaceId: iconSnapshot?.workspaceId ?? null };
+  }
+
+  function latestAcceptedIconChange(
+    kind: "set-source-label" | "review-rights",
+    assetId?: string,
+  ): PackIconChatChangeV2 | null {
+    const state = options.getPackChatState?.();
+    if (!state || state.workspaceId !== iconSnapshot?.workspaceId) return null;
+    const changes = state.changeSets;
+    for (const item of [...changes].reverse()) {
+      if (item.status !== "accepted" || !("change" in item)) continue;
+      const change = item.change;
+      if (change.kind !== kind) continue;
+      if (assetId && (!("assetId" in change) || change.assetId !== assetId)) continue;
+      return change as PackIconChatChangeV2;
+    }
+    return null;
+  }
+
+  function latestAcceptedCaptureChange(
+    kind: "capture-setup" | "capture-rights",
+  ): PackChatWorkspaceChangeV1 | null {
+    const state = options.getPackChatState?.();
+    if (!state || state.workspaceId !== current?.workspaceId) return null;
+    const changes = state.changeSets;
+    for (const item of [...changes].reverse()) {
+      if (item.status === "accepted" && "change" in item && item.change.kind === kind) {
+        return item.change;
+      }
+    }
+    return null;
   }
 
   function operationIsCurrent(token: PackWorkspaceOperation): boolean {
@@ -536,19 +627,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   function hasUnsavedWorkspaceChanges(): boolean {
     if (iconSnapshot) return false;
     if (!current) {
-      if (selectedKind !== "icons") {
-        const intake = options.getPackIntakeState?.();
-        return Boolean(intake &&
-          (intake.draft.trim() || intake.scope.productName || intake.scope.surfaces.length ||
-            intake.scope.references.length || intake.messages.length));
-      }
-      return JSON.stringify(iconFields) !== JSON.stringify(initialIconCollectionFields);
+      const intake = options.getPackIntakeState?.();
+      return Boolean(intake &&
+        (intake.draft.trim() || intake.scope.productName || intake.scope.surfaces.length ||
+          intake.scope.references.length || intake.scope.version || intake.scope.intendedContents ||
+          intake.messages.length));
     }
-    return Boolean(
-      candidateDraft ||
-      hasUnappliedBriefDraft(briefDraft, current.brief) ||
-      candidateSaved === "unsaved",
-    );
+    return candidateSaved === "unsaved";
   }
 
   function finishExitDecision(allow: boolean): void {
@@ -569,90 +654,39 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         if (current?.creationTask?.status !== "stopped") return;
       }
     }
+    const pendingIntake = options.getPackIntakeState?.();
+    if (pendingIntake && (current || iconSnapshot)) {
+      await retryPackIntakeMigration();
+      if (!options.getPackIntakeState?.()) finishExitDecision(true);
+      return;
+    }
     const token = operation();
     const tokenGeneration = generation;
     busy = iconMode ? "Saving icon Pack changes…" : "Saving Pack changes…";
     setNotice("");
     render();
-    if (iconMode) {
-      const iconToken = iconGeneration;
-      try {
-        if (!iconSnapshot && hasUnsavedWorkspaceChanges()) {
-          const created = await options.api.createPackIconCollection(iconIntake());
-          if (!mounted || iconGeneration !== iconToken) return;
-          installIconSnapshot(created);
-          void refreshIconDrafts();
-        }
-        finishExitDecision(true);
-      } catch (error) {
-        if (mounted && iconGeneration === iconToken) setNotice(errorText(error), true);
-      } finally {
-        if (mounted && iconGeneration === iconToken) {
-          busy = "";
-          render();
-        }
-      }
+    if (iconMode && iconSnapshot) {
+      busy = "";
+      finishExitDecision(true);
       return;
     }
     try {
       if (!current) {
         const intake = options.getPackIntakeState?.();
-        if (!intake || !options.onCreatePackIntake) {
+        if (!intake || !options.onSavePackIntake) {
           throw new Error("The Pack intake is no longer available.");
         }
-        const created = await options.onCreatePackIntake({
-          intakeId: intake.intakeId,
-          revision: intake.revision,
-        });
+        await options.onSavePackIntake(intake.intakeId);
         if (!operationIsCurrent(token)) return;
-        initializeOperationWorkspace(created, "saved", tokenGeneration);
+        await options.onCancelPackIntake?.(intake.intakeId);
+        createOpen = false;
+        selectedKind = null;
+        iconMode = false;
+        draftsLoaded = false;
+        void refreshDrafts();
         finishExitDecision(true);
         return;
       }
-      if (candidateDraft) {
-        const base = current.candidate;
-        if (!base || candidateDraft.candidateId !== base.candidateId ||
-            candidateDraft.candidateRevision !== base.revision ||
-            candidateDraft.candidateHash !== base.contentHash || candidateDraftIsStale) {
-          throw new Error("The Pack candidate changed. Reload it before saving.");
-        }
-        let candidate: PackCandidateOutputV1;
-        if (candidateDraft.mode === candidateEditorJsonMode) {
-          candidate = packCandidateOutputSchemaV1.parse(JSON.parse(candidateDraft.value));
-        } else {
-          candidate = structuredClone(base.output);
-          const file = candidate.files.find((item) => item.path === candidateDraft!.mode);
-          if (!file) throw new Error("The selected candidate file is no longer available.");
-          file.content = candidateDraft.value;
-          candidate = packCandidateOutputSchemaV1.parse(candidate);
-        }
-        const updated = await options.api.sendPackCreatorCommand({
-          schemaVersion: 1,
-          kind: "replace-source",
-          binding: packWorkspaceBinding(current),
-          candidate,
-        });
-        if (!operationIsCurrent(token)) return;
-        candidateDraft = null;
-        candidateDraftIsStale = false;
-        installSnapshot(updated);
-        candidateSaved = "unsaved";
-      } else if (hasUnappliedBriefDraft(briefDraft, current.brief)) {
-        if (briefIsStale || briefDraft === null) throw new Error("Reload the changed brief before saving.");
-        const brief = packBriefSchemaV1.parse(JSON.parse(briefDraft));
-        const updated = await options.api.sendPackCreatorCommand({
-          schemaVersion: 1,
-          kind: "update-brief",
-          binding: packWorkspaceBinding(current),
-          brief,
-        });
-        if (!operationIsCurrent(token)) return;
-        installSnapshot(updated);
-        briefDraft = JSON.stringify(updated.brief, null, 2);
-        briefBase = JSON.stringify(updated.brief);
-        briefIsStale = false;
-      }
-
       const saved = current.candidate
         ? await options.api.savePackCandidate(packWorkspaceBinding(current))
         : await options.api.savePackBrief(packWorkspaceBinding(current));
@@ -712,7 +746,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       }
     }
     const intake = options.getPackIntakeState?.();
-    if (selectedKind !== "icons" && intake) {
+    if (intake) {
       try {
         await options.onCancelPackIntake?.(intake.intakeId);
       } catch (error) {
@@ -724,7 +758,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     createOpen = false;
     selectedKind = null;
     iconMode = false;
-    iconFields = { ...initialIconCollectionFields };
     setNotice("");
     render();
   }
@@ -745,11 +778,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     selectedKind = null;
     iconMode = false;
     const active = current ?? snapshot;
-    briefDraft = JSON.stringify(active.brief, null, 2);
-    briefBase = JSON.stringify(active.brief);
-    briefIsStale = false;
-    candidateDraft = null;
-    candidateDraftIsStale = false;
     candidateSaved = persisted === "saved" &&
       sameCandidate(snapshot.candidate, active.candidate) &&
       JSON.stringify(snapshot.brief) === JSON.stringify(active.brief)
@@ -769,7 +797,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (current && snapshot.revision !== current.revision) {
       capturePreview?.bytes.fill(0);
       capturePreview = null;
-      captureState = "Default state";
       captureContentReviewed = false;
       sendDisclosure = null;
       sendApprovalChecked = false;
@@ -778,25 +805,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
 
     if (!current) {
-      briefBase = JSON.stringify(snapshot.brief);
       candidateSaved = persisted;
     } else {
-      if (briefDraft !== null && JSON.stringify(snapshot.brief) !== briefBase) briefIsStale = true;
-      const incomingCandidate = snapshot.candidate;
-      if (candidateDraft && (
-        !incomingCandidate ||
-        incomingCandidate.candidateId !== candidateDraft.candidateId ||
-        incomingCandidate.revision !== candidateDraft.candidateRevision ||
-        incomingCandidate.contentHash !== candidateDraft.candidateHash
-      )) {
-        candidateDraftIsStale = true;
-      }
       if (
         snapshot.candidate?.candidateId !== current.candidate?.candidateId ||
         snapshot.candidate?.revision !== current.candidate?.revision ||
         snapshot.candidate?.contentHash !== current.candidate?.contentHash
       ) {
-        if (!candidateDraft) candidateSaved = persisted === "saved" ? "saved" : "unsaved";
+        candidateSaved = persisted === "saved" ? "saved" : "unsaved";
       }
     }
     const changedWorkspace = !current || current.workspaceId !== snapshot.workspaceId ||
@@ -866,9 +882,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function captureReferenceEvidence(): Promise<void> {
     if (!current || busy) return;
     const browserId = options.getPackBrowserId?.();
-    const reference = options.getPackReferences?.().find((item) => item.referenceId === captureReferenceId);
-    if (!browserId || !reference || !captureSurfaceId || !captureProfileId || !captureState.trim()) {
-      setNotice("Open a saved reference and choose a surface, profile, and page state before capture.", true);
+    const setupChange = latestAcceptedCaptureChange("capture-setup");
+    const setup = setupChange?.kind === "capture-setup" ? setupChange : null;
+    const reference = setup?.kind === "capture-setup"
+      ? options.getPackReferences?.().find((item) => item.referenceId === setup.referenceId)
+      : undefined;
+    if (!browserId || setup?.kind !== "capture-setup" || !reference ||
+        !current.brief.surfaces.some((surface) => surface.surfaceId === setup.surfaceId) ||
+        !current.brief.requestedCompatibility.renderProfiles.some((profile) => profile.profileId === setup.profileId)) {
+      setNotice("Set a saved reference, surface, render profile, and page state in the Canvas or Pack Chat.", true);
       render();
       return;
     }
@@ -881,10 +903,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         schemaVersion: 1,
         binding: packWorkspaceBinding(current),
         browserId,
-        referenceId: captureReferenceId,
-        surfaceId: captureSurfaceId,
-        profileId: captureProfileId,
-        stateDescription: captureState.trim(),
+        referenceId: setup.referenceId,
+        surfaceId: setup.surfaceId,
+        profileId: setup.profileId,
+        stateDescription: setup.stateDescription,
       });
       if (!operationIsCurrent(token)) {
         capture.bytes.fill(0);
@@ -915,7 +937,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     captureRedactions = [];
     captureRedactionMode = false;
     captureContentReviewed = false;
-    captureState = "Default state";
     busy = "Discarding capture…";
     setNotice("");
     render();
@@ -938,12 +959,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   async function openReferenceForCapture(): Promise<void> {
-    if (busy || !captureReferenceId || !options.openReference) return;
+    const setupChange = latestAcceptedCaptureChange("capture-setup");
+    const setup = setupChange?.kind === "capture-setup" ? setupChange : null;
+    if (busy || setup?.kind !== "capture-setup" || !options.openReference) return;
     busy = "Opening the selected reference…";
     setNotice("");
     render();
     try {
-      await options.openReference(captureReferenceId);
+      await options.openReference(setup.referenceId);
       setNotice("Reference is open. Capture the page when it is ready.");
     } catch (error) {
       setNotice(errorText(error), true);
@@ -977,14 +1000,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function recordCaptureRights(): Promise<void> {
     if (!current || !capturePreview || busy) return;
-    if (!captureContentReviewed) {
-      setNotice("Review the capture and confirm that private details are hidden.", true);
+    const rights = latestAcceptedCaptureChange("capture-rights");
+    if (rights?.kind !== "capture-rights") {
+      setNotice("Enter the capture rights in the Canvas or Pack Chat, then accept the change.", true);
       render();
       return;
     }
-    const restrictions = lines(captureRestrictions);
-    if (!captureLicenseText.trim() || restrictions.length === 0 || !captureAttribution.trim()) {
-      setNotice("Enter the license terms, restrictions, and attribution before adding evidence.", true);
+    if (!captureContentReviewed) {
+      setNotice("Review the capture and confirm that private details are hidden.", true);
       render();
       return;
     }
@@ -1005,9 +1028,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         redaction: redactedBytes ? "reviewed" : "not-required",
         ...(redactedBytes ? { redactedBytes } : {}),
         rights: {
-          licenseText: captureLicenseText.trim(),
-          restrictions,
-          attribution: captureAttribution.trim(),
+          licenseText: rights.licenseText,
+          restrictions: rights.restrictions,
+          attribution: rights.attribution,
           allowModelContext: captureAllowModelContext,
         },
       });
@@ -1017,7 +1040,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       captureRedactions = [];
       captureRedactionMode = false;
       captureContentReviewed = false;
-      captureState = "Default state";
       evidenceItems = await options.api.listPackEvidence();
       if (!operationIsCurrent(token)) return;
       setNotice(`Evidence added for ${item.receipt.locator.kind === "public-url" ? item.receipt.locator.value : "the selected reference"}. Select it below when ready.`);
@@ -1071,46 +1093,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
-  function iconIntake() {
-    return packIconCollectionIntakeSchemaV2.parse({
-      schemaVersion: 2,
-      productName: iconFields.productName.trim(),
-      version: iconFields.version.trim() || undefined,
-      intendedContents: iconFields.intendedContents.trim(),
-      references: iconFields.references.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean),
-    });
-  }
-
-  async function createIconCollection(): Promise<void> {
-    if (current || iconSnapshot || busy) return;
-    let intake;
-    try {
-      intake = iconIntake();
-    } catch (error) {
-      setNotice(errorText(error), true);
-      render();
-      return;
-    }
-    const token = ++iconGeneration;
-    busy = "Creating and saving the icon Pack draft…";
-    setNotice("");
-    render();
-    try {
-      const snapshot = await options.api.createPackIconCollection(intake);
-      if (!mounted || iconGeneration !== token) return;
-      installIconSnapshot(snapshot);
-      setNotice("Icon Pack draft saved.");
-      void refreshIconDrafts();
-    } catch (error) {
-      if (mounted && iconGeneration === token) setNotice(errorText(error), true);
-    } finally {
-      if (mounted && iconGeneration === token) {
-        busy = "";
-        render();
-      }
-    }
-  }
-
   async function loadIconCollection(workspaceId: string): Promise<void> {
     if (current || iconSnapshot || busy) return;
     const token = ++iconGeneration;
@@ -1134,8 +1116,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   async function addIconFiles(): Promise<void> {
-    if (!iconSnapshot || busy || !iconFields.sourceLabel.trim()) {
-      setNotice("Enter the source name or address before choosing files.", true);
+    const sourceChange = latestAcceptedIconChange("set-source-label");
+    if (!iconSnapshot || busy || sourceChange?.kind !== "set-source-label") {
+      setNotice("Set the source in the Canvas or Pack Chat and accept the change before choosing files.", true);
       render();
       return;
     }
@@ -1147,7 +1130,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     try {
       const updated = await options.api.addPackIconFiles({
         binding: iconWorkspaceBinding(iconSnapshot),
-        sourceLabel: iconFields.sourceLabel.trim(),
+        sourceLabel: sourceChange.sourceLabel,
       });
       if (!iconOperationIsCurrent(token)) return;
       if (updated.revision === previous.revision && updated.assets.length === previous.assets.length) {
@@ -1198,14 +1181,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function reviewIconRights(assetId: string): Promise<void> {
     if (!iconSnapshot || busy) return;
-    if (!iconContentReviewed || !iconAllowPackAsset) {
-      setNotice("Review the source content and confirm Pack use before recording rights.", true);
+    const rightsChange = latestAcceptedIconChange("review-rights", assetId);
+    if (rightsChange?.kind !== "review-rights") {
+      setNotice("Enter the source rights in the Canvas or Pack Chat, then accept the change.", true);
       render();
       return;
     }
-    const restrictions = iconFields.restrictions.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean);
-    if (!restrictions.length) {
-      setNotice("Enter the permitted uses for this icon source.", true);
+    if (!iconContentReviewed || !iconAllowPackAsset) {
+      setNotice("Review the source content and confirm Pack use before recording rights.", true);
       render();
       return;
     }
@@ -1218,9 +1201,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         binding: iconWorkspaceBinding(iconSnapshot),
         assetId,
         contentReviewed: true,
-        licenseText: iconFields.licenseText,
-        restrictions,
-        attribution: iconFields.attribution,
+        licenseText: rightsChange.licenseText,
+        restrictions: rightsChange.restrictions,
+        attribution: rightsChange.attribution,
         allowPackAsset: true,
       });
       if (!iconOperationIsCurrent(token)) return;
@@ -1896,7 +1879,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         iconMode = false;
         setNotice("");
         render();
-        void options.onStartPackIntake?.().then(() => render()).catch((error: unknown) => {
+        void options.onStartPackIntake?.("components").then(() => render()).catch((error: unknown) => {
           setNotice(errorText(error), true);
           render();
         });
@@ -1916,6 +1899,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         iconMode = true;
         setNotice("");
         render();
+        void options.onStartPackIntake?.("icons").then(() => render()).catch((error: unknown) => {
+          setNotice(errorText(error), true);
+          render();
+        });
       }, {
         disabled: Boolean(busy),
         focusKey: "new-icon-collection",
@@ -1954,7 +1941,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         }));
       }
     }
-    if (current && options.getPackIntakeState?.() && options.onCreatePackIntake) {
+    if ((current || iconSnapshot) && options.getPackIntakeState?.() && options.onCreatePackIntake) {
       root.append(node("p", "Pack Chat history is not saved.", "pack-notice pack-notice-error"));
       root.append(actionButton("Retry saving Pack Chat", () => {
         void retryPackIntakeMigration();
@@ -2000,113 +1987,122 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (selectedKind === null) {
       selectedKind = "components";
     }
-    if (selectedKind === "icons") {
-      renderIconStart(section);
-      host.append(section);
-      return;
-    }
-
     const intake = options.getPackIntakeState?.() ?? null;
-    section.append(node("h2", "Pack scope"));
+    const copilotReady = options.getCopilotState().ready;
+    if (!copilotReady) {
+      const connection = node("p", "Connect Copilot to continue setup.", "pack-notice-error");
+      connection.setAttribute("role", "alert");
+      section.append(connection);
+    }
+    section.append(node("h2", selectedKind === "icons" ? "Icon collection scope" : "Pack scope"));
     section.append(node(
       "p",
-      "Pack Chat gathers the details. Review the confirmed scope here before creating the Pack.",
+      selectedKind === "icons"
+        ? "Describe the collection in Pack Chat. Review its confirmed scope here before creating the icon Pack."
+        : "Describe the Pack in Chat. Review its confirmed scope here before creating the Pack.",
       "pack-field-help",
     ));
-    const scope = node("dl", undefined, "pack-intake-scope");
-    const addScopeItem = (label: string, value: string) => {
-      scope.append(node("dt", label), node("dd", value || "Not confirmed"));
-    };
-    addScopeItem("Product", intake?.scope.productName ?? "");
-    addScopeItem("Intended surfaces", intake?.scope.surfaces.join(", ") ?? "");
-    addScopeItem("Reference URLs", intake?.scope.references.join(", ") ?? "");
-    section.append(scope);
-    const referenceForm = node("form");
-    referenceForm.className = "pack-intake-reference-form";
-    referenceForm.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const input = referenceForm.querySelector<HTMLInputElement>("input");
-      const url = input?.value.trim();
-      if (!intake || !url || !options.onAddPackIntakeReference) return;
-      void options.onAddPackIntakeReference({ intakeId: intake.intakeId, url })
-        .then(() => {
-          if (input) input.value = "";
-          render();
-        })
-        .catch((error: unknown) => {
-          setNotice(errorText(error), true);
-          render();
-        });
+    const scope = node("section", undefined, "pack-intake-scope");
+    const product = textField("Product", intake?.scope.productName ?? "", {
+      disabled: Boolean(busy),
+      maxLength: 120,
+      focusKey: "pack-intake-product-name",
     });
-    const referenceInput = node("input") as HTMLInputElement;
-    referenceInput.type = "url";
-    referenceInput.name = "pack-intake-reference";
-    referenceInput.placeholder = "Add a reference URL";
-    referenceInput.disabled = Boolean(busy || !intake);
-    referenceInput.setAttribute("aria-label", "Reference URL");
-    referenceForm.append(referenceInput, actionButton("Add reference", undefined, {
-      type: "submit",
-      disabled: Boolean(busy || !intake),
-    }));
-    section.append(referenceForm);
+    product.input.id = "pack-create-product-name";
+    scope.append(product.label);
+    let surfaceField: HTMLTextAreaElement | null = null;
+    let versionField: HTMLInputElement | null = null;
+    let contentsField: HTMLTextAreaElement | null = null;
+    if (selectedKind === "icons") {
+      const version = textField("Version", intake?.scope.version ?? "", {
+        disabled: Boolean(busy),
+        maxLength: 128,
+        focusKey: "pack-intake-version",
+      });
+      const contents = textField("Intended contents", intake?.scope.intendedContents ?? "", {
+        multiline: true,
+        rows: 3,
+        disabled: Boolean(busy),
+        maxLength: 4096,
+        focusKey: "pack-intake-contents",
+      });
+      versionField = version.input as HTMLInputElement;
+      contentsField = contents.input as HTMLTextAreaElement;
+      version.input.id = "pack-create-version";
+      contents.input.id = "pack-create-intended-contents";
+      scope.append(version.label, contents.label);
+    } else {
+      const surfaces = textField("Intended surfaces", intake?.scope.surfaces.join("\n") ?? "", {
+        multiline: true,
+        rows: 4,
+        disabled: Boolean(busy),
+        maxLength: 64 * 2048,
+        focusKey: "pack-intake-surfaces",
+      });
+      surfaceField = surfaces.input as HTMLTextAreaElement;
+      surfaces.input.id = "pack-create-surfaces";
+      scope.append(surfaces.label);
+    }
+    const references = textField("Reference URLs", intake?.scope.references.join("\n") ?? "", {
+      multiline: true,
+      rows: 3,
+      disabled: Boolean(busy),
+      maxLength: 64 * 2048,
+      focusKey: "pack-intake-references",
+    });
+    references.input.id = "pack-create-references";
+    scope.append(references.label);
+    section.append(scope);
+    section.append(node("p", "Pack Chat and these Canvas values share the current scope.", "pack-field-help"));
+    section.append(actionButton("Apply scope edits", () => {
+      if (!intake || !options.onUpdatePackIntakeScope || busy) return;
+      const updatedScope: PackIntakeScopeV1 = {
+        ...intake.scope,
+        productName: product.input.value,
+        references: lines(references.input.value),
+        ...(selectedKind === "icons"
+          ? {
+              version: versionField?.value ?? "",
+              intendedContents: contentsField?.value ?? "",
+            }
+          : {
+              surfaces: lines(surfaceField?.value ?? ""),
+            }),
+      };
+      void (async () => {
+        busy = "Updating Pack scope…";
+        setNotice("");
+        render();
+        try {
+          await options.onUpdatePackIntakeScope!({
+            intakeId: intake.intakeId,
+            revision: intake.revision,
+            scope: updatedScope,
+          });
+          setNotice("Pack scope updated.");
+        } catch (error) {
+          setNotice(errorText(error), true);
+        } finally {
+          busy = "";
+          render();
+        }
+      })();
+    }, { disabled: Boolean(busy) || !intake || !options.onUpdatePackIntakeScope }));
     const createActions = node("div", undefined, "pack-actions");
-    createActions.append(actionButton("Create Pack", () => { void createWorkspace(); }, {
+    const canCreate = selectedKind === "icons"
+      ? Boolean(intake?.scope.productName.trim() && intake.scope.version?.trim() &&
+        intake.scope.intendedContents?.trim())
+      : Boolean(intake?.scope.productName.trim() && intake.scope.surfaces.length);
+    createActions.append(actionButton(
+      selectedKind === "icons" ? "Create icon collection" : "Create Pack",
+      () => { void createWorkspace(); },
+      {
       appearance: "primary",
-      disabled: Boolean(busy || !intake?.scope.productName.trim() || !intake.scope.surfaces.length ||
-        !options.onCreatePackIntake),
-      focusKey: "create-pack",
+      disabled: Boolean(busy || !copilotReady || !canCreate || !options.onCreatePackIntake),
+      focusKey: selectedKind === "icons" ? "create-icon-collection" : "create-pack",
     }));
     section.append(createActions);
     host.append(section);
-  }
-
-  function renderIconStart(host: HTMLElement): void {
-    const form = node("form");
-    form.className = "pack-create-form";
-    form.noValidate = true;
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      if (form.reportValidity()) void createIconCollection();
-    });
-    const grid = node("div", undefined, "pack-field-grid");
-    grid.append(field("Collection name", iconFields.productName, {
-      name: "icon-product-name",
-      required: true,
-      disabled: Boolean(busy),
-      onInput: (value) => { iconFields.productName = value; },
-    }));
-    grid.append(field("Version", iconFields.version, {
-      name: "icon-version",
-      required: true,
-      disabled: Boolean(busy),
-      placeholder: "1.0.0",
-      onInput: (value) => { iconFields.version = value; },
-    }));
-    grid.append(field("Intended contents", iconFields.intendedContents, {
-      name: "icon-intended-contents",
-      multiline: true,
-      required: true,
-      disabled: Boolean(busy),
-      onInput: (value) => { iconFields.intendedContents = value; },
-    }));
-    grid.lastElementChild?.append(node("span", "Describe the icons and their intended use.", "pack-field-help"));
-    grid.append(field("Public source pages", iconFields.references, {
-      name: "icon-references",
-      multiline: true,
-      disabled: Boolean(busy),
-      onInput: (value) => { iconFields.references = value; },
-    }));
-    grid.lastElementChild?.append(node("span", "Optional. Add one public HTTPS URL per line.", "pack-field-help"));
-    form.append(grid);
-    const actions = node("div", undefined, "pack-actions");
-    actions.append(actionButton("Create and save icon draft", undefined, {
-      appearance: "primary",
-      disabled: Boolean(busy),
-      focusKey: "create-and-save-icon-draft",
-      type: "submit",
-    }));
-    form.append(actions);
-    host.append(form);
   }
 
   function renderIconWorkspace(host: HTMLElement): void {
@@ -2135,22 +2131,30 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       "Choose source files from your device. The app keeps the original bytes and checks each file before it enters the Pack.",
       "pack-panel-hint",
     ));
-    let chooseFilesButton!: HTMLButtonElement;
-    sourcePanel.append(field("Source name or address", iconFields.sourceLabel, {
-      name: "icon-source-label",
-      required: true,
-      disabled: Boolean(busy),
-      placeholder: "Name the site, repository, package, or source",
-      onInput: (value) => {
-        iconFields.sourceLabel = value;
-        chooseFilesButton.disabled = Boolean(busy) || !value.trim();
-      },
-    }));
-    chooseFilesButton = actionButton("Choose icon files", () => { void addIconFiles(); }, {
-      disabled: Boolean(busy) || !iconFields.sourceLabel.trim(),
-      focusKey: "choose-icon-files",
+    const sourceChange = latestAcceptedIconChange("set-source-label");
+    const sourceField = textField("Icon source", sourceChange?.kind === "set-source-label"
+      ? sourceChange.sourceLabel
+      : "", { maxLength: 2048, disabled: Boolean(busy), focusKey: "icon-source-label" });
+    const saveSource = actionButton("Apply source", () => {
+      void applyCanvasChatChange(
+        { kind: "set-source-label", sourceLabel: sourceField.input.value.trim() },
+        "Set the icon source label",
+      );
+    }, { disabled: Boolean(busy) || !sourceField.input.value.trim() });
+    sourceField.input.addEventListener("input", () => {
+      saveSource.disabled = Boolean(busy) || !sourceField.input.value.trim();
     });
-    sourcePanel.append(chooseFilesButton);
+    sourcePanel.append(sourceField.label, saveSource);
+    sourcePanel.append(node("p",
+      sourceChange?.kind === "set-source-label"
+        ? `Source: ${sourceChange.sourceLabel}`
+        : "Set the icon source in the Canvas or Pack Chat before choosing files.",
+      "pack-panel-hint",
+    ));
+    sourcePanel.append(actionButton("Choose icon files", () => { void addIconFiles(); }, {
+      disabled: Boolean(busy) || sourceChange?.kind !== "set-source-label",
+      focusKey: "choose-icon-files",
+    }));
     if (!snapshot.assets.length) {
       sourcePanel.append(node("p", "No icon files have been added.", "pack-panel-hint"));
     } else {
@@ -2221,45 +2225,28 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         "Review the source content and license terms for each selected icon. Record the permitted use and attribution.",
         "pack-panel-hint",
       ));
-      const rightsReviewButtons: HTMLButtonElement[] = [];
-      const rightsReason = () => {
+      const rightsReviewButtons: Array<{
+        button: HTMLButtonElement;
+        assetId: string;
+        reason: HTMLElement;
+      }> = [];
+      const rightsReason = (assetId: string) => {
         if (busy) return `Wait for the current action: ${busy}`;
+        if (latestAcceptedIconChange("review-rights", assetId)?.kind !== "review-rights") {
+          return "Enter these rights in the Canvas or Pack Chat and accept the change.";
+        }
         if (!iconContentReviewed) return "Review the source content and confirm Pack use.";
         if (!iconAllowPackAsset) return "Confirm that you can include this icon in the Pack.";
-        if (!iconFields.licenseText.trim()) return "Enter the source license or terms.";
-        if (!iconFields.restrictions.trim()) return "Add at least one permitted use or restriction.";
-        if (!iconFields.attribution.trim()) return "Enter the attribution.";
         return "";
       };
       const updateRightsReviewButtons = () => {
-        const reason = rightsReason();
-        for (const button of rightsReviewButtons) button.disabled = Boolean(reason);
-        rightsPanel.querySelectorAll<HTMLElement>("[data-rights-reason]").forEach((message) => {
-          message.textContent = reason;
-          message.hidden = !reason;
-        });
+        for (const item of rightsReviewButtons) {
+          const reason = rightsReason(item.assetId);
+          item.button.disabled = Boolean(reason);
+          item.reason.textContent = reason;
+          item.reason.hidden = !reason;
+        }
       };
-      rightsPanel.append(field("License or terms text", iconFields.licenseText, {
-        name: "icon-license-text",
-        multiline: true,
-        required: true,
-        disabled: Boolean(busy),
-        onInput: (value) => { iconFields.licenseText = value; updateRightsReviewButtons(); },
-      }));
-      rightsPanel.append(field("Permitted uses and restrictions", iconFields.restrictions, {
-        name: "icon-restrictions",
-        multiline: true,
-        required: true,
-        disabled: Boolean(busy),
-        placeholder: "Add one permitted use or restriction per line",
-        onInput: (value) => { iconFields.restrictions = value; updateRightsReviewButtons(); },
-      }));
-      rightsPanel.append(field("Attribution", iconFields.attribution, {
-        name: "icon-attribution",
-        required: true,
-        disabled: Boolean(busy),
-        onInput: (value) => { iconFields.attribution = value; updateRightsReviewButtons(); },
-      }));
       const contentReviewed = node("label", undefined, "pack-check-field");
       const contentCheckbox = node("input");
       contentCheckbox.type = "checkbox";
@@ -2283,20 +2270,53 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       allowPackAsset.append(allowCheckbox, node("span", "I can include this icon in the Pack."));
       rightsPanel.append(allowPackAsset);
       for (const asset of selectedAssets) {
+        const change = latestAcceptedIconChange("review-rights", asset.assetId);
+        rightsPanel.append(node("h3", asset.name));
+        const license = textField("License terms", change?.kind === "review-rights" ? change.licenseText : "", {
+          multiline: true, rows: 3, maxLength: 1024 * 1024, disabled: Boolean(busy),
+          focusKey: `icon-rights-license-${asset.assetId}`,
+        });
+        const restrictions = textField(
+          "Permitted uses and restrictions",
+          change?.kind === "review-rights" ? change.restrictions.join("\n") : "",
+          { multiline: true, rows: 3, maxLength: 32 * 2048, disabled: Boolean(busy),
+            focusKey: `icon-rights-restrictions-${asset.assetId}` },
+        );
+        const attribution = textField("Attribution", change?.kind === "review-rights" ? change.attribution : "", {
+          multiline: true, rows: 2, maxLength: 2048, disabled: Boolean(busy),
+          focusKey: `icon-rights-attribution-${asset.assetId}`,
+        });
+        const applyRights = actionButton("Apply rights details", () => {
+          void applyCanvasChatChange({
+            kind: "review-rights",
+            assetId: asset.assetId,
+            licenseText: license.input.value.trim(),
+            restrictions: lines(restrictions.input.value),
+            attribution: attribution.input.value.trim(),
+          }, `Set source rights for ${asset.name}`);
+        }, {
+          disabled: Boolean(busy) || !license.input.value.trim() || !lines(restrictions.input.value).length,
+        });
+        const updateRightsButton = () => {
+          applyRights.disabled = Boolean(busy) || !license.input.value.trim() ||
+            !lines(restrictions.input.value).length;
+        };
+        for (const field of [license.input, restrictions.input, attribution.input]) {
+          field.addEventListener("input", updateRightsButton);
+        }
+        rightsPanel.append(license.label, restrictions.label, attribution.label, applyRights);
         const reviewButton = actionButton(
           `Record review for ${asset.name}`,
           () => { void reviewIconRights(asset.assetId); },
           {
-            disabled: Boolean(rightsReason()),
+            disabled: Boolean(rightsReason(asset.assetId)),
             focusKey: `review-icon-rights-${asset.assetId}`,
           },
         );
-        rightsReviewButtons.push(reviewButton);
-        rightsPanel.append(reviewButton);
-        const reason = node("p", rightsReason(), "pack-disabled-reason");
-        reason.dataset.rightsReason = "true";
+        const reason = node("p", rightsReason(asset.assetId), "pack-disabled-reason");
         reason.hidden = !reason.textContent;
-        rightsPanel.append(reason);
+        rightsReviewButtons.push({ button: reviewButton, assetId: asset.assetId, reason });
+        rightsPanel.append(reviewButton, reason);
       }
       primary.append(rightsPanel);
     }
@@ -2406,7 +2426,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       guidance.append(node("p", "Enter a source name or address, then choose the original files.", "pack-panel-hint"));
     } else if (!selectedAssets.length) {
       guidance.append(node("p", "Stage 2 of 4 · Select icons and review their source rights.", "pack-panel-hint"));
-      guidance.append(node("p", "Select an icon in Original icon files to open its rights form.", "pack-panel-hint"));
+      guidance.append(node("p", "Enter the icon's source rights in the Canvas or Pack Chat, then accept the change.",
+        "pack-panel-hint"));
     } else if (!rightsComplete) {
       guidance.append(node("p", "Stage 2 of 4 · Review the selected icons and record their rights.", "pack-panel-hint"));
       guidance.append(node("p", "Complete the source terms, permitted uses, attribution, and confirmations.", "pack-panel-hint"));
@@ -2437,13 +2458,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       "p",
       !snapshot.candidate
         ? candidateSaved === "saved" ? "Brief saved." : "Brief not saved."
-        : candidateDraft
-          ? "Candidate edits are not applied. Apply them before you save the candidate."
-          : candidateSaved === "saved"
-            ? "Candidate draft saved."
-            : candidateSaved === "unsaved"
-              ? "Candidate changes are not saved."
-              : "Save status is unknown. Save the candidate draft before closing to keep it.",
+        : candidateSaved === "saved"
+          ? "Candidate draft saved."
+          : candidateSaved === "unsaved"
+            ? "Candidate changes are not saved."
+            : "Save status is unknown. Save the candidate draft before closing to keep it.",
       "pack-muted",
     ));
     toolbar.append(identity);
@@ -2515,7 +2534,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       actions.append(actionButton("Stay", () => finishExitDecision(false), { focusKey: "cancel-close" }));
       if (!iconSnapshot) {
         actions.append(actionButton("Discard setup", () => {
-          iconFields = { ...initialIconCollectionFields };
           iconMode = false;
           finishExitDecision(true);
         }, { disabled: Boolean(busy), focusKey: "discard-close" }));
@@ -2535,7 +2553,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       hasUnsavedWorkspaceChanges()
         ? current
           ? "Save keeps this revision. Discard keeps the last saved revision. Stay returns to the workspace."
-          : "Save stores this Pack brief. Discard removes this unsaved form. Stay returns to setup."
+          : "Save stores this Pack draft. Discard removes the unsaved draft. Stay returns to setup."
         : current
           ? "This revision is saved. Choose Save, Discard, or Stay."
           : "No Pack draft has been created. Choose Save, Discard, or Stay.",
@@ -2566,13 +2584,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       await stopCreationTask();
       if (current?.creationTask?.status !== "stopped") return;
     }
-    if (current) {
-      briefDraft = JSON.stringify(current.brief, null, 2);
-      briefBase = JSON.stringify(current.brief);
-      briefIsStale = false;
-      candidateDraft = null;
-      candidateDraftIsStale = false;
-    }
     finishExitDecision(true);
   }
 
@@ -2580,71 +2591,75 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const section = node("section", undefined, "pack-panel");
     section.setAttribute("aria-labelledby", "pack-brief-title");
     heading(section, "pack-brief-title", "Product and surface brief");
-    const currentBriefText = JSON.stringify(snapshot.brief, null, 2);
-    if (briefDraft === null) briefDraft = currentBriefText;
-    let editableBrief: PackBriefV1;
-    try {
-      editableBrief = packBriefSchemaV1.parse(JSON.parse(briefDraft));
-    } catch {
-      editableBrief = snapshot.brief;
-      briefDraft = currentBriefText;
-    }
-    const updateBriefDraft = (next: PackBriefV1) => {
-      editableBrief = next;
-      briefDraft = JSON.stringify(next, null, 2);
-      setNotice("");
-      const apply = section.querySelector<HTMLButtonElement>("#pack-brief-apply");
-      if (apply) apply.disabled = disabled || briefDraft === currentBriefText || briefIsStale;
-    };
-    const disabled = Boolean(snapshot.candidate) || snapshot.selectedEvidence.length > 0 || Boolean(busy);
-    section.append(field("Product name", editableBrief.product.name, {
-      name: "brief-product-name",
-      required: true,
-      disabled,
-      onInput: (value) => {
-        updateBriefDraft({
-          ...editableBrief,
-          product: { ...editableBrief.product, name: value },
-        });
-      },
-    }));
-    section.append(field("Creation request", editableBrief.request, {
-      name: "brief-request",
+    const brief = snapshot.brief;
+    const product = textField("Product name", brief.product.name, {
+      maxLength: 120,
+      disabled: Boolean(busy),
+      focusKey: "pack-brief-product",
+    });
+    const request = textField("Creation request", brief.request, {
       multiline: true,
-      disabled,
-      onInput: (value) => {
-        updateBriefDraft({ ...editableBrief, request: value });
-      },
-    }));
-    const surfaces = node("ul", undefined, "pack-surface-list");
-    for (const surface of editableBrief.surfaces) surfaces.append(node("li", surface.description));
-    section.append(node("h3", "Intended surfaces"), surfaces);
+      rows: 4,
+      maxLength: 8192,
+      disabled: Boolean(busy),
+      focusKey: "pack-brief-request",
+    });
+    const surfaces = textField("Intended surfaces", brief.surfaces.map((surface) => surface.description).join("\n"), {
+      multiline: true,
+      rows: 5,
+      maxLength: 64 * 2048,
+      disabled: Boolean(busy),
+      focusKey: "pack-brief-surfaces",
+    });
+    section.append(product.label, request.label, surfaces.label, actionButton("Apply brief edits", () => {
+      if (busy) return;
+      const descriptions = lines(surfaces.input.value);
+      const nextSurfaces = descriptions.map((description, index) => ({
+        surfaceId: brief.surfaces[index]?.surfaceId ?? `surface-${crypto.randomUUID()}`,
+        description,
+      }));
+      const retainedSurfaceIds = new Set(nextSurfaces.map((surface) => surface.surfaceId));
+      void saveCanvasBrief({
+        ...brief,
+        product: { ...brief.product, name: product.input.value },
+        request: request.input.value,
+        surfaces: nextSurfaces,
+        tasks: brief.tasks.filter((task) => retainedSurfaceIds.has(task.surfaceId)),
+      });
+    }, { disabled: Boolean(busy) }));
     section.append(node(
       "p",
-      "Applying changes updates this draft. The creation task saves the brief before it sends a request.",
+      "Edit these Pack task values in the Canvas. Pack Chat uses the saved values on the next Send.",
       "pack-panel-hint",
     ));
-    const actions = node("div", undefined, "pack-actions");
-    actions.append(actionButton("Apply brief", () => { void applyBrief(briefDraft ?? currentBriefText); }, {
-      appearance: "primary",
-      disabled: disabled || briefDraft === currentBriefText || briefIsStale,
-      focusKey: "apply-brief",
-    }));
-    const applyButton = actions.lastElementChild;
-    if (applyButton) applyButton.id = "pack-brief-apply";
-    if (briefDraft !== currentBriefText) {
-      actions.append(actionButton("Discard brief edits", () => {
-        briefDraft = currentBriefText;
-        briefBase = JSON.stringify(snapshot.brief);
-        briefIsStale = false;
-        setNotice("");
-        render();
-      }, { disabled: Boolean(busy), focusKey: "discard-brief" }));
+
+    const referenceInput = textField("Reference URL", "", {
+      maxLength: 2048,
+      disabled: Boolean(busy),
+      focusKey: "pack-reference-url",
+    });
+    const references = (options.getPackReferences?.() ?? [])
+      .filter((item) => brief.sourceIds.includes(item.referenceId));
+    const referenceList = node("ul", undefined, "pack-reference-list");
+    for (const reference of references) {
+      const item = node("li", undefined, "pack-reference-item");
+      item.append(node("span", reference.url));
+      item.append(actionButton("Remove reference from scope", () => {
+        void saveCanvasBrief({
+          ...brief,
+          sourceIds: brief.sourceIds.filter((referenceId) => referenceId !== reference.referenceId),
+        });
+      }, { disabled: Boolean(busy) }));
+      referenceList.append(item);
     }
-    if (briefIsStale) {
-      section.append(node("p", "The saved brief changed while you were editing. Your text is preserved; reload it before applying.", "pack-notice-warning"));
-    }
-    section.append(actions);
+    if (references.length) section.append(referenceList);
+    const addReferenceButton = actionButton("Add reference", () => {
+      void addWorkspaceReference(referenceInput.input.value.trim());
+    }, { disabled: Boolean(busy) || !referenceInput.input.value.trim() });
+    referenceInput.input.addEventListener("input", () => {
+      addReferenceButton.disabled = Boolean(busy) || !referenceInput.input.value.trim();
+    });
+    section.append(referenceInput.label, addReferenceButton);
     host.append(section);
   }
 
@@ -2656,109 +2671,32 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     heading(section, "pack-candidate-title", "Candidate source and structure");
     if (!snapshot.candidate) {
       section.append(node("p", "No Pack candidate is available in this workspace."));
-      inspect.append(section);
-      host.append(inspect);
-      return;
+    } else {
+      const candidate = snapshot.candidate;
+      const candidateEditor = textField(
+        "Candidate source (JSON)",
+        JSON.stringify(candidate.output, null, 2),
+        { multiline: true, rows: 12, maxLength: 8 * 1024 * 1024, disabled: Boolean(busy), focusKey: "pack-candidate-json" },
+      );
+      section.append(
+        node("p", `${candidate.output.identity.name} · v${candidate.output.identity.version}`,
+          "pack-candidate-summary"),
+        node("p", `${candidate.output.components.length} components · ${candidate.output.files.length} source files`,
+          "pack-panel-hint"),
+        candidateEditor.label,
+        actionButton("Apply candidate edits", () => {
+          if (busy) return;
+          try {
+            void saveCanvasCandidate(JSON.parse(candidateEditor.input.value) as PackCandidateOutputV1);
+          } catch (error) {
+            setNotice(errorText(error), true);
+            render();
+          }
+        }, { disabled: Boolean(busy), focusKey: "apply-candidate-edits" }),
+        node("p", "The Canvas validates candidate edits against the current brief before it saves them.",
+          "pack-panel-hint"),
+      );
     }
-
-    const candidate = snapshot.candidate;
-    section.append(node(
-      "p",
-      `${candidate.output.identity.name} · v${candidate.output.identity.version}`,
-      "pack-candidate-summary",
-    ));
-
-    const editorModes = [
-      { value: candidateEditorJsonMode, label: "Complete candidate JSON" },
-      ...candidate.output.files.map((file) => ({ value: file.path, label: `${file.role}: ${file.path}` })),
-    ];
-    if (!editorModes.some((item) => item.value === editorMode)) {
-      editorMode = editorModes[0]!.value;
-    }
-    const editorRow = node("div", undefined, "pack-editor-toolbar");
-    const modeLabel = node("label", undefined, "pack-field");
-    modeLabel.append(node("span", "Edit file or structure"));
-    const modeSelect = node("select");
-    modeSelect.dataset.packFocus = "candidate-editor-mode";
-    for (const option of editorModes) {
-      const entry = node("option", option.label);
-      entry.value = option.value;
-      entry.selected = option.value === editorMode;
-      modeSelect.append(entry);
-    }
-    modeSelect.addEventListener("change", () => {
-      if (candidateDraft) {
-        modeSelect.value = editorMode;
-        setNotice("Apply or discard the current candidate edit before changing editors.", true);
-        render();
-        return;
-      }
-      editorMode = modeSelect.value;
-      render();
-    });
-    modeLabel.append(modeSelect);
-    editorRow.append(modeLabel);
-    section.append(editorRow);
-
-    const initialEditorText = editorMode === candidateEditorJsonMode
-      ? JSON.stringify(candidate.output, null, 2)
-      : candidate.output.files.find((file) => file.path === editorMode)?.content ?? "";
-    const text = candidateDraft?.mode === editorMode ? candidateDraft.value : initialEditorText;
-    const editor = node("textarea", undefined, `pack-editor${editorMode === candidateEditorJsonMode ? "" : " pack-editor-source"}`);
-    editor.dataset.packFocus = "candidate-editor";
-    editor.setAttribute("aria-label", editorMode === candidateEditorJsonMode ? "Editable candidate JSON" : `Editable Pack file ${editorMode}`);
-    setGeneratedSourceText(editor, text);
-    editor.disabled = Boolean(busy);
-    editor.addEventListener("input", () => {
-      candidateDraft = {
-        mode: editorMode,
-        value: editor.value,
-        candidateId: candidate.candidateId,
-        candidateRevision: candidate.revision,
-        candidateHash: candidate.contentHash,
-      };
-      setNotice("");
-      const apply = section.querySelector<HTMLButtonElement>("#pack-candidate-apply");
-      if (apply) apply.disabled = Boolean(busy) || candidateDraftIsStale;
-      const status = section.querySelector<HTMLElement>(".pack-editor-status");
-      if (status) status.textContent = "Candidate edits are not applied.";
-    });
-    section.append(editor);
-
-    const status = node(
-      "p",
-      candidateDraft ? candidateDraftIsStale
-        ? "The candidate changed while you were editing. Your text is preserved; reload before applying."
-        : "Candidate edits are not applied."
-        : "Edit generated source here. This text editor cannot execute code.",
-      `pack-editor-status${candidateDraftIsStale ? " pack-notice-warning" : ""}`,
-    );
-    section.append(status);
-    const actions = node("div", undefined, "pack-actions");
-    const apply = actionButton("Apply candidate edits", () => { void applyCandidate(); }, {
-      appearance: "primary",
-      disabled: Boolean(busy) || !candidateDraft || candidateDraftIsStale,
-      focusKey: "apply-candidate",
-    });
-    apply.id = "pack-candidate-apply";
-    actions.append(apply);
-    if (candidateDraft) {
-      actions.append(actionButton("Discard candidate edits", () => {
-        candidateDraft = null;
-        candidateDraftIsStale = false;
-        setNotice("");
-        render();
-      }, { disabled: Boolean(busy), focusKey: "discard-candidate" }));
-    }
-    if (candidateDraftIsStale) {
-      actions.append(actionButton("Reload candidate source", () => {
-        candidateDraft = null;
-        candidateDraftIsStale = false;
-        setNotice("Candidate source reloaded. Your local edit was discarded.");
-        render();
-      }, { disabled: Boolean(busy), focusKey: "reload-candidate" }));
-    }
-    section.append(actions);
     inspect.append(section);
     host.append(inspect);
   }
@@ -2996,61 +2934,151 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }, { disabled: evidenceLoading || Boolean(busy), focusKey: "refresh-evidence" }));
     const references = (options.getPackReferences?.() ?? [])
       .filter((item) => snapshot.brief.sourceIds.includes(item.referenceId));
-    if (references.length > 0) {
-      if (!references.some((item) => item.referenceId === captureReferenceId)) {
-        captureReferenceId = references[0]!.referenceId;
-      }
-      if (!snapshot.brief.surfaces.some((item) => item.surfaceId === captureSurfaceId)) {
-        captureSurfaceId = snapshot.brief.surfaces[0]!.surfaceId;
-      }
-      const profiles = snapshot.brief.requestedCompatibility.renderProfiles;
-      if (!profiles.some((item) => item.profileId === captureProfileId)) {
-        captureProfileId = profiles[0]!.profileId;
-      }
-      const capture = node("section", undefined, "pack-capture-review");
-      capture.append(node("h3", "Capture a saved reference"));
-      capture.append(selectField("Saved reference", captureReferenceId, references.map((item) => ({
-        value: item.referenceId,
-        label: item.url,
-      })), (value) => { captureReferenceId = value; }, Boolean(busy)));
-      capture.append(selectField("Intended surface", captureSurfaceId, snapshot.brief.surfaces.map((item) => ({
-        value: item.surfaceId,
-        label: item.description,
-      })), (value) => { captureSurfaceId = value; }, Boolean(busy)));
-      capture.append(selectField("Render profile", captureProfileId, profiles.map((item) => ({
+    const capture = node("section", undefined, "pack-capture-review");
+    capture.append(node("h3", "Capture a saved reference"));
+    const setupChange = latestAcceptedCaptureChange("capture-setup");
+    const setup = setupChange?.kind === "capture-setup" ? setupChange : null;
+    let referenceId = references.some((item) => item.referenceId === setup?.referenceId)
+      ? setup!.referenceId : references[0]?.referenceId ?? "";
+    let surfaceId = snapshot.brief.surfaces.some((item) => item.surfaceId === setup?.surfaceId)
+      ? setup!.surfaceId : snapshot.brief.surfaces[0]?.surfaceId ?? "";
+    let profileId = snapshot.brief.requestedCompatibility.renderProfiles.some((item) =>
+      item.profileId === setup?.profileId)
+      ? setup!.profileId : snapshot.brief.requestedCompatibility.renderProfiles[0]?.profileId ?? "";
+    const stateDescription = textField("Page state", setup?.stateDescription ?? "", {
+      multiline: true, rows: 3, maxLength: 2048, disabled: Boolean(busy), focusKey: "capture-page-state",
+    });
+    const applyCaptureDetails = actionButton("Apply capture details", () => {
+      void applyCanvasChatChange({
+        kind: "capture-setup",
+        referenceId,
+        surfaceId,
+        profileId,
+        stateDescription: stateDescription.input.value.trim(),
+      }, "Set reference capture details");
+    }, { disabled: Boolean(busy) || !referenceId || !surfaceId || !profileId ||
+      !stateDescription.input.value.trim(), focusKey: "apply-capture-details" });
+    stateDescription.input.addEventListener("input", () => {
+      applyCaptureDetails.disabled = Boolean(busy) || !referenceId || !surfaceId || !profileId ||
+        !stateDescription.input.value.trim();
+    });
+    capture.append(
+      selectField("Reference", referenceId, references.map((item) => ({
+        value: item.referenceId, label: item.url,
+      })), (value) => { referenceId = value; }, Boolean(busy) || !references.length),
+      selectField("Intended surface", surfaceId, snapshot.brief.surfaces.map((item) => ({
+        value: item.surfaceId, label: item.description,
+      })), (value) => { surfaceId = value; }, Boolean(busy) || !snapshot.brief.surfaces.length),
+      selectField("Render profile", profileId, snapshot.brief.requestedCompatibility.renderProfiles.map((item) => ({
         value: item.profileId,
         label: `${item.width} × ${item.height} · ${item.theme} · ${item.uiScale}%`,
-      })), (value) => { captureProfileId = value; }, Boolean(busy)));
-      capture.append(field("Page state", captureState, {
-        name: "capture-state",
-        required: true,
-        disabled: Boolean(busy) || Boolean(capturePreview),
-        onInput: (value) => {
-          captureState = value;
-          const button = captureButton?.querySelector<HTMLButtonElement>("button");
-          if (button) button.disabled = Boolean(busy) || !value.trim();
-        },
-      }));
-      let captureButton: HTMLButtonElement | null = null;
+      })), (value) => { profileId = value; },
+      Boolean(busy) || !snapshot.brief.requestedCompatibility.renderProfiles.length),
+      stateDescription.label,
+      applyCaptureDetails,
+    );
+    const setupIsCurrent = setup?.kind === "capture-setup" &&
+      references.some((item) => item.referenceId === setup.referenceId) &&
+      snapshot.brief.surfaces.some((item) => item.surfaceId === setup.surfaceId) &&
+      snapshot.brief.requestedCompatibility.renderProfiles.some((item) => item.profileId === setup.profileId);
+    if (setupIsCurrent && setup?.kind === "capture-setup") {
+      const reference = references.find((item) => item.referenceId === setup.referenceId)!;
+      const surface = snapshot.brief.surfaces.find((item) => item.surfaceId === setup.surfaceId)!;
+      const profile = snapshot.brief.requestedCompatibility.renderProfiles.find((item) =>
+        item.profileId === setup.profileId)!;
+      capture.append(
+        node("p", `Reference: ${reference.url}`, "pack-panel-hint"),
+        node("p", `Surface: ${surface.description}`, "pack-panel-hint"),
+        node("p", `Profile: ${profile.width} × ${profile.height} · ${profile.theme} · ${profile.uiScale}%`,
+          "pack-panel-hint"),
+        node("p", `Page state: ${setup.stateDescription}`, "pack-panel-hint"),
+      );
       if (!capturePreview) {
-        const browserId = options.getPackBrowserId?.();
-        if (browserId) {
-          captureButton = actionButton("Capture page", () => { void captureReferenceEvidence(); }, {
-            disabled: Boolean(busy) || !captureState.trim(),
+        if (options.getPackBrowserId?.()) {
+          capture.append(actionButton("Capture page", () => { void captureReferenceEvidence(); }, {
+            disabled: Boolean(busy),
             appearance: "primary",
             focusKey: "capture-reference",
-          });
-          capture.append(captureButton);
+          }));
         } else {
           capture.append(actionButton("Open selected reference", () => { void openReferenceForCapture(); }, {
-            disabled: Boolean(busy) || !captureReferenceId || !options.openReference,
+            disabled: Boolean(busy) || !options.openReference,
             focusKey: "open-reference-for-capture",
           }));
         }
       }
+    } else {
+      capture.append(node(
+        "p",
+        references.length
+          ? "Set the saved reference, surface, render profile, and page state in the Canvas or Pack Chat."
+          : "Add a reference in Pack Chat before setting up a capture.",
+        "pack-panel-hint",
+      ));
+      capture.append(actionButton("Set up capture in Pack Chat", () =>
+        options.onFocusPackChat?.(references.length
+          ? "Choose the saved reference, intended surface, render profile, and page state for capture."
+          : "Add a reference in Pack Chat, then choose the intended surface, render profile, and page state for capture."),
+      { disabled: Boolean(busy) || !options.onFocusPackChat }));
+    }
+    const captureRights = latestAcceptedCaptureChange("capture-rights");
+    const captureLicense = textField("Capture license terms", captureRights?.kind === "capture-rights"
+      ? captureRights.licenseText : "", {
+      multiline: true, rows: 3, maxLength: 1024 * 1024, disabled: Boolean(busy),
+      focusKey: "capture-rights-license",
+    });
+    const captureRestrictions = textField("Capture permitted uses and restrictions",
+      captureRights?.kind === "capture-rights" ? captureRights.restrictions.join("\n") : "", {
+        multiline: true, rows: 3, maxLength: 32 * 2048, disabled: Boolean(busy),
+        focusKey: "capture-rights-restrictions",
+      });
+    const captureAttribution = textField("Capture attribution", captureRights?.kind === "capture-rights"
+      ? captureRights.attribution : "", {
+      multiline: true, rows: 2, maxLength: 2048, disabled: Boolean(busy),
+      focusKey: "capture-rights-attribution",
+    });
+    const applyCaptureRights = actionButton("Apply capture rights", () => {
+      void applyCanvasChatChange({
+        kind: "capture-rights",
+        licenseText: captureLicense.input.value.trim(),
+        restrictions: lines(captureRestrictions.input.value),
+        attribution: captureAttribution.input.value.trim(),
+      }, "Set capture rights details");
+    }, {
+      disabled: Boolean(busy) || !captureLicense.input.value.trim() ||
+        !lines(captureRestrictions.input.value).length,
+      focusKey: "apply-capture-rights",
+    });
+    const updateCaptureRightsButton = () => {
+      applyCaptureRights.disabled = Boolean(busy) || !captureLicense.input.value.trim() ||
+        !lines(captureRestrictions.input.value).length;
+    };
+    for (const field of [captureLicense.input, captureRestrictions.input, captureAttribution.input]) {
+      field.addEventListener("input", updateCaptureRightsButton);
+    }
+    capture.append(captureLicense.label, captureRestrictions.label, captureAttribution.label, applyCaptureRights);
+    if (captureRights?.kind === "capture-rights") {
+      capture.append(
+        node("p", `License: ${captureRights.licenseText}`, "pack-panel-hint"),
+        node("p", `Permitted uses and restrictions: ${captureRights.restrictions.join("; ")}`, "pack-panel-hint"),
+        node("p", `Attribution: ${captureRights.attribution}`, "pack-panel-hint"),
+      );
+    } else {
+      capture.append(
+        node("p", "Capture rights are not confirmed.", "pack-panel-hint"),
+        actionButton("Describe capture rights in Pack Chat", () =>
+          options.onFocusPackChat?.("Describe the license, permitted uses, restrictions, and attribution for this capture."),
+        { disabled: Boolean(busy) || !options.onFocusPackChat }),
+      );
+    }
       if (capturePreview) {
         const captureFrame = node("div", undefined,
           `pack-capture-frame${captureRedactionMode ? " is-redacting" : ""}`);
+        captureFrame.tabIndex = 0;
+        captureFrame.dataset.packFocus = "capture-frame";
+        captureFrame.setAttribute("role", "group");
+        captureFrame.setAttribute("aria-label", "Captured image redaction canvas");
+        captureFrame.setAttribute("aria-keyshortcuts", "ArrowUp ArrowDown ArrowLeft ArrowRight Enter Space Escape");
         const image = node("img", undefined, "pack-evidence-preview");
         image.alt = "Captured reference page. Black areas are removed when saved.";
         image.src = `data:image/png;base64,${bytesToBase64(capturePreview.bytes)}`;
@@ -3066,6 +3094,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         }
         let dragStart: { x: number; y: number } | null = null;
         let dragOverlay: HTMLSpanElement | null = null;
+        let keyboardPoint = { x: 0, y: 0 };
+        let keyboardStart: { x: number; y: number } | null = null;
+        const redactionStatus = node(
+          "p",
+          "Drag a private area or focus the image. Use arrow keys to move 4 pixels and Shift+arrow to move 10 pixels. Press Enter to set each corner; Escape cancels.",
+          "pack-evidence-meta",
+        );
+        redactionStatus.setAttribute("role", "status");
+        redactionStatus.setAttribute("aria-live", "polite");
         const pointerPoint = (event: PointerEvent) => {
           const bounds = captureFrame.getBoundingClientRect();
           return {
@@ -3115,97 +3152,77 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           captureContentReviewed = false;
           render();
         });
+        captureFrame.addEventListener("keydown", (event) => {
+          if (!captureRedactionMode) return;
+          if (event.key === "Escape") {
+            keyboardStart = null;
+            redactionStatus.textContent = "Redaction drawing canceled.";
+            event.preventDefault();
+            return;
+          }
+          const delta = event.shiftKey ? 10 : 4;
+          const nextPoint = { ...keyboardPoint };
+          if (event.key === "ArrowLeft") nextPoint.x -= delta;
+          else if (event.key === "ArrowRight") nextPoint.x += delta;
+          else if (event.key === "ArrowUp") nextPoint.y -= delta;
+          else if (event.key === "ArrowDown") nextPoint.y += delta;
+          else if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            if (!keyboardStart) {
+              keyboardStart = keyboardPoint;
+              redactionStatus.textContent =
+                `First corner set at ${keyboardPoint.x}, ${keyboardPoint.y}. Move the cursor and press Enter to finish.`;
+              return;
+            }
+            const mask = {
+              x: Math.min(keyboardStart.x, keyboardPoint.x),
+              y: Math.min(keyboardStart.y, keyboardPoint.y),
+              width: Math.abs(keyboardPoint.x - keyboardStart.x),
+              height: Math.abs(keyboardPoint.y - keyboardStart.y),
+            };
+            keyboardStart = null;
+            if (!validCaptureMask(mask, capturePreview!.width, capturePreview!.height)) {
+              redactionStatus.textContent = "Set corners at least 4 pixels apart and inside the image.";
+              return;
+            }
+            captureRedactions.push(mask);
+            captureContentReviewed = false;
+            render();
+            return;
+          } else return;
+          event.preventDefault();
+          keyboardPoint = {
+            x: Math.max(0, Math.min(capturePreview!.width, nextPoint.x)),
+            y: Math.max(0, Math.min(capturePreview!.height, nextPoint.y)),
+          };
+          redactionStatus.textContent = keyboardStart
+            ? `Second corner: ${keyboardPoint.x}, ${keyboardPoint.y}. Press Enter to finish.`
+            : `First corner cursor: ${keyboardPoint.x}, ${keyboardPoint.y}. Press Enter to set it.`;
+        });
         capture.append(captureFrame);
         const redactionControls = node("div", undefined, "pack-redaction-controls");
         redactionControls.append(node("h4", "Private areas in source pixels"));
         let contentCheck: HTMLInputElement | null = null;
-        let recordRightsButton: HTMLButtonElement | null = null;
-        const redactionStatus = node("p", "Any change requires a new capture review.", "pack-evidence-meta");
-        redactionStatus.setAttribute("role", "status");
-        redactionStatus.setAttribute("aria-live", "polite");
         const masksValid = () => captureRedactions.every((mask) =>
           validCaptureMask(mask, capturePreview!.width, capturePreview!.height));
-        const syncRedactionInputs = () => {
-          const validBounds = masksValid();
-          for (const input of Array.from(redactionControls.querySelectorAll<HTMLInputElement>("input[data-mask-coordinate]"))) {
-            const validNumber = Boolean(input.value.trim()) && Number.isInteger(Number(input.value));
-            input.setCustomValidity(!validNumber
-              ? "Enter a whole number of source pixels."
-              : validBounds
-                ? ""
-                : "Keep the redaction inside the captured image and at least 4 pixels wide and high.");
-          }
-        };
-        const updateRecordButton = () => {
-          const button = recordRightsButton?.querySelector<HTMLButtonElement>("button");
-          if (button) button.disabled = Boolean(busy) || !captureContentReviewed || !masksValid() ||
-            Array.from(redactionControls.querySelectorAll<HTMLInputElement>("input[data-mask-coordinate]"))
-              .some((input) => !input.checkValidity());
-        };
         const invalidateContentReview = (message: string) => {
           captureContentReviewed = false;
           if (contentCheck) contentCheck.checked = false;
           redactionStatus.textContent = message;
-          updateRecordButton();
-        };
-        const addCoordinateField = (
-          index: number,
-          key: "x" | "y" | "width" | "height",
-          labelText: string,
-          maximum: number,
-        ) => {
-          const label = node("label", undefined, "pack-field");
-          label.append(node("span", labelText));
-          const input = node("input");
-          input.type = "number";
-          input.step = "1";
-          input.min = key === "width" || key === "height" ? "4" : "0";
-          input.max = String(maximum);
-          input.value = String(captureRedactions[index]![key]);
-          input.dataset.packFocus = `redaction-${index}-${key}`;
-          input.dataset.maskCoordinate = "";
-          input.addEventListener("input", () => {
-            const value = Number(input.value);
-            if (input.value.trim() && Number.isInteger(value)) {
-              const next = { ...captureRedactions[index]!, [key]: value };
-              captureRedactions[index] = next;
-            }
-            syncRedactionInputs();
-            invalidateContentReview("Redaction changed. Review the capture again before saving.");
-          });
-          label.append(input);
-          return label;
         };
         captureRedactions.forEach((mask, index) => {
-          const group = node("fieldset", undefined, "pack-redaction-fields");
-          group.append(node("legend", `Private area ${index + 1}`));
-          group.append(
-            addCoordinateField(index, "x", "X position (source pixels)", capturePreview!.width),
-            addCoordinateField(index, "y", "Y position (source pixels)", capturePreview!.height),
-            addCoordinateField(index, "width", "Width (source pixels)", capturePreview!.width),
-            addCoordinateField(index, "height", "Height (source pixels)", capturePreview!.height),
-            actionButton("Remove private area", () => {
+          const item = node("div", undefined, "pack-redaction-fields");
+          item.append(
+            node("span", `Private area ${index + 1}: ${mask.width} × ${mask.height} pixels.`),
+            actionButton(`Remove private area ${index + 1}`, () => {
               captureRedactions.splice(index, 1);
               invalidateContentReview("Private area removed. Review the capture again before saving.");
               render();
-            }, { disabled: Boolean(busy), focusKey: "remove-capture-redaction" }),
+            }, { disabled: Boolean(busy), focusKey: `remove-capture-redaction-${index}` }),
           );
-          redactionControls.append(group);
+          redactionControls.append(item);
         });
         redactionControls.append(redactionStatus);
-        redactionControls.append(actionButton("Add private area", () => {
-          captureRedactions.push({
-            x: 0,
-            y: 0,
-            width: Math.min(16, capturePreview!.width),
-            height: Math.min(16, capturePreview!.height),
-          });
-          invalidateContentReview("Private area added. Set its source-pixel bounds, then review the capture.");
-          render();
-        }, {
-          disabled: Boolean(busy) || capturePreview.width < 4 || capturePreview.height < 4,
-          focusKey: "add-capture-redaction",
-        }));
         if (captureRedactions.length > 0) {
           redactionControls.append(actionButton("Clear redactions", () => {
             captureRedactions = [];
@@ -3243,33 +3260,12 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         contentCheck.disabled = Boolean(busy);
         contentCheck.addEventListener("change", () => {
           captureContentReviewed = contentCheck.checked;
-          updateRecordButton();
           render();
         });
         contentReview.append(contentCheck, node("span", captureRedactions.length > 0
           ? "I reviewed the redacted capture and confirm private details are hidden."
           : "I reviewed the capture and confirm that it needs no redaction."));
         capture.append(contentReview);
-        capture.append(field("License terms", captureLicenseText, {
-          name: "capture-license",
-          multiline: true,
-          required: true,
-          disabled: Boolean(busy),
-          onInput: (value) => { captureLicenseText = value; },
-        }));
-        capture.append(field("Use restrictions, one per line", captureRestrictions, {
-          name: "capture-restrictions",
-          multiline: true,
-          required: true,
-          disabled: Boolean(busy),
-          onInput: (value) => { captureRestrictions = value; },
-        }));
-        capture.append(field("Attribution", captureAttribution, {
-          name: "capture-attribution",
-          required: true,
-          disabled: Boolean(busy),
-          onInput: (value) => { captureAttribution = value; },
-        }));
         const modelUse = node("label", undefined, "pack-send-approval");
         const modelCheck = node("input");
         modelCheck.type = "checkbox";
@@ -3278,25 +3274,18 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         modelCheck.addEventListener("change", () => { captureAllowModelContext = modelCheck.checked; });
         modelUse.append(modelCheck, node("span", "Allow this evidence in a reviewed Copilot request"));
         capture.append(modelUse);
-        recordRightsButton = actionButton("Record rights and add evidence", () => { void recordCaptureRights(); }, {
+        capture.append(actionButton("Record rights and add evidence", () => { void recordCaptureRights(); }, {
           appearance: "primary",
-          disabled: Boolean(busy) || !captureContentReviewed || !masksValid(),
+          disabled: Boolean(busy) || !captureContentReviewed || !masksValid() ||
+            captureRights?.kind !== "capture-rights",
           focusKey: "record-capture-rights",
-        });
-        capture.append(recordRightsButton);
+        }));
         capture.append(actionButton("Discard capture", () => { void discardBrowserCapture(); }, {
           disabled: Boolean(busy),
           focusKey: "discard-capture",
         }));
       }
-      section.append(capture);
-    } else {
-      section.append(node(
-        "p",
-        "Add and save a reference from the References view before you capture product evidence.",
-        "pack-panel-hint",
-      ));
-    }
+    section.append(capture);
     if (evidenceItems.length === 0) {
       section.append(node("p", references.length > 0
         ? "No evidence is saved. Capture a reference page to add evidence."
@@ -3417,7 +3406,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
     const acceptance = node("div", undefined, "pack-disabled-action");
     acceptance.append(actionButton("Review Pack acceptance", () => { void reviewLibraryAcceptance(); }, {
-      disabled: Boolean(busy) || !snapshot.candidate || candidateDraft !== null,
+      disabled: Boolean(busy) || !snapshot.candidate,
       focusKey: "review-pack-acceptance",
     }));
     if (acceptancePreview) {
@@ -3614,6 +3603,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
             disabled: Boolean(busy) || Boolean(current) || Boolean(iconSnapshot),
             focusKey: `open-draft-${draft.workspaceId}`,
           }));
+        } else if (draft.kind === "intake") {
+          details.append(node("strong", draft.name));
+          details.append(node("span", draft.intakeKind === "icons" ? "Icon collection setup" : "Pack setup", "pack-library-kind"));
+          details.append(node("span", "Setup saved", "pack-library-status"));
+          row.append(details, actionButton("Open setup", () => { void openPackIntake(draft.intakeId); }, {
+            disabled: Boolean(busy) || Boolean(current) || Boolean(iconSnapshot),
+            focusKey: `open-pack-intake-${draft.intakeId}`,
+          }));
         } else {
           details.append(node("strong", draft.name || "Unreadable Pack draft"));
           details.append(node("span", "Component Pack", "pack-library-kind"));
@@ -3745,14 +3742,26 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function createWorkspace(): Promise<void> {
     const intake = options.getPackIntakeState?.();
-    if (current || busy || !intake || !options.onCreatePackIntake ||
-        !intake.scope.productName.trim() || !intake.scope.surfaces.length) {
-      setNotice("Confirm a product name and at least one intended surface in Pack Chat before creating the Pack.", true);
+    if (current || iconSnapshot || busy || !intake || !options.onCreatePackIntake) {
+      setNotice("The Pack intake is no longer available.", true);
+      render();
+      return;
+    }
+    if (intake.kind === "components" &&
+        (!intake.scope.productName.trim() || !intake.scope.surfaces.length)) {
+      setNotice("Confirm a product name and at least one intended surface in the Canvas or Pack Chat before creating the Pack.", true);
+      render();
+      return;
+    }
+    if (intake.kind === "icons" &&
+        (!intake.scope.productName.trim() || !intake.scope.version?.trim() ||
+          !intake.scope.intendedContents?.trim())) {
+      setNotice("Confirm the collection name, version, and intended contents in the Canvas or Pack Chat before creating it.", true);
       render();
       return;
     }
     const tokenGeneration = ++generation;
-    busy = "Creating the Pack workspace…";
+    busy = intake.kind === "icons" ? "Creating the icon collection…" : "Creating the Pack workspace…";
     setNotice("");
     render();
     try {
@@ -3760,12 +3769,17 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         intakeId: intake.intakeId,
         revision: intake.revision,
       });
-      initializeOperationWorkspace(created, "saved", tokenGeneration);
-      draftsLoaded = false;
-      void refreshDrafts();
+      if (created.schemaVersion === 2) {
+        installIconSnapshot(created);
+        void refreshIconDrafts();
+      } else {
+        initializeOperationWorkspace(created, "saved", tokenGeneration);
+        draftsLoaded = false;
+        void refreshDrafts();
+      }
       busy = "";
       render();
-      if (selectedModelId) await startCreationTask();
+      if (current && selectedModelId) await startCreationTask();
     } catch (error) {
       if (mounted && generation === tokenGeneration) setNotice(errorText(error), true);
     } finally {
@@ -3779,7 +3793,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function retryPackIntakeMigration(): Promise<void> {
     const intake = options.getPackIntakeState?.();
-    if (!current || !intake || !options.onCreatePackIntake || busy) return;
+    if ((!current && !iconSnapshot) || !intake || !options.onCreatePackIntake || busy) return;
     const token = operation();
     const tokenGeneration = generation;
     busy = "Saving Pack Chat history…";
@@ -3790,9 +3804,37 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         intakeId: intake.intakeId,
         revision: intake.revision,
       });
-      if (!operationIsCurrent(token) || snapshot.workspaceId !== current.workspaceId) return;
-      installSnapshot(snapshot, "saved");
+      if (!operationIsCurrent(token)) return;
+      if (current && snapshot.schemaVersion === 1 && snapshot.workspaceId === current.workspaceId) {
+        installSnapshot(snapshot, "saved");
+      } else if (iconSnapshot && snapshot.schemaVersion === 2 && snapshot.workspaceId === iconSnapshot.workspaceId) {
+        installIconSnapshot(snapshot);
+      } else {
+        return;
+      }
       setNotice("Pack Chat history saved.");
+    } catch (error) {
+      if (mounted && generation === tokenGeneration) setNotice(errorText(error), true);
+    } finally {
+      if (mounted && generation === tokenGeneration) {
+        busy = "";
+        render();
+      }
+    }
+  }
+
+  async function openPackIntake(intakeId: string): Promise<void> {
+    if (current || iconSnapshot || busy || !options.onOpenPackIntake) return;
+    const tokenGeneration = ++generation;
+    busy = "Opening the saved Pack setup…";
+    setNotice("");
+    render();
+    try {
+      const state = await options.onOpenPackIntake(intakeId);
+      if (!mounted || generation !== tokenGeneration) return;
+      selectedKind = state.kind;
+      iconMode = state.kind === "icons";
+      createOpen = true;
     } catch (error) {
       if (mounted && generation === tokenGeneration) setNotice(errorText(error), true);
     } finally {
@@ -3816,6 +3858,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         setNotice("This draft is no longer available. Refresh the draft list.", true);
         return;
       }
+
       initializeOperationWorkspace(loaded, loaded.candidate ? "saved" : "unknown", tokenGeneration);
     } catch (error) {
       if (mounted && generation === tokenGeneration) setNotice(errorText(error), true);
@@ -3895,7 +3938,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       iconMode = false;
       createOpen = false;
       selectedKind = null;
-      iconFields = { ...initialIconCollectionFields };
       iconContentReviewed = false;
       iconAllowPackAsset = false;
       closeConfirmation = false;
@@ -3912,119 +3954,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           void refreshIconDrafts();
           void refreshAcceptedLibrary();
         }
-      }
-    }
-  }
-
-  async function applyBrief(value: string): Promise<void> {
-    if (!current || current.candidate || busy || briefIsStale) return;
-    const token = operation();
-    let brief: PackBriefV1;
-    try {
-      brief = packBriefSchemaV1.parse(JSON.parse(value));
-    } catch (error) {
-      setNotice(errorText(error), true);
-      render();
-      return;
-    }
-    busy = "Applying the Pack brief…";
-    setNotice("");
-    render();
-    try {
-      const updated = await options.api.sendPackCreatorCommand({
-        schemaVersion: 1,
-        kind: "update-brief",
-        binding: packWorkspaceBinding(current),
-        brief,
-      });
-      if (!operationIsCurrent(token)) return;
-      if (
-        current &&
-        current.revision > updated.revision &&
-        JSON.stringify(current.brief) !== JSON.stringify(updated.brief)
-      ) {
-        briefIsStale = true;
-        setNotice("The workspace changed while the brief was being applied. Your brief text is preserved.", true);
-        return;
-      }
-      installSnapshot(updated);
-      briefDraft = JSON.stringify(updated.brief, null, 2);
-      briefBase = JSON.stringify(updated.brief);
-      briefIsStale = false;
-      candidateSaved = "unsaved";
-      await options.api.savePackBrief(packWorkspaceBinding(updated));
-      if (!operationIsCurrent(token)) return;
-      candidateSaved = "saved";
-      setNotice("Brief saved.");
-    } catch (error) {
-      if (operationIsCurrent(token)) setNotice(errorText(error), true);
-    } finally {
-      if (operationIsCurrent(token)) {
-        busy = "";
-        render();
-      }
-    }
-  }
-
-  async function applyCandidate(): Promise<void> {
-    if (!current?.candidate || !candidateDraft || busy || candidateDraftIsStale) return;
-    const token = operation();
-    const baseCandidate = current.candidate;
-    if (
-      candidateDraft.candidateId !== baseCandidate.candidateId ||
-      candidateDraft.candidateRevision !== baseCandidate.revision ||
-      candidateDraft.candidateHash !== baseCandidate.contentHash
-    ) {
-      candidateDraftIsStale = true;
-      setNotice("The candidate changed while you were editing. Your text is preserved.", true);
-      render();
-      return;
-    }
-
-    let candidate: PackCandidateOutputV1;
-    try {
-      if (candidateDraft.mode === candidateEditorJsonMode) {
-        candidate = packCandidateOutputSchemaV1.parse(JSON.parse(candidateDraft.value));
-      } else {
-        candidate = structuredClone(baseCandidate.output);
-        const file = candidate.files.find((item) => item.path === candidateDraft!.mode);
-        if (!file) throw new Error("The selected candidate file is no longer available.");
-        file.content = candidateDraft.value;
-        candidate = packCandidateOutputSchemaV1.parse(candidate);
-      }
-    } catch (error) {
-      setNotice(errorText(error), true);
-      render();
-      return;
-    }
-
-    busy = "Applying candidate edits…";
-    setNotice("");
-    render();
-    try {
-      const updated = await options.api.sendPackCreatorCommand({
-        schemaVersion: 1,
-        kind: "replace-source",
-        binding: packWorkspaceBinding(current),
-        candidate,
-      });
-      if (!operationIsCurrent(token)) return;
-      if (current && current.revision > updated.revision && !sameCandidate(current.candidate, updated.candidate)) {
-        candidateDraftIsStale = true;
-        setNotice("The workspace changed while the candidate was being applied. Your candidate text is preserved.", true);
-        return;
-      }
-      installSnapshot(updated);
-      candidateDraft = null;
-      candidateDraftIsStale = false;
-      candidateSaved = "unsaved";
-      setNotice("Candidate edits applied. Save the new candidate revision to keep it.");
-    } catch (error) {
-      if (operationIsCurrent(token)) setNotice(errorText(error), true);
-    } finally {
-      if (operationIsCurrent(token)) {
-        busy = "";
-        render();
       }
     }
   }
@@ -4056,12 +3985,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       iconMode = false;
       options.onWorkspaceChange?.(null);
       allowInitialSnapshot = false;
-      allowInitialSnapshot = false;
-      briefDraft = null;
-      briefBase = "";
-      briefIsStale = false;
-      candidateDraft = null;
-      candidateDraftIsStale = false;
       candidateSaved = "unknown";
       acceptancePreview = null;
       acceptedPack = null;
@@ -4138,8 +4061,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     if (snapshot && iconSnapshot) {
       setNotice("A component Pack and an icon Pack are both open. Close one workspace before continuing.", true);
     } else if (snapshot && !current && allowInitialSnapshot && !closedWorkspaceIds.has(snapshot.workspaceId)) {
-      briefDraft = JSON.stringify(snapshot.brief, null, 2);
-      briefBase = JSON.stringify(snapshot.brief);
       installSnapshot(snapshot, "unknown");
       void refreshEvidence();
     } else if (snapshot && current && snapshot.workspaceId === current.workspaceId &&

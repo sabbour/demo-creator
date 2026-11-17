@@ -10,8 +10,9 @@ chat revision remains Proposed. The chat specification retains the
 implemented baseline's evidence separately from planned revision checks.
 
 **Product-wide interaction amendment:** Accepted for the author's direction
-in CHAT-69 through CHAT-73. The synchronization approach below is Proposed
-and awaits approval; implementation and acceptance remain Planned.
+in CHAT-69 through CHAT-73, including the shared, versioned state and
+wait-for-Send choices recorded below. Detailed synchronization mechanisms
+remain Proposed; implementation and acceptance remain Planned.
 
 ## Context
 
@@ -89,9 +90,9 @@ effects still require their existing explicit author decision and gates.
 Reference bytes, credentials, other tasks, and conversation history follow
 their existing privacy boundaries.
 
-The author chose the shared interaction model, not a synchronization
-implementation. Keep CHAT-50's single-turn SDK owner and no-unsent-context
-boundary in force. When that boundary prevents an active turn from
+The [accepted shared-state and Send choices](#shared-task-state-and-send-policy--accepted)
+below preserve CHAT-50's single-turn SDK owner and no-unsent-context
+boundary. When that boundary prevents an active turn from
 receiving a Canvas edit, pause dependent work and offer a fresh disclosed
 request under CHAT-70. Do not select a longer-lived SDK session, new
 schema, event transport, or persistence model through this amendment.
@@ -100,7 +101,7 @@ records the implementation choice for approval.
 
 The app must replace static workflow forms across capabilities, propagate
 edits in both directions, and stop stale agent actions without losing user
-work. Synchronization design remains open in the
+work. Detailed synchronization mechanisms remain open in the
 [specification's decision list](../../specs/chat-and-agent-ui.md#open-questions-and-decisions).
 
 ### Copilot setup prerequisite — Accepted on 2026-11-16
@@ -124,16 +125,44 @@ applies the requirement to Settings/connections; the wider provider
 architecture in ADR 0007 remains Proposed. Detailed synchronization design,
 implementation, and acceptance remain separate work; acceptance is Planned.
 
+### Shared task state and Send policy — Accepted
+
+The product owner accepted these two choices:
+
+- **One shared, versioned state**, decision
+  `02f8f15a-8f64-4ef1-b781-89bb15098d1e`: Chat/A2UI and Canvas use the same
+  versioned task state. Preserve conflicting values for author resolution.
+  Send the current permitted state to the agent before its next action,
+  through the capability's disclosed request boundary.
+- **Wait for my Send (Recommended)**, decision
+  `730e0249-b600-4d46-8961-0c8f1e3d58c0`: after a Canvas edit during a
+  running request, preserve the edit, pause affected dependent work, and
+  wait for the author's explicit Send. Do not automatically replan, resend,
+  or restart generation because of the edit or conflict resolution.
+
+[CHAT-70](../../specs/chat-and-agent-ui.md#product-wide-interaction-contract--accepted)
+is the canonical product contract. Existing privacy, host approvals,
+Copilot setup readiness, and local editing/checks retain their contracts.
+Implementation and all related acceptance checks remain Planned.
+
+These decisions accept shared state, conflict preservation, current permitted
+agent input, and manual Send after a Canvas edit during a running request.
+The command/snapshot combination, whole-task conflict rejection,
+command-sequence/watermark algorithm, serialization, abort/cleanup,
+transport, and persistence mechanisms in the following subsection remain
+Proposed.
+
 ### Task-state synchronization — Proposed
 
-**Approval choice:** Recommend typed local edit commands and revisioned
-snapshots, with one main-owned ordering boundary per task. Send a bounded
+**Implementation recommendation:** Use typed local edit commands and
+revisioned snapshots, with one main-owned ordering boundary per task. Send a bounded
 snapshot of permitted current inputs in each fresh, disclosed model request.
 Reject conflicting edits at the whole-task input revision. Invalidate and
 stop an affected in-flight request after an edit; resume model work through
-a fresh explicit Send. The product owner must approve this combination and
-its conflict/restart costs. CHAT-69 through CHAT-73 and the accepted
-single-turn ownership boundary remain in force.
+a fresh explicit Send. The two choices above are Accepted; these
+implementation mechanisms still await approval.
+CHAT-69 through CHAT-73 and the accepted single-turn ownership boundary
+remain in force.
 
 #### Context and existing boundaries
 
@@ -361,14 +390,15 @@ an edit replay protocol and leaves existing domain stores authoritative.
 Its visible costs are coarse conflict resolution and a fresh Send when an
 edit invalidates generation. The Pack-specific implementation can continue
 using existing bounded patterns; it must not introduce shared infrastructure
-or claim this proposal is accepted.
+or treat these proposed mechanisms as accepted.
 
 The following architecture checks remain **Planned**. Implementation,
 release, and deployment are separate from approval of this proposal.
 
 | Criterion | How to verify | State |
 | --- | --- | --- |
-| Chat/A2UI and Canvas share one valid task revision while retaining pending/invalid edits. | Exercise both edit paths, duplicate commands, and concurrent writes at the same revision. | Planned |
+| Chat/A2UI and Canvas share one versioned task state and preserve conflicts for resolution. | Exercise both edit paths, retained pending/invalid edits, duplicate commands, and concurrent writes at the same revision. | Planned |
+| A Canvas edit during a running request waits for the author's Send. | Edit and resolve conflicts while a request is running; assert dependent work stays paused without automatic replanning, resending, or generation restart. Explicit Send uses current permitted state after preflight and disclosure. | Planned |
 | Retired command IDs remain rejected after outcome eviction. | Complete a command, retire its slot, and evict its outcome. Retry its ID with the original payload, then a different payload and the current expected revision; reject both before mutation. A fresh host-issued ID at that revision succeeds. Also exercise live-slot payload conflicts, unresolved gaps, and a full window. | Planned |
 | Surface order and actions remain bound to current state. | Deliver stale/deleted surfaces, duplicate actions, missed updates, progress at an unchanged input revision, and wrong-owner snapshots. | Planned |
 | An edit blocks stale model/tool/change actions and late results. | Race edits against preparation, SDK dispatch, each host tool boundary, cancellation, and result commit. | Planned |

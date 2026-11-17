@@ -6376,97 +6376,10 @@ svg.empty-state-icon {
   gap: var(--size240);
 }
 
-.pack-create-form {
-  display: grid;
-  max-width: 640px;
-  gap: var(--size200);
-}
-
-.pack-create-form .pack-field-grid {
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--size160);
-}
-
-.pack-create-form .pack-field textarea {
-  min-height: 76px;
-}
-
-.pack-create-form .pack-advanced-settings textarea {
-  min-height: 96px;
-}
-
-.pack-create-form .pack-actions {
-  margin-top: 0;
-}
-
 .pack-field-help {
   color: var(--colorNeutralForeground2);
   font-size: var(--fontSizeCaption);
   font-weight: 400;
-}
-
-.pack-kind-choice {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--size120);
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-
-.pack-kind-choice legend {
-  grid-column: 1 / -1;
-  margin-bottom: var(--size120);
-  color: var(--colorNeutralForeground1);
-  font-size: var(--fontSizeSubtitle2);
-  font-weight: 600;
-}
-
-.pack-kind-option {
-  display: flex;
-  min-width: 0;
-  min-height: 80px;
-  align-items: flex-start;
-  gap: var(--size120);
-  padding: var(--size160);
-  border: 1px solid var(--colorNeutralStroke1);
-  border-radius: var(--borderRadiusMedium);
-  background: var(--colorNeutralBackground1);
-  cursor: pointer;
-}
-
-.pack-kind-option:hover {
-  background: var(--colorNeutralBackground1Hover);
-}
-
-.pack-kind-option:focus-within {
-  outline: 2px solid var(--colorFocusRing);
-  outline-offset: 2px;
-}
-
-.pack-kind-option.is-selected {
-  border-color: var(--colorBrandBackground);
-  background: var(--colorBrandBackground2);
-}
-
-.pack-kind-option input[type="radio"] {
-  width: var(--size160);
-  min-width: var(--size160);
-  height: var(--size160);
-  min-height: var(--size160);
-  flex: 0 0 var(--size160);
-  margin: var(--size40) 0 0;
-  padding: 0;
-  border: 0;
-}
-
-.pack-kind-copy {
-  display: grid;
-  gap: var(--size40);
-}
-
-.pack-kind-copy > span {
-  color: var(--colorNeutralForeground2);
 }
 
 .pack-library-empty {
@@ -6525,14 +6438,6 @@ svg.empty-state-icon {
 
   .pack-creator-host .pack-creator {
     padding: var(--size160);
-  }
-
-  .pack-kind-choice {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .pack-kind-option {
-    min-height: 64px;
   }
 
   .pack-library-item {

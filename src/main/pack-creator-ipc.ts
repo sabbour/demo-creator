@@ -85,14 +85,22 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.sendPackChat(window, args[0]));
   handle(packCreatorIpcChannels.chatStop, 1, (window, args) =>
     options.workspaces.stopPackChat(window, args[0]));
+  handle(packCreatorIpcChannels.chatCanvasEdit, 1, (window, args) =>
+    options.workspaces.updatePackChatFromCanvas(window, args[0]));
   handle(packCreatorIpcChannels.chatAcceptChangeSet, 1, (window, args) =>
     options.workspaces.acceptPackChatChangeSet(window, args[0]));
   handle(packCreatorIpcChannels.chatRejectChangeSet, 1, (window, args) =>
     options.workspaces.rejectPackChatChangeSet(window, args[0]));
-  handle(packCreatorIpcChannels.intakeStart, 1, (window, args) =>
-    options.workspaces.startPackIntake(window, args[0]));
+  handle(packCreatorIpcChannels.intakeStart, 2, (window, args) =>
+    options.workspaces.startPackIntake(window, args[0], args[1] as "components" | "icons"));
+  handle(packCreatorIpcChannels.intakeOpen, 1, (window, args) =>
+    options.workspaces.openPackIntake(window, args[0]));
   handle(packCreatorIpcChannels.intakeCurrent, 0, (window) =>
     options.workspaces.currentPackIntake(window));
+  handle(packCreatorIpcChannels.intakeSave, 1, (window, args) =>
+    options.workspaces.savePackIntake(window, args[0]));
+  handle(packCreatorIpcChannels.intakeUpdateScope, 1, (window, args) =>
+    options.workspaces.updatePackIntakeScope(window, args[0]));
   handle(packCreatorIpcChannels.intakeSaveDraft, 2, (window, args) =>
     options.workspaces.savePackIntakeDraft(window, args[0], args[1]));
   handle(packCreatorIpcChannels.intakePrepare, 1, (window, args) =>

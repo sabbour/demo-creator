@@ -181,16 +181,19 @@ evidence below remains tied to its original version.
   bound Canvas state.
 
 - **CHAT-70 — Bind Chat/A2UI and Canvas in both directions.** Use one
-  app-owned task state for confirmed Chat answers, A2UI actions, and direct
-  Canvas edits. Keep task drafts, saved source, pending agent proposals,
-  and accepted outputs distinct. Reflect each accepted update in the other
-  view without requiring the author to repeat it in Chat. Preserve unsaved
-  work, selection, and focus. Show rejected values and conflicts beside
-  the affected input; retain the author's edit for correction.
+  shared, versioned, app-owned task state for confirmed Chat answers, A2UI
+  actions, and direct Canvas edits. The product owner accepted this
+  shared-state choice through decision
+  `02f8f15a-8f64-4ef1-b781-89bb15098d1e`. Keep task drafts, saved source,
+  pending agent proposals, and accepted outputs distinct. Reflect each
+  accepted update in the other view without requiring the author to repeat
+  it in Chat. Preserve unsaved work, selection, and focus. Show rejected
+  values and conflicts beside the affected input; preserve both the current
+  value and the author's conflicting edit for resolution.
 
   Before its next planning, tool, or change action, the agent receives
-  the current permitted task state or the relevant edit updates. A Canvas
-  repaint, an SDK RPC acknowledgement, or a saved transcript alone does
+  the current permitted task state. A Canvas repaint, an SDK RPC
+  acknowledgement, or a saved transcript alone does
   not satisfy agent awareness. Bind awareness to the current task,
   owner, and state revision. An edit made while work is running makes
   actions based on the older affected state stale. Hold those actions
@@ -198,11 +201,15 @@ evidence below remains tied to its original version.
   its plan. Reject late results that would overwrite newer author edits.
 
   Canvas editing updates local task state without starting a model request.
-  Preserve each capability's exact outbound disclosure and explicit Send contract.
-  If the current request cannot carry an edit within that contract,
-  pause the dependent work, preserve the edit, and offer a fresh disclosed
-  Send with the current permitted state. Never inject undisclosed Canvas
-  data into an active turn or replay an old approval to resume.
+  Under Accepted decision `730e0249-b600-4d46-8961-0c8f1e3d58c0`,
+  **Wait for my Send (Recommended)**: after a Canvas edit during a running
+  request, pause affected dependent work, preserve the edit, and wait for
+  the author's explicit Send. The app must not automatically replan,
+  resend, or restart generation after the edit or conflict resolution.
+  Preserve each capability's exact outbound disclosure and explicit Send
+  contract. Offer a fresh disclosed Send with the current permitted state.
+  Never inject undisclosed Canvas data into an active turn or replay an
+  old approval to resume.
 
 - **CHAT-71 — Ask for missing or ambiguous inputs.** Reuse confirmed task
   values. Ask focused A2UI questions for the information still needed;
@@ -270,10 +277,12 @@ The following capability contracts apply this shared rule:
 | Capture and evidence | [Live capture browser](./live-capture-browser.md) | Drive app-owned setup and review through Chat/A2UI and bound task state while retaining native browser controls, takeover, exact-byte selection, and Send boundaries. |
 | Validation, render, publish, and delivery | [Quality gates](./quality-gates.md) and [Render and delivery](./render-and-delivery.md) | Gather workflow inputs in Chat/A2UI, reflect edits and actual results in Canvas, and retain deterministic gates and explicit external-effect approvals. |
 
-This contract does not select a state schema, synchronization transport,
-SDK session lifetime, or catalog expansion. The architectural boundary and
-remaining design work are recorded in
-[ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#product-wide-interaction-amendment--accepted).
+The shared-state and wait-for-Send choices are Accepted. A state schema,
+synchronization transport, command-sequence algorithm, conflict granularity,
+or catalog expansion still needs its applicable approval. Retain CHAT-50's
+SDK ownership boundary. The accepted choices and proposed implementation
+mechanisms are recorded separately in
+[ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#shared-task-state-and-send-policy--accepted).
 
 ### M1b foundation and later capabilities
 
@@ -3806,7 +3815,7 @@ Failure and recovery checks remain Planned.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Every app workflow uses Chat/A2UI and a bound Canvas, with no static data-entry forms (CHAT-69). | Inventory Welcome, project/edition/reference authoring, component and icon Pack creation/refinement, Settings/connections/prerequisites, capture/evidence, validation, render, publish, and delivery. Cover reference URLs before and after Pack creation, icon collection scope/source/rights, optional paths, and recovery. Reject static data-entry forms and required raw schema entry; retain host action and approval controls. Exercise keyboard and screen-reader input, narrow layouts, typed replies, and direct Canvas editing. | Planned |
-| Chat/A2UI and Canvas share task state, and the agent receives Canvas edits before its next action (CHAT-70). | Edit through each view and inspect the other view and the next agent-visible state. Edit while planning, a tool call, or generation is pending; hold dependent dispatch, reject stale results, preserve newer edits, and resume from the current revision. Cover unsaved edits, owner switches, duplicate/out-of-order updates, failed synchronization, and stale A2UI. | Planned |
+| Chat/A2UI and Canvas share one versioned task state, preserve conflicts, and send current permitted state to the agent before its next action (CHAT-70). | Edit through each view and inspect the other view and the next agent-visible state. Edit while planning, a tool call, or generation is pending; hold dependent dispatch, reject stale results, and preserve newer and conflicting values. Assert that editing or resolving a conflict never automatically replans, resends, or restarts generation. The author's explicit Send resumes with current permitted state after disclosure and preflight. Cover unsaved edits, owner switches, duplicate/out-of-order updates, failed synchronization, and stale A2UI. | Planned |
 | Missing or ambiguous input produces focused questions without inventing scope (CHAT-71). | Start incomplete and broad requests in each workflow. Answer through A2UI, typed Chat, and Canvas; assert confirmed answers are reused, optional inputs stay optional, suggestions remain distinct, and dependent work pauses without blocking conversation or losing a draft. | Planned |
 | Two-way binding preserves exact disclosure and host-held approval boundaries (CHAT-70/72). | Make Canvas edits outside an active request's disclosed payload; assert no automatic Send or hidden tool-result context and a paused next action with a fresh disclosed request path. Exercise changed approval inputs, denied permissions, normal-mode acceptance, credentials, capture, rights, validation, library acceptance, publish, and destructive decisions. Invalid or stale actions perform no protected effect. | Planned |
 | Setup requires connected Copilot; existing local work remains available (CHAT-73). | Exercise signed-out, disconnected, failed/checking readiness, mid-setup disconnect, saved A2UI/legacy proposals, and reconnect across Welcome, new component/icon Packs, and Settings/connections. Assert the connection-required message, no host-authored offline setup path, no new setup effect, preserved drafts, reachable Copilot connection/check actions, and deliberate continuation after a current readiness check. Keep existing-project opening, editing/saving, transaction reconciliation, author browsing, deterministic local validation, and local icon packaging available under their existing guards. Assert no artificial model request, automatic Send, or replayed creation/approval after reconnect. | Planned |
@@ -4168,18 +4177,25 @@ the earlier offline manual-creation rule in CHAT-55; existing local editing,
 saving, recovery, and deterministic checks retain their contracts.
 Implementation and acceptance remain Planned.
 
-**State synchronization — Lead/Integrations:** Define the task/draft revision
-contract, acknowledgement and ordering rules, and how the agent receives
-permitted edits before its next action. Reconcile CHAT-70 with CHAT-50's
-single-turn immutable requests and no-unsent-context rule.
+**Resolved — shared-state and edit-time Send policy:** CHAT-70 records the
+two Accepted decisions: one shared, versioned state with conflicts preserved
+for resolution and current permitted state sent to the agent; and waiting
+for the author's Send after a Canvas edit during a running request.
+[ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#shared-task-state-and-send-policy--accepted)
+records their architectural scope. Implementation and acceptance remain
+Planned.
+
+**Synchronization implementation — Lead/Integrations:** Define the detailed
+task/draft revision, acknowledgement, ordering, and recovery mechanisms
+within CHAT-70 and CHAT-50's single-turn immutable request boundary.
 [ADR 0008's synchronization proposal](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#task-state-synchronization--proposed)
 compares snapshots and typed edit updates. It recommends typed local commands
-with revisioned snapshots, whole-task conflict rejection, and a fresh
-disclosed Send after an edit invalidates running model work. The approach
-awaits product-owner approval; acceptance remains Planned. Capability
-envelopes that cannot represent a required edit need an explicit context
-amendment before dependent model work proceeds. The proposal does not
-silently change SDK ownership, outbound context, or persistence.
+with revisioned snapshots, whole-task conflict rejection, and a host-issued
+command sequence with a rejection watermark. Those mechanisms remain
+Proposed; the two Accepted choices do not approve them. Acceptance remains
+Planned. Capability envelopes that cannot represent a required edit need an
+explicit context amendment before dependent model work proceeds. The proposal
+does not silently change SDK ownership, outbound context, or persistence.
 
 **Project history entry point — Lead/product owner:** PVH-14/15 currently
 name a Changes canvas. The proposed removal is for edition Changes tabs.

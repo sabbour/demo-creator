@@ -85,6 +85,13 @@ export const packWorkspaceListItemSchemaV1 = z.strictObject({
     version: packVersionSchema,
   }).nullable(),
 }).or(z.strictObject({
+  kind: z.literal("intake"),
+  workspaceId: packIdSchema,
+  intakeId: packIdSchema,
+  revision: z.number().int().nonnegative(),
+  intakeKind: z.enum(["components", "icons"]),
+  name: packTextSchema,
+})).or(z.strictObject({
   kind: z.literal("invalid"),
   workspaceId: z.string().min(1).max(255),
   name: z.string().max(4096).nullable(),

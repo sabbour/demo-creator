@@ -105,10 +105,15 @@ const api: DesktopApi = {
   preparePackChat: (request) => ipcRenderer.invoke(packChannels.chatPrepare, request),
   sendPackChat: (request) => ipcRenderer.invoke(packChannels.chatSend, request),
   stopPackChat: (request) => ipcRenderer.invoke(packChannels.chatStop, request),
+  updatePackChatFromCanvas: (request) => ipcRenderer.invoke(packChannels.chatCanvasEdit, request),
   acceptPackChatChangeSet: (request) => ipcRenderer.invoke(packChannels.chatAcceptChangeSet, request),
   rejectPackChatChangeSet: (request) => ipcRenderer.invoke(packChannels.chatRejectChangeSet, request),
-  startPackIntake: (intakeId) => ipcRenderer.invoke(packChannels.intakeStart, intakeId),
+  startPackIntake: (intakeId, kind = "components") =>
+    ipcRenderer.invoke(packChannels.intakeStart, intakeId, kind),
+  openPackIntake: (intakeId) => ipcRenderer.invoke(packChannels.intakeOpen, intakeId),
   getPackIntake: () => ipcRenderer.invoke(packChannels.intakeCurrent),
+  savePackIntake: (intakeId) => ipcRenderer.invoke(packChannels.intakeSave, intakeId),
+  updatePackIntakeScope: (request) => ipcRenderer.invoke(packChannels.intakeUpdateScope, request),
   savePackIntakeDraft: (intakeId, draft) =>
     ipcRenderer.invoke(packChannels.intakeSaveDraft, intakeId, draft),
   preparePackIntake: (request) => ipcRenderer.invoke(packChannels.intakePrepare, request),

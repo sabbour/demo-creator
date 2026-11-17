@@ -43,6 +43,7 @@ function harness() {
     preparePackChat: (...args: unknown[]) => { calls.push({ name: "preparePackChat", args }); return "chat-review"; },
     sendPackChat: (...args: unknown[]) => { calls.push({ name: "sendPackChat", args }); return "chat-response"; },
     stopPackChat: (...args: unknown[]) => { calls.push({ name: "stopPackChat", args }); return "chat-stopped"; },
+    updatePackChatFromCanvas: (...args: unknown[]) => { calls.push({ name: "updatePackChatFromCanvas", args }); return "canvas-updated"; },
     acceptPackChatChangeSet: (...args: unknown[]) => { calls.push({ name: "acceptPackChatChangeSet", args }); return "change-accepted"; },
     rejectPackChatChangeSet: (...args: unknown[]) => { calls.push({ name: "rejectPackChatChangeSet", args }); return "change-rejected"; },
   } as unknown as PackCreatorWorkspaceService;
@@ -80,7 +81,10 @@ function harness() {
 
 test("registers trusted Pack IPC calls with exact channel arguments", async () => {
   const { handlers, calls, window, unregister, removed } = harness();
-  assert.equal(handlers.size, 43);
+  assert.deepEqual([...handlers.keys()].sort(), [
+    ...Object.values(packCreatorIpcChannels).filter((channel) => channel !== packCreatorIpcChannels.changed),
+    ...Object.values(packIconCollectionIpcChannels).filter((channel) => channel !== packIconCollectionIpcChannels.changed),
+  ].sort());
   assert.equal(await handlers.get(packCreatorIpcChannels.create)!(
     "trusted",
     { schemaVersion: 1 },
@@ -173,6 +177,10 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "trusted",
     { binding: { workspaceId: "workspace-1" }, requestId: "request-1" },
   ), "chat-stopped");
+  assert.equal(await handlers.get(packCreatorIpcChannels.chatCanvasEdit)!(
+    "trusted",
+    { binding: { workspaceId: "workspace-1" }, summary: "Canvas update", change: { kind: "capture-rights" } },
+  ), "canvas-updated");
   assert.equal(await handlers.get(packCreatorIpcChannels.chatAcceptChangeSet)!(
     "trusted",
     { binding: { workspaceId: "workspace-1" }, changeSetId: "change-1" },
@@ -244,6 +252,7 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "reviewBrowserEvidenceRights",
     "sendDisclosure", "acceptanceData", "acceptLibrary", "cancelBuild",
     "loadPackChat", "savePackChatDraft", "preparePackChat", "sendPackChat", "stopPackChat",
+    "updatePackChatFromCanvas",
     "acceptPackChatChangeSet", "rejectPackChatChangeSet",
     "iconCreate", "iconLoad", "iconCurrent", "iconList", "iconClose", "iconAddFiles",
     "iconSelectAssets", "iconReviewRights", "iconStartTask", "iconStopTask", "iconPreview",
@@ -253,35 +262,7 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
 
   unregister();
   assert.deepEqual(removed.sort(), [
-    packCreatorIpcChannels.command,
-    packCreatorIpcChannels.close,
-    packCreatorIpcChannels.create,
-    packCreatorIpcChannels.current,
-    packCreatorIpcChannels.load,
-    packCreatorIpcChannels.startCreationTask,
-    packCreatorIpcChannels.continueCreationTask,
-    packCreatorIpcChannels.stopCreationTask,
-    packCreatorIpcChannels.listWorkspaces,
-    packCreatorIpcChannels.listAcceptedPacks,
-    packCreatorIpcChannels.loadAcceptedPack,
-    packCreatorIpcChannels.saveBrief,
-    packCreatorIpcChannels.saveCandidate,
-    packCreatorIpcChannels.listEvidence,
-    packCreatorIpcChannels.selectEvidence,
-    packCreatorIpcChannels.captureBrowserEvidence,
-    packCreatorIpcChannels.discardBrowserCapture,
-    packCreatorIpcChannels.reviewBrowserEvidenceRights,
-    packCreatorIpcChannels.sendDisclosure,
-    packCreatorIpcChannels.acceptanceData,
-    packCreatorIpcChannels.acceptLibrary,
-    packCreatorIpcChannels.cancelBuild,
-    packCreatorIpcChannels.chatLoad,
-    packCreatorIpcChannels.chatSaveDraft,
-    packCreatorIpcChannels.chatPrepare,
-    packCreatorIpcChannels.chatSend,
-    packCreatorIpcChannels.chatStop,
-    packCreatorIpcChannels.chatAcceptChangeSet,
-    packCreatorIpcChannels.chatRejectChangeSet,
+    ...Object.values(packCreatorIpcChannels).filter((channel) => channel !== packCreatorIpcChannels.changed),
     ...Object.values(packIconCollectionIpcChannels).filter((channel) => channel !== packIconCollectionIpcChannels.changed),
   ].sort());
 });

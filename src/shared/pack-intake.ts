@@ -9,8 +9,16 @@ export const packIntakeScopeSchemaV1 = z.strictObject({
   productName: z.string().max(120),
   surfaces: z.array(z.string().trim().min(1).max(2048)).max(64),
   references: z.array(z.string().url()).max(64),
+  version: z.string().max(128).optional(),
+  intendedContents: z.string().max(4096).optional(),
 });
 export type PackIntakeScopeV1 = z.infer<typeof packIntakeScopeSchemaV1>;
+export const packIntakeScopeUpdateRequestSchemaV1 = z.strictObject({
+  intakeId: packIdSchema,
+  revision: z.number().int().nonnegative(),
+  scope: packIntakeScopeSchemaV1,
+});
+export type PackIntakeScopeUpdateRequestV1 = z.infer<typeof packIntakeScopeUpdateRequestSchemaV1>;
 
 export const packIntakeA2UISurfaceSchemaV1 = z.strictObject({
   requestId: packIdSchema,
@@ -38,6 +46,7 @@ export type PackIntakeMessageV1 = z.infer<typeof packIntakeMessageSchemaV1>;
 export const packIntakeStateSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   intakeId: packIdSchema,
+  kind: z.enum(["components", "icons"]),
   revision: z.number().int().nonnegative(),
   draft: z.string().max(16_384),
   scope: packIntakeScopeSchemaV1,
@@ -50,6 +59,8 @@ export const packIntakeResponseSchemaV1 = z.strictObject({
   scope: z.strictObject({
     productName: z.string().trim().min(1).max(120).nullable(),
     surfaces: z.array(z.string().trim().min(1).max(2048)).max(64).nullable(),
+    version: z.string().trim().min(1).max(128).nullable().optional(),
+    intendedContents: z.string().trim().min(1).max(4096).nullable().optional(),
   }),
   a2uiMessages: z.array(z.string().max(64 * 1024)).max(32),
 });
@@ -108,13 +119,23 @@ export const packIntakeReferenceRequestSchemaV1 = z.strictObject({
 });
 export type PackIntakeReferenceRequestV1 = z.infer<typeof packIntakeReferenceRequestSchemaV1>;
 
-export function createPackIntakeState(intakeId: string): PackIntakeStateV1 {
+export function createPackIntakeState(
+  intakeId: string,
+  kind: PackIntakeStateV1["kind"] = "components",
+): PackIntakeStateV1 {
   return packIntakeStateSchemaV1.parse({
     schemaVersion: 1,
     intakeId,
+    kind,
     revision: 0,
     draft: "",
-    scope: { productName: "", surfaces: [], references: [] },
+    scope: {
+      productName: "",
+      surfaces: [],
+      references: [],
+      version: "",
+      intendedContents: "",
+    },
     messages: [],
   });
 }

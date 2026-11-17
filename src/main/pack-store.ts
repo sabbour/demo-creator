@@ -4,6 +4,10 @@ import path from "node:path";
 import { z } from "zod";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
 import {
+  packIntakeStateSchemaV1,
+  type PackIntakeStateV1,
+} from "../shared/pack-intake.js";
+import {
   createPackChatState,
   packChatStateSchemaV1,
   type PackChatStateV1,
@@ -140,14 +144,93 @@ function sameCandidate(
 
 export class PackStore {
   private readonly workspaceRoot: string;
+  private readonly intakeRoot: string;
   private readonly savingWorkspaces = new Set<string>();
+  private readonly savingIntakes = new Set<string>();
 
   constructor(
-    userDataDirectory: string,
+    private readonly userDataDirectory: string,
     private readonly fileSystem: PackStoreFileSystem = nodeFileSystem,
     private readonly sha256: PackSha256V1 = hash,
   ) {
     this.workspaceRoot = path.resolve(userDataDirectory, "pack-workspaces");
+    this.intakeRoot = path.resolve(userDataDirectory, "pack-intakes");
+  }
+
+  async loadPackIntake(intakeId: string): Promise<PackIntakeStateV1 | null> {
+    packIdSchema.parse(intakeId);
+    const bytes = await this.readRegularFile(path.join(this.intakeDirectory(intakeId), "intake.json"));
+    if (!bytes) return null;
+    if (bytes.length > 4 * 1024 * 1024) throw new Error("The saved Pack intake is too large.");
+    let raw: unknown;
+    try { raw = JSON.parse(bytes.toString("utf8")); }
+    catch { throw new Error("The saved Pack intake is not valid JSON."); }
+    const state = packIntakeStateSchemaV1.parse(raw);
+    if (state.intakeId !== intakeId) throw new Error("The saved Pack intake identity changed.");
+    return state;
+  }
+
+  async listPackIntakes(): Promise<PackIntakeStateV1[]> {
+    if (!await this.isRegularDirectory(this.intakeRoot)) return [];
+    const entries = await this.fileSystem.readdir(this.intakeRoot, { withFileTypes: true });
+    const intakes: PackIntakeStateV1[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const directory = path.join(this.intakeRoot, entry.name);
+      const bytes = await this.readRegularFile(path.join(directory, "intake.json"));
+      if (!bytes) continue;
+      if (bytes.length > 4 * 1024 * 1024) throw new Error("A saved Pack intake is too large.");
+      let raw: unknown;
+      try { raw = JSON.parse(bytes.toString("utf8")); }
+      catch { throw new Error("A saved Pack intake is not valid JSON."); }
+      const state = packIntakeStateSchemaV1.parse(raw);
+      if (entry.name !== path.basename(this.intakeDirectory(state.intakeId))) {
+        throw new Error("The saved Pack intake folder does not match its record.");
+      }
+      intakes.push(state);
+    }
+    return intakes.sort((left, right) => right.revision - left.revision);
+  }
+
+  async savePackIntake(
+    stateValue: PackIntakeStateV1,
+    expectedRevision: number | null,
+  ): Promise<PackIntakeStateV1> {
+    const state = packIntakeStateSchemaV1.parse(stateValue);
+    if (expectedRevision !== null) packRevisionSchema.parse(expectedRevision);
+    if (this.savingIntakes.has(state.intakeId)) {
+      throw new Error("Another Pack intake save is in progress.");
+    }
+    this.savingIntakes.add(state.intakeId);
+    try {
+      const directory = this.intakeDirectory(state.intakeId);
+      const target = path.join(directory, "intake.json");
+      const bytes = await this.readRegularFile(target);
+      const current = bytes ? packIntakeStateSchemaV1.parse(JSON.parse(bytes.toString("utf8"))) : null;
+      const serialized = Buffer.from(JSON.stringify(state), "utf8");
+      if (current?.revision === state.revision && bytes?.equals(serialized)) return state;
+      if ((current?.revision ?? null) !== expectedRevision) {
+        throw new Error("The saved Pack intake changed. Reload it before saving.");
+      }
+      if (current && state.revision <= current.revision) {
+        throw new Error("The Pack intake revision must increase before saving.");
+      }
+      await this.ensureDirectory(this.intakeRoot);
+      await this.ensureDirectory(directory);
+      await this.atomicWrite(target, serialized, true);
+      return state;
+    } finally {
+      this.savingIntakes.delete(state.intakeId);
+    }
+  }
+
+  async deletePackIntake(intakeId: string, expectedRevision: number): Promise<void> {
+    packIdSchema.parse(intakeId);
+    packRevisionSchema.parse(expectedRevision);
+    const state = await this.loadPackIntake(intakeId);
+    if (!state) return;
+    if (state.revision !== expectedRevision) throw new Error("The saved Pack intake changed before it could be removed.");
+    await this.fileSystem.unlink(path.join(this.intakeDirectory(intakeId), "intake.json"));
   }
 
   async loadWorkspace(workspaceId: string): Promise<PackStoredWorkspaceV1 | null> {
@@ -194,11 +277,15 @@ export class PackStore {
     return { snapshot, draftPackage: draft, evidence: supplementalEvidence };
   }
 
-  async loadChat(workspaceId: string): Promise<PackChatStateV1> {
+  async loadChat(workspaceId: string, kind: "components" | "icons" = "components"): Promise<PackChatStateV1> {
     packIdSchema.parse(workspaceId);
-    const workspace = await this.loadWorkspace(workspaceId);
-    if (!workspace) throw new Error("Save the Pack workspace before opening Pack Chat.");
-    const bytes = await this.readRegularFile(path.join(this.workspaceDirectory(workspaceId), "chat.json"));
+    const directory = this.chatDirectory(workspaceId, kind);
+    if (kind === "components") {
+      if (!await this.loadWorkspace(workspaceId)) throw new Error("Save the Pack workspace before opening Pack Chat.");
+    } else if (!await this.readRegularFile(path.join(directory, "workspace.json"))) {
+      throw new Error("Save the icon Pack before opening Pack Chat.");
+    }
+    const bytes = await this.readRegularFile(path.join(directory, "chat.json"));
     if (!bytes) return createPackChatState(workspaceId);
     if (bytes.length > 8 * 1024 * 1024) throw new Error("The saved Pack Chat history is too large.");
     let raw: unknown;
@@ -209,7 +296,11 @@ export class PackStore {
     return state;
   }
 
-  async saveChat(stateValue: PackChatStateV1, expectedRevision: number): Promise<PackChatStateV1> {
+  async saveChat(
+    stateValue: PackChatStateV1,
+    expectedRevision: number,
+    kind: "components" | "icons" = "components",
+  ): Promise<PackChatStateV1> {
     const state = packChatStateSchemaV1.parse(stateValue);
     packRevisionSchema.parse(expectedRevision);
     if (this.savingWorkspaces.has(state.workspaceId)) {
@@ -217,9 +308,13 @@ export class PackStore {
     }
     this.savingWorkspaces.add(state.workspaceId);
     try {
-      const workspace = await this.loadWorkspace(state.workspaceId);
-      if (!workspace) throw new Error("Save the Pack workspace before saving Pack Chat.");
-      const file = path.join(this.workspaceDirectory(state.workspaceId), "chat.json");
+      const directory = this.chatDirectory(state.workspaceId, kind);
+      if (kind === "components") {
+        if (!await this.loadWorkspace(state.workspaceId)) throw new Error("Save the Pack workspace before saving Pack Chat.");
+      } else if (!await this.readRegularFile(path.join(directory, "workspace.json"))) {
+        throw new Error("Save the icon Pack before saving Pack Chat.");
+      }
+      const file = path.join(directory, "chat.json");
       const bytes = await this.readRegularFile(file);
       const current = bytes
         ? packChatStateSchemaV1.parse(JSON.parse(bytes.toString("utf8")))
@@ -809,6 +904,19 @@ export class PackStore {
     packIdSchema.parse(workspaceId);
     const key = this.sha256(new TextEncoder().encode(workspaceId));
     return path.join(this.workspaceRoot, key);
+  }
+
+  private intakeDirectory(intakeId: string): string {
+    packIdSchema.parse(intakeId);
+    const key = this.sha256(new TextEncoder().encode(intakeId));
+    return path.join(this.intakeRoot, key);
+  }
+
+  private chatDirectory(workspaceId: string, kind: "components" | "icons"): string {
+    if (kind === "components") return this.workspaceDirectory(workspaceId);
+    packIdSchema.parse(workspaceId);
+    const key = this.sha256(new TextEncoder().encode(workspaceId));
+    return path.join(path.resolve(this.userDataDirectory, "pack-icon-workspaces"), key);
   }
 
   private draftFileName(

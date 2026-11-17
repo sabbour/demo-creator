@@ -1,5 +1,7 @@
 import { z } from "zod";
+import { a2uiChatComponentSchema } from "./a2ui.js";
 import {
+  packBriefSchemaV1,
   packWorkspaceBindingSchemaV1,
   type PackWorkspaceBindingV1,
 } from "./pack-creator.js";
@@ -24,10 +26,35 @@ export type PackChatReviewV1 = z.infer<typeof packChatReviewSchemaV1>;
 
 export const packChatResponseSchemaV1 = z.strictObject({
   message: z.string().min(1).max(16_384).refine((value) => value.trim().length > 0),
-  changeSet: z.strictObject({
-    summary: packTextSchema,
-    candidate: packCandidateOutputSchemaV1,
-  }).nullable(),
+  changeSet: z.union([
+    z.strictObject({
+      summary: packTextSchema,
+      candidate: packCandidateOutputSchemaV1,
+    }),
+    z.strictObject({
+      summary: packTextSchema,
+      brief: packBriefSchemaV1,
+    }),
+    z.strictObject({
+      summary: packTextSchema,
+      change: z.discriminatedUnion("kind", [
+        z.strictObject({
+          kind: z.literal("capture-setup"),
+          referenceId: packIdSchema,
+          surfaceId: packIdSchema,
+          profileId: packIdSchema,
+          stateDescription: packTextSchema,
+        }),
+        z.strictObject({
+          kind: z.literal("capture-rights"),
+          licenseText: z.string().trim().min(1).max(1024 * 1024),
+          restrictions: z.array(packTextSchema).min(1).max(32),
+          attribution: packTextSchema,
+        }),
+      ]),
+    }),
+  ]).nullable(),
+  a2uiMessages: z.array(z.string().max(64 * 1024)).max(32).optional(),
 });
 export type PackChatResponseV1 = z.infer<typeof packChatResponseSchemaV1>;
 
@@ -42,6 +69,17 @@ export const packIconChatChangeSchemaV2 = z.discriminatedUnion("kind", [
     assetId: packIdSchema,
     sourceLabel: z.string().trim().min(1).max(2048),
   }),
+  z.strictObject({
+    kind: z.literal("set-source-label"),
+    sourceLabel: z.string().trim().min(1).max(2048),
+  }),
+  z.strictObject({
+    kind: z.literal("review-rights"),
+    assetId: packIdSchema,
+    licenseText: z.string().trim().min(1).max(1024 * 1024),
+    restrictions: z.array(packTextSchema).min(1).max(32),
+    attribution: packTextSchema,
+  }),
 ]);
 export type PackIconChatChangeV2 = z.infer<typeof packIconChatChangeSchemaV2>;
 
@@ -51,6 +89,7 @@ export const packIconChatResponseSchemaV2 = z.strictObject({
     summary: packTextSchema,
     change: packIconChatChangeSchemaV2,
   }).nullable(),
+  a2uiMessages: z.array(z.string().max(64 * 1024)).max(32).optional(),
 });
 export type PackIconChatResponseV2 = z.infer<typeof packIconChatResponseSchemaV2>;
 
@@ -61,6 +100,15 @@ export const packChatMessageSchemaV1 = z.strictObject({
   text: z.string().min(1).max(16_384),
   status: z.enum(["sending", "complete", "failed", "stopped"]),
   createdAt: z.iso.datetime({ offset: true }),
+  a2uiSurface: z.strictObject({
+    requestId: packIdSchema,
+    binding: packWorkspaceBindingSchemaV1,
+    sequence: z.number().int().nonnegative(),
+    surfaceId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/u),
+    root: z.literal("root"),
+    components: z.array(a2uiChatComponentSchema).min(1).max(64),
+  }).optional(),
+  a2uiUnavailable: z.boolean().optional(),
 });
 export type PackChatMessageV1 = z.infer<typeof packChatMessageSchemaV1>;
 
@@ -75,6 +123,47 @@ export const packChatChangeSetSchemaV1 = z.strictObject({
 });
 export type PackChatChangeSetV1 = z.infer<typeof packChatChangeSetSchemaV1>;
 
+export const packChatBriefChangeSetSchemaV1 = z.strictObject({
+  changeSetId: packIdSchema,
+  requestId: packIdSchema,
+  binding: packWorkspaceBindingSchemaV1,
+  summary: packTextSchema,
+  brief: packBriefSchemaV1,
+  briefHash: packHashSchema,
+  status: z.enum(["proposed", "accepted", "rejected", "stale"]),
+});
+export type PackChatBriefChangeSetV1 = z.infer<typeof packChatBriefChangeSetSchemaV1>;
+
+export const packChatWorkspaceChangeSchemaV1 = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("add-reference"), url: z.string().url().max(2048) }),
+  z.strictObject({ kind: z.literal("remove-reference"), referenceId: packIdSchema }),
+  z.strictObject({
+    kind: z.literal("capture-setup"),
+    referenceId: packIdSchema,
+    surfaceId: packIdSchema,
+    profileId: packIdSchema,
+    stateDescription: packTextSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("capture-rights"),
+    licenseText: z.string().trim().min(1).max(1024 * 1024),
+    restrictions: z.array(packTextSchema).min(1).max(32),
+    attribution: packTextSchema,
+  }),
+]);
+export type PackChatWorkspaceChangeV1 = z.infer<typeof packChatWorkspaceChangeSchemaV1>;
+
+export const packChatWorkspaceChangeSetSchemaV1 = z.strictObject({
+  changeSetId: packIdSchema,
+  requestId: packIdSchema,
+  binding: packWorkspaceBindingSchemaV1,
+  summary: packTextSchema,
+  change: packChatWorkspaceChangeSchemaV1,
+  changeHash: packHashSchema,
+  status: z.enum(["proposed", "accepted", "rejected", "stale"]),
+});
+export type PackChatWorkspaceChangeSetV1 = z.infer<typeof packChatWorkspaceChangeSetSchemaV1>;
+
 export const packIconChatChangeSetSchemaV2 = z.strictObject({
   changeSetId: packIdSchema,
   requestId: packIdSchema,
@@ -88,6 +177,8 @@ export type PackIconChatChangeSetV2 = z.infer<typeof packIconChatChangeSetSchema
 
 export const packChatChangeSetSchema = z.union([
   packChatChangeSetSchemaV1,
+  packChatBriefChangeSetSchemaV1,
+  packChatWorkspaceChangeSetSchemaV1,
   packIconChatChangeSetSchemaV2,
 ]);
 
@@ -125,6 +216,13 @@ export const packChatChangeSetRequestSchemaV1 = z.strictObject({
   changeSetId: packIdSchema,
 });
 export type PackChatChangeSetRequestV1 = z.infer<typeof packChatChangeSetRequestSchemaV1>;
+
+export const packChatCanvasEditRequestSchemaV1 = z.strictObject({
+  binding: packWorkspaceBindingSchemaV1,
+  summary: packTextSchema,
+  change: z.union([packChatWorkspaceChangeSchemaV1, packIconChatChangeSchemaV2]),
+});
+export type PackChatCanvasEditRequestV1 = z.infer<typeof packChatCanvasEditRequestSchemaV1>;
 
 export function createPackChatState(workspaceId: string): PackChatStateV1 {
   return packChatStateSchemaV1.parse({

@@ -572,6 +572,7 @@ packIconCollections = new PackIconCollectionWorkspaceService({
     }
   },
   onSnapshot: (window, snapshot) => {
+    packWorkspaces.handleIconCollectionSnapshot(window, snapshot);
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
       window.webContents.send(packIconCollectionIpcChannels.changed, snapshot);
     }

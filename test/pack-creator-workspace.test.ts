@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import path from "node:path";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
-import { createPackChatState } from "../src/shared/pack-chat.js";
+import { createPackChatState, type PackChatResponseV1 } from "../src/shared/pack-chat.js";
 import {
   packIconCollectionWorkspaceSnapshotSchemaV2,
   type PackIconCollectionWorkspaceSnapshotV2,
@@ -13,7 +13,7 @@ import {
 import { packIconCollectionIpcChannels } from "../src/shared/pack-icon-collection-ipc.js";
 import { packCreatorIpcChannels } from "../src/shared/pack-creator-ipc.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
-import type { PackIntakeResponseV1 } from "../src/shared/pack-intake.js";
+import type { PackIntakeResponseV1, PackIntakeStateV1 } from "../src/shared/pack-intake.js";
 import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js";
 import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { packBriefHash } from "../src/main/pack-creator-tools.js";
@@ -55,6 +55,7 @@ function createHarness(
   const sent: PackWorkspaceSnapshotV1[] = [];
   const ownerChanges: Array<string | null> = [];
   const references = new Map<string, string>();
+  const intakes = new Map<string, PackIntakeStateV1>();
   const chatStates = new Map<string, ReturnType<typeof createPackChatState>>();
   let copilotReady = true;
   let destroyed = false;
@@ -71,6 +72,24 @@ function createHarness(
     }
   });
   const store = {
+    loadPackIntake: async (intakeId: string) => {
+      const state = intakes.get(intakeId);
+      return state ? structuredClone(state) : null;
+    },
+    listPackIntakes: async () => [...intakes.values()].map((state) => structuredClone(state)),
+    savePackIntake: async (state: PackIntakeStateV1, expectedRevision: number | null) => {
+      const current = intakes.get(state.intakeId);
+      if ((current?.revision ?? null) !== expectedRevision) {
+        throw new Error("The saved Pack intake changed. Reload it before saving.");
+      }
+      intakes.set(state.intakeId, structuredClone(state));
+      return structuredClone(state);
+    },
+    deletePackIntake: async (intakeId: string, expectedRevision: number) => {
+      const current = intakes.get(intakeId);
+      if (current?.revision !== expectedRevision) throw new Error("The saved Pack intake changed.");
+      intakes.delete(intakeId);
+    },
     loadWorkspace,
     saveDraft: async () => {},
     saveBrief: async () => {},
@@ -78,6 +97,9 @@ function createHarness(
     saveReference: async (workspaceId: string, referenceId: string, address: string) => {
       references.set(`${workspaceId}:${referenceId}`, address);
     },
+    listReferences: async (workspaceId: string) => [...references]
+      .filter(([key]) => key.startsWith(`${workspaceId}:`))
+      .map(([key, url]) => ({ referenceId: key.slice(workspaceId.length + 1), url })),
     resolveReference: async (workspaceId: string, referenceId: string) =>
       references.get(`${workspaceId}:${referenceId}`) ?? null,
     loadChat: async (workspaceId: string) =>
@@ -121,6 +143,7 @@ function createHarness(
     browserOwners,
     references,
     chatStates,
+    intakes,
     store,
     evidenceStore,
     setCopilotReady(value: boolean) { copilotReady = value; },
@@ -178,6 +201,43 @@ test("disconnected Copilot blocks new and continued Pack intake", async () => {
     revision: state.revision,
   }), /Connect Copilot to continue setup\./u);
   assert.equal(harness.service.currentPackIntake(harness.window)?.draft, "");
+  harness.destroy();
+});
+
+test("incomplete Pack intake saves and reopens for local recovery while Copilot is disconnected", async () => {
+  const harness = createHarness(async () => null, true);
+  const intakeId = "intake-offline-recovery";
+  let state = harness.service.startPackIntake(harness.window, intakeId);
+  state = harness.service.savePackIntakeDraft(
+    harness.window,
+    intakeId,
+    "I will confirm the product and surfaces later.",
+  );
+  assert.equal(state.scope.productName, "");
+  assert.deepEqual(state.scope.surfaces, []);
+  await harness.service.savePackIntake(harness.window, intakeId);
+
+  harness.setCopilotReady(false);
+  await assert.rejects(harness.service.preparePackIntake(harness.window, {
+    intakeId,
+    revision: state.revision,
+    message: "Continue setup.",
+    modelId: "model-live",
+  }), /Connect Copilot to continue setup\./u);
+  await harness.service.cancelPackIntake(harness.window, intakeId);
+  const reopened = await harness.service.openPackIntake(harness.window, intakeId);
+  assert.equal(reopened.scope.productName, "");
+  assert.deepEqual(reopened.scope.surfaces, []);
+  assert.equal(reopened.draft, "I will confirm the product and surfaces later.");
+
+  const updated = harness.service.savePackIntakeDraft(
+    harness.window,
+    intakeId,
+    "The unsent draft remains editable offline.",
+  );
+  const persisted = await harness.service.savePackIntake(harness.window, intakeId);
+  assert.equal(persisted.revision, updated.revision);
+  assert.equal(harness.intakes.get(intakeId)?.draft, "The unsent draft remains editable offline.");
   harness.destroy();
 });
 
@@ -251,6 +311,8 @@ test("Pack Chat keeps the model receiver, reflects confirmed scope, and creates 
     productName: "Sample product",
     surfaces: ["Overview"],
     references: [],
+    version: "",
+    intendedContents: "",
   });
   const question = state.messages.find((message) => message.role === "assistant")?.a2uiSurface;
   assert.ok(question);
@@ -303,6 +365,7 @@ test("Pack Chat keeps the model receiver, reflects confirmed scope, and creates 
     intakeId,
     revision: state.revision,
   });
+  if (created.schemaVersion !== 1) assert.fail("Expected a component Pack workspace.");
   assert.equal(created.brief.product.name, "Sample product");
   assert.deepEqual(created.brief.surfaces.map((surface) => surface.description), ["Overview"]);
   assert.equal(created.brief.sourceIds.length, 1);
@@ -369,9 +432,23 @@ test("failed Pack Chat migration keeps the intake and retries the same saved wor
   const created = harness.sent.at(-1);
   assert.ok(created);
   assert.equal(harness.service.currentPackIntake(harness.window)?.intakeId, intakeId);
+  const binding = makeBinding(created);
+  await assert.rejects(harness.service.savePackChatDraft(
+    harness.window,
+    binding,
+    "A newer draft must wait for migration.",
+  ), /Pack Chat is locked until intake history is saved/u);
+  assert.throws(() => harness.service.savePackIntakeDraft(
+    harness.window,
+    intakeId,
+    "A newer intake draft must wait for migration.",
+  ), /Pack Chat history is being saved/u);
+  assert.equal(harness.service.currentPackIntake(harness.window)?.draft, "Add a second surface later.");
 
   harness.setCopilotReady(false);
   const retried = await harness.service.createPackWorkspaceFromIntake(harness.window, request);
+  assert.equal(retried.schemaVersion, 1);
+  if (retried.schemaVersion !== 1) throw new Error("The component Pack workspace was not created.");
   assert.equal(retried.workspaceId, created.workspaceId);
   assert.equal(harness.service.currentPackIntake(harness.window), null);
   assert.deepEqual(
@@ -379,6 +456,12 @@ test("failed Pack Chat migration keeps the intake and retries the same saved wor
     ["Create an overview for Sample product.", "The scope is ready."],
   );
   assert.equal(harness.chatStates.get(created.workspaceId)?.draft, "Add a second surface later.");
+  const updatedChat = await harness.service.savePackChatDraft(
+    harness.window,
+    makeBinding(retried),
+    "A new draft after migration is saved.",
+  );
+  assert.equal(updatedChat.draft, "A new draft after migration is saved.");
   harness.destroy();
 });
 
@@ -598,8 +681,37 @@ test("Pack Chat dispatches the reviewed message and stores a separate response h
       dispatches.push({ prompt, modelId, signal });
       return { message: "Use a compact header.", changeSet: null };
     });
+  const selectedReceipt = makeReceipt("evidence-selected", "Approved product copy.");
+  const unselectedReceipt = makeReceipt("evidence-unselected", "Do not send this evidence.");
+  for (const receipt of [selectedReceipt, unselectedReceipt]) {
+    harness.evidenceStore.register(receipt, {
+      bytes: evidenceBytes(receipt.evidenceId === selectedReceipt.evidenceId
+        ? "Approved product copy."
+        : "Do not send this evidence."),
+      mimeType: "text/plain",
+      licenseBytes: new TextEncoder().encode("Fixture license text."),
+    });
+  }
   const workspace = harness.service.create(harness.window, makeBrief());
-  const binding = makeBinding(workspace);
+  const selectedWorkspace = harness.service.selectEvidence(
+    harness.window,
+    makeBinding(workspace),
+    [selectedReceipt.evidenceId],
+  );
+  const binding = makeBinding(selectedWorkspace);
+  const referenceUrl = "https://example.test/product/";
+  await harness.store.saveReference(workspace.workspaceId, "source-main", referenceUrl);
+  await harness.service.updatePackChatFromCanvas(harness.window, {
+    binding,
+    summary: "Capture the selected page.",
+    change: {
+      kind: "capture-setup",
+      referenceId: "source-main",
+      surfaceId: "overview",
+      profileId: "desktop-light",
+      stateDescription: "After sign in.",
+    },
+  });
   const review = await harness.service.preparePackChat(harness.window, {
     binding,
     message: "Suggest a header layout.",
@@ -608,6 +720,24 @@ test("Pack Chat dispatches the reviewed message and stores a separate response h
 
   assert.equal(review.message, "Suggest a header layout.");
   assert.equal(harness.chatStates.get(workspace.workspaceId)?.draft, review.message);
+  const reviewedPrompt = JSON.parse(review.prompt) as Record<string, unknown>;
+  assert.deepEqual(reviewedPrompt.references, [{ referenceId: "source-main", url: referenceUrl }]);
+  assert.deepEqual(reviewedPrompt.canvasChanges, [{
+    summary: "Capture the selected page.",
+    change: {
+      kind: "capture-setup",
+      referenceId: "source-main",
+      surfaceId: "overview",
+      profileId: "desktop-light",
+      stateDescription: "After sign in.",
+    },
+  }]);
+  assert.deepEqual(reviewedPrompt.selectedEvidence, [{
+    evidenceId: selectedReceipt.evidenceId,
+    representation: "document",
+    content: "Approved product copy.",
+  }]);
+  assert.doesNotMatch(review.prompt, /evidence-unselected|Do not send this evidence/u);
   const state = await harness.service.sendPackChat(harness.window, {
     binding,
     reviewId: review.reviewId,
@@ -615,12 +745,24 @@ test("Pack Chat dispatches the reviewed message and stores a separate response h
 
   assert.equal(dispatches.length, 1);
   const dispatch = dispatches[0]!;
+  assert.equal(dispatch.prompt, review.prompt);
   const prompt = JSON.parse(dispatch.prompt) as Record<string, unknown>;
   assert.equal(dispatch.modelId, "model-live");
   assert.equal(prompt.message, "Suggest a header layout.");
   assert.deepEqual(Object.keys(prompt).sort(), [
-    "brief", "candidate", "history", "imageEvidenceIds", "message", "selectedEvidence",
+    "brief", "candidate", "canvasChanges", "history", "imageEvidenceIds", "message", "references", "selectedEvidence",
   ]);
+  assert.deepEqual(prompt.canvasChanges, [{
+    summary: "Capture the selected page.",
+    change: {
+      kind: "capture-setup",
+      referenceId: "source-main",
+      surfaceId: "overview",
+      profileId: "desktop-light",
+      stateDescription: "After sign in.",
+    },
+  }]);
+  assert.deepEqual(prompt.references, [{ referenceId: "source-main", url: referenceUrl }]);
   assert.deepEqual(prompt.history, []);
   assert.equal(dispatch.signal.aborted, false);
   assert.equal(state.draft, "");
@@ -633,20 +775,48 @@ test("Pack Chat dispatches the reviewed message and stores a separate response h
 
 test("icon Pack Chat uses its typed IPC flow and accepts only reviewed selection changes", async () => {
   let iconSnapshot = makeIconChatSnapshot();
+  const referenceId = "reference-icon-chat";
+  const referenceUrl = "https://example.test/icons/";
+  iconSnapshot = {
+    ...iconSnapshot,
+    brief: { ...iconSnapshot.brief, sourceIds: [...iconSnapshot.brief.sourceIds, referenceId] },
+    sources: [...iconSnapshot.sources, {
+      sourceId: referenceId,
+      name: "Public icon library",
+      locator: { kind: "public-url", value: referenceUrl },
+    }],
+    references: [...iconSnapshot.references, { referenceId, url: referenceUrl }],
+  };
   let iconService: PackIconCollectionWorkspaceService | null = null;
   const dispatches: Array<{ prompt: string; modelId: string; signal: AbortSignal }> = [];
   const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined, undefined,
     async (prompt, modelId, signal) => {
       dispatches.push({ prompt, modelId, signal });
-      return dispatches.length === 1
-        ? {
+      if (dispatches.length === 1) {
+        return {
           message: "I propose selecting the search icon.",
           changeSet: {
             summary: "Select the search icon.",
             change: { kind: "select-icons", assetIds: ["asset-icon-chat-two"] },
           },
-        }
-        : { message: "The icon collection is ready for its next step.", changeSet: null };
+        };
+      }
+      if (dispatches.length === 2) {
+        return {
+          message: "I propose recording the source rights.",
+          changeSet: {
+            summary: "Record the search icon rights.",
+            change: {
+              kind: "review-rights",
+              assetId: "asset-icon-chat-two",
+              licenseText: "Public icon library license.",
+              restrictions: ["Do not remove attribution."],
+              attribution: "Public icon library.",
+            },
+          },
+        };
+      }
+      return { message: "The icon collection is ready for its next step.", changeSet: null };
     },
     () => iconService);
   iconService = {
@@ -708,7 +878,12 @@ test("icon Pack Chat uses its typed IPC flow and accepts only reviewed selection
     }) as { reviewId: string; prompt: string; contextSummary: string };
     const prompt = JSON.parse(review.prompt) as Record<string, unknown>;
     assert.match(review.contextSummary, /no original icon bytes/u);
-    assert.deepEqual(Object.keys(prompt).sort(), ["brief", "candidate", "history", "message", "selectedIcons"]);
+    assert.deepEqual(Object.keys(prompt).sort(), [
+      "brief", "candidate", "canvasChanges", "history", "message", "references", "selectedIcons", "sources",
+    ]);
+    assert.deepEqual(prompt.canvasChanges, []);
+    assert.deepEqual(prompt.sources, iconSnapshot.sources);
+    assert.deepEqual(prompt.references, [{ referenceId, url: referenceUrl }]);
     assert.deepEqual(prompt.selectedIcons, [{
       assetId: "asset-icon-chat-one",
       name: "navigation",
@@ -736,14 +911,49 @@ test("icon Pack Chat uses its typed IPC flow and accepts only reviewed selection
     ]);
 
     const nextBinding = { ...binding, expectedWorkspaceRevision: iconSnapshot.revision };
-    const noChangeReview = await invoke(packCreatorIpcChannels.chatPrepare, {
+    const rightsReview = await invoke(packCreatorIpcChannels.chatPrepare, {
       binding: nextBinding,
-      message: "Explain the next step.",
+      message: "Record the search icon rights.",
       modelId: "model-live",
-    }) as { reviewId: string };
+    }) as { reviewId: string; prompt: string };
+    const updatedPrompt = JSON.parse(rightsReview.prompt) as Record<string, unknown>;
+    assert.deepEqual(updatedPrompt.selectedIcons, [{
+      assetId: "asset-icon-chat-two",
+      name: "search",
+      mime: "image/svg+xml",
+      safety: "passing",
+    }]);
+    const proposedRights = await invoke(packCreatorIpcChannels.chatSend, {
+      binding: nextBinding,
+      reviewId: rightsReview.reviewId,
+    }) as { changeSets: Array<{ changeSetId: string; status: string }> };
+    const proposedRightsChange = proposedRights.changeSets.at(-1)!;
+    assert.equal(proposedRightsChange.status, "proposed");
+    const acceptedRights = await invoke(packCreatorIpcChannels.chatAcceptChangeSet, {
+      binding: nextBinding,
+      changeSetId: proposedRightsChange.changeSetId,
+    }) as { changeSets: Array<{ status: string }> };
+    assert.equal(acceptedRights.changeSets.at(-1)?.status, "accepted");
+
+    const currentReview = await invoke(packCreatorIpcChannels.chatPrepare, {
+      binding: nextBinding,
+      message: "What are the current rights?",
+      modelId: "model-live",
+    }) as { reviewId: string; prompt: string };
+    const currentPrompt = JSON.parse(currentReview.prompt) as Record<string, unknown>;
+    assert.deepEqual(currentPrompt.canvasChanges, [{
+      summary: "Record the search icon rights.",
+      change: {
+        kind: "review-rights",
+        assetId: "asset-icon-chat-two",
+        licenseText: "Public icon library license.",
+        restrictions: ["Do not remove attribution."],
+        attribution: "Public icon library.",
+      },
+    }]);
     const finished = await invoke(packCreatorIpcChannels.chatSend, {
       binding: nextBinding,
-      reviewId: noChangeReview.reviewId,
+      reviewId: currentReview.reviewId,
     }) as { draft: string; changeSets: Array<{ status: string }> };
     assert.equal(finished.draft, "");
     assert.deepEqual(iconSnapshot.assets.map((asset) => [asset.name, asset.selected]), [
@@ -1042,8 +1252,10 @@ test("stopping Pack Chat aborts the request and preserves its draft", async () =
 test("Pack Chat rejects a response after its Pack workspace binding changes", async () => {
   const response = deferred<unknown>();
   const modelStarted = deferred<void>();
+  const requestSignals: AbortSignal[] = [];
   const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
-    async () => {
+    async (_prompt, _modelId, _attachments, signal) => {
+      requestSignals.push(signal);
       modelStarted.resolve();
       return response.promise;
     });
@@ -1065,6 +1277,7 @@ test("Pack Chat rejects a response after its Pack workspace binding changes", as
     binding,
     brief: { ...workspace.brief, request: "Keep the original Pack request." },
   });
+  assert.equal(requestSignals[0]?.aborted, true);
   response.resolve({ message: "Late response.", changeSet: null });
   const state = await sending;
 
@@ -1072,8 +1285,67 @@ test("Pack Chat rejects a response after its Pack workspace binding changes", as
   assert.equal(harness.service.currentSnapshot(harness.window)?.candidate, null);
   assert.equal(state.draft, "Update the layout.");
   assert.equal(state.changeSets.length, 0);
-  assert.equal(state.messages.at(-1)?.status, "failed");
-  assert.match(state.messages.at(-1)?.text ?? "", /stale/i);
+  assert.equal(state.messages.at(-1)?.status, "stopped");
+  assert.match(state.messages.at(-1)?.text ?? "", /stopped/i);
+});
+
+test("Canvas edits stop an active icon Pack Chat request and keep its draft", async () => {
+  const response = deferred<unknown>();
+  const modelStarted = deferred<void>();
+  const requestSignals: AbortSignal[] = [];
+  let currentSnapshot = makeIconChatSnapshot();
+  let iconService: PackIconCollectionWorkspaceService | null = null;
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined, undefined,
+    async (_prompt, _modelId, signal) => {
+      requestSignals.push(signal);
+      modelStarted.resolve();
+      return response.promise;
+    },
+    () => iconService);
+  iconService = {
+    currentSnapshot: (window: ReferenceBrowserWindow) =>
+      window === harness.window ? currentSnapshot : null,
+  } as unknown as PackIconCollectionWorkspaceService;
+  const binding = {
+    workspaceId: currentSnapshot.workspaceId,
+    expectedWorkspaceRevision: currentSnapshot.revision,
+    requestId: null,
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  };
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Keep this icon draft after a Canvas edit.",
+    modelId: "model-live",
+  });
+  const sending = harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  await modelStarted.promise;
+  const editing = harness.service.updatePackChatFromCanvas(harness.window, {
+    binding,
+    summary: "Set the icon source label.",
+    change: { kind: "set-source-label", sourceLabel: "First-party icons" },
+  });
+  assert.equal(requestSignals[0]?.aborted, true);
+  response.resolve({ message: "Late response.", changeSet: null });
+  const edited = await editing;
+  await sending;
+
+  const state = await harness.service.loadPackChat(harness.window, binding);
+  assert.equal(state.draft, "Keep this icon draft after a Canvas edit.");
+  assert.equal(state.changeSets.at(-1)?.status, "accepted");
+  const lastChange = edited.changeSets.at(-1);
+  assert.ok(lastChange && "change" in lastChange);
+  assert.deepEqual(lastChange.change, {
+    kind: "set-source-label",
+    sourceLabel: "First-party icons",
+  });
+  assert.equal(state.messages.at(-1)?.status, "stopped");
+  harness.destroy();
 });
 
 test("Pack Chat change sets require explicit acceptance and update only the bound Pack candidate", async () => {
@@ -1117,6 +1389,259 @@ test("Pack Chat change sets require explicit acceptance and update only the boun
 
   assert.equal(accepted.changeSets[0]?.status, "accepted");
   assert.equal(harness.service.currentSnapshot(harness.window)?.candidate?.output.identity.name, "Sample Pack");
+});
+
+test("Pack Chat proposes brief edits and reflects accepted scope in the workspace", async () => {
+  const initialBrief = makeBrief();
+  const proposedBrief = {
+    ...initialBrief,
+    product: { ...initialBrief.product, name: "Updated Sample Product" },
+    request: "Keep the navigation clear and compact.",
+    surfaces: [
+      ...initialBrief.surfaces,
+      { surfaceId: "surface-settings", description: "Settings page" },
+    ],
+  };
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async () => ({
+      message: "I propose the updated product and surface brief.",
+      changeSet: {
+        summary: "Rename the product and add a settings surface.",
+        brief: proposedBrief,
+      },
+    }));
+  const workspace = harness.service.create(harness.window, initialBrief);
+  const binding = makeBinding(workspace);
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Rename the product and add a settings surface.",
+    modelId: "model-live",
+  });
+  const proposed = await harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  const proposal = proposed.changeSets[0];
+  assert.ok(proposal && "brief" in proposal);
+  assert.equal(harness.service.currentSnapshot(harness.window)?.brief.product.name, initialBrief.product.name);
+
+  const accepted = await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding,
+    changeSetId: proposal.changeSetId,
+  });
+
+  assert.equal(accepted.changeSets[0]?.status, "accepted");
+  assert.equal(harness.service.currentSnapshot(harness.window)?.brief.product.name, "Updated Sample Product");
+  assert.equal(harness.service.currentSnapshot(harness.window)?.brief.surfaces.at(-1)?.description, "Settings page");
+  harness.destroy();
+});
+
+test("Pack Chat rejects capture setup IDs outside the current brief", async () => {
+  for (const [field, error] of [
+    ["referenceId", /capture setup reference is outside/u],
+    ["surfaceId", /capture setup surface is outside/u],
+    ["profileId", /capture setup profile is outside/u],
+  ] as const) {
+    const change = {
+      kind: "capture-setup" as const,
+      referenceId: "source-main",
+      surfaceId: "overview",
+      profileId: "desktop-light",
+      stateDescription: "Overview after navigation.",
+      [field]: "outside-current-scope",
+    };
+    const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+      async () => ({
+        message: "I propose a capture setup.",
+        changeSet: { summary: "Capture the overview.", change },
+      }));
+    try {
+      const workspace = harness.service.create(harness.window, makeBrief());
+      await harness.store.saveReference(workspace.workspaceId, "source-main", "https://example.test/");
+      const binding = makeBinding(workspace);
+      const review = await harness.service.preparePackChat(harness.window, {
+        binding,
+        message: "Capture the overview.",
+        modelId: "model-live",
+      });
+      const proposed = await harness.service.sendPackChat(harness.window, {
+        binding,
+        reviewId: review.reviewId,
+      });
+
+      await assert.rejects(harness.service.acceptPackChatChangeSet(harness.window, {
+        binding,
+        changeSetId: proposed.changeSets[0]!.changeSetId,
+      }), error);
+      assert.equal(proposed.changeSets[0]?.status, "proposed");
+    } finally {
+      harness.destroy();
+    }
+  }
+});
+
+test("Pack Chat sends accepted capture setup from the current Canvas state", async () => {
+  let response: PackChatResponseV1 = {
+    message: "I propose the current overview capture.",
+    changeSet: {
+      summary: "Capture the overview.",
+      change: {
+        kind: "capture-setup" as const,
+        referenceId: "source-main",
+        surfaceId: "overview",
+        profileId: "desktop-light",
+        stateDescription: "Overview after navigation.",
+      },
+    },
+  };
+  const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+    async () => response);
+  const workspace = harness.service.create(harness.window, makeBrief());
+  await harness.store.saveReference(workspace.workspaceId, "source-main", "https://example.test/");
+  const binding = makeBinding(workspace);
+  const firstReview = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Set up an overview capture.",
+    modelId: "model-live",
+  });
+  const proposed = await harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: firstReview.reviewId,
+  });
+  await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding,
+    changeSetId: proposed.changeSets[0]!.changeSetId,
+  });
+
+  response = { message: "The capture setup is ready.", changeSet: null };
+  const nextReview = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "What is the current capture setup?",
+    modelId: "model-live",
+  });
+  assert.deepEqual(JSON.parse(nextReview.prompt).canvasChanges, [{
+    summary: "Capture the overview.",
+    change: {
+      kind: "capture-setup",
+      referenceId: "source-main",
+      surfaceId: "overview",
+      profileId: "desktop-light",
+      stateDescription: "Overview after navigation.",
+    },
+  }]);
+  harness.destroy();
+});
+
+test("accepted capture Canvas edits invalidate prepared Pack Chat reviews", async () => {
+  const edits: Array<{
+    label: string;
+    first: NonNullable<PackChatResponseV1["changeSet"]> extends infer ChangeSet
+      ? ChangeSet extends { change: infer Change } ? Change : never
+      : never;
+    second: NonNullable<PackChatResponseV1["changeSet"]> extends infer ChangeSet
+      ? ChangeSet extends { change: infer Change } ? Change : never
+      : never;
+  }> = [
+    {
+      label: "setup",
+      first: {
+        kind: "capture-setup",
+        referenceId: "source-main",
+        surfaceId: "overview",
+        profileId: "desktop-light",
+        stateDescription: "Overview before navigation.",
+      },
+      second: {
+        kind: "capture-setup",
+        referenceId: "source-main",
+        surfaceId: "overview",
+        profileId: "desktop-light",
+        stateDescription: "Overview after navigation.",
+      },
+    },
+    {
+      label: "rights",
+      first: {
+        kind: "capture-rights",
+        licenseText: "First license.",
+        restrictions: ["First restriction."],
+        attribution: "First attribution.",
+      },
+      second: {
+        kind: "capture-rights",
+        licenseText: "Updated license.",
+        restrictions: ["Updated restriction."],
+        attribution: "Updated attribution.",
+      },
+    },
+  ];
+
+  for (const edit of edits) {
+    let response: PackChatResponseV1 = {
+      message: `Propose the first capture ${edit.label}.`,
+      changeSet: { summary: "First accepted capture value.", change: edit.first as never },
+    };
+    const dispatches: string[] = [];
+    const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
+      async (prompt) => {
+        dispatches.push(prompt);
+        return response;
+      });
+    try {
+      const workspace = harness.service.create(harness.window, makeBrief());
+      await harness.store.saveReference(workspace.workspaceId, "source-main", "https://example.test/");
+      const binding = makeBinding(workspace);
+      const firstReview = await harness.service.preparePackChat(harness.window, {
+        binding,
+        message: "Set the first capture value.",
+        modelId: "model-live",
+      });
+      const firstResponse = await harness.service.sendPackChat(harness.window, {
+        binding,
+        reviewId: firstReview.reviewId,
+      });
+      await harness.service.acceptPackChatChangeSet(harness.window, {
+        binding,
+        changeSetId: firstResponse.changeSets[0]!.changeSetId,
+      });
+
+      const oldValueReview = await harness.service.preparePackChat(harness.window, {
+        binding,
+        message: "Use the accepted capture value.",
+        modelId: "model-live",
+      });
+      response = { message: "The updated capture value is ready.", changeSet: null };
+      await harness.service.updatePackChatFromCanvas(harness.window, {
+        binding,
+        summary: "Update the capture value.",
+        change: edit.second as never,
+      });
+
+      const dispatchCountBeforeOldSend = dispatches.length;
+      await assert.rejects(harness.service.sendPackChat(harness.window, {
+        binding,
+        reviewId: oldValueReview.reviewId,
+      }), /Review the current Pack Chat message/u);
+      assert.equal(dispatches.length, dispatchCountBeforeOldSend);
+      assert.equal(harness.chatStates.get(workspace.workspaceId)?.draft, oldValueReview.message);
+
+      const freshReview = await harness.service.preparePackChat(harness.window, {
+        binding,
+        message: "Use the latest accepted capture value.",
+        modelId: "model-live",
+      });
+      assert.deepEqual(JSON.parse(freshReview.prompt).canvasChanges[0].change, edit.second);
+      await harness.service.sendPackChat(harness.window, {
+        binding,
+        reviewId: freshReview.reviewId,
+      });
+      assert.deepEqual(JSON.parse(dispatches.at(-1)!).canvasChanges[0].change, edit.second);
+      assert.equal(dispatches.length, dispatchCountBeforeOldSend + 1);
+      assert.deepEqual(JSON.parse(dispatches.at(-1)!).canvasChanges[0].change, edit.second);
+    } finally {
+      harness.destroy();
+    }
+  }
 });
 
 test("workspace revisions invalidate the previous owner and exclude another window", async () => {

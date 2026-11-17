@@ -7,6 +7,7 @@ import { PackBuildService } from "../src/main/pack-build-service.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { PackStore, type PackStoreFileSystem } from "../src/main/pack-store.js";
 import { stringifyPackManifestYaml } from "../src/shared/pack-validation.js";
+import { createPackIntakeState } from "../src/shared/pack-intake.js";
 import {
   makeBinding,
   makeCandidate,
@@ -132,6 +133,29 @@ test("saves and lists a brief-only workspace without creating a candidate packag
   const loaded = await store.loadWorkspace(workspace.workspaceId);
   assert.equal(loaded?.snapshot.brief.request, workspace.brief.request);
   assert.equal(loaded?.draftPackage, null);
+});
+
+test("saves, lists, and reopens an incomplete Pack intake with its unsent draft", async () => {
+  const fileSystem = new MemoryFileSystem();
+  const store = new PackStore("C:\\pack-intake-test-root", fileSystem);
+  const initial = createPackIntakeState("intake-store-test");
+  const state = {
+    ...initial,
+    revision: 1,
+    draft: "I will confirm the product and surfaces later.",
+  };
+  await store.savePackIntake(state, null);
+
+  const listed = await store.listPackIntakes();
+  assert.equal(listed.length, 1);
+  assert.deepEqual(listed[0], state);
+  assert.deepEqual(await store.loadPackIntake(state.intakeId), state);
+  await assert.rejects(store.savePackIntake({
+    ...state,
+    revision: 2,
+    draft: "Stale edit.",
+  }, 0), /changed/i);
+  assert.equal((await store.loadPackIntake(state.intakeId))?.draft, state.draft);
 });
 
 test("stores Pack Chat history separately for each saved workspace", async () => {
