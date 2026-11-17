@@ -16,6 +16,7 @@ import {
   validatePackManifestV2IconCollection,
   validatePackPackageBytes,
   validatePackVersionChange,
+  validatePaths,
   type PackSha256V1,
 } from "../shared/pack-validation.js";
 import {
@@ -559,6 +560,7 @@ export class PackLibraryStore {
     if (manifest.identity.packId !== record.packId || manifest.identity.version !== record.version) {
       throw new Error("The accepted Pack manifest identity changed.");
     }
+    await this.validatePackageInventory(directory, manifest);
     const files: PackDraftPackageV1["files"] = [];
     for (const entry of manifest.files) {
       const bytes = await this.readRegularFile(path.join(directory, ...entry.path.split("/")));
@@ -566,6 +568,64 @@ export class PackLibraryStore {
       files.push({ path: entry.path, bytes });
     }
     return { manifest, manifestYaml, files };
+  }
+
+  private async validatePackageInventory(
+    directory: string,
+    manifest: PackManifestV1,
+  ): Promise<void> {
+    const expectedFiles = new Set(manifest.files.map((file) => packPathSchema.parse(file.path)));
+    const expectedDirectories = new Set<string>();
+    for (const filePath of expectedFiles) {
+      const segments = filePath.split("/");
+      for (let count = 1; count < segments.length; count++) {
+        expectedDirectories.add(segments.slice(0, count).join("/"));
+      }
+    }
+
+    const actualFiles: string[] = [];
+    let manifestFound = false;
+    let fileCount = 0;
+    const pending = [{ directory, relativePath: "" }];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      for (const entry of await this.fileSystem.readdir(current.directory)) {
+        const relativePath = current.relativePath
+          ? `${current.relativePath}/${entry.name}`
+          : entry.name;
+        if (relativePath !== "manifest.yaml") packPathSchema.parse(relativePath);
+        const entryPath = path.join(current.directory, entry.name);
+        const info = await this.fileSystem.lstat(entryPath);
+        if (entry.isSymbolicLink() || info.isSymbolicLink()) {
+          throw new Error("The accepted Pack package contains a link or reparse entry.");
+        }
+        if (entry.isDirectory()) {
+          if (!info.isDirectory() || !expectedDirectories.has(relativePath)) {
+            throw new Error("The accepted Pack package contains an undeclared directory.");
+          }
+          pending.push({ directory: entryPath, relativePath });
+          continue;
+        }
+        if (!entry.isFile() || !info.isFile()) {
+          throw new Error("The accepted Pack package contains an unsupported filesystem entry.");
+        }
+        fileCount++;
+        if (fileCount > packLimitsV1.files + 1) {
+          throw new Error("The accepted Pack package exceeds its file limit.");
+        }
+        if (relativePath === "manifest.yaml") {
+          manifestFound = true;
+        } else {
+          actualFiles.push(relativePath);
+        }
+      }
+    }
+
+    validatePaths(actualFiles.map((filePath) => ({ path: filePath })));
+    if (!manifestFound || actualFiles.length !== expectedFiles.size ||
+        actualFiles.some((filePath) => !expectedFiles.has(filePath))) {
+      throw new Error("The accepted Pack package inventory does not match its manifest.");
+    }
   }
 
   private async readPackageIfPresent(directory: string): Promise<PackLibraryPackageContents | null> {

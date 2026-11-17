@@ -30,11 +30,17 @@ import {
 class MemoryFileSystem implements PackLibraryFileSystem {
   private readonly directories = new Set<string>();
   private readonly files = new Map<string, Buffer>();
-  private readonly symlinks = new Set<string>();
+  private readonly symlinks = new Map<string, string | null>();
+  readonly readPaths = new Set<string>();
   failNextRecordRename = false;
+  private extraOnNextManifestWrite: string | null = null;
 
-  addSymlink(target: string): void {
-    this.symlinks.add(path.resolve(target));
+  addSymlink(link: string, target?: string): void {
+    this.symlinks.set(path.resolve(link), target ? path.resolve(target) : null);
+  }
+
+  addExtraOnNextManifestWrite(relativePath: string): void {
+    this.extraOnNextManifestWrite = relativePath;
   }
 
   seedFile(file: string, data: Uint8Array): void {
@@ -70,14 +76,19 @@ class MemoryFileSystem implements PackLibraryFileSystem {
     for (const candidate of this.files.keys()) {
       if (path.dirname(candidate) === root) names.add(path.basename(candidate));
     }
+    for (const candidate of this.symlinks.keys()) {
+      if (path.dirname(candidate) === root) names.add(path.basename(candidate));
+    }
     return [...names].map((name) => {
-      const directoryEntry = this.directories.has(path.join(root, name));
-      const fileEntry = this.files.has(path.join(root, name));
+      const entryPath = path.join(root, name);
+      const symlinkEntry = this.symlinks.has(entryPath);
+      const directoryEntry = !symlinkEntry && this.directories.has(entryPath);
+      const fileEntry = !symlinkEntry && this.files.has(entryPath);
       return {
         name,
         isFile: () => fileEntry,
         isDirectory: () => directoryEntry,
-        isSymbolicLink: () => false,
+        isSymbolicLink: () => symlinkEntry,
       };
     });
   }
@@ -98,7 +109,16 @@ class MemoryFileSystem implements PackLibraryFileSystem {
   }
 
   async readFile(file: string): Promise<Buffer> {
-    const contents = this.files.get(path.resolve(file));
+    const key = path.resolve(file);
+    this.readPaths.add(key);
+    const linkTarget = this.symlinks.get(key);
+    if (linkTarget) {
+      this.readPaths.add(linkTarget);
+      const targetContents = this.files.get(linkTarget);
+      if (!targetContents) throw Object.assign(new Error("Missing file."), { code: "ENOENT" });
+      return Buffer.from(targetContents);
+    }
+    const contents = this.files.get(key);
     if (!contents) throw Object.assign(new Error("Missing file."), { code: "ENOENT" });
     return Buffer.from(contents);
   }
@@ -108,6 +128,11 @@ class MemoryFileSystem implements PackLibraryFileSystem {
     if (this.files.has(key)) throw Object.assign(new Error("File exists."), { code: "EEXIST" });
     if (!this.directories.has(path.dirname(key))) throw new Error("Parent directory is missing.");
     this.files.set(key, Buffer.from(data));
+    if (path.basename(key) === "manifest.yaml" && this.extraOnNextManifestWrite) {
+      const extraPath = path.join(path.dirname(key), ...this.extraOnNextManifestWrite.split("/"));
+      this.extraOnNextManifestWrite = null;
+      this.seedFile(extraPath, Buffer.from("unexpected staging file"));
+    }
   }
 
   async rename(oldPath: string, newPath: string): Promise<void> {
@@ -406,6 +431,142 @@ test("publishes the accepted record last and recovers a verified package after r
   });
 });
 
+test("accepted packages reject root, nested, and case-colliding extra files", async () => {
+  const { executableDraft } = await makeExecutableFixture();
+  const contentHash = computePackContentHash(
+    new TextEncoder().encode(executableDraft.manifestYaml),
+    executableDraft.manifest.files,
+    sha256,
+  );
+  const cases = ["unlisted.txt", "build/unlisted.js", "build/OVERVIEW.js"];
+  for (const [index, extraPath] of cases.entries()) {
+    const root = `C:\\pack-library-inventory-test-${index}`;
+    const fileSystem = new MemoryFileSystem();
+    const library = new PackLibraryStore(root, fileSystem);
+    const record = await library.accept(executableDraft, contentHash, "local-author", "2026-01-01T00:00:00.000Z");
+    const key = sha256(new TextEncoder().encode(JSON.stringify([
+      executableDraft.manifest.identity.packId,
+      executableDraft.manifest.identity.version,
+    ])));
+    const packageDirectory = path.join(root, "pack-library", "packages", key);
+    fileSystem.seedFile(
+      path.join(packageDirectory, ...extraPath.split("/")),
+      new TextEncoder().encode("unlisted package file"),
+    );
+    fileSystem.readPaths.clear();
+
+    await assert.rejects(
+      library.load(record.packId, record.version),
+      /inventory|collision|undeclared/i,
+    );
+    for (const file of executableDraft.files) {
+      assert.equal(
+        fileSystem.readPaths.has(path.join(packageDirectory, ...file.path.split("/"))),
+        false,
+        `Payload "${file.path}" was read before inventory rejection.`,
+      );
+    }
+
+    fileSystem.readPaths.clear();
+    await assert.rejects(
+      library.accept(executableDraft, contentHash, "local-author", "2026-01-02T00:00:00.000Z"),
+      /inventory|collision|undeclared/i,
+    );
+    assert.deepEqual(await library.listRecords(), [record]);
+    assert.deepEqual(
+      await fileSystem.readFile(path.join(packageDirectory, ...executableDraft.files[0]!.path.split("/"))),
+      Buffer.from(executableDraft.files[0]!.bytes),
+    );
+  }
+});
+
+test("interrupted packages with extra files do not publish an acceptance record", async () => {
+  const { executableDraft } = await makeExecutableFixture();
+  const root = "C:\\pack-library-interrupted-inventory-test";
+  const fileSystem = new MemoryFileSystem();
+  const library = new PackLibraryStore(root, fileSystem);
+  const contentHash = computePackContentHash(
+    new TextEncoder().encode(executableDraft.manifestYaml),
+    executableDraft.manifest.files,
+    sha256,
+  );
+  fileSystem.failNextRecordRename = true;
+  await assert.rejects(
+    library.accept(executableDraft, contentHash, "local-author", "2026-01-01T00:00:00.000Z"),
+    /synthetic record replacement failure/i,
+  );
+
+  const key = sha256(new TextEncoder().encode(JSON.stringify([
+    executableDraft.manifest.identity.packId,
+    executableDraft.manifest.identity.version,
+  ])));
+  const packageDirectory = path.join(root, "pack-library", "packages", key);
+  fileSystem.seedFile(
+    path.join(packageDirectory, "build", "recovery-extra.js"),
+    new TextEncoder().encode("unlisted recovery file"),
+  );
+  await assert.rejects(
+    library.accept(executableDraft, contentHash, "local-author", "2026-01-02T00:00:00.000Z"),
+    /inventory|collision|undeclared/i,
+  );
+  assert.deepEqual(await library.listRecords(), []);
+  assert.equal(await library.load(
+    executableDraft.manifest.identity.packId,
+    executableDraft.manifest.identity.version,
+  ), null);
+});
+
+test("contaminated staging is removed before an acceptance record is published", async () => {
+  const { executableDraft } = await makeExecutableFixture();
+  const root = "C:\\pack-library-staging-inventory-test";
+  const fileSystem = new MemoryFileSystem();
+  const library = new PackLibraryStore(root, fileSystem);
+  const contentHash = computePackContentHash(
+    new TextEncoder().encode(executableDraft.manifestYaml),
+    executableDraft.manifest.files,
+    sha256,
+  );
+  fileSystem.addExtraOnNextManifestWrite("staging-extra.js");
+
+  await assert.rejects(
+    library.accept(executableDraft, contentHash, "local-author", "2026-01-01T00:00:00.000Z"),
+    /inventory|collision|undeclared/i,
+  );
+  assert.deepEqual(await library.listRecords(), []);
+  assert.equal(await library.load(
+    executableDraft.manifest.identity.packId,
+    executableDraft.manifest.identity.version,
+  ), null);
+  assert.deepEqual(
+    await fileSystem.readdir(path.join(root, "pack-library", "staging")),
+    [],
+  );
+});
+
+test("undeclared symbolic links are rejected before their targets are read", async () => {
+  const { executableDraft } = await makeExecutableFixture();
+  const root = "C:\\pack-library-link-inventory-test";
+  const fileSystem = new MemoryFileSystem();
+  const library = new PackLibraryStore(root, fileSystem);
+  const contentHash = computePackContentHash(
+    new TextEncoder().encode(executableDraft.manifestYaml),
+    executableDraft.manifest.files,
+    sha256,
+  );
+  const record = await library.accept(executableDraft, contentHash, "local-author", "2026-01-01T00:00:00.000Z");
+  const key = sha256(new TextEncoder().encode(JSON.stringify([record.packId, record.version])));
+  const packageDirectory = path.join(root, "pack-library", "packages", key);
+  const linkPath = path.join(packageDirectory, "build", "outside.js");
+  const targetPath = "C:\\outside-pack-inventory-test\\target.js";
+  fileSystem.seedFile(targetPath, new TextEncoder().encode("outside package data"));
+  fileSystem.addSymlink(linkPath, targetPath);
+  fileSystem.readPaths.clear();
+
+  await assert.rejects(library.load(record.packId, record.version), /link or reparse/i);
+  assert.equal(fileSystem.readPaths.has(linkPath), false);
+  assert.equal(fileSystem.readPaths.has(targetPath), false);
+});
+
 test("keeps accepted Pack bytes immutable and checks version order", async () => {
   const { executableDraft } = await makeExecutableFixture();
   const library = new PackLibraryStore("C:\\pack-library-version-test-root", new MemoryFileSystem());
@@ -417,12 +578,20 @@ test("keeps accepted Pack bytes immutable and checks version order", async () =>
   const firstHash = packageHash(executableDraft);
   const first = await library.accept(executableDraft, firstHash, "local-author", "2026-01-01T00:00:00.000Z");
   assert.equal(first.version, "0.1.0");
+  assert.equal(first.contentHash, firstHash);
+  assert.equal(first.acceptance.contentHash, firstHash);
 
   const changedAtSameVersion = withPackVersion(executableDraft, "0.1.0");
   changedAtSameVersion.manifest.identity.name = "Changed under the accepted version";
   changedAtSameVersion.manifestYaml = stringifyPackManifestYaml(changedAtSameVersion.manifest, sha256);
+  const changedHash = packageHash(changedAtSameVersion);
+  assert.notEqual(changedHash, firstHash);
   await assert.rejects(
-    library.accept(changedAtSameVersion, packageHash(changedAtSameVersion), "local-author", "2026-01-02T00:00:00.000Z"),
+    library.accept(changedAtSameVersion, firstHash, "local-author", "2026-01-02T00:00:00.000Z"),
+    /Pack changed before library acceptance/i,
+  );
+  await assert.rejects(
+    library.accept(changedAtSameVersion, changedHash, "local-author", "2026-01-02T00:00:00.000Z"),
     /different Pack version is already accepted/i,
   );
   assert.equal((await library.load("sample-pack", "0.1.0"))?.record.contentHash, firstHash);
@@ -434,8 +603,19 @@ test("keeps accepted Pack bytes immutable and checks version order", async () =>
   );
 
   const patchVersion = withPackVersion(executableDraft, "0.1.1");
-  const patch = await library.accept(patchVersion, packageHash(patchVersion), "local-author", "2026-01-04T00:00:00.000Z");
+  const patchHash = packageHash(patchVersion);
+  assert.notEqual(patchHash, firstHash);
+  await assert.rejects(
+    library.accept(patchVersion, firstHash, "local-author", "2026-01-04T00:00:00.000Z"),
+    /Pack changed before library acceptance/i,
+  );
+  const patch = await library.accept(patchVersion, patchHash, "local-author", "2026-01-04T00:00:00.000Z");
   assert.equal(patch.version, "0.1.1");
+  assert.equal(patch.contentHash, patchHash);
+  assert.equal(patch.acceptance.contentHash, patchHash);
+  const priorRecord = (await library.load("sample-pack", "0.1.0"))?.record;
+  assert.equal(priorRecord?.contentHash, firstHash);
+  assert.equal(priorRecord?.acceptance.contentHash, firstHash);
 
   const additiveVersion = withPackVersion(executableDraft, "0.1.2");
   additiveVersion.manifest.components[0]!.targets.push("additional-target");

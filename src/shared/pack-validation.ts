@@ -93,7 +93,7 @@ function links(values: readonly string[], known: ReadonlySet<string>, field: str
   unique(values, field);
   for (const value of values) requireThat(known.has(value), field, `Unknown link "${value}".`);
 }
-function validatePaths(files: readonly { path: string }[]): void {
+export function validatePaths(files: readonly { path: string }[]): void {
   unique(files.map((f) => f.path), "files.path");
   const names = new Map<string, string>();
   const fileNames = new Set(files.map((f) => f.path.toLowerCase()));
