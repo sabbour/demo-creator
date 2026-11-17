@@ -197,7 +197,7 @@ async function startElectronPackPreviewHelper(): Promise<void> {
   registerPackPreviewScheme(protocol);
   await app.whenReady();
   const appPath = app.getAppPath();
-  const distPath = join(appPath, "..");
+  const distPath = app.isPackaged ? join(`${appPath}.unpacked`, "dist") : join(appPath, "dist");
   const controller = new AbortController();
   const pipe = createStdioPipe();
   const run = runPackPreviewHelper(pipe, {
@@ -229,7 +229,8 @@ async function startElectronPackPreviewHelper(): Promise<void> {
       };
     },
   }, controller.signal);
-  void run.catch(() => {
+  void run.catch((error: unknown) => {
+    console.error("Pack preview helper failed:", error);
     controller.abort();
     app.quit();
   });
@@ -268,7 +269,10 @@ function createStdioPipe(): PackPreviewProcessPipeV1 {
 }
 
 if (process.versions.electron) {
-  void startElectronPackPreviewHelper();
+  void startElectronPackPreviewHelper().catch((error: unknown) => {
+    console.error("Pack preview helper startup failed:", error);
+    process.exitCode = 1;
+  });
 }
 
 function same(left: unknown, right: unknown): boolean {

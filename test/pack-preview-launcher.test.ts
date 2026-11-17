@@ -8,6 +8,7 @@ import {
   ElectronPackPreviewProcessLauncherV1,
   type PackPreviewElectronRuntimeV1,
 } from "../src/main/pack-preview-launcher.js";
+import { packPreviewHelperSwitchV1 } from "../src/main/pack-preview-dispatch.js";
 import type { PackPreviewBindingV1 } from "../src/shared/pack-runtime.js";
 
 const binding: PackPreviewBindingV1 = {
@@ -68,7 +69,7 @@ test("ordinary route starts the packaged Electron helper app with a minimal envi
   });
   assert.equal(lease.identity, "electron-helper:1280");
   assert.equal(lease.mode, "non-sandboxed");
-  assert.deepEqual(calls[0]?.args, [runtime.helperAppDirectory]);
+  assert.deepEqual(calls[0]?.args, [runtime.helperAppDirectory, packPreviewHelperSwitchV1]);
   assert.equal(calls[0]?.executable, runtime.executablePath);
   const environment = calls[0]?.options.env as Record<string, string>;
   assert.deepEqual(Object.keys(environment).sort(), [
@@ -127,6 +128,27 @@ test("the helper app entry is copied and unpacked for a separate Electron launch
   const build = await readFile(path.join(process.cwd(), "scripts", "build.mjs"), "utf8");
   assert.equal(helperPackage.main, "../main/pack-preview-helper.js");
   assert.ok(packageConfig.build.asarUnpack.includes("dist/pack-preview-helper-app/**/*"));
+  assert.ok(packageConfig.build.asarUnpack.includes("dist/renderer/pack-preview-bootstrap.js"));
+  assert.ok(packageConfig.build.asarUnpack.includes("dist/preload/pack-preview.cjs"));
   assert.match(build, /src\/main\/pack-preview-helper-app\/package\.json/);
   assert.match(build, /dist\/pack-preview-helper-app\/package\.json/);
+});
+
+test("the helper switch dispatches before normal app setup", async () => {
+  const source = await readFile(path.join(process.cwd(), "src", "main", "index.ts"), "utf8");
+  const dispatch = source.indexOf("if (process.argv.includes(packPreviewHelperSwitchV1))");
+  const loadHelper = source.indexOf("dispatchPackPreviewHelperV1(");
+  assert.ok(dispatch >= 0);
+  assert.ok(loadHelper > dispatch);
+  assert.ok(source.indexOf('app.isPackaged ? `${appPath}.unpacked` : appPath', dispatch) < loadHelper);
+  assert.ok(source.indexOf("createRequire(__filename)", loadHelper) > loadHelper);
+  assert.ok(source.indexOf('console.error("Could not load the Pack preview helper:"', loadHelper) > loadHelper);
+  for (const startup of [
+    'app.setPath("userData"',
+    "app.requestSingleInstanceLock()",
+    "new ProjectStore()",
+    "new BrowserWindow({",
+  ]) {
+    assert.ok(source.indexOf(startup) > loadHelper, `${startup} must follow the helper dispatch`);
+  }
 });

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
+  createPackPreviewHelperCommandV1,
   createMxcPackPreviewRequestV1,
   MxcPackPreviewIsolation,
   MxcSdkPackPreviewBackend,
@@ -30,8 +31,9 @@ const binding: PackPreviewBindingV1 = {
 };
 
 const runtimePaths = {
-  appRuntimePaths: ["C:\\app\\resources\\app.asar", "C:\\app"],
-  helperScriptPath: "C:\\app\\resources\\app.asar\\dist\\main\\pack-preview-helper.js",
+  appRuntimePaths: ["C:\\app\\resources\\app.asar.unpacked", "C:\\app\\resources\\app.asar", "C:\\app"],
+  helperAppDirectory: "C:\\app\\resources\\app.asar.unpacked\\dist\\pack-preview-helper-app",
+  helperScriptPath: "C:\\app\\resources\\app.asar.unpacked\\dist\\main\\pack-preview-helper.js",
   executablePath: "C:\\app\\DemoCreator.exe",
   tempDirectory: "C:\\Users\\test\\AppData\\Local\\Temp",
   systemRoot: "C:\\Windows",
@@ -43,7 +45,7 @@ const probe: ProbeOutput = {
   probes: {} as ProbeOutput["probes"],
 };
 
-function request(command = '"C:\\app\\DemoCreator.exe" "C:\\app\\resources\\app.asar\\dist\\main\\pack-preview-helper.js"'): ContainerRequest {
+function request(command = createPackPreviewHelperCommandV1(runtimePaths)): ContainerRequest {
   return createMxcPackPreviewRequestV1(command, runtimePaths, scratchDirectory);
 }
 
@@ -198,6 +200,7 @@ test("Node 24 runtime boundaries preserve pending acceptance", async () => {
         probe(requestValue) {
           probes += 1;
           assert.equal(requestValue.containment?.type, "processcontainer");
+          assert.equal(requestValue.command, createPackPreviewHelperCommandV1(runtimePaths));
           return probe;
         },
         async spawn() {
@@ -270,6 +273,7 @@ test("MXC capability status probes the requested policy without spawning a helpe
 
 test("request selects processcontainer, denies external and host-loopback access, and scopes files", () => {
   const built = request();
+  assert.equal(built.command, createPackPreviewHelperCommandV1(runtimePaths));
   assert.equal(built.containment?.type, "processcontainer");
   assert.equal(built.containment?.type === "processcontainer" && built.containment.config?.learningMode, false);
   assert.deepEqual(built.containment?.type === "processcontainer" && built.containment.config?.capabilities, []);

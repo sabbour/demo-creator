@@ -12,6 +12,7 @@ import {
   PackPreviewIsolationUnavailableError,
   type PackPreviewIsolationRequestV1,
 } from "./mxc-pack-preview-isolation.js";
+import { packPreviewHelperSwitchV1 } from "./pack-preview-dispatch.js";
 import { PackPreviewSettingsStore } from "./pack-preview-settings-store.js";
 
 export interface PackPreviewElectronRuntimeV1 {
@@ -105,7 +106,7 @@ export class ElectronPackPreviewProcessLauncherV1 implements PackPreviewOrdinary
     let child: HelperChild | undefined;
     let terminateAndWait: (() => Promise<boolean>) | undefined;
     try {
-      child = this.spawnProcess(runtime.executablePath, [runtime.helperAppDirectory], {
+      child = this.spawnProcess(runtime.executablePath, [runtime.helperAppDirectory, packPreviewHelperSwitchV1], {
         cwd: scratch,
         env: {
           SystemRoot: runtime.systemRoot,

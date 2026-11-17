@@ -17,6 +17,7 @@ import {
   type PackPreviewBindingV1,
 } from "../shared/pack-runtime.js";
 import { packLimitsV1 } from "../shared/packs.js";
+import { packPreviewHelperSwitchV1 } from "./pack-preview-dispatch.js";
 
 export const packPreviewHelperIdentityV1 = "dist/main/pack-preview-helper.js";
 
@@ -98,10 +99,21 @@ export interface MxcReviewedBackendPortV1 {
 
 export interface MxcPackPreviewRuntimePathsV1 {
   appRuntimePaths: readonly string[];
+  helperAppDirectory: string;
   helperScriptPath: string;
   executablePath: string;
   tempDirectory: string;
   systemRoot: string;
+}
+
+export function createPackPreviewHelperCommandV1(
+  paths: Pick<MxcPackPreviewRuntimePathsV1, "executablePath" | "helperAppDirectory">,
+): string {
+  return [
+    quoteWindowsArgument(paths.executablePath),
+    quoteWindowsArgument(paths.helperAppDirectory),
+    quoteWindowsArgument(packPreviewHelperSwitchV1),
+  ].join(" ");
 }
 
 export function createMxcPackPreviewRequestV1(
@@ -254,7 +266,7 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
       if (dirname(resolve(scratchDirectory)) !== tempDirectory) {
         throw new PackPreviewIsolationUnavailableError("filesystem-not-confined", "MXC created scratch space outside its owned temporary directory.");
       }
-      const command = `${quoteWindowsArgument(paths.executablePath)} ${quoteWindowsArgument(paths.helperScriptPath)}`;
+      const command = createPackPreviewHelperCommandV1(paths);
       const request = createMxcPackPreviewRequestV1(command, paths, scratchDirectory);
       const sdk = await this.loadSdk();
       if (input.signal.aborted) throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
@@ -347,7 +359,7 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
         const paths = this.options.getRuntimePaths();
         scratchDirectory = await this.makeScratchDirectory(resolve(paths.tempDirectory));
         const request = createMxcPackPreviewRequestV1(
-          `${quoteWindowsArgument(paths.executablePath)} ${quoteWindowsArgument(paths.helperScriptPath)}`,
+          createPackPreviewHelperCommandV1(paths),
           paths,
           scratchDirectory,
         );

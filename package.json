@@ -67,6 +67,8 @@
       "node_modules/@esbuild/**/*",
       "dist/pack-preview-helper-app/**/*",
       "dist/main/pack-preview-helper.js",
+      "dist/renderer/pack-preview-bootstrap.js",
+      "dist/preload/pack-preview.cjs",
       "dist/main/voice-foundry-worker.mjs",
       "dist/native/video-tools-paths.node",
       "dist/native/webview2_host.node",

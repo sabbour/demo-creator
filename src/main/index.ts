@@ -44,7 +44,14 @@ import { packIconCollectionIpcChannels } from "../shared/pack-icon-collection-ip
 import { PackBuildService } from "./pack-build-service.js";
 import { PackLibraryStore } from "./pack-library-store.js";
 import { PackPreviewHost } from "./pack-preview-host.js";
-import { MxcPackPreviewIsolation, MxcSdkPackPreviewBackend } from "./mxc-pack-preview-isolation.js";
+import {
+  MxcPackPreviewIsolation,
+  MxcSdkPackPreviewBackend
+} from "./mxc-pack-preview-isolation.js";
+import {
+  dispatchPackPreviewHelperV1,
+  packPreviewHelperSwitchV1
+} from "./pack-preview-dispatch.js";
 import { PackPreviewSettingsStore } from "./pack-preview-settings-store.js";
 import { ElectronPackPreviewProcessLauncherV1, PackPreviewLauncherV1 } from "./pack-preview-launcher.js";
 import { registerPackPreviewSettingsIpc } from "./pack-preview-settings-ipc.js";
@@ -113,6 +120,20 @@ import {
   createElectronSmokeDraftClientFactory
 } from "./electron-smoke.js";
 
+if (process.argv.includes(packPreviewHelperSwitchV1)) {
+  const appPath = app.getAppPath();
+  const root = app.isPackaged ? `${appPath}.unpacked` : appPath;
+  try {
+    dispatchPackPreviewHelperV1(
+      process.argv,
+      path.join(root, "dist", "main", "pack-preview-helper.js"),
+      createRequire(__filename),
+    );
+  } catch (error) {
+    console.error("Could not load the Pack preview helper:", error);
+    app.quit();
+  }
+} else {
 const electronSmoke = process.argv.includes("--m1-electron-smoke");
 const electronThemeSmoke = process.argv.includes("--m1-electron-theme-smoke");
 const electronSmokeC4Only = electronSmoke && process.env.DEMO_CREATOR_SMOKE_C4_ONLY === "true";
@@ -454,6 +475,7 @@ const packPreviewBackend = new MxcSdkPackPreviewBackend({
     const root = app.isPackaged ? `${appPath}.unpacked` : appPath;
     return {
       appRuntimePaths: [root, appPath, path.dirname(process.execPath)],
+      helperAppDirectory: path.join(root, "dist", "pack-preview-helper-app"),
       helperScriptPath: path.join(root, "dist", "main", "pack-preview-helper.js"),
       executablePath: process.execPath,
       tempDirectory: app.getPath("temp"),
@@ -1846,4 +1868,5 @@ if (hasSingleInstanceLock) {
   process.on("uncaughtException", (error) => {
     dialog.showErrorBox("Demo Creator error", message(error));
   });
+}
 }
