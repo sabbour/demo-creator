@@ -930,6 +930,13 @@ function makeReviewedFixtureEvidence(): PackEvidenceReviewItemV1 {
 test("generic icon intake creates a named reusable draft without exposing workspace IDs", async (t) => {
   let captured: unknown = null;
   const harness = createMounted({
+    getCopilotState: () => ({
+      state: "ready",
+      ready: true,
+      message: "",
+      models: [],
+      selectedModelId: "model-live",
+    }),
     createPackIconCollection: async (intake) => {
       captured = intake;
       const snapshot = makeIconSnapshot("icon-workspace-ui", intake.productName);
@@ -1369,6 +1376,13 @@ test("New Pack starts a Chat intake without a blocking product or surface form",
   let intake: PackIntakeStateV1 | null = null;
   let starts = 0;
   const intakeMounted = createMounted({
+    getCopilotState: () => ({
+      state: "ready",
+      ready: true,
+      message: "",
+      models: [],
+      selectedModelId: "model-live",
+    }),
     getPackIntakeState: () => intake,
     onStartPackIntake: async () => {
       starts++;
@@ -1389,6 +1403,101 @@ test("New Pack starts a Chat intake without a blocking product or surface form",
   intakeMounted.dispose();
 });
 
+test("disconnected Copilot blocks new Pack setup with the required message", async () => {
+  let starts = 0;
+  const mounted = createMounted({
+    onStartPackIntake: async () => {
+      starts++;
+      return createPackIntakeState("intake-disconnected");
+    },
+  });
+  await flushPromises();
+  findButton(mounted.root, "New Pack").click();
+  await flushPromises();
+
+  assert.equal(starts, 0);
+  assert.match(mounted.root.textContent, /Connect Copilot to continue setup\./u);
+  mounted.dispose();
+});
+
+test("Save and return persists the Pack intake without starting generation", async () => {
+  let intake: PackIntakeStateV1 | null = null;
+  let created: PackWorkspaceSnapshotV1 | null = null;
+  let createCalls = 0;
+  let generationCalls = 0;
+  const mounted = createMounted({
+    getCopilotState: () => ({
+      state: "ready",
+      ready: true,
+      message: "",
+      models: [],
+      selectedModelId: "model-live",
+    }),
+    getPackIntakeState: () => intake,
+    onStartPackIntake: async () => {
+      intake = makePackIntake("intake-save-return", "Saved product", ["Overview"]);
+      intake.draft = "Add a second surface later.";
+      return intake;
+    },
+    onCreatePackIntake: async () => {
+      createCalls++;
+      created = makeSnapshot("workspace-saved-from-intake", 1, null);
+      return created;
+    },
+    startPackCreationTask: async (binding) => {
+      generationCalls++;
+      return {
+        task: makeTask(makeSnapshot(binding.workspaceId, binding.expectedWorkspaceRevision, null)),
+        disclosure: null,
+      };
+    },
+    packOwner: async () => ({
+      workspaceId: created!.workspaceId,
+      revision: created!.revision,
+      ownerGeneration: 1,
+    }),
+  });
+  await flushPromises();
+  findButton(mounted.root, "New Pack").click();
+  await flushPromises();
+  findButton(mounted.root, "Cancel").click();
+  assert.match(mounted.root.textContent, /Save changes before leaving\?/u);
+  findButton(mounted.root, "Save and return").click();
+  await flushPromises();
+
+  assert.equal(createCalls, 1);
+  assert.equal(generationCalls, 0);
+  assert.equal(mounted.root.querySelector("h1")?.textContent, "Packs");
+  mounted.dispose();
+});
+
+test("Pack Chat migration recovery stays available with a current workspace", async () => {
+  const snapshot = makeSnapshot("workspace-chat-migration", 1, null);
+  const intake = makePackIntake("intake-chat-migration");
+  let retries = 0;
+  const mounted = createMounted({
+    getPackIntakeState: () => intake,
+    getPackWorkspace: async () => snapshot,
+    onCreatePackIntake: async () => {
+      retries++;
+      return snapshot;
+    },
+  });
+  await flushPromises();
+
+  assert.match(mounted.root.textContent, /Pack Chat history is not saved\./u);
+  mounted.emit(withCandidate(makeSnapshot("workspace-chat-migration", 2, null)));
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Candidate changes are not saved\./u);
+  findButton(mounted.root, "Retry saving Pack Chat").click();
+  await flushPromises();
+
+  assert.equal(retries, 1);
+  assert.match(mounted.root.textContent, /Pack Chat history saved\./u);
+  assert.match(mounted.root.textContent, /Candidate changes are not saved\./u);
+  mounted.dispose();
+});
+
 test("Packs reflects Chat-confirmed scope in the Canvas before creating the Pack", async () => {
   let intake: PackIntakeStateV1 | null = null;
   let requested: PackIntakeCreateRequestV1 | null = null;
@@ -1405,6 +1514,13 @@ test("Packs reflects Chat-confirmed scope in the Canvas before creating the Pack
     },
   };
   const mounted = createMounted({
+    getCopilotState: () => ({
+      state: "ready",
+      ready: true,
+      message: "",
+      models: [],
+      selectedModelId: "model-live",
+    }),
     getPackIntakeState: () => intake,
     onStartPackIntake: async () => {
       intake = makePackIntake("intake-confirmed");
@@ -1782,6 +1898,13 @@ test("a create event before its result allows the authoritative same-workspace r
     ["Website home", "Reusable button collection"], [], 2);
   let requestedIntake: PackIntakeCreateRequestV1 | null = null;
   const mounted = createMounted({
+    getCopilotState: () => ({
+      state: "ready",
+      ready: true,
+      message: "",
+      models: [],
+      selectedModelId: "model-live",
+    }),
     getPackIntakeState: () => intake,
     onStartPackIntake: async () => intake,
     onCreatePackIntake: (request) => {
@@ -1883,6 +2006,13 @@ test("a late create result cannot replace a different workspace event", async ()
   const createResult = deferred<PackWorkspaceSnapshotV1>();
   const intake = makePackIntake("intake-late-create", "Product New", ["Website home"]);
   const mounted = createMounted({
+    getCopilotState: () => ({
+      state: "ready",
+      ready: true,
+      message: "",
+      models: [],
+      selectedModelId: "model-live",
+    }),
     getPackIntakeState: () => intake,
     onStartPackIntake: async () => intake,
     onCreatePackIntake: () => createResult.promise,

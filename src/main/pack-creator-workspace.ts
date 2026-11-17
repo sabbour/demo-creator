@@ -163,6 +163,7 @@ interface PendingPackIntakeWorkspace {
   revision: number;
   snapshot: PackWorkspaceSnapshotV1;
   messages: PackChatStateV1["messages"];
+  draft: string;
 }
 
 const sha256: PackSha256V1 = (bytes) =>
@@ -339,6 +340,7 @@ export class PackCreatorWorkspaceService {
   private readonly pendingPackIntakeReviews = new WeakMap<ReferenceBrowserWindow, PendingPackIntakeReview>();
   private readonly activePackIntakeRequests = new WeakMap<ReferenceBrowserWindow, ActivePackIntakeRequest>();
   private readonly pendingPackIntakeWorkspaces = new WeakMap<ReferenceBrowserWindow, PendingPackIntakeWorkspace>();
+  private readonly creatingPackIntakes = new WeakSet<ReferenceBrowserWindow>();
 
   constructor(private readonly options: PackCreatorWorkspaceOptions) {}
 
@@ -346,7 +348,8 @@ export class PackCreatorWorkspaceService {
     const intakeId = packIdSchema.parse(intakeIdValue);
     if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
     if (window.isDestroyed() || this.openWorkspaces.has(window) ||
-        this.activePackIntakeRequests.has(window)) {
+        this.activePackIntakeRequests.has(window) || this.creatingPackIntakes.has(window) ||
+        this.pendingPackIntakeWorkspaces.has(window)) {
       throw new Error("Close the current Pack workspace before starting a new Pack.");
     }
     this.clearPackIntake(window);
@@ -367,6 +370,7 @@ export class PackCreatorWorkspaceService {
   ): PackIntakeStateV1 {
     const intakeId = packIdSchema.parse(intakeIdValue);
     const draft = z.string().max(16_384).parse(draftValue);
+    this.assertPackIntakeEditable(window);
     const state = this.requirePackIntake(window, intakeId);
     const updated = packIntakeStateSchemaV1.parse({ ...state, draft });
     this.packIntakes.set(window, updated);
@@ -375,6 +379,7 @@ export class PackCreatorWorkspaceService {
 
   async preparePackIntake(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackIntakeReviewV1> {
     const request = packIntakePrepareRequestSchemaV1.parse(requestValue);
+    this.assertPackIntakeEditable(window);
     const state = this.requirePackIntake(window, request.intakeId);
     if (request.revision !== state.revision) throw new Error("The Pack intake changed. Review it again before sending.");
     if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
@@ -410,6 +415,7 @@ export class PackCreatorWorkspaceService {
 
   async sendPackIntake(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackIntakeStateV1> {
     const request = packIntakeSendRequestSchemaV1.parse(requestValue);
+    this.assertPackIntakeEditable(window);
     const pending = this.pendingPackIntakeReviews.get(window);
     const state = this.requirePackIntake(window, request.intakeId);
     if (!pending || pending.review.reviewId !== request.reviewId ||
@@ -454,6 +460,8 @@ export class PackCreatorWorkspaceService {
 
   answerPackIntakeQuestion(window: ReferenceBrowserWindow, requestValue: unknown): PackIntakeStateV1 {
     const request = packIntakeAnswerRequestSchemaV1.parse(requestValue);
+    this.assertPackIntakeEditable(window);
+    if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
     const state = this.requirePackIntake(window, request.intakeId);
     if (state.revision !== request.revision || this.activePackIntakeRequests.has(window)) {
       throw new Error("This Pack Chat question is no longer current.");
@@ -475,6 +483,8 @@ export class PackCreatorWorkspaceService {
 
   addPackIntakeReference(window: ReferenceBrowserWindow, requestValue: unknown): PackIntakeStateV1 {
     const request = packIntakeReferenceRequestSchemaV1.parse(requestValue);
+    this.assertPackIntakeEditable(window);
+    if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
     const state = this.requirePackIntake(window, request.intakeId);
     if (!isAllowedPublicReferenceUrl(request.url)) throw new Error("Enter an HTTP or HTTPS reference URL.");
     const url = new URL(request.url).toString();
@@ -491,6 +501,7 @@ export class PackCreatorWorkspaceService {
 
   async cancelPackIntake(window: ReferenceBrowserWindow, intakeIdValue: unknown): Promise<void> {
     const intakeId = packIdSchema.parse(intakeIdValue);
+    this.assertPackIntakeEditable(window);
     const state = this.packIntakes.get(window);
     if (!state || state.intakeId !== intakeId) return;
     const active = this.activePackIntakeRequests.get(window);
@@ -507,6 +518,12 @@ export class PackCreatorWorkspaceService {
       throw new Error("The Pack intake changed.");
     }
     return state;
+  }
+
+  private assertPackIntakeEditable(window: ReferenceBrowserWindow): void {
+    if (this.creatingPackIntakes.has(window) || this.pendingPackIntakeWorkspaces.has(window)) {
+      throw new Error("Pack Chat history is being saved. Retry the save before editing the intake.");
+    }
   }
 
   private async runPackIntakeRequest(
@@ -685,10 +702,12 @@ export class PackCreatorWorkspaceService {
           state.revision !== request.revision) {
         throw new Error("The Pack scope changed. Review it again before creating the Pack.");
       }
-      return this.finishPackIntakeWorkspaceMigration(window, state, pending);
+      return this.finishPackIntakeWorkspaceMigration(window, pending);
     }
+    if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
     if (state.revision !== request.revision || this.activePackIntakeRequests.has(window) ||
-        this.openWorkspaces.has(window)) {
+        this.pendingPackIntakeReviews.has(window) || this.openWorkspaces.has(window) ||
+        this.creatingPackIntakes.has(window) || this.pendingPackIntakeWorkspaces.has(window)) {
       throw new Error("The Pack scope changed. Review it again before creating the Pack.");
     }
     if (!state.scope.productName.trim() || !state.scope.surfaces.length) {
@@ -700,7 +719,14 @@ export class PackCreatorWorkspaceService {
       surfaces: state.scope.surfaces,
       references: state.scope.references,
     });
-    const snapshot = await this.createSaved(window, intake);
+    this.creatingPackIntakes.add(window);
+    let snapshot: PackWorkspaceSnapshotV1;
+    try {
+      snapshot = await this.createSaved(window, intake);
+    } catch (error) {
+      this.creatingPackIntakes.delete(window);
+      throw error;
+    }
     const messages = state.messages
       .filter((message) => message.status !== "sending")
       .map(({ messageId, requestId, role, text, status, createdAt }) => ({
@@ -716,24 +742,26 @@ export class PackCreatorWorkspaceService {
       revision: request.revision,
       snapshot,
       messages,
+      draft: state.draft,
     };
+    this.creatingPackIntakes.delete(window);
     this.pendingPackIntakeWorkspaces.set(window, migration);
-    return this.finishPackIntakeWorkspaceMigration(window, state, migration);
+    return this.finishPackIntakeWorkspaceMigration(window, migration);
   }
 
   private async finishPackIntakeWorkspaceMigration(
     window: ReferenceBrowserWindow,
-    state: PackIntakeStateV1,
     pending: PendingPackIntakeWorkspace,
   ): Promise<PackWorkspaceSnapshotV1> {
     const currentChat = await this.options.store.loadChat(pending.snapshot.workspaceId);
     const existingIds = new Set(currentChat.messages.map((message) => message.messageId));
     const additions = pending.messages.filter((message) => !existingIds.has(message.messageId));
-    if (additions.length) {
+    if (additions.length || currentChat.draft !== pending.draft) {
       await this.options.store.saveChat({
         ...currentChat,
         revision: currentChat.revision + 1,
         messages: [...currentChat.messages, ...additions].slice(-200),
+        draft: pending.draft,
       }, currentChat.revision);
     }
     if (this.pendingPackIntakeWorkspaces.get(window) !== pending ||
@@ -1362,6 +1390,7 @@ export class PackCreatorWorkspaceService {
   async preparePackChat(window: ReferenceBrowserWindow, requestValue: unknown): Promise<PackChatReviewV1> {
     const request = packChatPrepareRequestSchemaV1.parse(requestValue);
     const workspace = this.requirePackChatWorkspace(window, request.binding);
+    if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
     const generateResponse = workspace.kind === "icons"
       ? this.options.model.generateIconPackChatResponse
       : this.options.model.generatePackChatResponse;

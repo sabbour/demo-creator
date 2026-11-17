@@ -716,6 +716,7 @@ test("the workspace service owns the browser and revision changes close its prof
       isModelAvailable: () => false,
       generatePackCandidate: async () => { throw new Error("No model request is expected."); }
     },
+    isCopilotReady: () => true,
     createEvidenceStore: () => new PackCreatorEvidenceStore(),
     browserOwners: owners,
     workspaceOwnerDirectory: await realpath(workspaceDirectory),

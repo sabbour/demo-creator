@@ -56,6 +56,7 @@ function createHarness(
   const ownerChanges: Array<string | null> = [];
   const references = new Map<string, string>();
   const chatStates = new Map<string, ReturnType<typeof createPackChatState>>();
+  let copilotReady = true;
   let destroyed = false;
   const contents = Object.assign(new EventEmitter(), { isDestroyed: () => destroyed });
   const window = Object.assign(new EventEmitter(), {
@@ -102,6 +103,7 @@ function createHarness(
       ...(generateIconPackChatResponse ? { generateIconPackChatResponse } : {}),
       ...(generatePackIntakeResponse ? { generatePackIntakeResponse } : {}),
     },
+    isCopilotReady: () => copilotReady,
     createEvidenceStore: (ownerWindow) =>
       ownerWindow === window ? evidenceStore : new PackCreatorEvidenceStore(),
     browserOwners,
@@ -121,6 +123,7 @@ function createHarness(
     chatStates,
     store,
     evidenceStore,
+    setCopilotReady(value: boolean) { copilotReady = value; },
     destroy() { destroyed = true; },
   };
 }
@@ -148,7 +151,37 @@ test("workspace routes rights review and candidate validation to the main servic
   }), /Create and save a materialized Pack candidate before validation/i);
 });
 
-test("Pack Chat reflects confirmed scope, binds A2UI answers, and creates the saved brief", async () => {
+test("disconnected Copilot blocks new and continued Pack intake", async () => {
+  const harness = createHarness(async () => null, true);
+  harness.setCopilotReady(false);
+  assert.throws(
+    () => harness.service.startPackIntake(harness.window, "intake-disconnected"),
+    /Connect Copilot to continue setup\./u,
+  );
+  assert.equal(harness.service.currentPackIntake(harness.window), null);
+
+  harness.setCopilotReady(true);
+  const state = harness.service.startPackIntake(harness.window, "intake-reconnect");
+  harness.setCopilotReady(false);
+  await assert.rejects(harness.service.preparePackIntake(harness.window, {
+    intakeId: state.intakeId,
+    revision: state.revision,
+    message: "Add an overview.",
+    modelId: "model-live",
+  }), /Connect Copilot to continue setup\./u);
+  assert.throws(() => harness.service.addPackIntakeReference(harness.window, {
+    intakeId: state.intakeId,
+    url: "https://example.com/product/",
+  }), /Connect Copilot to continue setup\./u);
+  await assert.rejects(harness.service.createPackWorkspaceFromIntake(harness.window, {
+    intakeId: state.intakeId,
+    revision: state.revision,
+  }), /Connect Copilot to continue setup\./u);
+  assert.equal(harness.service.currentPackIntake(harness.window)?.draft, "");
+  harness.destroy();
+});
+
+test("Pack Chat keeps the model receiver, reflects confirmed scope, and creates the saved brief", async () => {
   const a2uiMessage = {
     version: "1.0",
     createSurface: {
@@ -194,7 +227,8 @@ test("Pack Chat reflects confirmed scope, binds A2UI answers, and creates the sa
     undefined,
     undefined,
     undefined,
-    async () => {
+    async function (this: PackCreatorModel) {
+      assert.equal(this.isModelAvailable("model-live"), true);
       const response = responses.shift();
       assert.ok(response);
       return response;
@@ -221,6 +255,15 @@ test("Pack Chat reflects confirmed scope, binds A2UI answers, and creates the sa
   const question = state.messages.find((message) => message.role === "assistant")?.a2uiSurface;
   assert.ok(question);
   assert.equal(question.intakeRevision, state.revision);
+  harness.setCopilotReady(false);
+  assert.throws(() => harness.service.answerPackIntakeQuestion(harness.window, {
+    intakeId,
+    revision: state.revision,
+    requestId: firstReview.reviewId,
+    surfaceId: question.surfaceId,
+    buttonId: "choice",
+  }), /Connect Copilot to continue setup\./u);
+  harness.setCopilotReady(true);
   state = harness.service.answerPackIntakeQuestion(harness.window, {
     intakeId,
     revision: state.revision,
@@ -250,6 +293,12 @@ test("Pack Chat reflects confirmed scope, binds A2UI answers, and creates the sa
     revision: state.revision - 1,
   }), /scope changed/i);
 
+  harness.setCopilotReady(false);
+  await assert.rejects(harness.service.createPackWorkspaceFromIntake(harness.window, {
+    intakeId,
+    revision: state.revision,
+  }), /Connect Copilot to continue setup\./u);
+  harness.setCopilotReady(true);
   const created = await harness.service.createPackWorkspaceFromIntake(harness.window, {
     intakeId,
     revision: state.revision,
@@ -270,6 +319,66 @@ test("Pack Chat reflects confirmed scope, binds A2UI answers, and creates the sa
       "I added the resource overview to the scope.",
     ],
   );
+  harness.destroy();
+});
+
+test("failed Pack Chat migration keeps the intake and retries the same saved workspace", async () => {
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    async () => ({
+      message: "The scope is ready.",
+      scope: { productName: "Sample product", surfaces: ["Overview"] },
+      a2uiMessages: [],
+    }),
+  );
+  const intakeId = "intake-migration-retry";
+  let state = harness.service.startPackIntake(harness.window, intakeId);
+  const review = await harness.service.preparePackIntake(harness.window, {
+    intakeId,
+    revision: state.revision,
+    message: "Create an overview for Sample product.",
+    modelId: "model-live",
+  });
+  state = await harness.service.sendPackIntake(harness.window, {
+    intakeId,
+    reviewId: review.reviewId,
+  });
+  state = harness.service.savePackIntakeDraft(harness.window, intakeId, "Add a second surface later.");
+  const request = { intakeId, revision: state.revision };
+  const saveChat = harness.store.saveChat.bind(harness.store);
+  let failMigration = true;
+  harness.store.saveChat = async (chat, expectedRevision) => {
+    if (failMigration) {
+      failMigration = false;
+      throw new Error("Chat migration failed.");
+    }
+    return saveChat(chat, expectedRevision);
+  };
+
+  await assert.rejects(
+    harness.service.createPackWorkspaceFromIntake(harness.window, request),
+    /Chat migration failed/u,
+  );
+  const created = harness.sent.at(-1);
+  assert.ok(created);
+  assert.equal(harness.service.currentPackIntake(harness.window)?.intakeId, intakeId);
+
+  harness.setCopilotReady(false);
+  const retried = await harness.service.createPackWorkspaceFromIntake(harness.window, request);
+  assert.equal(retried.workspaceId, created.workspaceId);
+  assert.equal(harness.service.currentPackIntake(harness.window), null);
+  assert.deepEqual(
+    harness.chatStates.get(created.workspaceId)?.messages.map((message) => message.text),
+    ["Create an overview for Sample product.", "The scope is ready."],
+  );
+  assert.equal(harness.chatStates.get(created.workspaceId)?.draft, "Add a second surface later.");
   harness.destroy();
 });
 
@@ -435,6 +544,7 @@ test("Send disclosure does not complete after its workspace closes during eviden
         throw new Error("No model request is expected in this test.");
       },
     },
+    isCopilotReady: () => true,
     createEvidenceStore: () => evidenceStore,
     browserOwners: harness.browserOwners,
     workspaceOwnerDirectory: realpathSync("."),
@@ -1182,6 +1292,7 @@ test("close invalidates a pending load before evidence restore and keeps a newer
         throw new Error("No model request is expected in this test.");
       },
     },
+    isCopilotReady: () => true,
     createEvidenceStore: () => evidenceStore,
     browserOwners: harness.browserOwners,
     workspaceOwnerDirectory: realpathSync("."),
@@ -1223,6 +1334,7 @@ test("a deferred load rejects after its window is destroyed without restoring or
         throw new Error("No model request is expected in this test.");
       },
     },
+    isCopilotReady: () => true,
     createEvidenceStore: () => evidenceStore,
     browserOwners: harness.browserOwners,
     workspaceOwnerDirectory: realpathSync("."),
@@ -1265,6 +1377,7 @@ test("cancel requires the current full workspace binding, not only its request I
         return response.promise;
       },
     },
+    isCopilotReady: () => true,
     createEvidenceStore: () => evidenceStore,
     browserOwners: harness.browserOwners,
     workspaceOwnerDirectory: realpathSync("."),
@@ -1332,6 +1445,7 @@ test("losing the Pack owner cancels its request and cannot affect a new workspac
         return response.promise;
       },
     },
+    isCopilotReady: () => true,
     createEvidenceStore: () => evidenceStore,
     browserOwners: harness.browserOwners,
     workspaceOwnerDirectory: realpathSync("."),
@@ -1448,6 +1562,7 @@ test("a failed create cannot close a replacement workspace or clear its evidence
       isModelAvailable: () => false,
       generatePackCandidate: async () => { throw new Error("Unexpected model request."); },
     },
+    isCopilotReady: () => true,
     createEvidenceStore: () => {
       const store = new PackCreatorEvidenceStore();
       stores.push(store);

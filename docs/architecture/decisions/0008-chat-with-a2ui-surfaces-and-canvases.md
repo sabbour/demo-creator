@@ -186,13 +186,13 @@ fields or callable APIs:
 | Host owner and owner epoch | Identify the current task lifecycle. New task ownership or restart invalidates old callbacks, even when a restored revision has the same number. SDK owner epochs, session IDs, and panel IDs remain separate. |
 | Task-input revision | A monotonic revision for accepted input changes. Progress, transcript display, focus, and selection do not advance it. Map existing source/draft revisions explicitly rather than treating every workspace snapshot update as an input edit. |
 | View-snapshot sequence | Order every published task projection, including progress and surface changes at the same input revision. This sequence advances independently of the input revision. |
-| Command ID and expected input revision | Deduplicate a local edit retry and reject a stale write. Main assigns trusted provenance from IPC or the SDK callback, not a claimed origin in model data. |
+| Host-issued command sequence and expected input revision | The owner epoch and sequence identify a local edit. A rejection watermark and bounded live slots govern retries; the expected revision guards new execution. Main assigns trusted provenance from IPC or the SDK callback, not a claimed origin in model data. |
 | Source/candidate versions and hashes | Retain each capability's existing save, review, evidence, and acceptance bindings alongside the task revision. |
 | Request ID and disclosed-input digest | Bind one SDK owner and its immutable outbound bytes to the task, epoch, input revision, selected model, and permitted evidence. |
 
-For each mutation, validate the trusted sender, schema, target, owner, and
-expected revision. Serialize validation/commit with other mutations for
-that task; recheck bindings after asynchronous work. Commit one accepted
+Before executing a new input mutation, validate the trusted sender, schema,
+target, owner, and expected revision. Serialize validation/commit with other
+mutations for that task; recheck bindings after asynchronous work. Commit one accepted
 change and advance the input revision once. Publish the resulting validated
 snapshot to both views. Model results enter as proposals or the capability's
 already-authorized result transition, never as user-approved edits.
@@ -212,8 +212,29 @@ change to a different field. The author resolves or resubmits the edit
 against R+1. This coarse rule trades extra conflict prompts for a small,
 deterministic first implementation.
 
-A duplicate command returns its original outcome without applying it again.
-After a newer revision, the caller also obtains the current snapshot.
+Main issues a monotonic command sequence within each host-owner epoch.
+Before execution, atomically reserve the sequence and bind it to the trusted
+sender and a digest of the task, target, expected revision, and payload.
+Never reuse or wrap sequence values within an epoch. Keep the highest issued
+sequence, a **rejection watermark** covering retired sequences, and a
+host-bounded window of issued but unretired slots.
+
+Validate sender and owner first. Reject sequences at or below the watermark
+and sequences that the host has not issued, before revision checks or mutation.
+For a live slot, reject a different bound input. An identical retry joins
+the running operation or returns its retained outcome without execution.
+After a newer revision, also return the current snapshot. Check the expected
+input revision when executing a reserved command for the first time.
+
+Advance the watermark atomically before evicting a contiguous prefix of
+terminal slots. A reservation abandoned before execution becomes terminal;
+a running operation retains its slot until its outcome is resolved.
+Never evict a slot above an unresolved gap. When the window is full, pause
+issuance and preserve pending edits until slots retire. Thus every retired
+sequence stays rejected for every payload after its outcome is evicted,
+without keeping an unbounded set of old IDs. Reconcile an expired retry
+against the current snapshot rather than replaying the edit. A restart
+uses a fresh owner epoch and rejects all commands from the previous epoch.
 This deduplication applies to local edits, not replay of Sends, approvals,
 creation, or external effects.
 
@@ -225,6 +246,9 @@ bounded A2UI batch in wire order, validate its lifecycle, and publish its
 projection together with the corresponding accepted task state. Assign
 surface versions in the host; keep them separate from task revisions.
 Agent suggestions stay proposals or questions until the author confirms them.
+After a local edit, refresh editable field bindings from the current host
+state so typing and Canvas editing continue. This local projection update
+starts no model turn and does not reactivate an old agent action or approval.
 
 An action names its displayed surface version and expected task revision.
 Reject a duplicate, superseded, deleted, foreign-owner, or stale action
@@ -345,6 +369,7 @@ release, and deployment are separate from approval of this proposal.
 | Criterion | How to verify | State |
 | --- | --- | --- |
 | Chat/A2UI and Canvas share one valid task revision while retaining pending/invalid edits. | Exercise both edit paths, duplicate commands, and concurrent writes at the same revision. | Planned |
+| Retired command IDs remain rejected after outcome eviction. | Complete a command, retire its slot, and evict its outcome. Retry its ID with the original payload, then a different payload and the current expected revision; reject both before mutation. A fresh host-issued ID at that revision succeeds. Also exercise live-slot payload conflicts, unresolved gaps, and a full window. | Planned |
 | Surface order and actions remain bound to current state. | Deliver stale/deleted surfaces, duplicate actions, missed updates, progress at an unchanged input revision, and wrong-owner snapshots. | Planned |
 | An edit blocks stale model/tool/change actions and late results. | Race edits against preparation, SDK dispatch, each host tool boundary, cancellation, and result commit. | Planned |
 | A fresh request carries current permitted state without active-turn injection. | Inspect exact submitted bytes and owner bindings across edit, abort, fresh Send, and an unsupported capability envelope. | Planned |

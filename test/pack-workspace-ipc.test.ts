@@ -29,6 +29,7 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
       isModelAvailable: () => false,
       generatePackCandidate: async () => { throw new Error("No model request is expected."); }
     },
+    isCopilotReady: () => true,
     createEvidenceStore: () => new PackCreatorEvidenceStore(),
     browserOwners: owners, workspaceOwnerDirectory: await realpath(root), onSnapshot: () => undefined
   });
@@ -62,6 +63,7 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
         isModelAvailable: () => false,
         generatePackCandidate: async () => { throw new Error("No model request is expected."); }
       },
+      isCopilotReady: () => true,
       createEvidenceStore: () => new PackCreatorEvidenceStore(),
       browserOwners: owners, workspaceOwnerDirectory: await realpath(root), onSnapshot: () => undefined
     });
@@ -155,6 +157,7 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
         isModelAvailable: () => false,
         generatePackCandidate: async () => { throw new Error("No model request is expected."); }
       },
+      isCopilotReady: () => true,
       createEvidenceStore: () => new PackCreatorEvidenceStore(),
       browserOwners: owners, workspaceOwnerDirectory: await realpath(root), onSnapshot: () => undefined
     });

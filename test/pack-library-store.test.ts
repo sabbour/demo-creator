@@ -416,6 +416,7 @@ test("publishes the accepted record last and recovers a verified package after r
   const workspace = new PackCreatorWorkspaceService({
     store: {} as PackStore,
     model: {} as never,
+    isCopilotReady: () => true,
     createEvidenceStore: () => new PackCreatorEvidenceStore(),
     browserOwners: new PackCreatorBrowserOwnerRegistry(),
     workspaceOwnerDirectory: process.cwd(),

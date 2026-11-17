@@ -1886,6 +1886,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     pageHeader.append(titleBlock);
     if (!current && !iconSnapshot && !createOpen) {
       pageHeader.append(actionButton("New Pack", () => {
+        if (!options.getCopilotState().ready) {
+          setNotice("Connect Copilot to continue setup.", true);
+          render();
+          return;
+        }
         createOpen = true;
         selectedKind = "components";
         iconMode = false;
@@ -1901,6 +1906,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         focusKey: "new-pack",
       }));
       pageHeader.append(actionButton("New icon collection", () => {
+        if (!options.getCopilotState().ready) {
+          setNotice("Connect Copilot to continue setup.", true);
+          render();
+          return;
+        }
         createOpen = true;
         selectedKind = "icons";
         iconMode = true;
@@ -1942,15 +1952,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           disabled: Boolean(busy),
           focusKey: "refresh-workspace",
         }));
-        if (options.getPackIntakeState?.() && options.onCreatePackIntake) {
-          root.append(actionButton("Retry saving Pack Chat", () => {
-            void retryPackIntakeMigration();
-          }, {
-            disabled: Boolean(busy),
-            focusKey: "retry-pack-intake-migration",
-          }));
-        }
       }
+    }
+    if (current && options.getPackIntakeState?.() && options.onCreatePackIntake) {
+      root.append(node("p", "Pack Chat history is not saved.", "pack-notice pack-notice-error"));
+      root.append(actionButton("Retry saving Pack Chat", () => {
+        void retryPackIntakeMigration();
+      }, {
+        disabled: Boolean(busy),
+        focusKey: "retry-pack-intake-migration",
+      }));
     }
 
     if (loading && !current && !iconSnapshot) {
@@ -3781,7 +3792,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       });
       if (!operationIsCurrent(token) || snapshot.workspaceId !== current.workspaceId) return;
       installSnapshot(snapshot, "saved");
-      candidateSaved = "saved";
       setNotice("Pack Chat history saved.");
     } catch (error) {
       if (mounted && generation === tokenGeneration) setNotice(errorText(error), true);

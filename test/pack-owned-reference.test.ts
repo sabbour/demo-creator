@@ -60,6 +60,7 @@ test("saved Pack reference resolves only for its current workspace owner", async
       isModelAvailable: () => false,
       generatePackCandidate: async () => { throw new Error("No model request is expected."); }
     },
+    isCopilotReady: () => true,
     createEvidenceStore: () => new PackCreatorEvidenceStore(),
     browserOwners: owners,
     workspaceOwnerDirectory: (id) => existsSync(store.workspaceDirectory(id))
@@ -144,6 +145,7 @@ test("a saved Pack opens its references under the workspace owner", async (t) =>
       isModelAvailable: () => false,
       generatePackCandidate: async () => { throw new Error("No model request is expected."); }
     },
+    isCopilotReady: () => true,
     createEvidenceStore: () => new PackCreatorEvidenceStore(),
     browserOwners: owners,
     workspaceOwnerDirectory: (id) => existsSync(store.workspaceDirectory(id))
@@ -165,6 +167,7 @@ test("a saved Pack opens its references under the workspace owner", async (t) =>
         isModelAvailable: () => false,
         generatePackCandidate: async () => { throw new Error("No model request is expected."); },
       },
+      isCopilotReady: () => true,
       createEvidenceStore: () => new PackCreatorEvidenceStore(),
       browserOwners: owners,
       workspaceOwnerDirectory: (id) => existsSync(store.workspaceDirectory(id))
