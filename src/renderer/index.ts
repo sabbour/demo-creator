@@ -35,7 +35,11 @@ import {
 import { renderChatMarkdown } from "./chat-markdown.js";
 import { imageMarkupEditor } from "./image-markup.js";
 import { reviewAndPersistImageMarkup } from "./image-markup-workflow.js";
-import { mountPackCreator, type PackDemoTarget } from "./pack-creator.js";
+import {
+  mountPackCreator,
+  type PackCreatorDisposer,
+  type PackDemoTarget,
+} from "./pack-creator.js";
 import { createPackPreviewSettingsControl } from "./pack-preview.js";
 import type { PackComponentRef } from "../shared/model.js";
 import type {
@@ -938,7 +942,7 @@ let m1dLayoutSequence = 0;
 let packScreen = false;
 let packExitGuard: (() => Promise<boolean>) | null = null;
 let packCreatorHost: HTMLElement | null = null;
-let disposePackCreator: (((() => void) & { refresh(): void }) | null) = null;
+let disposePackCreator: PackCreatorDisposer | null = null;
 let packBusy = false;
 let packOperation: Promise<void> | null = null;
 let packNotice = "";
@@ -950,6 +954,7 @@ let packReferenceGeneration = 0;
 let packReferencePanel: HTMLElement | null = null;
 let packEditorPanel: HTMLElement | null = null;
 let packChatState: PackChatStateV1 | null = null;
+const usedPackChatA2UIActions = new Set<string>();
 let packIntakeState: PackIntakeStateV1 | null = null;
 let packIntakeReview: PackIntakeReviewV1 | null = null;
 let packIntakeRequestId: string | null = null;
@@ -4958,6 +4963,10 @@ async function preparePackChatMessage(): Promise<void> {
   if (!packChatWorkspaceSnapshot || !packChatState ||
       packChatState.workspaceId !== packChatWorkspaceSnapshot.workspaceId ||
       packChatBusy || !copilotReady || !selectedModelId || localVoiceController?.sendBlocked) return;
+  if (disposePackCreator && !await disposePackCreator.flushCanvasEdits()) return;
+  if (!packChatWorkspaceSnapshot || !packChatState ||
+      packChatState.workspaceId !== packChatWorkspaceSnapshot.workspaceId ||
+      packChatBusy || !copilotReady || !selectedModelId || localVoiceController?.sendBlocked) return;
   const message = chatMessageInput.value.trim();
   if (!message) return;
   packChatBusy = true;
@@ -4981,6 +4990,9 @@ async function preparePackChatMessage(): Promise<void> {
 }
 
 async function preparePackIntakeMessage(): Promise<void> {
+  if (!packIntakeState || packChatWorkspaceSnapshot || packChatBusy || !copilotReady ||
+      !selectedModelId || localVoiceController?.sendBlocked) return;
+  if (disposePackCreator && !await disposePackCreator.flushCanvasEdits()) return;
   const intake = packIntakeState;
   if (!intake || packChatWorkspaceSnapshot || packChatBusy || !copilotReady ||
       !selectedModelId || localVoiceController?.sendBlocked) return;
@@ -5340,19 +5352,26 @@ function renderPackChatChangeSet(changeSet: PackChatStateV1["changeSets"][number
 }
 
 function renderPackChatA2UISurface(surface: NonNullable<PackChatMessageV1["a2uiSurface"]>): HTMLElement {
+  const actionSurfaceKey = `${surface.binding.workspaceId}:${surface.requestId}:${surface.surfaceId}`;
   const isCurrent = () => {
     const snapshot = packChatWorkspaceSnapshot;
+    const latestAssistant = [...(packChatState?.messages ?? [])].reverse()
+      .find((message) => message.role === "assistant");
     return Boolean(snapshot && packChatState?.workspaceId === snapshot.workspaceId &&
       JSON.stringify(packChatWorkspaceBinding(snapshot)) === JSON.stringify(surface.binding) &&
       packChatState.messages.some((message) =>
-        message.requestId === surface.requestId && message.a2uiSurface?.surfaceId === surface.surfaceId));
+        message.requestId === surface.requestId && message.a2uiSurface?.surfaceId === surface.surfaceId) &&
+      latestAssistant?.requestId === surface.requestId);
   };
   return renderA2UISurface(surface.root, surface.components, {
     ariaLabel: "Pack Chat choices",
-    isActionCurrent: (action) =>
-      action === "answerQuestion" && isCurrent() && !packChatBusy && !packChatRequestActive,
+    isActionCurrent: (action, componentId) =>
+      action === "answerQuestion" && isCurrent() && !packChatBusy && !packChatRequestActive &&
+      !usedPackChatA2UIActions.has(`${actionSurfaceKey}:${componentId}`),
     onAction: (action, componentId) => {
-      if (action !== "answerQuestion" || !isCurrent()) return;
+      const actionKey = `${actionSurfaceKey}:${componentId}`;
+      if (action !== "answerQuestion" || !isCurrent() || packChatBusy || packChatRequestActive ||
+          usedPackChatA2UIActions.has(actionKey)) return;
       const buttonComponent = surface.components.find((component) =>
         component.id === componentId && component.component === "Button");
       if (buttonComponent?.component !== "Button") return;
@@ -5361,8 +5380,13 @@ function renderPackChatA2UISurface(surface: NonNullable<PackChatMessageV1["a2uiS
       const current = chatMessageInput.value.trim();
       chatMessageInput.value = current ? `${current}\n${label.text}` : label.text;
       composerValueBeforeInput = chatMessageInput.value;
+      usedPackChatA2UIActions.add(actionKey);
+      if (usedPackChatA2UIActions.size > 256) {
+        usedPackChatA2UIActions.delete(usedPackChatA2UIActions.values().next().value!);
+      }
       resizeChatComposer();
       queuePackChatDraftSave();
+      renderChatPanel();
     },
   });
 }
@@ -10721,6 +10745,8 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
     packChatState = null;
     packChatWorkspaceId = "";
     packChatReview = null;
+  } else {
+    packChatWorkspaceSnapshot = snapshot;
   }
   try {
     const owner = await window.demoCreator.packWorkspace.owner();

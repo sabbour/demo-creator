@@ -116,6 +116,14 @@ class MockElement {
     return this.text + this.children.map((child) => child.textContent).join("");
   }
 
+  get innerText(): string {
+    return this.textContent;
+  }
+
+  set innerText(value: string) {
+    this.textContent = value;
+  }
+
   set textContent(value: string) {
     this.text = value;
     this.replaceChildren();
@@ -419,11 +427,14 @@ function createMounted(options: {
   registerExitGuard?: PackCreatorOptions["registerExitGuard"];
   savePackCandidate?: PackCreatorOptions["api"]["savePackCandidate"];
   getPackIconCollection?: PackCreatorOptions["api"]["getPackIconCollection"];
+  loadPackIconCollection?: PackCreatorOptions["api"]["loadPackIconCollection"];
   addPackIconFiles?: PackCreatorOptions["api"]["addPackIconFiles"];
   reviewPackIconRights?: PackCreatorOptions["api"]["reviewPackIconRights"];
   getPackChatState?: PackCreatorOptions["getPackChatState"];
+  onPackChatStateChange?: PackCreatorOptions["onPackChatStateChange"];
   updatePackChatFromCanvas?: PackCreatorOptions["api"]["updatePackChatFromCanvas"];
   onFocusPackChat?: PackCreatorOptions["onFocusPackChat"];
+  onBeforeCanvasEdit?: PackCreatorOptions["onBeforeCanvasEdit"];
 } = {}) {
   activeDocument = new MockDocument();
   rendererContext.document = activeDocument;
@@ -440,7 +451,7 @@ function createMounted(options: {
       throw new Error("No Pack intake save is configured for this test.");
     }),
     createPackWorkspace: options.createPackWorkspace ?? (async () => makeSnapshot("workspace-created", 0, null)),
-    loadPackIconCollection: async () => null,
+    loadPackIconCollection: options.loadPackIconCollection ?? (async () => null),
     updatePackChatFromCanvas: options.updatePackChatFromCanvas ?? (async (request) =>
       makePackChatState(request.binding.workspaceId)),
     getPackIconCollection: options.getPackIconCollection ?? (async () => null),
@@ -593,7 +604,9 @@ function createMounted(options: {
     api,
     ...(options.getPackIntakeState ? { getPackIntakeState: options.getPackIntakeState } : {}),
     ...(options.getPackChatState ? { getPackChatState: options.getPackChatState } : {}),
+    ...(options.onPackChatStateChange ? { onPackChatStateChange: options.onPackChatStateChange } : {}),
     ...(options.onFocusPackChat ? { onFocusPackChat: options.onFocusPackChat } : {}),
+    ...(options.onBeforeCanvasEdit ? { onBeforeCanvasEdit: options.onBeforeCanvasEdit } : {}),
     ...(options.onStartPackIntake ? { onStartPackIntake: options.onStartPackIntake } : {}),
     ...(options.onOpenPackIntake ? { onOpenPackIntake: options.onOpenPackIntake } : {}),
     ...(options.onSavePackIntake ? { onSavePackIntake: options.onSavePackIntake } : {}),
@@ -1074,12 +1087,15 @@ test("icon collection scope stays editable in the Pack Canvas", async (t) => {
   selectIconPackKind(harness.root);
   await flushPromises();
   assert.equal(intakeState.current?.scope.productName, "Reusable UI Resources");
-  assert.equal(findById(harness.root, "pack-create-product-name")?.value, "Reusable UI Resources");
-  assert.equal(findById(harness.root, "pack-create-version")?.value, "2.0.0");
-  assert.equal(findById(harness.root, "pack-create-intended-contents")?.value,
+  assert.equal(findByFocus(harness.root, "pack-intake-canvas-productName")?.innerText,
+    "Reusable UI Resources");
+  assert.equal(findByFocus(harness.root, "pack-intake-canvas-version")?.innerText, "2.0.0");
+  assert.equal(findByFocus(harness.root, "pack-intake-canvas-intendedContents")?.innerText,
     "An icon resource collection for interface design.");
-  findById(harness.root, "pack-create-product-name")!.value = "Updated UI Resources";
-  findButton(harness.root, "Apply scope edits").click();
+  const productEditor = findByFocus(harness.root, "pack-intake-canvas-productName")!;
+  productEditor.innerText = "Updated UI Resources";
+  productEditor.dispatch("input");
+  productEditor.dispatch("blur");
   await flushPromises();
   assert.equal(intakeState.current?.scope.productName, "Updated UI Resources");
   assert.equal(intakeState.current?.revision, 1);
@@ -1134,7 +1150,7 @@ test("icon rights review uses accepted Chat details and keeps author approval ex
   const licenseText = "The source terms allow inclusion.";
   const restrictions = ["Keep attribution with the collection."];
   const attribution = "Source repository";
-  const chatState = makePackChatState(snapshot.workspaceId, [
+  let chatState = makePackChatState(snapshot.workspaceId, [
     makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, {
       kind: "review-rights",
       assetId,
@@ -1144,9 +1160,21 @@ test("icon rights review uses accepted Chat details and keeps author approval ex
     }),
   ]);
   let captured: unknown = null;
+  const updatedLicense = "Updated source terms allow inclusion.";
   const harness = createMounted({
     getPackIconCollection: async () => snapshot,
     getPackChatState: () => chatState,
+    onPackChatStateChange: (state) => { chatState = state; },
+    updatePackChatFromCanvas: async (request) => {
+      const accepted = makeAcceptedPackChange(
+        snapshot.workspaceId,
+        snapshot.revision,
+        request.change,
+        "canvas-rights-ui",
+      );
+      chatState = { ...chatState, revision: chatState.revision + 1, changeSets: [...chatState.changeSets, accepted] };
+      return chatState;
+    },
     reviewPackIconRights: async (request) => {
       captured = request;
       return snapshot;
@@ -1155,11 +1183,21 @@ test("icon rights review uses accepted Chat details and keeps author approval ex
   t.after(harness.dispose);
   await flushPromises();
 
-  const review = findButton(harness.root, "Record review for navigation");
+  let review = findButton(harness.root, "Record review for navigation");
   assert.equal(review.disabled, true);
-  assert.equal(findByFocus(harness.root, `icon-rights-license-${assetId}`)?.value, licenseText);
-  assert.equal(findByFocus(harness.root, `icon-rights-restrictions-${assetId}`)?.value, restrictions[0]);
-  assert.equal(findByFocus(harness.root, `icon-rights-attribution-${assetId}`)?.value, attribution);
+  assert.equal(findByFocus(harness.root, `icon-rights-license-${assetId}`)?.innerText, licenseText);
+  assert.equal(findByFocus(harness.root, `icon-rights-restrictions-${assetId}`)?.innerText, restrictions[0]);
+  assert.equal(findByFocus(harness.root, `icon-rights-attribution-${assetId}`)?.innerText, attribution);
+  const licenseEditor = findByFocus(harness.root, `icon-rights-license-${assetId}`)!;
+  licenseEditor.innerText = updatedLicense;
+  licenseEditor.dispatch("input");
+  licenseEditor.dispatch("blur");
+  await flushPromises();
+  assert.equal(findButton(harness.root, "Record review for navigation").disabled, true);
+  assert.equal(findByFocus(harness.root, `icon-rights-license-${assetId}`)?.innerText, updatedLicense);
+  review = findButton(harness.root, "Record review for navigation");
+  assert.equal(harness.root.descendants().some((element) =>
+    element.tagName === "button" && element.textContent === "Apply rights details"), false);
 
   const checkboxes = harness.root.descendants().filter((element) =>
     element.tagName === "input" && element.type === "checkbox"
@@ -1192,7 +1230,7 @@ test("icon rights review uses accepted Chat details and keeps author approval ex
     },
     assetId,
     contentReviewed: true,
-    licenseText,
+    licenseText: updatedLicense,
     restrictions,
     attribution,
     allowPackAsset: true,
@@ -1201,29 +1239,58 @@ test("icon rights review uses accepted Chat details and keeps author approval ex
 
 test("icon file intake uses the accepted Chat source before opening the host picker", async (t) => {
   const snapshot = makeIconSnapshot();
-  const chatState = makePackChatState(snapshot.workspaceId, [
+  let chatState = makePackChatState(snapshot.workspaceId, [
     makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, {
       kind: "set-source-label",
       sourceLabel: "Source repository",
     }),
   ]);
   let requests = 0;
+  const canvasEdits: Parameters<PackCreatorOptions["api"]["updatePackChatFromCanvas"]>[0][] = [];
+  let requestRunning = true;
   const harness = createMounted({
     getPackIconCollection: async () => snapshot,
     getPackChatState: () => chatState,
+    onPackChatStateChange: (state) => { chatState = state; },
+    onBeforeCanvasEdit: async () => { requestRunning = false; },
+    updatePackChatFromCanvas: async (request) => {
+      canvasEdits.push(request);
+      const accepted = makeAcceptedPackChange(
+        snapshot.workspaceId,
+        snapshot.revision,
+        request.change,
+        "canvas-source-ui",
+      );
+      chatState = { ...chatState, revision: chatState.revision + 1, changeSets: [...chatState.changeSets, accepted] };
+      return chatState;
+    },
     addPackIconFiles: async (request) => {
       requests++;
-      assert.equal(request.sourceLabel, "Source repository");
+      assert.equal(request.sourceLabel, "First-party icon set");
       return snapshot;
     },
   });
   t.after(harness.dispose);
   await flushPromises();
 
+  const source = findByFocus(harness.root, "icon-source-label")!;
+  assert.equal(source.innerText, "Source repository");
+  source.innerText = "First-party icon set";
+  source.dispatch("input");
+  assert.equal(requestRunning, false);
+  source.dispatch("blur");
+  await flushPromises();
+  assert.equal(canvasEdits[0]?.change.kind, "set-source-label");
+  if (canvasEdits[0]?.change.kind === "set-source-label") {
+    assert.equal(canvasEdits[0].change.sourceLabel, "First-party icon set");
+  }
+  assert.equal(findByFocus(harness.root, "icon-source-label")?.innerText, "First-party icon set");
+
   const choose = findButton(harness.root, "Choose icon files");
   assert.equal(choose.disabled, false);
-  assert.equal(findById(harness.root, "pack-icon-source-label"), undefined);
-  assert.match(harness.root.textContent, /Source: Source repository/u);
+  assert.equal(harness.root.descendants().some((element) =>
+    element.tagName === "button" && element.textContent === "Apply source"), false);
+  assert.match(harness.root.textContent, /Source: First-party icon set/u);
   assert.match(harness.root.textContent, /Stage 1 of 4 · Add original icon files/u);
   choose.click();
   await flushPromises();
@@ -1479,8 +1546,8 @@ test("New Pack starts a Chat intake without a blocking product or surface form",
 
   assert.equal(starts, 1);
   assert.match(intakeMounted.root.textContent, /Describe the Pack in Chat/u);
-  assert.equal(findById(intakeMounted.root, "pack-create-product-name")?.value, "");
-  assert.equal(findById(intakeMounted.root, "pack-create-surfaces")?.value, "");
+  assert.equal(findByFocus(intakeMounted.root, "pack-intake-canvas-productName")?.innerText, "");
+  assert.equal(findByFocus(intakeMounted.root, "pack-intake-canvas-surfaces")?.innerText, "");
   assert.equal(findButton(intakeMounted.root, "Create Pack").disabled, true);
   intakeMounted.dispose();
 });
@@ -1627,8 +1694,8 @@ test("incomplete intake saves and reopens while Copilot is disconnected", async 
   findButton(mounted.root, "Open setup").click();
   await flushPromises();
 
-  assert.equal(findById(mounted.root, "pack-create-product-name")?.value, "");
-  assert.equal(findById(mounted.root, "pack-create-surfaces")?.value, "");
+  assert.equal(findByFocus(mounted.root, "pack-intake-canvas-productName")?.innerText, "");
+  assert.equal(findByFocus(mounted.root, "pack-intake-canvas-surfaces")?.innerText, "");
   assert.equal(findButton(mounted.root, "Create Pack").disabled, true);
   assert.match(mounted.root.textContent, /Connect Copilot to continue setup\./u);
   assert.equal(createCalls, 0);
@@ -1662,7 +1729,7 @@ test("Pack Chat migration recovery stays available with a current workspace", as
   mounted.dispose();
 });
 
-test("Pack Chat scope appears in the Canvas and Canvas edits save before creation", async () => {
+test("Pack Chat A2UI scope appears in the Canvas and Canvas edits save before creation", async () => {
   let intake: PackIntakeStateV1 | null = null;
   let requested: PackIntakeCreateRequestV1 | null = null;
   const createdBase = makeSnapshot("workspace-created-from-intake", 0, null);
@@ -1711,19 +1778,23 @@ test("Pack Chat scope appears in the Canvas and Canvas edits save before creatio
   findButton(mounted.root, "New Pack").click();
   await flushPromises();
   assert.equal(mounted.root.querySelector("h1")?.textContent, "New Pack");
-  assert.equal(findById(mounted.root, "pack-create-product-name")?.value, "");
+  assert.equal(findByFocus(mounted.root, "pack-intake-canvas-productName")?.innerText, "");
   assert.equal(findButton(mounted.root, "Create Pack").disabled, true);
   intake = makePackIntake("intake-confirmed", "Confirmed product",
     ["Overview", "List"], ["https://example.com/docs/"], 3);
   mounted.dispose.refresh();
   await flushPromises();
-  assert.equal(findById(mounted.root, "pack-create-product-name")?.value, "Confirmed product");
-  assert.equal(findById(mounted.root, "pack-create-surfaces")?.value, "Overview\nList");
-  assert.equal(findById(mounted.root, "pack-create-references")?.value, "https://example.com/docs/");
+  assert.equal(findByFocus(mounted.root, "pack-intake-canvas-productName")?.innerText, "Confirmed product");
+  assert.equal(findByFocus(mounted.root, "pack-intake-canvas-surfaces")?.innerText, "Overview\nList");
+  assert.equal(findByFocus(mounted.root, "pack-intake-canvas-references")?.innerText,
+    "https://example.com/docs/");
   assert.equal(findButton(mounted.root, "Create Pack").disabled, false);
 
-  findById(mounted.root, "pack-create-product-name")!.value = "Canvas-edited product";
-  findButton(mounted.root, "Apply scope edits").click();
+  const productEditor = findByFocus(mounted.root, "pack-intake-canvas-productName")!;
+  productEditor.innerText = "Canvas-edited product";
+  productEditor.dispatch("input");
+  assert.equal(intake?.revision, 3);
+  productEditor.dispatch("blur");
   await flushPromises();
   assert.equal(intake?.scope.productName, "Canvas-edited product");
   assert.equal(intake?.revision, 4);
@@ -1785,27 +1856,45 @@ test("Pack tabs use the canvas tab bar and the standard canvas controls stay in 
   assert.doesNotMatch(styles, /\.pack-create-form|\.pack-kind-choice/u);
 });
 
-test("the mounted Pack Canvas edits brief values and adds references", async () => {
+test("A2UI scope and direct Canvas edits stay bound without fixed data-entry forms", async () => {
   const initial = makeSnapshot("workspace-brief", 3, null);
   initial.brief.sourceIds = ["reference-ui"];
-  let addedUrl = "";
+  let chatContext = "";
+  let stoppedRequest = false;
   const mounted = createMounted({
     getPackWorkspace: async () => initial,
     getPackReferences: () => [{ referenceId: "reference-ui", url: "https://example.test/known" }],
-    addPackReference: async (url) => {
-      addedUrl = url;
-      return "reference-added";
+    onFocusPackChat: (context) => {
+      chatContext = context ?? "";
     },
+    onBeforeCanvasEdit: async () => {
+      stoppedRequest = true;
+    },
+    sendPackCreatorCommand: async (command) => ({
+      ...initial,
+      revision: command.binding.expectedWorkspaceRevision + 1,
+      brief: command.kind === "update-brief" ? command.brief : initial.brief,
+    }),
   });
   await flushPromises();
 
-  assert.equal(findByFocus(mounted.root, "pack-brief-product")?.value, initial.brief.product.name);
-  assert.equal(findByFocus(mounted.root, "pack-brief-request")?.value, initial.brief.request);
+  assert.equal(findByFocus(mounted.root, "pack-brief-canvas-product")?.innerText, initial.brief.product.name);
+  assert.equal(findByFocus(mounted.root, "pack-brief-canvas-request")?.innerText, initial.brief.request);
   assert.match(mounted.root.textContent, /https:\/\/example\.test\/known/u);
-  findByFocus(mounted.root, "pack-brief-product")!.value = "Canvas product";
-  findByFocus(mounted.root, "pack-brief-request")!.value = "Canvas request";
-  findByFocus(mounted.root, "pack-brief-surfaces")!.value = "Canvas overview";
-  findButton(mounted.root, "Apply brief edits").click();
+  const productEditor = findByFocus(mounted.root, "pack-brief-canvas-product")!;
+  const requestEditor = findByFocus(mounted.root, "pack-brief-canvas-request")!;
+  const surfacesEditor = findByFocus(mounted.root, "pack-brief-canvas-surfaces")!;
+  stoppedRequest = false;
+  productEditor.innerText = "Canvas product";
+  productEditor.dispatch("input");
+  requestEditor.innerText = "Canvas request";
+  requestEditor.dispatch("input");
+  surfacesEditor.innerText = "Canvas overview";
+  surfacesEditor.dispatch("input");
+  await flushPromises();
+  assert.equal(stoppedRequest, true);
+  assert.equal(mounted.commands.some((command) => command.kind === "update-brief"), false);
+  productEditor.dispatch("blur");
   await flushPromises();
   const briefCommand = mounted.commands.find((command) => command.kind === "update-brief");
   assert.ok(briefCommand && briefCommand.kind === "update-brief");
@@ -1813,16 +1902,81 @@ test("the mounted Pack Canvas edits brief values and adds references", async () 
   assert.equal(briefCommand.brief.request, "Canvas request");
   assert.equal(JSON.stringify(briefCommand.brief.surfaces.map((surface) => surface.description)),
     JSON.stringify(["Canvas overview"]));
-
-  const referenceInput = findByFocus(mounted.root, "pack-reference-url");
-  assert.ok(referenceInput);
-  referenceInput.value = "https://example.test/new";
-  referenceInput.dispatch("input");
-  findButton(mounted.root, "Add reference").click();
+  mounted.dispose.refresh();
+  assert.equal(findByFocus(mounted.root, "pack-brief-canvas-product")?.innerText, "Canvas product");
+  findButton(mounted.root, "Add a reference in Pack Chat").click();
   await flushPromises();
-  assert.equal(addedUrl, "https://example.test/new");
-  assert.match(mounted.root.textContent, /Reference added to the Pack Canvas\./u);
-  assert.match(mounted.root.textContent, new RegExp(initial.brief.product.name));
+  assert.match(chatContext, /Add a reference URL/u);
+  assert.doesNotMatch(mounted.root.textContent, /Apply brief edits|Reference URL\s*$/u);
+  mounted.dispose();
+});
+
+test("Canvas conflicts survive rerender and keep both Chat and Canvas values", async () => {
+  const initial = makeSnapshot("workspace-canvas-conflict", 3, null);
+  let latest = initial;
+  const saved = { brief: null as PackBriefV1 | null };
+  const mounted = createMounted({
+    getPackWorkspace: async () => latest,
+    sendPackCreatorCommand: async (command) => {
+      if (command.kind === "update-brief") saved.brief = command.brief;
+      latest = {
+        ...latest,
+        revision: command.binding.expectedWorkspaceRevision + 1,
+        brief: command.kind === "update-brief" ? command.brief : latest.brief,
+      };
+      return latest;
+    },
+  });
+  await flushPromises();
+
+  const product = findByFocus(mounted.root, "pack-brief-canvas-product")!;
+  product.innerText = "Canvas product";
+  product.dispatch("input");
+  latest = {
+    ...latest,
+    revision: latest.revision + 1,
+    brief: { ...latest.brief, product: { ...latest.brief.product, name: "Pack Chat product" } },
+  };
+  mounted.emit(latest);
+  await flushPromises();
+
+  assert.equal(findByFocus(mounted.root, "pack-brief-canvas-product")?.innerText, "Canvas product");
+  assert.match(mounted.root.textContent, /Pack Chat product/u);
+  assert.match(mounted.root.textContent, /Canvas product/u);
+  findButton(mounted.root, "Keep Canvas edits").click();
+  await flushPromises();
+
+  assert.equal(saved.brief?.product.name, "Canvas product");
+  assert.equal(latest.brief.product.name, "Canvas product");
+  mounted.dispose();
+});
+
+test("Canvas Send flush waits for an in-flight save without a duplicate update", async () => {
+  const initial = makeSnapshot("workspace-canvas-save-race", 3, null);
+  const saveResult = deferred<PackWorkspaceSnapshotV1>();
+  const mounted = createMounted({
+    getPackWorkspace: async () => initial,
+    sendPackCreatorCommand: () => saveResult.promise,
+  });
+  await flushPromises();
+
+  const product = findByFocus(mounted.root, "pack-brief-canvas-product")!;
+  product.innerText = "Canvas product";
+  product.dispatch("input");
+  product.dispatch("blur");
+  const flushed = mounted.dispose.flushCanvasEdits();
+  await flushPromises();
+
+  const updates = mounted.commands.filter((command) => command.kind === "update-brief");
+  assert.equal(updates.length, 1);
+  const update = updates[0];
+  if (!update || update.kind !== "update-brief") assert.fail("Expected one brief update.");
+  saveResult.resolve({
+    ...initial,
+    revision: initial.revision + 1,
+    brief: update.brief,
+  });
+  assert.equal(await flushed, true);
   mounted.dispose();
 });
 
@@ -1896,6 +2050,142 @@ test("the icon workspace shows its close decision and Stay keeps it open", async
 
   assert.match(mounted.root.textContent, /Icon Collection/);
   assert.doesNotMatch(mounted.root.textContent, /Leave icon Pack setup\?/);
+});
+
+test("icon Pack Chat Canvas edits can be discarded or saved before reopening", async (t) => {
+  const snapshot = makeIconSnapshot("icon-workspace-exit");
+  let chatState = makePackChatState(snapshot.workspaceId, [
+    makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, {
+      kind: "set-source-label",
+      sourceLabel: "Saved source",
+    }, "icon-source-saved"),
+  ]);
+  const iconDraft = {
+    workspaceId: snapshot.workspaceId,
+    name: snapshot.brief.product.name,
+    revision: snapshot.revision,
+    candidateName: null,
+    status: "draft" as const,
+  };
+  let changeNumber = 0;
+  const mounted = createMounted({
+    getPackIconCollection: async () => snapshot,
+    loadPackIconCollection: async () => snapshot,
+    listPackIconCollectionDrafts: async () => [iconDraft],
+    getPackChatState: () => chatState,
+    onPackChatStateChange: (state) => { chatState = state; },
+    updatePackChatFromCanvas: async (request) => {
+      const accepted = makeAcceptedPackChange(
+        snapshot.workspaceId,
+        snapshot.revision,
+        request.change,
+        `icon-source-edit-${++changeNumber}`,
+      );
+      chatState = {
+        ...chatState,
+        revision: chatState.revision + 1,
+        changeSets: [...chatState.changeSets, accepted],
+      };
+      return chatState;
+    },
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  const discardedSource = findByFocus(mounted.root, "icon-source-label")!;
+  discardedSource.innerText = "Discarded source";
+  discardedSource.dispatch("input");
+  findButton(mounted.root, "Back to Packs").click();
+  assert.match(mounted.root.textContent, /Discard removes those edits/u);
+  findButton(mounted.root, "Discard changes").click();
+  await flushPromises();
+
+  findButton(mounted.root, "Open draft").click();
+  await flushPromises();
+  assert.equal(findByFocus(mounted.root, "icon-source-label")?.innerText, "Saved source");
+
+  const savedSource = findByFocus(mounted.root, "icon-source-label")!;
+  savedSource.innerText = "Kept source";
+  savedSource.dispatch("input");
+  findButton(mounted.root, "Back to Packs").click();
+  assert.match(mounted.root.textContent, /Save keeps the Pack Chat Canvas edits/u);
+  findButton(mounted.root, "Save changes and leave").click();
+  await flushPromises();
+
+  findButton(mounted.root, "Open draft").click();
+  await flushPromises();
+  assert.equal(findByFocus(mounted.root, "icon-source-label")?.innerText, "Kept source");
+});
+
+test("discarding component Pack Chat Canvas edits clears them before reopening", async (t) => {
+  const snapshot = makeSnapshot("workspace-discard-chat-canvas", 2, null);
+  let chatState = makePackChatState(snapshot.workspaceId, [
+    makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, {
+      kind: "capture-rights",
+      licenseText: "Saved capture terms",
+      restrictions: ["Keep within this Pack."],
+      attribution: "Product team.",
+    }, "capture-rights-saved"),
+  ]);
+  let canvasSaves = 0;
+  const editBoundary = deferred<void>();
+  const mounted = createMounted({
+    getPackWorkspace: async () => null,
+    loadPackWorkspace: async () => snapshot,
+    packOwner: async () => ({
+      workspaceId: snapshot.workspaceId,
+      revision: snapshot.revision,
+      ownerGeneration: 1,
+    }),
+    listPackWorkspaces: async () => [{
+      kind: "draft",
+      workspaceId: snapshot.workspaceId,
+      revision: snapshot.revision,
+      name: snapshot.brief.product.name,
+      brief: snapshot.brief,
+      candidate: null,
+    }],
+    onBeforeCanvasEdit: () => editBoundary.promise,
+    getPackChatState: () => chatState,
+    onPackChatStateChange: (state) => { chatState = state; },
+    updatePackChatFromCanvas: async (request) => {
+      canvasSaves++;
+      const accepted = makeAcceptedPackChange(
+        snapshot.workspaceId,
+        snapshot.revision,
+        request.change,
+        `capture-rights-edit-${canvasSaves}`,
+      );
+      chatState = {
+        ...chatState,
+        revision: chatState.revision + 1,
+        changeSets: [...chatState.changeSets, accepted],
+      };
+      return chatState;
+    },
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  findButton(mounted.root, "Open draft").click();
+  await flushPromises();
+  const license = findByFocus(mounted.root, "capture-rights-license")!;
+  license.innerText = "Discarded capture terms";
+  license.dispatch("input");
+  license.dispatch("blur");
+  findButton(mounted.root, "Back to Packs").click();
+  assert.match(mounted.root.textContent, /Save keeps this revision\. Discard keeps the last saved revision\./u);
+  findButton(mounted.root, "Discard changes").click();
+  await flushPromises();
+  editBoundary.resolve();
+  await flushPromises();
+  assert.equal(canvasSaves, 0);
+
+  assert.match(mounted.root.textContent, /Product UI/u);
+  findButton(mounted.root, "Open draft").click();
+  await flushPromises();
+  assert.equal(findByFocus(mounted.root, "capture-rights-license")?.innerText, "Saved capture terms");
+  assert.equal(canvasSaves, 0);
 });
 
 test("workspace changes reach the reference view and close waits for browser cleanup", async () => {
@@ -2056,6 +2346,7 @@ test("a create event before its result allows the authoritative same-workspace r
   mounted.dispose.refresh();
   await flushPromises();
   findButton(mounted.root, "Create Pack").click();
+  await flushPromises();
 
   mounted.emit(makeSnapshot("workspace-create-race", 0, null));
   const actualIntake = requestedIntake as PackIntakeCreateRequestV1 | null;
@@ -2207,17 +2498,23 @@ test("the Pack editor does not present test browser sources as product reference
 test("capture setup shows accepted Chat values and saves Canvas edits", async (t) => {
   const snapshot = makeSnapshot("workspace-capture-state", 2, null);
   snapshot.brief.sourceIds = ["reference-ui"];
-  const chatState = makeCaptureChatState(snapshot);
-  const canvasEdit: { value: Parameters<PackCreatorOptions["api"]["updatePackChatFromCanvas"]>[0] | null } = {
-    value: null,
-  };
+  let chatState = makeCaptureChatState(snapshot);
+  const canvasEdits: Parameters<PackCreatorOptions["api"]["updatePackChatFromCanvas"]>[0][] = [];
   const mounted = createMounted({
     getPackWorkspace: async () => snapshot,
     getPackChatState: () => chatState,
+    onPackChatStateChange: (state) => { chatState = state; },
     getPackReferences: () => [{ referenceId: "reference-ui", url: "https://example.test/" }],
     getPackBrowserId: () => "browser-ui",
     updatePackChatFromCanvas: async (request) => {
-      canvasEdit.value = request;
+      canvasEdits.push(request);
+      const accepted = makeAcceptedPackChange(
+        snapshot.workspaceId,
+        snapshot.revision,
+        request.change,
+        `canvas-capture-ui-${canvasEdits.length}`,
+      );
+      chatState = { ...chatState, revision: chatState.revision + 1, changeSets: [...chatState.changeSets, accepted] };
       return chatState;
     },
   });
@@ -2226,29 +2523,97 @@ test("capture setup shows accepted Chat values and saves Canvas edits", async (t
 
   const pageState = findByFocus(mounted.root, "capture-page-state");
   assert.ok(pageState);
-  assert.equal(pageState.value, "Signed-in overview");
-  assert.ok(findByFocus(mounted.root, "reference"));
-  assert.ok(findByFocus(mounted.root, "intended-surface"));
-  assert.ok(findByFocus(mounted.root, "render-profile"));
-  assert.equal(findByFocus(mounted.root, "capture-rights-license")?.value, "Local review terms");
+  assert.equal(pageState.innerText, "Signed-in overview");
+  assert.equal(findByFocus(mounted.root, "capture-reference-value")?.value, "reference-ui");
+  assert.equal(findByFocus(mounted.root, "capture-surface-value")?.value, "overview");
+  assert.equal(findByFocus(mounted.root, "capture-profile-value")?.value, "desktop");
+  assert.equal(findByFocus(mounted.root, "capture-rights-license")?.innerText, "Local review terms");
   assert.match(mounted.root.textContent, /Reference: https:\/\/example\.test\//u);
   assert.match(mounted.root.textContent, /Surface: Overview surface/u);
   assert.match(mounted.root.textContent, /Page state: Signed-in overview/u);
   assert.equal(findButton(mounted.root, "Capture page").disabled, false);
 
-  const apply = findButton(mounted.root, "Apply capture details");
-  pageState.value = "";
+  assert.equal(mounted.root.descendants().some((element) =>
+    element.tagName === "button" && element.textContent === "Apply capture details"), false);
+  pageState.innerText = "";
   pageState.dispatch("input");
-  assert.equal(apply.disabled, true);
-  pageState.value = "Overview after navigation";
+  pageState.innerText = "Overview after navigation";
   pageState.dispatch("input");
-  assert.equal(apply.disabled, false);
-  apply.click();
+  pageState.dispatch("blur");
   await flushPromises();
-  assert.equal(canvasEdit.value?.change.kind, "capture-setup");
-  if (canvasEdit.value?.change.kind === "capture-setup") {
-    assert.equal(canvasEdit.value.change.stateDescription, "Overview after navigation");
+  assert.equal(canvasEdits[0]?.change.kind, "capture-setup");
+  if (canvasEdits[0]?.change.kind === "capture-setup") {
+    assert.equal(canvasEdits[0].change.stateDescription, "Overview after navigation");
   }
+  assert.equal(findByFocus(mounted.root, "capture-page-state")?.innerText, "Overview after navigation");
+
+  const license = findByFocus(mounted.root, "capture-rights-license")!;
+  license.innerText = "Updated capture terms.";
+  license.dispatch("input");
+  license.dispatch("blur");
+  await flushPromises();
+  assert.equal(canvasEdits[1]?.change.kind, "capture-rights");
+  if (canvasEdits[1]?.change.kind === "capture-rights") {
+    assert.equal(canvasEdits[1].change.licenseText, "Updated capture terms.");
+  }
+  assert.equal(findByFocus(mounted.root, "capture-rights-license")?.innerText, "Updated capture terms.");
+});
+
+test("capture Canvas keeps a partial edit through rerender and resolves a Chat conflict", async (t) => {
+  const snapshot = makeSnapshot("workspace-capture-conflict", 2, null);
+  snapshot.brief.sourceIds = ["reference-ui"];
+  let chatState = makeCaptureChatState(snapshot);
+  const canvasEdits: Parameters<PackCreatorOptions["api"]["updatePackChatFromCanvas"]>[0][] = [];
+  const mounted = createMounted({
+    getPackWorkspace: async () => snapshot,
+    getPackChatState: () => chatState,
+    onPackChatStateChange: (state) => { chatState = state; },
+    getPackReferences: () => [{ referenceId: "reference-ui", url: "https://example.test/" }],
+    updatePackChatFromCanvas: async (request) => {
+      canvasEdits.push(request);
+      const accepted = makeAcceptedPackChange(
+        snapshot.workspaceId,
+        snapshot.revision,
+        request.change,
+        `canvas-capture-conflict-${canvasEdits.length}`,
+      );
+      chatState = { ...chatState, revision: chatState.revision + 1, changeSets: [...chatState.changeSets, accepted] };
+      return chatState;
+    },
+  });
+  t.after(mounted.dispose);
+  await flushPromises();
+
+  const pageState = findByFocus(mounted.root, "capture-page-state")!;
+  pageState.innerText = "Canvas page-state draft";
+  pageState.dispatch("input");
+  mounted.dispose.refresh();
+  await flushPromises();
+  assert.equal(findByFocus(mounted.root, "capture-page-state")?.innerText, "Canvas page-state draft");
+
+  const chatChange = makeAcceptedPackChange(snapshot.workspaceId, snapshot.revision, {
+    kind: "capture-setup",
+    referenceId: "reference-ui",
+    surfaceId: "overview",
+    profileId: "desktop",
+    stateDescription: "Chat page-state update",
+  }, "capture-setup-chat-conflict");
+  chatState = { ...chatState, revision: chatState.revision + 1, changeSets: [...chatState.changeSets, chatChange] };
+  mounted.dispose.refresh();
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Pack Chat changed page state/u);
+  assert.match(mounted.root.textContent, /Pack Chat: Chat page-state update/u);
+  assert.match(mounted.root.textContent, /Canvas: Canvas page-state draft/u);
+
+  findButton(mounted.root, "Keep Canvas value").click();
+  await flushPromises();
+  const savedCaptureChange = canvasEdits.at(-1)?.change;
+  assert.equal(savedCaptureChange?.kind, "capture-setup");
+  if (savedCaptureChange?.kind === "capture-setup") {
+    assert.equal(savedCaptureChange.stateDescription, "Canvas page-state draft");
+  }
+  assert.equal(findByFocus(mounted.root, "capture-page-state")?.innerText, "Canvas page-state draft");
+  assert.doesNotMatch(mounted.root.textContent, /Pack Chat changed page state/u);
 });
 
 test("redaction canvas supports keyboard drawing and rejects undersized masks", async (t) => {

@@ -8,7 +8,8 @@ const source = readFileSync("src/renderer/index.ts", "utf8");
 const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
 const names = ["updatePackWorkspace", "openPackReference", "closePackWorkspace",
   "runPackOperation", "renderPackReferencePanel", "renderPackChatLiveCard",
-  "queuePackChatDraftSave", "flushPackChatDraft", "savePackIntakeForReturn"];
+  "queuePackChatDraftSave", "flushPackChatDraft", "savePackIntakeForReturn",
+  "preparePackChatMessage", "preparePackIntakeMessage", "renderPackChatA2UISurface"];
 const declarations = names.map((name) => {
   const declaration = parsed.statements.find((item) =>
     ts.isFunctionDeclaration(item) && item.name?.text === name);
@@ -58,7 +59,7 @@ function intakeSaveHarness(options: {
       },
     },
     packIntakeState: initial,
-    packChatWorkspaceSnapshot: null,
+    packChatWorkspaceSnapshot: null as { workspaceId: string; revision: number } | null,
     packChatState: null,
     packChatWorkspaceId: "",
     packChatDraftGeneration: 0,
@@ -110,6 +111,7 @@ function harness() {
   const closed: string[] = [];
   const ownedRequests: unknown[] = [];
   let savedReferences: Array<{ referenceId: string; url: string }> = [];
+  let a2uiOptions: Record<string, (action: string, componentId: string) => unknown> | null = null;
   const chatLiveCard = new FakeElement();
   const api = {
     packWorkspace: {
@@ -133,20 +135,42 @@ function harness() {
     }
   };
   const context = {
-    window: { demoCreator: api },
+    window: {
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      demoCreator: api,
+    },
     packScreen: true, packSnapshot: null as typeof snapshot | null,
     packExitGuard: null as (() => Promise<boolean>) | null,
     packOwner: null as typeof owner | null, packReferences: [] as unknown[],
     packReferenceGeneration: 0, packView: "references", packNotice: "",
     packChatBusy: false, packChatRequestActive: false, packIntakeRequestActive: false,
-    packChatState: null, packChatDraftSaveTimer: null, packChatDraftSaveOperation: null,
+    packChatState: null as any, packChatDraftSaveTimer: null, packChatDraftSaveOperation: null,
     packChatDraftGeneration: 0, packReturnComposer: null, packChatNotice: "",
-    packChatWorkspaceSnapshot: null,
+    packChatWorkspaceSnapshot: null as typeof snapshot | null,
     packIntakeState: null, packIntakeReview: null,
     packChatWorkspaceId: "", packChatReview: null as unknown,
     modelChoices: [],
     chatLiveCard,
     localVoiceController: null,
+    usedPackChatA2UIActions: new Set<string>(),
+    packChatWorkspaceBinding: () => ({
+      workspaceId: owner.workspaceId,
+      expectedWorkspaceRevision: owner.revision,
+      requestId: null,
+      candidateId: null,
+      expectedCandidateRevision: null,
+      candidateHash: null,
+      browserEpoch: null,
+    }),
+    renderA2UISurface: (_root: string, _components: unknown, options: typeof a2uiOptions) => {
+      a2uiOptions = options;
+      return new FakeElement("A2UI");
+    },
+    chatMessageInput: { value: "", focus() {} },
+    composerValueBeforeInput: "",
+    resizeChatComposer: () => {},
+    queuePackChatDraftSave: () => {},
     m1dBrowserPaneOpen: false, m1dBrowserNotice: "",
     canvasPanelCollapsed: false,
     m1dReferenceBrowserState: null as typeof state | null,
@@ -177,17 +201,26 @@ function harness() {
     labelFor: (_label: string, input: FakeElement) => input,
     button: (label: string, action: () => unknown) => new FakeElement(label, action),
     run: async (action: () => unknown) => action(),
-    chatMessageInput: { focus() {} },
     renderChatPanel: () => {},
   };
-  const actions = runInNewContext(`${code}; ({updatePackWorkspace, openPackReference, closePackWorkspace, renderPackReferencePanel, renderPackChatLiveCard})`, context) as {
+  const actions = runInNewContext(`${code}; ({updatePackWorkspace, openPackReference, closePackWorkspace, renderPackReferencePanel, renderPackChatLiveCard, renderPackChatA2UISurface})`, context) as {
     updatePackWorkspace(value: typeof snapshot | null): Promise<void>;
     openPackReference(referenceId: string): Promise<void>;
     closePackWorkspace(): Promise<boolean>;
     renderPackReferencePanel(page: FakeElement): void;
     renderPackChatLiveCard(): void;
+    renderPackChatA2UISurface(surface: {
+      binding: unknown;
+      requestId: string;
+      surfaceId: string;
+      root: string;
+      components: Array<unknown>;
+    }): FakeElement;
   };
-  return { owner, snapshot, state, api, context, actions, closed, cleanup, ownedRequests, chatLiveCard };
+  return {
+    owner, snapshot, state, api, context, actions, closed, cleanup, ownedRequests, chatLiveCard,
+    get a2uiOptions() { return a2uiOptions; },
+  };
 }
 
 test("saved Pack references open in the shared browser without leaving the editor view", async () => {
@@ -219,6 +252,155 @@ test("saved Pack references open in the shared browser without leaving the edito
   assert.equal(h.cleanup.size, 0);
   h.actions.renderPackReferencePanel(panel);
   assert.equal(panel.findId("m1d-reference-browser-viewport"), undefined);
+});
+
+test("Pack Chat A2UI actions reject stale surfaces and ignore replayed choices", () => {
+  const h = harness();
+  const binding = h.context.packChatWorkspaceBinding();
+  h.context.packChatWorkspaceSnapshot = h.snapshot;
+  h.context.packChatState = {
+    workspaceId: h.owner.workspaceId,
+    messages: [{
+      role: "assistant",
+      requestId: "request-a2ui",
+      a2uiSurface: { surfaceId: "surface-a2ui" },
+    }],
+  };
+  const surface = {
+    binding,
+    requestId: "request-a2ui",
+    surfaceId: "surface-a2ui",
+    root: "root",
+    components: [
+      { id: "answer", component: "Button", child: "label" },
+      { id: "label", component: "Text", text: "Use the overview surface" },
+    ],
+  };
+  h.actions.renderPackChatA2UISurface(surface);
+  const action = h.a2uiOptions!;
+  assert.equal(action.isActionCurrent!("answerQuestion", "answer"), true);
+  action.onAction!("answerQuestion", "answer");
+  assert.equal(h.context.chatMessageInput.value, "Use the overview surface");
+  assert.equal(action.isActionCurrent!("answerQuestion", "answer"), false);
+  action.onAction!("answerQuestion", "answer");
+  assert.equal(h.context.chatMessageInput.value, "Use the overview surface");
+
+  h.context.packChatState.messages.push({
+    role: "assistant",
+    requestId: "newer-request",
+    a2uiSurface: { surfaceId: "newer-surface" },
+  });
+  h.actions.renderPackChatA2UISurface(surface);
+  const staleAction = h.a2uiOptions!;
+  assert.equal(staleAction.isActionCurrent!("answerQuestion", "answer"), false);
+  staleAction.onAction!("answerQuestion", "answer");
+  assert.equal(h.context.chatMessageInput.value, "Use the overview surface");
+});
+
+test("Canvas save publishes its new binding before the next Pack Chat Send", async () => {
+  const h = harness();
+  Object.assign(h.context, {
+    packChatWorkspaceId: h.snapshot.workspaceId,
+    packChatState: { workspaceId: h.snapshot.workspaceId, draft: "Use the edited values." },
+  });
+  h.owner.revision = h.snapshot.revision + 1;
+  const updated = { ...h.snapshot, revision: h.owner.revision };
+  const updating = h.actions.updatePackWorkspace(updated);
+
+  const published = h.context.packChatWorkspaceSnapshot as { revision: number } | null;
+  assert.equal(published?.revision, updated.revision);
+  await updating;
+});
+
+test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
+  const snapshot = { workspaceId: "workspace", revision: 1 };
+  let latestSnapshot = snapshot;
+  const chatState = { workspaceId: "workspace", draft: "" };
+  const sent: unknown[] = [];
+  const context = {
+    window: { demoCreator: {
+      preparePackChat: async (request: unknown) => { sent.push(request); return {}; },
+      loadPackChat: async () => chatState,
+    } },
+    packChatWorkspaceSnapshot: snapshot,
+    packChatState: chatState,
+    packChatBusy: false,
+    copilotReady: true,
+    selectedModelId: "model-live",
+    localVoiceController: null,
+    packChatDraftSaveTimer: null,
+    packChatReview: null,
+    packChatNotice: "",
+    chatMessageInput: { value: "Use the edited Canvas values." },
+    packChatWorkspaceBinding: (value: typeof snapshot) => ({
+      workspaceId: value.workspaceId,
+      expectedWorkspaceRevision: value.revision,
+    }),
+    replacePackChatState: () => {},
+    renderChatPanel: () => {},
+    disposePackCreator: {
+      flushCanvasEdits: async () => {
+        latestSnapshot = { ...snapshot, revision: 2 };
+        Object.assign(context, { packChatWorkspaceSnapshot: latestSnapshot });
+        return true;
+      },
+    },
+  };
+  const actions = runInNewContext(`${code}; ({preparePackChatMessage})`, context) as {
+    preparePackChatMessage(): Promise<void>;
+  };
+
+  await actions.preparePackChatMessage();
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{
+    binding: { workspaceId: "workspace", expectedWorkspaceRevision: 2 },
+    message: "Use the edited Canvas values.",
+    modelId: "model-live",
+  }]);
+});
+
+test("Pack intake Send uses the scope revision saved by the Canvas flush", async () => {
+  const intake = { intakeId: "intake", revision: 1, draft: "" };
+  let latestIntake = intake;
+  const sent: unknown[] = [];
+  const context = {
+    window: {
+      clearTimeout: () => {},
+      demoCreator: {
+        preparePackIntake: async (request: unknown) => { sent.push(request); return {}; },
+        getPackIntake: async () => latestIntake,
+      },
+    },
+    packIntakeState: intake,
+    packChatWorkspaceSnapshot: null,
+    packChatBusy: false,
+    copilotReady: true,
+    selectedModelId: "model-live",
+    localVoiceController: null,
+    packChatDraftSaveTimer: null,
+    packIntakeReview: null,
+    packChatNotice: "",
+    chatMessageInput: { value: "Use the edited scope." },
+    renderChatPanel: () => {},
+    disposePackCreator: {
+      flushCanvasEdits: async () => {
+        latestIntake = { ...intake, revision: 2 };
+        Object.assign(context, { packIntakeState: latestIntake });
+        return true;
+      },
+      refresh: () => {},
+    },
+  };
+  const actions = runInNewContext(`${code}; ({preparePackIntakeMessage})`, context) as {
+    preparePackIntakeMessage(): Promise<void>;
+  };
+
+  await actions.preparePackIntakeMessage();
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{
+    intakeId: "intake",
+    revision: 2,
+    message: "Use the edited scope.",
+    modelId: "model-live",
+  }]);
 });
 
 test("a stale owner during opening closes the browser rather than showing it", async () => {
