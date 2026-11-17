@@ -190,6 +190,7 @@ interface ActivePreview {
   effectiveMode?: "sandboxed" | "non-sandboxed";
   preferenceRevision?: number;
   handle?: PackPreviewHostHandle;
+  closingForWorkspace?: boolean;
 }
 
 function previewMode(active: ActivePreview): {
@@ -1704,7 +1705,7 @@ export class PackCreatorService {
   handlePreviewEvent(value: unknown): void {
     const raw = packPreviewEventSchemaV1.parse(value);
     const active = this.activePreview;
-    if (!active || !this.isCurrentPreviewBinding(raw.binding)) return;
+    if (!active || active.closingForWorkspace || !this.isCurrentPreviewBinding(raw.binding)) return;
     const event = validatePackPreviewEvent(raw, active.binding, active.component) as PackPreviewEventV1;
     if (event.kind === "ready") {
       this.setSnapshot({
@@ -1786,7 +1787,7 @@ export class PackCreatorService {
     reason: "stale" | "timeout" | "crash" | "policy" | "closed",
   ): void {
     const active = this.activePreview;
-    if (!active || !same(active.binding, binding)) return;
+    if (!active || active.closingForWorkspace || !same(active.binding, binding)) return;
     const code: PackFindingV1["code"] = reason === "stale" ? "stale-identity"
       : reason === "timeout" ? "preview-timeout"
       : reason === "crash" ? "preview-crash"
@@ -1803,9 +1804,15 @@ export class PackCreatorService {
   async closePreviewForWorkspace(): Promise<void> {
     const active = this.activePreview;
     if (!active) return;
-    this.activePreview = undefined;
-    if (active.handle) await active.handle.close();
-    else await this.dependencies.previewHost?.closeBinding(active.binding);
+    active.closingForWorkspace = true;
+    try {
+      if (active.handle) await active.handle.close();
+      else await this.dependencies.previewHost?.closeBinding(active.binding);
+    } catch (error) {
+      active.closingForWorkspace = false;
+      throw error;
+    }
+    if (this.activePreview === active) this.activePreview = undefined;
   }
 
   private createPreviewInput(

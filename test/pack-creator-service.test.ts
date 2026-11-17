@@ -4,6 +4,7 @@ import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import type { PackEvidenceReceiptV1 } from "../src/shared/packs.js";
 import { PackCreatorService, type PackCreatorServiceDependencies } from "../src/main/pack-creator-service.js";
 import type { PackBuildService, PackBuildOutcomeV1 } from "../src/main/pack-build-service.js";
+import { PackPreviewIsolationError } from "../src/main/pack-preview-host.js";
 import type { PackStore } from "../src/main/pack-store.js";
 import {
   makeBinding,
@@ -135,6 +136,83 @@ test("stale preview cleanup failures are reported without changing the new works
       console.error = previousError;
     }
   }
+});
+
+test("retries workspace preview cleanup after cleanup is unconfirmed", async () => {
+  const workspace = makeWorkspace();
+  let cleanupCalls = 0;
+  let openCalls = 0;
+  const previewHost = {
+    async open() {
+      openCalls += 1;
+      throw new Error("The preview must not open.");
+    },
+    async closeBinding() {
+      cleanupCalls += 1;
+      if (cleanupCalls === 1) {
+        throw new PackPreviewIsolationError("The Pack preview may still be running.", "cleanup-unconfirmed");
+      }
+    },
+  };
+  const { service } = createService({ snapshot: workspace, previewHost });
+  const binding = {
+    workspaceId: workspace.workspaceId,
+    workspaceRevision: workspace.revision,
+    requestId: "request-synthetic",
+    candidateId: "candidate-synthetic",
+    candidateRevision: 1,
+    candidateHash: "a".repeat(64),
+    buildHash: "b".repeat(64),
+    epoch: 1,
+  };
+  (service as unknown as { activePreview: unknown }).activePreview = { binding };
+
+  await assert.rejects(
+    service.closePreviewForWorkspace(),
+    (error: unknown) => error instanceof PackPreviewIsolationError && error.code === "cleanup-unconfirmed",
+  );
+  await assert.rejects(
+    service.requestPreview(makeBinding(workspace), "overview", "desktop-light"),
+    /Close the current Pack preview before opening another/,
+  );
+  assert.equal(openCalls, 0);
+
+  await service.closePreviewForWorkspace();
+  assert.equal(cleanupCalls, 2);
+});
+
+test("successful workspace preview close does not retry cleanup", async () => {
+  const workspace = makeWorkspace();
+  let cleanupCalls = 0;
+  let service!: PackCreatorService;
+  const binding = {
+    workspaceId: workspace.workspaceId,
+    workspaceRevision: workspace.revision,
+    requestId: "request-synthetic",
+    candidateId: "candidate-synthetic",
+    candidateRevision: 1,
+    candidateHash: "a".repeat(64),
+    buildHash: "b".repeat(64),
+    epoch: 1,
+  };
+  const previewHost = {
+    async open() { throw new Error("The preview must not open."); },
+    async closeBinding() {
+      cleanupCalls += 1;
+      service.handlePreviewEvent({ schemaVersion: 1, binding, kind: "closed", reason: null });
+      service.handlePreviewClosed(binding, "closed");
+    },
+  };
+  service = createService({ snapshot: workspace, previewHost }).service;
+  (service as unknown as { activePreview: unknown }).activePreview = {
+    binding,
+    component: makeCandidate(workspace).components[0],
+  };
+
+  await service.closePreviewForWorkspace();
+  await service.closePreviewForWorkspace();
+  assert.equal(cleanupCalls, 1);
+  assert.equal(service.currentSnapshot().preview.status, workspace.preview.status);
 });
 
 test("generates and materializes a validated editable draft from reviewed selected evidence", async () => {
