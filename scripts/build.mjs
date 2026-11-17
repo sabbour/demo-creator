@@ -121,6 +121,16 @@ await build({
 });
 
 await build({
+  entryPoints: ["src/main/app.ts"],
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  target: "node20.19",
+  external: ["electron", "@github/copilot-sdk", "@microsoft/mxc-sdk", "@resvg/resvg-js", "playwright-core"],
+  outfile: "dist/main/app.js"
+});
+
+await build({
   entryPoints: ["src/main/voice-foundry-worker.mts"],
   bundle: true,
   platform: "node",

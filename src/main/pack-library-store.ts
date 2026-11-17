@@ -646,14 +646,18 @@ export class PackLibraryStore {
   private async atomicWrite(target: string, bytes: Buffer, signal?: AbortSignal): Promise<void> {
     if (await this.readRegularFile(target)) throw new Error("A Pack library record already exists.");
     const temporary = `${target}.${randomUUID()}.tmp`;
-    await this.fileSystem.writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
+    let written = false;
     try {
+      await this.fileSystem.writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
+      written = true;
       const staged = await this.readRegularFile(temporary);
       if (!staged?.equals(bytes)) throw new Error("The staged Pack library record did not verify.");
       if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
       await this.fileSystem.rename(temporary, target);
     } catch (error) {
-      await this.fileSystem.unlink(temporary).catch(() => undefined);
+      if (written || !(typeof error === "object" && error !== null && "code" in error && error.code === "EEXIST")) {
+        await this.fileSystem.unlink(temporary).catch(() => undefined);
+      }
       throw error;
     }
   }

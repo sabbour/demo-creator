@@ -135,20 +135,31 @@ test("the helper app entry is copied and unpacked for a separate Electron launch
 });
 
 test("the helper switch dispatches before normal app setup", async () => {
-  const source = await readFile(path.join(process.cwd(), "src", "main", "index.ts"), "utf8");
-  const dispatch = source.indexOf("if (process.argv.includes(packPreviewHelperSwitchV1))");
-  const loadHelper = source.indexOf("dispatchPackPreviewHelperV1(");
+  const entry = await readFile(path.join(process.cwd(), "src", "main", "index.ts"), "utf8");
+  const app = await readFile(path.join(process.cwd(), "src", "main", "app.ts"), "utf8");
+  const build = await readFile(path.join(process.cwd(), "scripts", "build.mjs"), "utf8");
+  const dispatch = entry.indexOf("if (process.argv.includes(packPreviewHelperSwitchV1))");
+  const loadHelper = entry.indexOf("dispatchPackPreviewHelperV1(");
+  const loadApp = entry.indexOf('requireFromApp("./app.js")');
+  const entryImports = [...entry.matchAll(/from "([^"]+)";/gu)]
+    .map((match) => match[1])
+    .sort();
   assert.ok(dispatch >= 0);
   assert.ok(loadHelper > dispatch);
-  assert.ok(source.indexOf('app.isPackaged ? `${appPath}.unpacked` : appPath', dispatch) < loadHelper);
-  assert.ok(source.indexOf("createRequire(__filename)", loadHelper) > loadHelper);
-  assert.ok(source.indexOf('console.error("Could not load the Pack preview helper:"', loadHelper) > loadHelper);
+  assert.ok(entry.indexOf('app.isPackaged ? `${appPath}.unpacked` : appPath', dispatch) < loadHelper);
+  assert.ok(entry.indexOf("createRequire(__filename)") < dispatch);
+  assert.ok(entry.indexOf('console.error("Could not load the Pack preview helper:"', loadHelper) > loadHelper);
+  assert.ok(loadApp > dispatch);
+  assert.ok(entry.indexOf("} else {", dispatch) < loadApp);
+  assert.deepEqual(entryImports, ["./pack-preview-dispatch.js", "electron", "node:module", "node:path"].sort());
   for (const startup of [
     'app.setPath("userData"',
     "app.requestSingleInstanceLock()",
     "new ProjectStore()",
     "new BrowserWindow({",
   ]) {
-    assert.ok(source.indexOf(startup) > loadHelper, `${startup} must follow the helper dispatch`);
+    assert.ok(app.includes(startup), `${startup} must remain in normal app startup`);
+    assert.equal(entry.includes(startup), false, `${startup} must not load before helper dispatch`);
   }
+  assert.match(build, /entryPoints: \["src\/main\/app\.ts"\][\s\S]*outfile: "dist\/main\/app\.js"/);
 });

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import type { BuildResult } from "esbuild";
@@ -368,6 +370,208 @@ function withPackVersion(draft: PackDraftPackageV1, version: string): PackDraftP
     manifestYaml: stringifyPackManifestYaml(manifest, sha256),
   };
 }
+
+function packageHash(draft: PackDraftPackageV1): string {
+  return computePackContentHash(new TextEncoder().encode(draft.manifestYaml), draft.manifest.files, sha256);
+}
+
+test("saves incomplete rights and fidelity results without installing them", async (t) => {
+  const { builtSnapshot, builtDraft, executableDraft } = await makeExecutableFixture();
+  const root = path.join(process.cwd(), `.pack-library-test-${randomUUID()}`);
+  await fs.mkdir(root);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const library = new PackLibraryStore(root);
+  const prior = await library.accept(executableDraft, packageHash(executableDraft), "local-author", "2026-01-01T00:00:00.000Z");
+  const priorPackage = await library.load(prior.packId, prior.version);
+  const store = new PackStore(root);
+  await store.saveDraft(builtSnapshot, builtDraft, {
+    workspaceRevision: 0, candidateId: null, candidateRevision: null, candidateHash: null,
+  });
+
+  const checkDraft = async (rightsStatus: string, fidelityStatus: string) => {
+    const saved = await store.loadWorkspace(builtSnapshot.workspaceId);
+    assert.ok(saved?.draftPackage);
+    assert.equal(saved.draftPackage.manifest.validation.find((result) => result.check === "rights")?.status, rightsStatus);
+    assert.equal(saved.draftPackage.manifest.validation.find((result) => result.check === "fidelity")?.status, fidelityStatus);
+    if (rightsStatus === "passing" || fidelityStatus === "passing") {
+      for (const result of saved.draftPackage.manifest.validation) {
+        if (result.check !== "rights" && result.check !== "fidelity") assert.equal(result.status, "passing", result.check);
+      }
+    }
+    const nextVersion = withPackVersion(saved.draftPackage, "0.1.1");
+    await assert.rejects(
+      library.accept(nextVersion, packageHash(nextVersion), "local-author", "2026-01-02T00:00:00.000Z"),
+      /draft cannot enter the accepted library/i,
+    );
+    assert.equal(await library.load(prior.packId, "0.1.1"), null);
+    assert.deepEqual(await library.listRecords(), [prior]);
+    assert.deepEqual(await library.load(prior.packId, prior.version), priorPackage);
+  };
+  await checkDraft("not-run", "not-run");
+
+  let fidelityStatus: "passing" | "blocked" | "not-run" = "passing";
+  const imagePath = builtDraft.manifest.references.find((receipt) => receipt.representation === "screenshot")!.filePath;
+  const image = builtDraft.files.find((file) => file.path === imagePath)!.bytes;
+  const creator = new PackCreatorService(builtSnapshot, {
+    model: { isModelAvailable: () => false, async generatePackCandidate() { throw new Error("Not used."); } },
+    evidenceReader: { async read() { throw new Error("Not used."); } },
+    store,
+    acceptanceChecks: {
+      async runFidelity(draft) {
+        const profileIds = draft.manifest.compatibility.renderProfiles.map((profile) => profile.profileId);
+        return {
+          status: fidelityStatus,
+          reason: fidelityStatus === "passing" ? null : "Fidelity evidence is incomplete.",
+          evidence: profileIds.flatMap((profileId) => [
+            { label: `${profileId}-overlay`, mime: "image/png" as const, bytes: image },
+            { label: `${profileId}-side-by-side`, mime: "image/png" as const, bytes: image },
+          ]),
+          fidelityThreshold: 0.9,
+          profileIds,
+        };
+      },
+      async runIsolation() {
+        return {
+          status: "passing",
+          reason: null,
+          evidence: [{
+            label: "storage-test-isolation",
+            mime: "text/plain",
+            bytes: new TextEncoder().encode("Synthetic storage-test evidence."),
+          }],
+          effectiveMode: "sandboxed",
+        };
+      },
+    },
+  }, builtDraft);
+  const validated = await creator.validateCandidate(makeBinding(builtSnapshot));
+  await creator.saveDraft(makeBinding(validated));
+  await checkDraft("blocked", "passing");
+
+  const rightsReviewed = creator.reviewPackRights({
+    licenseText: "Synthetic persistence-test license.",
+    restrictions: ["Fixture use only."],
+    attribution: "Synthetic persistence-test evidence.",
+    confirmRedistributionRights: true,
+  }, makeBinding(validated));
+  fidelityStatus = "blocked";
+  const fidelityBlocked = await creator.validateCandidate(makeBinding(rightsReviewed));
+  await creator.saveDraft(makeBinding(fidelityBlocked));
+  await checkDraft("passing", "blocked");
+  fidelityStatus = "not-run";
+  const fidelityNotRun = await creator.validateCandidate(makeBinding(fidelityBlocked));
+  await creator.saveDraft(makeBinding(fidelityNotRun));
+  await checkDraft("passing", "not-run");
+});
+
+test("interrupted file writes leave prior acceptance intact and allow a verified retry", async (t) => {
+  const { executableDraft } = await makeExecutableFixture();
+  const root = path.join(process.cwd(), `.pack-library-test-${randomUUID()}`);
+  await fs.mkdir(root);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  let failure: "package" | "record" | "rename" | "collision" | null = null;
+  let collisionPath = "";
+  const fileSystem: PackLibraryFileSystem = {
+    mkdir: (directory, options) => fs.mkdir(directory, options),
+    readdir: (directory) => fs.readdir(directory, { withFileTypes: true }),
+    lstat: (file) => fs.lstat(file),
+    readFile: (file) => fs.readFile(file),
+    async writeFile(file, data, options) {
+      if (failure === "collision" && file.includes(`${path.sep}records${path.sep}`) && file.endsWith(".tmp")) {
+        failure = null;
+        collisionPath = file;
+        await fs.writeFile(file, "existing file", options);
+        throw Object.assign(new Error("Record file already exists."), { code: "EEXIST" });
+      }
+      const interrupt = failure === "package" && file.includes(`${path.sep}staging${path.sep}`) ||
+        failure === "record" && file.includes(`${path.sep}records${path.sep}`) && file.endsWith(".tmp");
+      if (interrupt) {
+        failure = null;
+        await fs.writeFile(file, data.subarray(0, Math.max(1, Math.floor(data.byteLength / 2))), options);
+        throw Object.assign(new Error("Interrupted write."), { code: "EIO" });
+      }
+      await fs.writeFile(file, data, options);
+    },
+    async rename(from, to) {
+      if (failure === "rename" && path.dirname(to).endsWith(`${path.sep}records`)) {
+        failure = null;
+        throw Object.assign(new Error("Interrupted record rename."), { code: "EIO" });
+      }
+      await fs.rename(from, to);
+    },
+    unlink: (file) => fs.unlink(file),
+    rm: (target, options) => fs.rm(target, options),
+  };
+  const library = new PackLibraryStore(root, fileSystem);
+  const prior = await library.accept(executableDraft, packageHash(executableDraft), "local-author", "2026-01-01T00:00:00.000Z");
+  const priorPackage = await library.load(prior.packId, prior.version);
+  const records = path.join(root, "pack-library", "records");
+  const priorFiles = await fs.readdir(records);
+  for (const [index, interruption] of (["package", "record", "rename"] as const).entries()) {
+    const next = withPackVersion(executableDraft, `0.1.${index + 1}`);
+    failure = interruption;
+    await assert.rejects(
+      library.accept(next, packageHash(next), "local-author", "2026-01-02T00:00:00.000Z"),
+      /Interrupted/i,
+    );
+    assert.equal(await library.load(prior.packId, next.manifest.identity.version), null);
+    assert.deepEqual(await library.listRecords(), [prior]);
+    assert.deepEqual(await fs.readdir(records), priorFiles);
+    assert.deepEqual(await fs.readdir(path.join(root, "pack-library", "staging")), []);
+    assert.deepEqual(await library.load(prior.packId, prior.version), priorPackage);
+  }
+  const collision = withPackVersion(executableDraft, "0.1.4");
+  failure = "collision";
+  await assert.rejects(
+    library.accept(collision, packageHash(collision), "local-author", "2026-01-02T00:00:00.000Z"),
+    /already exists/i,
+  );
+  assert.equal(await fs.readFile(collisionPath, "utf8"), "existing file");
+  assert.equal(await library.load(prior.packId, "0.1.4"), null);
+  assert.deepEqual(await library.listRecords(), [prior]);
+  const retry = withPackVersion(executableDraft, "0.1.2");
+  const accepted = await library.accept(retry, packageHash(retry), "local-author", "2026-01-03T00:00:00.000Z");
+  assert.equal((await library.load(prior.packId, "0.1.2"))?.record.contentHash, accepted.contentHash);
+  assert.deepEqual(await library.load(prior.packId, prior.version), priorPackage);
+});
+
+test("rejects stale approval and changed same-version evidence bytes", async (t) => {
+  const { executableDraft } = await makeExecutableFixture();
+  const root = path.join(process.cwd(), `.pack-library-test-${randomUUID()}`);
+  await fs.mkdir(root);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const library = new PackLibraryStore(root);
+  const hash = packageHash(executableDraft);
+  const prior = await library.accept(executableDraft, hash, "local-author", "2026-01-01T00:00:00.000Z");
+  const priorPackage = await library.load(prior.packId, prior.version);
+  const changed = structuredClone(executableDraft);
+  const evidence = changed.files.find((file) => file.path.startsWith("checks/isolation/"))!;
+  evidence.bytes = new TextEncoder().encode("Changed isolation evidence.");
+  const evidenceInfo = changed.manifest.files.find((file) => file.path === evidence.path)!;
+  evidenceInfo.byteCount = evidence.bytes.byteLength;
+  evidenceInfo.sha256 = sha256(evidence.bytes);
+  const report = changed.files.find((file) => file.path === "checks/isolation.json")!;
+  const artifact = JSON.parse(new TextDecoder().decode(report.bytes));
+  const reportEvidence = artifact.evidence.find((item: { path: string }) => item.path === evidence.path);
+  reportEvidence.byteCount = evidenceInfo.byteCount;
+  reportEvidence.sha256 = evidenceInfo.sha256;
+  report.bytes = new TextEncoder().encode(JSON.stringify(artifact));
+  const reportInfo = changed.manifest.files.find((file) => file.path === report.path)!;
+  reportInfo.byteCount = report.bytes.byteLength;
+  reportInfo.sha256 = sha256(report.bytes);
+  changed.manifestYaml = stringifyPackManifestYaml(changed.manifest, sha256);
+  const changedHash = packageHash(changed);
+  assert.notEqual(changedHash, hash);
+  validatePackPackageBytes(new TextEncoder().encode(changed.manifestYaml),
+    changed.files.map((file) => ({ ...file, kind: "file" as const })), sha256);
+
+  await assert.rejects(library.accept(changed, hash, "local-author", "2026-01-02T00:00:00.000Z"),
+    /Pack changed before library acceptance/i);
+  await assert.rejects(library.accept(changed, changedHash, "local-author", "2026-01-02T00:00:00.000Z"),
+    /different Pack version is already accepted/i);
+  assert.deepEqual(await library.listRecords(), [prior]);
+  assert.deepEqual(await library.load(prior.packId, prior.version), priorPackage);
+});
 
 test("publishes the accepted record last and recovers a verified package after record-write failure", async () => {
   const { snapshot, sourceDraft, builtSnapshot, builtDraft, executableDraft: packageDraft } = await makeExecutableFixture();

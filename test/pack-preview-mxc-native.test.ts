@@ -274,7 +274,10 @@ test("packaged Electron helper renders synthetic content inside the MXC processc
       tempDirectory: ownedRoot,
       systemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows",
     };
-    const command = createPackPreviewHelperCommandV1(runtimePaths);
+    const command = createPackPreviewHelperCommandV1(runtimePaths).replace(
+      quoteWindowsArgument(helperAppDirectory),
+      `--enable-logging=stderr --v=0 ${quoteWindowsArgument(helperAppDirectory)}`,
+    );
     const request = createMxcPackPreviewRequestV1(command, runtimePaths, scratchDirectory);
     const probe = sdk.probe(request);
     assert.equal(probe.error, undefined);
