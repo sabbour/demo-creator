@@ -11,6 +11,14 @@ dist/
 build/
 out/
 *.tsbuildinfo
+/release*/
+win-unpacked/
+*.asar
+
+# Packaging diagnostics and recovery scratch
+/.mxc-packaged-helper-build-*/
+/.pack-runtime-*/
+/.dc-slice-recovery/
 
 # Test and coverage output
 coverage/
@@ -20,6 +28,8 @@ playwright-report/
 blob-report/
 test/artifacts/
 test/.electron-smoke-workspace/
+test/.test-data/
+test/.test-work-*/
 
 # Caches
 .cache/
