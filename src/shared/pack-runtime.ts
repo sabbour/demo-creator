@@ -66,13 +66,13 @@ export const packPreviewStateSchemaV1 = z.discriminatedUnion("status", [
   z.strictObject({
     schemaVersion: z.literal(1), status: z.enum(["blocked", "closed", "failed"]),
     binding: packPreviewBindingSchemaV1.nullable(), findings: z.array(packFindingSchemaV1).min(1).max(packLimitsV1.diagnostics),
-    effectiveMode: z.enum(["sandboxed", "non-sandboxed"]).optional(),
+    effectiveMode: z.enum(["sandboxed", "split-sandboxed", "non-sandboxed"]).optional(),
     preferenceRevision: z.number().int().min(0).optional(),
   }),
   z.strictObject({
     schemaVersion: z.literal(1), status: z.enum(["initializing", "ready"]),
     binding: packPreviewBindingSchemaV1, findings: z.array(packFindingSchemaV1).max(packLimitsV1.diagnostics),
-    effectiveMode: z.enum(["sandboxed", "non-sandboxed"]).optional(),
+    effectiveMode: z.enum(["sandboxed", "split-sandboxed", "non-sandboxed"]).optional(),
     preferenceRevision: z.number().int().min(0).optional(),
   }),
 ]);

@@ -8,8 +8,6 @@ import {
 
 const requireFromApp = createRequire(__filename);
 
-console.error("Pack preview entry arguments:", JSON.stringify(process.argv));
-
 if (process.argv.includes(packPreviewHelperSwitchV1)) {
   const appPath = app.getAppPath();
   const root = app.isPackaged ? `${appPath}.unpacked` : appPath;

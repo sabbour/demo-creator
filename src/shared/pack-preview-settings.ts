@@ -10,7 +10,7 @@ export const packPreviewSettingsStatusSchemaV1 = z.strictObject({
     state: z.enum(["checking", "supported", "unsupported", "failed"]),
     reason: z.string().min(1).max(512),
   }),
-  effectiveMode: z.enum(["sandboxed", "non-sandboxed"]).nullable(),
+  effectiveMode: z.enum(["split-sandboxed", "non-sandboxed"]).nullable(),
 });
 export type PackPreviewSettingsStatusV1 = z.infer<typeof packPreviewSettingsStatusSchemaV1>;
 

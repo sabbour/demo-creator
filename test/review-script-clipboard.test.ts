@@ -231,7 +231,7 @@ test("review script IPC writes both formats once for a trusted caller", async ()
 test("review script IPC falls back once and reports a double failure", async () => {
   const writes: unknown[] = [];
   const { handler, trustedEvent } = createHarness({
-    write: () => {
+    write: async () => {
       writes.push(["formatted"]);
       throw new Error("Formatted clipboard write failed.");
     },
@@ -242,11 +242,11 @@ test("review script IPC falls back once and reports a double failure", async () 
 
   const failures: string[] = [];
   const failed = createHarness({
-    write: () => {
+    write: async () => {
       failures.push("formatted");
       throw new Error("Formatted clipboard write failed.");
     },
-    writeText: () => {
+    writeText: async () => {
       failures.push("plain");
       throw new Error("Plain clipboard write failed.");
     }

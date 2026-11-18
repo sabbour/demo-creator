@@ -338,7 +338,7 @@ async function makeExecutableFixture(): Promise<{
             mime: "text/plain",
             bytes: new TextEncoder().encode("Synthetic storage-test evidence."),
           }],
-          effectiveMode: "sandboxed",
+          effectiveMode: "split-sandboxed",
         };
       },
     },
@@ -360,6 +360,67 @@ async function makeExecutableFixture(): Promise<{
     executableDraft,
   };
 }
+
+test("new isolation evidence requires split sandboxing and reads legacy sandboxed reports", async () => {
+  const { builtSnapshot, builtDraft, executableDraft } = await makeExecutableFixture();
+  let saved: PackDraftPackageV1 | undefined;
+  const store = {
+    async saveDraft(_snapshot: PackWorkspaceSnapshotV1, draft: PackDraftPackageV1) {
+      saved = draft;
+    },
+  } as unknown as PackStore;
+  const creator = new PackCreatorService(builtSnapshot, {
+    model: {
+      isModelAvailable: () => false,
+      async generatePackCandidate() { throw new Error("Not used."); },
+    },
+    evidenceReader: { async read() { throw new Error("Not used."); } },
+    store,
+    acceptanceChecks: {
+      async runIsolation() {
+        return {
+          status: "passing",
+          reason: null,
+          evidence: [{
+            label: "legacy-isolation-result",
+            mime: "text/plain",
+            bytes: new TextEncoder().encode("Synthetic evidence."),
+          }],
+          effectiveMode: "sandboxed",
+        };
+      },
+    },
+  }, builtDraft);
+  const reviewed = creator.reviewPackRights({
+    licenseText: "Synthetic persistence-test license.",
+    restrictions: ["Fixture use only."],
+    attribution: "Synthetic persistence-test evidence.",
+    confirmRedistributionRights: true,
+  }, makeBinding(builtSnapshot));
+  const validated = await creator.validateCandidate(makeBinding(reviewed));
+  await creator.saveDraft(makeBinding(validated));
+  const isolationReport = JSON.parse(new TextDecoder().decode(
+    saved!.files.find((file) => file.path === "checks/isolation.json")!.bytes,
+  )) as { effectiveMode: string | null; status: string };
+  assert.equal(isolationReport.status, "blocked");
+  assert.equal(isolationReport.effectiveMode, null);
+
+  const legacy = structuredClone(executableDraft);
+  const legacyReport = legacy.files.find((file) => file.path === "checks/isolation.json")!;
+  const legacyArtifact = JSON.parse(new TextDecoder().decode(legacyReport.bytes)) as { effectiveMode: string };
+  legacyArtifact.effectiveMode = "sandboxed";
+  legacyReport.bytes = new TextEncoder().encode(JSON.stringify(legacyArtifact));
+  const legacyRecord = legacy.manifest.files.find((file) => file.path === legacyReport.path)!;
+  legacyRecord.byteCount = legacyReport.bytes.byteLength;
+  legacyRecord.sha256 = sha256(legacyReport.bytes);
+  legacy.manifestYaml = stringifyPackManifestYaml(legacy.manifest, sha256);
+  const parsed = validatePackPackageBytes(
+    new TextEncoder().encode(legacy.manifestYaml),
+    legacy.files.map((file) => ({ ...file, kind: "file" as const })),
+    sha256,
+  );
+  assert.equal(parsed.manifest.validation.find((record) => record.check === "isolation")?.status, "passing");
+});
 
 function withPackVersion(draft: PackDraftPackageV1, version: string): PackDraftPackageV1 {
   const manifest = structuredClone(draft.manifest);
@@ -439,7 +500,7 @@ test("saves incomplete rights and fidelity results without installing them", asy
             mime: "text/plain",
             bytes: new TextEncoder().encode("Synthetic storage-test evidence."),
           }],
-          effectiveMode: "sandboxed",
+          effectiveMode: "split-sandboxed",
         };
       },
     },

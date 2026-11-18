@@ -20,7 +20,9 @@ export function packPreviewExecutionModeText(preview: PackPreviewStateV1): strin
   if (!("effectiveMode" in preview) || !preview.effectiveMode) return "Execution mode: not assigned.";
   return preview.effectiveMode === "non-sandboxed"
     ? "Execution mode: non-isolated."
-    : "MXC requested; capability checked.";
+    : preview.effectiveMode === "split-sandboxed"
+      ? "Execution mode: MXC build worker; Chromium-sandboxed renderer outside MXC."
+      : "Execution mode: sandboxed.";
 }
 
 export interface PackPreviewSettingsControl {
@@ -75,11 +77,11 @@ export function createPackPreviewSettingsControl(
     const warningCallouts: HTMLElement[] = [];
 
     if (settings) {
-      const isolationUnavailable = settings.mode === "isolated" && settings.effectiveMode !== "sandboxed";
+      const isolationUnavailable = settings.mode === "isolated" && settings.effectiveMode !== "split-sandboxed";
       const currentMode = settings.mode === "non-isolated"
         ? "Pack previews run without isolation for this app session."
-        : settings.effectiveMode === "sandboxed"
-          ? "Pack previews use isolation for this app session."
+        : settings.effectiveMode === "split-sandboxed"
+          ? `Pack builds run in MXC. Generated browser code runs in a separate Chromium-sandboxed renderer outside MXC. ${settings.capability.reason}`
           : `Isolated preview is selected, but isolation is unavailable. Preview is blocked. ${settings.capability.reason}`;
       if (isolationUnavailable) {
         warningCallouts.push(fluentWarningCallout(currentMode));

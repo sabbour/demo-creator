@@ -2,8 +2,8 @@ import { build } from "esbuild";
 import { loadPolicy } from "@open-policy-agent/opa-wasm";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { relative, resolve, sep } from "node:path";
 import { ensureWebView2Sdk } from "./webview2-sdk.mjs";
 
 const root = process.cwd();
@@ -159,6 +159,34 @@ await build({
   external: ["electron", "@microsoft/mxc-sdk"],
   outfile: "dist/main/pack-preview-helper.js"
 });
+await build({
+  entryPoints: ["src/main/pack-build-worker-entry.ts"],
+  bundle: true,
+  platform: "node",
+  format: "cjs",
+  target: "node20.19",
+  external: ["esbuild"],
+  outfile: "dist/main/pack-build-worker.js"
+});
+if (process.platform === "win32") {
+  const workerArtifacts = [
+    "dist/main/pack-build-worker.js",
+    "node_modules/@esbuild/win32-x64/esbuild.exe"
+  ];
+  const compilerVersion = JSON.parse(await readFile(resolve(root, "node_modules", "esbuild", "package.json"), "utf8")).version;
+  await writeFile(resolve(output, "main", "pack-build-worker.manifest.json"), JSON.stringify({
+    schemaVersion: 1,
+    compilerVersion,
+    artifacts: await Promise.all(workerArtifacts.map(async (artifactPath) => {
+      const bytes = await readFile(resolve(root, ...artifactPath.split("/")));
+      return {
+        path: artifactPath,
+        byteLength: bytes.byteLength,
+        sha256: createHash("sha256").update(bytes).digest("hex")
+      };
+    }))
+  }, null, 2) + "\n");
+}
 await mkdir(resolve(output, "pack-preview-helper-app"), { recursive: true });
 await cp("src/main/pack-preview-helper-app/package.json", "dist/pack-preview-helper-app/package.json");
 await build({
@@ -194,3 +222,45 @@ await cp("src/renderer/styles.css", "dist/renderer/styles.css");
 await cp("src/renderer/pack-creator.css", "dist/renderer/pack-creator.css");
 await cp("src/renderer/icon-licenses.txt", "dist/renderer/icon-licenses.txt");
 await cp("THIRD_PARTY_NOTICES.md", "dist/THIRD_PARTY_NOTICES.md");
+
+const inputPaths = [...new Set([
+  ...(await listFiles(resolve(root, "src"))),
+  ...(await listFiles(resolve(root, "scripts"))),
+  ...(await listFiles(resolve(root, "third-party", "dictation"))),
+  ...(await listFiles(resolve(root, "native"), true)),
+  resolve(root, "package.json"),
+  resolve(root, "package-lock.json"),
+  resolve(root, "THIRD_PARTY_NOTICES.md"),
+])].sort();
+const outputPaths = (await listFiles(output)).filter((path) =>
+  path !== resolve(output, "main", "pack-native-build.manifest.json"),
+);
+const hashFiles = async (paths) => {
+  const records = [];
+  for (const path of paths) {
+    const bytes = await readFile(path);
+    records.push({
+      path: relative(root, path).split(sep).join("/"),
+      byteLength: bytes.byteLength,
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+    });
+  }
+  return records;
+};
+await writeFile(resolve(output, "main", "pack-native-build.manifest.json"), JSON.stringify({
+  schemaVersion: 1,
+  inputs: await hashFiles(inputPaths),
+  outputs: await hashFiles(outputPaths),
+}, null, 2) + "\n");
+
+async function listFiles(directory, skipBuildDirectories = false) {
+  const entries = await readdir(directory, { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    if (skipBuildDirectories && entry.isDirectory() && ["build", "node_modules"].includes(entry.name)) continue;
+    const path = resolve(directory, entry.name);
+    if (entry.isDirectory()) files.push(...await listFiles(path, skipBuildDirectories));
+    else files.push(path);
+  }
+  return files;
+}

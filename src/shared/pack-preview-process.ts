@@ -177,7 +177,7 @@ export interface PackPreviewProcessLeaseV1 {
   readonly binding: PackPreviewBindingV1;
   readonly generation: number;
   readonly identity: string;
-  readonly mode?: "sandboxed" | "non-sandboxed";
+  readonly mode?: "sandboxed" | "split-sandboxed" | "non-sandboxed";
   readonly preferenceRevision?: number;
   readonly pipe: PackPreviewProcessPipeV1;
   terminateAndWait(): Promise<boolean>;

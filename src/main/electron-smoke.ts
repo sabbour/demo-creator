@@ -501,6 +501,8 @@ export async function runElectronSmoke(
     focusedControl: "close-settings",
     categories: [
       { id: "settings-category-copilot", current: "page" },
+      { id: "settings-category-voice", current: "false" },
+      { id: "settings-category-pack-preview", current: "false" },
       { id: "settings-category-video", current: "false" },
       { id: "settings-category-permissions", current: "false" }
     ],
@@ -549,6 +551,14 @@ export async function runElectronSmoke(
   window.webContents.sendInputEvent({ type: "keyUp", keyCode: "TAB" });
   await waitFor(window, 'document.activeElement?.id === "settings-category-copilot"',
     "Copilot category Tab focus");
+  window.webContents.sendInputEvent({ type: "keyDown", keyCode: "TAB" });
+  window.webContents.sendInputEvent({ type: "keyUp", keyCode: "TAB" });
+  await waitFor(window, 'document.activeElement?.id === "settings-category-voice"',
+    "Voice category Tab focus");
+  window.webContents.sendInputEvent({ type: "keyDown", keyCode: "TAB" });
+  window.webContents.sendInputEvent({ type: "keyUp", keyCode: "TAB" });
+  await waitFor(window, 'document.activeElement?.id === "settings-category-pack-preview"',
+    "Pack preview category Tab focus");
   window.webContents.sendInputEvent({ type: "keyDown", keyCode: "TAB" });
   window.webContents.sendInputEvent({ type: "keyUp", keyCode: "TAB" });
   await waitFor(window, 'document.activeElement?.id === "settings-category-video"',
@@ -5835,7 +5845,7 @@ async function saveProjectResourceEnrichmentOff(
   await waitFor(window, 'document.querySelector("#settings-dialog")?.open', "project Settings");
   await waitFor(window, 'document.querySelector("#project-enrichment-toggle")', "project enrichment setting");
   assert.equal(await evaluate(window, `
-    return document.querySelector("#settings-project-path")?.textContent === ${JSON.stringify(projectFilePath)}
+    return document.querySelector("#settings-project-path input")?.value === ${JSON.stringify(projectFilePath)}
   `), true, "Settings must target the open project.");
   const setting = await evaluate<{ checked: boolean; status: string }>(window, `return {
     checked: document.querySelector("#project-enrichment-toggle")?.checked,

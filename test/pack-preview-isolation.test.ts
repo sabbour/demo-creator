@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
+  createPackBuildWorkerCommandV1,
   createPackPreviewHelperCommandV1,
   createMxcPackPreviewRequestV1,
   MxcPackPreviewIsolation,
   MxcSdkPackPreviewBackend,
   PackPreviewIsolationUnavailableError,
+  packBuildWorkerIdentityV1,
   packPreviewHelperIdentityV1,
   type MxcOwnedHelperProcessPortV1,
   type MxcRequestedPolicyV1,
@@ -14,7 +16,10 @@ import {
   type MxcSdkPackPreviewBackendOptionsV1,
   type PackPreviewIsolationRequestV1,
 } from "../src/main/mxc-pack-preview-isolation.js";
-import { PackPreviewLauncherV1 } from "../src/main/pack-preview-launcher.js";
+import {
+  PackPreviewLauncherV1,
+  PackSplitPreviewIsolationV1,
+} from "../src/main/pack-preview-launcher.js";
 import { PackPreviewSettingsStore } from "../src/main/pack-preview-settings-store.js";
 import type { PackPreviewBindingV1 } from "../src/shared/pack-runtime.js";
 import type { ContainerRequest, ProbeOutput, ProcessContainerConfig } from "@microsoft/mxc-sdk/v1";
@@ -32,6 +37,7 @@ const binding: PackPreviewBindingV1 = {
 
 const runtimePaths = {
   appRuntimePaths: ["C:\\app\\resources\\app.asar.unpacked", "C:\\app\\resources\\app.asar", "C:\\app"],
+  appRuntimeDirectory: "C:\\app\\resources\\app.asar.unpacked",
   helperAppDirectory: "C:\\app\\resources\\app.asar.unpacked\\dist\\pack-preview-helper-app",
   helperScriptPath: "C:\\app\\resources\\app.asar.unpacked\\dist\\main\\pack-preview-helper.js",
   executablePath: "C:\\app\\DemoCreator.exe",
@@ -112,6 +118,85 @@ function errorWithCode(code: string) {
   return (error: unknown) =>
     error instanceof PackPreviewIsolationUnavailableError && error.code === code;
 }
+
+test("split preview has a closed admission gate and does not fall back", async () => {
+  const calls: string[] = [];
+  const display = {
+    async ensureReady() { calls.push("display-ready"); },
+    async launch(request: PackPreviewIsolationRequestV1) {
+      calls.push("display-launch");
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "display-helper",
+        pipe: makeProcess().pipe,
+        terminateAndWait: async () => true,
+      };
+    },
+  };
+  const settings = new PackPreviewSettingsStore("win32", "26.13.0", async () => ({
+    state: "supported",
+    reason: "Synthetic capability.",
+  }));
+  const split = new PackSplitPreviewIsolationV1(
+    { async ensureReady() { calls.push("worker-ready"); } },
+    display,
+  );
+  const launcher = new PackPreviewLauncherV1(settings, split, display);
+  const launch = (generation: number) => ({
+    binding,
+    generation,
+    signal: new AbortController().signal,
+  });
+
+  await assert.rejects(launcher.launch(launch(1)), errorWithCode("runtime-acceptance-pending"));
+  assert.equal(calls.includes("display-launch"), false);
+
+  await settings.setEnabled(0, false);
+  const explicitNonIsolated = await launcher.launch(launch(2));
+  assert.equal(explicitNonIsolated.mode, "non-sandboxed");
+  assert.equal(calls.filter((call) => call === "display-launch").length, 1);
+  assert.equal(await explicitNonIsolated.terminateAndWait(), true);
+});
+
+test("accepted split preview checks both leases and reports its split boundary", async () => {
+  const calls: string[] = [];
+  const display = {
+    async ensureReady() { calls.push("display-ready"); },
+    async launch(request: PackPreviewIsolationRequestV1) {
+      calls.push("display-launch");
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "display-helper",
+        pipe: makeProcess().pipe,
+        terminateAndWait: async () => true,
+      };
+    },
+  };
+  const settings = new PackPreviewSettingsStore("win32", "26.13.0", async () => ({
+    state: "supported",
+    reason: "Synthetic capability.",
+  }));
+  const split = new PackSplitPreviewIsolationV1(
+    { async ensureReady() { calls.push("worker-ready"); } },
+    display,
+    "accepted",
+  );
+  const launcher = new PackPreviewLauncherV1(settings, split, display);
+  const lease = await launcher.launch({
+    binding,
+    generation: 1,
+    signal: new AbortController().signal,
+  });
+
+  assert.equal(lease.mode, "split-sandboxed");
+  assert.deepEqual(calls, [
+    "worker-ready", "display-ready", "display-ready",
+    "worker-ready", "display-ready", "display-launch",
+  ]);
+  assert.equal(await lease.terminateAndWait(), true);
+});
 
 test("production caller stays disabled until MXC runtime acceptance", async () => {
   let loaded = false;
@@ -236,6 +321,34 @@ test("Node 24 runtime boundaries preserve pending acceptance", async () => {
       assert.equal(loaded, false);
     }
   }
+});
+
+test("MXC worker request uses fixed Node mode, empty capabilities, denied network, and a build deadline", () => {
+  const workerPaths = {
+    ...runtimePaths,
+    buildWorkerScriptPath: "C:\\app\\resources\\app.asar.unpacked\\dist\\main\\pack-build-worker.js",
+    appPackagePath: "C:\\app\\resources\\app.asar\\package.json",
+  };
+  const command = createPackBuildWorkerCommandV1(workerPaths);
+  const request = createMxcPackPreviewRequestV1(command, workerPaths, scratchDirectory, true);
+  assert.equal(command, `"${workerPaths.executablePath}" "${workerPaths.buildWorkerScriptPath}"`);
+  assert.equal(request.command, command);
+  assert.equal(request.containment?.type, "processcontainer");
+  assert.deepEqual(request.containment?.type === "processcontainer" ? request.containment.config : undefined, {
+    learningMode: false,
+    capabilities: [],
+  });
+  assert.deepEqual(request.network, {
+    egress: { default: "deny" },
+    ingress: { default: "deny", hostLoopback: "deny" },
+  });
+  assert.equal(request.timeoutMs, 30_000);
+  assert.equal(request.inheritDefaultEnvironment, false);
+  assert.equal(request.environment?.ELECTRON_RUN_AS_NODE, "1");
+  assert.equal(request.environment?.DEMO_CREATOR_APP_PACKAGE_PATH, workerPaths.appPackagePath);
+  assert.equal(request.environment?.DEMO_CREATOR_APP_RUNTIME_DIRECTORY, workerPaths.appRuntimeDirectory);
+  assert.equal(request.filesystem?.readwritePaths?.[0], scratchDirectory);
+  assert.equal(packBuildWorkerIdentityV1, "dist/main/pack-build-worker.js");
 });
 
 test("MXC capability status probes the requested policy without spawning a helper", async () => {

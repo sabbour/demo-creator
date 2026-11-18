@@ -173,12 +173,15 @@ function assetFixture(cssText: string): PackPreviewHostOpenV1 {
 
 class FakeContents {
   readonly listeners = new Map<string, Listener[]>();
+  readonly mainFrame = { url: "" };
   sent: Array<{ channel: string; value: unknown }> = [];
   windowOpenHandler: (() => { action: "deny" }) | undefined;
+  webrtcPolicy: string | undefined;
   destroyed = false;
 
   send(channel: string, value: unknown): void { this.sent.push({ channel, value }); }
   setWindowOpenHandler(handler: () => { action: "deny" }): void { this.windowOpenHandler = handler; }
+  setWebRTCIPHandlingPolicy(policy: "disable_non_proxied_udp"): void { this.webrtcPolicy = policy; }
   isDestroyed(): boolean { return this.destroyed; }
   on(event: string, listener: Listener): void {
     this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]);
@@ -193,9 +196,15 @@ class FakeWindow {
   url = "";
   shown = 0;
   destroyed = false;
+  menu: unknown = "default";
   closedListener: (() => void) | undefined;
-  loadURL(url: string): Promise<void> { this.url = url; return Promise.resolve(); }
+  loadURL(url: string): Promise<void> {
+    this.url = url;
+    this.webContents.mainFrame.url = url;
+    return Promise.resolve();
+  }
   show(): void { this.shown += 1; }
+  setMenu(menu: null): void { this.menu = menu; }
   close(): void {
     this.destroyed = true;
     this.webContents.destroyed = true;
@@ -207,7 +216,7 @@ class FakeWindow {
 
 class FakeSession {
   requestFilter: { urls: string[] } | undefined;
-  requestListener: ((details: { url: string }, callback: (response: { cancel: boolean }) => void) => void) | null = null;
+  requestListener: ((details: { url: string; method: string }, callback: (response: { cancel: boolean }) => void) => void) | null = null;
   protocolHandler: ((request: { url: string; method: string }) => Response) | undefined;
   protocolScheme: string | undefined;
   permissionRequestHandler: Listener | null = null;
@@ -220,7 +229,7 @@ class FakeSession {
   webRequest = {
     onBeforeRequest: (
       filter: { urls: string[] },
-      listener: ((details: { url: string }, callback: (response: { cancel: boolean }) => void) => void) | null,
+      listener: ((details: { url: string; method: string }, callback: (response: { cancel: boolean }) => void) => void) | null,
     ) => {
       this.requestFilter = filter;
       this.requestListener = listener;
@@ -287,6 +296,7 @@ function makeHarness(options: {
     },
     clearInterval: () => { watchdogCleared = true; },
   });
+
   return {
     host,
     sessions,
@@ -304,12 +314,20 @@ function makeHarness(options: {
 }
 
 function emitReady(window: FakeWindow, binding: PackPreviewBindingV1): void {
-  window.webContents.emit("ipc-message", undefined, packPreviewChannels.event, {
+  window.webContents.emit("ipc-message", ipcEvent(window.webContents), packPreviewChannels.event, {
     schemaVersion: 1,
     binding,
     kind: "ready",
     componentId: "overview",
   });
+}
+
+function ipcEvent(
+  contents: FakeContents,
+  sender: unknown = contents,
+  senderFrame: FakeContents["mainFrame"] | null = contents.mainFrame,
+) {
+  return { sender, senderFrame };
 }
 
 test("production preview remains unavailable until an MXC enforcement adapter is supplied", async () => {
@@ -359,11 +377,15 @@ test("preview uses a sandboxed window, scoped resources, strict CSP, and denies 
   assert.equal(preferences.sandbox, true);
   assert.equal(preferences.contextIsolation, true);
   assert.equal(preferences.nodeIntegration, false);
+  assert.equal(preferences.devTools, false);
   assert.equal(preferences.webSecurity, true);
   assert.equal(preferences.webviewTag, false);
+  assert.equal(preferences.disableBlinkFeatures, "WebRTC");
   assert.equal(preferences.allowRunningInsecureContent, false);
   assert.equal(preferences.preload, "C:\\app\\dist\\preload\\pack-preview.cjs");
+  assert.equal(window.menu, null);
   assert.equal(window.shown, 0);
+  assert.equal(window.webContents.webrtcPolicy, "disable_non_proxied_udp");
 
   window.webContents.emit("did-finish-load");
   assert.equal(window.webContents.sent[0]?.channel, packPreviewChannels.command);
@@ -378,8 +400,12 @@ test("preview uses a sandboxed window, scoped resources, strict CSP, and denies 
   assert.doesNotMatch(csp, /unsafe-(?:eval|inline)/);
   assert.match(csp, /connect-src 'none'/);
   assert.match(csp, /frame-ancestors 'none'/);
+  assert.match(page.headers.get("permissions-policy") ?? "", /fullscreen=\(\)/);
   assert.match(pageText, /HTMLInputElement\.prototype/);
   assert.match(pageText, /showOpenFilePicker/);
+  assert.match(pageText, /RTCPeerConnection/);
+  assert.match(pageText, /XMLHttpRequest/);
+  assert.match(pageText, /WebSocket/);
   assert.match(page.headers.get("permissions-policy") ?? "", /clipboard-read=\(\)/);
   assert.equal(page.headers.get("x-content-type-options"), "nosniff");
   const bootstrapUrl = window.url.replace("/index.html", "/preview-bootstrap.js");
@@ -388,11 +414,11 @@ test("preview uses a sandboxed window, scoped resources, strict CSP, and denies 
   assert.equal(await bootstrap.text(), "globalThis.previewFixture = true;");
 
   let requestCancelled: boolean | undefined;
-  session.requestListener!({ url: window.url }, ({ cancel }) => {
+  session.requestListener!({ url: window.url, method: "GET" }, ({ cancel }) => {
     requestCancelled = cancel;
   });
   assert.equal(requestCancelled, false);
-  session.requestListener!({ url: "https://example.invalid/" }, ({ cancel }) => {
+  session.requestListener!({ url: "https://example.invalid/", method: "GET" }, ({ cancel }) => {
     requestCancelled = cancel;
   });
   assert.equal(requestCancelled, true);
@@ -410,6 +436,34 @@ test("preview uses a sandboxed window, scoped resources, strict CSP, and denies 
   await handle.close();
 });
 
+test("preview rejects non-GET requests even for an inventoried URL", async () => {
+  const harness = makeHarness();
+  const handle = await harness.host.open(fixture());
+  const session = harness.sessions[0]!;
+  const window = harness.windows[0]!;
+  let requestCancelled: boolean | undefined;
+  session.requestListener!({ url: window.url, method: "POST" }, ({ cancel }) => {
+    requestCancelled = cancel;
+  });
+  assert.equal(requestCancelled, true);
+  await handle.close();
+});
+
+test("preview blocks clipboard shortcuts and the native context menu", async () => {
+  const harness = makeHarness();
+  const handle = await harness.host.open(fixture());
+  const window = harness.windows[0]!;
+  let prevented = false;
+  window.webContents.emit("before-input-event", { preventDefault: () => { prevented = true; } }, {
+    key: "v", control: true, meta: false, shift: false,
+  });
+  assert.equal(prevented, true);
+  prevented = false;
+  window.webContents.emit("context-menu", { preventDefault: () => { prevented = true; } });
+  assert.equal(prevented, true);
+  await handle.close();
+});
+
 test("preview serves no resource outside its generated scope", async () => {
   const harness = makeHarness();
   const handle = await harness.host.open(fixture());
@@ -420,6 +474,45 @@ test("preview serves no resource outside its generated scope", async () => {
   assert.equal(response.status, 404);
   await handle.close();
   assert.deepEqual(harness.closedReasons, ["policy"]);
+});
+
+test("preview rejects forged-frame and oversized renderer messages", async () => {
+  const forgedHarness = makeHarness();
+  const forgedHandle = await forgedHarness.host.open(fixture());
+  const forgedWindow = forgedHarness.windows[0]!;
+  forgedWindow.webContents.emit(
+    "ipc-message",
+    ipcEvent(forgedWindow.webContents, {}, forgedWindow.webContents.mainFrame),
+    packPreviewChannels.event,
+    { schemaVersion: 1 },
+  );
+  await forgedHandle.close();
+  assert.deepEqual(forgedHarness.closedReasons, ["policy"]);
+  assert.equal(forgedHarness.events.length, 0);
+
+  const oversizedHarness = makeHarness();
+  const oversizedHandle = await oversizedHarness.host.open(fixture());
+  const oversizedWindow = oversizedHarness.windows[0]!;
+  oversizedWindow.webContents.emit(
+    "ipc-message",
+    ipcEvent(oversizedWindow.webContents),
+    packPreviewChannels.event,
+    {
+      schemaVersion: 1,
+      binding: oversizedHandle.binding,
+      kind: "findings",
+      findings: Array.from({ length: 20 }, () => ({
+        code: "unsupported-control",
+        severity: "warning",
+        message: "x".repeat(4096),
+        componentId: null,
+        path: null,
+      })),
+    },
+  );
+  await oversizedHandle.close();
+  assert.deepEqual(oversizedHarness.closedReasons, ["policy"]);
+  assert.equal(oversizedHarness.events.length, 0);
 });
 
 test("preview rewrites CSS to a scoped hash-checked declared asset handle", async () => {
@@ -506,7 +599,7 @@ test("preview rejects invalid and stale events and keeps the watchdog active aft
   harness.setNow(9_000);
   harness.watchdog!();
   assert.deepEqual(harness.closedReasons, []);
-  window.webContents.emit("ipc-message", undefined, packPreviewChannels.event, {
+  window.webContents.emit("ipc-message", ipcEvent(window.webContents), packPreviewChannels.event, {
     schemaVersion: 1,
     binding: { ...input.binding, workspaceRevision: input.binding.workspaceRevision - 1 },
     kind: "ready",
@@ -719,8 +812,8 @@ test("a failed cleanup does not leave a rejected mode change enabled", async () 
     error instanceof PackPreviewIsolationError && error.code === "cleanup-unconfirmed");
   const status = await settings.getStatus();
   assert.equal(status.mode, "isolated");
-  assert.equal(status.effectiveMode, "sandboxed");
-  assert.equal(settings.isLeaseCurrent("sandboxed", 0), false);
+  assert.equal(status.effectiveMode, "split-sandboxed");
+  assert.equal(settings.isLeaseCurrent("split-sandboxed", 0), false);
   assert.equal(harness.launches, 1);
 });
 

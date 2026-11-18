@@ -28,7 +28,7 @@ test("saved non-isolated settings do not change the default mode or persist a se
   const store = makeStore();
   const initial = await store.getStatus();
   assert.equal(initial.mode, "isolated");
-  assert.equal(initial.effectiveMode, "sandboxed");
+  assert.equal(initial.effectiveMode, "split-sandboxed");
 
   const selected = await store.setEnabled(initial.revision, false);
   assert.equal(selected.mode, "non-isolated");

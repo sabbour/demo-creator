@@ -36,7 +36,7 @@ export class PackPreviewSettingsStore {
     return this.status();
   }
 
-  isLeaseCurrent(mode: "sandboxed" | "non-sandboxed", revision: number): boolean {
+  isLeaseCurrent(mode: "sandboxed" | "split-sandboxed" | "non-sandboxed", revision: number): boolean {
     const status = this.status();
     return !this.changing && status.effectiveMode === mode && status.revision === revision;
   }
@@ -100,7 +100,7 @@ export class PackPreviewSettingsStore {
     const effectiveMode = this.mode === "non-isolated"
       ? "non-sandboxed"
       : this.capability.state === "supported"
-        ? "sandboxed"
+        ? "split-sandboxed"
         : null;
     return packPreviewSettingsStatusSchemaV1.parse({
       schemaVersion: 1,

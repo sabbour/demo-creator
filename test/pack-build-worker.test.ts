@@ -1,0 +1,272 @@
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import type { BuildOptions, BuildResult } from "esbuild";
+import { PackBuildService } from "../src/main/pack-build-service.js";
+import {
+  MxcPackBuildWorkerService,
+  runPackBuildWorker,
+} from "../src/main/pack-build-worker.js";
+import type { PackPreviewProcessPipeV1 } from "../src/shared/pack-preview-process.js";
+import {
+  PackBuildWorkerDecoderV1,
+  packBuildWorkerProtocolLimitsV1,
+  packBuildWorkerTransferFramesV1,
+  type PackBuildWorkerBindingV1,
+} from "../src/shared/pack-build-worker-protocol.js";
+import { PackCreatorService } from "../src/main/pack-creator-service.js";
+import { verifyPackBuildWorkerArtifacts } from "../src/main/pack-build-worker-artifacts.js";
+import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
+import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
+import {
+  makeBinding,
+  makeCandidate,
+  makeEvidenceMap,
+  makeReview,
+  makeWorkspace,
+} from "./pack-creator-fixtures.js";
+
+const workerBinding: PackBuildWorkerBindingV1 = {
+  requestId: "worker-request",
+  generation: 1,
+  workspaceId: "workspace-main",
+  workspaceRevision: 1,
+  candidateId: "candidate-main",
+  candidateRevision: 0,
+  candidateHash: "a".repeat(64),
+  runtimeManifestHash: "b".repeat(64),
+  previewEpoch: 1,
+};
+
+test("worker artifact verification accepts package metadata normalized by electron-builder", async () => {
+  const root = path.join(process.cwd(), `.mxc-worker-artifacts-${randomUUID()}`);
+  const workerPath = "dist/main/pack-build-worker.js";
+  const compilerPath = "node_modules/@esbuild/win32-x64/esbuild.exe";
+  const worker = Buffer.from("synthetic worker entry");
+  const compiler = Buffer.from("synthetic compiler");
+  const hash = (bytes: Uint8Array) => ({
+    byteLength: bytes.byteLength,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  });
+  await mkdir(path.join(root, "dist", "main"), { recursive: true });
+  await mkdir(path.join(root, "node_modules", "esbuild"), { recursive: true });
+  await mkdir(path.dirname(path.join(root, ...compilerPath.split("/"))), { recursive: true });
+  try {
+    await writeFile(path.join(root, ...workerPath.split("/")), worker);
+    await writeFile(path.join(root, ...compilerPath.split("/")), compiler);
+    await writeFile(path.join(root, "node_modules", "esbuild", "package.json"),
+      JSON.stringify({ version: "0.28.2", scripts: { install: "install.sh" } }));
+    await writeFile(path.join(root, "dist", "main", "pack-build-worker.manifest.json"), JSON.stringify({
+      schemaVersion: 1,
+      compilerVersion: "0.28.2",
+      artifacts: [
+        { path: workerPath, ...hash(worker) },
+        { path: compilerPath, ...hash(compiler) },
+      ],
+    }));
+    await verifyPackBuildWorkerArtifacts(root);
+    await writeFile(path.join(root, "node_modules", "esbuild", "package.json"),
+      JSON.stringify({ version: "0.28.2" }));
+    await verifyPackBuildWorkerArtifacts(root);
+    await writeFile(path.join(root, ...compilerPath.split("/")), Buffer.from("changed compiler"));
+    await assert.rejects(verifyPackBuildWorkerArtifacts(root), /failed integrity validation/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("worker transfer framing validates chunks, hashes, and the frame cap", () => {
+  const bytes = Uint8Array.from({ length: 700_000 }, (_, index) => index % 251);
+  const frames = [...packBuildWorkerTransferFramesV1(workerBinding, "request", bytes)];
+  const decoder = new PackBuildWorkerDecoderV1();
+  const decoded = frames.flatMap((frame) => decoder.push(frame));
+  decoder.finish();
+  assert.equal(decoded[0]?.header.kind, "transfer-start");
+  assert.deepEqual(
+    decoded.filter((frame) => frame.header.kind === "transfer-chunk").map((frame) => frame.payload.byteLength),
+    [256 * 1024, 256 * 1024, 175_712],
+  );
+  assert.equal(decoded.at(-1)?.header.kind, "transfer-end");
+  assert.throws(() => decoder.push(Uint8Array.of(0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0)));
+  assert.ok(packBuildWorkerProtocolLimitsV1.transferBytes >= bytes.byteLength);
+});
+
+test("worker admission stays closed without loading the runtime or launching MXC", async () => {
+  let launched = false;
+  let verified = false;
+  const service = new MxcPackBuildWorkerService(
+    {
+      async launch() {
+        launched = true;
+        throw new Error("The pending worker gate must block launch.");
+      },
+    },
+    "pending",
+    async () => { verified = true; },
+  );
+  await assert.rejects(
+    service.build({} as PackWorkspaceSnapshotV1, {} as PackDraftPackageV1, new AbortController().signal),
+    (error: unknown) => error instanceof Error && error.name === "PackPreviewIsolationUnavailableError" &&
+      "code" in error && error.code === "runtime-acceptance-pending",
+  );
+  assert.equal(launched, false);
+  assert.equal(verified, false);
+});
+
+test("worker builds restored Buffer-backed Pack files and confirms worker cleanup", async () => {
+  const initial = makeWorkspace();
+  const evidence = makeEvidenceMap(initial.selectedEvidence);
+  const candidate = makeCandidate(initial);
+  let draftPackage: PackDraftPackageV1 | undefined;
+  const creator = new PackCreatorService(initial, {
+    model: {
+      isModelAvailable: () => true,
+      async generatePackCandidate() { return candidate; },
+    },
+    evidenceReader: {
+      async read(receipt) {
+        return evidence.get(receipt.evidenceId)!;
+      },
+    },
+    store: {
+      async saveDraft(_snapshot: PackWorkspaceSnapshotV1, draft: PackDraftPackageV1) {
+        draftPackage = draft;
+      },
+    } as unknown as PackStore,
+  });
+  creator.start({ binding: makeBinding(initial), review: makeReview(initial) });
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (creator.currentSnapshot().request?.status === "completed") break;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  const snapshot = creator.currentSnapshot();
+  assert.equal(snapshot.request?.status, "completed");
+  await creator.saveDraft(makeBinding(snapshot));
+  assert.ok(draftPackage);
+
+  const builder = new PackBuildService({
+    resolveDirectory: "C:\\synthetic-pack-worker",
+    loadEsbuild: async () => ({
+      version: "0.28.2",
+      async context(options: BuildOptions) {
+        return {
+          async rebuild() {
+            const file = (name: string, text: string) => ({
+              path: path.join(options.outdir!, name),
+              contents: new TextEncoder().encode(text),
+            });
+            return {
+              errors: [],
+              warnings: [],
+              outputFiles: [
+                file("build/overview.js", "export default function Overview(){return null}"),
+                file("build/overview.css", "main{display:block}"),
+              ],
+            } as unknown as BuildResult;
+          },
+          cancel() {},
+          async dispose() {},
+        };
+      },
+    }),
+  });
+
+  let workerTask: Promise<void> | undefined;
+  let terminated = 0;
+  let startVerification!: () => void;
+  let finishVerification!: () => void;
+  const verificationStarted = new Promise<void>((resolve) => { startVerification = resolve; });
+  const verification = new Promise<void>((resolve) => { finishVerification = resolve; });
+  let verificationCalls = 0;
+  const service = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const { main, worker } = createPipePair();
+      workerTask = runPackBuildWorker(worker, builder, request.signal);
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-mxc-worker",
+        pipe: main,
+        async terminateAndWait() {
+          terminated += 1;
+          await workerTask;
+          return true;
+        },
+      };
+    },
+  }, "accepted", async () => {
+    verificationCalls += 1;
+    startVerification();
+    await verification;
+  });
+  const restoredDraft = {
+    ...draftPackage!,
+    files: draftPackage!.files.map((file) => ({ ...file, bytes: Buffer.from(file.bytes) })),
+  };
+  const signal = new AbortController().signal;
+  const build = service.build(snapshot, restoredDraft, signal);
+  await verificationStarted;
+  await assert.rejects(
+    service.build(snapshot, restoredDraft, new AbortController().signal),
+    (error: unknown) => error instanceof Error && error.name === "PackPreviewIsolationUnavailableError" &&
+      "code" in error && error.code === "inspection-unknown",
+  );
+  await assert.rejects(
+    service.ensureReady(),
+    (error: unknown) => error instanceof Error && error.name === "PackPreviewIsolationUnavailableError" &&
+      "code" in error && error.code === "inspection-unknown",
+  );
+  assert.equal(verificationCalls, 1);
+  finishVerification();
+  const outcome = await build;
+  assert.equal(outcome.result.status, "succeeded");
+  assert.ok(outcome.result.outputs.some((output) => output.path === "build/overview.js"));
+  assert.equal(terminated, 1);
+  await service.ensureReady();
+});
+
+interface Queue {
+  items: Array<Uint8Array | null>;
+  waiters: Array<(value: Uint8Array | null) => void>;
+  ended: boolean;
+}
+
+function createPipePair(): { main: PackPreviewProcessPipeV1; worker: PackPreviewProcessPipeV1 } {
+  const mainToWorker = createQueue();
+  const workerToMain = createQueue();
+  const create = (readQueue: Queue, writeQueue: Queue): PackPreviewProcessPipeV1 => ({
+    read(signal) {
+      if (signal.aborted) return Promise.reject(new Error("aborted"));
+      if (readQueue.items.length) return Promise.resolve(readQueue.items.shift()!);
+      if (readQueue.ended) return Promise.resolve(null);
+      return new Promise((resolve, reject) => {
+        const abort = () => reject(new Error("aborted"));
+        signal.addEventListener("abort", abort, { once: true });
+        readQueue.waiters.push((value) => {
+          signal.removeEventListener("abort", abort);
+          resolve(value);
+        });
+      });
+    },
+    async write(bytes, signal) {
+      if (signal.aborted || writeQueue.ended) throw new Error("closed");
+      const waiter = writeQueue.waiters.shift();
+      if (waiter) waiter(new Uint8Array(bytes));
+      else writeQueue.items.push(new Uint8Array(bytes));
+    },
+    async close() {
+      writeQueue.ended = true;
+      for (const waiter of writeQueue.waiters.splice(0)) waiter(null);
+    },
+  });
+  return {
+    main: create(mainToWorker, workerToMain),
+    worker: create(workerToMain, mainToWorker),
+  };
+}
+
+function createQueue(): Queue {
+  return { items: [], waiters: [], ended: false };
+}

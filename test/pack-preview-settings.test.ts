@@ -52,7 +52,7 @@ test("an explicit non-isolated selection applies only to the current store sessi
   const store = new PackPreviewSettingsStore("win32", "24.21.0", supported);
   const initial = await store.getStatus();
   assert.equal(initial.mode, "isolated");
-  assert.equal(initial.effectiveMode, "sandboxed");
+  assert.equal(initial.effectiveMode, "split-sandboxed");
 
   const selected = await store.setEnabled(initial.revision, false);
   assert.equal(selected.mode, "non-isolated");
@@ -78,7 +78,7 @@ test("mode changes wait for launch admission and invalidate old preview leases",
   const admitted = deferred<void>();
   const finishLaunch = deferred<void>();
   const launch = store.withLaunchAdmission(async (status) => {
-    assert.equal(status.effectiveMode, "sandboxed");
+    assert.equal(status.effectiveMode, "split-sandboxed");
     admitted.resolve();
     await finishLaunch.promise;
   });
@@ -86,11 +86,11 @@ test("mode changes wait for launch admission and invalidate old preview leases",
   let changed = 0;
   store.setOnChange(async () => { changed += 1; });
   const selection = store.setEnabled(0, false);
-  assert.equal(store.isLeaseCurrent("sandboxed", 0), true);
+  assert.equal(store.isLeaseCurrent("split-sandboxed", 0), true);
   finishLaunch.resolve();
   await Promise.all([launch, selection]);
   assert.equal(changed, 1);
-  assert.equal(store.isLeaseCurrent("sandboxed", 0), false);
+  assert.equal(store.isLeaseCurrent("split-sandboxed", 0), false);
   assert.equal(store.isLeaseCurrent("non-sandboxed", 1), true);
 });
 
@@ -123,15 +123,15 @@ test("the launcher uses the selected route", async () => {
   const store = new PackPreviewSettingsStore("win32", "24.21.0", supported);
   let isolatedCalls = 0;
   let ordinaryCalls = 0;
-  const sandboxed: PackPreviewIsolationPortV1 = {
+  const split: PackPreviewIsolationPortV1 = {
     async launch() { isolatedCalls += 1; return fakeLease(); },
   };
   const ordinary: PackPreviewOrdinaryProcessPortV1 = {
     async launch() { ordinaryCalls += 1; return fakeLease(); },
   };
-  const launcher = new PackPreviewLauncherV1(store, sandboxed, ordinary);
+  const launcher = new PackPreviewLauncherV1(store, split, ordinary);
   const isolatedLease = await launcher.launch({ binding, generation: 1, signal: new AbortController().signal });
-  assert.equal(isolatedLease.mode, "sandboxed");
+  assert.equal(isolatedLease.mode, "split-sandboxed");
   assert.equal(isolatedCalls, 1);
   assert.equal(ordinaryCalls, 0);
 

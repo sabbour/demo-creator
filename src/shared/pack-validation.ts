@@ -860,7 +860,8 @@ function validatePackValidationArtifacts(
     }
     if (record.check === "isolation") {
       if (record.status === "passing") {
-        requireThat(artifact.scope === "native" && artifact.effectiveMode === "sandboxed" &&
+        requireThat(artifact.scope === "native" &&
+          (artifact.effectiveMode === "sandboxed" || artifact.effectiveMode === "split-sandboxed") &&
           artifact.evidence.some((item) => item.role === "test-evidence"),
         "validation.isolation", "An isolated native acceptance run is required.");
       }

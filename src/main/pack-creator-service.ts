@@ -128,7 +128,7 @@ export interface PackExternalAcceptanceCheckResultV1 {
   details?: Record<string, unknown>;
   fidelityThreshold?: number | null;
   profileIds?: string[];
-  effectiveMode?: "sandboxed" | "non-sandboxed" | null;
+  effectiveMode?: "sandboxed" | "split-sandboxed" | "non-sandboxed" | null;
 }
 
 export interface PackAcceptanceCheckRunnersV1 {
@@ -192,14 +192,14 @@ interface ActivePreview {
   binding: PackPreviewBindingV1;
   component: PackComponentV1;
   snapshot: PackSurfaceSnapshotV1;
-  effectiveMode?: "sandboxed" | "non-sandboxed";
+  effectiveMode?: "sandboxed" | "split-sandboxed" | "non-sandboxed";
   preferenceRevision?: number;
   handle?: PackPreviewHostHandle;
   closingForWorkspace?: boolean;
 }
 
 function previewMode(active: ActivePreview): {
-  effectiveMode?: "sandboxed" | "non-sandboxed";
+  effectiveMode?: "sandboxed" | "split-sandboxed" | "non-sandboxed";
   preferenceRevision?: number;
 } {
   return active.effectiveMode && active.preferenceRevision !== undefined
@@ -461,7 +461,7 @@ interface ProducedAcceptanceCheckV1 {
   reason: string | null;
   scope: PackManifestV1["validation"][number]["scope"];
   fidelityThreshold: number | null;
-  effectiveMode: "sandboxed" | "non-sandboxed" | null;
+  effectiveMode: "sandboxed" | "split-sandboxed" | "non-sandboxed" | null;
   evidence: PackAcceptanceCheckEvidenceV1[];
   evidencePaths: string[];
   details: Record<string, unknown>;
@@ -1333,7 +1333,7 @@ export class PackCreatorService {
             status: "blocked",
             reason: check === "fidelity"
               ? "No product-capture fidelity runner is available. Add a real comparison runner and an approved threshold for each surface."
-              : "No native isolation acceptance runner is available. Add a packaged-runtime test that records sandboxed mode.",
+              : "No native isolation acceptance runner is available. Add a packaged-runtime test that records split-sandboxed mode.",
             scope: check === "fidelity" ? "product-capture" : "native",
             fidelityThreshold: null,
             effectiveMode: null,
@@ -1363,9 +1363,9 @@ export class PackCreatorService {
             threshold = null;
           }
         } else if (status === "passing" &&
-            (effectiveMode !== "sandboxed" || !outputEvidence.length)) {
+            (effectiveMode !== "split-sandboxed" || !outputEvidence.length)) {
           status = "blocked";
-          reason = "The isolation runner must return native evidence from sandboxed mode.";
+          reason = "The isolation runner must return native evidence from split-sandboxed mode.";
           effectiveMode = null;
         }
         outcomes.set(check, {
@@ -1687,7 +1687,7 @@ export class PackCreatorService {
 
   handlePreviewLease(
     binding: PackPreviewBindingV1,
-    effectiveMode: "sandboxed" | "non-sandboxed",
+    effectiveMode: "sandboxed" | "split-sandboxed" | "non-sandboxed",
     preferenceRevision: number,
   ): void {
     const active = this.activePreview;

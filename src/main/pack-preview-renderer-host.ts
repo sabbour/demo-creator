@@ -26,6 +26,18 @@ import { validatePackPreviewCommand, validatePackPreviewEvent } from "../shared/
 export const packPreviewScheme = "pack-preview";
 const previewBootstrapPath = "preview-bootstrap.js";
 const previewEventLimitPerSecond = 64;
+const previewMessageLimitBytes = 64 * 1024;
+const previewMessageEncoder = new TextEncoder();
+
+interface PackPreviewMainFramePort {
+  url: string;
+}
+
+interface PackPreviewIpcEventPort {
+  sender: unknown;
+  senderFrame: PackPreviewMainFramePort | null;
+}
+
 function previewLockdownScript(binding: PackPreviewBindingV1): string {
   return `(() => {
   const stop = (event) => {
@@ -61,6 +73,71 @@ function previewLockdownScript(binding: PackPreviewBindingV1): string {
         if (this.type !== "file") Reflect.apply(showPicker, this, []);
       },
     });
+  }
+  const execCommand = Document.prototype.execCommand;
+  Object.defineProperty(Document.prototype, "execCommand", {
+    configurable: false,
+    writable: false,
+    value: function(command) {
+      if (["copy", "cut", "paste"].includes(String(command).toLowerCase())) return false;
+      return Reflect.apply(execCommand, this, arguments);
+    },
+  });
+  const denyGlobal = (name) => {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+    if (!descriptor || descriptor.configurable || descriptor.writable) {
+      Object.defineProperty(globalThis, name, {
+        configurable: false,
+        writable: false,
+        value: undefined,
+      });
+      return true;
+    }
+    return globalThis[name] === undefined;
+  };
+  for (const name of [
+    "fetch", "XMLHttpRequest", "WebSocket", "EventSource", "RTCPeerConnection",
+    "webkitRTCPeerConnection", "Worker", "SharedWorker", "WebTransport",
+  ]) {
+    if (!denyGlobal(name)) {
+      window.packPreviewBridge.emitEvent({
+        schemaVersion: 1,
+        binding: ${JSON.stringify(binding)},
+        kind: "closed",
+        reason: {
+          code: "denied-permission",
+          severity: "error",
+          message: "The preview cannot disable a browser network API.",
+          componentId: null,
+          path: null,
+        },
+      });
+      return;
+    }
+  }
+  for (const name of ["clipboard", "sendBeacon", "serviceWorker", "credentials"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, name);
+    if (!descriptor || descriptor.configurable || descriptor.writable) {
+      Object.defineProperty(navigator, name, {
+        configurable: false,
+        writable: false,
+        value: undefined,
+      });
+    } else if (navigator[name] !== undefined) {
+      window.packPreviewBridge.emitEvent({
+        schemaVersion: 1,
+        binding: ${JSON.stringify(binding)},
+        kind: "closed",
+        reason: {
+          code: "denied-permission",
+          severity: "error",
+          message: "The preview cannot disable a browser host API.",
+          componentId: null,
+          path: null,
+        },
+      });
+      return;
+    }
   }
   for (const name of ["showOpenFilePicker", "showSaveFilePicker", "showDirectoryPicker"]) {
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
@@ -104,7 +181,7 @@ function previewHtml(
     : "";
   return `<!doctype html>
 <html lang="en">
-  <head><meta charset="utf-8">${stylesheet}</head>
+  <head><meta charset="utf-8"><meta http-equiv="x-dns-prefetch-control" content="off">${stylesheet}</head>
   <body><main id="pack-preview-root"></main><script nonce="${nonce}">globalThis.packPreviewConfig=${config};</script><script nonce="${nonce}">${previewLockdownScript(binding)}</script><script type="module" src="./${previewBootstrapPath}"></script></body>
 </html>`;
 }
@@ -114,6 +191,7 @@ export const packPreviewCsp = [
   "style-src 'self'",
   "img-src 'self'",
   "font-src 'self'",
+  "prefetch-src 'none'",
   "connect-src 'none'",
   "media-src 'none'",
   "object-src 'none'",
@@ -150,7 +228,7 @@ interface PackPreviewSessionPort {
   webRequest: {
     onBeforeRequest(
       filter: { urls: string[] },
-      listener: ((details: { url: string }, callback: (response: { cancel: boolean }) => void) => void) | null,
+      listener: ((details: { url: string; method: string }, callback: (response: { cancel: boolean }) => void) => void) | null,
     ): void;
   };
   protocol: {
@@ -170,20 +248,25 @@ interface PackPreviewSessionPort {
 }
 
 interface PackPreviewWebContentsPort {
+  mainFrame: PackPreviewMainFramePort;
   send(channel: string, value: unknown): void;
   setWindowOpenHandler(handler: () => { action: "deny" }): void;
+  setWebRTCIPHandlingPolicy(policy: "disable_non_proxied_udp"): void;
   isDestroyed(): boolean;
+  on(event: "before-input-event", listener: (event: CancelableEvent, input: { key: string; control: boolean; meta: boolean; shift: boolean }) => void): void;
+  on(event: "context-menu", listener: (event: CancelableEvent) => void): void;
   on(event: "will-navigate", listener: (event: CancelableEvent, url: string) => void): void;
   on(event: "will-redirect", listener: (event: CancelableEvent, url: string) => void): void;
   on(event: "will-attach-webview", listener: (event: CancelableEvent) => void): void;
   on(event: "did-finish-load", listener: () => void): void;
   on(event: "render-process-gone", listener: () => void): void;
-  on(event: "ipc-message", listener: (event: unknown, channel: string, ...args: unknown[]) => void): void;
+  on(event: "ipc-message", listener: (event: PackPreviewIpcEventPort, channel: string, ...args: unknown[]) => void): void;
 }
 
 interface PackPreviewWindowPort {
   webContents: PackPreviewWebContentsPort;
   isDestroyed(): boolean;
+  setMenu(menu: null): void;
   loadURL(url: string): Promise<void>;
   show(): void;
   close(): void;
@@ -200,8 +283,10 @@ export interface PackPreviewWindowOptionsV1 {
     sandbox: true;
     contextIsolation: true;
     nodeIntegration: false;
+    devTools: false;
     webSecurity: true;
     webviewTag: false;
+    disableBlinkFeatures: "WebRTC";
     allowRunningInsecureContent: false;
     spellcheck: false;
   };
@@ -242,6 +327,7 @@ export interface PackPreviewRendererHostHandle {
 
 interface ActivePreview {
   scopeId: string;
+  entryUrl: string;
   binding: PackPreviewBindingV1;
   component: PackComponentV1;
   snapshot: PackSurfaceSnapshotV1;
@@ -395,12 +481,16 @@ export class PackPreviewRendererHost {
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
+        devTools: false,
         webSecurity: true,
         webviewTag: false,
+        disableBlinkFeatures: "WebRTC",
         allowRunningInsecureContent: false,
         spellcheck: false,
       },
       });
+      window.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+      window.setMenu(null);
     } catch (error) {
       await Promise.allSettled([
         session.closeAllConnections(),
@@ -413,6 +503,7 @@ export class PackPreviewRendererHost {
     }
     const active: ActivePreview = {
       scopeId,
+      entryUrl,
       binding,
       component,
       snapshot,
@@ -600,7 +691,7 @@ export class PackPreviewRendererHost {
     const { session, window } = active;
     const allowed = active.resources;
     session.webRequest.onBeforeRequest({ urls: ["<all_urls>"] }, (details, callback) => {
-      const requestAllowed = this.isCurrent(active) && allowed.has(details.url);
+      const requestAllowed = details.method === "GET" && this.isCurrent(active) && allowed.has(details.url);
       callback({ cancel: !requestAllowed });
       if (!requestAllowed) void this.closeActive(active, this.isCurrent(active) ? "policy" : "stale");
     });
@@ -625,6 +716,15 @@ export class PackPreviewRendererHost {
     session.on("will-download", active.downloadListener);
 
     const contents = window.webContents;
+    contents.on("before-input-event", (event, input) => {
+      const key = input.key.toLowerCase();
+      const modifier = input.control || input.meta;
+      if ((modifier && ["c", "x", "v", "insert"].includes(key)) ||
+          (input.shift && key === "insert")) {
+        event.preventDefault();
+      }
+    });
+    contents.on("context-menu", (event) => event.preventDefault());
     contents.setWindowOpenHandler(() => ({ action: "deny" }));
     contents.on("will-navigate", (event, url) => {
       if (active.initialNavigationAllowed && url === entryUrl) {
@@ -654,7 +754,9 @@ export class PackPreviewRendererHost {
       }
     });
     contents.on("ipc-message", (_event, channel, ...args) => {
-      if (channel !== packPreviewChannels.event || args.length !== 1) {
+      if (_event.sender !== contents || _event.senderFrame !== contents.mainFrame ||
+          _event.senderFrame.url !== active.entryUrl ||
+          channel !== packPreviewChannels.event || args.length !== 1) {
         void this.closeActive(active, "policy");
         return;
       }
@@ -665,6 +767,10 @@ export class PackPreviewRendererHost {
   private receive(active: ActivePreview, value: unknown): void {
     if (!this.isCurrent(active)) {
       void this.closeActive(active, "stale");
+      return;
+    }
+    if (!isBoundedPreviewMessage(value)) {
+      void this.closeActive(active, "policy");
       return;
     }
     const now = this.now();
@@ -814,6 +920,49 @@ function digest(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function isBoundedPreviewMessage(value: unknown): boolean {
+  const ancestors = new Set<object>();
+  let bytes = 0;
+  let nodes = 0;
+  const add = (count: number) => {
+    bytes += count;
+    return bytes <= previewMessageLimitBytes;
+  };
+  const visit = (item: unknown, depth: number): boolean => {
+    if (++nodes > packLimitsV1.jsonNodes || depth > packLimitsV1.jsonDepth) return false;
+    if (item === null) return add(4);
+    if (typeof item === "boolean") return add(item ? 4 : 5);
+    if (typeof item === "number") {
+      return Number.isFinite(item) && add(previewMessageEncoder.encode(JSON.stringify(item)).byteLength);
+    }
+    if (typeof item === "string") {
+      return add(previewMessageEncoder.encode(JSON.stringify(item)).byteLength);
+    }
+    if (typeof item !== "object" || ancestors.has(item)) return false;
+    const prototype = Object.getPrototypeOf(item);
+    if (!Array.isArray(item) && prototype !== Object.prototype && prototype !== null) return false;
+    ancestors.add(item);
+    try {
+      if (Array.isArray(item)) {
+        if (!add(2 + Math.max(0, item.length - 1))) return false;
+        return item.every((child) => visit(child, depth + 1));
+      }
+      const entries = Object.entries(item);
+      if (!add(2 + Math.max(0, entries.length - 1))) return false;
+      return entries.every(([key, child]) =>
+        add(previewMessageEncoder.encode(JSON.stringify(key)).byteLength + 1) &&
+        visit(child, depth + 1));
+    } finally {
+      ancestors.delete(item);
+    }
+  };
+  try {
+    return visit(value, 0);
+  } catch {
+    return false;
+  }
+}
+
 const previewMimeTypes = new Set([
   "text/javascript",
   "text/css",
@@ -833,7 +982,7 @@ function responseHeaders(mimeType: string, scriptNonce?: string): HeadersInit {
       : packPreviewCsp,
     "Content-Type": mimeType,
     "Cross-Origin-Resource-Policy": "same-origin",
-    "Permissions-Policy": "clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=(), usb=(), hid=(), serial=(), bluetooth=()",
+    "Permissions-Policy": "clipboard-read=(), clipboard-write=(), camera=(), microphone=(), geolocation=(), usb=(), hid=(), serial=(), bluetooth=(), fullscreen=()",
     "X-Content-Type-Options": "nosniff",
   };
 }

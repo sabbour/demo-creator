@@ -28,12 +28,54 @@ export interface PackPreviewOrdinaryProcessPortV1 {
   launch(request: PackPreviewIsolationRequestV1): Promise<PackPreviewProcessLeaseV1>;
 }
 
-type HelperChild = ChildProcessByStdio<Writable, Readable, null>;
+export interface PackBuildWorkerReadinessV1 {
+  ensureReady(): Promise<void>;
+}
+
+type HelperChild = ChildProcessByStdio<Writable, Readable, Readable>;
+
+export class PackSplitPreviewIsolationV1 implements PackPreviewIsolationPortV1 {
+  constructor(
+    private readonly worker: PackBuildWorkerReadinessV1,
+    private readonly display: PackPreviewOrdinaryProcessPortV1,
+    private readonly runtimeAcceptance: "pending" | "accepted" = "pending",
+  ) {}
+
+  async ensureReady(): Promise<void> {
+    await this.worker.ensureReady();
+    await this.display.ensureReady?.();
+  }
+
+  async launch(request: PackPreviewIsolationRequestV1): Promise<PackPreviewProcessLeaseV1> {
+    this.requireAcceptance();
+    if (request.signal.aborted) {
+      throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
+    }
+    await this.ensureReady();
+    const lease = await this.display.launch(request);
+    if (request.signal.aborted) {
+      if (!await lease.terminateAndWait()) {
+        throw new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "The Pack preview process tree did not stop.");
+      }
+      throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
+    }
+    return { ...lease, mode: "split-sandboxed" };
+  }
+
+  private requireAcceptance(): void {
+    if (this.runtimeAcceptance !== "accepted") {
+      throw new PackPreviewIsolationUnavailableError(
+        "runtime-acceptance-pending",
+        "The split Pack preview remains disabled until its acceptance gate is approved.",
+      );
+    }
+  }
+}
 
 export class PackPreviewLauncherV1 implements PackPreviewIsolationPortV1 {
   constructor(
     private readonly settings: PackPreviewSettingsStore,
-    private readonly sandboxed: PackPreviewIsolationPortV1,
+    private readonly split: PackPreviewIsolationPortV1,
     private readonly ordinary: PackPreviewOrdinaryProcessPortV1,
   ) {}
 
@@ -48,19 +90,19 @@ export class PackPreviewLauncherV1 implements PackPreviewIsolationPortV1 {
           status.capability.reason,
         );
       }
-      if (status.effectiveMode === "sandboxed" && status.capability.state !== "supported") {
+      if (status.effectiveMode === "split-sandboxed" && status.capability.state !== "supported") {
         throw new PackPreviewIsolationUnavailableError(
           status.capability.state === "unsupported" ? "sdk-runtime-unsupported" : "probe-failed",
           status.capability.reason,
         );
       }
-      await this.sandboxed.ensureReady?.();
+      await this.split.ensureReady?.();
       await this.ordinary.ensureReady?.();
       if (request.signal.aborted) {
         throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
       }
-      const lease = await (status.effectiveMode === "sandboxed"
-        ? this.sandboxed.launch(request)
+      const lease = await (status.effectiveMode === "split-sandboxed"
+        ? this.split.launch(request)
         : this.ordinary.launch(request));
       if (request.signal.aborted) {
         const cleaned = await lease.terminateAndWait();
@@ -105,6 +147,7 @@ export class ElectronPackPreviewProcessLauncherV1 implements PackPreviewOrdinary
     const scratch = await this.makeScratch(runtime.tempDirectory);
     let child: HelperChild | undefined;
     let terminateAndWait: (() => Promise<boolean>) | undefined;
+    let stderrText = "";
     try {
       child = this.spawnProcess(runtime.executablePath, [runtime.helperAppDirectory, packPreviewHelperSwitchV1], {
         cwd: scratch,
@@ -116,16 +159,19 @@ export class ElectronPackPreviewProcessLauncherV1 implements PackPreviewOrdinary
           APPDATA: scratch,
           LOCALAPPDATA: scratch,
         },
-        stdio: ["pipe", "pipe", "ignore"],
+        stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         shell: false,
       }) as unknown as HelperChild;
+      child.stderr.on("data", (chunk: Uint8Array) => {
+        stderrText = `${stderrText}${Buffer.from(chunk).toString("utf8")}`.slice(-8192);
+      });
       const processId = child.pid;
       if (!Number.isSafeInteger(processId) || !processId) {
         throw new Error("The Pack preview helper did not return a process identity.");
       }
       const exited = waitForChild(child);
-      const pipe = createPipe(child);
+      const pipe = createPipe(child, () => stderrText);
       const treeState = { confirmed: false };
       let cleanup: Promise<boolean> | undefined;
       terminateAndWait = (): Promise<boolean> => {
@@ -191,8 +237,12 @@ export class ElectronPackPreviewProcessLauncherV1 implements PackPreviewOrdinary
   }
 }
 
-function createPipe(child: HelperChild): PackPreviewProcessPipeV1 {
+function createPipe(child: HelperChild, stderrText: () => string): PackPreviewProcessPipeV1 {
   const iterator = child.stdout[Symbol.asyncIterator]();
+  let childClosed = false;
+  let stdinFailure: Error | undefined;
+  child.once("close", () => { childClosed = true; });
+  child.stdin.on("error", (error: Error) => { stdinFailure ??= error; });
   return {
     async read(signal) {
       if (signal.aborted) throw new Error("The Pack preview helper stopped.");
@@ -201,17 +251,50 @@ function createPipe(child: HelperChild): PackPreviewProcessPipeV1 {
         signal.addEventListener("abort", abort, { once: true });
         void iterator.next().then((result) => {
           signal.removeEventListener("abort", abort);
-          resolve(result.done ? null : new Uint8Array(result.value));
+          if (result.done) {
+            const finish = () => {
+              const details = stderrText().trim();
+              const status = child.signalCode
+                ? `signal ${child.signalCode}`
+                : `exit code ${child.exitCode ?? "unknown"}`;
+              reject(new Error(
+                `The Pack preview helper exited with ${status}.${details ? `\n${details}` : ""}`,
+              ));
+            };
+            if (childClosed) finish();
+            else child.once("close", finish);
+            return;
+          }
+          resolve(new Uint8Array(result.value));
         }, (error: unknown) => {
           signal.removeEventListener("abort", abort);
-          reject(error);
+          const details = stderrText().trim();
+          reject(new Error(
+            `The Pack preview helper output failed.${details ? `\n${details}` : ""}`,
+            { cause: error },
+          ));
         });
       });
     },
     write(bytes, signal) {
       if (signal.aborted || child.stdin.destroyed) return Promise.reject(new Error("The Pack preview helper stopped."));
+      if (stdinFailure) return Promise.reject(stdinFailure);
       return new Promise<void>((resolve, reject) => {
-        child.stdin.write(Buffer.from(bytes), (error) => error ? reject(error) : resolve());
+        let settled = false;
+        const finish = (error?: Error | null) => {
+          if (settled) return;
+          settled = true;
+          child.stdin.off("error", onError);
+          if (error ?? stdinFailure) reject(error ?? stdinFailure);
+          else resolve();
+        };
+        const onError = (error: Error) => finish(error);
+        child.stdin.once("error", onError);
+        try {
+          child.stdin.write(Buffer.from(bytes), finish);
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error(String(error)));
+        }
       });
     },
     async close() {

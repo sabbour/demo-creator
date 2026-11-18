@@ -23,4 +23,7 @@ test("packaged Pack builds include the esbuild service and platform binaries", (
   assert.equal(esbuild.optionalDependencies["@esbuild/win32-x64"], version);
   assert.ok(manifest.build.asarUnpack.includes("node_modules/esbuild/**/*"));
   assert.ok(manifest.build.asarUnpack.includes("node_modules/@esbuild/**/*"));
+  for (const packageName of ["react", "react-dom", "scheduler"]) {
+    assert.ok(manifest.build.asarUnpack.includes(`node_modules/${packageName}/**/*`));
+  }
 });

@@ -20,6 +20,10 @@ import { packLimitsV1 } from "../shared/packs.js";
 import { packPreviewHelperSwitchV1 } from "./pack-preview-dispatch.js";
 
 export const packPreviewHelperIdentityV1 = "dist/main/pack-preview-helper.js";
+export const packBuildWorkerIdentityV1 = "dist/main/pack-build-worker.js";
+export type PackPreviewProcessIdentityV1 =
+  | typeof packPreviewHelperIdentityV1
+  | typeof packBuildWorkerIdentityV1;
 
 export type PackPreviewIsolationFailureCodeV1 =
   | "sdk-unavailable"
@@ -79,6 +83,7 @@ export interface MxcRequestedPolicyV1 {
   readonly spawnOptions: SpawnOptions;
   readonly appRuntimePaths: readonly string[];
   readonly executablePath: string;
+  readonly entryIdentity?: PackPreviewProcessIdentityV1;
   processId: number;
   identity: string;
 }
@@ -87,7 +92,7 @@ export interface MxcReviewedBackendPortV1 {
   ensureReady?(): Promise<void>;
   checkCapability?(): Promise<{ state: "supported" | "unsupported" | "failed"; reason: string }>;
   launchHelper(input: {
-    helperIdentity: typeof packPreviewHelperIdentityV1;
+    helperIdentity: PackPreviewProcessIdentityV1;
     signal: AbortSignal;
   }): Promise<MxcOwnedHelperProcessPortV1>;
   inspectRequestedPolicy(
@@ -101,6 +106,9 @@ export interface MxcPackPreviewRuntimePathsV1 {
   appRuntimePaths: readonly string[];
   helperAppDirectory: string;
   helperScriptPath: string;
+  buildWorkerScriptPath?: string;
+  appPackagePath?: string;
+  appRuntimeDirectory?: string;
   executablePath: string;
   tempDirectory: string;
   systemRoot: string;
@@ -116,10 +124,20 @@ export function createPackPreviewHelperCommandV1(
   ].join(" ");
 }
 
+export function createPackBuildWorkerCommandV1(
+  paths: Pick<MxcPackPreviewRuntimePathsV1, "executablePath" | "buildWorkerScriptPath">,
+): string {
+  if (!paths.buildWorkerScriptPath) {
+    throw new PackPreviewIsolationUnavailableError("unsupported-capability", "The fixed Pack build worker is not packaged.");
+  }
+  return [quoteWindowsArgument(paths.executablePath), quoteWindowsArgument(paths.buildWorkerScriptPath)].join(" ");
+}
+
 export function createMxcPackPreviewRequestV1(
   command: string,
   paths: MxcPackPreviewRuntimePathsV1,
   scratchDirectory: string,
+  nodeMode = false,
 ): ContainerRequest {
   const runtimePaths = paths.appRuntimePaths.map((path) => resolve(path));
   const executablePath = resolve(paths.executablePath);
@@ -130,6 +148,22 @@ export function createMxcPackPreviewRequestV1(
   }
   if (dirname(scratchPath) !== resolve(paths.tempDirectory)) {
     throw new PackPreviewIsolationUnavailableError("filesystem-not-confined", "The MXC scratch path is outside its owned temporary directory.");
+  }
+  const environment: Record<string, string> = {
+    SystemRoot: paths.systemRoot,
+    TEMP: scratchPath,
+    TMP: scratchPath,
+    USERPROFILE: scratchPath,
+    APPDATA: scratchPath,
+    LOCALAPPDATA: scratchPath,
+  };
+  if (nodeMode) {
+    if (!paths.appPackagePath || !paths.appRuntimeDirectory) {
+      throw new PackPreviewIsolationUnavailableError("unsupported-capability", "The Pack build worker runtime paths are not configured.");
+    }
+    environment.ELECTRON_RUN_AS_NODE = "1";
+    environment.DEMO_CREATOR_APP_PACKAGE_PATH = resolve(paths.appPackagePath);
+    environment.DEMO_CREATOR_APP_RUNTIME_DIRECTORY = resolve(paths.appRuntimeDirectory);
   }
   return {
     command,
@@ -147,16 +181,9 @@ export function createMxcPackPreviewRequestV1(
       ingress: { default: "deny", hostLoopback: "deny" },
     },
     ui: { disable: false, clipboard: "none", allowInputInjection: false },
-    timeoutMs: packLimitsV1.previewDeadlineMs,
+    timeoutMs: nodeMode ? packLimitsV1.buildDeadlineMs : packLimitsV1.previewDeadlineMs,
     workingDirectory: scratchPath,
-    environment: {
-      SystemRoot: paths.systemRoot,
-      TEMP: scratchPath,
-      TMP: scratchPath,
-      USERPROFILE: scratchPath,
-      APPDATA: scratchPath,
-      LOCALAPPDATA: scratchPath,
-    },
+    environment,
     inheritDefaultEnvironment: false,
   };
 }
@@ -182,6 +209,7 @@ interface MxcOwnedProcessRecordV1 {
 export interface MxcSdkPackPreviewBackendOptionsV1 {
   getRuntimePaths(): MxcPackPreviewRuntimePathsV1;
   runtimeAcceptance: "pending" | "accepted";
+  helperIdentity?: PackPreviewProcessIdentityV1;
   platform?: NodeJS.Platform;
   nodeVersion?: string;
   loadSdk?: () => Promise<MxcSdkPortV1>;
@@ -199,6 +227,7 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
   private readonly makeScratchDirectory: (parent: string) => Promise<string>;
   private readonly removeScratchDirectory: (path: string) => Promise<void>;
   private orphanScratch: string | undefined;
+  private readonly helperIdentity: PackPreviewProcessIdentityV1;
 
   constructor(private readonly options: MxcSdkPackPreviewBackendOptionsV1) {
     this.platform = options.platform ?? process.platform;
@@ -208,6 +237,7 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
       ((parent) => mkdtemp(join(parent, "demo-creator-pack-preview-")));
     this.removeScratchDirectory = options.removeScratchDirectory ??
       ((path) => rm(path, { recursive: true, force: true }));
+    this.helperIdentity = options.helperIdentity ?? packPreviewHelperIdentityV1;
   }
 
   async ensureReady(): Promise<void> {
@@ -223,7 +253,7 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
   }
 
   async launchHelper(input: {
-    helperIdentity: typeof packPreviewHelperIdentityV1;
+    helperIdentity: PackPreviewProcessIdentityV1;
     signal: AbortSignal;
   }): Promise<MxcOwnedHelperProcessPortV1> {
     if (this.options.runtimeAcceptance !== "accepted") {
@@ -258,16 +288,20 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
       const paths = this.options.getRuntimePaths();
       const tempDirectory = resolve(paths.tempDirectory);
       const appRuntimeRoot = paths.appRuntimePaths[0];
-      if (!appRuntimeRoot ||
-          resolve(paths.helperScriptPath) !== resolve(appRuntimeRoot, input.helperIdentity)) {
+      const entryPath = input.helperIdentity === packBuildWorkerIdentityV1
+        ? paths.buildWorkerScriptPath
+        : paths.helperScriptPath;
+      if (!appRuntimeRoot || !entryPath ||
+          resolve(entryPath) !== resolve(appRuntimeRoot, input.helperIdentity)) {
         throw new PackPreviewIsolationUnavailableError("unsupported-capability", "The MXC helper path does not match the private helper entry.");
       }
       scratchDirectory = await this.makeScratchDirectory(tempDirectory);
       if (dirname(resolve(scratchDirectory)) !== tempDirectory) {
         throw new PackPreviewIsolationUnavailableError("filesystem-not-confined", "MXC created scratch space outside its owned temporary directory.");
       }
-      const command = createPackPreviewHelperCommandV1(paths);
-      const request = createMxcPackPreviewRequestV1(command, paths, scratchDirectory);
+      const nodeMode = input.helperIdentity === packBuildWorkerIdentityV1;
+      const command = nodeMode ? createPackBuildWorkerCommandV1(paths) : createPackPreviewHelperCommandV1(paths);
+      const request = createMxcPackPreviewRequestV1(command, paths, scratchDirectory, nodeMode);
       const sdk = await this.loadSdk();
       if (input.signal.aborted) throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
       if (!sdk.getPlatformSupport().isSupported) {
@@ -298,6 +332,7 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
         spawnOptions,
         appRuntimePaths: paths.appRuntimePaths.map((path) => resolve(path)),
         executablePath: paths.executablePath,
+        entryIdentity: input.helperIdentity,
         processId,
         identity,
       };
@@ -358,10 +393,12 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
         await this.cleanOrphans();
         const paths = this.options.getRuntimePaths();
         scratchDirectory = await this.makeScratchDirectory(resolve(paths.tempDirectory));
+        const nodeMode = this.helperIdentity === packBuildWorkerIdentityV1;
         const request = createMxcPackPreviewRequestV1(
-          createPackPreviewHelperCommandV1(paths),
+          nodeMode ? createPackBuildWorkerCommandV1(paths) : createPackPreviewHelperCommandV1(paths),
           paths,
           scratchDirectory,
+          nodeMode,
         );
         const sdk = await this.loadSdk();
         if (!sdk.getPlatformSupport().isSupported) {
@@ -572,7 +609,10 @@ export class MxcPackPreviewIsolation implements PackPreviewIsolationPortV1 {
   private launching = false;
   private readonly usedProcessHandles = new WeakSet<object>();
 
-  constructor(private readonly backend?: MxcReviewedBackendPortV1) {}
+  constructor(
+    private readonly backend?: MxcReviewedBackendPortV1,
+    private readonly helperIdentity: PackPreviewProcessIdentityV1 = packPreviewHelperIdentityV1,
+  ) {}
 
   async ensureReady(): Promise<void> {
     if (this.launching) {
@@ -611,7 +651,7 @@ export class MxcPackPreviewIsolation implements PackPreviewIsolationPortV1 {
         throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
       }
       process = await this.backend.launchHelper({
-        helperIdentity: packPreviewHelperIdentityV1,
+        helperIdentity: this.helperIdentity,
         signal: request.signal,
       });
       if (this.usedProcessHandles.has(process)) {
@@ -757,8 +797,11 @@ export class MxcPackPreviewIsolation implements PackPreviewIsolationPortV1 {
         policy.request.ui.allowInputInjection !== false) {
       throw new PackPreviewIsolationUnavailableError("unsupported-capability", "The MXC request does not keep clipboard and input access denied.");
     }
-    if (policy.request.timeoutMs !== packLimitsV1.previewDeadlineMs) {
-      throw new PackPreviewIsolationUnavailableError("tree-not-owned", "The MXC process lifetime does not match the preview deadline.");
+    const expectedDeadline = policy.entryIdentity === packBuildWorkerIdentityV1
+      ? packLimitsV1.buildDeadlineMs
+      : packLimitsV1.previewDeadlineMs;
+    if (policy.request.timeoutMs !== expectedDeadline) {
+      throw new PackPreviewIsolationUnavailableError("tree-not-owned", "The MXC process lifetime does not match its operation deadline.");
     }
     if (!Number.isSafeInteger(process.processId) || process.processId < 1 ||
         policy.processId !== process.processId || policy.identity !== process.identity ||

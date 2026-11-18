@@ -6,8 +6,8 @@ import {
 } from "../shared/ipc.js";
 
 type ReviewClipboard = {
-  write?: (data: { html: string; text: string }) => void;
-  writeText: (text: string) => void;
+  write?: (data: { html: string; text: string }) => void | Promise<void>;
+  writeText: (text: string) => void | Promise<void>;
 };
 
 const actionLabels: Record<ActionKind, string> = {
@@ -157,14 +157,14 @@ export function registerReviewScriptClipboardHandler(
     let formatted = false;
     if (typeof clipboard.write === "function") {
       try {
-        clipboard.write({ html, text });
+        await clipboard.write({ html, text });
         formatted = true;
       } catch {
         // Fall through to the same captured text if rich clipboard writing is unavailable.
       }
     }
     if (!formatted) {
-      try { clipboard.writeText(text); }
+      try { await clipboard.writeText(text); }
       catch (error) { await recordOutcome("failed"); throw error; }
     }
     await recordOutcome("succeeded");

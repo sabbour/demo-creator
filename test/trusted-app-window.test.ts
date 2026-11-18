@@ -24,7 +24,7 @@ test("trusted IPC requires the app window, its main frame, and the current URL",
 });
 
 test("window close cancels navigation with the retained webContents", async () => {
-  const source = await readFile("src/main/index.ts", "utf8");
+  const source = await readFile("src/main/app.ts", "utf8");
   const closeHandler = source.split('window.on("closed", () => {')[1]?.split("\n  });")[0];
   assert.ok(closeHandler);
   assert.match(source, /const windowContents = window\.webContents;/);

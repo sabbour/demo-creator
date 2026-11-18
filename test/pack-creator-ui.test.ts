@@ -1367,8 +1367,8 @@ test("preview status reports the actual workspace state without claiming executi
   );
   assert.equal(packPreviewExecutionModeText(packPreviewStateSchemaV1.parse({
     ...nonSandboxed,
-    effectiveMode: "sandboxed",
-  })), "MXC requested; capability checked.");
+  effectiveMode: "split-sandboxed",
+  })), "Execution mode: MXC build worker; Chromium-sandboxed renderer outside MXC.");
 });
 
 test("Pack preview controls share the current-session mode and show the warning only when selected", async (t) => {
@@ -1427,7 +1427,7 @@ test("Pack preview controls share the current-session mode and show the warning 
     mode: "isolated",
     revision: 0,
     capability: { state: "supported", reason: "checked fixture" },
-    effectiveMode: "sandboxed",
+    effectiveMode: "split-sandboxed",
   };
   const listeners: Array<(status: PackPreviewSettingsStatusV1) => void> = [];
   const api = {
@@ -1438,7 +1438,7 @@ test("Pack preview controls share the current-session mode and show the warning 
         ...settings,
         mode: enabled ? "isolated" : "non-isolated",
         revision: expectedRevision + 1,
-        effectiveMode: enabled ? "sandboxed" : "non-sandboxed",
+        effectiveMode: enabled ? "split-sandboxed" : "non-sandboxed",
       };
       for (const listener of listeners) listener(settings);
       return settings;

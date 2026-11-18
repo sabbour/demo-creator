@@ -1026,7 +1026,7 @@ export class PackCreatorWorkspaceService {
 
   handlePreviewLease(
     binding: PackPreviewBindingV1,
-    mode: "sandboxed" | "non-sandboxed",
+    mode: "sandboxed" | "split-sandboxed" | "non-sandboxed",
     preferenceRevision: number,
   ): void {
     const workspace = this.workspacesById.get(binding.workspaceId)?.workspace;

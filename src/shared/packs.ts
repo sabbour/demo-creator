@@ -362,7 +362,7 @@ export const packValidationArtifactSchemaV1 = z.strictObject({
   scope: z.enum(["offline", "native", "product-capture"]),
   fidelityThreshold: z.number().min(0).max(1).nullable(),
   reason: packTextSchema.nullable(),
-  effectiveMode: z.enum(["sandboxed", "non-sandboxed"]).nullable(),
+  effectiveMode: z.enum(["sandboxed", "split-sandboxed", "non-sandboxed"]).nullable(),
   evidence: z.array(z.strictObject({
     path: packPathSchema,
     role: z.enum(["source", "style", "tokens", "theme", "layout", "test-fixture", "built-js", "built-css",

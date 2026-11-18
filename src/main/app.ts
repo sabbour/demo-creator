@@ -1,6 +1,5 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, screen, shell } from "electron";
+import { app, BrowserWindow, ClipboardItem, clipboard, dialog, ipcMain, nativeImage, screen, shell } from "electron";
 import { randomUUID } from "node:crypto";
-import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -41,15 +40,21 @@ import { registerPackWorkspaceIpc } from "./pack-workspace-ipc.js";
 import { registerPackCreatorIpc } from "./pack-creator-ipc.js";
 import { packCreatorIpcChannels } from "../shared/pack-creator-ipc.js";
 import { packIconCollectionIpcChannels } from "../shared/pack-icon-collection-ipc.js";
-import { PackBuildService } from "./pack-build-service.js";
+import { MxcPackBuildWorkerService } from "./pack-build-worker.js";
+import { verifyPackBuildWorkerArtifacts } from "./pack-build-worker-artifacts.js";
 import { PackLibraryStore } from "./pack-library-store.js";
 import { PackPreviewHost } from "./pack-preview-host.js";
 import {
   MxcPackPreviewIsolation,
-  MxcSdkPackPreviewBackend
+  MxcSdkPackPreviewBackend,
+  packBuildWorkerIdentityV1,
 } from "./mxc-pack-preview-isolation.js";
 import { PackPreviewSettingsStore } from "./pack-preview-settings-store.js";
-import { ElectronPackPreviewProcessLauncherV1, PackPreviewLauncherV1 } from "./pack-preview-launcher.js";
+import {
+  ElectronPackPreviewProcessLauncherV1,
+  PackPreviewLauncherV1,
+  PackSplitPreviewIsolationV1,
+} from "./pack-preview-launcher.js";
 import { registerPackPreviewSettingsIpc } from "./pack-preview-settings-ipc.js";
 import { configureAuthorVideoTools } from "./video-context.js";
 import { VideoToolsStore } from "./video-tools-store.js";
@@ -446,12 +451,7 @@ const projectReferenceOwners = new ProjectReferenceOwnerResolverV3(projectStore)
 const packOwners = new PackCreatorBrowserOwnerRegistry();
 const packStore = new PackStore(app.getPath("userData"));
 const packLibrary = new PackLibraryStore(app.getPath("userData"));
-const requireFromApp = createRequire(path.join(app.getAppPath(), "package.json"));
-const packBuilder = new PackBuildService({
-  resolveDirectory: app.getAppPath(),
-  loadEsbuild: async () => requireFromApp("esbuild")
-});
-const packPreviewBackend = new MxcSdkPackPreviewBackend({
+const packBuildWorkerBackend = new MxcSdkPackPreviewBackend({
   getRuntimePaths: () => {
     const appPath = app.getAppPath();
     const root = app.isPackaged ? `${appPath}.unpacked` : appPath;
@@ -459,36 +459,49 @@ const packPreviewBackend = new MxcSdkPackPreviewBackend({
       appRuntimePaths: [root, appPath, path.dirname(process.execPath)],
       helperAppDirectory: path.join(root, "dist", "pack-preview-helper-app"),
       helperScriptPath: path.join(root, "dist", "main", "pack-preview-helper.js"),
+      buildWorkerScriptPath: path.join(root, "dist", "main", "pack-build-worker.js"),
+      appPackagePath: path.join(appPath, "package.json"),
+      appRuntimeDirectory: root,
       executablePath: process.execPath,
       tempDirectory: app.getPath("temp"),
       systemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows"
     };
   },
+  helperIdentity: packBuildWorkerIdentityV1,
   runtimeAcceptance: "pending"
 });
+const packBuilder = new MxcPackBuildWorkerService(
+  new MxcPackPreviewIsolation(packBuildWorkerBackend, packBuildWorkerIdentityV1),
+  "pending",
+  async () => {
+    const appPath = app.getAppPath();
+    await verifyPackBuildWorkerArtifacts(app.isPackaged ? `${appPath}.unpacked` : appPath);
+  }
+);
 const packPreviewSettings = new PackPreviewSettingsStore(
   process.platform, process.versions.node,
-  () => packPreviewBackend.checkCapability()
+  () => packBuildWorkerBackend.checkCapability()
 );
+const packPreviewDisplay = new ElectronPackPreviewProcessLauncherV1(() => {
+  const appPath = app.getAppPath();
+  const root = app.isPackaged ? `${appPath}.unpacked` : appPath;
+  return {
+    platform: process.platform,
+    executablePath: process.execPath,
+    helperAppDirectory: path.join(root, "dist", "pack-preview-helper-app"),
+    tempDirectory: path.join(app.getPath("userData"), "pack-preview-temp"),
+    systemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows"
+  };
+});
 const packPreviewLauncher = new PackPreviewLauncherV1(
   packPreviewSettings,
-  new MxcPackPreviewIsolation(packPreviewBackend),
-  new ElectronPackPreviewProcessLauncherV1(() => {
-    const appPath = app.getAppPath();
-    const root = app.isPackaged ? `${appPath}.unpacked` : appPath;
-    return {
-      platform: process.platform,
-      executablePath: process.execPath,
-      helperAppDirectory: path.join(root, "dist", "pack-preview-helper-app"),
-      tempDirectory: path.join(app.getPath("userData"), "pack-preview-temp"),
-      systemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows"
-    };
-  })
+  new PackSplitPreviewIsolationV1(packBuilder, packPreviewDisplay, "pending"),
+  packPreviewDisplay
 );
 const packPreviewHost: PackPreviewHost = new PackPreviewHost({
   isolation: packPreviewLauncher,
   isCurrent: binding => packWorkspaces.isPreviewCurrent(binding),
-  isLeaseCurrent: lease => (lease.mode === "sandboxed" || lease.mode === "non-sandboxed") &&
+  isLeaseCurrent: lease => (lease.mode === "sandboxed" || lease.mode === "split-sandboxed" || lease.mode === "non-sandboxed") &&
     lease.preferenceRevision !== undefined &&
     packPreviewSettings.isLeaseCurrent(lease.mode, lease.preferenceRevision),
   onLease: lease => {
@@ -801,7 +814,10 @@ registerProjectAutosaveIpc(ipcMain, autosave, requireTrustedAppWindow, (state) =
     mainWindow.webContents.send(autosaveIpcChannels.changed, state);
   }
 });
-registerReviewScriptClipboardHandler(ipcMain, requireTrustedAppWindow, clipboard,
+registerReviewScriptClipboardHandler(ipcMain, requireTrustedAppWindow, {
+  write: ({ html, text }) => clipboard.write([new ClipboardItem({ "text/html": html, "text/plain": text })]),
+  writeText: (text) => clipboard.writeText(text),
+},
   () => authorizePermission({
     capability: "clipboard.write",
     target: "review-script",
@@ -1487,12 +1503,21 @@ ipcMain.handle("resource:acquire", async (event, expectedVersion: unknown, trans
       filters: [{ name: "Supported resources", extensions: ["png", "jpg", "jpeg", "webp", "svg", "mp4", "webm", "md", "markdown", "txt", "docx"] }] });
     inputs = result.canceled ? [] : result.filePaths.map((filePath) => ({ type: "file", path: filePath }));
   } else if (source === "paste") {
-    const paths = windowsCopiedFiles(clipboard.readBuffer("CF_HDROP"));
+    const clipboardItems = await clipboard.read();
+    const fileListType = 'electron application/osclipboard;format="CF_HDROP"';
+    const fileList = clipboardItems.find((item) => item.types.includes(fileListType));
+    const paths = fileList
+      ? windowsCopiedFiles(Buffer.from(await (await fileList.getType(fileListType) as Blob).arrayBuffer()))
+      : [];
     if (paths.length) inputs = resourceTransferInputs({ paths });
     else {
-      const image = clipboard.readImage();
-      inputs = !image.isEmpty() ? [{ type: "image", bytes: image.toPNG() }]
-        : resourceTransferInputs({ text: clipboard.readText() });
+      const image = clipboardItems.find((item) => item.types.some((type) => type.startsWith("image/")));
+      if (image) {
+        const imageType = image.types.find((type) => type.startsWith("image/"))!;
+        inputs = [{ type: "image", bytes: Buffer.from(await (await image.getType(imageType) as Blob).arrayBuffer()) }];
+      } else {
+        inputs = resourceTransferInputs({ text: await clipboard.readText() });
+      }
     }
   } else {
     const value = z.object({ paths: z.array(z.string().min(1)).optional(),
