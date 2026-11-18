@@ -47,9 +47,13 @@ test("ordinary route starts the packaged Electron helper app with a minimal envi
   const calls: Array<{ executable: string; args: string[]; options: Record<string, unknown> }> = [];
   const helper = fakeChild(1280);
   const taskkill = fakeChild(1281);
+  const profileDirectories: string[] = [];
   const spawnProcess = ((executable: string, args: string[], options: Record<string, unknown>) => {
     calls.push({ executable, args, options });
-    if (calls.length === 1) return helper;
+    if (calls.length === 1) {
+      assert.equal(profileDirectories.length, 2);
+      return helper;
+    }
     queueMicrotask(() => {
       helper.exitCode = 0;
       helper.emit("exit", 0, null);
@@ -64,6 +68,7 @@ test("ordinary route starts the packaged Electron helper app with a minimal envi
     spawnProcess,
     async () => "C:\\Users\\test\\AppData\\Roaming\\DemoCreator\\pack-preview-temp\\owned",
     async () => { scratchRemoved += 1; },
+    async (directory) => { profileDirectories.push(directory); },
   );
   const lease = await launcher.launch({
     binding,
@@ -79,11 +84,55 @@ test("ordinary route starts the packaged Electron helper app with a minimal envi
     "APPDATA", "LOCALAPPDATA", "SystemRoot", "TEMP", "TMP", "USERPROFILE",
   ]);
   assert.equal("ELECTRON_RUN_AS_NODE" in environment, false);
+  assert.deepEqual(profileDirectories, [
+    path.join(environment.USERPROFILE!, "AppData", "Roaming"),
+    path.join(environment.USERPROFILE!, "AppData", "Local"),
+  ]);
+  assert.equal(environment.APPDATA, environment.USERPROFILE);
+  assert.equal(environment.LOCALAPPDATA, environment.USERPROFILE);
 
   assert.equal(await lease.terminateAndWait(), true);
   assert.equal(calls[1]?.executable, "C:\\Windows\\System32\\taskkill.exe");
   assert.deepEqual(calls[1]?.args, ["/PID", "1280", "/T", "/F"]);
   assert.equal(scratchRemoved, 1);
+});
+
+test("profile directory creation failure removes scratch before spawning", async () => {
+  const failure = new Error("synthetic profile failure");
+  let spawned = false;
+  const removed: string[] = [];
+  const launcher = new ElectronPackPreviewProcessLauncherV1(
+    () => ({
+      platform: "win32", executablePath: "C:\\app\\DemoCreator.exe",
+      helperAppDirectory: "C:\\app\\helper", tempDirectory: "C:\\app\\temp", systemRoot: "C:\\Windows",
+    }),
+    (() => { spawned = true; throw new Error("unexpected spawn"); }) as unknown as typeof import("node:child_process").spawn,
+    async () => "C:\\app\\temp\\owned",
+    async (directory) => { removed.push(directory); },
+    async () => { throw failure; },
+  );
+  await assert.rejects(launcher.launch({ binding, generation: 1, signal: new AbortController().signal }), (error) => error === failure);
+  assert.equal(spawned, false);
+  assert.deepEqual(removed, ["C:\\app\\temp\\owned"]);
+});
+
+test("cancellation during profile setup removes scratch before spawning", async () => {
+  const controller = new AbortController();
+  let spawned = false;
+  let removed = false;
+  const launcher = new ElectronPackPreviewProcessLauncherV1(
+    () => ({
+      platform: "win32", executablePath: "C:\\app\\DemoCreator.exe",
+      helperAppDirectory: "C:\\app\\helper", tempDirectory: "C:\\app\\temp", systemRoot: "C:\\Windows",
+    }),
+    (() => { spawned = true; throw new Error("unexpected spawn"); }) as unknown as typeof import("node:child_process").spawn,
+    async () => "C:\\app\\temp\\owned",
+    async () => { removed = true; },
+    async () => { controller.abort(); },
+  );
+  await assert.rejects(launcher.launch({ binding, generation: 1, signal: controller.signal }), /cancelled/);
+  assert.equal(spawned, false);
+  assert.equal(removed, true);
 });
 
 test("ordinary route retries tree cleanup after an unconfirmed taskkill", async () => {
@@ -114,6 +163,7 @@ test("ordinary route retries tree cleanup after an unconfirmed taskkill", async 
     () => runtime,
     spawnProcess,
     async () => "C:\\app\\user-data\\pack-preview-temp\\owned",
+    async () => {},
     async () => {},
   );
   const lease = await launcher.launch({ binding, generation: 1, signal: new AbortController().signal });
@@ -150,6 +200,7 @@ test("an early helper exit reports only the last bounded stderr", async () => {
     spawnProcess,
     async () => "C:\\app\\user-data\\pack-preview-temp\\owned",
     async () => { scratchRemoved = true; },
+    async () => {},
   );
   const lease = await launcher.launch({ binding, generation: 1, signal: new AbortController().signal });
   helper.stderr.write(`${startMarker}${"x".repeat(9000)}${endMarker}`);
@@ -195,6 +246,7 @@ test("an early helper exit during input rejects EPIPE without an unhandled stdin
     spawnProcess,
     async () => "C:\\app\\user-data\\pack-preview-temp\\owned",
     async () => {},
+    async () => {},
   );
   const lease = await launcher.launch({ binding, generation: 1, signal: new AbortController().signal });
   const pipeError = Object.assign(new Error("broken pipe"), { code: "EPIPE" });
@@ -212,6 +264,30 @@ test("an early helper exit during input rejects EPIPE without an unhandled stdin
   });
   await lease.pipe.close();
   assert.equal(await lease.terminateAndWait(), true);
+});
+
+test("cancellation settles a read after stdout ends while the helper remains alive", async () => {
+  const helper = fakeChild(5120);
+  const launcher = new ElectronPackPreviewProcessLauncherV1(
+    () => ({
+      platform: "win32", executablePath: "C:\\app\\DemoCreator.exe",
+      helperAppDirectory: "C:\\app\\helper", tempDirectory: "C:\\app\\temp", systemRoot: "C:\\Windows",
+    }),
+    (() => helper) as unknown as typeof import("node:child_process").spawn,
+    async () => "C:\\app\\temp\\owned",
+    async () => {},
+    async () => {},
+  );
+  const lease = await launcher.launch({ binding, generation: 1, signal: new AbortController().signal });
+  const controller = new AbortController();
+  const read = lease.pipe.read(controller.signal);
+  helper.stdout.end();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(helper.exitCode, null);
+  assert.equal(helper.listenerCount("close"), 2);
+  controller.abort();
+  await assert.rejects(read, /helper stopped/);
+  assert.equal(helper.listenerCount("close"), 1);
 });
 
 test("the helper app entry is copied and unpacked for a separate Electron launch", async () => {

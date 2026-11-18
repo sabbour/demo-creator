@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import {
   createPackBuildWorkerCommandV1,
@@ -331,7 +331,7 @@ test("MXC worker request uses fixed Node mode, empty capabilities, denied networ
   };
   const command = createPackBuildWorkerCommandV1(workerPaths);
   const request = createMxcPackPreviewRequestV1(command, workerPaths, scratchDirectory, true);
-  assert.equal(command, `"${workerPaths.executablePath}" "${workerPaths.buildWorkerScriptPath}"`);
+  assert.equal(command, `"${workerPaths.executablePath}" --preserve-symlinks --preserve-symlinks-main "${workerPaths.buildWorkerScriptPath}"`);
   assert.equal(request.command, command);
   assert.equal(request.containment?.type, "processcontainer");
   assert.deepEqual(request.containment?.type === "processcontainer" ? request.containment.config : undefined, {
@@ -349,6 +349,10 @@ test("MXC worker request uses fixed Node mode, empty capabilities, denied networ
   assert.equal(request.environment?.DEMO_CREATOR_APP_RUNTIME_DIRECTORY, workerPaths.appRuntimeDirectory);
   assert.equal(request.filesystem?.readwritePaths?.[0], scratchDirectory);
   assert.equal(packBuildWorkerIdentityV1, "dist/main/pack-build-worker.js");
+  assert.throws(() => createMxcPackPreviewRequestV1(command, {
+    ...workerPaths,
+    appRuntimeDirectory: "C:\\untrusted",
+  }, scratchDirectory, true), errorWithCode("unsupported-capability"));
 });
 
 test("MXC capability status probes the requested policy without spawning a helper", async () => {
@@ -946,6 +950,65 @@ test("concrete backend probes before spawning and owns scratch until confirmed c
   assert.equal(waited, 1);
   assert.equal(disposed, 1);
   assert.equal(removed, 1);
+});
+
+test("MXC worker input reports a stream error after the write callback without an unhandled EPIPE", async () => {
+  const failure = Object.assign(new Error("broken pipe"), { code: "EPIPE" });
+  const input = new Writable({
+    write(_chunk, _encoding, callback) { callback(failure); },
+  });
+  const sdkErrors: Error[] = [];
+  input.on("error", (error: Error) => sdkErrors.push(error));
+  let finishWrite!: (error?: Error | null) => void;
+  const delayedInput = new Writable({
+    write(_chunk, _encoding, callback) { finishWrite = callback; },
+  });
+  delayedInput.on("error", (error: Error) => sdkErrors.push(error));
+  let launches = 0;
+  const backend = new MxcSdkPackPreviewBackend({
+    getRuntimePaths: () => ({
+      ...runtimePaths,
+      buildWorkerScriptPath: "C:\\app\\resources\\app.asar.unpacked\\dist\\main\\pack-build-worker.js",
+      appPackagePath: "C:\\app\\resources\\app.asar",
+    }),
+    runtimeAcceptance: "accepted",
+    platform: "win32",
+    nodeVersion: "v26.13.0",
+    makeScratchDirectory: async () => scratchDirectory,
+    removeScratchDirectory: async () => {},
+    loadSdk: async () => ({
+      getPlatformSupport: () => ({ isSupported: true }),
+      probe: () => probe,
+      async spawn() {
+        return {
+          id: 64 + launches, standardInput: launches++ === 0 ? input : delayedInput,
+          standardOutput: new PassThrough(), warnings: [],
+          kill() {}, async wait() { return { exitCode: 1, timedOut: false }; }, dispose() {},
+        } as never;
+      },
+    }),
+  });
+  const process = await backend.launchHelper({
+    helperIdentity: packBuildWorkerIdentityV1,
+    signal: new AbortController().signal,
+  });
+  await assert.rejects(process.pipe.write(Uint8Array.of(1), new AbortController().signal), (error) => error === failure);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(sdkErrors, [failure]);
+  await assert.rejects(process.pipe.write(Uint8Array.of(2), new AbortController().signal));
+  await process.pipe.close();
+  assert.equal(await backend.terminateTreeAndWait(process), true);
+
+  const second = await backend.launchHelper({
+    helperIdentity: packBuildWorkerIdentityV1,
+    signal: new AbortController().signal,
+  });
+  const pendingWrite = second.pipe.write(Uint8Array.of(3), new AbortController().signal);
+  delayedInput.emit("error", failure);
+  await assert.rejects(pendingWrite, (error) => error === failure);
+  finishWrite();
+  await second.pipe.close();
+  assert.equal(await backend.terminateTreeAndWait(second), true);
 });
 
 test("concrete backend rejects a failed probe before spawn and removes its scratch directory", async () => {

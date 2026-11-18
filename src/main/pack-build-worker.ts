@@ -65,6 +65,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
     let responseBytes: Uint8Array | undefined;
     let result: PackBuildOutcomeV1 | undefined;
     let error: unknown;
+    let failed = false;
     try {
       await this.ensureOrphanClean();
       if (controller.signal.aborted) {
@@ -110,6 +111,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
       result = validateOutcome(deserialize(responseBytes), snapshot, draftPackage, binding);
     } catch (caught) {
       error = caught;
+      failed = true;
     } finally {
       signal.removeEventListener("abort", onAbort);
       requestBytes?.fill(0);
@@ -120,7 +122,12 @@ export class MxcPackBuildWorkerService implements BuildPort {
         try { terminated = await lease.terminateAndWait(); } catch { /* Retain the lease for cleanup retry. */ }
         if (!terminated) {
           this.orphan = lease;
-          error = new PackPreviewIsolationUnavailableError("cleanup-unconfirmed", "The Pack build worker tree did not stop.");
+          error = new PackPreviewIsolationUnavailableError(
+            "cleanup-unconfirmed",
+            `The Pack build worker tree did not stop.${failed ? ` Build failure: ${error instanceof Error ? error.message : String(error)}` : ""}`,
+            failed ? { cause: error } : undefined,
+          );
+          failed = true;
           result = undefined;
         } else if (this.orphan === lease) {
           this.orphan = undefined;
@@ -128,7 +135,7 @@ export class MxcPackBuildWorkerService implements BuildPort {
       }
       this.release(reservation);
     }
-    if (error) throw error;
+    if (failed) throw error;
     if (!result) throw new Error("The Pack build worker returned no result.");
     return result;
   }

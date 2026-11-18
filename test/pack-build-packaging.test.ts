@@ -23,6 +23,12 @@ test("packaged Pack builds include the esbuild service and platform binaries", (
   assert.equal(esbuild.optionalDependencies["@esbuild/win32-x64"], version);
   assert.ok(manifest.build.asarUnpack.includes("node_modules/esbuild/**/*"));
   assert.ok(manifest.build.asarUnpack.includes("node_modules/@esbuild/**/*"));
+  assert.ok(manifest.build.asarUnpack.includes("dist/main/package.json"));
+  assert.ok(manifest.build.asarUnpack.includes("dist/main/pack-runtime/**/*"));
+  assert.deepEqual(JSON.parse(readFileSync("src/main/pack-build-worker-package.json", "utf8")), { type: "commonjs" });
+  const buildScript = readFileSync("scripts/build.mjs", "utf8");
+  assert.match(buildScript, /cp\("src\/main\/pack-build-worker-package\.json", resolve\(output, "main", "package\.json"\)\)/);
+  assert.match(buildScript, /"dist\/main\/package\.json"/);
   for (const packageName of ["react", "react-dom", "scheduler"]) {
     assert.ok(manifest.build.asarUnpack.includes(`node_modules/${packageName}/**/*`));
   }

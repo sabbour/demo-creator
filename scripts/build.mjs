@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
 import { ensureWebView2Sdk } from "./webview2-sdk.mjs";
+import { buildPackRuntime } from "./pack-build-runtime.mjs";
 
 const root = process.cwd();
 const output = resolve(root, "dist");
@@ -54,6 +55,7 @@ if (approval?.outcome !== "request-approval" ||
   throw new Error("The compiled OPA permissions policy failed its build check.");
 }
 await mkdir(resolve(output, "main"), { recursive: true });
+await cp("src/main/pack-build-worker-package.json", resolve(output, "main", "package.json"));
 await cp(permissionsPolicyPath, resolve(output, "main", "permissions-policy.wasm"));
 await mkdir(resolve(output, "licenses"), { recursive: true });
 await cp(resolve(root, "node_modules", "@open-policy-agent", "opa-wasm", "LICENSE"),
@@ -169,9 +171,12 @@ await build({
   outfile: "dist/main/pack-build-worker.js"
 });
 if (process.platform === "win32") {
+  const runtimeArtifacts = await buildPackRuntime(root, output);
   const workerArtifacts = [
     "dist/main/pack-build-worker.js",
-    "node_modules/@esbuild/win32-x64/esbuild.exe"
+    "dist/main/package.json",
+    "node_modules/@esbuild/win32-x64/esbuild.exe",
+    ...runtimeArtifacts
   ];
   const compilerVersion = JSON.parse(await readFile(resolve(root, "node_modules", "esbuild", "package.json"), "utf8")).version;
   await writeFile(resolve(output, "main", "pack-build-worker.manifest.json"), JSON.stringify({

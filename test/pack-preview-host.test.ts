@@ -258,6 +258,7 @@ class FakeSession {
 
 function makeHarness(options: {
   loadBootstrap?: () => Promise<Uint8Array>;
+  onNativeSandboxProbe?: (sandboxed: boolean) => void;
 } = {}) {
   let current = true;
   let now = 0;
@@ -287,6 +288,7 @@ function makeHarness(options: {
     },
     isCurrent: () => current,
     onEvent: (event) => events.push(event),
+    onNativeSandboxProbe: options.onNativeSandboxProbe,
     onClosed: (reason) => closedReasons.push(reason),
     now: () => now,
     setInterval: (callback, milliseconds) => {
@@ -513,6 +515,41 @@ test("preview rejects forged-frame and oversized renderer messages", async () =>
   await oversizedHandle.close();
   assert.deepEqual(oversizedHarness.closedReasons, ["policy"]);
   assert.equal(oversizedHarness.events.length, 0);
+});
+
+test("preview accepts one enabled native sandbox probe from its main frame", async () => {
+  const reports: boolean[] = [];
+  const harness = makeHarness({ onNativeSandboxProbe: (value) => reports.push(value) });
+  const handle = await harness.host.open(fixture());
+  const window = harness.windows[0]!;
+  window.webContents.emit("ipc-message", ipcEvent(window.webContents), "pack-preview:native-sandbox-probe", true);
+  assert.deepEqual(reports, [true]);
+  assert.deepEqual(harness.closedReasons, []);
+  emitReady(window, handle.binding);
+  assert.equal(window.shown, 1);
+  await handle.close();
+});
+
+test("preview rejects unauthorized, malformed, and repeated native sandbox probes", async () => {
+  for (const kind of ["disabled", "sender", "frame", "url", "payload", "extra", "repeat", "channel", "stale"]) {
+    const reports: boolean[] = [];
+    const harness = makeHarness(kind === "disabled" ? {} : { onNativeSandboxProbe: (value) => reports.push(value) });
+    const handle = await harness.host.open(fixture());
+    const contents = harness.windows[0]!.webContents;
+    if (kind === "repeat") {
+      contents.emit("ipc-message", ipcEvent(contents), "pack-preview:native-sandbox-probe", true);
+    }
+    if (kind === "url") contents.mainFrame.url = "https://attacker.invalid/";
+    if (kind === "stale") harness.setCurrent(false);
+    const event = kind === "sender" ? ipcEvent(contents, {}) :
+      kind === "frame" ? ipcEvent(contents, contents, { url: contents.mainFrame.url }) : ipcEvent(contents);
+    const channel = kind === "channel" ? "pack-preview:other" : "pack-preview:native-sandbox-probe";
+    const args = kind === "extra" ? [true, false] : [kind === "payload" ? "true" : true];
+    contents.emit("ipc-message", event, channel, ...args);
+    await handle.close();
+    assert.deepEqual(harness.closedReasons, ["policy"], kind);
+    assert.deepEqual(reports, kind === "repeat" ? [true] : [], kind);
+  }
 });
 
 test("preview rewrites CSS to a scoped hash-checked declared asset handle", async () => {

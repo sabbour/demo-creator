@@ -22,6 +22,7 @@ import {
 } from "../shared/pack-validation.js";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
 import type { PackDraftPackageV1 } from "./pack-store.js";
+import { readPackBuildRuntime } from "./pack-build-worker-artifacts.js";
 
 interface PackBuildContext {
   rebuild(): Promise<BuildResult>;
@@ -116,6 +117,14 @@ function sourcePlugin(
   resolveDirectory: string,
 ): Plugin {
   const fileMap = new Map(input.files.map((file) => [file.path, file]));
+  const runtimeEntries: Record<string, string> = {
+    react: "react.js",
+    "react-dom/client": "client.js",
+    "react/jsx-runtime": "jsx.js",
+    "react/jsx-dev-runtime": "jsxdev.js",
+    "@fluentui/react-components": "fluent.js",
+  };
+  let runtimePromise: Promise<Map<string, Uint8Array>> | undefined;
   const component = input.manifest.components.find((item) => item.componentId === componentId)!;
   const entryPath = `__pack_entry__/${componentId}.tsx`;
   const imports = [
@@ -180,7 +189,15 @@ function sourcePlugin(
           if (args.path === entryPath) return { path: entryPath, namespace: "pack-source" };
           return { errors: [{ text: "Pack entry is outside the declared component." }] };
         }
-        if (args.namespace !== "pack-source") return undefined;
+        if (args.namespace === "pack-runtime") {
+          if (args.kind !== "import-statement" || !/^\.\/chunk-[A-Z0-9]+\.js$/.test(args.path)) {
+            return { errors: [{ text: "The Pack runtime import is invalid." }] };
+          }
+          return { path: args.path.slice(2), namespace: "pack-runtime" };
+        }
+        if (args.namespace !== "pack-source") {
+          return { errors: [{ text: "The Pack import namespace is invalid." }] };
+        }
         if (args.kind === "url-token") {
           const resolved = resolveCandidateFile(args.importer, args.path, fileMap);
           const asset = input.manifest.assets.find((item) => item.filePath === resolved);
@@ -194,9 +211,11 @@ function sourcePlugin(
         if (!args.path.startsWith("./") && !args.path.startsWith("../")) {
           const appRuntimeImport = args.importer === entryPath && args.path === "react-dom/client";
           const allowed = appRuntimeImport || (packStaticImportsV1 as readonly string[]).includes(args.path);
-          return allowed ? undefined : {
-            errors: [{ text: `Pack import "${args.path}" is not allowed.` }],
-          };
+          if (!allowed) return { errors: [{ text: `Pack import "${args.path}" is not allowed.` }] };
+          const entry = runtimeEntries[args.path];
+          return entry
+            ? { path: entry, namespace: "pack-runtime" }
+            : { errors: [{ text: `Pack runtime import "${args.path}" is not available.` }] };
         }
         const resolved = resolveCandidateFile(args.importer, args.path, fileMap);
         if (!resolved) return { errors: [{ text: "Pack import is not a declared source file." }] };
@@ -207,6 +226,14 @@ function sourcePlugin(
           return { errors: [{ text: "Pack import is not a declared source file." }] };
         }
         return { path: resolved, namespace: "pack-source" };
+      });
+      build.onLoad({ filter: /.*/, namespace: "pack-runtime" }, async (args) => {
+        runtimePromise ??= readPackBuildRuntime(resolveDirectory);
+        const runtime = await runtimePromise;
+        const contents = runtime.get(args.path);
+        return contents
+          ? { contents, loader: "js" }
+          : { errors: [{ text: "The Pack runtime file is not in the artifact manifest." }] };
       });
       build.onLoad({ filter: /.*/, namespace: "pack-source" }, (args) => {
         if (args.path === entryPath) {
@@ -241,6 +268,7 @@ function buildOptions(
     entryNames: "build/[name]",
     assetNames: "assets/[name]-[hash]",
     sourcemap: "external",
+    sourcesContent: false,
     metafile: true,
     minify: true,
     splitting: false,
@@ -394,6 +422,7 @@ export class PackBuildService {
     }
 
     const sourcePaths = new Set(draftPackage.manifest.files.map((file) => file.path));
+    const sourceFiles = new Map(draftPackage.files.map((file) => [file.path, file.bytes]));
     const outputRoot = path.resolve(this.resolveDirectory, ".pack-build-output");
     const outputs: Array<{ path: string; bytes: Uint8Array; componentId: string }> = [];
     const diagnostics: PackDiagnosticV1[] = [];
@@ -426,15 +455,25 @@ export class PackBuildService {
           if (!relative || !role) {
             return this.failure(basePackage, "failed", "The Pack compiler returned an unsupported output.", diagnostics);
           }
-          outputBytes += output.contents.byteLength;
+          let bytes = output.contents;
+          if (role === "source-map") {
+            const map = JSON.parse(new TextDecoder().decode(bytes)) as { sources: string[]; sourcesContent?: Array<string | null> };
+            map.sourcesContent = map.sources.map((source) => {
+              const prefix = "pack-source:";
+              const file = source.startsWith(prefix) ? sourceFiles.get(source.slice(prefix.length)) : undefined;
+              return file ? new TextDecoder().decode(file) : null;
+            });
+            bytes = new TextEncoder().encode(JSON.stringify(map));
+          }
+          outputBytes += bytes.byteLength;
           if (outputBytes > packLimitsV1.outputBytes) {
             return this.failure(basePackage, "failed", "The Pack build output limit was reached.", [
               ...diagnostics,
               diagnostic("error", "The Pack build output limit was reached."),
             ]);
           }
-          const record = this.fileRecord(relative, role, output.contents);
-          outputs.push({ path: relative, bytes: output.contents, componentId: component.componentId });
+          const record = this.fileRecord(relative, role, bytes);
+          outputs.push({ path: relative, bytes, componentId: component.componentId });
           if (role === "built-js" && relative.startsWith(jsPathPrefix)) entries.set(component.componentId, relative);
         }
         if (!entries.has(component.componentId)) {

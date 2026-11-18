@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { PackBuildService } from "./pack-build-service.js";
 import { runPackBuildWorker } from "./pack-build-worker.js";
+import { packBuildWorkerEsbuildPath } from "./pack-build-worker-runtime.js";
 import type { PackPreviewProcessPipeV1 } from "../shared/pack-preview-process.js";
 
 const appPackagePath = process.env.DEMO_CREATOR_APP_PACKAGE_PATH;
@@ -10,14 +11,18 @@ if (process.env.ELECTRON_RUN_AS_NODE !== "1" || !appPackagePath || !appRuntimeDi
   process.stderr.write("Pack build worker runtime configuration is invalid.\n");
   process.exitCode = 1;
 } else {
+  process.env.ESBUILD_BINARY_PATH = packBuildWorkerEsbuildPath(appRuntimeDirectory, process.platform, process.arch);
   const requireFromApp = createRequire(appPackagePath);
+  let compiler: typeof import("esbuild") | undefined;
   const builder = new PackBuildService({
     resolveDirectory: resolve(appRuntimeDirectory),
-    loadEsbuild: async () => requireFromApp("esbuild"),
+    loadEsbuild: async () => compiler ??= requireFromApp("esbuild") as typeof import("esbuild"),
   });
   const controller = new AbortController();
   void runPackBuildWorker(createStdioPipe(), builder, controller.signal).catch(() => {
     process.exitCode = 1;
+  }).finally(() => {
+    compiler?.stop();
   });
 }
 
@@ -45,7 +50,7 @@ function createStdioPipe(): PackPreviewProcessPipeV1 {
       });
     },
     async close() {
-      process.stdin.pause();
+      process.stdin.destroy();
       if (!process.stdout.destroyed) process.stdout.end();
     },
   };

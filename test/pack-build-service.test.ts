@@ -164,14 +164,24 @@ function testPlugin(options: BuildOptions) {
     path: "src/Overview.tsx",
     namespace: "pack-source",
   });
-  assert.equal(resolve("react-dom/client", "pack-source", "__pack_entry__/overview.tsx", "import-statement"), undefined);
+  assert.deepEqual(resolve("react-dom/client", "pack-source", "__pack_entry__/overview.tsx", "import-statement"), {
+    path: "client.js", namespace: "pack-runtime",
+  });
   assert.deepEqual(resolve("react-dom/client", "pack-source", "src/Overview.tsx", "import-statement"), {
     errors: [{ text: 'Pack import "react-dom/client" is not allowed.' }],
   });
   assert.deepEqual(resolve("node:fs", "pack-source", "src/Overview.tsx", "import-statement"), {
     errors: [{ text: 'Pack import "node:fs" is not allowed.' }],
   });
-  assert.equal(resolve("@demo-creator/pack-runtime", "pack-source", "src/Overview.tsx", "import-statement"), undefined);
+  assert.deepEqual(resolve("@demo-creator/pack-runtime", "pack-source", "src/Overview.tsx", "import-statement"), {
+    errors: [{ text: 'Pack runtime import "@demo-creator/pack-runtime" is not available.' }],
+  });
+  assert.deepEqual(resolve("./chunk-ABC123.js", "pack-runtime", "react.js", "import-statement"), {
+    path: "chunk-ABC123.js", namespace: "pack-runtime",
+  });
+  assert.deepEqual(resolve("../chunk-ABC123.js", "pack-runtime", "react.js", "import-statement"), {
+    errors: [{ text: "The Pack runtime import is invalid." }],
+  });
   assert.deepEqual(resolve("@fluentui/react-icons/Button", "pack-source", "src/Overview.tsx", "import-statement"), {
     errors: [{ text: 'Pack import "@fluentui/react-icons/Button" is not allowed.' }],
   });

@@ -299,6 +299,7 @@ export interface PackPreviewRendererHostOptions {
   createWindow(options: PackPreviewWindowOptionsV1): PackPreviewWindowPort;
   isCurrent(binding: PackPreviewBindingV1): boolean;
   onEvent(event: PackPreviewEventV1): void;
+  onNativeSandboxProbe?: ((sandboxed: boolean) => void) | undefined;
   onClosed(
     reason: "stale" | "timeout" | "crash" | "policy" | "closed",
     binding: PackPreviewBindingV1,
@@ -753,10 +754,22 @@ export class PackPreviewRendererHost {
         void this.closeActive(active, "stale");
       }
     });
+    let sandboxProbeReceived = false;
     contents.on("ipc-message", (_event, channel, ...args) => {
       if (_event.sender !== contents || _event.senderFrame !== contents.mainFrame ||
           _event.senderFrame.url !== active.entryUrl ||
-          channel !== packPreviewChannels.event || args.length !== 1) {
+          args.length !== 1) {
+        void this.closeActive(active, "policy");
+        return;
+      }
+      if (channel === "pack-preview:native-sandbox-probe" &&
+          this.options.onNativeSandboxProbe && !sandboxProbeReceived && typeof args[0] === "boolean" &&
+          this.isCurrent(active)) {
+        sandboxProbeReceived = true;
+        this.options.onNativeSandboxProbe(args[0]);
+        return;
+      }
+      if (channel !== packPreviewChannels.event) {
         void this.closeActive(active, "policy");
         return;
       }

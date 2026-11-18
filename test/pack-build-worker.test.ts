@@ -18,6 +18,7 @@ import {
 } from "../src/shared/pack-build-worker-protocol.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { verifyPackBuildWorkerArtifacts } from "../src/main/pack-build-worker-artifacts.js";
+import { packBuildWorkerEsbuildPath } from "../src/main/pack-build-worker-runtime.js";
 import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
 import {
@@ -40,12 +41,24 @@ const workerBinding: PackBuildWorkerBindingV1 = {
   previewEpoch: 1,
 };
 
+test("worker selects only the app-owned Windows x64 compiler", () => {
+  const root = path.resolve("synthetic-worker-runtime");
+  assert.equal(packBuildWorkerEsbuildPath(root, "win32", "x64"),
+    path.join(root, "node_modules", "@esbuild", "win32-x64", "esbuild.exe"));
+  assert.throws(() => packBuildWorkerEsbuildPath(root, "win32", "arm64"));
+  assert.throws(() => packBuildWorkerEsbuildPath(root, "linux", "x64"));
+  assert.throws(() => packBuildWorkerEsbuildPath("relative", "win32", "x64"));
+});
+
 test("worker artifact verification accepts package metadata normalized by electron-builder", async () => {
   const root = path.join(process.cwd(), `.mxc-worker-artifacts-${randomUUID()}`);
   const workerPath = "dist/main/pack-build-worker.js";
   const compilerPath = "node_modules/@esbuild/win32-x64/esbuild.exe";
+  const boundaryPath = "dist/main/package.json";
   const worker = Buffer.from("synthetic worker entry");
   const compiler = Buffer.from("synthetic compiler");
+  const boundary = Buffer.from('{"type":"commonjs"}');
+  const runtimeNames = ["react.js", "client.js", "jsx.js", "jsxdev.js", "fluent.js"];
   const hash = (bytes: Uint8Array) => ({
     byteLength: bytes.byteLength,
     sha256: createHash("sha256").update(bytes).digest("hex"),
@@ -53,9 +66,14 @@ test("worker artifact verification accepts package metadata normalized by electr
   await mkdir(path.join(root, "dist", "main"), { recursive: true });
   await mkdir(path.join(root, "node_modules", "esbuild"), { recursive: true });
   await mkdir(path.dirname(path.join(root, ...compilerPath.split("/"))), { recursive: true });
+  await mkdir(path.join(root, "dist", "main", "pack-runtime"), { recursive: true });
   try {
     await writeFile(path.join(root, ...workerPath.split("/")), worker);
+    await writeFile(path.join(root, ...boundaryPath.split("/")), boundary);
     await writeFile(path.join(root, ...compilerPath.split("/")), compiler);
+    for (const name of runtimeNames) {
+      await writeFile(path.join(root, "dist", "main", "pack-runtime", name), worker);
+    }
     await writeFile(path.join(root, "node_modules", "esbuild", "package.json"),
       JSON.stringify({ version: "0.28.2", scripts: { install: "install.sh" } }));
     await writeFile(path.join(root, "dist", "main", "pack-build-worker.manifest.json"), JSON.stringify({
@@ -63,10 +81,18 @@ test("worker artifact verification accepts package metadata normalized by electr
       compilerVersion: "0.28.2",
       artifacts: [
         { path: workerPath, ...hash(worker) },
+        { path: boundaryPath, ...hash(boundary) },
         { path: compilerPath, ...hash(compiler) },
+        ...runtimeNames.map((name) => ({ path: `dist/main/pack-runtime/${name}`, ...hash(worker) })),
       ],
     }));
     await verifyPackBuildWorkerArtifacts(root);
+    await writeFile(path.join(root, "dist", "main", "pack-runtime", "react.js"), Buffer.from("changed runtime"));
+    await assert.rejects(verifyPackBuildWorkerArtifacts(root), /pack-runtime\/react\.js/);
+    await writeFile(path.join(root, "dist", "main", "pack-runtime", "react.js"), worker);
+    await writeFile(path.join(root, ...boundaryPath.split("/")), Buffer.from('{"type":"module"}'));
+    await assert.rejects(verifyPackBuildWorkerArtifacts(root), /dist\/main\/package\.json/);
+    await writeFile(path.join(root, ...boundaryPath.split("/")), boundary);
     await writeFile(path.join(root, "node_modules", "esbuild", "package.json"),
       JSON.stringify({ version: "0.28.2" }));
     await verifyPackBuildWorkerArtifacts(root);
@@ -225,6 +251,35 @@ test("worker builds restored Buffer-backed Pack files and confirms worker cleanu
   assert.ok(outcome.result.outputs.some((output) => output.path === "build/overview.js"));
   assert.equal(terminated, 1);
   await service.ensureReady();
+
+  const inputFailure = new Error("synthetic worker input failure");
+  let canStop = false;
+  const failingService = new MxcPackBuildWorkerService({
+    async launch(request) {
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-failing-worker",
+        pipe: {
+          async read() { return null; },
+          async write() { throw inputFailure; },
+          async close() {},
+        },
+        async terminateAndWait() { return canStop; },
+      };
+    },
+  }, "accepted");
+  await assert.rejects(failingService.build(snapshot, restoredDraft, signal), (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.equal("code" in error && error.code, "cleanup-unconfirmed");
+    assert.equal(error.cause, inputFailure);
+    assert.match(error.message, /worker tree did not stop/);
+    assert.match(error.message, /synthetic worker input failure/);
+    return true;
+  });
+  await assert.rejects(failingService.ensureReady(), /previous Pack build worker/);
+  canStop = true;
+  await failingService.ensureReady();
 });
 
 interface Queue {

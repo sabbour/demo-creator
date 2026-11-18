@@ -286,8 +286,14 @@ test("the packaged Pack build worker builds synthetic input inside MXC", {
   let workerExited = false;
   let policy: MxcRequestedPolicyV1 | undefined;
   let worker: MxcPackBuildWorkerService | undefined;
-  let cleanupError: unknown;
+  let primaryError: unknown;
+  const cleanupErrors: unknown[] = [];
   let report: Record<string, unknown> | undefined;
+  let command = "";
+  let stderr = "";
+  let workerProcessId: number | undefined;
+  let workerExitCode: number | null | undefined;
+  let workerTimedOut: boolean | undefined;
 
   await mkdir(ownedRoot, { recursive: false });
   await mkdir(scratchRoot, { recursive: false });
@@ -305,6 +311,30 @@ test("the packaged Pack build worker builds synthetic input inside MXC", {
       removeScratchDirectory: async (directory) => {
         await rm(directory, { recursive: true, force: true });
         scratchRemoved = !await pathExists(directory);
+      },
+      loadSdk: async () => {
+        const sdk = await import("@microsoft/mxc-sdk/v1");
+        return {
+          getPlatformSupport: () => sdk.getPlatformSupport(),
+          probe: (request) => sdk.probe(request),
+          async spawn(request, options) {
+            command = request.command;
+            const process = await sdk.spawn(request, options);
+            workerProcessId = process.id;
+            process.standardError?.setEncoding("utf8");
+            process.standardError?.on("data", (chunk: string) => {
+              stderr = `${stderr}${chunk}`.slice(-8192);
+            });
+            const wait = process.wait.bind(process);
+            process.wait = async () => {
+              const result = await wait();
+              workerExitCode = result.exitCode;
+              workerTimedOut = result.timedOut;
+              return result;
+            };
+            return process;
+          },
+        };
       },
     });
     const observedBackend: MxcReviewedBackendPortV1 = {
@@ -356,12 +386,31 @@ test("the packaged Pack build worker builds synthetic input inside MXC", {
       scratchRemoved,
       workerExited,
     };
+  } catch (error) {
+    primaryError = error;
   } finally {
-    try { await worker?.ensureReady(); } catch (error) { cleanupError = error; }
-    await rm(ownedRoot, { recursive: true, force: true });
-    assert.equal(await pathExists(ownedRoot), false);
+    try { await worker?.ensureReady(); } catch (error) { cleanupErrors.push(error); }
+    if (cleanupErrors.length === 0) {
+      try {
+        await rm(ownedRoot, { recursive: true, force: true });
+        if (await pathExists(ownedRoot)) cleanupErrors.push(new Error("The owned worker directory remains."));
+      } catch (error) { cleanupErrors.push(error); }
+    }
   }
-  if (cleanupError) throw cleanupError;
+  const failure = combineNativeTestFailures(
+    "The packaged MXC build worker test failed.",
+    primaryError,
+    cleanupErrors,
+    [
+      `Command: ${command || "(not captured)"}`,
+      `Process id: ${workerProcessId ?? policy?.processId ?? "(not captured)"}`,
+      `Exit code: ${workerExitCode === undefined ? "(not captured)" : String(workerExitCode)}`,
+      `Timed out: ${workerTimedOut ?? "(not captured)"}`,
+      `Stderr: ${stderr || "(empty)"}`,
+      `Owned directory: ${ownedRoot}`,
+    ].join("\n"),
+  );
+  if (failure) throw failure;
   assert.ok(report);
   console.log(JSON.stringify(report));
 });
@@ -1202,7 +1251,9 @@ async function cleanupOrdinaryLease(
   const errors: unknown[] = [];
   try { await lease.pipe.close(); } catch (error) { errors.push(error); }
   try {
-    if (!await lease.terminateAndWait()) errors.push(new Error("The display process tree did not stop."));
+    if (!await lease.terminateAndWait()) {
+      errors.push(new Error(`The display process tree ${lease.identity} did not stop.`));
+    }
   } catch (error) {
     errors.push(error);
   }
@@ -1299,12 +1350,13 @@ test("display helper cleanup reports an owned process that remains alive", async
     binding: {} as PackPreviewBindingV1,
     generation: 1,
     pipe: { async close() { closed = true; }, async read() { return null; }, async write() {} },
-    async terminateAndWait() { return true; },
+    async terminateAndWait() { return false; },
   } satisfies PackPreviewProcessLeaseV1;
   const errors = await cleanupOrdinaryLease(lease, async () => false);
   assert.equal(closed, true);
-  assert.equal(errors.length, 1);
-  assert.match(String(errors[0]), /43210 did not exit/);
+  assert.equal(errors.length, 2);
+  assert.match(String(errors[0]), /electron-helper:43210/);
+  assert.match(String(errors[1]), /43210 did not exit/);
 });
 
 test("native freshness gate rejects a stale unpacked helper artifact", async () => {

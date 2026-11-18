@@ -188,7 +188,7 @@ export async function runPackPreviewHelper(
 }
 
 async function startElectronPackPreviewHelper(): Promise<void> {
-  const [{ app, BrowserWindow, ipcMain, protocol, session }, { readFile }, { join }] = await Promise.all([
+  const [{ app, BrowserWindow, protocol, session }, { readFile }, { join }] = await Promise.all([
     import("electron"),
     import("node:fs/promises"),
     import("node:path"),
@@ -219,16 +219,11 @@ async function startElectronPackPreviewHelper(): Promise<void> {
                   session: options.webPreferences.session as unknown as import("electron").Session,
                 },
               });
-              if (process.env.MXC_PACKAGED_RENDERER_SANDBOX_PROBE === "1") {
-                const reportSandbox = (event: import("electron").IpcMainEvent, sandboxed: unknown) => {
-                  if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) return;
-                  ipcMain.removeListener("pack-preview:native-sandbox-probe", reportSandbox);
-                  process.stderr.write(`PACK_PREVIEW_NATIVE_SANDBOX:${JSON.stringify({ sandboxed })}\n`);
-                };
-                ipcMain.on("pack-preview:native-sandbox-probe", reportSandbox);
-              }
               return window;
             },
+            onNativeSandboxProbe: process.env.MXC_PACKAGED_RENDERER_SANDBOX_PROBE === "1"
+              ? (sandboxed) => process.stderr.write(`PACK_PREVIEW_NATIVE_SANDBOX:${JSON.stringify({ sandboxed })}\n`)
+              : undefined,
             isCurrent: (candidate) => currentBinding !== undefined && same(currentBinding, candidate),
             onEvent,
             onClosed: (_reason, closedBinding) => {

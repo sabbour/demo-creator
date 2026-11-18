@@ -133,6 +133,8 @@ export class ElectronPackPreviewProcessLauncherV1 implements PackPreviewOrdinary
       },
     private readonly removeScratch: (directory: string) => Promise<void> =
       (directory) => rm(directory, { recursive: true, force: true }),
+    private readonly makeProfileDirectory: (directory: string) => Promise<unknown> =
+      (directory) => mkdir(directory, { recursive: true }),
   ) {}
 
   async launch(request: PackPreviewIsolationRequestV1): Promise<PackPreviewProcessLeaseV1> {
@@ -149,6 +151,11 @@ export class ElectronPackPreviewProcessLauncherV1 implements PackPreviewOrdinary
     let terminateAndWait: (() => Promise<boolean>) | undefined;
     let stderrText = "";
     try {
+      await this.makeProfileDirectory(path.join(scratch, "AppData", "Roaming"));
+      await this.makeProfileDirectory(path.join(scratch, "AppData", "Local"));
+      if (request.signal.aborted) {
+        throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
+      }
       child = this.spawnProcess(runtime.executablePath, [runtime.helperAppDirectory, packPreviewHelperSwitchV1], {
         cwd: scratch,
         env: {
@@ -247,32 +254,41 @@ function createPipe(child: HelperChild, stderrText: () => string): PackPreviewPr
     async read(signal) {
       if (signal.aborted) throw new Error("The Pack preview helper stopped.");
       return new Promise<Uint8Array | null>((resolve, reject) => {
-        const abort = () => reject(new Error("The Pack preview helper stopped."));
+        let settled = false;
+        const settle = (action: () => void) => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", abort);
+          child.off("close", finish);
+          action();
+        };
+        const abort = () => settle(() => reject(new Error("The Pack preview helper stopped.")));
+        const finish = () => settle(() => {
+          const details = stderrText().trim();
+          const status = child.signalCode
+            ? `signal ${child.signalCode}`
+            : `exit code ${child.exitCode ?? "unknown"}`;
+          reject(new Error(
+            `The Pack preview helper exited with ${status}.${details ? `\n${details}` : ""}`,
+          ));
+        });
         signal.addEventListener("abort", abort, { once: true });
         void iterator.next().then((result) => {
-          signal.removeEventListener("abort", abort);
           if (result.done) {
-            const finish = () => {
-              const details = stderrText().trim();
-              const status = child.signalCode
-                ? `signal ${child.signalCode}`
-                : `exit code ${child.exitCode ?? "unknown"}`;
-              reject(new Error(
-                `The Pack preview helper exited with ${status}.${details ? `\n${details}` : ""}`,
-              ));
-            };
+            if (settled) return;
             if (childClosed) finish();
             else child.once("close", finish);
             return;
           }
-          resolve(new Uint8Array(result.value));
+          settle(() => resolve(new Uint8Array(result.value)));
         }, (error: unknown) => {
-          signal.removeEventListener("abort", abort);
-          const details = stderrText().trim();
-          reject(new Error(
-            `The Pack preview helper output failed.${details ? `\n${details}` : ""}`,
-            { cause: error },
-          ));
+          settle(() => {
+            const details = stderrText().trim();
+            reject(new Error(
+              `The Pack preview helper output failed.${details ? `\n${details}` : ""}`,
+              { cause: error },
+            ));
+          });
         });
       });
     },

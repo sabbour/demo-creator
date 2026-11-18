@@ -52,8 +52,9 @@ export class PackPreviewIsolationUnavailableError extends Error {
   constructor(
     readonly code: PackPreviewIsolationFailureCodeV1,
     message: string,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
   }
 }
 
@@ -130,7 +131,12 @@ export function createPackBuildWorkerCommandV1(
   if (!paths.buildWorkerScriptPath) {
     throw new PackPreviewIsolationUnavailableError("unsupported-capability", "The fixed Pack build worker is not packaged.");
   }
-  return [quoteWindowsArgument(paths.executablePath), quoteWindowsArgument(paths.buildWorkerScriptPath)].join(" ");
+  return [
+    quoteWindowsArgument(paths.executablePath),
+    "--preserve-symlinks",
+    "--preserve-symlinks-main",
+    quoteWindowsArgument(paths.buildWorkerScriptPath),
+  ].join(" ");
 }
 
 export function createMxcPackPreviewRequestV1(
@@ -158,7 +164,8 @@ export function createMxcPackPreviewRequestV1(
     LOCALAPPDATA: scratchPath,
   };
   if (nodeMode) {
-    if (!paths.appPackagePath || !paths.appRuntimeDirectory) {
+    if (!paths.appPackagePath || !paths.appRuntimeDirectory ||
+        resolve(paths.appRuntimeDirectory) !== runtimePaths[0]) {
       throw new PackPreviewIsolationUnavailableError("unsupported-capability", "The Pack build worker runtime paths are not configured.");
     }
     environment.ELECTRON_RUN_AS_NODE = "1";
@@ -579,14 +586,17 @@ function writeToMxc(stream: Writable, bytes: Uint8Array, signal: AbortSignal): P
       if (settled) return;
       settled = true;
       signal.removeEventListener("abort", onAbort);
+      stream.off("error", onError);
       action();
     };
     const onAbort = () => finish(() => reject(makeAbortError()));
+    const onError = (error: Error) => finish(() => reject(error));
     if (signal.aborted) {
       onAbort();
       return;
     }
     signal.addEventListener("abort", onAbort, { once: true });
+    stream.once("error", onError);
     try {
       stream.write(bytes, (error?: Error | null) => {
         finish(() => error ? reject(error) : resolve());
