@@ -1,15 +1,14 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import {
   createPackBuildWorkerCommandV1,
-  createPackPreviewHelperCommandV1,
   createMxcPackPreviewRequestV1,
   MxcPackPreviewIsolation,
   MxcSdkPackPreviewBackend,
   PackPreviewIsolationUnavailableError,
   packBuildWorkerIdentityV1,
-  packPreviewHelperIdentityV1,
   type MxcOwnedHelperProcessPortV1,
   type MxcRequestedPolicyV1,
   type MxcReviewedBackendPortV1,
@@ -38,8 +37,8 @@ const binding: PackPreviewBindingV1 = {
 const runtimePaths = {
   appRuntimePaths: ["C:\\app\\resources\\app.asar.unpacked", "C:\\app\\resources\\app.asar", "C:\\app"],
   appRuntimeDirectory: "C:\\app\\resources\\app.asar.unpacked",
-  helperAppDirectory: "C:\\app\\resources\\app.asar.unpacked\\dist\\pack-preview-helper-app",
-  helperScriptPath: "C:\\app\\resources\\app.asar.unpacked\\dist\\main\\pack-preview-helper.js",
+  buildWorkerScriptPath: "C:\\app\\resources\\app.asar.unpacked\\dist\\main\\pack-build-worker.js",
+  appPackagePath: "C:\\app\\resources\\app.asar\\package.json",
   executablePath: "C:\\app\\DemoCreator.exe",
   tempDirectory: "C:\\Users\\test\\AppData\\Local\\Temp",
   systemRoot: "C:\\Windows",
@@ -51,7 +50,7 @@ const probe: ProbeOutput = {
   probes: {} as ProbeOutput["probes"],
 };
 
-function request(command = createPackPreviewHelperCommandV1(runtimePaths)): ContainerRequest {
+function request(command = createPackBuildWorkerCommandV1(runtimePaths)): ContainerRequest {
   return createMxcPackPreviewRequestV1(command, runtimePaths, scratchDirectory);
 }
 
@@ -118,6 +117,13 @@ function errorWithCode(code: string) {
   return (error: unknown) =>
     error instanceof PackPreviewIsolationUnavailableError && error.code === code;
 }
+
+test("production Pack preview accepts the isolated runtime at all three gates", async () => {
+  const source = await readFile("src/main/app.ts", "utf8");
+  assert.match(source, /new MxcSdkPackPreviewBackend\([\s\S]*?runtimeAcceptance: "accepted"/);
+  assert.match(source, /new MxcPackBuildWorkerService\([\s\S]*?new MxcPackPreviewIsolation\(packBuildWorkerBackend\),\s*"accepted"/);
+  assert.match(source, /new PackSplitPreviewIsolationV1\(packBuilder, packPreviewDisplay, "accepted"\)/);
+});
 
 test("split preview has a closed admission gate and does not fall back", async () => {
   const calls: string[] = [];
@@ -209,7 +215,6 @@ test("production caller stays disabled until MXC runtime acceptance", async () =
     },
   });
   await assert.rejects(backend.launchHelper({
-    helperIdentity: packPreviewHelperIdentityV1,
     signal: new AbortController().signal,
   }), errorWithCode("runtime-acceptance-pending"));
   assert.equal(loaded, false);
@@ -240,7 +245,6 @@ test("MXC does not load on the Electron Node 20 runtime", async () => {
     },
   });
   await assert.rejects(backend.launchHelper({
-    helperIdentity: packPreviewHelperIdentityV1,
     signal: new AbortController().signal,
   }), errorWithCode("sdk-runtime-unsupported"));
   assert.equal(loaded, false);
@@ -260,8 +264,7 @@ test("Node 24 runtime boundaries preserve pending acceptance", async () => {
       },
     });
     await assert.rejects(backend.launchHelper({
-      helperIdentity: packPreviewHelperIdentityV1,
-      signal: new AbortController().signal,
+        signal: new AbortController().signal,
     }), errorWithCode("sdk-runtime-unsupported"));
     assert.equal(loaded, false);
   }
@@ -285,7 +288,7 @@ test("Node 24 runtime boundaries preserve pending acceptance", async () => {
         probe(requestValue) {
           probes += 1;
           assert.equal(requestValue.containment?.type, "processcontainer");
-          assert.equal(requestValue.command, createPackPreviewHelperCommandV1(runtimePaths));
+          assert.equal(requestValue.command, createPackBuildWorkerCommandV1(runtimePaths));
           return probe;
         },
         async spawn() {
@@ -315,8 +318,7 @@ test("Node 24 runtime boundaries preserve pending acceptance", async () => {
         },
       });
       await assert.rejects(launchBackend.launchHelper({
-        helperIdentity: packPreviewHelperIdentityV1,
-        signal: new AbortController().signal,
+            signal: new AbortController().signal,
       }), errorWithCode("runtime-acceptance-pending"));
       assert.equal(loaded, false);
     }
@@ -390,7 +392,7 @@ test("MXC capability status probes the requested policy without spawning a helpe
 
 test("request selects processcontainer, denies external and host-loopback access, and scopes files", () => {
   const built = request();
-  assert.equal(built.command, createPackPreviewHelperCommandV1(runtimePaths));
+  assert.equal(built.command, createPackBuildWorkerCommandV1(runtimePaths));
   assert.equal(built.containment?.type, "processcontainer");
   assert.equal(built.containment?.type === "processcontainer" && built.containment.config?.learningMode, false);
   assert.deepEqual(built.containment?.type === "processcontainer" && built.containment.config?.capabilities, []);
@@ -842,7 +844,6 @@ test("capability checks reserve the MXC backend until scratch cleanup finishes",
   const checking = backend.checkCapability();
   await started;
   await assert.rejects(backend.launchHelper({
-    helperIdentity: packPreviewHelperIdentityV1,
     signal: new AbortController().signal,
   }), errorWithCode("inspection-unknown"));
   assert.equal((await backend.checkCapability()).state, "failed");
@@ -933,7 +934,6 @@ test("concrete backend probes before spawning and owns scratch until confirmed c
   };
   const backend = new MxcSdkPackPreviewBackend(options);
   const process = await backend.launchHelper({
-    helperIdentity: packPreviewHelperIdentityV1,
     signal: new AbortController().signal,
   });
   assert.deepEqual(order, ["probe", "spawn"]);
@@ -989,7 +989,6 @@ test("MXC worker input reports a stream error after the write callback without a
     }),
   });
   const process = await backend.launchHelper({
-    helperIdentity: packBuildWorkerIdentityV1,
     signal: new AbortController().signal,
   });
   await assert.rejects(process.pipe.write(Uint8Array.of(1), new AbortController().signal), (error) => error === failure);
@@ -1000,7 +999,6 @@ test("MXC worker input reports a stream error after the write callback without a
   assert.equal(await backend.terminateTreeAndWait(process), true);
 
   const second = await backend.launchHelper({
-    helperIdentity: packBuildWorkerIdentityV1,
     signal: new AbortController().signal,
   });
   const pendingWrite = second.pipe.write(Uint8Array.of(3), new AbortController().signal);
@@ -1034,7 +1032,6 @@ test("concrete backend rejects a failed probe before spawn and removes its scrat
     }),
   });
   await assert.rejects(backend.launchHelper({
-    helperIdentity: packPreviewHelperIdentityV1,
     signal: new AbortController().signal,
   }), errorWithCode("probe-failed"));
   assert.equal(spawned, false);

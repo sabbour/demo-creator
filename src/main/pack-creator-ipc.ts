@@ -128,7 +128,9 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     handle(iconChannels.listDrafts, 0, () => options.iconCollections!.list());
     handle(iconChannels.close, 1, async (window, args) => {
       await options.workspaces.cancelIconPackChatForClose(window, args[0]);
-      return options.iconCollections!.close(window, args[0]);
+      const closed = await options.iconCollections!.close(window, args[0]);
+      if (closed) options.workspaces.releaseIconCollectionOwner(window, args[0]);
+      return closed;
     });
     handle(iconChannels.addFiles, 1, (window, args) =>
       options.iconCollections!.addFiles(window, args[0]));

@@ -1606,7 +1606,10 @@ export class CopilotService {
       undefined,
       undefined,
       false,
-      signal
+      signal,
+      false,
+      undefined,
+      true
     );
   }
 
@@ -1630,7 +1633,10 @@ export class CopilotService {
       undefined,
       undefined,
       false,
-      signal
+      signal,
+      false,
+      undefined,
+      true
     );
   }
 
@@ -1654,7 +1660,10 @@ export class CopilotService {
       undefined,
       undefined,
       false,
-      signal
+      signal,
+      false,
+      undefined,
+      true
     );
   }
 

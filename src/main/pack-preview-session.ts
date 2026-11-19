@@ -22,6 +22,10 @@ import {
   type PackPreviewProcessFrameV1,
   type PackPreviewProcessPipeV1,
 } from "../shared/pack-preview-process.js";
+import {
+  packPreviewLayoutSchemaV1,
+  type PackPreviewLayoutV1,
+} from "../shared/pack-preview-layout.js";
 import type {
   PackPreviewAssetV1,
   PackPreviewResourceV1,
@@ -35,18 +39,25 @@ interface PendingResource {
   offset: number;
 }
 
-export interface PackPreviewHelperRendererPort {
+export interface PackPreviewRendererPort {
   open(input: PackPreviewRendererHostOpenV1): Promise<PackPreviewRendererHostHandle>;
 }
 
-export interface PackPreviewHelperRendererFactory {
-  create(binding: PackPreviewBindingV1, onEvent: (event: unknown) => void): PackPreviewHelperRendererPort;
+export interface PackPreviewRendererFactory {
+  create(binding: PackPreviewBindingV1, onEvent: (event: unknown) => void): PackPreviewRendererPort;
 }
 
-export async function runPackPreviewHelper(
+export interface PackPreviewSessionCleanupV1 {
+  viewConfirmed: boolean;
+  pipeConfirmed: boolean;
+  retry?: () => Promise<boolean>;
+}
+
+export async function runPackPreviewSessionV1(
   pipe: PackPreviewProcessPipeV1,
-  rendererFactory: PackPreviewHelperRendererFactory,
+  rendererFactory: PackPreviewRendererFactory,
   signal: AbortSignal,
+  cleanup?: PackPreviewSessionCleanupV1,
 ): Promise<void> {
   const decoder = new PackPreviewProcessDecoderV1();
   const pending = new Map<string, PendingResource>();
@@ -56,11 +67,13 @@ export async function runPackPreviewHelper(
   let handle: PackPreviewRendererHostHandle | undefined;
   let totalBytes = 0;
   let writeQueue = Promise.resolve();
+  let writeFailure: Error | undefined;
+  let pendingLayout: PackPreviewLayoutV1 | undefined;
   let eventWindowStart = Date.now();
   let eventsInWindow = 0;
   let queuedEvents = 0;
   const sendEvent = (event: unknown) => {
-    if (!binding || signal.aborted) return;
+    if (!binding || signal.aborted || writeFailure) return;
     const now = Date.now();
     if (now - eventWindowStart >= 1000) {
       eventWindowStart = now;
@@ -68,19 +81,30 @@ export async function runPackPreviewHelper(
     }
     if (++eventsInWindow > packPreviewProcessLimitsV1.eventsPerSecond ||
         ++queuedEvents > packPreviewProcessLimitsV1.eventsPerSecond) {
-      void pipe.close();
+      writeFailure ??= new Error("The Pack preview event limit was reached.");
+      void pipe.close().catch((error: unknown) => { writeFailure ??= asError(error); });
       return;
     }
-    const bytes = encodePackPreviewProcessFrame({
-      schemaVersion: 1,
-      binding,
-      kind: "event",
-      event: packPreviewEventSchemaV1.parse(event),
-    });
-    writeQueue = writeQueue.then(() => pipe.write(bytes, signal)).finally(() => {
+    let bytes: Uint8Array;
+    try {
+      bytes = encodePackPreviewProcessFrame({
+        schemaVersion: 1,
+        binding,
+        kind: "event",
+        event: packPreviewEventSchemaV1.parse(event),
+      });
+    } catch (error) {
+      writeFailure ??= asError(error);
+      void pipe.close().catch((closeError: unknown) => { writeFailure ??= asError(closeError); });
+      return;
+    }
+    writeQueue = writeQueue.then(async () => {
+      if (!writeFailure) await pipe.write(bytes, signal);
+    }).catch((error: unknown) => {
+      writeFailure ??= asError(error);
+    }).finally(() => {
       queuedEvents -= 1;
     });
-    void writeQueue.catch(() => undefined);
   };
   const receive = (headerBinding: PackPreviewBindingV1): void => {
     if (!binding) binding = headerBinding;
@@ -92,7 +116,7 @@ export async function runPackPreviewHelper(
       const chunk = await pipe.read(signal);
       if (chunk === null) {
         decoder.finish();
-        return;
+        break;
       }
       for (const frame of decoder.push(chunk)) {
         receive(frame.header.binding);
@@ -169,12 +193,16 @@ export async function runPackPreviewHelper(
             assets,
           };
           handle = await rendererFactory.create(binding, sendEvent).open(input);
+          if (pendingLayout) handle.setLayout(pendingLayout);
+        } else if (frame.header.kind === "layout") {
+          pendingLayout = packPreviewLayoutSchemaV1.parse(frame.header.layout);
+          handle?.setLayout(pendingLayout);
         } else if (frame.header.kind === "command") {
           if (!handle || !component) throw new Error("The Pack preview command arrived before open.");
           const command = packPreviewCommandSchemaV1.parse(frame.header.command);
           handle.send(command);
         } else {
-          throw new Error("The Pack preview helper received an unsupported frame.");
+          throw new Error("The Pack preview session received an unsupported frame.");
         }
       }
     }
@@ -182,103 +210,29 @@ export async function runPackPreviewHelper(
     for (const resource of [...pending.values(), ...complete.values()]) resource.bytes.fill(0);
     pending.clear();
     complete.clear();
-    if (handle) await handle.close();
-    try { await pipe.close(); } catch { /* The owning process controller terminates the helper tree. */ }
+    const close = async () => {
+      let failure: unknown;
+      try {
+        if (handle && (!cleanup || !cleanup.viewConfirmed)) await handle.close();
+        if (cleanup) cleanup.viewConfirmed = true;
+      } catch (error) {
+        failure = error;
+      }
+      try {
+        if (cleanup && !cleanup.pipeConfirmed) await pipe.close();
+        else if (!cleanup) await pipe.close();
+        if (cleanup) cleanup.pipeConfirmed = true;
+      } catch (error) {
+        failure ??= error;
+      }
+      if (failure) throw failure;
+      return true;
+    };
+    if (cleanup) cleanup.retry = close;
+    await close();
   }
-}
-
-async function startElectronPackPreviewHelper(): Promise<void> {
-  const [{ app, BrowserWindow, protocol, session }, { readFile }, { join }] = await Promise.all([
-    import("electron"),
-    import("node:fs/promises"),
-    import("node:path"),
-  ]);
-  const { PackPreviewRendererHost, registerPackPreviewScheme } = await import("./pack-preview-renderer-host.js");
-  registerPackPreviewScheme(protocol);
-  await app.whenReady();
-  const appPath = app.getAppPath();
-  const distPath = app.isPackaged ? join(`${appPath}.unpacked`, "dist") : join(appPath, "dist");
-  const controller = new AbortController();
-  const pipe = createStdioPipe();
-  const run = runPackPreviewHelper(pipe, {
-    create(binding, onEvent) {
-      currentBinding = binding;
-      return {
-        open: async (input) => {
-          const renderer = new PackPreviewRendererHost({
-            preloadPath: join(distPath, "preload", "pack-preview.cjs"),
-            loadPreviewBootstrap: async () => new Uint8Array(await readFile(
-              join(distPath, "renderer", "pack-preview-bootstrap.js"),
-            )),
-            createSession: (partition) => session.fromPartition(partition, { cache: false }),
-            createWindow: (options) => {
-              const window = new BrowserWindow({
-                ...options,
-                webPreferences: {
-                  ...options.webPreferences,
-                  session: options.webPreferences.session as unknown as import("electron").Session,
-                },
-              });
-              return window;
-            },
-            onNativeSandboxProbe: process.env.MXC_PACKAGED_RENDERER_SANDBOX_PROBE === "1"
-              ? (sandboxed) => process.stderr.write(`PACK_PREVIEW_NATIVE_SANDBOX:${JSON.stringify({ sandboxed })}\n`)
-              : undefined,
-            isCurrent: (candidate) => currentBinding !== undefined && same(currentBinding, candidate),
-            onEvent,
-            onClosed: (_reason, closedBinding) => {
-              if (currentBinding && same(currentBinding, closedBinding)) currentBinding = undefined;
-            },
-          });
-          return renderer.open(input);
-        },
-      };
-    },
-  }, controller.signal);
-  void run.catch((error: unknown) => {
-    console.error("Pack preview helper failed:", error);
-    controller.abort();
-    app.quit();
-  });
-}
-
-let currentBinding: PackPreviewBindingV1 | undefined;
-
-function createStdioPipe(): PackPreviewProcessPipeV1 {
-  const iterator = process.stdin[Symbol.asyncIterator]();
-  return {
-    async read(signal) {
-      if (signal.aborted) throw new Error("The Pack preview helper stopped.");
-      return new Promise<Uint8Array | null>((resolve, reject) => {
-        const abort = () => reject(new Error("The Pack preview helper stopped."));
-        signal.addEventListener("abort", abort, { once: true });
-        void iterator.next().then((result) => {
-          signal.removeEventListener("abort", abort);
-          resolve(result.done ? null : new Uint8Array(result.value));
-        }, (error: unknown) => {
-          signal.removeEventListener("abort", abort);
-          reject(error);
-        });
-      });
-    },
-    write(bytes, signal) {
-      if (signal.aborted) return Promise.reject(new Error("The Pack preview helper stopped."));
-      return new Promise<void>((resolve, reject) => {
-        process.stdout.write(Buffer.from(bytes), (error) => error ? reject(error) : resolve());
-      });
-    },
-    async close() {
-      process.stdin.pause();
-      if (!process.stdout.destroyed) process.stdout.end();
-    },
-  };
-}
-
-if (process.versions.electron) {
-  void startElectronPackPreviewHelper().catch((error: unknown) => {
-    console.error("Pack preview helper startup failed:", error);
-    process.exitCode = 1;
-  });
+  await writeQueue;
+  if (writeFailure) throw writeFailure;
 }
 
 function same(left: unknown, right: unknown): boolean {
@@ -287,4 +241,8 @@ function same(left: unknown, right: unknown): boolean {
 
 function digest(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+function asError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
 }

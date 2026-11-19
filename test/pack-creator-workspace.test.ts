@@ -51,6 +51,7 @@ function createHarness(
   generateIconPackChatResponse?: NonNullable<PackCreatorModel["generateIconPackChatResponse"]>,
   getIconCollections?: () => PackIconCollectionWorkspaceService | null,
   generatePackIntakeResponse?: NonNullable<PackCreatorModel["generatePackIntakeResponse"]>,
+  iconWorkspaceOwnerDirectory?: string | ((workspaceId: string) => string),
 ) {
   const sent: PackWorkspaceSnapshotV1[] = [];
   const ownerChanges: Array<string | null> = [];
@@ -130,6 +131,7 @@ function createHarness(
       ownerWindow === window ? evidenceStore : new PackCreatorEvidenceStore(),
     browserOwners,
     workspaceOwnerDirectory,
+    ...(iconWorkspaceOwnerDirectory ? { iconWorkspaceOwnerDirectory } : {}),
     ...(captureBrowser ? { captureBrowser } : {}),
     ...(decodeImage ? { decodeImage } : {}),
     ...(getIconCollections ? { getIconCollections } : {}),
@@ -175,7 +177,18 @@ test("workspace routes rights review and candidate validation to the main servic
 });
 
 test("disconnected Copilot blocks new and continued Pack intake", async () => {
-  const harness = createHarness(async () => null, true);
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    realpathSync("."),
+  );
   harness.setCopilotReady(false);
   assert.throws(
     () => harness.service.startPackIntake(harness.window, "intake-disconnected"),
@@ -201,6 +214,135 @@ test("disconnected Copilot blocks new and continued Pack intake", async () => {
     revision: state.revision,
   }), /Connect Copilot to continue setup\./u);
   assert.equal(harness.service.currentPackIntake(harness.window)?.draft, "");
+  harness.destroy();
+});
+
+test("UUID-prefixed icon intake creates a workspace and binds Pack Chat through IPC", async () => {
+  const intakeId = `intake-${randomUUID()}`;
+  const iconState: { snapshot: PackIconCollectionWorkspaceSnapshotV2 | null } = { snapshot: null };
+  const iconCollections = {
+    create: async (window: ReferenceBrowserWindow, value: unknown) => {
+      const input = value as { productName: string; version: string };
+      const snapshot = {
+        ...packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+          schemaVersion: 2,
+          kind: "icon-collection",
+          workspaceId: `icon-workspace-${randomUUID()}`,
+          revision: 0,
+          brief: {
+            schemaVersion: 2,
+            contentType: "icon-collection",
+            product: { productId: "product-iconcloud", name: input.productName },
+            version: input.version,
+            intendedContents: "IconCloud interface icons",
+            sourceIds: [],
+          },
+          sources: [],
+          references: [],
+          assets: [],
+          candidate: null,
+          creationTask: null,
+          findings: [],
+        }),
+      };
+      iconState.snapshot = snapshot;
+      return snapshot;
+    },
+    currentSnapshot: (window: ReferenceBrowserWindow) => iconState.snapshot,
+  } as unknown as PackIconCollectionWorkspaceService;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    () => iconCollections,
+  );
+  const handlers = new Map<string, (event: unknown, ...args: unknown[]) => Promise<unknown>>();
+  const unregister = registerPackCreatorIpc({
+    ipcMain: {
+      handle: (channel, handler) => {
+        handlers.set(channel, handler as (event: unknown, ...args: unknown[]) => Promise<unknown>);
+      },
+      removeHandler: () => {},
+    },
+    workspaces: harness.service,
+    requireTrustedWindow: () => harness.window as never,
+  });
+
+  const invoke = async (channel: string, ...args: unknown[]) => {
+    const handler = handlers.get(channel);
+    assert.ok(handler);
+    return handler("trusted", ...args);
+  };
+  try {
+    let intake = await invoke(packCreatorIpcChannels.intakeStart, intakeId, "icons") as PackIntakeStateV1;
+    assert.equal(intake.kind, "icons");
+    await invoke(packCreatorIpcChannels.intakeUpdateScope, {
+      intakeId,
+      revision: intake.revision,
+      scope: {
+        productName: "IconCloud",
+        version: "1.0.0",
+        intendedContents: "IconCloud interface icons",
+        surfaces: [],
+        references: ["https://iconcloud.design/"],
+      },
+    });
+    intake = (await invoke(packCreatorIpcChannels.intakeCurrent)) as PackIntakeStateV1;
+    const created = await invoke(packCreatorIpcChannels.intakeCreate, {
+      intakeId,
+      revision: intake.revision,
+    }) as PackIconCollectionWorkspaceSnapshotV2;
+    assert.equal(created.kind, "icon-collection");
+    assert.equal(created.workspaceId, iconState.snapshot?.workspaceId);
+    const chat = await invoke(packCreatorIpcChannels.chatLoad, {
+      workspaceId: created.workspaceId,
+      expectedWorkspaceRevision: created.revision,
+      requestId: null,
+      candidateId: null,
+      expectedCandidateRevision: null,
+      candidateHash: null,
+      browserEpoch: null,
+    }) as { workspaceId: string };
+    assert.equal(chat.workspaceId, created.workspaceId);
+  } finally {
+    unregister();
+    harness.destroy();
+  }
+});
+
+test("icon collection snapshots bind and release the browser owner revision", () => {
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    realpathSync("."),
+  );
+  const snapshot = makeIconChatSnapshot();
+  harness.service.handleIconCollectionSnapshot(harness.window, snapshot);
+  assert.equal(
+    harness.browserOwners.getCurrentOwner(harness.window)?.workspaceId,
+    snapshot.workspaceId,
+  );
+  harness.service.releaseIconCollectionOwner(harness.window, {
+    workspaceId: snapshot.workspaceId,
+    expectedWorkspaceRevision: snapshot.revision,
+    requestId: null,
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  });
+  assert.equal(harness.browserOwners.getCurrentOwner(harness.window), null);
   harness.destroy();
 });
 
@@ -1393,9 +1535,11 @@ test("Canvas edits stop an active icon Pack Chat request and keep its draft", as
   harness.destroy();
 });
 
-test("Pack Chat change sets require explicit acceptance and update only the bound Pack candidate", async () => {
+test("Pack Chat candidate changes are accepted explicitly and Canvas values reach the next Send", async () => {
+  let modelPrompt = "";
   const harness = createHarness(async () => null, true, undefined, realpathSync("."), undefined,
-    async () => {
+    async (prompt) => {
+      modelPrompt = prompt;
       const candidate = makeCandidate(workspace);
       candidate.selectedEvidenceIds = [];
       candidate.components[0]!.evidenceIds = [];
@@ -1431,9 +1575,43 @@ test("Pack Chat change sets require explicit acceptance and update only the boun
     binding,
     changeSetId: proposal.changeSetId,
   });
-
   assert.equal(accepted.changeSets[0]?.status, "accepted");
   assert.equal(harness.service.currentSnapshot(harness.window)?.candidate?.output.identity.name, "Sample Pack");
+
+  const acceptedSnapshot = harness.service.currentSnapshot(harness.window)!;
+  const staleReview = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(acceptedSnapshot),
+    message: "Use the candidate I just reviewed.",
+    modelId: "model-live",
+  });
+  const priorModelPrompt = modelPrompt;
+  const canvasCandidate = structuredClone(acceptedSnapshot.candidate!.output);
+  canvasCandidate.files[0]!.content = "export default function Overview() { return <main>Canvas value</main>; }";
+  const saved = await harness.service.command(harness.window, {
+    schemaVersion: 1,
+    kind: "replace-source",
+    binding: makeBinding(acceptedSnapshot),
+    candidate: canvasCandidate,
+  });
+  await assert.rejects(harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(acceptedSnapshot),
+    reviewId: staleReview.reviewId,
+  }), /Pack Chat request is stale/u);
+  assert.equal(modelPrompt, priorModelPrompt);
+  assert.equal(harness.chatStates.get(workspace.workspaceId)?.draft, staleReview.message);
+  const nextReview = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(saved),
+    message: "Use the current Canvas source.",
+    modelId: "model-live",
+  });
+  assert.deepEqual(JSON.parse(nextReview.prompt).candidate, canvasCandidate);
+  await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(saved),
+    reviewId: nextReview.reviewId,
+  });
+  assert.equal(modelPrompt, nextReview.prompt);
+  assert.deepEqual(JSON.parse(modelPrompt).candidate, canvasCandidate);
+  harness.destroy();
 });
 
 test("Pack Chat proposes brief edits and reflects accepted scope in the workspace", async () => {

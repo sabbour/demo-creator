@@ -28,6 +28,10 @@ import {
   type PackPreviewProcessLeaseV1,
 } from "../shared/pack-preview-process.js";
 import {
+  packPreviewLayoutSchemaV1,
+  type PackPreviewLayoutV1,
+} from "../shared/pack-preview-layout.js";
+import {
   MxcPackPreviewIsolation,
   PackPreviewIsolationUnavailableError,
   type PackPreviewIsolationPortV1,
@@ -97,6 +101,8 @@ interface ActivePreview {
   writeQueue: Promise<void>;
   closing: Promise<void> | null;
   terminationConfirmed: boolean;
+  layout: PackPreviewLayoutV1 | undefined;
+  inputSent: boolean;
 }
 
 export class PackPreviewIsolationError extends Error {
@@ -121,10 +127,30 @@ export class PackPreviewHost {
   private finishOpening: ((confirmed: boolean) => void) | undefined;
   private cleanupBlocked = false;
   private blockedLease: PackPreviewProcessLeaseV1 | undefined;
+  private layout: PackPreviewLayoutV1 | undefined;
   private readonly isolation: PackPreviewIsolationPortV1;
 
   constructor(private readonly options: PackPreviewHostOptions) {
     this.isolation = options.isolation ?? new MxcPackPreviewIsolation();
+  }
+
+  async setLayout(layoutValue: PackPreviewLayoutV1): Promise<void> {
+    const layout = packPreviewLayoutSchemaV1.parse(layoutValue);
+    this.layout = layout;
+    const active = this.active;
+    if (!active || active.closed || !active.inputSent) return;
+    active.layout = layout;
+    try {
+      await this.write(active, {
+        schemaVersion: 1,
+        binding: active.binding,
+        kind: "layout",
+        layout,
+      });
+    } catch (error) {
+      await this.closeActive(active, "policy");
+      throw error;
+    }
   }
 
   async open(inputValue: PackPreviewHostOpenV1): Promise<PackPreviewHostHandle> {
@@ -186,6 +212,8 @@ export class PackPreviewHost {
         writeQueue: Promise.resolve(),
         closing: null,
         terminationConfirmed: false,
+        layout: this.layout,
+        inputSent: false,
       };
       this.active = active;
       let candidateMayHaveRun = false;
@@ -205,6 +233,15 @@ export class PackPreviewHost {
         };
         const openFrame = encodePackPreviewProcessFrame(openHeader);
         await this.writeEncoded(active, openFrame, () => { candidateMayHaveRun = true; });
+        active.inputSent = true;
+        if (active.layout) {
+          await this.write(active, {
+            schemaVersion: 1,
+            binding,
+            kind: "layout",
+            layout: active.layout,
+          });
+        }
         active.timer = (this.options.setInterval ?? setInterval)(
           () => this.checkWatchdog(active),
           250,
@@ -345,7 +382,9 @@ export class PackPreviewHost {
       throw new PackPreviewIsolationError("The Pack preview component entry is missing.");
     }
     const selectedOutputs = build.outputs.filter((output) =>
-      output.path === input.entryPath || output.path.startsWith(`build/${component.componentId}.`));
+      output.path === input.entryPath ||
+      output.path.startsWith(`build/${component.componentId}.`) ||
+      output.path.startsWith("build/chunk-"));
     if (selectedOutputs.some((output) =>
       !input.resources.some((resource) =>
         resource.path === output.path &&
@@ -659,9 +698,6 @@ export class PackPreviewHost {
   }
 
   private async terminateUnclaimed(lease: PackPreviewProcessLeaseV1): Promise<boolean> {
-    try {
-      await lease.pipe.close();
-    } catch { /* Continue whole-tree termination. */ }
     let confirmed = false;
     try { confirmed = await lease.terminateAndWait(); } catch { /* Keep replacement blocked below. */ }
     this.cleanupBlocked = !confirmed;
@@ -681,9 +717,6 @@ export class PackPreviewHost {
     active.timer = null;
     active.closing = (async () => {
       let confirmed = false;
-      try {
-        await active.lease.pipe.close();
-      } catch { /* Terminate the owned tree even if pipe revocation fails. */ }
       try { confirmed = await active.lease.terminateAndWait(); } catch { /* Keep the process lease reserved. */ }
       if (!confirmed) {
         this.cleanupBlocked = true;

@@ -13,6 +13,10 @@ import {
   type PackPreviewBindingV1,
   type PackPreviewCommandV1,
 } from "./pack-runtime.js";
+import {
+  packPreviewLayoutSchemaV1,
+  type PackPreviewLayoutV1,
+} from "./pack-preview-layout.js";
 
 export const packPreviewProcessLimitsV1 = Object.freeze({
   frameBytes: 1024 * 1024,
@@ -26,6 +30,7 @@ const resourceIdSchema = packIdSchema;
 const headerSchema = z.union([
   z.strictObject({ ...envelope, kind: z.literal("command"), command: packPreviewCommandSchemaV1 }),
   z.strictObject({ ...envelope, kind: z.literal("event"), event: packPreviewEventSchemaV1 }),
+  z.strictObject({ ...envelope, kind: z.literal("layout"), layout: packPreviewLayoutSchemaV1 }),
   z.strictObject({
     ...envelope,
     kind: z.literal("resource-start"),
@@ -71,6 +76,7 @@ const headerSchema = z.union([
 ]);
 
 export type PackPreviewProcessHeaderV1 = z.infer<typeof headerSchema>;
+export type { PackPreviewLayoutV1 };
 export type PackPreviewProcessFrameV1 = {
   header: PackPreviewProcessHeaderV1;
   payload: Uint8Array;

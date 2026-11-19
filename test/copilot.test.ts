@@ -43,6 +43,7 @@ import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import { copilotErrorMessage, copilotRequestFailedMessage, unsupportedModelMessage } from "../src/shared/copilot-errors.js";
 import { welcomeProjectSetupResponseSchema } from "../src/shared/welcome-chat.js";
 import { packChatResponseSchemaV1 } from "../src/shared/pack-chat.js";
+import { packIntakeResponseSchemaV1 } from "../src/shared/pack-intake.js";
 import { canonicalJson, sha256 } from "../src/main/reference-page.js";
 import { CopilotDiagnostics, reportDiagnosticLoggingFailure } from "../src/main/copilot-diagnostics.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
@@ -316,6 +317,13 @@ class FakeClient implements DraftClient {
         }
         if (schema === packChatResponseSchemaV1) {
           return this.chatResponse ?? { message: "Pack Chat response.", changeSet: null };
+        }
+        if (schema === packIntakeResponseSchemaV1) {
+          return this.chatResponse ?? {
+            message: "Pack intake response.",
+            scope: { productName: null, surfaces: null },
+            a2uiMessages: [],
+          };
         }
         if (schema === generatedChatBatchResponseSchema) {
           return this.chatResponse ?? { message: "No changes.", editions: [] };
@@ -2584,6 +2592,48 @@ test("Pack Chat dispatches with its own strict response schema and instructions"
     assert.equal(fake.prompt, request);
     assert.equal(fake.schema, packChatResponseSchemaV1);
     assert.equal(fake.sessionConfig?.systemMessage?.content, packChatInstructions);
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat receives browser tools only after the author shares a page", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const copilot = new CopilotService(directory.path, () => fake);
+  const browserTool: Tool = {
+    name: "browser_snapshot",
+    description: "Read the shared browser page.",
+    parameters: { type: "object", properties: {}, required: [] },
+    handler: async () => "Page snapshot"
+  };
+  copilot.setBrowserToolsProvider(() => [browserTool]);
+  try {
+    await copilot.check();
+    fake.chatResponse = {
+      message: "I inspected the shared page.",
+      scope: { productName: null, surfaces: null },
+      a2uiMessages: [],
+    };
+    await copilot.generatePackIntakeResponse(
+      JSON.stringify({ message: "Inspect the shared page." }),
+      "model-live",
+      new AbortController().signal,
+    );
+    assert.deepEqual(fake.sessionConfig?.tools, [browserTool]);
+    assert.deepEqual(fake.sessionConfig?.availableTools, ["browser_snapshot"]);
+    assert.match(fake.sessionConfig?.systemMessage?.content ?? "", /Use shared browser tools only/u);
+
+    copilot.setBrowserToolsProvider(() => []);
+    fake.chatResponse = { message: "The Pack is ready.", changeSet: null };
+    await copilot.generatePackChatResponse(
+      JSON.stringify({ message: "Review this Pack." }),
+      "model-live",
+      [],
+      new AbortController().signal,
+    );
+    assert.deepEqual(fake.sessionConfig?.tools, []);
   } finally {
     await copilot.stop();
     await directory.cleanup();

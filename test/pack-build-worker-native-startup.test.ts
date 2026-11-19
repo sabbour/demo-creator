@@ -74,8 +74,6 @@ test("packaged worker reaches its entry under MXC without following a junction o
     await writeFile(worker, compiled.replace(marker, marker + instrumentation));
     const paths = {
       appRuntimePaths: [root, archive, path.dirname(electron)],
-      helperAppDirectory: path.join(root, "dist", "pack-preview-helper-app"),
-      helperScriptPath: path.join(main, "pack-preview-helper.js"),
       buildWorkerScriptPath: worker,
       appPackagePath: path.join(archive, "package.json"),
       appRuntimeDirectory: root,

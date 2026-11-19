@@ -21,6 +21,10 @@ import {
   type PackPreviewEventV1,
   type PackSurfaceSnapshotV1,
 } from "../shared/pack-runtime.js";
+import {
+  packPreviewLayoutSchemaV1,
+  type PackPreviewLayoutV1,
+} from "../shared/pack-preview-layout.js";
 import { validatePackPreviewCommand, validatePackPreviewEvent } from "../shared/pack-validation.js";
 
 export const packPreviewScheme = "pack-preview";
@@ -253,6 +257,7 @@ interface PackPreviewWebContentsPort {
   setWindowOpenHandler(handler: () => { action: "deny" }): void;
   setWebRTCIPHandlingPolicy(policy: "disable_non_proxied_udp"): void;
   isDestroyed(): boolean;
+  once(event: "destroyed", listener: () => void): void;
   on(event: "before-input-event", listener: (event: CancelableEvent, input: { key: string; control: boolean; meta: boolean; shift: boolean }) => void): void;
   on(event: "context-menu", listener: (event: CancelableEvent) => void): void;
   on(event: "will-navigate", listener: (event: CancelableEvent, url: string) => void): void;
@@ -263,20 +268,18 @@ interface PackPreviewWebContentsPort {
   on(event: "ipc-message", listener: (event: PackPreviewIpcEventPort, channel: string, ...args: unknown[]) => void): void;
 }
 
-interface PackPreviewWindowPort {
+interface PackPreviewWebContentsViewPort {
   webContents: PackPreviewWebContentsPort;
   isDestroyed(): boolean;
-  setMenu(menu: null): void;
   loadURL(url: string): Promise<void>;
-  show(): void;
-  close(): void;
+  setBounds(bounds: PackPreviewLayoutV1["bounds"]): void;
+  setVisible(visible: boolean): void;
+  focus(): void;
+  close(): Promise<void>;
   once(event: "closed", listener: () => void): void;
 }
 
 export interface PackPreviewWindowOptionsV1 {
-  width: number;
-  height: number;
-  show: false;
   webPreferences: {
     session: PackPreviewSessionPort;
     preload: string;
@@ -296,7 +299,7 @@ export interface PackPreviewRendererHostOptions {
   preloadPath: string;
   loadPreviewBootstrap(): Promise<Uint8Array>;
   createSession(partition: string): PackPreviewSessionPort;
-  createWindow(options: PackPreviewWindowOptionsV1): PackPreviewWindowPort;
+  createView(options: PackPreviewWindowOptionsV1): PackPreviewWebContentsViewPort;
   isCurrent(binding: PackPreviewBindingV1): boolean;
   onEvent(event: PackPreviewEventV1): void;
   onNativeSandboxProbe?: ((sandboxed: boolean) => void) | undefined;
@@ -323,6 +326,7 @@ export interface PackPreviewRendererHostOpenV1 {
 export interface PackPreviewRendererHostHandle {
   readonly binding: PackPreviewBindingV1;
   send(command: PackPreviewCommandV1): void;
+  setLayout(layout: PackPreviewLayoutV1): void;
   close(): Promise<void>;
 }
 
@@ -332,7 +336,8 @@ interface ActivePreview {
   binding: PackPreviewBindingV1;
   component: PackComponentV1;
   snapshot: PackSurfaceSnapshotV1;
-  window: PackPreviewWindowPort;
+  view: PackPreviewWebContentsViewPort;
+  layout: PackPreviewLayoutV1;
   session: PackPreviewSessionPort;
   resources: Map<string, PackPreviewResourceV1>;
   timer: ReturnType<typeof setInterval> | null;
@@ -392,7 +397,7 @@ export class PackPreviewRendererHost {
       snapshot,
     }, binding, component);
     this.validateResources(inputValue.resources);
-    this.    validateAssets(inputValue.assets, component);
+    this.validateAssets(inputValue.assets, component);
     this.validateBuild(inputValue, binding, component, build);
     if (!this.options.isCurrent(binding)) throw new PackPreviewRendererHostError("The Pack preview identity is stale.");
 
@@ -470,28 +475,25 @@ export class PackPreviewRendererHost {
       throw error;
     }
 
-    let window: PackPreviewWindowPort;
+    let view: PackPreviewWebContentsViewPort;
     try {
-      window = this.options.createWindow({
-      width: profile.width,
-      height: profile.height,
-      show: false,
-      webPreferences: {
-        session,
-        preload: this.options.preloadPath,
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-        devTools: false,
-        webSecurity: true,
-        webviewTag: false,
-        disableBlinkFeatures: "WebRTC",
-        allowRunningInsecureContent: false,
-        spellcheck: false,
-      },
+      view = this.options.createView({
+        webPreferences: {
+          session,
+          preload: this.options.preloadPath,
+          sandbox: true,
+          contextIsolation: true,
+          nodeIntegration: false,
+          devTools: false,
+          webSecurity: true,
+          webviewTag: false,
+          disableBlinkFeatures: "WebRTC",
+          allowRunningInsecureContent: false,
+          spellcheck: false,
+        },
       });
-      window.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
-      window.setMenu(null);
+      view.webContents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
+      view.setVisible(false);
     } catch (error) {
       await Promise.allSettled([
         session.closeAllConnections(),
@@ -508,7 +510,12 @@ export class PackPreviewRendererHost {
       binding,
       component,
       snapshot,
-      window,
+      view,
+      layout: {
+        schemaVersion: 1,
+        visible: false,
+        bounds: { x: 0, y: 0, width: 0, height: 0 },
+      },
       session,
       resources,
       timer: null,
@@ -533,8 +540,8 @@ export class PackPreviewRendererHost {
         () => this.checkWatchdog(active),
         Math.min(1000, packLimitsV1.previewDeadlineMs),
       );
-      window.once("closed", () => { void this.closeActive(active, "closed", false); });
-      void window.loadURL(entryUrl).then(() => {
+      view.once("closed", () => { void this.closeActive(active, "closed", false); });
+      void view.loadURL(entryUrl).then(() => {
         active.initialNavigationAllowed = false;
       }).catch(() => this.closeActive(active, "policy"));
     } catch (error) {
@@ -545,6 +552,7 @@ export class PackPreviewRendererHost {
     return {
       binding: { ...binding },
       send: (command) => this.send(active, command),
+      setLayout: (layout) => this.setLayout(active, layout),
       close: () => this.closeActive(active, "closed"),
     };
   }
@@ -599,7 +607,9 @@ export class PackPreviewRendererHost {
       throw new PackPreviewRendererHostError("The Pack preview component entry is missing.");
     }
     const selectedOutputs = build.outputs.filter((output) =>
-      output.path === entryPath || output.path.startsWith(`build/${component.componentId}.`));
+      output.path === entryPath ||
+      output.path.startsWith(`build/${component.componentId}.`) ||
+      output.path.startsWith("build/chunk-"));
     if (selectedOutputs.some((output) =>
       !input.resources.some((resource) =>
         resource.path === output.path &&
@@ -689,7 +699,7 @@ export class PackPreviewRendererHost {
   }
 
   private installPolicy(active: ActivePreview, entryUrl: string): void {
-    const { session, window } = active;
+    const { session } = active;
     const allowed = active.resources;
     session.webRequest.onBeforeRequest({ urls: ["<all_urls>"] }, (details, callback) => {
       const requestAllowed = details.method === "GET" && this.isCurrent(active) && allowed.has(details.url);
@@ -716,7 +726,7 @@ export class PackPreviewRendererHost {
     session.setDevicePermissionHandler(() => false);
     session.on("will-download", active.downloadListener);
 
-    const contents = window.webContents;
+    const contents = active.view.webContents;
     contents.on("before-input-event", (event, input) => {
       const key = input.key.toLowerCase();
       const modifier = input.control || input.meta;
@@ -809,7 +819,8 @@ export class PackPreviewRendererHost {
       }
       active.ready = true;
       active.lastHeartbeatAt = this.now();
-      active.window.show();
+      this.applyLayout(active);
+      if (active.layout.visible) active.view.focus();
     } else if (event.kind === "closed") {
       try { this.options.onEvent(event); } catch {
         void this.closeActive(active, "policy");
@@ -828,7 +839,7 @@ export class PackPreviewRendererHost {
       void this.closeActive(active, "policy");
       return;
     }
-    try { this.options.onEvent(event);     } catch {
+    try { this.options.onEvent(event); } catch {
       void this.closeActive(active, "policy");
       return;
     }
@@ -840,18 +851,38 @@ export class PackPreviewRendererHost {
       throw new PackPreviewRendererHostError("The Pack preview identity is stale.");
     }
     const command = validatePackPreviewCommand(value, active.binding, active.component);
-    if (active.closed || active.window.isDestroyed() || active.window.webContents.isDestroyed()) {
+    if (active.closed || active.view.isDestroyed() || active.view.webContents.isDestroyed()) {
       throw new PackPreviewRendererHostError("The Pack preview is closed.");
     }
     if (command.kind === "close") {
       void this.closeActive(active, "closed");
       return;
     }
-    active.window.webContents.send(packPreviewChannels.command, command);
+    active.view.webContents.send(packPreviewChannels.command, command);
   }
 
   private initialSnapshot(active: ActivePreview): PackSurfaceSnapshotV1 {
     return active.snapshot;
+  }
+
+  private setLayout(active: ActivePreview, value: PackPreviewLayoutV1): void {
+    if (!this.isCurrent(active)) {
+      void this.closeActive(active, "stale");
+      return;
+    }
+    const wasVisible = active.layout.visible;
+    active.layout = packPreviewLayoutSchemaV1.parse(value);
+    this.applyLayout(active);
+    if (!wasVisible && active.layout.visible && active.ready) active.view.focus();
+  }
+
+  private applyLayout(active: ActivePreview): void {
+    if (!active.layout.visible || !active.ready) {
+      active.view.setVisible(false);
+      return;
+    }
+    active.view.setBounds(active.layout.bounds);
+    active.view.setVisible(true);
   }
 
   private checkWatchdog(active: ActivePreview): void {
@@ -882,7 +913,7 @@ export class PackPreviewRendererHost {
   private closeActive(
     active: ActivePreview,
     reason: "stale" | "timeout" | "crash" | "policy" | "closed",
-    closeWindow = true,
+    closeView = true,
   ): Promise<void> {
     if (active.closing) return active.closing;
     if (active.closed) return Promise.resolve();
@@ -895,8 +926,9 @@ export class PackPreviewRendererHost {
     active.session.setPermissionCheckHandler(null);
     active.session.setDevicePermissionHandler(null);
     active.session.off("will-download", active.downloadListener);
-    if (closeWindow && !active.window.isDestroyed()) {
-      try { active.window.close(); } catch { /* Continue revoking the session after a window-close error. */ }
+    let viewClose = Promise.resolve();
+    if (closeView && !active.view.isDestroyed()) {
+      try { viewClose = active.view.close(); } catch { /* Continue revoking the session after a view-close error. */ }
     }
     for (const resource of active.resources.values()) resource.bytes.fill(0);
     active.resources.clear();
@@ -904,8 +936,11 @@ export class PackPreviewRendererHost {
       Promise.resolve().then(() => active.session.closeAllConnections()),
       Promise.resolve().then(() => active.session.clearStorageData()),
       Promise.resolve().then(() => active.session.clearCache()),
-    ]).then(() => {
+      viewClose,
+    ]).then((results) => {
       try { this.options.onClosed(reason, active.binding); } catch { /* Cleanup must complete even if the owner callback fails. */ }
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure?.status === "rejected") throw failure.reason;
     });
     return active.closing;
   }

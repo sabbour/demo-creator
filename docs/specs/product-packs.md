@@ -146,6 +146,15 @@ collection follows proposed PACK-43 instead of requiring screens or controls.
 - **PACK-16:** A failed fidelity test can't be accepted by a model grade. The
   deterministic test result wins. See
   [ADR 0003](../architecture/decisions/0003-deterministic-gates-are-authoritative.md).
+- **PACK-44 — Runtime imports and shared chunks:** Build all component entries
+  for a Pack in one ESM build. Emit shared React and Fluent UI code once, and
+  count each emitted file once against the 32 MiB output limit. A component
+  preview receives its entry, its component-specific outputs, and the shared
+  chunks from that build. In this milestone,
+  `@demo-creator/pack-runtime` and `@demo-creator/pack-primitives` support
+  type-only imports. A value import from either module fails the build with an
+  error that names the module and says to use `import type`. Neither module
+  provides runtime values in this milestone.
 
 <a id="pack-creator-workflow-proposed"></a>
 
@@ -211,74 +220,53 @@ tool-level consent. This does not establish runtime validation.
   try its declared controls through the same
   [runtime control contract](./playback-and-stage-mode.md#published-demo-control-contract-proposed)
   used by a demo. Declared preview controls change only local simulation state.
-  Run the preview
-  in an embedded view, not a local server, under
+  Run the preview in an app-owned embedded `WebContentsView`, not a local
+  server, under
   [ADR 0017](../architecture/decisions/0017-isolated-pack-preview-helper.md)
   to run the selected generated React/TSX build and use declared controls live.
-  - **Default isolated mode:** Require sandboxed/MXC preview with network
-    egress, inbound network access, and host loopback denied. Its isolation
-    still needs native proof. Keep the production `runtimeAcceptance` block
-    until the packaged local native acceptance test passes, subject to
-    ADR 0017's separately reviewed gate change. Failed or unknown isolation
-    blocks this mode. Never silently switch to non-isolated mode.
-    **Proposed amendment — 2026-11-17:** In a synthetic Electron 42.11.18
-    control under the approved Pack MXC policy, Chromium's sandbox could not
-    create its alternate window station and stopped before startup. The
-    packaged helper exited before `ready` with breakpoint code `0x80000003`. In a
-    later synthetic diagnostic, a matching-symbol stack showed the packaged
-    Electron process failing with `0xc000001d` in
-    `Sandbox::Initialize`, before helper entry. This establishes the failing
-    routine, not the packaged process's `CreateWindowStationW` result. That
-    diagnostic is not preview acceptance; `runtimeAcceptance` stays pending.
-    ADR 0017's
-    [proposed amendment](../architecture/decisions/0017-isolated-pack-preview-helper.md#proposed-amendment-chromium-sandbox-desktop-under-mxc)
-    records that all four synthetic BaseContainer UI-isolation settings
-    denied `CreateWindowStationW` with `ERROR_ACCESS_DENIED` (5). The amendment
-    now proposes an MXC Node worker for source transformation, build and
-    executable build-time validation, plus a separate Chromium-sandboxed
-    display helper outside MXC. It replaces the earlier custom Chromium
-    patch proposal; the original whole-helper MXC decision stays Accepted.
-    **Split-model status: Proposed; acceptance: Planned.**
-    - The worker receives selected source/assets as bounded bytes under the
-      existing deny-network/loopback, empty-capabilities Pack policy. Main
-      never executes Pack modules. No Pack install scripts, plugins,
-      candidate-selected executables, or downloaded dependencies are allowed.
-    - The outside renderer receives the validated browser ESM bundle, CSS,
-      declared assets and local fixture/state data in an app-owned wrapper.
-      Generated browser JavaScript executes there, outside MXC, with
-      `sandbox:true`, context isolation and no Node integration. This is
-      executable output, not an inert snapshot; MXC confines build-time
-      execution, not browser execution.
-    - Reuse the custom resource protocol, fresh nonpersistent session,
-      strict CSP, request/permission denial, blocked navigation/window-open,
-      and minimal typed preload in ADR 0017. Serve only current inventory
-      bytes, never host paths. Both main processes treat all Pack output
-      and renderer calls as hostile; controls change local simulation only.
-    - The display broker/GPU/utility processes lose MXC filesystem, network,
-      clipboard and UI confinement. Chromium and app-level controls replace
-      that layer for rendering; a browser escape has greater host impact.
-      Network handlers are not an OS-level deny policy.
-    - Keep isolated preview disabled until ADR 0017's synthetic packaged
-      split-model tests pass, the user explicitly accepts the outside
-      JavaScript execution and lost protections, and a separate gate change
-      is reviewed. No `--no-sandbox`, local server, or silent fallback.
+  - **Accepted host architecture — 2026-11-18:** The app main process owns a
+    `WebContentsView` attached to the Pack workspace. The Pack build worker
+    runs inside MXC. Generated browser JavaScript runs only in the embedded,
+    sandboxed renderer outside MXC. The app does not start a separate display
+    helper or a local server. This host choice is accepted; native acceptance
+    and release remain Planned.
+  - **Default isolated mode:** Run the fixed Pack build worker under MXC with
+    empty capabilities and network egress, ingress, and host loopback denied.
+    **Runtime accepted — 2026-11-18:** Packaged Windows native acceptance
+    passed 8 tests, focused preview checks passed 71, and the author approved
+    isolated Pack preview for production runtime use. Production
+    `runtimeAcceptance` is `accepted` for this Pack preview path only. Failed
+    or unknown isolation still blocks this mode. Never switch modes
+    automatically.
+    The renderer uses `sandbox:true`, context isolation, and no Node
+    integration. The MXC worker boundary does not extend to the browser
+    renderer or its Chromium broker, GPU, and utility processes.
+    No `--no-sandbox`, local server, or unisolated fallback.
+    - The worker receives selected source, assets, and fixtures as bounded
+      bytes. Main never executes Pack modules. Do not allow Pack install
+      scripts, plugins, candidate-selected executables, or downloaded
+      dependencies.
+    - The renderer receives an app-owned wrapper, validated browser ESM
+      bundle, declared resources, and selected fixture/state data. Reuse the
+      custom resource protocol, fresh nonpersistent session, strict CSP,
+      request and permission denial, blocked navigation and window-open, and
+      minimal typed preload in ADR 0017. Serve only current inventory bytes,
+      never host paths. Controls change local simulation state only.
   - **Explicit non-isolated mode:** Retain this mode only when the author
-    explicitly selects it in the current app session. It runs the helper as an
-    ordinary Windows process with no containment and bypasses the MXC
-    runtime-acceptance gate. Do not claim network or host-access containment,
-    safety, or validated runtime
-    behavior for this mode. Never enable it silently or as a fallback.
+    explicitly selects it in the current app session. It bypasses the MXC
+    runtime-acceptance gate. The Pack build worker still runs inside MXC, and
+    the `WebContentsView` renderer still uses Chromium's sandbox. This mode
+    does not count toward MXC acceptance or enable the isolated production
+    gate. Never enable it silently or as a fallback.
     Offer preview-mode selection in both the Pack preview panel and the
-    **Pack preview** category in app Settings. State that the setting applies
-    to this app session and takes effect immediately. Both controls show and
-    change one app-wide current-session value, not per-Pack overrides. Keep
-    keyboard focus on the Settings checkbox after its rerender. Every app start
-    begins in isolated mode.
-    An existing saved `enabled:false` preference must not select non-isolated
-    mode at app start.
+    **Pack preview** category in app Settings. Both controls show and change
+    one app-wide current-session value, not per-Pack overrides. Keep keyboard
+    focus on the Settings checkbox after its rerender. Every app start begins
+    in isolated mode. An existing saved `enabled:false` preference must not
+    select non-isolated mode at app start.
     - **Warning:** While non-isolated mode is selected, show a persistent
-      warning that preview runs without isolation. Do not add a confirmation
-      step to select the mode.
+      warning that it bypasses MXC runtime acceptance. Do not add a
+      confirmation step.
     - **Agent boundary:** The product warning does not authorize an agent to
       run generated code or bypass tool-level consent.
   - **Unchanged validation and acceptance:** Run schema, contract, asset,
@@ -767,7 +755,7 @@ Main owns one task for preparation, permitted evidence work, planning,
 generation, candidate persistence, build, preview, and validation. The
 author does not coordinate these operations with separate buttons.
 An icon task uses PACK-43's asset preparation and validation branch instead
-of component generation, build, and helper dispatch. Local icon packaging
+of component generation, build, and preview dispatch. Local icon packaging
 requires asset-reuse permission, not model-context permission or a model.
 Use these proposed task states; these names are not existing IPC commands:
 
@@ -837,9 +825,9 @@ requires the author to read internal IDs.
 List every candidate component and let the author select each supported
 render profile, including its theme and scale. The first component/profile
 is an initial selection, not the only preview. Show the selected component
-through the existing embedded helper boundary in the main gallery; preview
-status alone is not a gallery. Close and drain the prior preview before
-switching, and reject results for an older selection or revision.
+in the app-owned `WebContentsView` in the main gallery; preview status alone
+is not a gallery. Close the prior view and drain its messages before
+switching. Reject results for an older selection or revision.
 For an icon collection, replace the component list with named icon tiles
 and selected-icon review under PACK-43. Keep the same Pack Chat placement,
 save states, findings, and exact-version review.
@@ -996,7 +984,7 @@ freshness state, not a new serialized passing result.
 | --- | --- | --- |
 | No candidate or invalid schema | **Complete brief**, **Continue creation**, or **Ask for a change** with the named schema finding. **Inspect** provides optional source repair. | A main-validated candidate; no model-supplied passing claim. |
 | Missing/failed/stale build | **Review build findings**, then **Retry build** after a fix. | Successful output bound to current candidate/source/assets/runtime hashes. Build success alone does not pass controls or fidelity. |
-| Preview not run or closed | **Open preview** when prerequisites pass. | The current helper reports ready for the selected component/profile; no inferred readiness from compilation. |
+| Preview not run or closed | **Open preview** when prerequisites pass. | The embedded preview reports ready for the selected component/profile; no inferred readiness from compilation. |
 | Preview blocked by fixtures, assets, or unsupported profile/control | **Edit test fixtures**, **Review rights**, **Capture missing evidence**, or **Ask for a change**, attached to the named finding. | Valid labelled test fixtures, verified permitted assets, and declared supported controls/profiles. |
 | Preview crash, timeout, lost owner, or incomplete cleanup | **Review preview findings**, **Close preview**, and **Retry cleanup**; offer **Retry preview** after cleanup and correction. | Confirmed cleanup and a fresh current preview. Keep the last saved candidate. |
 | Controls not run, failing, or stale | **Run control checks** after current preview/fixtures are ready; failures offer the affected control and **Ask for a change**. | Recorded reset, payload, precondition, target, transition, and visible-result checks for declared controls. Clicking a control once is not a full passing check. |
@@ -1067,8 +1055,8 @@ form. CHAT-73 gates setup even when later icon packaging needs no model
 request. Main retains the chosen content type; a model cannot silently
 change it. Use the same stoppable task, durable drafts, exit decisions,
 and separate Pack Chat. Asset retrieval, review, rights, materialization,
-validation, and save produce real activity. Skip source generation,
-component build, and helper startup. Model assistance, when used, follows
+validation, and save produce real activity. Skip source generation and
+component build. Model assistance, when used, follows
 the existing exact-input Send boundary; packaging reviewed icons does not
 require an artificial model request.
 
@@ -1097,7 +1085,7 @@ and invalidates affected checks and exact-version review.
 
 The app renders verified images through bounded, main-owned asset handles.
 It does not inject raw SVG into the trusted DOM, evaluate Pack source, start
-the generated-code helper, or fetch remote content for an icon preview.
+the generated-code preview, or fetch remote content for an icon preview.
 Validate supported formats, byte/count limits, decoding, and SVG safety
 before display. Reject scripts, event handlers, executable embeds, external
 loads, and unsupported active content. A failed safety check leaves a named
@@ -1255,26 +1243,25 @@ the existing icon-collection, review, and library boundaries.
   owns candidate generation and review. Editions own fixture values, story,
   narration, choreography, and exact version pins.
 
-### Preview mode source facts (2026-11-13 WIP)
+### Preview mode source facts
 
-The recovered WIP stores an app-level preview preference and revision in
+The implementation stores an app-level preview preference and revision in
 `src/main/pack-preview-settings-store.ts`. A valid persisted `enabled:false`
-selects `non-sandboxed` mode without a native MXC capability check. Without
-a valid `enabled:false`, a missing or enabled preference requires supported
-capability for isolated mode; an invalid preference or failed/unknown
-capability blocks preview rather than selecting non-isolated mode.
+does not select a saved mode after restart. Each app session starts in isolated
+mode. A missing capability, failed capability, or invalid preference blocks
+preview rather than selecting non-isolated mode.
 Trusted IPC in `src/main/pack-preview-settings-ipc.ts` and the preload API in
 `src/preload/index.ts` expose preference changes. The renderer exposes a
 **Pack preview** Settings category with a checkbox that uses this same
 app-wide session preference and restores focus after it changes.
 
-`src/main/pack-preview-launcher.ts` routes the selected non-isolated mode to
-an ordinary Windows process. In `src/main/index.ts`, MXC
-`runtimeAcceptance` remains `pending`; the ordinary-process path bypasses
-that gate. These source facts do not prove a working gallery, containment,
-safety, or native acceptance. PACK-28's decided session-only reset rule
-replaces the persisted preference behavior described above. Implementation
-is in progress and has not yet been verified.
+`src/main/pack-preview-launcher.ts` routes either selected mode to an app-owned
+Electron `WebContentsView` and a bounded in-process framed pipe. The fixed
+build worker stays under MXC. In `src/main/app.ts`, MXC, build-worker, and
+split-preview `runtimeAcceptance` values are `accepted` for the Pack preview
+path. The explicit non-isolated choice bypasses only the isolated
+runtime-acceptance gate. The renderer remains sandboxed. This acceptance does
+not approve M2.3, Pack capture, or full M2 acceptance.
 
 ### Bounded implementation handoff (Proposed)
 
@@ -1387,13 +1374,13 @@ Minimum sequence:
 | No two icons rendered on one page share a gradient, clip path, mask, or filter ID. | DOM test that collects IDs on each surface. | Planned |
 | The differing-pixel ratio between a surface and its reference is at or under the pack threshold at 100% and 125%. | Image diff test per surface and scale. | Planned |
 | The default isolated Pack preview SDK request explicitly denies egress, ingress, and host loopback. | Unit test inspects the request generated by the Pack policy adapter. | Planned |
-| Default isolated preview requires native acceptance and never falls back to non-isolated mode. | Run ADR 0017's packaged local native acceptance tests with synthetic generated code, including live control input, network and host-access denial, display ownership, bounded transport, and process-tree cleanup. Verify isolated production preview remains blocked pending acceptance and a separately reviewed gate change. Test missing, invalid, and enabled preferences with supported, failed, and unknown capability; none may silently select non-isolated mode. | Planned |
-| PACK-28 proposed split: the build step and its descendants are MXC-confined. | Run the [ADR 0017 synthetic packaged plan](../architecture/decisions/0017-isolated-pack-preview-helper.md#synthetic-packaged-acceptance-plan). Verify fixed Node-mode worker startup, empty capabilities, exact filesystem lists, and denied host-canary read/write, controlled egress/ingress and IPv4/IPv6 loopback through both worker and child probes. Use positive controls from the outside test controller. Supply no real Pack, project or credential data. | Planned |
-| PACK-28 proposed split: browser JavaScript runs outside MXC but cannot reach network, host files, credentials, clipboard, other windows, or app IPC through the permitted browser surface. | Inspect the actual packaged display renderer sandbox and fixed helper/preload. Exercise the ADR's request and non-request transport probes, file/UNC/traversal/picker/drop attacks, synthetic credential/clipboard/window canaries, generic/forged IPC, navigation, popups and embedding/input checks. Require endpoint/canary observations and no host action. Record that the outside browser tree has no MXC filesystem/network/UI boundary; do not report parity with whole-helper confinement. | Planned |
-| PACK-28 proposed split: the browser displays and operates the selected generated component. | Render synthetic React components at 100%/125%, supported themes and scales. Exercise click/type/select/reset, fixture changes and expected local state. Require the DOM marker in the sandboxed renderer, not either main process, and matching build/revision/epoch bindings. | Planned |
-| PACK-28 proposed split: bounded pipes and both process lifetimes fail closed. | Inject ADR 0017's invalid-frame/inventory/hash/MIME/control/binding cases, floods, crashes, cancellation and timeouts at build/transfer/open. Require no late mutation, no fallback, both descendant trees stopped, cleared session/buffers, removed scratch and revoked URLs. Inject failed termination/removal; block replacement until an owned retry confirms cleanup. | Planned |
-| PACK-28 proposed split: passing synthetic tests does not enable isolated production preview. | Verify `runtimeAcceptance` remains pending after both passing and failing harness runs. Require explicit user acceptance of generated browser JavaScript outside MXC and the lost protections, followed by a separate reviewed gate change. Reject unsupported packaged Node mode, unknown confinement or a network bypass. Forbid `--no-sandbox` and preserve the separate explicit non-isolated mode. | Planned |
-| The Pack preview panel and Settings show and change one app-wide current-session preview-mode value, with no per-Pack override. Every app start begins in isolated mode. Non-isolated preview requires explicit author selection in the current session, shows a persistent warning without a confirmation step, and makes no containment or runtime-validation claim. | Test that either control changes the same current-session value and both show that value. Verify the Settings checkbox keeps focus after its rerender. Verify app start selects isolated mode even with a saved `enabled:false` preference, and a non-isolated selection lasts only for the current app session. Select non-isolated mode from each control; verify that the warning stays visible while that mode is selected and no confirmation step appears. Verify ordinary Windows process dispatch without the MXC runtime-acceptance gate, no automatic fallback, unchanged evidence and acceptance gates, and no claim that isolated-mode native tests validate this path. Use controlled launch fixtures; they do not prove native runtime behavior. | Planned |
+| Default isolated preview requires native acceptance and never falls back to non-isolated mode. | ADR 0017's packaged local native acceptance passed 8 Windows tests with synthetic generated code. Focused preview checks passed 71. The author approved the isolated production runtime on 2026-11-18. Missing, failed, or unknown isolation still blocks preview without selecting non-isolated mode. | Accepted for isolated Pack preview runtime on 2026-11-18 |
+| PACK-28: the build worker and its descendants stay inside MXC. | Run the [ADR 0017 synthetic packaged plan](../architecture/decisions/0017-isolated-pack-preview-helper.md#packaged-native-acceptance-plan). Verify fixed Node-mode worker startup, empty capabilities, exact filesystem lists, denied host-canary read/write, controlled egress/ingress, and IPv4/IPv6 loopback through worker and child probes. Use positive controls from the outside test controller. Supply no real Pack, project, or credential data. | Planned |
+| PACK-28: browser JavaScript runs only in the embedded sandboxed renderer and cannot access network, host files, credentials, clipboard, other windows, or generic app IPC. | Inspect the packaged `WebContentsView` and minimal preload. Exercise request and non-request network probes, file/UNC/traversal/picker/drop attacks, synthetic credential/clipboard/window canaries, generic or forged IPC, navigation, popups, and embedding/input checks. Require no controlled endpoint connection or host action. Record that the renderer and its Chromium broker, GPU, and utility processes do not have MXC's filesystem, network, or UI boundary. | Planned |
+| PACK-28: the embedded view displays and operates the selected generated component. | Render synthetic React components at 100%/125%, supported themes, and scales. Exercise click/type/select/reset, fixture changes, and expected local state. Require the DOM marker in the sandboxed renderer, not either main process, and matching build/revision/epoch bindings. | Planned |
+| PACK-28: preview transport and lifetimes fail closed. | Inject invalid frames, inventory, hashes, MIME types, controls, bindings, floods, crashes, cancellation, and timeouts during build, transfer, and open. Require no late mutation or fallback, stopped worker and renderer processes, cleared session/buffers, removed scratch, and revoked URLs. Block replacement after failed cleanup until an owned retry succeeds. | Planned |
+| PACK-28: isolated Pack preview production runtime uses an explicit reviewed gate. | Packaged Windows native acceptance passed 8 tests; focused preview checks passed 71. Production `runtimeAcceptance` changed to `accepted` on 2026-11-18 after author approval. Reject unsupported packaged Node mode, unknown confinement, or a network bypass. Forbid `--no-sandbox` and preserve the explicit non-isolated mode. | Accepted for isolated Pack preview runtime on 2026-11-18 |
+| The Pack preview panel and Settings show and change one app-wide current-session preview-mode value, with no per-Pack override. Every app start begins in isolated mode. Non-isolated preview requires explicit author selection in the current session, shows a persistent warning without a confirmation step, and does not count toward MXC runtime acceptance. | Test that either control changes the same current-session value and both show that value. Verify the Settings checkbox keeps focus after its rerender. Verify app start selects isolated mode even with a saved `enabled:false` preference, and a non-isolated selection lasts only for the current app session. Select non-isolated mode from each control; verify that the warning stays visible while that mode is selected and no confirmation step appears. Verify embedded `WebContentsView` dispatch without the MXC runtime-acceptance gate, the worker still runs in MXC, the renderer remains sandboxed, there is no automatic fallback, and evidence and acceptance gates stay unchanged. | Planned |
 | A surface missing a required fixture value fails to render and names the field. | Unit test with one missing field. | Planned |
 | Renaming a `data-demo-target` fails the pack contract test unless the major version changes. | Contract test against the previous pack version. | Planned |
 | A changed icon on a live page produces a drift report and doesn't change the pack. | Drift watch test with a modified reference page. | Planned |
@@ -1404,6 +1391,7 @@ Minimum sequence:
 | Changing a reference or candidate invalidates its acceptance; failed fidelity cannot be cleared by an author/model grade. | Mutate a selected capture and a component after review; inspect stale results and blocked library acceptance. | Planned |
 | Editions in two different projects reuse one accepted Pack version with different fixture values and no cross-project mutation. | Compile both from exact pins, compare component/asset hashes, and inspect each edition's displayed values. | Planned |
 | An accepted version declares and satisfies runtime/profile compatibility; source-specific facts are not generic defaults. | Contract/fidelity tests for declared profiles plus a fixture inventory check for required edition-owned values. | Planned |
+| PACK-44 builds Packs with 1, 8, 16, and 64 distinct Fluent components without duplicating shared runtime output, while enforcing the 32 MiB output limit and type-only internal imports. | Build synthetic Packs at each size and total their unique emitted files. Confirm the selected component loads its shared chunks in the preview renderer. Build with type-only imports from both internal modules; require value imports to fail with module-specific `use import type` diagnostics. | Planned |
 | Pack Creator uses real schema-constrained Copilot orchestration and adapts to different briefs (PACK-32/33/36). | Offline injected SDK/tool tests verify selected-model configuration, the strict response schema, real tool bindings, differing plans for differing inputs, bounded repair, no canned fallback, and rejection of unsupported effects. Persist, reopen, edit, and revalidate the emitted candidate; inspect original asset and provenance hashes. Offline SDK responses do not prove live model quality. | Planned |
 | Pack Creator reuses the existing browser without a Demo project and preserves trust/identity fences (PACK-34/35). | Offline controller/tool/IPC tests cover standalone ownership, missing driver/frame, out-of-allowlist action, takeover/return, stale revision/epoch, cancellation, late results, and newly captured bytes that need review before Send. Verify unchanged accepted library bytes after every failure. Fakes do not prove native handoff or Azure access. | Planned |
 | The author can ask the real creator to build a selected Azure portal Pack. | Separately authorized native browser and real-model run, with author sign-in and selected private-site permissions. Inspect actual frame/DOM/style/icon/capture receipts, editable component/control behavior, strict saved package, validation findings, and local reopening without a Demo. Only current passing fidelity/rights checks plus hash-bound author acceptance can install the version. | Planned; no Azure capture or Pack produced by this specification update |
@@ -1418,13 +1406,13 @@ Minimum sequence:
 | Targeted changes and blocked states remain actionable without extra Send approvals. | Select and remove component/control targets; reject stale revision bindings while preserving text. After a newer build fails, keep the old preview interactive but reject target selection from it. With an existing stale chip, close the current-target list and verify it remains unchanged; then select a real component and control by keyboard. Check that the replacement chip shows names while its internal binding retains the exact IDs and revision. Change the draft while the list is open, remove a current target, and make current metadata unavailable; verify no silent retarget, invented target, message loss, or code execution. Make discovery unavailable, add a reference and resume only permitted work. Exercise each reference state and its next action, keyboard access to findings while acceptance is disabled, and the blocked gallery's real metadata. Confirm normal Send needs no second approval and no metadata view executes Pack code. | Planned |
 | PACK-37 gathers missing scope in Pack Chat through A2UI and binds it to the Pack Canvas in both directions before generation. | Open New Pack without a product name, surface list, or references; keep Chat usable. Submit a broad request, answer focused questions through A2UI and typed replies, edit scope directly in Canvas, and confirm or revise proposed surfaces. Assert both views update and the next agent action uses the current permitted state; hold stale dependent work after edits during generation. Require the fixed Create Pack scope confirmation before generating a candidate. Cover reference collection before and after creation, icon setup and source/rights entry without static forms, optional references/scenario, multiple surfaces, duplicate/non-ASCII names, display-name edits, invalid/stale A2UI, scope errors, and a failed initial save. Preserve answers, references, stable internal bindings, and profile defaults; require persistence and exact disclosure before generation. Exercise create, reopen, target selection, inspection, recovery, and acceptance without author-facing IDs. | Planned |
 | PACK-38 joins confirmed-scope creation into one stoppable task with honest pauses. | Use normal Send or a CHAT-57 answer for each disclosed intake request. Disclose the exact generation inputs before Create. With controlled adapters, drive scope confirmation → saved brief → authorized initial generation dispatch, or a required-evidence pause and fresh Send → generation → save → build → preview → validation. Keep text-only scope questions usable when product evidence is missing; pause evidence-dependent generation. Require no separate Start, schema-approval checkbox, or candidate Continue. Stop while each stage promise is unresolved, including preparation; reject duplicate Stop, owner changes, and late results without mutation or consent replay. Keep capture, rights, redaction, provenance, validation, and publication gates unchanged. A blocked preview is not completion. | Planned |
-| PACK-39 puts a real gallery beside an independent Pack conversation. | Select at least two components and both 100%/125% profiles; verify the selected helper content, fixture/reset behavior, and matching theme/scale. Switch during pending preview and reject stale results after cleanup. Refine, reject/accept a change, fail a newer build, and inspect current/old labels and contextual findings. Preserve separate Home/Project/Pack messages, accessible selection, 720 CSS pixels, and 200% zoom. | Planned |
+| PACK-39 puts a real gallery beside an independent Pack conversation. | Select at least two components and both 100%/125% profiles; verify the selected embedded-view content, fixture/reset behavior, and matching theme/scale. Switch during pending preview and reject stale results after cleanup. Refine, reject/accept a change, fail a newer build, and inspect current/old labels and contextual findings. Preserve separate Home/Project/Pack messages, accessible selection, 720 CSS pixels, and 200% zoom. | Planned |
 | PACK-40 lists and reopens every complete saved draft and protects every exit. | Save/reopen a brief, pre-candidate reviewed evidence, and a candidate with validation. Test loading/list/load failure. Run Back, Close, Home, Project, another Pack/project, and normal window close through Save/Discard/Stay. While work is pending, opening the decision and choosing Stay must make zero cancellation calls and retain text/task identity. Save/Discard must stop and drain before leaving; field/save/stale-owner/cleanup failures keep the workspace open. Preserve saved revisions and prior library bytes. | Planned |
 | PACK-41 connects a real reference to selected, durable evidence without granting other permissions. | Add a URL after a saved brief; verify `sourceIds`, current revision publication, save/reopen, then capture with the visible Default state. Type, clear, and retype state without losing focus; check immediate button changes and accurate empty/capability copy. Test save failure and stale/foreign owners, then content review → rights/purpose review → selection → fresh Send. Cover failed frames, missing representations, changed hashes, and post-candidate repair. Synthetic evidence never passes product fidelity. | Planned |
 | PACK-41 capture redaction works without a pointer. | By keyboard, add/edit/remove/clear rectangles on a scaled capture; verify masks, source-pixel bounds, rejected invalid rectangles, focus, and status announcements. Compare the saved masked pixels with pointer redaction. Mask changes invalidate content review. Discard, failed redaction, and stale capture binding save/send no original bytes. | Planned |
 | PACK-42 makes every acceptance blocker actionable and retains exact-version acceptance. | Seed each blocker and follow its focusable recovery action. Drive controlled main-owned check/rights producers through validated package promotion, save/reopen, exact-version review, and library write. Deny not-run/blocked/failing/stale or forged results, absent runners, and non-isolated selection without required runtime evidence. Mutate evidence/source/profile hashes, reject a same-version collision, and interrupt installation without overwriting the old version. Native isolation and product fidelity still require their own recorded runs. | Planned |
 | Website Pack inputs and Send-review images remain usable at narrow widths. | Measure enabled input border contrast against adjacent backgrounds at 3:1 or higher. At 720 CSS pixels and 200% zoom, show a wide evidence image in Send review and verify container fit, aspect ratio, no horizontal overflow, and visible keyboard focus. | Planned |
-| PACK-43 creates, saves, reopens, reviews, and accepts a generic icon-only collection. | Use original icon assets through real materialization and library paths. Require zero components/source files and at least one asset; verify no model request, build, or helper is required for local packaging. Exercise every collection blocker and exact-version save. | Planned |
+| PACK-43 creates, saves, reopens, reviews, and accepts a generic icon-only collection. | Use original icon assets through real materialization and library paths. Require zero components/source files and at least one asset; verify no model request, build, or preview is required for local packaging. Exercise every collection blocker and exact-version save. | Planned |
 | PACK-43 icon drafts have working, workspace-bound Pack Chat. | Create and reopen an empty icon draft; verify its name, usable composer, saved history, and retained unsent text without a component candidate. Exercise renderer → IPC → main preparation/Send with a controlled model adapter, then reply-only, selection, and source-replacement responses through strict validation and stored change sets. Verify no mutation before inline acceptance, rejection preserves the draft, replacement requires actual reviewed source bytes, and library acceptance stays separate. Reject component-shaped/forged responses, unauthorized model-context bytes, stale revisions, and late results after Stop or workspace switches. Check failure retains text and switching between two icon drafts, a component Pack, Home, and Project Chat never mixes messages. Complete a real-app Send/response/review after implementation. | Planned |
 | PACK-43 file intake responds to the source name without a refresh. | Type empty, whitespace-only, non-empty, and cleared names in a new draft; assert the chooser state changes on input while focus stays in the field. Check busy-state blocking, chooser cancellation, successful original-file intake, and the URL-versus-original-bytes explanation. | Planned |
 | PACK-43 icon guidance identifies the current stage and next action. | Exercise no assets, assets with no selection, selected unreviewed assets, incomplete rights, running checks, failed/stale checks, a validated saved package, and accepted library state. Verify progressive rights disclosure and a nearby reason for each disabled review/check/acceptance action. Save/reopen midway; confirm the next step follows stored state and unresolved rights or checks still block acceptance. | Planned |

@@ -102,7 +102,9 @@ function outputResult(options: BuildOptions): BuildResult {
     outputFiles: [
       file("build/overview.js", "export default function Overview(){return null}"),
       file("build/overview.css", "main{display:block}"),
-      file("build/overview.js.map", "{}"),
+      file("build/overview.js.map", JSON.stringify({
+        version: 3, sources: [], sourcesContent: [], names: [], mappings: "",
+      })),
     ],
   } as unknown as BuildResult;
 }
@@ -174,7 +176,7 @@ function testPlugin(options: BuildOptions) {
     errors: [{ text: 'Pack import "node:fs" is not allowed.' }],
   });
   assert.deepEqual(resolve("@demo-creator/pack-runtime", "pack-source", "src/Overview.tsx", "import-statement"), {
-    errors: [{ text: 'Pack runtime import "@demo-creator/pack-runtime" is not available.' }],
+    errors: [{ text: 'Pack runtime import "@demo-creator/pack-runtime" is type-only; use import type.' }],
   });
   assert.deepEqual(resolve("./chunk-ABC123.js", "pack-runtime", "react.js", "import-statement"), {
     path: "chunk-ABC123.js", namespace: "pack-runtime",
@@ -225,7 +227,7 @@ test("builds only declared Pack source with the closed production compiler profi
   }, draftPackage);
   const builtSnapshot = await creator.build(makeBinding(snapshot));
 
-  assert.equal(outcome.result.status, "succeeded");
+  assert.equal(outcome.result.status, "succeeded", JSON.stringify(outcome.result));
   assert.equal(outcome.result.outputs.length, 3);
   assert.equal(outcome.result.outputs.find((file) => file.role === "built-js")?.path, "build/overview.js");
   assert.equal(outcome.draftPackage.manifest.build.status, "succeeded");

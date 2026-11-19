@@ -243,6 +243,7 @@ export async function runPackBuildWorker(
       }
     }
   } catch (error) {
+    binding ??= decoder.getBinding();
     if (!signal.aborted && binding) {
       const frame = encodePackBuildWorkerFrameV1({
         schemaVersion: 1,

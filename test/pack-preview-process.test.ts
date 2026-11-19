@@ -8,7 +8,7 @@ import {
 } from "../src/shared/pack-preview-process.js";
 import type { PackPreviewBindingV1 } from "../src/shared/pack-runtime.js";
 import { packRuntimeProfileV1, type PackBuildResultV1, type PackComponentV1 } from "../src/shared/packs.js";
-import { runPackPreviewHelper } from "../src/main/pack-preview-helper.js";
+import { runPackPreviewSessionV1 } from "../src/main/pack-preview-session.js";
 import type { PackPreviewRendererHostOpenV1 } from "../src/main/pack-preview-renderer-host.js";
 
 const binding: PackPreviewBindingV1 = {
@@ -202,7 +202,7 @@ test("private helper verifies the full resource hash and component owner before 
   let readCount = 0;
   let opened: PackPreviewRendererHostOpenV1 | undefined;
   let closed = 0;
-  await runPackPreviewHelper({
+  await runPackPreviewSessionV1({
     async read() {
       return readCount++ === 0 ? stream : null;
     },
@@ -219,6 +219,7 @@ test("private helper verifies the full resource hash and component owner before 
           return {
             binding: value.binding,
             send() {},
+            setLayout() {},
             async close() { closed += 1; },
           };
         },
@@ -269,7 +270,7 @@ test("private helper rejects a resource whose transferred bytes do not match its
   }
   let readCount = 0;
   let openCount = 0;
-  await assert.rejects(runPackPreviewHelper({
+  await assert.rejects(runPackPreviewSessionV1({
     async read() { return readCount++ === 0 ? stream : null; },
     async write() { throw new Error("No events expected in this fixture."); },
     async close() {},

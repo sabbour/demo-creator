@@ -150,9 +150,10 @@ view, and local audit records. Network access is not the only permission type.
 
   **Accepted Pack-preview exception:** [ADR 0017](../architecture/decisions/0017-isolated-pack-preview-helper.md#packaged-native-acceptance-gate)
   retains a production `runtimeAcceptance` block for the new
-  generated-code Pack gallery until packaged native acceptance passes and a
-  later gate change is reviewed. This exception is not implemented; it does
-  not change PERM-10 for other uses or replace the
+  generated-code Pack gallery. Packaged Windows acceptance passed 8 tests,
+  focused preview checks passed 71, and the author approved the isolated Pack
+  preview runtime on 2026-11-18. The exception is implemented for this Pack
+  preview path only. It does not change PERM-10 for other uses or replace the
   required runtime checks.
 
 ## Contracts and boundaries

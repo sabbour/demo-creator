@@ -12,6 +12,7 @@ import {
 import type { PackPreviewProcessPipeV1 } from "../src/shared/pack-preview-process.js";
 import {
   PackBuildWorkerDecoderV1,
+  encodePackBuildWorkerFrameV1,
   packBuildWorkerProtocolLimitsV1,
   packBuildWorkerTransferFramesV1,
   type PackBuildWorkerBindingV1,
@@ -117,6 +118,44 @@ test("worker transfer framing validates chunks, hashes, and the frame cap", () =
   assert.equal(decoded.at(-1)?.header.kind, "transfer-end");
   assert.throws(() => decoder.push(Uint8Array.of(0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0)));
   assert.ok(packBuildWorkerProtocolLimitsV1.transferBytes >= bytes.byteLength);
+});
+
+test("worker reports a binding-held failure for a hostile follow-up frame", async () => {
+  const { main, worker } = createPipePair();
+  const writes: Uint8Array[] = [];
+  const ownerRead = main.read.bind(main);
+  const ownerWrite = main.write.bind(main);
+  main.read = (signal) => ownerRead(signal);
+  main.write = async (bytes, signal) => {
+    writes.push(new Uint8Array(bytes));
+    await ownerWrite(bytes, signal);
+  };
+  const task = runPackBuildWorker(worker, {
+    async build() { throw new Error("The hostile request must not reach the builder."); },
+  } as unknown as PackBuildService, new AbortController().signal);
+  const valid = encodePackBuildWorkerFrameV1({
+    schemaVersion: 1,
+    binding: workerBinding,
+    kind: "transfer-start",
+    direction: "request",
+    byteLength: 1,
+    sha256: createHash("sha256").update(Uint8Array.of(0)).digest("hex"),
+  });
+  const view = new DataView(valid.buffer, valid.byteOffset, valid.byteLength);
+  const headerBytes = view.getUint32(0);
+  const header = JSON.parse(new TextDecoder().decode(valid.subarray(8, 8 + headerBytes)));
+  header.hostile = true;
+  const hostile = new TextEncoder().encode(JSON.stringify(header));
+  const frame = new Uint8Array(8 + hostile.byteLength);
+  new DataView(frame.buffer).setUint32(0, hostile.byteLength);
+  frame.set(hostile, 8);
+  await main.write(valid, new AbortController().signal);
+  await main.write(frame, new AbortController().signal);
+  await assert.rejects(task);
+  const response = new PackBuildWorkerDecoderV1().push((await main.read(new AbortController().signal))!);
+  assert.equal(response[0]?.header.kind, "failure");
+  assert.equal(response[0]?.header.kind === "failure" ? response[0].header.code : null, "build-failed");
+  assert.equal(writes.length, 2);
 });
 
 test("worker admission stays closed without loading the runtime or launching MXC", async () => {

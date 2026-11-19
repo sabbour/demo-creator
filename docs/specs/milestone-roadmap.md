@@ -1129,6 +1129,10 @@ behavior, so copying whole WIP files would lose reviewed work. Reconcile
 individual hunks rather than replacing files. No preserved WIP was changed
 by this review. M2.2 acceptance remains Planned.
 
+On 2026-11-18, isolated Pack preview production runtime was accepted after 8
+packaged Windows native tests and 71 focused preview checks passed. This
+acceptance does not complete M2.2 or M2.3 and does not approve an Azure Pack.
+
 #### M2.3 — Capture the first selected Azure portal Pack
 
 **Owner:** Integrations. **Prerequisite:** The M2.1 contracts that capture

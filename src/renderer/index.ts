@@ -2930,7 +2930,7 @@ async function openSharedBrowser(): Promise<void> {
     render();
     return;
   }
-  if (packScreen && (!packSnapshot || !packOwner)) {
+  if (packScreen && (!packChatWorkspaceSnapshot || !packOwner)) {
     m1dBrowserNotice = "";
     render();
     return;
@@ -2966,10 +2966,10 @@ async function openSharedBrowser(): Promise<void> {
     let request: Parameters<typeof api.openOwned>[0];
     if (packScreen) {
       const owner = await api.packOwner();
-      if (!packSnapshot || !packOwner ||
-          owner.workspaceId !== packSnapshot.workspaceId ||
+      if (!packChatWorkspaceSnapshot || !packOwner ||
+          owner.workspaceId !== packChatWorkspaceSnapshot.workspaceId ||
           owner.workspaceId !== packOwner.workspaceId ||
-          owner.revision !== packSnapshot.revision ||
+          owner.revision !== packChatWorkspaceSnapshot.revision ||
           owner.revision !== packOwner.revision ||
           owner.ownerGeneration !== packOwner.ownerGeneration) {
         throw new Error("The Pack workspace owner changed.");
@@ -3003,8 +3003,8 @@ async function openSharedBrowser(): Promise<void> {
     updateM1dCleanupButton();
     const current = await api.stateV3(opened.browserId);
     const ownerStillMatches = packScreen
-      ? Boolean(packSnapshot && packOwner &&
-          packSnapshot.workspaceId === packOwner.workspaceId &&
+      ? Boolean(packChatWorkspaceSnapshot && packOwner &&
+          packChatWorkspaceSnapshot.workspaceId === packOwner.workspaceId &&
           current.ownerGeneration === expectedOwnerGeneration)
       : project?.id === projectId && activeProjectFilePath === projectPath &&
         version === projectVersion && current.ownerGeneration === expectedOwnerGeneration;
@@ -10523,13 +10523,26 @@ async function closePackWorkspace(): Promise<boolean> {
   if (m1dBrowserCleanup.size || m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError) {
     throw new Error("Finish browser cleanup before leaving the Pack workspace.");
   }
-  const snapshot = await window.demoCreator.getPackWorkspace();
-  const owner = snapshot ? await window.demoCreator.packWorkspace.owner() : null;
-  if (snapshot && (!owner || owner.workspaceId !== snapshot.workspaceId || owner.revision !== snapshot.revision)) {
-    throw new Error("The Pack workspace owner changed.");
+  const workspaceSnapshot = packChatWorkspaceSnapshot;
+  if (workspaceSnapshot && "kind" in workspaceSnapshot) {
+    const owner = await window.demoCreator.packWorkspace.owner();
+    if (owner.workspaceId !== workspaceSnapshot.workspaceId ||
+        owner.revision !== workspaceSnapshot.revision) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    if (!await window.demoCreator.closePackIconCollection(iconWorkspaceBinding(workspaceSnapshot))) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+  } else {
+    const snapshot = await window.demoCreator.getPackWorkspace();
+    const owner = snapshot ? await window.demoCreator.packWorkspace.owner() : null;
+    if (snapshot && (!owner || owner.workspaceId !== snapshot.workspaceId ||
+        owner.revision !== snapshot.revision)) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    const closed = await window.demoCreator.packWorkspace.close(owner);
+    if (!closed) throw new Error("The Pack workspace owner changed.");
   }
-  const closed = await window.demoCreator.packWorkspace.close(owner);
-  if (!closed) throw new Error("The Pack workspace owner changed.");
   if (packIntakeState) {
     await window.demoCreator.cancelPackIntake(packIntakeState.intakeId);
     packIntakeState = null;
@@ -10630,7 +10643,8 @@ async function openPackReference(referenceId: string): Promise<void> {
   m1dBrowserOpening = new Promise<void>((resolve) => { finishOpening = resolve; });
   let openedId: string | null = null;
   try {
-    if (!packOwner || !packSnapshot || packOwner.workspaceId !== packSnapshot.workspaceId) {
+    if (!packOwner || !packChatWorkspaceSnapshot ||
+        packOwner.workspaceId !== packChatWorkspaceSnapshot.workspaceId) {
       throw new Error("The Pack workspace owner changed.");
     }
     const openingOwner = packOwner;
@@ -10669,8 +10683,9 @@ async function openPackReference(referenceId: string): Promise<void> {
     const current = await window.demoCreator.referenceBrowser.stateV3(state.browserId);
     if (current.kind !== "ready" || current.ownerGeneration !== state.ownerGeneration ||
         current.ownerGeneration !== openingOwner.ownerGeneration ||
-        !packScreen || !packSnapshot || packSnapshot.workspaceId !== openingOwner.workspaceId ||
-        packSnapshot.revision !== openingOwner.revision ||
+        !packScreen || !packChatWorkspaceSnapshot ||
+        packChatWorkspaceSnapshot.workspaceId !== openingOwner.workspaceId ||
+        packChatWorkspaceSnapshot.revision !== openingOwner.revision ||
         !packOwner || packOwner.workspaceId !== openingOwner.workspaceId ||
         packOwner.revision !== openingOwner.revision ||
         packOwner.ownerGeneration !== openingOwner.ownerGeneration ||
@@ -10705,6 +10720,20 @@ function packChatWorkspaceBinding(
   snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2,
 ): PackWorkspaceBindingV1 {
   if ("kind" in snapshot) {
+    return {
+      workspaceId: snapshot.workspaceId,
+      expectedWorkspaceRevision: snapshot.revision,
+      requestId: null,
+      candidateId: snapshot.candidate?.candidateId ?? null,
+      expectedCandidateRevision: snapshot.candidate?.revision ?? null,
+      candidateHash: snapshot.candidate?.contentHash ?? null,
+      browserEpoch: null,
+    };
+  }
+
+  function iconWorkspaceBinding(
+    snapshot: PackIconCollectionWorkspaceSnapshotV2,
+  ): PackWorkspaceBindingV1 {
     return {
       workspaceId: snapshot.workspaceId,
       expectedWorkspaceRevision: snapshot.revision,
@@ -10803,6 +10832,13 @@ async function updateIconPackChat(
   packOwner = null;
   packReferences = [];
   try {
+    const owner = await window.demoCreator.packWorkspace.owner();
+    if (owner.workspaceId !== snapshot.workspaceId || owner.revision !== snapshot.revision) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    if (generation !== packReferenceGeneration || !packScreen ||
+        packChatWorkspaceSnapshot?.workspaceId !== snapshot.workspaceId) return;
+    packOwner = owner;
     if (packChatWorkspaceId !== snapshot.workspaceId || !packChatState) {
       packChatState = null;
       packChatWorkspaceId = "";
@@ -10893,7 +10929,7 @@ function renderContent(): void {
           renderChatPanel();
         },
         onStartPackIntake: async (kind = "components") => {
-          const state = await window.demoCreator.startPackIntake(newId(), kind);
+          const state = await window.demoCreator.startPackIntake(`intake-${newId()}`, kind);
           packIntakeState = state;
           packIntakeReview = null;
           packChatNotice = "";
@@ -11611,9 +11647,9 @@ function appendBrowserAgentControls(
   toolbar: HTMLElement,
   browserState: ReferenceBrowserStateV3 | null
 ): void {
-  const sharedHere = !packScreen && m1dBrowserAgentState.sharing &&
+  const sharedHere = m1dBrowserAgentState.sharing &&
     m1dBrowserAgentState.browserId === browserState?.browserId;
-  const sharedElsewhere = !packScreen && m1dBrowserAgentState.sharing && !sharedHere;
+  const sharedElsewhere = m1dBrowserAgentState.sharing && !sharedHere;
   const controls = document.createElement("div");
   controls.className = "reference-browser-controls";
   controls.setAttribute("role", "group");
@@ -11625,11 +11661,10 @@ function appendBrowserAgentControls(
       if (sharedHere && browserState) void stopSharingBrowserAgent(browserState.browserId);
       else if (browserState?.kind === "ready") void shareBrowserWithAgent(browserState.browserId);
     },
-    packScreen || m1dBrowserOperationPending || !browserState ||
+    m1dBrowserOperationPending || !browserState ||
       (!sharedHere && (browserState.kind !== "ready" || browserState.navigationStatus === "loading")),
     "m1d-browser-share",
     {
-      ...(packScreen ? { title: "Agent browser control is not available in Pack mode." } : {}),
       // Set text and classes at creation: a later Fluent re-render replaces className.
       ...(sharedHere
         ? { text: "Shared", className: "reference-browser-share-button is-shared" }
@@ -11718,11 +11753,9 @@ function appendBrowserAgentControls(
   const notice = textElement(
     "p",
     m1dBrowserAgentState.error ??
-      (packScreen
-        ? "Agent browser control is not available in Pack mode."
-        : sharedHere
-          ? "The agent can read and act on this page without asking while sharing is on."
-          : "Sharing is off. The agent cannot read or control this page."),
+      (sharedHere
+        ? "The agent can read and act on this page without asking while sharing is on."
+        : "Sharing is off. The agent cannot read or control this page."),
     `reference-browser-agent-status${m1dBrowserAgentState.error ? "" : " visually-hidden"}`
   );
   notice.setAttribute("role", "status");
@@ -11954,7 +11987,7 @@ function updateM1dReferenceBrowserPanel(): void {
       m1dBrowserOperationPending],
     ["m1d-browser-close-popup", m1dBrowserOperationPending || !state.popupGeneration],
     ["m1d-browser-close", m1dBrowserOperationPending],
-    ["m1d-browser-share", packScreen || m1dBrowserOperationPending ||
+    ["m1d-browser-share", m1dBrowserOperationPending ||
       (!sharedHere && (state.kind !== "ready" || state.navigationStatus === "loading"))]
   ] as const) {
     const control = document.querySelector<HTMLButtonElement>(`#${id}`);

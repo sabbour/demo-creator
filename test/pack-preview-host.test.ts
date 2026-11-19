@@ -26,7 +26,11 @@ import {
   type PackPreviewProcessHeaderV1,
   type PackPreviewProcessLeaseV1,
 } from "../src/shared/pack-preview-process.js";
-import { PackPreviewLauncherV1 } from "../src/main/pack-preview-launcher.js";
+import type { PackPreviewLayoutV1 } from "../src/shared/pack-preview-layout.js";
+import {
+  PackPreviewLauncherV1,
+  PackPreviewWebContentsViewLauncherV1,
+} from "../src/main/pack-preview-launcher.js";
 import { PackPreviewSettingsStore } from "../src/main/pack-preview-settings-store.js";
 
 type Listener = (...args: any[]) => void;
@@ -186,29 +190,40 @@ class FakeContents {
   on(event: string, listener: Listener): void {
     this.listeners.set(event, [...(this.listeners.get(event) ?? []), listener]);
   }
+  once(event: string, listener: Listener): void {
+    const onceListener: Listener = (...args) => {
+      this.listeners.set(event, (this.listeners.get(event) ?? []).filter((item) => item !== onceListener));
+      listener(...args);
+    };
+    this.on(event, onceListener);
+  }
   emit(event: string, ...args: unknown[]): void {
     for (const listener of this.listeners.get(event) ?? []) listener(...args);
   }
 }
 
-class FakeWindow {
+class FakeView {
   readonly webContents = new FakeContents();
   url = "";
-  shown = 0;
+  visible = false;
+  focused = 0;
+  bounds: PackPreviewLayoutV1["bounds"] | undefined;
   destroyed = false;
-  menu: unknown = "default";
   closedListener: (() => void) | undefined;
   loadURL(url: string): Promise<void> {
     this.url = url;
     this.webContents.mainFrame.url = url;
     return Promise.resolve();
   }
-  show(): void { this.shown += 1; }
-  setMenu(menu: null): void { this.menu = menu; }
-  close(): void {
+  setBounds(bounds: PackPreviewLayoutV1["bounds"]): void { this.bounds = { ...bounds }; }
+  setVisible(visible: boolean): void { this.visible = visible; }
+  focus(): void { this.focused += 1; }
+  close(): Promise<void> {
     this.destroyed = true;
     this.webContents.destroyed = true;
+    this.webContents.emit("destroyed");
     this.closedListener?.();
+    return Promise.resolve();
   }
   isDestroyed(): boolean { return this.destroyed; }
   once(_event: "closed", listener: () => void): void { this.closedListener = listener; }
@@ -266,7 +281,7 @@ function makeHarness(options: {
   let watchdogCleared = false;
   let intervalMs = 0;
   const sessions: FakeSession[] = [];
-  const windows: FakeWindow[] = [];
+  const windows: FakeView[] = [];
   const windowOptions: PackPreviewWindowOptionsV1[] = [];
   const partitions: string[] = [];
   const closedReasons: string[] = [];
@@ -280,11 +295,11 @@ function makeHarness(options: {
       sessions.push(session);
       return session as unknown as ReturnType<PackPreviewRendererHostOptions["createSession"]>;
     },
-    createWindow: (windowOptionsValue) => {
+    createView: (windowOptionsValue) => {
       windowOptions.push(windowOptionsValue);
-      const window = new FakeWindow();
+      const window = new FakeView();
       windows.push(window);
-      return window as unknown as ReturnType<PackPreviewRendererHostOptions["createWindow"]>;
+      return window as unknown as ReturnType<PackPreviewRendererHostOptions["createView"]>;
     },
     isCurrent: () => current,
     onEvent: (event) => events.push(event),
@@ -315,7 +330,7 @@ function makeHarness(options: {
   };
 }
 
-function emitReady(window: FakeWindow, binding: PackPreviewBindingV1): void {
+function emitReady(window: FakeView, binding: PackPreviewBindingV1): void {
   window.webContents.emit("ipc-message", ipcEvent(window.webContents), packPreviewChannels.event, {
     schemaVersion: 1,
     binding,
@@ -375,7 +390,6 @@ test("preview uses a sandboxed window, scoped resources, strict CSP, and denies 
   assert.equal(harness.partitions.length, 1);
   assert.match(harness.partitions[0]!, /^pack-preview-/);
   assert.ok(!harness.partitions[0]!.startsWith("persist:"));
-  assert.equal(harness.windowOptions[0]!.show, false);
   assert.equal(preferences.sandbox, true);
   assert.equal(preferences.contextIsolation, true);
   assert.equal(preferences.nodeIntegration, false);
@@ -385,8 +399,8 @@ test("preview uses a sandboxed window, scoped resources, strict CSP, and denies 
   assert.equal(preferences.disableBlinkFeatures, "WebRTC");
   assert.equal(preferences.allowRunningInsecureContent, false);
   assert.equal(preferences.preload, "C:\\app\\dist\\preload\\pack-preview.cjs");
-  assert.equal(window.menu, null);
-  assert.equal(window.shown, 0);
+  assert.equal(window.visible, false);
+  assert.equal(window.focused, 0);
   assert.equal(window.webContents.webrtcPolicy, "disable_non_proxied_udp");
 
   window.webContents.emit("did-finish-load");
@@ -525,9 +539,79 @@ test("preview accepts one enabled native sandbox probe from its main frame", asy
   window.webContents.emit("ipc-message", ipcEvent(window.webContents), "pack-preview:native-sandbox-probe", true);
   assert.deepEqual(reports, [true]);
   assert.deepEqual(harness.closedReasons, []);
+  handle.setLayout({
+    schemaVersion: 1,
+    visible: true,
+    bounds: { x: 20, y: 30, width: 640, height: 480 },
+  });
   emitReady(window, handle.binding);
-  assert.equal(window.shown, 1);
+  assert.equal(window.visible, true);
+  assert.deepEqual(window.bounds, { x: 20, y: 30, width: 640, height: 480 });
+  assert.equal(window.focused, 1);
   await handle.close();
+});
+
+test("embedded preview applies workspace bounds, visibility, focus, and close cleanup", async () => {
+  const harness = makeHarness();
+  const handle = await harness.host.open(fixture());
+  const view = harness.windows[0]!;
+  const session = harness.sessions[0]!;
+
+  assert.equal(view.visible, false);
+  assert.equal(view.bounds, undefined);
+  handle.setLayout({
+    schemaVersion: 1,
+    visible: true,
+    bounds: { x: 24, y: 36, width: 720, height: 480 },
+  });
+  assert.equal(view.visible, false);
+  view.webContents.emit("did-finish-load");
+  emitReady(view, handle.binding);
+  assert.equal(view.visible, true);
+  assert.deepEqual(view.bounds, { x: 24, y: 36, width: 720, height: 480 });
+  assert.equal(view.focused, 1);
+
+  handle.setLayout({
+    schemaVersion: 1,
+    visible: true,
+    bounds: { x: 28, y: 40, width: 640, height: 420 },
+  });
+  assert.deepEqual(view.bounds, { x: 28, y: 40, width: 640, height: 420 });
+  assert.equal(view.focused, 1);
+  handle.setLayout({
+    schemaVersion: 1,
+    visible: false,
+    bounds: { x: 28, y: 40, width: 640, height: 420 },
+  });
+  assert.equal(view.visible, false);
+  handle.setLayout({
+    schemaVersion: 1,
+    visible: true,
+    bounds: { x: 28, y: 40, width: 640, height: 420 },
+  });
+  assert.equal(view.visible, true);
+  assert.equal(view.focused, 2);
+
+  await handle.close();
+  assert.equal(view.isDestroyed(), true);
+  assert.equal(session.protocolHandler, undefined);
+  assert.equal(session.requestListener, null);
+  assert.equal(session.connectionsClosed, 1);
+  assert.equal(session.cleared, 2);
+  assert.equal(harness.watchdogCleared, true);
+  assert.deepEqual(harness.closedReasons, ["closed"]);
+});
+
+test("embedded preview reports unconfirmed session cleanup", async () => {
+  const harness = makeHarness();
+  const handle = await harness.host.open(fixture());
+  harness.sessions[0]!.clearStorageData = async () => {
+    throw new Error("Synthetic storage cleanup failure.");
+  };
+
+  await assert.rejects(handle.close(), /Synthetic storage cleanup failure/);
+  assert.equal(harness.windows[0]!.isDestroyed(), true);
+  assert.deepEqual(harness.closedReasons, ["closed"]);
 });
 
 test("preview rejects unauthorized, malformed, and repeated native sandbox probes", async () => {
@@ -630,8 +714,14 @@ test("preview rejects invalid and stale events and keeps the watchdog active aft
   assert.ok(harness.watchdog);
   assert.equal(harness.intervalMs, 1000);
   window.webContents.emit("did-finish-load");
+  handle.setLayout({
+    schemaVersion: 1,
+    visible: true,
+    bounds: { x: 0, y: 0, width: 800, height: 600 },
+  });
   emitReady(window, input.binding);
-  assert.equal(window.shown, 1);
+  assert.equal(window.visible, true);
+  assert.equal(window.focused, 1);
   assert.equal(harness.events.length, 1);
   harness.setNow(9_000);
   harness.watchdog!();
@@ -743,6 +833,52 @@ function unclaimedCleanupHarness() {
     get writes() { return writes; },
   };
 }
+
+test("a malformed renderer event confirms cleanup and permits a replacement preview", async () => {
+  let previewCount = 0;
+  let closeCount = 0;
+  let markClosed!: () => void;
+  let firstLease: PackPreviewProcessLeaseV1 | undefined;
+  const viewClosed = new Promise<void>((resolve) => { markClosed = resolve; });
+  const launcher = new PackPreviewWebContentsViewLauncherV1({
+    create(binding, onEvent) {
+      previewCount += 1;
+      return {
+        async open() {
+          if (previewCount === 1) queueMicrotask(() => onEvent({ invalid: true }));
+          return {
+            binding,
+            send() {},
+            setLayout() {},
+            async close() {
+              closeCount += 1;
+              if (closeCount === 1) markClosed();
+            },
+          };
+        },
+      };
+    },
+  });
+  const host = new IsolatedPackPreviewHost({
+    isolation: launcher,
+    isCurrent: () => true,
+    onEvent: () => undefined,
+    onClosed: () => undefined,
+    onLease: (lease) => { firstLease ??= lease; },
+    setInterval: () => 1 as unknown as ReturnType<typeof setInterval>,
+    clearInterval: () => undefined,
+  });
+
+  const first = await host.open(fixture());
+  await viewClosed;
+  assert.equal(await firstLease!.terminateAndWait(), true);
+  await first.close();
+  const second = await host.open(fixture());
+  await second.close();
+
+  assert.equal(previewCount, 2);
+  assert.equal(closeCount, 2);
+});
 
 for (const closeMethod of ["close", "closeBinding"] as const) {
   test(`${closeMethod} cancels an open waiting for previous cleanup`, async () => {

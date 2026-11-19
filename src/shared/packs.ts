@@ -245,13 +245,13 @@ const buildFields = {
   runtime: packRuntimeProfileSchemaV1,
   options: z.strictObject({
     platform: z.literal("browser"), format: z.literal("esm"), target: z.literal("chrome132"),
-    jsx: z.literal("automatic"), production: z.literal(true), splitting: z.literal(false),
+    jsx: z.literal("automatic"), production: z.literal(true), splitting: z.boolean(),
   }),
   diagnostics: z.array(packDiagnosticSchemaV1).max(packLimitsV1.diagnostics),
 };
 export const packBuildResultSchemaV1 = z.discriminatedUnion("status", [
   z.strictObject({
-    ...buildFields, status: z.literal("succeeded"), outputs: z.array(packFileSchemaV1).min(1).max(128),
+    ...buildFields, status: z.literal("succeeded"), outputs: z.array(packFileSchemaV1).min(1).max(packLimitsV1.files),
     buildHash: packHashSchema,
   }),
   z.strictObject({

@@ -756,10 +756,10 @@ handoff, and close. `appendBrowserAgentControls` adds separate status and
 local-debugging paragraphs. The handoff and sharing controls can both show
 **Take control**.
 
-Pack mode hides the Chat panel and its rail in `src\renderer\index.ts`.
+Pack mode uses its Pack Chat panel in `src\renderer\index.ts`.
 `generatePackCandidate` in `src\main\copilot.ts` does not request browser
-tools. Browser availability during Pack work does not provide Pack Chat
-control. This extension does not change either boundary.
+tools. Pack intake and Pack Chat receive the existing main-owned browser tools
+only while the author shares an eligible Pack browser page.
 
 The app already uses `@fluentui/react-icons` and `@fluentui/react-components`.
 `src\renderer\fluent.ts` supplies icon buttons, tooltips, badges, and theme
@@ -782,9 +782,9 @@ design targets, not measurements from a running prototype.
 | Recording preview | Keep the local recording player intact when the Browser tab is active. Keep the recording, playhead, and playback controls intact. Do not load the recording into the live browser. |
 
 Keep Chat available only where the current workspace already supports it.
-Do not show Pack Chat or give Pack generation browser tools.
-In Pack mode, disable **Share page with agent** with this explanation:
-**Agent browser control is not available in Pack mode.**
+Do not give Pack candidate generation browser tools.
+In Pack mode, use the existing **Share page with agent** control. Main grants
+the Pack Chat request access only after the author shares an eligible page.
 Enable **Add page to Chat** only for an existing supported snapshot consumer.
 Keep native navigation and manual control available for the Pack owner.
 
@@ -856,7 +856,7 @@ and current sign-in state. Do not reload the page on a view change.
 Keep the native manual-control state and main-owned sharing generation.
 Revoke sharing before the author switches from the Browser tab to another
 canvas tab. Do not switch tabs if main cannot confirm revocation. Pack mode
-does not gain agent control.
+uses the same revocation boundary for Pack Chat.
 
 **Close browser** revokes sharing before browser teardown. It cancels affected
 Chat work under CAP-25. It then closes the owned host under its cleanup
@@ -895,7 +895,7 @@ neutral surfaces. Use brand color only for active sharing and selected tabs.
 | Toolbar | Right arrow | **Forward** — Forward to the next page. Reflect native history availability. |
 | Toolbar | `sync` | **Reload** — Reload this page. Disable it during loading or an unavailable native transition. |
 | Toolbar | Address field | **Website address** — Show the actual address after navigation. Preserve an unfinished edit until submit or Escape. |
-| Toolbar | Screen with arrow | **Share page with agent** / **Stop sharing** — Use one toggle with `aria-pressed`. Disable sharing in Pack mode. |
+| Toolbar | Screen with arrow | **Share page with agent** / **Stop sharing** — Use one toggle with `aria-pressed`. |
 | More | Page with add mark | **Add page to Chat** — Keep CAP-24's representation menu and snapshot rules for an existing supported consumer. |
 | More | Hand / return arrow | **Take control** / **Return control** — Use one handoff slot. Apply the state rules below. |
 | More | Information | **Browser access information** — Open the accessible information dialog. |
@@ -928,7 +928,8 @@ show the icon in a green-tinted pill with the label **Shared**. Give the
 toggle the accessible name **Stop sharing** and set `aria-pressed` to true.
 Use `--colorBrandBackground2` and `--colorBrandForeground1` for the pill.
 Expose **Not shared** or **Shared with agent** through a polite status region.
-In Pack mode, disable the sharing icon and expose **Not shared**.
+In Pack mode, keep the sharing icon available for an eligible Pack owner and
+expose **Not shared** until the author shares the page.
 
 Show **Connecting…** while main establishes a share. Show **Stopping…** while
 revocation drains pending work. Do not report successful sharing or completed
@@ -1088,7 +1089,7 @@ The Browser tab does not own or invent a second browser identity.
 | Main browser owner | Resolve the current window and Project or draft Pack binding. The reference-free request opens a blank owned host without a reference ID. Reject foreign or stale requests. Revoke and complete cleanup before an owner replacement. |
 | Native WebView2 host | Reuse the owned page and profile. Apply current bounds, visibility, focus, input, and overlay checks after each tab or view change. Preserve the conditional popup-close operation and its generation checks. |
 | Project Chat and Chat-batch | Keep CAP-25's six tools and request-scoped sharing generation. Instructions must permit explicit browser requests within that share without requiring a story edit. Keep observed page content untrusted. Use the existing reply message with unchanged story data for a browser-only answer. |
-| Pack mode and other request types | Browser-tab placement does not enable Pack Chat. Keep the current hidden Chat panel and tool-free Pack generation. Description-only requests remain tool-free. |
+| Pack mode and other request types | Browser-tab placement preserves Pack Chat. Pack Chat receives shared browser tools only during an author-approved share. Candidate generation and description-only requests remain tool-free. |
 | Pack gallery | Keep ADR 0017's separate helper, isolation policy, and preview-mode rules. Generated Pack code receives no browser control or debugging endpoint. |
 | Resources and recording preview | Keep their existing file, media, capture, and Send boundaries. Browser-tab access does not upload a recording or resource, grant evidence rights, or save a new reference. |
 
@@ -1798,7 +1799,7 @@ The following cases belong to the wider Proposed M2 flow:
 
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
-| The Browser tab is available for all five tasks (CAP-26). | In the real app, open the Browser tab during Pack creation, Pack editing, Pack preview, Resources, and recording preview. Verify that each task remains available from its Workspace tab. Check Pack creation without a Demo project or generated candidate. Check retained drafts, selected resources, gallery state, and recording playhead. Verify hidden Chat and disabled agent sharing in Pack mode. Confirm Pack generation receives no browser tools. | Planned |
+| The Browser tab is available for all five tasks (CAP-26). | In the real app, open the Browser tab during Pack creation, Pack editing, Pack preview, Resources, and recording preview. Verify that each task remains available from its Workspace tab. Check Pack creation without a Demo project or generated candidate. Check retained drafts, selected resources, gallery state, and recording playhead. Verify Pack Chat sharing and navigation under the Pack owner. Confirm Pack generation receives no browser tools. | Planned |
 | Address entry adds the required scheme (CAP-26). | Submit `google.com` and `www.example.com/path`; verify that the browser opens them with `https://`. Submit `localhost`, `127.0.0.1`, and `[::1]` with and without ports; verify that the browser opens them with `http://`. Verify that explicit unsupported schemes and credentials remain rejected by main-process validation. | Planned |
 | One browser survives same-owner tab and view changes (CAP-26). | Use host spies to count one browser creation. Navigate and scroll a local page. Type an unfinished address. Change views while Browser stays active and verify the same browser ID, history, page, address draft, and share. Switch to Workspace and verify sharing is revoked before the Browser tab is hidden. Confirm no reload or implicit capture. Verify native behavior separately. | Planned |
 | Reference-free opening uses a valid draft owner (CAP-26). | Start Pack creation with no workspace, saved reference, generated candidate, or Demo project. Verify no native host or navigation before the existing workspace action establishes ownership. Create the workspace from a valid brief. Open a blank host bound to its returned workspace ID, revision, and owner generation. Verify empty address, sharing off, no synthetic reference, and no generation request. Race startup with owner invalidation and pending cleanup. Verify that no stale host becomes available. Repeat reference-free opening under a Project owner. | Planned |
@@ -1925,9 +1926,9 @@ Controller unit tests alone cannot close this issue.
 ### CAP-26 decision scope
 
 The design assumes one browser per current owner and trusted window.
-In Project mode, sharing survives view-only changes while the Browser tab
-stays active. Hiding the Browser tab revokes sharing. Pack mode provides
-manual browsing, not Pack Chat control.
+Sharing survives view-only changes while the Browser tab stays active.
+Hiding the Browser tab revokes sharing. Pack Chat can use the shared Pack
+browser while the author keeps sharing enabled.
 Owner changes still revoke access.
 [ADR 0020](../architecture/decisions/0020-shared-browser-workspace-pane.md)
 records the accepted placement decision. Reconcile the browser placement

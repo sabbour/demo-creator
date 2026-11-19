@@ -7,7 +7,6 @@ import test from "node:test";
 import { createPackageWithOptions } from "@electron/asar";
 import * as esbuild from "esbuild";
 import { chromium } from "playwright-core";
-import { renderToStaticMarkup } from "react-dom/server.node";
 import { PackBuildService } from "../src/main/pack-build-service.js";
 import { verifyPackBuildWorkerArtifacts } from "../src/main/pack-build-worker-artifacts.js";
 import { MxcPackBuildWorkerService } from "../src/main/pack-build-worker.js";
@@ -17,7 +16,7 @@ import {
   validatePackManifest,
 } from "../src/shared/pack-validation.js";
 import {
-  MxcPackPreviewIsolation, MxcSdkPackPreviewBackend, packBuildWorkerIdentityV1,
+  MxcPackPreviewIsolation, MxcSdkPackPreviewBackend,
   type MxcRequestedPolicyV1,
 } from "../src/main/mxc-pack-preview-isolation.js";
 import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
@@ -73,7 +72,8 @@ function addComponentSources(
     const template = sourceRecords[0]!;
     return {
       component: {
-        ...structuredClone(baseComponent), componentId, name: componentId, sourceEntry, targets: [`${componentId}-root`],
+        ...structuredClone(baseComponent), componentId, name: componentId, sourceEntry,
+        targets: [`${componentId}-root`], controls: [],
       },
       source: { path: sourceEntry, role: "source" as const, content },
       file: { path: sourceEntry, bytes },
@@ -178,6 +178,7 @@ async function packageRuntime(base: string) {
 const source = `import React from "react";
 import { label } from "./label";
 import type { PackSurfacePropsV1 } from "@demo-creator/pack-runtime";
+import type * as PackPrimitiveTypes from "@demo-creator/pack-primitives";
 export default function Overview(_props: PackSurfacePropsV1) { return React.createElement("main", null, label); }`;
 
 async function inspectOutput(outcome: Awaited<ReturnType<PackBuildService["build"]>>) {
@@ -198,8 +199,6 @@ async function inspectOutput(outcome: Awaited<ReturnType<PackBuildService["build
   const code = Buffer.from(built.bytes).toString("utf8");
   assert.ok(code.includes("runtime-evidence"));
   assert.ok(!code.includes(process.cwd()));
-  const module = await import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
-  assert.equal(renderToStaticMarkup(module.default({})), "<main>runtime-evidence</main>");
   return code;
 }
 
@@ -224,13 +223,8 @@ test("verified app runtime builds declared sources and blocks tampering and impo
     assert.equal(fluentBuild.result.status, "succeeded", JSON.stringify(fluentBuild.result));
     const fluentCode = Buffer.from(fluentBuild.draftPackage.files.find((file) => file.path === "build/overview.js")!.bytes).toString();
     assert.ok(fluentCode.includes("Fluent evidence"));
-    const fluentModule = await import(`data:text/javascript;base64,${Buffer.from(fluentCode).toString("base64")}`);
-    const fluentHtml = renderToStaticMarkup(fluentModule.default({
-      schemaVersion: 1, componentId: "overview", fixture: {}, state: {}, assets: [], requestControl() {},
-    }));
-    assert.ok(fluentHtml.includes("Fluent evidence"), `Rendered ${fluentHtml.length} characters: ${fluentHtml.slice(0, 500)}`);
 
-    for (const specifier of ["node:fs", "../../../outside", "C:\\\\outside", "@demo-creator/pack-primitives"]) {
+    for (const specifier of ["node:fs", "../../../outside", "C:\\\\outside"]) {
       const bad = await makeDraft(`import * as value from ${JSON.stringify(specifier)}; export default () => <main>{String(value)}</main>;`);
       const result = await service.build(bad.snapshot, bad.draft, new AbortController().signal);
       assert.equal(result.result.status, "failed", specifier);
@@ -248,39 +242,113 @@ test("verified app runtime builds declared sources and blocks tampering and impo
   }
 });
 
-test("eight small Fluent components stay within the Pack output limit", { timeout: 120_000 }, async () => {
+test("Pack internal runtime imports are type-only", { timeout: 120_000 }, async () => {
+  if (process.platform !== "win32") return;
+  const base = path.join(process.cwd(), `.pack-runtime-import-test-${randomUUID()}`);
+  await mkdir(base);
+  try {
+    const runtime = await packageRuntime(base);
+    const service = new PackBuildService({ resolveDirectory: runtime.root, loadEsbuild: async () => esbuild });
+    const typed = await makeDraft(`import type { PackSurfacePropsV1 } from "@demo-creator/pack-runtime";
+import type * as PackPrimitiveTypes from "@demo-creator/pack-primitives";
+export default function Overview(_props: PackSurfacePropsV1) { return null; }`);
+    const accepted = await service.build(typed.snapshot, typed.draft, new AbortController().signal);
+    assert.equal(accepted.result.status, "succeeded", JSON.stringify(accepted.result.diagnostics));
+
+    const values = await makeDraft(`import * as runtime from "@demo-creator/pack-runtime";
+import * as primitives from "@demo-creator/pack-primitives";
+export default function Overview() { return [runtime, primitives]; }`);
+    const rejected = await service.build(values.snapshot, values.draft, new AbortController().signal);
+    assert.equal(rejected.result.status, "failed");
+    const messages = rejected.result.diagnostics.map((item) => item.message).join("\n");
+    for (const specifier of ["@demo-creator/pack-runtime", "@demo-creator/pack-primitives"]) {
+      assert.ok(messages.includes(`Pack runtime import "${specifier}" is type-only; use import type.`), messages);
+    }
+  } finally {
+    esbuild.stop();
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test("1, 8, 16, and 64 Fluent components share runtime chunks under the Pack output limit", { timeout: 120_000 }, async () => {
   if (process.platform !== "win32") return;
   const base = path.join(process.cwd(), `.pack-runtime-size-test-${randomUUID()}`);
   await mkdir(base);
   try {
     const runtime = await packageRuntime(base);
     const service = new PackBuildService({ resolveDirectory: runtime.root, loadEsbuild: async () => esbuild });
-    const sources = [
-      'import React from "react"; import { Button } from "@fluentui/react-components"; export default () => React.createElement(Button, null, "Synthetic button");',
-      'import React from "react"; import { Badge } from "@fluentui/react-components"; export default () => React.createElement(Badge, null, "Synthetic badge");',
-      'import React from "react"; import { Checkbox } from "@fluentui/react-components"; export default () => React.createElement(Checkbox, { label: "Synthetic checkbox" });',
-      'import React from "react"; import { Divider } from "@fluentui/react-components"; export default () => React.createElement(Divider);',
-      'import React from "react"; import { Input } from "@fluentui/react-components"; export default () => React.createElement(Input, { "aria-label": "Synthetic input" });',
-      'import React from "react"; import { Link } from "@fluentui/react-components"; export default () => React.createElement(Link, null, "Synthetic link");',
-      'import React from "react"; import { Switch } from "@fluentui/react-components"; export default () => React.createElement(Switch, { label: "Synthetic switch" });',
-      'import React from "react"; import { Text } from "@fluentui/react-components"; export default () => React.createElement(Text, null, "Synthetic text");',
+    const componentNames = [
+      "Accordion", "AccordionHeader", "AccordionItem", "AccordionPanel", "Avatar", "AvatarGroup",
+      "AvatarGroupItem", "Badge", "Breadcrumb", "BreadcrumbButton", "BreadcrumbDivider", "BreadcrumbItem",
+      "Button", "Checkbox", "Combobox", "CompoundButton", "DataGrid", "DataGridBody", "DataGridCell",
+      "DataGridHeader", "DataGridHeaderCell", "DataGridRow", "Divider", "Drawer", "DrawerBody",
+      "DrawerFooter", "DrawerHeader", "DrawerHeaderTitle", "Dropdown", "Field", "InfoLabel", "Input",
+      "Label", "Link", "Menu", "MenuButton", "MenuDivider", "MenuGroup", "MenuItem", "MenuItemCheckbox",
+      "MenuItemRadio", "MenuItemSwitch", "MenuList", "MenuPopover", "MenuTrigger", "MessageBar",
+      "MessageBarActions", "MessageBarBody", "MessageBarTitle", "Nav", "NavCategory", "NavCategoryItem",
+      "NavDivider", "NavDrawer", "NavItem", "NavSectionHeader", "OverlayDrawer", "Popover",
+      "PopoverSurface", "PopoverTrigger", "ProgressBar", "Radio", "RadioGroup", "SearchBox", "Select",
+      "Skeleton", "SkeletonItem", "Slider", "SpinButton", "Spinner", "SplitButton", "Switch", "Tab",
+      "TabList", "Table", "TableBody", "TableCell", "TableHeader", "TableHeaderCell", "TableRow", "Tag",
+      "Text", "Textarea", "Toolbar", "Tooltip", "Tree", "TreeItem",
     ];
-    const single = await makeDraft(sources[0]!);
-    const { snapshot, draft } = addComponentSources(single.snapshot, single.draft, sources.slice(1));
-    const outcome = await service.build(snapshot, draft, new AbortController().signal);
-    assert.equal(outcome.result.status, "succeeded", JSON.stringify(outcome.result));
-    const outputBytes = outcome.result.outputs.reduce((total, output) => total + output.byteCount, 0);
-    assert.ok(outputBytes <= 32 * 1024 * 1024, `Eight Fluent components used ${outputBytes} output bytes.`);
-    assert.equal(outcome.result.outputs.filter((output) => output.role === "built-js").length, sources.length);
-    const sourceMaps = outcome.draftPackage.files.filter((file) => file.path.endsWith(".map"));
-    assert.equal(sourceMaps.length, sources.length * 2);
-    for (const map of sourceMaps) {
-      const parsed = JSON.parse(Buffer.from(map.bytes).toString("utf8"));
-      assert.equal(parsed.sourcesContent.length, parsed.sources.length, map.path);
-      parsed.sources.forEach((source: string, index: number) => {
-        if (source.startsWith("pack-runtime:")) assert.equal(parsed.sourcesContent[index], null, map.path);
-      });
+    const sources = componentNames.map((name) =>
+      `import React from "react"; import { ${name} } from "@fluentui/react-components"; ` +
+      `export default () => React.createElement(${name});`);
+    const basePack = await makeDraft(sources[0]!, false, (candidate) => {
+      candidate.components[0]!.stylePaths = [];
+      candidate.files = candidate.files.filter((file) => file.role !== "style");
+    });
+    const measurements: Array<{ components: number; outputBytes: number; sharedChunkCount: number }> = [];
+    for (const count of [1, 8, 16, 64]) {
+      const pack = count === 1
+        ? basePack
+        : addComponentSources(basePack.snapshot, basePack.draft, sources.slice(1, count));
+      const outcome = await service.build(pack.snapshot, pack.draft, new AbortController().signal);
+      assert.equal(outcome.result.status, "succeeded", JSON.stringify(outcome.result));
+      assert.equal(outcome.result.options.splitting, true);
+      const outputBytes = outcome.result.outputs.reduce((total, output) => total + output.byteCount, 0);
+      assert.ok(outputBytes <= 32 * 1024 * 1024, `${count} Fluent components used ${outputBytes} output bytes.`);
+      assert.equal(new Set(outcome.result.outputs.map((output) => output.path)).size, outcome.result.outputs.length);
+      const entries = outcome.result.outputs.filter((output) =>
+        /^build\/(?:overview|fluent-\d+)\.js$/.test(output.path));
+      assert.equal(entries.length, count);
+      const sharedChunks = outcome.result.outputs.filter((output) =>
+        output.role === "built-js" && output.path.startsWith("build/chunk-"));
+      if (count > 1) assert.ok(sharedChunks.length > 0, `${count} components must share runtime chunks.`);
+      measurements.push({ components: count, outputBytes, sharedChunkCount: sharedChunks.length });
+
+      if (count === 64) {
+        const files = new Map(outcome.draftPackage.files.map((file) => [file.path, file.bytes]));
+        const chunkPaths = new Set(sharedChunks.map((chunk) => chunk.path));
+        let chunksUsedByAll: Set<string> | undefined;
+        for (const entry of entries) {
+          const entryCode = Buffer.from(files.get(entry.path)!).toString("utf8");
+          const references = new Set([...entryCode.matchAll(/(["'])\.\/(chunk-[A-Z0-9]+\.js)\1/g)]
+            .map((match) => `build/${match[2]}`));
+          assert.ok(references.size > 0, `${entry.path} must import shared code.`);
+          for (const reference of references) assert.ok(chunkPaths.has(reference), `${entry.path}: ${reference}`);
+          chunksUsedByAll ??= references;
+          if (chunksUsedByAll !== references) {
+            for (const chunk of chunksUsedByAll) if (!references.has(chunk)) chunksUsedByAll.delete(chunk);
+          }
+        }
+        assert.ok(chunksUsedByAll?.size, "All 64 components must reuse at least one shared runtime chunk.");
+        const sourceMaps = outcome.draftPackage.files.filter((file) => file.path.endsWith(".map"));
+        assert.ok(sourceMaps.length >= count);
+        for (const map of sourceMaps) {
+          const parsed = JSON.parse(Buffer.from(map.bytes).toString("utf8"));
+          assert.equal(parsed.sourcesContent.length, parsed.sources.length, map.path);
+          parsed.sources.forEach((source: string, index: number) => {
+            if (source.startsWith("pack-runtime:")) assert.equal(parsed.sourcesContent[index], null, map.path);
+          });
+        }
+        assert.equal(sourceMaps.filter((map) =>
+          JSON.parse(Buffer.from(map.bytes).toString("utf8")).sources.includes("pack-runtime:react.js")).length, 1,
+        "All entries must share one bundled React runtime.");
+      }
     }
+    console.log(JSON.stringify({ kind: "pack-runtime-size-series", measurements }));
   } finally {
     esbuild.stop();
     await rm(base, { recursive: true, force: true });
@@ -307,15 +375,12 @@ test("the test package builds React and Fluent inside the MXC filesystem boundar
     const backend = new MxcSdkPackPreviewBackend({
       getRuntimePaths: () => ({
         appRuntimePaths: [runtime.root, runtime.archive, path.dirname(electron)],
-        helperAppDirectory: path.join(runtime.root, "dist", "pack-preview-helper-app"),
-        helperScriptPath: path.join(runtime.main, "pack-preview-helper.js"),
         buildWorkerScriptPath: path.join(runtime.main, "pack-build-worker.js"),
         appPackagePath: path.join(runtime.archive, "package.json"),
         appRuntimeDirectory: runtime.root, executablePath: electron, tempDirectory: scratch,
         systemRoot: process.env.SystemRoot ?? "C:\\Windows",
       }),
       runtimeAcceptance: "accepted",
-      helperIdentity: packBuildWorkerIdentityV1,
       removeScratchDirectory: async (directory) => { await rm(directory, { recursive: true, force: true }); removed = true; },
       loadSdk: async () => {
         const sdk = await import("@microsoft/mxc-sdk/v1");
@@ -342,7 +407,7 @@ test("the test package builds React and Fluent inside the MXC filesystem boundar
         return exited;
       },
     };
-    worker = new MxcPackBuildWorkerService(new MxcPackPreviewIsolation(observed, packBuildWorkerIdentityV1),
+    worker = new MxcPackBuildWorkerService(new MxcPackPreviewIsolation(observed),
       "accepted", () => verifyPackBuildWorkerArtifacts(runtime.root));
     const { snapshot, draft } = await makeDraft(source, true);
     safeToRemove = false;
@@ -390,10 +455,23 @@ export default function Overview({ requestControl }) {
         semanticTags: [],
       }];
     });
-    const fluentBuild = await worker.build(fluent.snapshot, fluent.draft, new AbortController().signal);
+    const fluentPack = addComponentSources(fluent.snapshot, fluent.draft, [
+      'import { Badge } from "@fluentui/react-components"; export default () => <Badge>Badge</Badge>;',
+      'import { Checkbox } from "@fluentui/react-components"; export default () => <Checkbox label="Checkbox" />;',
+      'import { Divider } from "@fluentui/react-components"; export default () => <Divider />;',
+      'import { Input } from "@fluentui/react-components"; export default () => <Input aria-label="Input" />;',
+      'import { Link } from "@fluentui/react-components"; export default () => <Link>Link</Link>;',
+      'import { Switch } from "@fluentui/react-components"; export default () => <Switch label="Switch" />;',
+      'import { Text } from "@fluentui/react-components"; export default () => <Text>Text</Text>;',
+    ]);
+    const fluentBuild = await worker.build(fluentPack.snapshot, fluentPack.draft, new AbortController().signal);
     assert.equal(fluentBuild.result.status, "succeeded", JSON.stringify(fluentBuild.result));
     const fluentBundle = fluentBuild.draftPackage.files.find((file) => file.path === "build/overview.js")!;
     const fluentCode = Buffer.from(fluentBundle.bytes).toString();
+    assert.ok(fluentCode.includes("./chunk-"), "The entry must reference shared Fluent chunks.");
+    const buildFiles = new Map(fluentBuild.draftPackage.files
+      .filter((file) => file.path.startsWith("build/") && file.path.endsWith(".js"))
+      .map((file) => [file.path, Buffer.from(file.bytes)]));
     const chromiumContext = await chromium.launchPersistentContext(path.join(base, "chromium-profile"), {
       headless: true,
       chromiumSandbox: true,
@@ -411,25 +489,41 @@ export default function Overview({ requestControl }) {
         buildHash: fluentBuild.result.buildHash,
         epoch: 1,
       };
-      const moduleUrl = `data:text/javascript;base64,${Buffer.from(fluentCode).toString("base64")}`;
-      const snapshot = {
+      const fluentPreviewSnapshot = {
         schemaVersion: 1,
         componentId: "overview",
         fixture: {},
         state: fluent.snapshot.candidate!.output.components[0]!.initialState,
         assets: [],
       };
-      await page.setContent(`<!doctype html><main id="pack-preview-root"></main>
-        <script type="module">
-          window.packEvents = [];
-          const pack = await import(${JSON.stringify(moduleUrl)});
-          pack.mountPackSurface({
-            emitEvent(event) { window.packEvents.push(event); },
-            onCommand() { return () => {}; },
-          }, ${JSON.stringify(binding)}, ${JSON.stringify(snapshot)});
-        </script>`);
+      await page.route("http://pack.test/**", async (route) => {
+        const requestPath = new URL(route.request().url()).pathname;
+        if (requestPath === "/") {
+          await route.fulfill({
+            status: 200,
+            contentType: "text/html",
+            body: `<!doctype html><main id="pack-preview-root"></main><script type="module">
+              window.packEvents = [];
+              const pack = await import("/build/overview.js");
+              pack.mountPackSurface({
+                emitEvent(event) { window.packEvents.push(event); },
+                onCommand() { return () => {}; },
+              }, ${JSON.stringify(binding)}, ${JSON.stringify(fluentPreviewSnapshot)});
+            </script>`,
+          });
+          return;
+        }
+        const bytes = buildFiles.get(requestPath.slice(1));
+        if (!bytes) {
+          await route.fulfill({ status: 404 });
+          return;
+        }
+        await route.fulfill({ status: 200, contentType: "text/javascript", body: bytes });
+      });
+      await page.goto("http://pack.test/");
       await page.getByRole("button", { name: "MXC Fluent evidence" }).waitFor({ state: "visible" });
       assert.equal((await page.locator("#pack-preview-root").textContent())?.trim(), "MXC Fluent evidence");
+      await page.waitForFunction("window.packEvents.some(event => event.kind === 'ready' && event.componentId === 'overview')");
       await page.waitForFunction("window.packEvents.some(event => event.kind === 'control-request')");
       const controlRequest = await page.evaluate("window.packEvents.find(event => event.kind === 'control-request').request") as {
         payload: unknown;

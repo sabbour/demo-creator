@@ -77,6 +77,11 @@ export function encodePackBuildWorkerFrameV1(
 export class PackBuildWorkerDecoderV1 {
   private pending: Uint8Array<ArrayBufferLike> = new Uint8Array();
   private expected: number | undefined;
+  private lastBinding: PackBuildWorkerBindingV1 | undefined;
+
+  getBinding(): PackBuildWorkerBindingV1 | undefined {
+    return this.lastBinding;
+  }
 
   push(chunk: Uint8Array): PackBuildWorkerFrameV1[] {
     if (!(chunk instanceof Uint8Array)) throw new Error("The Pack build worker data is invalid.");
@@ -106,6 +111,7 @@ export class PackBuildWorkerDecoderV1 {
         this.pending.subarray(prefixBytes, prefixBytes + headerBytes),
       ));
       const header = transferHeaderSchema.parse(parsed);
+      this.lastBinding = header.binding;
       const payload = this.pending.slice(prefixBytes + headerBytes);
       if (header.kind === "transfer-chunk"
         ? payload.byteLength !== header.byteLength || payloadBytes !== header.byteLength || digest(payload) !== header.sha256

@@ -391,7 +391,7 @@ function buildDraftPackage(
       target: "chrome132",
       jsx: "automatic",
       production: true,
-      splitting: false,
+      splitting: true,
     },
     diagnostics: [],
     outputs: [],
@@ -1846,7 +1846,9 @@ export class PackCreatorService {
     const recordsByPath = new Map(draftPackage.manifest.files.map((record) => [record.path, record]));
     const componentPrefix = `build/${component.componentId}.`;
     const selectedOutputs = build.outputs.filter((output) =>
-      output.path === `build/${component.componentId}.js` || output.path.startsWith(componentPrefix));
+      output.path === `build/${component.componentId}.js` ||
+      output.path.startsWith(componentPrefix) ||
+      output.path.startsWith("build/chunk-"));
     const resources: PackPreviewResourceV1[] = selectedOutputs.map((output) => {
       const file = packageFilesByPath.get(output.path);
       const record = recordsByPath.get(output.path);
@@ -2158,14 +2160,18 @@ export class PackCreatorService {
   private publishSnapshot(snapshot: PackWorkspaceSnapshotV1): void {
     this.snapshot = snapshot;
     const active = this.activePreview;
-    if (active && !this.isCurrentPreviewBinding(active.binding)) {
-      this.activePreview = undefined;
-      const cleanup = active.handle
-        ? active.handle.close()
-        : this.dependencies.previewHost?.closeBinding(active.binding, "stale");
-      void cleanup?.catch(() => {
-        console.error("Pack preview cleanup could not be confirmed.");
-      });
+    if (active && !active.closingForWorkspace && !this.isCurrentPreviewBinding(active.binding)) {
+      active.closingForWorkspace = true;
+      void (async () => {
+        try {
+          if (active.handle) await active.handle.close();
+          else await this.dependencies.previewHost?.closeBinding(active.binding, "stale");
+          if (this.activePreview === active) this.activePreview = undefined;
+        } catch {
+          active.closingForWorkspace = false;
+          console.error("Pack preview cleanup could not be confirmed.");
+        }
+      })();
     }
     for (const listener of this.snapshotListeners) {
       try {

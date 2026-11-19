@@ -8,7 +8,7 @@ const source = readFileSync("src/renderer/index.ts", "utf8");
 const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
 const names = ["updatePackWorkspace", "openPackReference", "closePackWorkspace",
   "runPackOperation", "renderPackReferencePanel", "renderPackChatLiveCard",
-  "queuePackChatDraftSave", "flushPackChatDraft", "savePackIntakeForReturn",
+  "iconWorkspaceBinding", "queuePackChatDraftSave", "flushPackChatDraft", "savePackIntakeForReturn",
   "preparePackChatMessage", "preparePackIntakeMessage", "renderPackChatA2UISurface"];
 const declarations = names.map((name) => {
   const declaration = parsed.statements.find((item) =>
@@ -111,6 +111,7 @@ function harness() {
   const closed: string[] = [];
   const ownedRequests: unknown[] = [];
   let savedReferences: Array<{ referenceId: string; url: string }> = [];
+  const closedIconBindings: unknown[] = [];
   let a2uiOptions: Record<string, (action: string, componentId: string) => unknown> | null = null;
   const chatLiveCard = new FakeElement();
   const api = {
@@ -125,6 +126,10 @@ function harness() {
       close: async (_owner: typeof owner | null) => true
     },
     getPackWorkspace: async () => snapshot,
+    closePackIconCollection: async (binding: unknown) => {
+      closedIconBindings.push(binding);
+      return true;
+    },
     referenceBrowser: {
       openOwned: async (request: unknown) => {
         ownedRequests.push(request);
@@ -218,7 +223,8 @@ function harness() {
     }): FakeElement;
   };
   return {
-    owner, snapshot, state, api, context, actions, closed, cleanup, ownedRequests, chatLiveCard,
+    owner, snapshot, state, api, context, actions, closed, closedIconBindings,
+    cleanup, ownedRequests, chatLiveCard,
     get a2uiOptions() { return a2uiOptions; },
   };
 }
@@ -252,6 +258,121 @@ test("saved Pack references open in the shared browser without leaving the edito
   assert.equal(h.cleanup.size, 0);
   h.actions.renderPackReferencePanel(panel);
   assert.equal(panel.findId("m1d-reference-browser-viewport"), undefined);
+});
+
+test("Pack address submission opens and navigates the owned browser", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "submitM1dBrowserAddress");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  const context = {
+    m1dReferenceBrowserState: null as { kind: string } | null,
+    m1dBrowserOperationPending: false,
+    normalizeBrowserAddress: (value: string) => value ? "https://iconcloud.design/" : null,
+    openSharedBrowser: async () => {
+      context.m1dReferenceBrowserState = { kind: "ready" };
+    },
+    navigateM1dReferenceBrowser: async (_value: string) => {},
+  };
+  const submit = runInNewContext(`${code}; submitM1dBrowserAddress`, context) as
+    (value: string) => Promise<void>;
+  let navigated = "";
+  context.navigateM1dReferenceBrowser = async (value: string) => { navigated = value; };
+
+  await submit("iconcloud.design");
+
+  assert.equal(context.m1dReferenceBrowserState?.kind, "ready");
+  assert.equal(navigated, "iconcloud.design");
+});
+
+test("Pack browser sharing controls are enabled for a ready owned page", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const names = ["appendBrowserAgentControls", "updateM1dReferenceBrowserPanel"];
+  const code = ts.transpileModule(names.map((name) => {
+    const declaration = parsed.statements.find((item) =>
+      ts.isFunctionDeclaration(item) && item.name?.text === name);
+    assert.ok(declaration);
+    return declaration.getText();
+  }).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  const sharedState = {
+    browserId: "browser",
+    sharing: false,
+    error: null,
+  };
+  const buttons = new Map<string, { disabled: boolean; attributes: Map<string, string> }>();
+  class Element {
+    children: Element[] = [];
+    hidden = false;
+    className = "";
+    disabled = false;
+    textContent = "";
+    id = "";
+    attributes = new Map<string, string>();
+    append(...children: Element[]) { this.children.push(...children); }
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+    addEventListener() {}
+    querySelector(selector: string) { return selector === "#m1d-browser-overflow-menu" ? null : null; }
+  }
+  const button = (_label: string, _action: () => unknown, options: { disabled?: boolean } = {}) => {
+    const item = new Element();
+    item.disabled = Boolean(options.disabled);
+    return item;
+  };
+  const browserState = {
+    kind: "ready",
+    browserId: "browser",
+    navigationStatus: "loaded",
+    controlState: "app",
+    visible: true,
+    overlayHidden: false,
+  };
+  const panel = new Element();
+  const toolbar = new Element();
+  const context = {
+    packScreen: true,
+    m1dBrowserAgentState: sharedState,
+    m1dBrowserOperationPending: false,
+    document: {
+      createElement: () => new Element(),
+      querySelector: () => null,
+    },
+    browserIconButton: (label: string, _icon: string, _action: () => unknown, disabled: boolean, id?: string) => {
+      const item = new Element();
+      item.disabled = disabled;
+      item.id = id ?? label;
+      buttons.set(item.id, item);
+      return item;
+    },
+    button,
+    textElement: (_tag: string, text: string) => Object.assign(new Element(), { textContent: text }),
+    stopSharingBrowserAgent: async () => {},
+    shareBrowserWithAgent: async () => {},
+    handoffM1dBrowser: async () => {},
+    browserSafetyDialog: { showModal() {} },
+    closeM1dPopup: async () => {},
+    closeM1dReferenceBrowser: async () => {},
+    fluentIcon: () => new Element(),
+    HTMLElement: Element,
+    HTMLButtonElement: Element,
+    m1dReferenceBrowserState: browserState,
+    m1dBrowserCleanup: {},
+    m1dPageAcquisitionRequest: null,
+    m1dCancelledPageRequestId: null,
+    updateFluentButton: (item: Element, options: { disabled: boolean }) => { item.disabled = options.disabled; },
+  };
+  const append = runInNewContext(`${code}; appendBrowserAgentControls`, context) as
+    (panel: Element, toolbar: Element, state: typeof browserState) => void;
+  append(panel, toolbar, browserState);
+
+  assert.equal(buttons.get("m1d-browser-share")?.disabled, false);
+  assert.doesNotMatch(panel.textContent, /not available in Pack mode/u);
 });
 
 test("Pack Chat A2UI actions reject stale surfaces and ignore replayed choices", () => {
@@ -412,7 +533,9 @@ test("a stale owner during opening closes the browser rather than showing it", a
   await h.actions.updatePackWorkspace(h.snapshot);
   const opening = h.actions.openPackReference("ref");
   await ready;
-  h.context.packSnapshot = { ...h.snapshot, revision: 2 };
+  const replacement = { ...h.snapshot, revision: 2 };
+  h.context.packSnapshot = replacement;
+  h.context.packChatWorkspaceSnapshot = replacement;
   release(h.state);
   await assert.rejects(opening, /workspace changed/);
   assert.equal(h.context.m1dReferenceBrowserState, null);
@@ -427,6 +550,36 @@ test("cleanup failure blocks leaving until cleanup is complete", async () => {
   assert.equal(h.context.packScreen, true);
   h.cleanup.delete("browser");
   await h.actions.closePackWorkspace();
+  assert.equal(h.context.packScreen, false);
+});
+
+test("leaving an icon Pack closes its workspace through the renderer IPC caller", async () => {
+  const h = harness();
+  const iconSnapshot = {
+    schemaVersion: 2,
+    kind: "icon-collection",
+    workspaceId: "icon-workspace-live",
+    revision: 3,
+    candidate: {
+      candidateId: "candidate-icon",
+      revision: 2,
+      contentHash: "a".repeat(64),
+    },
+  };
+  h.context.packChatWorkspaceSnapshot = iconSnapshot as never;
+  h.owner.workspaceId = iconSnapshot.workspaceId;
+  h.owner.revision = iconSnapshot.revision;
+
+  assert.equal(await h.actions.closePackWorkspace(), true);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.closedIconBindings)), [{
+    workspaceId: iconSnapshot.workspaceId,
+    expectedWorkspaceRevision: iconSnapshot.revision,
+    requestId: null,
+    candidateId: iconSnapshot.candidate.candidateId,
+    expectedCandidateRevision: iconSnapshot.candidate.revision,
+    candidateHash: iconSnapshot.candidate.contentHash,
+    browserEpoch: null,
+  }]);
   assert.equal(h.context.packScreen, false);
 });
 

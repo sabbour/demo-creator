@@ -67,6 +67,7 @@ export interface PackCreatorOptions {
     | "getPackPreviewSettings"
     | "setPackPreviewSandbox"
     | "onPackPreviewSettingsChanged"
+    | "setPackPreviewLayout"
     | "listPackEvidence"
     | "listPackWorkspaces"
     | "updatePackChatFromCanvas"
@@ -356,12 +357,21 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     fields: Set<string>;
     error: string;
   };
+  type CandidateCanvasDraft = {
+    workspaceId: string;
+    candidate: PackCandidateOutputV1;
+    baseFiles: Map<string, PackCandidateOutputV1["files"][number] | undefined>;
+    files: Set<string>;
+    error: string;
+  };
   let mounted = true;
   let generation = 0;
   let current: PackWorkspaceSnapshotV1 | null = null;
   let canvasEditBoundary: Promise<void> | null = null;
   let intakeCanvasSaveOperation: Promise<boolean> | null = null;
   let briefCanvasSaveOperation: Promise<boolean> | null = null;
+  let candidateCanvasDraft: CandidateCanvasDraft | null = null;
+  let candidateCanvasSaveOperation: Promise<boolean> | null = null;
   type IntakeCanvasField = "productName" | "surfaces" | "references" | "version" | "intendedContents";
   type BriefCanvasField = "productName" | "request" | "surfaces";
   let intakeCanvasDraft: {
@@ -393,6 +403,17 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let iconPreview: { assetId: string; dataUrl: string } | null = null;
   let acceptedIconPackDetails: NonNullable<Awaited<ReturnType<DesktopApi["loadAcceptedPackIconCollection"]>>> | null = null;
   const previewSettingsControl = createPackPreviewSettingsControl(options.api);
+  let previewLayoutTarget: HTMLElement | null = null;
+  let previewLayoutEnabled = false;
+  let previewLayoutPending = false;
+  let lastPreviewLayout = "";
+  const previewLayoutObserver = typeof ResizeObserver === "function"
+    ? new ResizeObserver(updatePackPreviewLayout)
+    : undefined;
+  window.addEventListener("resize", updatePackPreviewLayout);
+  window.addEventListener("scroll", updatePackPreviewLayout, true);
+  window.addEventListener("focus", updatePackPreviewLayout);
+  document.addEventListener("visibilitychange", updatePackPreviewLayout);
   let savedDrafts: PackWorkspaceListItemV1[] = [];
   let draftsLoading = false;
   let draftsLoaded = false;
@@ -702,6 +723,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   async function flushCanvasEdits(): Promise<boolean> {
     if (!await saveIntakeCanvasDraft()) return false;
     if (!await saveBriefCanvasDraft()) return false;
+    if (!await saveCandidateCanvasDraft()) return false;
     for (const draft of packChatCanvasDrafts.values()) {
       if (draft.fields.size && !await savePackChatCanvasDraft(draft.key)) return false;
     }
@@ -741,9 +763,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
-  async function saveCanvasCandidate(candidate: PackCandidateOutputV1): Promise<void> {
-    if (!current?.candidate || busy) return;
-    await beforeCanvasEdit();
+  async function saveCanvasCandidate(candidate: PackCandidateOutputV1): Promise<boolean> {
+    if (!current?.candidate || busy) return false;
     const token = operation();
     const binding = packWorkspaceBinding(current);
     busy = "Saving candidate edits…";
@@ -756,18 +777,115 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         binding,
         candidate,
       });
-      if (!operationIsCurrent(token)) return;
+      if (!operationIsCurrent(token)) return false;
       candidateSaved = "unsaved";
       installSnapshot(updated);
       setNotice("Candidate updated in the Canvas.");
+      return true;
     } catch (error) {
       if (operationIsCurrent(token)) setNotice(errorText(error), true);
+      return false;
     } finally {
       if (operationIsCurrent(token)) {
         busy = "";
         render();
       }
     }
+  }
+
+  function candidateCanvasConflicts(
+    snapshot: PackWorkspaceSnapshotV1,
+    draft: CandidateCanvasDraft,
+  ): string[] {
+    const remoteFiles = snapshot.candidate?.output.files ?? [];
+    return [...draft.files].filter((path) => {
+      const base = draft.baseFiles.get(path);
+      const remote = remoteFiles.find((file) => file.path === path);
+      const local = draft.candidate.files.find((file) => file.path === path);
+      return JSON.stringify(remote) !== JSON.stringify(base) &&
+        JSON.stringify(remote) !== JSON.stringify(local);
+    });
+  }
+
+  function updateCandidateCanvasDraft(path: string, value: string): void {
+    if (!current?.candidate || busy) return;
+    if (candidateCanvasDraft?.workspaceId !== current.workspaceId) candidateCanvasDraft = null;
+    let draft = candidateCanvasDraft;
+    if (!draft) {
+      draft = {
+        workspaceId: current.workspaceId,
+        candidate: structuredClone(current.candidate.output),
+        baseFiles: new Map(),
+        files: new Set(),
+        error: "",
+      };
+      candidateCanvasDraft = draft;
+    }
+    const currentFile = current.candidate.output.files.find((file) => file.path === path);
+    let draftFile = draft.candidate.files.find((file) => file.path === path);
+    if (!currentFile) return;
+    if (!draftFile) {
+      draftFile = structuredClone(currentFile);
+      draft.candidate.files.push(draftFile);
+    }
+    if (!draft.files.has(path)) draft.baseFiles.set(path, structuredClone(currentFile));
+    draftFile.content = value;
+    draft.files.add(path);
+    draft.error = "";
+    void beforeCanvasEdit().catch((error: unknown) => {
+      if (candidateCanvasDraft !== draft) return;
+      draft!.error = errorText(error);
+      render();
+    });
+  }
+
+  async function saveCandidateCanvasDraftCore(): Promise<boolean> {
+    const draft = candidateCanvasDraft;
+    if (!draft || !draft.files.size) return true;
+    try {
+      await beforeCanvasEdit();
+    } catch (error) {
+      if (candidateCanvasDraft !== draft) return true;
+      draft.error = errorText(error);
+      render();
+      return false;
+    }
+    if (candidateCanvasDraft !== draft) return true;
+    const snapshot = current;
+    if (!snapshot?.candidate || snapshot.workspaceId !== draft.workspaceId) {
+      draft.error = "The Pack workspace changed. Keep or discard this candidate edit before continuing.";
+      render();
+      return false;
+    }
+    if (busy) return false;
+    if (candidateCanvasConflicts(snapshot, draft).length) {
+      draft.error = "";
+      render();
+      return false;
+    }
+    const candidate = structuredClone(snapshot.candidate.output);
+    for (const path of draft.files) {
+      const local = draft.candidate.files.find((file) => file.path === path);
+      if (!local) continue;
+      const index = candidate.files.findIndex((file) => file.path === path);
+      if (index >= 0) candidate.files[index] = structuredClone(local);
+      else candidate.files.push(structuredClone(local));
+    }
+    const saved = await saveCanvasCandidate(candidate);
+    if (saved && candidateCanvasDraft === draft) candidateCanvasDraft = null;
+    if (!saved && candidateCanvasDraft === draft) draft.error = notice;
+    render();
+    return saved;
+  }
+
+  function saveCandidateCanvasDraft(): Promise<boolean> {
+    if (candidateCanvasSaveOperation) return candidateCanvasSaveOperation;
+    let shared: Promise<boolean>;
+    shared = saveCandidateCanvasDraftCore().finally(() => {
+      if (candidateCanvasSaveOperation === shared) candidateCanvasSaveOperation = null;
+    });
+    candidateCanvasSaveOperation = shared;
+    return shared;
   }
 
   async function addWorkspaceReference(url: string): Promise<void> {
@@ -1230,6 +1348,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   function hasUnsavedWorkspaceChanges(): boolean {
     if (intakeCanvasDraft?.fields.size || briefCanvasDraft?.fields.size) return true;
+    if (candidateCanvasDraft && candidateCanvasDraft.workspaceId === current?.workspaceId &&
+        candidateCanvasDraft.files.size) return true;
     if (hasUnsavedPackChatCanvasDrafts()) return true;
     if (iconSnapshot) return false;
     if (!current) {
@@ -2472,6 +2592,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   function render(): void {
     if (!mounted) return;
     const focus = focusState();
+    previewLayoutObserver?.disconnect();
+    previewLayoutTarget = null;
+    previewLayoutEnabled = false;
+    updatePackPreviewLayout();
     root.replaceChildren();
     root.className = "pack-creator";
 
@@ -3044,6 +3168,40 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     host.append(columns);
   }
 
+  function updatePackPreviewLayout(): void {
+    if (previewLayoutPending) return;
+    previewLayoutPending = true;
+    const report = () => {
+      previewLayoutPending = false;
+      if (!mounted) return;
+      const rect = previewLayoutTarget?.getBoundingClientRect();
+      const bounds = {
+        x: Math.max(-32768, Math.min(32768, Math.round(rect?.left ?? 0))),
+        y: Math.max(-32768, Math.min(32768, Math.round(rect?.top ?? 0))),
+        width: Math.max(0, Math.min(32768, Math.round(rect?.width ?? 0))),
+        height: Math.max(0, Math.min(32768, Math.round(rect?.height ?? 0))),
+      };
+      const visible = Boolean(
+        previewLayoutEnabled &&
+        rect &&
+        document.visibilityState === "visible" &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        rect.right > 0 &&
+        rect.bottom > 0 &&
+        rect.left < window.innerWidth &&
+        rect.top < window.innerHeight,
+      );
+      const layout = { schemaVersion: 1 as const, visible, bounds };
+      const encoded = JSON.stringify(layout);
+      if (encoded === lastPreviewLayout) return;
+      lastPreviewLayout = encoded;
+      void options.api.setPackPreviewLayout(layout).catch(() => undefined);
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(report);
+    else report();
+  }
+
   function renderWorkspace(host: HTMLElement): void {
     if (!current) return;
     const snapshot = current;
@@ -3109,6 +3267,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     renderDemoIntegration(review, snapshot);
     columns.append(primary, review);
     host.append(columns);
+    previewLayoutTarget = preview.querySelector<HTMLElement>(".pack-preview-viewport");
+    previewLayoutEnabled = snapshot.preview.status === "initializing" || snapshot.preview.status === "ready";
+    if (previewLayoutTarget) previewLayoutObserver?.observe(previewLayoutTarget);
+    updatePackPreviewLayout();
   }
 
   function renderCloseConfirmation(host: HTMLElement): void {
@@ -3191,7 +3353,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       await stopCreationTask();
       if (current?.creationTask?.status !== "stopped") return;
     }
-    discardPackChatCanvasDrafts(current?.workspaceId ?? iconSnapshot?.workspaceId ?? null);
+    const workspaceId = current?.workspaceId ?? iconSnapshot?.workspaceId ?? null;
+    discardPackChatCanvasDrafts(workspaceId);
+    if (candidateCanvasDraft?.workspaceId === workspaceId) candidateCanvasDraft = null;
     finishExitDecision(true);
   }
 
@@ -3325,29 +3489,80 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       section.append(node("p", "No Pack candidate is available in this workspace."));
     } else {
       const candidate = snapshot.candidate;
-      const candidateEditor = textField(
-        "Candidate source (JSON)",
-        JSON.stringify(candidate.output, null, 2),
-        { multiline: true, rows: 12, maxLength: 8 * 1024 * 1024, disabled: Boolean(busy), focusKey: "pack-candidate-json" },
-      );
+      const draft = candidateCanvasDraft?.workspaceId === snapshot.workspaceId
+        ? candidateCanvasDraft
+        : null;
       section.append(
         node("p", `${candidate.output.identity.name} · v${candidate.output.identity.version}`,
           "pack-candidate-summary"),
         node("p", `${candidate.output.components.length} components · ${candidate.output.files.length} source files`,
           "pack-panel-hint"),
-        candidateEditor.label,
-        actionButton("Apply candidate edits", () => {
-          if (busy) return;
-          try {
-            void saveCanvasCandidate(JSON.parse(candidateEditor.input.value) as PackCandidateOutputV1);
-          } catch (error) {
-            setNotice(errorText(error), true);
-            render();
-          }
-        }, { disabled: Boolean(busy), focusKey: "apply-candidate-edits" }),
-        node("p", "The Canvas validates candidate edits against the current brief before it saves them.",
+        actionButton("Refine candidate in Pack Chat", () =>
+          options.onFocusPackChat?.("Describe the candidate change you want. Keep product identity and compatibility unchanged."),
+        { disabled: Boolean(busy) || !options.onFocusPackChat }),
+        node("p", "Describe candidate changes in Pack Chat or edit source files in this Canvas.",
           "pack-panel-hint"),
       );
+      const components = node("ul", undefined, "pack-candidate-components");
+      for (const component of candidate.output.components) {
+        components.append(node("li", `${component.name} · ${component.sourceEntry}`));
+      }
+      section.append(components);
+      const localFiles = new Set(draft?.files ?? []);
+      candidate.output.files.forEach((file, index) => {
+        const local = localFiles.has(file.path)
+          ? draft?.candidate.files.find((item) => item.path === file.path)
+          : null;
+        section.append(canvasValue(
+          `${file.role}: ${file.path}`,
+          local?.content ?? file.content,
+          `pack-candidate-file-${index}`,
+          true,
+          (value) => updateCandidateCanvasDraft(file.path, value),
+          () => { void saveCandidateCanvasDraft(); },
+        ));
+        localFiles.delete(file.path);
+      });
+      for (const path of localFiles) {
+        const local = draft?.candidate.files.find((file) => file.path === path);
+        if (!local) continue;
+        section.append(canvasValue(
+          `${local.role}: ${local.path} (removed remotely)`,
+          local.content,
+          `pack-candidate-file-local-${local.path}`,
+          true,
+          (value) => updateCandidateCanvasDraft(local.path, value),
+          () => { void saveCandidateCanvasDraft(); },
+        ));
+      }
+      if (draft) {
+        for (const path of candidateCanvasConflicts(snapshot, draft)) {
+          const remote = candidate.output.files.find((file) => file.path === path);
+          const local = draft.candidate.files.find((file) => file.path === path);
+          const conflict = node("section", undefined, "pack-canvas-conflict");
+          conflict.setAttribute("role", "alert");
+          conflict.append(
+            node("p", `Pack Chat changed ${path}.`),
+            node("pre", remote?.content ?? "File removed from the candidate."),
+            node("p", "Canvas edit"),
+            node("pre", local?.content ?? ""),
+            actionButton("Use Pack Chat value", () => {
+              draft.files.delete(path);
+              draft.baseFiles.delete(path);
+              if (!draft.files.size) candidateCanvasDraft = null;
+              draft.error = "";
+              render();
+            }, { disabled: Boolean(busy) }),
+            actionButton("Keep Canvas value", () => {
+              draft.baseFiles.set(path, remote ? structuredClone(remote) : undefined);
+              draft.error = "";
+              void saveCandidateCanvasDraft();
+            }, { disabled: Boolean(busy) }),
+          );
+          section.append(conflict);
+        }
+        if (draft.error) section.append(node("p", draft.error, "pack-notice-error"));
+      }
     }
     inspect.append(section);
     host.append(inspect);
@@ -4711,6 +4926,18 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     unsubscribe();
     unsubscribeIcon();
     previewSettingsControl.dispose();
+    previewLayoutObserver?.disconnect();
+    previewLayoutTarget = null;
+    previewLayoutEnabled = false;
+    window.removeEventListener("resize", updatePackPreviewLayout);
+    window.removeEventListener("scroll", updatePackPreviewLayout, true);
+    window.removeEventListener("focus", updatePackPreviewLayout);
+    document.removeEventListener("visibilitychange", updatePackPreviewLayout);
+    void options.api.setPackPreviewLayout({
+      schemaVersion: 1,
+      visible: false,
+      bounds: { x: 0, y: 0, width: 0, height: 0 },
+    }).catch(() => undefined);
   };
   dispose.refresh = render;
   dispose.flushCanvasEdits = flushCanvasEdits;

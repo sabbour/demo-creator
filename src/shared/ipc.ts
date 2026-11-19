@@ -175,6 +175,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   getPackPreviewSettings(): Promise<import("./pack-preview-settings.js").PackPreviewSettingsStatusV1>;
   setPackPreviewSandbox(enabled: boolean, expectedRevision: number): Promise<import("./pack-preview-settings.js").PackPreviewSettingsStatusV1>;
   onPackPreviewSettingsChanged(listener: (status: import("./pack-preview-settings.js").PackPreviewSettingsStatusV1) => void): () => void;
+  setPackPreviewLayout(layout: import("./pack-preview-layout.js").PackPreviewLayoutV1): Promise<void>;
   createPackWorkspace(intake: import("./pack-creator.js").PackWorkspaceIntakeV1): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1>;
   createPackIconCollection(intake: import("./pack-icon-collection.js").PackIconCollectionIntakeV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
   loadPackIconCollection(workspaceId: string): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2 | null>;

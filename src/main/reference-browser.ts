@@ -518,7 +518,7 @@ export class ReferenceBrowserController {
   agentControlTarget(window: ReferenceBrowserWindow): { browserId: string; port: number } | null {
     const browserId = this.windows.get(window.id);
     const session = browserId ? this.sessions.get(browserId) : undefined;
-    if (!session || session.packOwnerBinding || session.controlState !== "agent" ||
+    if (!session || session.controlState !== "agent" ||
         !session.agentControlPort || !session.host ||
         !session.host.state().loaded ||
         !isAllowedPublicReferenceUrl(session.host.currentUri?.() ?? "") ||
@@ -532,7 +532,8 @@ export class ReferenceBrowserController {
   async returnControlForAgent(window: ReferenceBrowserWindow, browserId: string): Promise<void> {
     const session = this.requireSession(window, browserId);
     if (session.controlState === "agent") return;
-    if (session.controlState !== "manual" || !session.projectOwnerBinding) return;
+    if (session.controlState !== "manual" ||
+        (!session.projectOwnerBinding && !session.packOwnerBinding)) return;
     const state = await this.giveControlBack(window, browserId, session.controlEpoch);
     if (state.controlState !== "agent") {
       throw new Error("The browser could not return control to the app before sharing.");

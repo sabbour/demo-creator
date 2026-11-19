@@ -205,8 +205,12 @@ class MockElement {
     this.selectionEnd = end;
   }
 
-  getBoundingClientRect(): typeof this.rect {
-    return this.rect;
+  getBoundingClientRect(): typeof this.rect & { right: number; bottom: number } {
+    return {
+      ...this.rect,
+      right: this.rect.left + this.rect.width,
+      bottom: this.rect.top + this.rect.height,
+    };
   }
 
   remove(): void {
@@ -237,6 +241,10 @@ class MockElement {
 class MockDocument {
   activeElement: MockElement | null = null;
   failCanvasSave = false;
+  visibilityState = "visible";
+
+  addEventListener(_name: string, _listener: MockListener): void {}
+  removeEventListener(_name: string, _listener: MockListener): void {}
 
   createElement(tag: string): MockElement {
     switch (tag.toLowerCase()) {
@@ -350,6 +358,12 @@ before(async () => {
     HTMLInputElement: MockInputElement,
     HTMLTextAreaElement: MockTextAreaElement,
     HTMLButtonElement: MockButtonElement,
+    window: {
+      innerWidth: 1280,
+      innerHeight: 800,
+      addEventListener() {},
+      removeEventListener() {},
+    },
     Image: MockImage,
     structuredClone,
     btoa: globalThis.btoa,
@@ -585,6 +599,7 @@ function createMounted(options: {
       effectiveMode: enabled ? null : "non-sandboxed",
     }),
     onPackPreviewSettingsChanged: () => () => {},
+    setPackPreviewLayout: async () => undefined,
     onPackWorkspaceChanged: (listener) => {
       changeListener = listener;
       return () => {
@@ -723,6 +738,29 @@ function makeAcceptedPackChange(
     summary: "Confirmed Pack details.",
     change,
     changeHash: "d".repeat(64),
+    status: "accepted",
+  } as PackChatStateV1["changeSets"][number];
+}
+
+function makeAcceptedCandidateChange(
+  snapshot: PackWorkspaceSnapshotV1,
+  candidate: PackCandidateOutputV1,
+): PackChatStateV1["changeSets"][number] {
+  return {
+    changeSetId: "accepted-candidate-ui",
+    requestId: "request-chat-ui",
+    binding: {
+      workspaceId: snapshot.workspaceId,
+      expectedWorkspaceRevision: snapshot.revision,
+      requestId: snapshot.request?.requestId ?? null,
+      candidateId: snapshot.candidate?.candidateId ?? null,
+      expectedCandidateRevision: snapshot.candidate?.revision ?? null,
+      candidateHash: snapshot.candidate?.contentHash ?? null,
+      browserEpoch: null,
+    },
+    summary: "Update the candidate source.",
+    candidate,
+    candidateHash: "e".repeat(64),
     status: "accepted",
   } as PackChatStateV1["changeSets"][number];
 }
@@ -1475,8 +1513,10 @@ test("Pack preview controls share the current-session mode and show the warning 
   assert.equal((previewControl.host.querySelector("input") as unknown as MockElement).checked, true);
   assert.equal((settingsControl.host.querySelector("input") as unknown as MockElement).checked, true);
   assert.equal(activeDocument.activeElement, previewControl.host.querySelector("input"));
-  assert.match(warning(previewControl.host)?.textContent ?? "", /ordinary Windows process/);
-  assert.match(warning(settingsControl.host)?.textContent ?? "", /ordinary Windows process/);
+  assert.match(previewControl.host.textContent ?? "", /The renderer remains sandboxed/);
+  assert.match(settingsControl.host.textContent ?? "", /The renderer remains sandboxed/);
+  assert.match(warning(previewControl.host)?.textContent ?? "", /does not count toward MXC runtime acceptance/);
+  assert.match(warning(settingsControl.host)?.textContent ?? "", /does not count toward MXC runtime acceptance/);
 
   const updatedSettingsToggle = settingsControl.host.querySelector("input") as unknown as MockElement;
   updatedSettingsToggle.focus();
@@ -1980,23 +2020,146 @@ test("Canvas Send flush waits for an in-flight save without a duplicate update",
   mounted.dispose();
 });
 
-test("the mounted candidate Canvas sends direct edits through the typed Pack operation", async () => {
-  const initial = withCandidate(makeSnapshot("workspace-candidate", 5, null));
+test("accepted Pack Chat candidate changes appear in the bound Canvas", async () => {
+  const initial = withCandidate(makeSnapshot("workspace-candidate-chat", 5, null));
+  const proposed = structuredClone(initial.candidate!.output);
+  proposed.files[0]!.content = "export default function Overview() { return <main>Chat update</main>; }";
+  proposed.components[0]!.name = "Chat overview";
+  let latest = initial;
+  let chatState = makePackChatState(initial.workspaceId);
+  let chatContext = "";
   const mounted = createMounted({
-    getPackWorkspace: async () => initial,
+    getPackWorkspace: async () => latest,
+    getPackChatState: () => chatState,
+    onFocusPackChat: (context) => { chatContext = context ?? ""; },
   });
   await flushPromises();
 
-  const editor = findByFocus(mounted.root, "pack-candidate-json");
-  assert.ok(editor);
-  const editedCandidate = structuredClone(initial.candidate!.output);
-  editedCandidate.components[0]!.name = "Canvas overview";
-  editor.value = JSON.stringify(editedCandidate);
-  findButton(mounted.root, "Apply candidate edits").click();
+  findButton(mounted.root, "Refine candidate in Pack Chat").click();
+  assert.match(chatContext, /candidate change/u);
+  latest = {
+    ...initial,
+    revision: initial.revision + 1,
+    candidate: {
+      ...initial.candidate!,
+      revision: initial.candidate!.revision + 1,
+      contentHash: "b".repeat(64),
+      output: proposed,
+    },
+  };
+  chatState = makePackChatState(initial.workspaceId, [
+    makeAcceptedCandidateChange(initial, proposed),
+  ]);
+  mounted.emit(latest);
   await flushPromises();
-  const candidateCommand = mounted.commands.find((command) => command.kind === "replace-source");
-  assert.ok(candidateCommand && candidateCommand.kind === "replace-source");
-  assert.equal(candidateCommand.candidate.components[0]?.name, "Canvas overview");
+
+  assert.equal(findByFocus(mounted.root, "pack-candidate-file-0")?.innerText, proposed.files[0]!.content);
+  assert.match(mounted.root.textContent, /Chat overview/u);
+  mounted.dispose();
+});
+
+test("candidate Canvas edits stop active Chat and save through the typed Pack operation", async () => {
+  const initial = withCandidate(makeSnapshot("workspace-candidate-canvas", 5, null));
+  let latest = initial;
+  let requestRunning = true;
+  let stoppedRequests = 0;
+  let chatContext = "";
+  const mounted = createMounted({
+    getPackWorkspace: async () => latest,
+    onBeforeCanvasEdit: async () => {
+      if (requestRunning) {
+        requestRunning = false;
+        stoppedRequests++;
+      }
+    },
+    onFocusPackChat: (context) => { chatContext = context ?? ""; },
+    sendPackCreatorCommand: async (command) => {
+      assert.equal(command.kind, "replace-source");
+      latest = {
+        ...latest,
+        revision: command.binding.expectedWorkspaceRevision + 1,
+        candidate: {
+          ...latest.candidate!,
+          revision: latest.candidate!.revision + 1,
+          contentHash: "c".repeat(64),
+          output: command.candidate,
+        },
+      };
+      return latest;
+    },
+  });
+  await flushPromises();
+
+  const source = findByFocus(mounted.root, "pack-candidate-file-0");
+  assert.ok(source);
+  const updatedSource = "export default function Overview() { return <main>Canvas update</main>; }";
+  source.innerText = updatedSource;
+  source.dispatch("input");
+  source.dispatch("blur");
+  await flushPromises();
+
+  const command = mounted.commands.find((item) => item.kind === "replace-source");
+  assert.ok(command && command.kind === "replace-source");
+  assert.equal(command.candidate.files[0]?.content, updatedSource);
+  assert.equal(latest.candidate?.output.files[0]?.content, updatedSource);
+  assert.equal(stoppedRequests, 1);
+  findButton(mounted.root, "Refine candidate in Pack Chat").click();
+  assert.match(chatContext, /candidate change/u);
+  assert.doesNotMatch(mounted.root.textContent, /Candidate source \(JSON\)|Apply candidate edits/u);
+  mounted.dispose();
+});
+
+test("candidate Canvas preserves conflicting Chat and local source edits", async () => {
+  const initial = withCandidate(makeSnapshot("workspace-candidate-conflict", 5, null));
+  let latest = initial;
+  const canvasSource = "export default function Overview() { return <main>Canvas source</main>; }";
+  const chatSource = "export default function Overview() { return <main>Chat source</main>; }";
+  const mounted = createMounted({
+    getPackWorkspace: async () => latest,
+    sendPackCreatorCommand: async (command) => {
+      assert.equal(command.kind, "replace-source");
+      latest = {
+        ...latest,
+        revision: command.binding.expectedWorkspaceRevision + 1,
+        candidate: {
+          ...latest.candidate!,
+          revision: latest.candidate!.revision + 1,
+          contentHash: "d".repeat(64),
+          output: command.candidate,
+        },
+      };
+      return latest;
+    },
+  });
+  await flushPromises();
+
+  const editor = findByFocus(mounted.root, "pack-candidate-file-0");
+  assert.ok(editor);
+  editor.innerText = canvasSource;
+  editor.dispatch("input");
+  latest = {
+    ...latest,
+    revision: latest.revision + 1,
+    candidate: {
+      ...latest.candidate!,
+      revision: latest.candidate!.revision + 1,
+      contentHash: "e".repeat(64),
+      output: {
+        ...latest.candidate!.output,
+        files: latest.candidate!.output.files.map((file, index) =>
+          index === 0 ? { ...file, content: chatSource } : file),
+      },
+    },
+  };
+  mounted.emit(latest);
+  await flushPromises();
+
+  assert.equal(findByFocus(mounted.root, "pack-candidate-file-0")?.innerText, canvasSource);
+  assert.match(mounted.root.textContent, /Chat source/u);
+  assert.match(mounted.root.textContent, /Canvas source/u);
+  findButton(mounted.root, "Keep Canvas value").click();
+  await flushPromises();
+  assert.equal(latest.candidate?.output.files[0]?.content, canvasSource);
   mounted.dispose();
 });
 

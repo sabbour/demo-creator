@@ -1,9 +1,16 @@
 # ADR 0017: Show an isolated interactive Pack gallery
 
-**Status:** Accepted on 2026-11-10.
+**Status:** Accepted on 2026-11-10, with the host architecture amended on
+2026-11-18.
 
-The user approved this design. Implementation, packaged native acceptance,
-release, and deployment remain Planned.
+The app-owned `WebContentsView` host is the accepted design. The source
+implementation is in the working tree. On 2026-11-18, a fresh packaged Windows
+build passed 8 Windows native acceptance tests. Focused preview checks passed
+71. The tests covered MXC worker policy and cleanup, worker message rejection,
+and app-owned embedded-preview display, control, sandbox, network denial, and
+cleanup. The author approved isolated Pack preview for production runtime on
+2026-11-18. Production `runtimeAcceptance` is accepted for this Pack preview
+path only. Full M2 acceptance, M2.3, release, and deployment remain Planned.
 
 **Scoped revision — 2026-11-11:** The user decided: "Retain an explicit
 non-isolated mode and revise the spec". This replaces the original ban on
@@ -16,15 +23,16 @@ value; neither creates a per-Pack override. The user decided: "Reset to
 isolated mode on each app start (Recommended)". The user also decided: "Show
 a persistent warning without a confirmation step".
 
-**Proposed scoped amendment — 2026-11-17:** Status Proposed. See
-[Proposed amendment: Chromium sandbox desktop under MXC](#proposed-amendment-chromium-sandbox-desktop-under-mxc).
-The original decision and the 2026-11-11 revision stay Accepted. The
-amendment's acceptance criteria are Planned. The amendment now proposes an
-MXC build worker and a separate Chromium-sandboxed display helper outside MXC.
+**Accepted scoped amendment — 2026-11-18:** Use an app-owned
+`WebContentsView` in the existing app main process. Keep the Pack build worker
+inside MXC and run Pack output only in the sandboxed renderer. This replaces
+the proposed separate display helper and the paused native HWND bridge. The
+architecture and isolated Pack preview production runtime are accepted on
+2026-11-18. Other native, release, and deployment criteria remain Planned.
 
 ## Context
 
-This proposal places an interactive Pack gallery in the app, with no local
+This decision places an interactive Pack gallery in the app, with no local
 server. The gallery shows Pack components and their
 declared controls; the author can use them live. A Pack preview is not a
 recording or a Demo Preview.
@@ -33,8 +41,9 @@ recording or a Demo Preview.
 default and retains non-isolated preview only by explicit author selection.
 The existing [PACKFMT-12](../../specs/product-pack-format.md#structured-creation-and-minimum-v1-bundle-proposed)
 previously proposed declarative components. This proposal instead uses
-generated React/TSX and retains the production `runtimeAcceptance` block for
-isolated mode until a local packaged native acceptance test passes.
+generated React/TSX. The production `runtimeAcceptance` gate for isolated Pack
+preview was accepted on 2026-11-18 after local packaged native acceptance and
+author approval.
 
 At baseline `19da5c4ec100f4dcfcd0746706c88d4732d9b102`, the Pack build
 service emits React/TSX JavaScript. The normal app does not supply a Pack
@@ -47,7 +56,7 @@ for selecting it was found. The
 [Pack specification](../../specs/product-packs.md#preview-mode-source-facts-2026-11-11-wip)
 records those source facts separately from the intended UX and runtime proof.
 The decided session-only reset rule replaces that persisted preference
-behavior. Implementation is in progress and has not yet been verified.
+behavior. The current implementation uses the accepted session-only policy.
 
 This proposal does not change M1d browser behavior, Demo recording or Demo
 Preview, or Pack evidence and rights checks.
@@ -58,8 +67,8 @@ Preview, or Pack evidence and rights checks.
 | --- | --- | --- |
 | Keep preview blocked | Adds no executable surface or new isolation risk | Authors cannot use a Pack gallery |
 | Render generated components in the trusted app renderer | Reuses the app UI | Gives untrusted Pack code the app's trust boundary; not acceptable |
-| Display a sandboxed visible helper view inside the app | Supports live input and normal browser rendering beside the Pack workspace | Cross-process window parenting, focus, clipping, and MXC containment need native proof |
-| Retain an explicitly selected non-isolated helper mode alongside the isolated default | Preserves the author's deliberate non-isolated path without automatic fallback | Runs as an ordinary Windows process with no containment and bypasses MXC runtime acceptance; requires explicit selection in each app session |
+| Display a sandboxed `WebContentsView` inside the app | Supports live input beside Pack controls and uses Electron's app-owned view hierarchy | Pack build execution remains in MXC; Chromium rendering runs outside MXC |
+| Retain an explicitly selected non-isolated mode alongside the isolated default | Preserves the author's deliberate alternate path without automatic fallback | Bypasses MXC runtime acceptance and requires explicit selection in each app session |
 | Serve a gallery on localhost and open a browser window | Uses familiar browser navigation and could be easier to open separately | Conflicts with the current deny-network boundary unless a new safe isolation and network design is approved; adds local-server exposure and packaging work |
 | Stream encoded frames from an offscreen sandbox | Avoids embedding a helper window in the app | Adds capture, encoding, transport, decoding, latency, and input mapping; its security and performance also need proof |
 
@@ -69,10 +78,10 @@ Preview, or Pack evidence and rights checks.
 | --- | --- | --- |
 | Author experience | The live gallery sits beside Pack controls in the app. Window focus, resizing, and keyboard access need native testing. | A separate browser window may feel familiar and can be resized independently, but the author must move between it and the Pack workspace. |
 | Screenshot Send | An explicit capture can open the existing screenshot editor and Send to Pack chat. Confirm visible bounds, scale, and ownership before capture. | The author needs an explicit capture path for the correct gallery window, then the same editor and Pack Send. Window selection, occlusion, and ownership need testing; a server URL alone is not image evidence. |
-| Generated code and Node | Run the selected code only in the sandboxed renderer inside the Pack MXC process tree; renderer Node integration stays off. | A normal external browser is outside that process tree and cannot be assumed isolated. A local server must not give generated code Node, filesystem, or generic host IPC access. Proving a contained browser and trusted server boundary requires a new design. |
+| Generated code and Node | Run the selected code only in the sandboxed renderer. The build worker runs in MXC; the renderer does not. Renderer Node integration stays off. | A normal external browser is outside the app's embedded renderer boundary and cannot be assumed isolated. A local server must not give generated code Node, filesystem, or generic host IPC access. |
 | Network and localhost | Pack policy denies egress, ingress, and host loopback. The app supplies verified resources through the framed pipe, not an HTTP endpoint. | A server needs a reachable listener. Pack's current policy denies inbound and host loopback; whether a fully contained listener and browser can communicate under that policy is unverified. A host listener or policy change needs separate approval and proof. |
 | Other processes and sites | No gallery listener is proposed. Native window handles, focus, clipping, and the renderer bridge still require isolation tests. | Other local processes or websites may try the listener. Origin checks, session authorization, DNS rebinding, port reuse, request limits, lifetime, and URL or token leakage need a threat model and native tests; a secret URL alone is not sufficient. |
-| Effort and packaging | Package the fixed Electron helper and verify cross-process window parenting, full process-tree confinement, and cleanup. | Package and supervise the server and its browser/runtime as well as an authorized endpoint, cleanup, and confinement. Its actual effort is unknown until the network and browser boundary is designed. |
+| Effort and packaging | Reuse the app's Electron runtime and verify view ownership, bounds, focus, sandbox, and cleanup. | Package and supervise the server and its browser/runtime as well as an authorized endpoint, cleanup, and confinement. |
 
 The accepted decision selects the embedded view and excludes the local server.
 This table records the trade-offs.
@@ -87,27 +96,27 @@ behaviors, not evidence that the gallery capture path is implemented.
 
 ### Default isolated mode
 
-Use an app-owned gallery site running in a visible, sandboxed helper
-view embedded in the Pack workspace. This avoids a
-localhost listener and keeps the gallery beside its controls, but it is viable
-only if the packaged native tests prove safe window embedding. Do not start a
-local server.
+Use an app-owned `WebContentsView` embedded in the Pack workspace. The
+existing app main process creates the view, attaches it to the main window's
+`contentView`, and owns its bounds, visibility, focus, and cleanup. Do not
+start a separate display process or a local server.
 
-By default, main starts a dedicated helper under the
-shared MXC runner with the explicit Pack policy: network egress, ingress, and
-host loopback are denied. Failed or unknown isolation blocks this mode.
-Do not use the connected M1d browser policy or silently fall back to
-non-isolated mode.
+Run the fixed Pack build worker inside MXC with the explicit Pack policy:
+network egress, ingress, and host loopback are denied. Run generated Pack
+JavaScript only in the `WebContentsView` renderer, outside MXC. Failed or
+unknown isolation blocks the selected preview mode. Do not use the connected
+M1d browser policy or silently fall back to non-isolated mode.
 
 ### Explicit non-isolated mode
 
 Retain non-isolated preview only when the author explicitly selects it in
 the current app session.
-This mode runs the helper as an ordinary Windows process with no containment.
-It bypasses the MXC runtime-acceptance gate; it does not satisfy that gate or
-validate the isolated runtime. Do not claim containment, safety, network or
-host-access denial, or validated runtime behavior for this mode. Never enable
-it silently or as a fallback when isolated preview is blocked.
+This mode bypasses the MXC runtime-acceptance gate; it does not satisfy that
+gate or validate the isolated runtime. The Pack build worker still runs inside
+MXC, and the app-owned `WebContentsView` still uses Chromium's renderer
+sandbox. Do not count this mode toward MXC acceptance or the isolated
+production gate. Never enable it silently or as a fallback when isolated
+preview is blocked.
 
 Provide preview-mode selection in the Pack preview panel and app Settings.
 Both controls show and change the same app-wide current-session value, not
@@ -132,18 +141,19 @@ Gallery interaction does not send data to a model, install or accept a Pack,
 or grant evidence or rights permission. Missing or unsupported components,
 controls, fixtures, and profiles show a finding; they are not silently replaced.
 
-Main builds the selected generated React/TSX with the Pack build service and
-its pinned static-import allowlist. It sends the verified, hash-bound output,
-selected assets, and local fixture/state data over the owned framed process
-pipe. The helper runs the selected build only in its renderer, not
-in app main or the helper's Node process. Do not fetch or install dependencies
-at preview time. A successful build or hash check is not proof that generated
-code is safe. Bind transfers and control requests to the current workspace,
-request, candidate, revision, build and content hashes, and preview epoch.
-Reject stale, incomplete, malformed, oversized, or mismatched transfers.
+The fixed Pack build worker runs inside MXC with the pinned static-import
+allowlist. Main sends selected source, assets, and fixtures as bounded bytes.
+It validates the worker's result and sends the verified, hash-bound browser
+output to the app-owned preview host through the framed in-process pipe. The
+host loads the output only in the sandboxed `WebContentsView` renderer, not
+in app main. Do not fetch or install dependencies at preview time. A
+successful build or hash check is not proof that generated code is safe. Bind
+transfers and control requests to the current workspace, request, candidate,
+revision, build and content hashes, and preview epoch. Reject stale,
+incomplete, malformed, oversized, or mismatched transfers.
 
-In isolated mode, the visible view uses Electron sandboxing and context
-isolation, with Node integration disabled. In both modes, expose only a
+The visible view uses Electron sandboxing and context isolation, with Node
+integration disabled. In both modes, expose only a
 narrow app-owned bridge for typed preview data and local control requests;
 expose no generic IPC, credentials, host
 filesystem, navigation, downloads, or network API. Generated code may call
@@ -159,47 +169,44 @@ content security policy and session-level request denial to block external and
 loopback requests, navigation, popups, downloads, permissions, workers,
 service workers, dynamic code generation, and unapproved schemes or imports.
 Static import checks and content security policy do not alone prove isolation.
-These checks and request denial do not establish host or network containment
-for non-isolated mode.
+These checks do not replace MXC process confinement for the build worker.
 Candidate code can read and display selected fixture data and author input;
 do not supply secrets or unrelated project data.
 
 The view must stay within its assigned Pack workspace bounds. Main owns the
 host window and admission, layout, visibility, focus, input routing, and
-cleanup. Bind the embedded child to the verified helper process and current
-preview lifetime; reject stale or unowned windows. Keep trusted app labels and
-actions outside the generated view. The helper must not create popups,
-fullscreen or always-on-top windows, draw outside its bounds, or impersonate
-trusted app controls. Loss of ownership, uncertain focus or clipping, stale
-binding, failure, or unconfirmed cleanup closes preview and blocks replacement.
+cleanup. Bind the embedded view to the main window and current preview
+lifetime; reject stale or unowned views. Keep trusted app labels and actions
+outside the generated view. The renderer must not create popups, fullscreen
+or always-on-top windows, draw outside its bounds, or impersonate trusted app
+controls. Loss of ownership, uncertain focus or clipping, stale binding,
+failure, or unconfirmed cleanup closes preview and blocks replacement.
 
 The current M1d host creates a visible WebView2 child in the app window. Its
 layout and focus lifecycle are useful reference patterns, not proof that its
 host or connected policy safely contains Pack code. Reuse an implementation
 only if it meets the Pack-specific boundary and native tests; do not change
-M1d contracts or weaken its isolation. Electron and Windows support for the
-proposed cross-process view under MXC are not established. If the boundary
-cannot be proven, keep isolated preview blocked. The explicit non-isolated
-mode does not resolve this failure. Do not switch to a local server,
-frame stream, or another isolation method without a separately approved
-decision.
+M1d contracts or weaken its isolation. Packaged native tests must verify the
+Electron `WebContentsView` ownership, bounds, focus, sandbox, and cleanup.
+Keep isolated preview blocked until those tests pass. Do not switch to a
+local server, frame stream, or another isolation method without a separately
+approved decision.
 
-Build and package the fixed helper entry point, gallery bootstrap, preload,
-and required Electron runtime with the app. Resolve paths from the app-owned
-installation, not the Pack. In isolated mode, the packaged helper and its
-entire child process tree must remain inside the verified MXC boundary.
-In both modes, terminate the whole tree and remove owned scratch data on close,
-cancellation, failure, and app exit.
-If cleanup is uncertain, block a replacement preview.
+Package the gallery bootstrap and minimal preload with the app. Resolve paths
+from the app-owned installation, not the Pack. Keep the fixed build-worker
+entry inside MXC. Close the embedded view and clear its nonpersistent session
+on close, cancellation, failure, and app exit. If cleanup is uncertain, block
+a replacement preview.
 
 ### Packaged native acceptance gate for isolated mode
 
-Keep the isolated production `runtimeAcceptance` block until the local packaged
-native acceptance test passes. An explicitly invoked test-only harness uses
+The isolated production `runtimeAcceptance` gate was approved on 2026-11-18
+after the local packaged native acceptance tests passed. An explicitly invoked
+test-only harness uses
 synthetic generated code and sentinel resources, not real Pack, project,
-credential, or browser data. It launches the same packaged helper, runner,
+credential, or browser data. It launches the same packaged app, build worker,
 and Pack policy as isolated production preview while that mode remains
-blocked. Record the Windows version, app/helper and runtime hashes, MXC version and probe,
+blocked. Record the Windows version, app and runtime hashes, MXC version and probe,
 test inputs, observations, and cleanup outcome. Match tested hashes to the
 runtime enabled for production.
 
@@ -207,9 +214,9 @@ The test must demonstrate:
 
 - the gallery displays generated components and exercises declared controls
   inside the app at supported theme and scale;
-- every helper descendant stays within the requested MXC boundary and cannot
-  reach controlled external egress, inbound, or host-loopback endpoints or a
-  host sentinel outside allowed runtime and scratch paths;
+- every build-worker descendant stays within the requested MXC boundary and
+  cannot reach controlled external egress, inbound, or host-loopback endpoints
+  or a host sentinel outside allowed runtime and scratch paths;
 - hostile generated code cannot access credentials, host files, trusted app
   IPC, clipboard, unauthorized assets, popups, navigation, or network;
   forged bridge calls and unexpected imports fail closed;
@@ -219,30 +226,25 @@ The test must demonstrate:
   cancellation, app close, and failed cleanup stop preview without an
   uncontained fallback or a late mutation.
 
-All checks are **Planned**. If a capability fails or is unverified, keep
-isolated production preview blocked. A passing fixture or SDK probe alone
-does not establish packaged isolation; a passing test cannot prove that no
-sandbox escape exists.
-Passing the native test permits a later, separately reviewed gate change; it
-does not automatically enable isolated production preview or replace the
-platform and probe checks in
+The packaged Windows native checks above passed 8 tests on 2026-11-18, and 71
+focused preview checks passed. If a capability fails or is unknown, block
+isolated production preview. The accepted gate does not replace the platform,
+probe, or cleanup checks in
 [Shared permissions](../../specs/scoped-permissions.md#probe-rules).
-This gate is bypassed by explicit non-isolated dispatch. Its tests do not
-validate that mode or establish that the ordinary process is safe.
+This gate is bypassed by explicit non-isolated selection. Its tests do not
+validate that mode or establish MXC confinement for it.
 
 ## Consequences
 
 Direct rendering avoids a PNG recording or frame stream for normal gallery
-interaction. It adds cross-process window, focus, clipping, and UI-spoofing
-risk. A process container does not by itself prove a safe visible window or
-input boundary. Native acceptance must test both containment and the display
-boundary before isolated-mode activation.
+interaction. It adds view ownership, focus, clipping, and UI-spoofing risk.
+MXC process confinement does not by itself prove a safe visible view or input
+boundary. Native acceptance must test worker confinement and the embedded
+display boundary before isolated-mode activation.
 
-Explicit non-isolated mode preserves author choice but removes the MXC
-containment boundary. Generated code runs in an ordinary Windows process;
-app-level bridge checks, resource rules, and a separate process are not a
-substitute for containment. Retaining this mode is not evidence that it is
-safe or that its native runtime behavior has been validated.
+Explicit non-isolated mode preserves author choice but bypasses MXC runtime
+acceptance. The embedded renderer keeps Chromium's sandbox, but this mode
+does not establish MXC process confinement or validated runtime behavior.
 
 The accepted generated-code approach replaces the declarative-only
 portions of [ADR 0004](./0004-packs-built-from-live-product-captures.md) and
@@ -251,315 +253,118 @@ The temporary gate for isolated mode is an accepted Pack-preview-specific
 exception to [ADR 0016](./0016-local-portable-permission-policy.md), which
 otherwise replaces manual `runtimeAcceptance` with runtime checks, and to
 [PERM-10](../../specs/scoped-permissions.md#intended-behavior-and-requirements).
-Neither the gallery nor that exception is implemented by this record.
+The accepted exception and gallery are implemented in the Pack preview path.
 
 ### Open questions
 
-- Can the packaged Electron view be safely parented, clipped, focused, and
-  kept inside MXC on the supported Windows runtime? Determine this with the
-  packaged native test before activation. The
-  [proposed amendment](#proposed-amendment-chromium-sandbox-desktop-under-mxc)
-  records the startup blocker found on 2026-11-17.
+- Do packaged native tests confirm view ownership, bounds, clipping, focus,
+  renderer sandbox, network denial, and cleanup on the supported Windows
+  runtime?
 - What resource-handler and content-security-policy settings allow the pinned
   bundle and declared assets while blocking other loads?
 - What CPU, memory, process, and bridge limits support the selected profiles
   without allowing unbounded work? Set and test them before activation.
 
-## Proposed amendment: Chromium sandbox desktop under MXC
+## Accepted amendment: app-owned WebContentsView
 
-**Status:** Proposed on 2026-11-17. The original decision and the
-2026-11-11 revision stay Accepted. The user selected this direction for design
-and testing: "Design and test: Pack code runs inside MXC, and a separate
-sandboxed browser outside MXC renders the result". This is not approval to
-enable preview. The split design below replaces the earlier proposed custom
-Chromium patch. All new acceptance criteria are Planned.
+On 2026-11-18, the user selected an app-owned Electron `WebContentsView` for
+Pack preview. This amendment replaces the proposed separate display helper and
+the paused Windows HWND bridge. No display-helper process or local server is
+part of this design.
 
-The smallest split retains the browser bundle: build-time execution runs
-inside MXC, but generated browser JavaScript executes outside MXC in a
-Chromium-sandboxed renderer. The output is executable, not an inert artifact.
-Approval must explicitly accept this distinction and the lost protections
-listed below. Isolated production preview stays disabled with
-`runtimeAcceptance: "pending"` until the synthetic packaged tests pass, the
-user accepts this amendment, and a separate gate change is reviewed.
+### Why this host
 
-### Amendment context
+The accepted whole-helper MXC design could not start Chromium under the tested
+Pack policy. The proposed separate helper would run the browser outside MXC,
+but would add a second Electron app and a private process channel. The selected
+`WebContentsView` uses the existing Electron app and embeds the renderer in the
+Pack workspace. Pack build work remains in MXC; browser rendering does not.
 
-Electron 42.11.18 pins Chromium 148.0.7778.280 in its
-[official `DEPS` file](https://github.com/electron/electron/blob/v42.11.18/DEPS).
-The source links below use that Chromium tag. Electron applies its own
-patches on top of it.
-
-- In
-  [`sandbox/policy/sandbox.cc` lines 60–69](https://chromium.googlesource.com/chromium/src/+/refs/tags/148.0.7778.280/sandbox/policy/sandbox.cc#60),
-  the browser process calls `CreateAlternateDesktop` for an alternate window
-  station unless `--no-sandbox` is set. It then requires success with
-  `CHECK(result == SBOX_ALL_OK)`.
-- In
-  [`sandbox/policy/win/sandbox_win.cc` line 227](https://chromium.googlesource.com/chromium/src/+/refs/tags/148.0.7778.280/sandbox/policy/win/sandbox_win.cc#227),
-  the default config puts each sandboxed child process on that window station
-  (`Desktop::kAlternateWinstation`).
-- Electron's patch
-  [`feat_configure_launch_options_for_service_process.patch`](https://github.com/electron/electron/blob/v42.11.18/patches/chromium/feat_configure_launch_options_for_service_process.patch)
-  changes `sandbox_win.cc`. It changes how launch options and standard
-  handles reach the sandbox policy. It does not change the desktop, token,
-  job, or `win32k` settings.
-- A verified synthetic Electron 42.11.18 control, run under the Pack MXC
-  policy, stopped in this check. A matching private symbol file shows the
-  stack `Sandbox::Initialize` → `CreateAlternateDesktop` →
-  `CreateWindowStationW` returning null.
-- The packaged helper, run separately under the same policy, exited before
-  `ready` with the breakpoint code `0x80000003`. No stack was captured in
-  that run.
-- On 2026-11-17, a freshly built packaged helper ran in a synthetic
-  diagnostic test under the original Pack MXC policy. The debugger (CDB)
-  used matching symbols. It captured the packaged Electron process failing
-  with `0xc000001d` (`STATUS_ILLEGAL_INSTRUCTION`) at
-  `electron!sandbox::policy::Sandbox::Initialize+0x7f`. This happened before
-  helper entry and before `ready`. Synthetic frame writes to the helper
-  failed with `EPIPE`. CDB timed out after it captured the stack. The test
-  harness then killed the container, and the helper and debugger exited. This
-  was not a normal cleanup.
-  - This stack establishes the failing routine in the packaged process. It
-    does not by itself establish the `CreateWindowStationW` result in that
-    process. The `ERROR_ACCESS_DENIED` result comes from the separate
-    synthetic control and probes.
-  - The diagnostic test passed as a failure-detection test. It is not
-    preview acceptance. No render occurred.
-  - Evidence hashes (SHA-256):
-    - test: `7A6A42AE2B68F92A4C75BA3CB39D227CC4944BBD521566258F914DE559B49271`
-    - packaged Electron executable:
-      `ACD15A48C4D7E3E82F43E06E977AB56D2D6DC84579B07353363181F7072358C8`
-    - `app.asar`:
-      `A13AB878DA8D7CB8FA4C4BE28029C55EFD5C1907579BDD572B34B505E9ED1032`
-- Synthetic MXC tests ran with empty capabilities and network denied by
-  default. They covered all four raw BaseContainer `ui.isolation` values:
-  `desktop`, `handles`, `atoms`, and `container`. Each test denied the host
-  canary and loopback. Each test failed `CreateWindowStationW` with
-  `ERROR_ACCESS_DENIED` (5) for both Chromium access masks.
-- The MXC SDK v1 types have no window-station permission.
-
-The accepted design needs both a Chromium-sandboxed renderer and the Pack MXC
-policy. In the synthetic control, the two cannot run together.
-
-### Amendment options
-
-| Option | Retained | Lost or added | Status of evidence |
-| --- | --- | --- | --- |
-| Keep the accepted whole-helper MXC design blocked | Whole-process-tree MXC policy and Chromium sandbox | No working isolated gallery | The synthetic startup failures above block acceptance |
-| MXC build worker plus a separate sandboxed display helper outside MXC | MXC confinement for build-time work; stock Chromium renderer sandbox; current React gallery and typed controls | Browser JavaScript and browser broker/GPU/utility processes lose MXC confinement | Proposed here; all split-model native tests are Planned |
-| An inert HTML/CSS snapshot or encoded-frame protocol | Keeps generated JavaScript out of the outside renderer | Requires a new rendering/input contract; static snapshots do not preserve arbitrary React event handlers and browser lifecycle | Not selected for this minimal change |
-| A supported MXC permission for window-station creation | Accepted boundaries | Requires MXC owner work and a wait | Not selected for this iteration; the SDK v1 types expose no such permission |
-| A helper-only Chromium patch | Intended MXC confinement with changed Chromium desktop behavior | Custom Electron builds, signing, patch review, and delayed security updates | Earlier proposal replaced; not selected |
-| Remote rendering, including Cloudflare Kitesurf | Remote browser execution | Pack data leaves the machine | Rejected for this local design |
-| The `windows_sandbox` VM backend | A full VM boundary | The embedded view; the backend is experimental and raw-config only | Not viable for the accepted embedded view |
-
-`--no-sandbox`, an implicit non-isolated fallback, and a host-local server
-stay excluded.
-
-### Proposed amended decision
-
-Use two owned process leases, joined by trusted main, with no listener:
-
-```text
-trusted main -> anonymous pipe -> MXC Node build worker
-trusted main <- bounded build result and resource bytes <- worker
-trusted main -> anonymous pipe -> outside Electron display helper
-                                  -> Chromium-sandboxed Pack renderer
-trusted main <- typed preview events <- display helper
-```
-
-The amendment changes the accepted clauses that build in main and put the
-whole visible helper tree inside MXC. It keeps the embedded gallery, local
-simulation controls, explicit capture/Send, and explicit non-isolated mode.
-The split path has its own admission gate; reusing the ordinary-process
-launcher for its display helper must not select non-isolated mode or bypass
-that gate.
-
-#### Execution and display ownership
-
-- **Inside MXC:** A fixed app-owned Node entry runs Pack source parsing,
-  React/TSX transformation, bundling, static-import checks, and executable
-  build-time validation. Reuse `PackBuildService` and pinned app dependencies.
-  Any Pack-supplied Node/JavaScript that a validation step executes runs here,
-  including its child processes. Do not support Pack install scripts,
-  compiler plugins, dependency installation, or candidate-selected executables.
-  The current build transforms source; it does not need to evaluate the
-  browser bundle. Do not add a second evaluation just to demonstrate isolation.
-- Launch this worker with the packaged Electron executable in Node mode:
-  fixed script path and `ELECTRON_RUN_AS_NODE=1` in the runner's explicit
-  environment before process creation. Do not start Electron's browser
-  bootstrap and then try to turn it into a worker. Verify packaged Node-mode
-  support and its fuse in acceptance; unsupported Node mode blocks this path.
-  No `--no-sandbox` is used. Node mode has no Chromium renderer; MXC is its
-  execution boundary.
-- Keep the worker's empty capabilities, denied egress/ingress/host loopback,
-  read-only packaged runtime, owned writable scratch, sanitized environment,
-  disabled telemetry, process-tree ownership, cancellation, and cleanup.
-  Pass selected source, assets, and fixtures as bytes, not host paths.
-- **Outside MXC:** Reuse the fixed Electron display helper and
-  `PackPreviewRendererHost`. Its browser broker executes app-owned code only.
-  The renderer executes the generated browser JavaScript and pinned React
-  runtime. Generated code never runs in either Electron main process or in
-  the display helper's Node context. Node integration stays off.
-- The display helper receives an app-owned HTML wrapper plus the validated
-  browser ESM bundle, declared CSS/assets, and selected fixture/state data.
-  The worker cannot provide HTML, preload code, CSP, startup switches, or
-  protocol-handler logic. The resource bytes remain hostile after validation.
-  Hashes bind identity and detect changed bytes; they do not establish safety.
-- Generated browser handlers use the existing typed local-control bridge.
-  Trusted main validates operations and advances local simulation state.
-  Unsupported controls show a finding. Do not substitute static screenshots,
-  claim that all generated JavaScript stays in MXC, or introduce a frame stream.
-
-#### Renderer boundary and threat model
-
-The attacker controls Pack source, bundle/CSS/asset bytes, fixture values,
-and renderer messages. Treat worker output as hostile too, including output
-from a compromised worker. The trusted computing base includes app main,
-the fixed display broker/preload, the packaged runtime, MXC, and Windows.
-Only selected fixture data and author input enter the renderer.
-
-The outside view requires `sandbox: true`, `contextIsolation: true`,
-`nodeIntegration: false`, `webSecurity: true`, `webviewTag: false`, and
-`allowRunningInsecureContent: false`. Keep stock Chromium sandboxing and
-desktop separation; do not patch Electron. Disable DevTools and remote
-debugging for this helper.
-
-Reuse a fresh non-`persist:` session partition with cache disabled and no
-browser profile, cookies, credentials, or shared storage. Register denial
-handlers before creating/loading the view. Deny every request except `GET`
-for exact current-inventory URLs at the per-preview `pack-preview:` origin.
-Serve bytes from memory; never translate a URL into a host filesystem read,
-delegate to `net.fetch`, or follow redirects. Reject unknown origins, query
-strings, traversal, encoded separators, and stale preview IDs.
-
-The app-owned CSP permits scripts/styles/images/fonts only from that
-inventory; use a per-load nonce for required fixed inline bootstrap code.
-Keep `default-src 'none'`, `connect-src 'none'`, `object-src 'none'`,
-`frame-src 'none'`, `worker-src 'none'`, `form-action 'none'`, and
-`base-uri 'none'`; forbid `eval`, inline candidate scripts, `data:`/`blob:`
-execution, external imports, workers, and service workers. Deny session
-permissions, device access, downloads, file pickers, drag/drop, navigation,
-redirects, window-open, webviews, fullscreen, and always-on-top changes.
-Remove clipboard menu roles and block native cut/copy/paste input paths.
-
-Keep only the existing minimal preload's `onCommand`/`emitEvent` surface.
-Expose no `ipcRenderer`, channel selector, Electron object, filesystem,
-clipboard, shell, or network operation. Validate exact top-frame sender,
-origin, process ownership, binding, payload, and rate in the display broker;
-validate again in app main. A renderer can forge any permitted bridge call
-without an author gesture.
-
-| Asset | Accepted whole-helper MXC design | Proposed split boundary and lost protection |
+| Option | Decision | Reason |
 | --- | --- | --- |
-| Host files | MXC path allowlists cover the helper and all descendants; Chromium also isolates the renderer. | The worker keeps MXC path rules. The outside renderer relies on Chromium's sandbox, no Node bridge, denied file access, and the in-memory resource inventory. The outside broker has the user's filesystem authority. MXC no longer contains a browser/broker escape. |
-| Network, including loopback | MXC denies egress, ingress, and host loopback for the whole helper tree, in addition to browser request rules. | The worker keeps OS-enforced MXC denial. The outside browser relies on CSP, session request denial, and disabled speculative/network features. These are browser controls, not MXC network enforcement. Test WebRTC/STUN, DNS prefetch and preconnect as well as ordinary requests; any bypass blocks acceptance. A compromised outside broker loses the OS-deny boundary. |
-| Credentials | MXC filesystem/network restrictions plus no supplied secrets, sanitized environment, and separate browser state. | Both children get sanitized environments and fresh scratch; the renderer gets a nonpersistent empty session and no credentials. Host credential stores remain outside the worker's allowed paths. A browser escape has no additional MXC barrier to the user's files, credential APIs, or network. |
-| Other app windows | MXC UI policy plus Chromium sandbox/desktop restrictions and verified embedding. | The renderer keeps stock sandbox token/job/desktop restrictions and no native-window API. Trusted main still owns bounds, focus, clipping, and labels. The display broker/GPU/utility processes are outside MXC UI isolation; compromising them exposes a larger host-window surface. Test native properties and input isolation rather than assuming them. |
-| Clipboard | MXC clipboard denial plus Chromium restrictions and no bridge API. | The worker keeps MXC denial. The display side relies on Chromium restrictions, permission denial, no clipboard bridge/menu roles, and blocked copy/paste paths. The outside broker no longer has MXC clipboard denial. |
-| Main-process IPC | MXC limits host reach; separate helper has a narrow framed pipe and typed renderer bridge. | The worker and display helper each have a separate owned anonymous pipe. The display entry never loads `app.ts` or its IPC registrations. Main accepts only typed preview events from that lease; trusted-app IPC also checks exact app-window identity. The broker and preload are a larger trusted boundary without MXC defense in depth. |
+| Keep Chromium and the whole preview tree in MXC | Not selected | The tested policy blocks Chromium startup. |
+| Separate Electron display helper, with or without a native HWND bridge | Not selected | This adds a second display process and cross-process window ownership. |
+| App-owned `WebContentsView`, with the build worker in MXC | Accepted | Electron provides an app-owned embedded view; the renderer keeps Chromium's sandbox. |
+| Local server or frame stream | Not selected | Neither is needed for the embedded view. |
 
-This trades whole-browser MXC containment for stock Chromium isolation of
-browser JavaScript. A renderer sandbox escape or browser/broker compromise
-has a larger impact than in the Accepted design. Browser request denial does
-not confer the worker's OS-level network policy on the display tree.
+### Execution and ownership
 
-#### Pipe contract and main-process trust
+- The app main process creates a dedicated `WebContentsView`, attaches it to
+the main window's `contentView`, and owns its bounds, visibility, focus,
+input routing, and cleanup. The view stays inside the Pack workspace. Resize,
+hide, focus, close, and app shutdown must update or close the view.
+- The fixed Pack build worker runs as Node inside MXC. MXC keeps empty
+capabilities and denies network egress, ingress, and host loopback. The worker
+receives selected source, assets, and fixtures as bounded bytes. It does not
+select executables, install dependencies, or return executable main-process
+code.
+- Trusted main validates worker results and supplies an app-owned wrapper,
+the validated browser bundle, declared resources, and selected fixture data
+to the preview renderer. Main never imports or evaluates Pack modules.
+- Generated Pack JavaScript runs only in the `WebContentsView` renderer,
+outside MXC. Electron's renderer sandbox is not MXC process confinement.
+Do not claim that the display renderer or its Chromium broker, GPU, and utility
+processes have the worker's MXC filesystem, network, clipboard, or UI policy.
 
-Use the existing eight-byte length-prefixed UTF-8 JSON header and optional
-binary payload framing. Extend the worker message schema with a distinct,
-versioned build-request/build-result exchange; retain the display helper's
-existing resource/open/command/event exchange. These worker messages are
-proposed additions, not existing callable interfaces.
+### Renderer boundary
 
-- Main chooses the request ID, workspace/candidate revision and content
-  hashes, runtime-manifest hash, generation, and preview epoch. A worker
-  request binds these inputs before a build hash exists. Main checks the
-  returned input binding and recomputes output hashes and the build hash,
-  then creates the existing full `PackPreviewBindingV1` for the display lease.
-  A worker cannot choose a new workspace, candidate, or current epoch.
-- Reuse limits: 1 MiB per frame including its prefix/header, 256 KiB binary
-  chunks, 64 source files and 8 MiB total source, and at most 32 MiB for
-  assembled browser output plus selected assets. Bound inventories to 512
-  entries and diagnostics to 128. JSON values retain depth 12/node 4096
-  limits; proposed control/event messages are capped at 64 KiB.
-- Keep at most one build and one display lease per preview. Use a serialized
-  write queue with backpressure, at most 64 queued control/events and 64
-  control/events per second. Overflow closes both leases; do not accumulate
-  an unbounded queue. Apply the existing 30-second build deadline separately
-  from the 10-second display-start/heartbeat deadline.
-- Validate lengths before allocation, strict schemas and UTF-8, MIME/role
-  allowlists, component/asset ownership, normalized logical paths, chunk
-  sequence/offsets, byte totals, SHA-256 per chunk/resource, and complete
-  inventory before exposure. Reject duplicate resources, incomplete frames,
-  unknown fields/versions/kinds, stale or mismatched bindings, and late results.
-  Fail closed on stdout noise; diagnostics are bounded protocol data.
-- Main parses and validates data but never imports, evaluates, or loads a
-  Pack's module into Node. It treats build success, validation findings,
-  `ready`, and renderer state as reports, not authorization or proof of
-  confinement. Runtime acceptance comes from the owned launch/probe and
-  independent native observations. Library/fidelity/rights gates stay separate.
-- Main relays validated resource bytes to the display helper; there is no
-  worker-to-renderer socket, shared host directory, arbitrary-path request,
-  generic RPC, or renderer-selected process launch. Each control request
-  still passes the declared control/payload/precondition/state-transition
-  checks before a local state change.
+Keep `sandbox: true`, `contextIsolation: true`, `nodeIntegration: false`,
+`webSecurity: true`, `webviewTag: false`, and
+`allowRunningInsecureContent: false`. Use a fresh non-`persist:` session for
+each preview. Disable its cache and do not share cookies, credentials, or
+browser storage.
 
-#### Minimal implementation delta
+Register denial handlers before loading the view. Serve only the current
+preview's app-owned resource inventory through the custom `pack-preview:`
+protocol. Serve bytes from memory; do not map resource URLs to host paths,
+use `net.fetch`, or follow redirects. Reject unknown origins, query strings,
+traversal, encoded separators, and stale preview IDs.
 
-Keep the current helper dispatch in `src/main/index.ts` ahead of `app.ts`;
-do not register trusted-app handlers in a display process. In `app.ts`, wire
-an MXC-backed build adapter in place of in-main candidate compilation for
-this path. Leave trusted storage, source selection, pure data validation,
-and local state ownership in main.
+Keep the strict app-owned CSP: `default-src 'none'`, `connect-src 'none'`,
+`object-src 'none'`, `frame-src 'none'`, `worker-src 'none'`,
+`form-action 'none'`, and `base-uri 'none'`. Allow scripts, styles, images,
+and fonts only from the current inventory. Use a per-load nonce for fixed
+bootstrap code. Deny network requests, permissions, downloads, navigation,
+redirects, window-open, webviews, fullscreen, always-on-top changes, workers,
+and service workers. Keep the minimal typed preload. Expose no generic IPC,
+filesystem, clipboard, shell, or network API.
 
-Add one fixed Node worker entry that calls the existing build service.
-Adapt `mxc-pack-preview-isolation.ts` to launch it in Node mode with the
-existing Pack policy and owned stdio. Reuse `pack-preview-launcher.ts`'s
-ordinary Electron process mechanics for the outside display helper, with
-the renderer restrictions above. Compose both leases under one split-mode
-admission/cleanup owner; do not route through the non-isolated-mode bypass.
-Reuse framing, bootstrap, renderer host, and minimal preload rather than
-adding another UI framework, dependency resolver, server, or transport.
-Package and hash the worker and its pinned compiler dependencies.
+Main validates the exact top-frame sender, origin, view ownership, preview
+binding, payload, and rate. Validate renderer events again before changing
+local simulation state. A renderer can forge any allowed bridge call without
+an author gesture. Keep trusted app labels and actions outside the generated
+view.
 
-On close, Stop, mode/workspace/revision change, timeout, malformed output,
-crash, or app exit: invalidate the epoch first, close both pipes/views, stop
-both owned process trees, clear session storage/cache/connections and byte
-buffers, and remove both scratch roots. A finished worker must also have
-confirmed tree and scratch cleanup. Preserve failed cleanup ownership and
-retry it before admitting a replacement. Helper exit or EOF alone is not
-proof that its descendants stopped.
+### Preview modes and release gates
 
-### Synthetic packaged acceptance plan
+Keep both explicit preview-mode gates and their existing selection behavior.
+Do not add an automatic fallback. The renderer remains sandboxed in either
+mode, but the non-isolated build path does not satisfy MXC runtime acceptance.
+Keep the production `runtimeAcceptance` gate at `accepted` for this isolated
+Pack preview path. This acceptance does not mark full M2 acceptance, native
+coverage outside the tested Pack preview runtime, release, or deployment
+complete.
 
-Use an explicitly invoked test-only harness with synthetic source, fixtures,
-credential sentinels, and controlled endpoints. Do not open real Packs,
-projects, user profiles, or credentials. The harness must use the packaged
-worker/display entries, runtime, runner, policy, protocol, and preload selected
-for production. It bypasses the production block for this test invocation
-alone and cannot persist an accepted gate.
+### Packaged native acceptance plan
 
-Record Windows, Electron/Chromium/Node and MXC versions, policy/probe output,
-empty capabilities, executable/worker/compiler/preload/bootstrap hashes,
-process IDs and tree ownership, observed sandbox properties, endpoint logs,
-canary outcomes, rendering/control assertions, and cleanup results. Identify
-which processes are inside MXC and which are outside.
+Run a packaged test with synthetic source, fixtures, and sentinel endpoints.
+Do not use real Pack, project, credential, or browser data. Verify the same
+packaged app, worker, protocol, preload, and runtime used by the preview.
+Keep these acceptance criteria **Planned**:
 
-| Acceptance criterion | How to verify with synthetic data | State |
+| Criterion | Required evidence | State |
 | --- | --- | --- |
-| The execution step runs in MXC without starting Chromium | Launch the fixed Node entry with the packaged executable and Node-mode fuse. Build a small React component using pinned imports. A test-only hostile Node probe through the same worker launch/policy attempts host-canary read/write, controlled external egress, inbound bind/reachability, IPv4/IPv6 loopback, and a child-process repeat. Require denied host access/traffic, empty capabilities, exact filesystem lists, and confinement of every worker descendant. Confirm controlled endpoints/canaries are reachable from the outside test controller first. | Planned |
-| Generated JavaScript runs only in the outside sandboxed renderer | A synthetic bundle records a renderer-only DOM marker and exercises a click/type/select/reset sequence with expected state and theme/100%/125% captures. Confirm neither main process evaluates the bundle. Inspect actual renderer token, job, integrity and sandbox/desktop mitigations plus all child process identities. Require `sandbox:true` and no sandbox-disabling switch on any display child. | Planned |
-| The renderer cannot use network or listeners | Attempt fetch/XHR, WebSocket, EventSource, beacon, image/font/CSS imports, navigation/form redirects, workers/service workers, WebRTC/STUN/data channels, DNS prefetch/preconnect, external schemes, IPv4/IPv6 loopback and inbound exposure. Require no controlled endpoint traffic/listener and recorded denial. Exercise non-request transports explicitly; a gap in session-handler coverage fails acceptance. | Planned |
-| The renderer cannot reach host files, credentials, clipboard, other windows, or app IPC | Attempt `file:`, UNC and traversal URLs, invented resource IDs, file pickers/drop, Node/Electron imports, generic IPC, forged/preload events, clipboard API and native paste/copy paths. Seed synthetic credential/clipboard/window canaries; require unchanged/unread canaries, no other-window input or reads, no host action or trusted-app handler call. Exercise popup/fullscreen/UI spoof attempts and resize/hide/app-switch/focus/clipping checks. | Planned |
-| Main rejects hostile worker and renderer output before mutation | Inject truncated/oversized frames, duplicate inventory, bad MIME/hash/offset/version, stale epoch/revision, forged bindings/controls, invalid transitions, stdout noise, and rate/queue floods. Require closure, no host side effect, no stale state or library mutation, and no fallback. | Planned |
-| Both process trees and their resources are cleaned up | Cover success, cancellation during build/transfer/open, worker/display/renderer crash, hang, timeout, mode/workspace switch and app exit. Independently enumerate descendant exit, closed pipes/windows, cleared partition/buffers, removed scratch and revoked URLs. Inject a failed termination/removal; require replacement blocked and a successful owned cleanup retry before another preview. | Planned |
-| The harness leaves the production gate pending | Verify normal isolated dispatch stays blocked before and after the harness, including a failed probe, unsupported Node mode and failed cleanup. Keep `runtimeAcceptance` pending until a separate reviewed change follows passing evidence and explicit user acceptance of browser JavaScript outside MXC and its lost protections. Preserve explicit non-isolated selection/reset/warning behavior without silent fallback. | Planned |
+| MXC confines the build worker | Fixed Node-mode entry; empty capabilities; exact filesystem list; denied host-canary read/write, controlled egress/ingress, and IPv4/IPv6 loopback; worker child cleanup | Planned |
+| The embedded preview displays and responds | App-owned `WebContentsView` attached to the Pack workspace; valid bounds after resize; visibility and focus behavior; synthetic component and controls render in the view | Planned |
+| The renderer keeps its sandbox | Observe `sandbox: true`, context isolation, no Node integration, and no sandbox-disabling switch; confirm Pack output is absent from both main processes | Planned |
+| Browser and host access stay blocked | Probe request and non-request network paths, file and UNC paths, credentials, clipboard, other windows, popups, navigation, and generic or forged IPC; observe zero controlled endpoint connections and no host action | Planned |
+| Stale or hostile messages fail closed | Inject invalid frames, inventory, hashes, MIME types, controls, bindings, rate floods, crashes, cancellation, and timeouts; require no late state change or fallback | Planned |
+| The view and scratch data are cleaned up | Verify close, renderer crash, timeout, cancellation, and app exit; observe renderer process exit, closed view, cleared session data, and removed owned scratch | Planned |
+| Isolated Pack preview production gate | Packaged Windows native acceptance passed 8 tests; focused preview checks passed 71. Author approval changed production `runtimeAcceptance` to `accepted` on 2026-11-18. Unsupported isolation still blocks preview. | Accepted for isolated Pack preview runtime on 2026-11-18 |
 
-The original packaged gate's gallery, ownership, hostile-input, lifetime,
-and cleanup requirements still apply. Replace its whole-helper MXC assertion
-with separate worker-confinement and display-sandbox assertions for this
-proposed path. Do not report the outside browser tree as MXC-contained.
+The approved change enables isolated Pack preview through the normal production
+path. It does not approve M2.3, an Azure Pack, full M2 acceptance, release, or
+deployment.
 
 ## Related decisions
 

@@ -1,5 +1,0 @@
-{
-  "name": "demo-creator-pack-preview-helper",
-  "private": true,
-  "main": "../main/pack-preview-helper.js"
-}

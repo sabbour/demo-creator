@@ -11,14 +11,22 @@ dist/
 build/
 out/
 *.tsbuildinfo
-/release*/
+/release/
+/release-mxc-pack-*/
+/release-native-helper/
 win-unpacked/
 *.asar
 
 # Packaging diagnostics and recovery scratch
 /.mxc-packaged-helper-build-*/
+/.mxc-packaged-helper-trace-*/
 /.pack-runtime-*/
+/.resource-layout-*/
 /.dc-slice-recovery/
+
+# Generated review output
+/artifacts/pack-ux-check/
+/.impeccable/critique/
 
 # Test and coverage output
 coverage/

@@ -46,6 +46,8 @@ function harness() {
     updatePackChatFromCanvas: (...args: unknown[]) => { calls.push({ name: "updatePackChatFromCanvas", args }); return "canvas-updated"; },
     acceptPackChatChangeSet: (...args: unknown[]) => { calls.push({ name: "acceptPackChatChangeSet", args }); return "change-accepted"; },
     rejectPackChatChangeSet: (...args: unknown[]) => { calls.push({ name: "rejectPackChatChangeSet", args }); return "change-rejected"; },
+    startPackIntake: (...args: unknown[]) => { calls.push({ name: "startPackIntake", args }); return "intake-started"; },
+    releaseIconCollectionOwner: (...args: unknown[]) => { calls.push({ name: "releaseIconCollectionOwner", args }); },
   } as unknown as PackCreatorWorkspaceService;
   const iconCollections = {
     create: (...args: unknown[]) => { calls.push({ name: "iconCreate", args }); return "icon-created"; },
@@ -189,6 +191,11 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "trusted",
     { binding: { workspaceId: "workspace-1" }, changeSetId: "change-1" },
   ), "change-rejected");
+  assert.equal(await handlers.get(packCreatorIpcChannels.intakeStart)!(
+    "trusted",
+    "intake-8b2a7e3e-85f0-45e4-bbf9-0f0d4f3c6c5a",
+    "icons",
+  ), "intake-started");
   assert.equal(await handlers.get(packIconCollectionIpcChannels.create)!(
     "trusted",
     { schemaVersion: 2 },
@@ -253,12 +260,18 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "sendDisclosure", "acceptanceData", "acceptLibrary", "cancelBuild",
     "loadPackChat", "savePackChatDraft", "preparePackChat", "sendPackChat", "stopPackChat",
     "updatePackChatFromCanvas",
-    "acceptPackChatChangeSet", "rejectPackChatChangeSet",
-    "iconCreate", "iconLoad", "iconCurrent", "iconList", "iconClose", "iconAddFiles",
+    "acceptPackChatChangeSet", "rejectPackChatChangeSet", "startPackIntake",
+    "iconCreate", "iconLoad", "iconCurrent", "iconList", "iconClose",
+    "releaseIconCollectionOwner", "iconAddFiles",
     "iconSelectAssets", "iconReviewRights", "iconStartTask", "iconStopTask", "iconPreview",
     "iconReadPreview", "iconAcceptLibrary", "iconLoadAccepted",
   ]);
   assert.deepEqual(calls[4]?.args, [window, owner]);
+  assert.deepEqual(calls.find(({ name }) => name === "startPackIntake")?.args, [
+    window,
+    "intake-8b2a7e3e-85f0-45e4-bbf9-0f0d4f3c6c5a",
+    "icons",
+  ]);
 
   unregister();
   assert.deepEqual(removed.sort(), [

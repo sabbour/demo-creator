@@ -44,7 +44,7 @@ test("Pack preview Settings keeps its checkbox and warning in the shared row lay
   assert.match(source, /fluentCheckbox\("Run Pack previews without isolation"/u);
   assert.match(source, /Isolated preview is selected, but isolation is unavailable\. Preview is blocked\./u);
   assert.match(source, /if \(isolationUnavailable\) \{\s*warningCallouts\.push\(fluentWarningCallout\(currentMode\)\);/u);
-  assert.match(source, /fluentWarningCallout\("Pack preview runs without isolation as an ordinary Windows process\."/u);
+  assert.match(source, /fluentWarningCallout\("Pack preview does not count toward MXC runtime acceptance\."/u);
   const headingIndex = source.indexOf('"Preview isolation"');
   const descriptionIndex = source.indexOf('"Applies to this app session. The checkbox takes effect immediately and resets when the app closes."');
   const rowAndWarningsIndex = source.indexOf("section.append(row.element, ...warningCallouts)");

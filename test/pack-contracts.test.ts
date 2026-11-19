@@ -564,7 +564,9 @@ test("main-produced build records are pinned, bounded, and separate from model o
   assert.equal(validatePackBuildResult(successful).status, "succeeded");
   assert.throws(() => validatePackBuildResult({ ...successful, outputs: [] }), /outputs/);
   assert.throws(() => validatePackBuildResult({ ...successful, outputs: [{ ...successful.outputs[0], role: "source", path: "src/fake.ts", mime: "text/typescript" }] }), /Only emitted/);
-  assert.throws(() => validatePackBuildResult({ ...successful, options: { ...successful.options, splitting: true } }), /splitting/);
+  assert.equal(validatePackBuildResult({
+    ...successful, options: { ...successful.options, splitting: true },
+  }).status, "succeeded");
   assert.throws(() => validatePackBuildResult({ ...successful, diagnostics: [{ severity: "error", message: "Test error.", path: null, line: null, column: null }] }), /cannot contain errors/);
   assert.throws(() => validatePackBuildResult({ ...successful, diagnostics: Array.from({ length: 129 }, () => ({ severity: "info", message: "Test log.", path: null, line: null, column: null })) }), /diagnostics/);
 });

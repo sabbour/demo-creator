@@ -14,8 +14,9 @@ in main and attaches Playwright to the existing WebView2 page.
 The change concerns view lifetime and placement, not a new browser
 transport or wider agent permission.
 
-Pack mode currently hides Chat. Pack generation does not receive browser
-tools. Both boundaries remain unchanged.
+Pack Chat is available in Pack mode. Pack candidate generation does not receive
+browser tools. Pack intake and Pack Chat receive the existing browser tools only
+while the author shares an eligible Pack-owned page.
 The existing browser-open routes require a saved reference.
 Pack creation needs a reference-free open bound to its draft workspace,
 before a generated candidate exists.
@@ -39,8 +40,9 @@ Do not share one page or profile across owners or windows.
 Keep the existing owned WebView2 host and app-owned profile.
 Reuse main-owned Playwright control under ADR 0019.
 Switching views under the same owner preserves the browser.
-In Project mode, it also preserves an eligible share.
-Pack work provides manual browsing, not Pack Chat control.
+It preserves an eligible share for Project and Pack owners.
+Pack Chat can inspect and act on a shared Pack-owned page under the existing
+share and revocation controls.
 An owner change revokes sharing and closes the old host before replacement.
 
 Use a reference-free open request that starts an owned blank page.

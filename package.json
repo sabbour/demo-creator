@@ -68,8 +68,6 @@
       "node_modules/react/**/*",
       "node_modules/react-dom/**/*",
       "node_modules/scheduler/**/*",
-      "dist/pack-preview-helper-app/**/*",
-      "dist/main/pack-preview-helper.js",
       "dist/main/pack-build-worker.js",
       "dist/main/package.json",
       "dist/main/pack-build-worker.manifest.json",

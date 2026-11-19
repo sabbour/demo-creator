@@ -21,6 +21,7 @@ import { welcomeChatChannels } from "../shared/welcome-chat.js";
 import { packCreatorIpcChannels as packChannels } from "../shared/pack-creator-ipc.js";
 import { packIconCollectionIpcChannels as iconPackChannels } from "../shared/pack-icon-collection-ipc.js";
 import { packPreviewSettingsChannels as previewChannels, packPreviewSettingsStatusSchemaV1 } from "../shared/pack-preview-settings.js";
+import { packPreviewLayoutChannel, packPreviewLayoutSchemaV1 } from "../shared/pack-preview-layout.js";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
 import type { PackIconCollectionWorkspaceSnapshotV2 } from "../shared/pack-icon-collection.js";
 import {
@@ -53,6 +54,9 @@ const api: DesktopApi = {
     const handler = (_event: Electron.IpcRendererEvent, value: unknown) => listener(packPreviewSettingsStatusSchemaV1.parse(value));
     ipcRenderer.on(previewChannels.changed, handler);
     return () => ipcRenderer.removeListener(previewChannels.changed, handler);
+  },
+  setPackPreviewLayout: async (layout) => {
+    await ipcRenderer.invoke(packPreviewLayoutChannel, packPreviewLayoutSchemaV1.parse(layout));
   },
   createPackWorkspace: (brief) => ipcRenderer.invoke(packChannels.create, brief),
   createPackIconCollection: (intake) => ipcRenderer.invoke(iconPackChannels.create, intake),

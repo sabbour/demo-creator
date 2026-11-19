@@ -898,6 +898,40 @@ test("Pack reference uses its own owner, browser controls, and isolated profile"
   await assert.rejects(() => stat(h.profile), { code: "ENOENT" });
 });
 
+test("Pack browser can hand control to the agent and remains navigable", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 40, height: 40, sequence: 1, overlayEpoch: 0
+  });
+  await h.controller.navigateReference(
+    h.window,
+    opened.browserId,
+    "https://iconcloud.design/",
+  );
+  h.host.navigationCompleted?.();
+  await new Promise((resolve) => setImmediate(resolve));
+  const shared = await h.controller.giveControlBack(h.window, opened.browserId, opened.controlEpoch);
+  assert.equal(shared.controlState, "agent");
+  assert.deepEqual(h.controller.agentControlTarget(h.window), {
+    browserId: opened.browserId,
+    port: 43210,
+  });
+  const navigated = await h.controller.navigateReference(
+    h.window,
+    opened.browserId,
+    "https://iconcloud.design/",
+  );
+  assert.equal(h.host.referenceUrl, "https://iconcloud.design/");
+  assert.equal(navigated.navigationStatus, "loaded");
+});
+
 test("Pack preview resources cannot use the reference Browser Canvas path", async (t) => {
   const h = await makePackBrowserHarness(t, async () => "pack-preview://scope/index.html");
   await assert.rejects(

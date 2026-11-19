@@ -323,6 +323,7 @@ export interface PackCreatorWorkspaceOptions {
   createEvidenceStore(window: ReferenceBrowserWindow): PackCreatorEvidenceStore;
   browserOwners: PackCreatorBrowserOwnerRegistry;
   workspaceOwnerDirectory: string | ((workspaceId: string) => string);
+  iconWorkspaceOwnerDirectory?: string | ((workspaceId: string) => string);
   captureBrowser?(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCapture>;
   decodeImage?(bytes: Uint8Array): { width: number; height: number } | null;
   builder?: Pick<PackBuildService, "build">;
@@ -2724,11 +2725,29 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     snapshot: PackIconCollectionWorkspaceSnapshotV2,
   ): void {
+    const directory = this.options.iconWorkspaceOwnerDirectory;
+    if (directory !== undefined) {
+      this.options.browserOwners.bind(
+        window,
+        snapshot.workspaceId,
+        snapshot.revision,
+        typeof directory === "function" ? directory(snapshot.workspaceId) : directory,
+      );
+    }
     const active = this.activePackChatRequests.get(window);
     if (active?.workspace.kind === "icons" &&
         active.review.binding.workspaceId === snapshot.workspaceId &&
         active.review.binding.expectedWorkspaceRevision !== snapshot.revision) {
       active.controller.abort();
+    }
+  }
+
+  releaseIconCollectionOwner(window: ReferenceBrowserWindow, bindingValue: unknown): void {
+    const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
+    const owner = this.options.browserOwners.getBinding(window);
+    if (owner?.workspaceId === binding.workspaceId &&
+        owner.revision === binding.expectedWorkspaceRevision) {
+      this.options.browserOwners.clear(window);
     }
   }
 

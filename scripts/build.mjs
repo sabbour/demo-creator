@@ -153,15 +153,6 @@ await build({
 });
 
 await build({
-  entryPoints: ["src/main/pack-preview-helper.ts"],
-  bundle: true,
-  platform: "node",
-  format: "cjs",
-  target: "node20.19",
-  external: ["electron", "@microsoft/mxc-sdk"],
-  outfile: "dist/main/pack-preview-helper.js"
-});
-await build({
   entryPoints: ["src/main/pack-build-worker-entry.ts"],
   bundle: true,
   platform: "node",
@@ -192,8 +183,6 @@ if (process.platform === "win32") {
     }))
   }, null, 2) + "\n");
 }
-await mkdir(resolve(output, "pack-preview-helper-app"), { recursive: true });
-await cp("src/main/pack-preview-helper-app/package.json", "dist/pack-preview-helper-app/package.json");
 await build({
   entryPoints: ["src/preload/pack-preview.ts"],
   bundle: true,

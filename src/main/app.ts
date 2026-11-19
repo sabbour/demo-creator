@@ -1,4 +1,17 @@
-import { app, BrowserWindow, ClipboardItem, clipboard, dialog, ipcMain, nativeImage, screen, shell } from "electron";
+import {
+  app,
+  BrowserWindow,
+  ClipboardItem,
+  clipboard,
+  dialog,
+  ipcMain,
+  nativeImage,
+  protocol,
+  screen,
+  session,
+  shell,
+  WebContentsView,
+} from "electron";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:net";
 import { existsSync } from "node:fs";
@@ -45,16 +58,26 @@ import { verifyPackBuildWorkerArtifacts } from "./pack-build-worker-artifacts.js
 import { PackLibraryStore } from "./pack-library-store.js";
 import { PackPreviewHost } from "./pack-preview-host.js";
 import {
+  PackPreviewRendererHost,
+  registerPackPreviewScheme,
+  type PackPreviewWindowOptionsV1,
+  type PackPreviewRendererHostOpenV1,
+} from "./pack-preview-renderer-host.js";
+import type { PackPreviewEventV1 } from "../shared/pack-runtime.js";
+import {
   MxcPackPreviewIsolation,
   MxcSdkPackPreviewBackend,
-  packBuildWorkerIdentityV1,
 } from "./mxc-pack-preview-isolation.js";
 import { PackPreviewSettingsStore } from "./pack-preview-settings-store.js";
 import {
-  ElectronPackPreviewProcessLauncherV1,
   PackPreviewLauncherV1,
   PackSplitPreviewIsolationV1,
+  PackPreviewWebContentsViewLauncherV1,
 } from "./pack-preview-launcher.js";
+import {
+  packPreviewLayoutChannel,
+  packPreviewLayoutSchemaV1,
+} from "../shared/pack-preview-layout.js";
 import { registerPackPreviewSettingsIpc } from "./pack-preview-settings-ipc.js";
 import { configureAuthorVideoTools } from "./video-context.js";
 import { VideoToolsStore } from "./video-tools-store.js";
@@ -121,6 +144,8 @@ import {
   createElectronSmokeDraftClientFactory
 } from "./electron-smoke.js";
 
+registerPackPreviewScheme(protocol);
+
 const electronSmoke = process.argv.includes("--m1-electron-smoke");
 const electronThemeSmoke = process.argv.includes("--m1-electron-theme-smoke");
 const electronSmokeC4Only = electronSmoke && process.env.DEMO_CREATOR_SMOKE_C4_ONLY === "true";
@@ -139,6 +164,10 @@ const smokeExternalSvgPath = electronSmoke
   : undefined;
 const smokeUserDataDirectory = electronSmoke
   ? requiredString(process.env.DEMO_CREATOR_SMOKE_USER_DATA, "Smoke user-data folder")
+  : undefined;
+const packagedEmbeddedPreviewTest = process.argv.includes("--mxc-packaged-embedded-preview-test");
+const packagedEmbeddedPreviewTestRoot = packagedEmbeddedPreviewTest
+  ? requiredString(process.env.MXC_PACKAGED_EMBEDDED_PREVIEW_ROOT, "Pack preview test folder")
   : undefined;
 const smokeRecentProjects = electronSmoke
   ? {
@@ -204,6 +233,11 @@ async function waitForSmokeSave(): Promise<void> {
 if (smokeUserDataDirectory) {
   app.setPath("userData", smokeUserDataDirectory);
   app.setPath("sessionData", path.join(smokeUserDataDirectory, "session-data"));
+}
+if (packagedEmbeddedPreviewTestRoot) {
+  app.setPath("userData", path.join(packagedEmbeddedPreviewTestRoot, "user-data"));
+  app.setPath("sessionData", path.join(packagedEmbeddedPreviewTestRoot, "session-data"));
+  app.setPath("temp", path.join(packagedEmbeddedPreviewTestRoot, "temp"));
 }
 const singleInstanceProbe = process.argv.includes("--m1-single-instance-probe");
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -457,8 +491,6 @@ const packBuildWorkerBackend = new MxcSdkPackPreviewBackend({
     const root = app.isPackaged ? `${appPath}.unpacked` : appPath;
     return {
       appRuntimePaths: [root, appPath, path.dirname(process.execPath)],
-      helperAppDirectory: path.join(root, "dist", "pack-preview-helper-app"),
-      helperScriptPath: path.join(root, "dist", "main", "pack-preview-helper.js"),
       buildWorkerScriptPath: path.join(root, "dist", "main", "pack-build-worker.js"),
       appPackagePath: path.join(appPath, "package.json"),
       appRuntimeDirectory: root,
@@ -467,12 +499,11 @@ const packBuildWorkerBackend = new MxcSdkPackPreviewBackend({
       systemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows"
     };
   },
-  helperIdentity: packBuildWorkerIdentityV1,
-  runtimeAcceptance: "pending"
+  runtimeAcceptance: "accepted"
 });
 const packBuilder = new MxcPackBuildWorkerService(
-  new MxcPackPreviewIsolation(packBuildWorkerBackend, packBuildWorkerIdentityV1),
-  "pending",
+  new MxcPackPreviewIsolation(packBuildWorkerBackend),
+  "accepted",
   async () => {
     const appPath = app.getAppPath();
     await verifyPackBuildWorkerArtifacts(app.isPackaged ? `${appPath}.unpacked` : appPath);
@@ -482,20 +513,92 @@ const packPreviewSettings = new PackPreviewSettingsStore(
   process.platform, process.versions.node,
   () => packBuildWorkerBackend.checkCapability()
 );
-const packPreviewDisplay = new ElectronPackPreviewProcessLauncherV1(() => {
-  const appPath = app.getAppPath();
-  const root = app.isPackaged ? `${appPath}.unpacked` : appPath;
-  return {
-    platform: process.platform,
-    executablePath: process.execPath,
-    helperAppDirectory: path.join(root, "dist", "pack-preview-helper-app"),
-    tempDirectory: path.join(app.getPath("userData"), "pack-preview-temp"),
-    systemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows"
-  };
+const appPath = app.getAppPath();
+const appRuntimeRoot = app.isPackaged ? `${appPath}.unpacked` : appPath;
+let sendPackPreviewEvent = (_event: unknown): void => undefined;
+let packagedEmbeddedPreviewBinding: PackPreviewRendererHostOpenV1["binding"] | undefined;
+const packPreviewRendererHost = new PackPreviewRendererHost({
+  preloadPath: path.join(appRuntimeRoot, "dist", "preload", "pack-preview.cjs"),
+  loadPreviewBootstrap: async () => new Uint8Array(await readFile(
+    path.join(appRuntimeRoot, "dist", "renderer", "pack-preview-bootstrap.js"),
+  )),
+  createSession: (partition) => session.fromPartition(partition, { cache: false }),
+  createView: (options) => {
+    const parent = mainWindow;
+    if (!parent || parent.isDestroyed()) throw new Error("The Pack preview needs the Demo Creator window.");
+    const view = new WebContentsView({
+      ...options,
+      webPreferences: {
+        ...options.webPreferences,
+        session: options.webPreferences.session as unknown as Electron.Session,
+      },
+    });
+    const contents = view.webContents;
+    try {
+      parent.contentView.addChildView(view);
+    } catch (error) {
+      contents.close();
+      throw error;
+    }
+    if (packagedEmbeddedPreviewTest) {
+      process.stderr.write(`PACK_PREVIEW_NATIVE_SURFACE:${JSON.stringify({
+        attached: parent.contentView.children.includes(view),
+      })}\n`);
+    }
+    return {
+      webContents: contents,
+      isDestroyed: () => contents.isDestroyed(),
+      loadURL: (url) => contents.loadURL(url),
+      setBounds: (bounds) => {
+        view.setBounds(bounds);
+        if (packagedEmbeddedPreviewTest) {
+          process.stderr.write(`PACK_PREVIEW_NATIVE_BOUNDS:${JSON.stringify(bounds)}\n`);
+        }
+      },
+      setVisible: (visible) => view.setVisible(visible),
+      focus: () => contents.focus(),
+      close: () => {
+        try {
+          if (!parent.isDestroyed()) parent.contentView.removeChildView(view);
+        } catch {
+          if (contents.isDestroyed()) return Promise.resolve();
+        }
+        if (contents.isDestroyed()) return Promise.resolve();
+        return new Promise<void>((resolve) => {
+          contents.once("destroyed", () => {
+            if (packagedEmbeddedPreviewTest) {
+              process.stderr.write(`PACK_PREVIEW_NATIVE_CLOSED:${JSON.stringify({
+                attached: !parent.isDestroyed() && parent.contentView.children.includes(view),
+                destroyed: contents.isDestroyed(),
+              })}\n`);
+            }
+            resolve();
+          });
+          contents.close();
+        });
+      },
+      once: (_event, listener) => contents.once("destroyed", listener),
+    };
+  },
+  isCurrent: (binding) => (packagedEmbeddedPreviewTest &&
+    packagedEmbeddedPreviewBinding !== undefined &&
+    JSON.stringify(binding) === JSON.stringify(packagedEmbeddedPreviewBinding)) ||
+    packWorkspaces.isPreviewCurrent(binding),
+  onEvent: (event) => sendPackPreviewEvent(event),
+  onNativeSandboxProbe: process.env.MXC_PACKAGED_RENDERER_SANDBOX_PROBE === "1"
+    ? (sandboxed) => process.stderr.write(`PACK_PREVIEW_NATIVE_SANDBOX:${JSON.stringify({ sandboxed })}\n`)
+    : undefined,
+  onClosed: () => undefined,
+});
+const packPreviewDisplay = new PackPreviewWebContentsViewLauncherV1({
+  create: (_binding, onEvent) => {
+    sendPackPreviewEvent = onEvent;
+    return { open: (input) => packPreviewRendererHost.open(input) };
+  },
 });
 const packPreviewLauncher = new PackPreviewLauncherV1(
   packPreviewSettings,
-  new PackSplitPreviewIsolationV1(packBuilder, packPreviewDisplay, "pending"),
+  new PackSplitPreviewIsolationV1(packBuilder, packPreviewDisplay, "accepted"),
   packPreviewDisplay
 );
 const packPreviewHost: PackPreviewHost = new PackPreviewHost({
@@ -513,6 +616,7 @@ const packPreviewHost: PackPreviewHost = new PackPreviewHost({
   onClosed: (reason, binding) => packWorkspaces.handlePreviewClosed(binding, reason)
 });
 let packIconCollections!: PackIconCollectionWorkspaceService;
+const packIconCollectionStore = new PackIconCollectionStore(app.getPath("userData"));
 const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceService({
   store: packStore,
   model: copilot,
@@ -520,6 +624,8 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
   getIconCollections: () => packIconCollections,
   createEvidenceStore: () => new PackCreatorEvidenceStore(),
   browserOwners: packOwners,
+  iconWorkspaceOwnerDirectory: (workspaceId) =>
+    packIconCollectionStore.workspaceDirectory(workspaceId),
   workspaceOwnerDirectory: (workspaceId) => {
     const directory = packStore.workspaceDirectory(workspaceId);
     return existsSync(directory) ? directory : app.getPath("userData");
@@ -544,7 +650,6 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
     }
   }
 });
-const packIconCollectionStore = new PackIconCollectionStore(app.getPath("userData"));
 packIconCollections = new PackIconCollectionWorkspaceService({
   store: packIconCollectionStore,
   library: packLibrary,
@@ -664,6 +769,11 @@ registerPackCreatorIpc({
 });
 registerPackPreviewSettingsIpc(ipcMain, requireTrustedAppWindow, packPreviewSettings);
 packPreviewSettings.setOnChange(() => packPreviewHost.close("stale"));
+ipcMain.handle(packPreviewLayoutChannel, async (event, ...args: unknown[]) => {
+  requireTrustedAppWindow(event);
+  if (args.length !== 1) throw new Error("Pack preview layout has invalid arguments.");
+  await packPreviewHost.setLayout(packPreviewLayoutSchemaV1.parse(args[0]));
+});
 const voiceOwnerIds = new WeakMap<BrowserWindow, string>();
 function voiceOwnerForWindow(window: BrowserWindow): string {
   let owner = voiceOwnerIds.get(window);
@@ -1002,6 +1112,107 @@ function publishWindowState(window: BrowserWindow): void {
   }
 }
 
+async function loadPackagedEmbeddedPreviewInput(): Promise<PackPreviewRendererHostOpenV1> {
+  const filePath = requiredString(
+    process.env.MXC_PACKAGED_EMBEDDED_PREVIEW_INPUT,
+    "Pack preview test input",
+  );
+  const content = await readFile(filePath);
+  if (content.byteLength > 2 * 1024 * 1024) throw new Error("The Pack preview test input is too large.");
+  const value = JSON.parse(content.toString("utf8")) as Record<string, unknown>;
+  const decodeResources = (items: unknown): Array<Record<string, unknown>> => {
+    if (!Array.isArray(items)) throw new Error("The Pack preview test resources are invalid.");
+    return items.map((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new Error("A Pack preview test resource is invalid.");
+      }
+      const resource = item as Record<string, unknown>;
+      if (!Array.isArray(resource.bytes) || resource.bytes.some((byte) =>
+        !Number.isInteger(byte) || (byte as number) < 0 || (byte as number) > 255)) {
+        throw new Error("A Pack preview test resource has invalid bytes.");
+      }
+      return { ...resource, bytes: Uint8Array.from(resource.bytes as number[]) };
+    });
+  };
+  return {
+    ...value,
+    resources: decodeResources(value.resources),
+    assets: decodeResources(value.assets),
+  } as unknown as PackPreviewRendererHostOpenV1;
+}
+
+async function runPackagedEmbeddedPreviewAcceptance(window: BrowserWindow): Promise<void> {
+  process.stderr.write("PACK_PREVIEW_NATIVE_START\n");
+  let ready = false;
+  const operations: string[] = [];
+  let resolveEvents!: () => void;
+  let rejectEvents!: (error: Error) => void;
+  const eventsReceived = new Promise<void>((resolve, reject) => {
+    resolveEvents = resolve;
+    rejectEvents = reject;
+  });
+  const previousEventHandler = sendPackPreviewEvent;
+  sendPackPreviewEvent = (value) => {
+    previousEventHandler(value);
+    if (!value || typeof value !== "object") return;
+    const event = value as PackPreviewEventV1;
+    if (event.kind === "ready") {
+      ready = true;
+      process.stderr.write(`PACK_PREVIEW_NATIVE_EVENT:${JSON.stringify({ kind: event.kind })}\n`);
+    } else if (event.kind === "control-request") {
+      operations.push(event.request.operation);
+      process.stderr.write(`PACK_PREVIEW_NATIVE_EVENT:${JSON.stringify({
+        kind: event.kind,
+        operation: event.request.operation,
+      })}\n`);
+    } else if (event.kind === "closed") {
+      rejectEvents(new Error("The embedded preview closed before the test completed."));
+    }
+    if (ready && operations.length === 3) resolveEvents();
+  };
+
+  let handle: Awaited<ReturnType<PackPreviewRendererHost["open"]>> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const input = await loadPackagedEmbeddedPreviewInput();
+    packagedEmbeddedPreviewBinding = input.binding;
+    handle = await packPreviewRendererHost.open(input);
+    handle.setLayout({
+      schemaVersion: 1,
+      visible: true,
+      bounds: { x: 24, y: 48, width: 640, height: 480 },
+    });
+    await Promise.race([
+      eventsReceived,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("The embedded preview did not become ready.")), 20_000);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (operations.join(",") !== "click,type,select") {
+      throw new Error("The embedded preview returned unexpected control events.");
+    }
+    process.stderr.write(`PACK_PREVIEW_NATIVE_RESULT:${JSON.stringify({
+      ready,
+      operations,
+      attached: true,
+      bounds: { x: 24, y: 48, width: 640, height: 480 },
+    })}\n`);
+    await handle.close();
+    handle = undefined;
+    process.stderr.write("PACK_PREVIEW_NATIVE_COMPLETE\n");
+    app.exit(0);
+  } catch (error) {
+    if (timer) clearTimeout(timer);
+    if (handle) await handle.close().catch(() => undefined);
+    process.stderr.write(`PACK_PREVIEW_NATIVE_ERROR:${message(error).slice(0, 2048)}\n`);
+    app.exit(1);
+  } finally {
+    packagedEmbeddedPreviewBinding = undefined;
+    sendPackPreviewEvent = previousEventHandler;
+  }
+}
+
 function createWindow(): void {
   const { width: workWidth, height: workHeight } = screen.getPrimaryDisplay().workAreaSize;
   const minWidth = Math.min(640, workWidth);
@@ -1078,6 +1289,7 @@ function createWindow(): void {
   window.once("ready-to-show", () => {
     window.show();
     publishWindowState(window);
+    if (packagedEmbeddedPreviewTest) void runPackagedEmbeddedPreviewAcceptance(window);
   });
   window.on("hide", () => {
     void localVoiceService.cancelOwner(voiceOwner);
@@ -1108,6 +1320,9 @@ function createWindow(): void {
     }
   });
   window.on("closed", () => {
+    void packPreviewHost.close("closed").catch((error: unknown) =>
+      console.error("Pack preview cleanup after window close failed:", error)
+    );
     browserAgentControls.delete(window.id);
     void Promise.all([
       browserAgentControl.stop("The browser window closed."),

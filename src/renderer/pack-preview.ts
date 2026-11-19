@@ -79,7 +79,7 @@ export function createPackPreviewSettingsControl(
     if (settings) {
       const isolationUnavailable = settings.mode === "isolated" && settings.effectiveMode !== "split-sandboxed";
       const currentMode = settings.mode === "non-isolated"
-        ? "Pack previews run without isolation for this app session."
+        ? "Pack previews bypass MXC runtime acceptance for this app session. The renderer remains sandboxed."
         : settings.effectiveMode === "split-sandboxed"
           ? `Pack builds run in MXC. Generated browser code runs in a separate Chromium-sandboxed renderer outside MXC. ${settings.capability.reason}`
           : `Isolated preview is selected, but isolation is unavailable. Preview is blocked. ${settings.capability.reason}`;
@@ -95,7 +95,7 @@ export function createPackPreviewSettingsControl(
       }
 
       if (settings.mode === "non-isolated") {
-        warningCallouts.push(fluentWarningCallout("Pack preview runs without isolation as an ordinary Windows process."));
+        warningCallouts.push(fluentWarningCallout("Pack preview does not count toward MXC runtime acceptance."));
       }
     } else {
       const status = document.createElement("p");
@@ -241,9 +241,7 @@ export function renderPackPreview(
   section.append(openButton);
 
   const view = document.createElement("div");
-  view.className = "pack-preview-helper-view";
-  view.setAttribute("role", "region");
-  view.setAttribute("aria-label", "Isolated Pack helper preview");
+  view.className = "pack-preview-view";
   const status = document.createElement("p");
   status.className = "pack-preview-status";
   status.setAttribute("role", "status");
@@ -264,9 +262,14 @@ export function renderPackPreview(
   const helperMessage = document.createElement("p");
   helperMessage.className = "pack-panel-hint";
   helperMessage.textContent = snapshot.preview.status === "ready"
-    ? "Inspect the rendered component in the isolated helper window."
-    : "Component source runs in the isolated helper window.";
+    ? "The component runs in the sandboxed Pack workspace view."
+    : "Component source runs only while the preview is open.";
   view.append(helperMessage);
+  const viewport = document.createElement("div");
+  viewport.className = "pack-preview-viewport";
+  viewport.setAttribute("role", "region");
+  viewport.setAttribute("aria-label", "Sandboxed Pack component preview");
+  view.append(viewport);
   section.append(view);
 
   section.append(settingsControl);
@@ -280,7 +283,7 @@ export function renderPackPreview(
   section.append(mode);
 
   const explanation = document.createElement("p");
-  explanation.textContent = "Pack source runs in the selected helper process. This panel reports its main-process status.";
+  explanation.textContent = "Pack source runs in a sandboxed renderer inside the Pack workspace. This panel reports main-process status.";
   section.append(explanation);
 
   if (snapshot.preview.status !== "not-run" && snapshot.preview.findings.length > 0) {

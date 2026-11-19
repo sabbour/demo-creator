@@ -132,6 +132,7 @@ test("stale preview cleanup failures are reported without changing the new works
       assert.deepEqual(reports, ["Pack preview cleanup could not be confirmed."]);
       assert.equal(service.currentSnapshot().revision, updated.revision);
       assert.equal(service.currentSnapshot().preview.status, "not-run");
+      assert.ok((service as unknown as { activePreview: unknown }).activePreview);
     } finally {
       console.error = previousError;
     }

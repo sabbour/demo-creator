@@ -20,7 +20,6 @@ import {
 } from "../src/main/mxc-pack-preview-isolation.js";
 import { MxcPackBuildWorkerService } from "../src/main/pack-build-worker.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
-import { ElectronPackPreviewProcessLauncherV1 } from "../src/main/pack-preview-launcher.js";
 import {
   PackBuildWorkerDecoderV1,
   encodePackBuildWorkerFrameV1,
@@ -30,8 +29,6 @@ import {
 import {
   encodePackPreviewProcessFrame,
   PackPreviewProcessDecoderV1,
-  type PackPreviewProcessLeaseV1,
-  type PackPreviewProcessPipeV1,
 } from "../src/shared/pack-preview-process.js";
 import { applyPackLocalControl } from "../src/shared/pack-validation.js";
 import {
@@ -43,7 +40,6 @@ import {
 import type {
   PackLocalSnapshotV1,
   PackPreviewBindingV1,
-  PackPreviewEventV1,
 } from "../src/shared/pack-runtime.js";
 import {
   makeBinding,
@@ -141,8 +137,7 @@ test("MXC processcontainer denies a host canary and host loopback, then cleans i
     assert.equal(sdk.getPlatformSupport().isSupported, true);
     const runtimePaths = {
       appRuntimePaths: [dirname(process.execPath)],
-      helperAppDirectory: join(dirname(process.execPath), "dist", "pack-preview-helper-app"),
-      helperScriptPath: join(dirname(process.execPath), "dist", "main", "pack-preview-helper.js"),
+      buildWorkerScriptPath: join(dirname(process.execPath), "dist", "main", "pack-build-worker.js"),
       executablePath: process.execPath,
       tempDirectory: ownedRoot,
       systemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows",
@@ -301,7 +296,6 @@ test("the packaged Pack build worker builds synthetic input inside MXC", {
     const backend = new MxcSdkPackPreviewBackend({
       getRuntimePaths: () => ({ ...packagePaths, tempDirectory: scratchRoot }),
       runtimeAcceptance: "accepted",
-      helperIdentity: packBuildWorkerIdentityV1,
       makeScratchDirectory: async (parent) => {
         const { mkdtemp } = await import("node:fs/promises");
         const directory = await mkdtemp(join(parent, "worker-"));
@@ -350,7 +344,7 @@ test("the packaged Pack build worker builds synthetic input inside MXC", {
       },
     };
     worker = new MxcPackBuildWorkerService(
-      new MxcPackPreviewIsolation(observedBackend, packBuildWorkerIdentityV1),
+      new MxcPackPreviewIsolation(observedBackend),
       "accepted",
       async () => {
         const { verifyPackBuildWorkerArtifacts } = await import("../src/main/pack-build-worker-artifacts.js");
@@ -415,25 +409,30 @@ test("the packaged Pack build worker builds synthetic input inside MXC", {
   console.log(JSON.stringify(report));
 });
 
-test("the packaged display helper renders synthetic content outside MXC with Chromium sandboxing", {
+test("the packaged Pack preview renders inside the app-owned WebContentsView", {
   skip: process.env.MXC_NATIVE_TEST_APPROVED !== "1" || process.platform !== "win32",
+  timeout: 90_000,
 }, async () => {
   const packagePaths = await nativePackagePaths();
-  const ownedRoot = join(process.cwd(), `.mxc-packaged-helper-${randomUUID()}`);
-  const scratchRoot = join(ownedRoot, "scratch");
+  const ownedRoot = join(process.cwd(), `.mxc-packaged-embedded-preview-${randomUUID()}`);
+  const inputPath = join(ownedRoot, "preview-input.json");
+  const userProfile = join(ownedRoot, "profile");
+  const appData = join(userProfile, "AppData", "Roaming");
+  const localAppData = join(userProfile, "AppData", "Local");
+  const tempPath = join(ownedRoot, "temp");
   const rendererSockets = new Set<import("node:net").Socket>();
   let rendererNetworkConnections = 0;
   let rendererServer: import("node:net").Server | undefined;
-  let scratchPath: string | undefined;
-  let lease: PackPreviewProcessLeaseV1 | undefined;
-  let helperArguments: string[] = [];
-  let helperDiagnostics = "";
-  let cleanupProof = { displayExited: false, scratchRemoved: false };
+  let previewProcess: ReturnType<typeof spawnProcess> | undefined;
+  let previewStderr = "";
+  let previewStdout = "";
+  let primaryError: unknown;
+  let processExited = false;
+  let scratchRemoved = false;
   let nativeReport: Record<string, unknown> | undefined;
 
   await mkdir(ownedRoot, { recursive: false });
-  await mkdir(scratchRoot, { recursive: false });
-  let primaryError: unknown;
+  await Promise.all([appData, localAppData, tempPath].map((directory) => mkdir(directory, { recursive: true })));
   try {
     rendererServer = await new Promise<import("node:net").Server>((resolve, reject) => {
       const listener = createServer((socket) => {
@@ -447,122 +446,104 @@ test("the packaged display helper renders synthetic content outside MXC with Chr
     const rendererAddress = rendererServer.address();
     assert.ok(rendererAddress && typeof rendererAddress === "object");
     const input = syntheticPreviewInput(`http://127.0.0.1:${rendererAddress.port}/renderer-probe`);
-    const launcher = new ElectronPackPreviewProcessLauncherV1(
-      () => ({
-        platform: process.platform,
-        executablePath: packagePaths.executablePath,
-        helperAppDirectory: packagePaths.helperAppDirectory,
-        tempDirectory: scratchRoot,
-        systemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows",
-      }),
-      ((
-        file: string,
-        args: readonly string[] = [],
-        options: import("node:child_process").SpawnOptions = {},
-      ) => {
-        helperArguments = [...args];
-        const child = spawnProcess(file, args, {
-          ...options,
-          env: { ...options.env, MXC_PACKAGED_RENDERER_SANDBOX_PROBE: "1" },
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        child.stderr?.on("data", (chunk: Uint8Array) => {
-          helperDiagnostics = `${helperDiagnostics}${Buffer.from(chunk).toString("utf8")}`.slice(-8192);
-        });
-        return child;
-      }) as typeof spawnProcess,
-      async (parent) => {
-        const { mkdtemp } = await import("node:fs/promises");
-        scratchPath = await mkdtemp(join(parent, "display-"));
-        return scratchPath;
+    const serializedInput = {
+      binding: input.binding,
+      component: input.component,
+      profile: { profileId: "native-light", width: 1280, height: 800, dpr: 1, uiScale: 100, theme: "light" },
+      build: input.build,
+      entryPath: "build/synthetic-preview.js",
+      snapshot: input.snapshot,
+      resources: [{
+        path: "build/synthetic-preview.js",
+        mimeType: "text/javascript",
+        sha256: digest(input.outputBytes),
+        bytes: [...input.outputBytes],
+      }],
+      assets: [],
+    };
+    await writeFile(inputPath, JSON.stringify(serializedInput), "utf8");
+    previewProcess = spawnProcess(packagePaths.executablePath, ["--mxc-packaged-embedded-preview-test"], {
+      cwd: packagePaths.packageRoot,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        PATH: process.env.PATH ?? "",
+        SystemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows",
+        USERPROFILE: userProfile,
+        APPDATA: appData,
+        LOCALAPPDATA: localAppData,
+        TEMP: tempPath,
+        TMP: tempPath,
+        MXC_PACKAGED_EMBEDDED_PREVIEW_ROOT: ownedRoot,
+        MXC_PACKAGED_EMBEDDED_PREVIEW_INPUT: inputPath,
+        MXC_PACKAGED_RENDERER_SANDBOX_PROBE: "1",
       },
-      async (directory) => rm(directory, { recursive: true, force: true }),
-    );
-    const controller = new AbortController();
-    lease = await launcher.launch({ binding: input.binding, generation: 1, signal: controller.signal });
-    assert.match(lease.identity, /^electron-helper:\d+$/);
-    assert.doesNotMatch(lease.identity, /mxc/i);
-    assert.equal(helperArguments[0], packagePaths.helperAppDirectory);
-    assert.doesNotMatch(helperArguments.join(" "), /--no-sandbox|--disable-gpu/i);
-
-    let writeError: unknown;
-    try {
-      for (const frame of createSyntheticOpenFrames(input)) {
-        await lease.pipe.write(frame, controller.signal);
-      }
-    } catch (error) {
-      writeError = error;
-    }
-    let received: PackPreviewEventV1[] = [];
-    let eventError: unknown;
-    try {
-      received = await readPipeEvents(lease.pipe, controller.signal, input.binding, 4);
-    } catch (error) {
-      eventError = error;
-    }
-    if (writeError) {
-      throw new Error(
-        `The packaged display helper input failed: ${String(writeError)}\n${String(eventError ?? "")}`,
-        { cause: writeError },
-      );
-    }
-    if (eventError) throw eventError;
-    const readyEvent = received.find((event) => event.kind === "ready");
-    assert.ok(readyEvent);
-    assert.equal(readyEvent.componentId, input.component.componentId);
-    assert.deepEqual(readyEvent.binding, input.binding);
-    const controls = received.filter((event) => event.kind === "control-request");
-    assert.deepEqual(controls.map((event) => event.kind === "control-request" ? event.request.operation : ""), [
-      "click", "type", "select",
-    ]);
-    let localSnapshot: PackLocalSnapshotV1 = { fixture: {}, state: input.component.initialState };
-    for (const event of controls) {
-      if (event.kind === "control-request") {
-        localSnapshot = applyPackLocalControl(input.component, localSnapshot, event.request);
-      }
-    }
-    const typedValue = controls[1]?.kind === "control-request"
-      ? (controls[1].request.payload as { value: string }).value
-      : "";
-    assert.deepEqual(localSnapshot.state, {
-      clickCount: 1,
-      typedValue,
-      selectedValue: "blue",
     });
-    assert.match(typedValue, /Electron\/45\.3\.0/);
-    await new Promise((resolve) => setTimeout(resolve, 750));
-    assert.equal(rendererNetworkConnections, 0, "the preview renderer must not reach host loopback");
-    const sandboxLine = helperDiagnostics.match(/PACK_PREVIEW_NATIVE_SANDBOX:(\{[^\r\n]+\})/);
-    assert.ok(sandboxLine, `the packaged helper must report actual renderer preferences: ${helperDiagnostics}`);
-    const sandboxReport = sandboxLine?.[1];
-    assert.ok(sandboxReport);
-    assert.equal(JSON.parse(sandboxReport).sandboxed, true);
+    const child = previewProcess;
+    child.stdout?.on("data", (chunk: Uint8Array) => {
+      previewStdout = `${previewStdout}${Buffer.from(chunk).toString("utf8")}`.slice(-8192);
+    });
+    child.stderr?.on("data", (chunk: Uint8Array) => {
+      previewStderr = `${previewStderr}${Buffer.from(chunk).toString("utf8")}`.slice(-16384);
+    });
+    const exited = await withTimeout(new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+    }), 60_000, "The packaged embedded preview did not exit.");
+    processExited = true;
+    assert.equal(exited.code, 0, `The packaged app exited with code ${exited.code}: ${previewStderr}`);
+    assert.equal(exited.signal, null);
+    assert.match(previewStderr, /PACK_PREVIEW_NATIVE_COMPLETE/);
+    assert.doesNotMatch(previewStderr, /PACK_PREVIEW_NATIVE_ERROR:/);
 
-    await lease.pipe.close();
-    cleanupProof.displayExited = await lease.terminateAndWait();
-    assert.equal(cleanupProof.displayExited, true, "the outside-MXC helper process tree must stop");
-    const processId = Number(lease.identity.slice("electron-helper:".length));
-    assert.equal(await waitForPidExit(processId), true);
-    lease = undefined;
-    cleanupProof.scratchRemoved = !!scratchPath && !await pathExists(scratchPath);
-    assert.equal(cleanupProof.scratchRemoved, true);
+    const resultLine = previewStderr.match(/PACK_PREVIEW_NATIVE_RESULT:(\{[^\r\n]+\})/);
+    const surfaceLine = previewStderr.match(/PACK_PREVIEW_NATIVE_SURFACE:(\{[^\r\n]+\})/);
+    const sandboxLine = previewStderr.match(/PACK_PREVIEW_NATIVE_SANDBOX:(\{[^\r\n]+\})/);
+    const closedLine = previewStderr.match(/PACK_PREVIEW_NATIVE_CLOSED:(\{[^\r\n]+\})/);
+    assert.ok(resultLine, `The embedded preview result is missing: ${previewStderr}`);
+    assert.ok(surfaceLine, `The embedded surface probe is missing: ${previewStderr}`);
+    assert.ok(sandboxLine, `The renderer sandbox probe is missing: ${previewStderr}`);
+    assert.ok(closedLine, `The embedded close probe is missing: ${previewStderr}`);
+    assert.deepEqual(JSON.parse(surfaceLine[1]!), { attached: true });
+    assert.deepEqual(JSON.parse(sandboxLine[1]!), { sandboxed: true });
+    assert.deepEqual(JSON.parse(closedLine[1]!), { attached: false, destroyed: true });
+    const result = JSON.parse(resultLine[1]!) as {
+      ready: boolean;
+      operations: string[];
+      attached: boolean;
+      bounds: { x: number; y: number; width: number; height: number };
+    };
+    assert.equal(result.ready, true);
+    assert.deepEqual(result.operations, ["click", "type", "select"]);
+    assert.equal(result.attached, true);
+    assert.deepEqual(result.bounds, { x: 24, y: 48, width: 640, height: 480 });
+    assert.equal(rendererNetworkConnections, 0, "the renderer must not reach host loopback");
     nativeReport = {
-      backend: "outside-mxc-electron-helper",
+      host: "app-owned WebContentsView",
       electronVersion: "45.3.0",
-      helper: packagePaths.helperAppDirectory,
-      chromiumSandbox: true,
-      response: readyEvent,
-      controlRequests: controls.map((event) => event.kind === "control-request" ? event.request.operation : ""),
-      rendererChecks: ["network APIs unavailable", "file APIs unavailable", "unauthorized IPC rejected"],
+      rendererSandboxed: true,
+      attachedToWindowContentView: true,
+      bounds: result.bounds,
+      ready: result.ready,
+      controlOperations: result.operations,
       rendererNetworkConnections,
-      cleanup: cleanupProof,
+      processExited,
+      stdout: previewStdout || "(empty)",
     };
   } catch (error) {
     primaryError = error;
   }
-  const cleanupErrors = lease ? await cleanupOrdinaryLease(lease) : [];
+  if (previewProcess && !processExited) {
+    try {
+      previewProcess.kill();
+      await withTimeout(new Promise<void>((resolve) => previewProcess!.once("exit", () => resolve())),
+        10_000, "The packaged app did not stop after the acceptance test.");
+      processExited = true;
+    } catch (error) {
+      primaryError ??= error;
+    }
+  }
   for (const socket of rendererSockets) {
-    try { socket.destroy(); } catch (error) { cleanupErrors.push(error); }
+    try { socket.destroy(); } catch (error) { primaryError ??= error; }
   }
   try {
     if (rendererServer?.listening) {
@@ -570,24 +551,20 @@ test("the packaged display helper renders synthetic content outside MXC with Chr
         rendererServer!.close((error) => error ? reject(error) : resolve()),
       );
     }
-  } catch (error) { cleanupErrors.push(error); }
+  } catch (error) { primaryError ??= error; }
   try {
-    await rm(ownedRoot, { recursive: true, force: true });
-    if (await pathExists(ownedRoot)) cleanupErrors.push(new Error("The owned display helper directory remains."));
-  } catch (error) { cleanupErrors.push(error); }
-  try {
-    cleanupProof.scratchRemoved = !scratchPath || !await pathExists(scratchPath);
-    if (!cleanupProof.scratchRemoved) cleanupErrors.push(new Error("The display helper scratch directory remains."));
-  } catch (error) { cleanupErrors.push(error); }
+    await removeOwnedDirectory(ownedRoot);
+    scratchRemoved = !await pathExists(ownedRoot);
+  } catch (error) { primaryError ??= error; }
   const failure = combineNativeTestFailures(
-    "The packaged display helper test failed.",
+    "The packaged embedded preview test failed.",
     primaryError,
-    cleanupErrors,
-    `Helper diagnostics: ${helperDiagnostics || "(empty)"}`,
+    scratchRemoved ? [] : [new Error("The packaged embedded preview scratch directory remains.")],
+    `App stderr: ${previewStderr || "(empty)"}`,
   );
   if (failure) throw failure;
   assert.ok(nativeReport);
-  console.log(JSON.stringify({ ...nativeReport, cleanup: cleanupProof }));
+  console.log(JSON.stringify({ ...nativeReport, scratchRemoved }));
 });
 
 test("the packaged MXC build worker rejects hostile and oversized messages", {
@@ -963,55 +940,11 @@ function syntheticPreviewInput(rendererProbeUrl: string): {
   };
 }
 
-function createSyntheticOpenFrames(input: ReturnType<typeof syntheticPreviewInput>): Uint8Array[] {
-  const resourceId = "synthetic-output";
-  const outputHash = digest(input.outputBytes);
-  return [
-    encodePackPreviewProcessFrame({
-      schemaVersion: 1,
-      binding: input.binding,
-      kind: "resource-start",
-      resourceId,
-      resourceKind: "output",
-      ownerId: input.component.componentId,
-      path: "build/synthetic-preview.js",
-      mimeType: "text/javascript",
-      sha256: outputHash,
-      byteLength: input.outputBytes.byteLength,
-    }),
-    encodePackPreviewProcessFrame({
-      schemaVersion: 1,
-      binding: input.binding,
-      kind: "resource-chunk",
-      resourceId,
-      offset: 0,
-      byteLength: input.outputBytes.byteLength,
-      sha256: outputHash,
-    }, input.outputBytes),
-    encodePackPreviewProcessFrame({
-      schemaVersion: 1,
-      binding: input.binding,
-      kind: "resource-end",
-      resourceId,
-    }),
-    encodePackPreviewProcessFrame({
-      schemaVersion: 1,
-      binding: input.binding,
-      kind: "open",
-      component: input.component,
-      profile: { profileId: "native-light", width: 1280, height: 800, dpr: 1, uiScale: 100, theme: "light" },
-      build: input.build,
-      entryPath: "build/synthetic-preview.js",
-      snapshot: input.snapshot,
-    }),
-  ];
-}
-
 function digest(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-async function nativePackagePaths() {
+async function nativePackagePaths({ verifyBuildManifest = true }: { verifyBuildManifest?: boolean } = {}) {
   const configuredPath = process.env.MXC_PACKAGED_APP_DIR;
   assert.ok(configuredPath, "Set MXC_PACKAGED_APP_DIR to the freshly built candidate package.");
   const packageRoot = resolve(configuredPath);
@@ -1027,8 +960,6 @@ async function nativePackagePaths() {
     appAsar,
     appRuntimeRoot,
     appRuntimePaths: [appRuntimeRoot, appAsar, dirname(executablePath)],
-    helperAppDirectory: join(appRuntimeRoot, "dist", "pack-preview-helper-app"),
-    helperScriptPath: join(appRuntimeRoot, "dist", "main", "pack-preview-helper.js"),
     buildWorkerScriptPath: join(appRuntimeRoot, "dist", "main", "pack-build-worker.js"),
     appPackagePath: join(appAsar, "package.json"),
     appRuntimeDirectory: appRuntimeRoot,
@@ -1037,26 +968,26 @@ async function nativePackagePaths() {
     systemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "C:\\Windows",
   };
   await stat(appAsar);
-  const manifestBytes = extractFile(appAsar, nativeBuildManifestPath.split("/").join(sep));
-  const manifest = parseNativeBuildManifest(manifestBytes);
-  await verifyNativePackageArtifacts(
-    manifest,
-    await nativeBuildInputPaths(process.cwd()),
-    await nativeBuildOutputPaths(process.cwd()),
-    (path) => readFile(join(process.cwd(), ...path.split("/"))),
-    (path) => readFile(join(process.cwd(), ...path.split("/"))),
-    async (path) => {
-      const archivePath = path.split("/").join(sep);
-      const archiveFile = statFile(appAsar, archivePath);
-      return archiveFile.unpacked
-        ? readFile(join(appRuntimeRoot, ...path.split("/")))
-        : extractFile(appAsar, archivePath);
-    },
-  );
+  if (verifyBuildManifest) {
+    const manifestBytes = extractFile(appAsar, nativeBuildManifestPath.split("/").join(sep));
+    const manifest = parseNativeBuildManifest(manifestBytes);
+    await verifyNativePackageArtifacts(
+      manifest,
+      await nativeBuildInputPaths(process.cwd()),
+      await nativeBuildOutputPaths(process.cwd()),
+      (path) => readFile(join(process.cwd(), ...path.split("/"))),
+      (path) => readFile(join(process.cwd(), ...path.split("/"))),
+      async (path) => {
+        const archivePath = path.split("/").join(sep);
+        const archiveFile = statFile(appAsar, archivePath);
+        return archiveFile.unpacked
+          ? readFile(join(appRuntimeRoot, ...path.split("/")))
+          : extractFile(appAsar, archivePath);
+      },
+    );
+  }
   for (const path of [
     executablePath,
-    paths.helperAppDirectory,
-    paths.helperScriptPath,
     paths.buildWorkerScriptPath,
     join(appRuntimeRoot, "dist", "renderer", "pack-preview-bootstrap.js"),
     join(appRuntimeRoot, "dist", "preload", "pack-preview.cjs"),
@@ -1189,30 +1120,6 @@ async function createSyntheticBuildInput(): Promise<{
   return { snapshot, draftPackage };
 }
 
-async function readPipeEvents(
-  pipe: PackPreviewProcessPipeV1,
-  signal: AbortSignal,
-  binding: PackPreviewBindingV1,
-  eventCount: number,
-): Promise<PackPreviewEventV1[]> {
-  const decoder = new PackPreviewProcessDecoderV1();
-  const events: PackPreviewEventV1[] = [];
-  while (events.length < eventCount) {
-    const chunk = await withTimeout(pipe.read(signal), 15_000, "The packaged display helper did not render.");
-    if (chunk === null) {
-      decoder.finish();
-      throw new Error("The packaged display helper exited before rendering.");
-    }
-    for (const frame of decoder.push(chunk)) {
-      assert.equal(frame.header.kind, "event");
-      if (frame.header.kind !== "event") continue;
-      assert.deepEqual(frame.header.event.binding, binding);
-      events.push(frame.header.event);
-    }
-  }
-  return events;
-}
-
 async function withTimeout<T>(promise: Promise<T>, milliseconds: number, message: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -1224,6 +1131,18 @@ async function withTimeout<T>(promise: Promise<T>, milliseconds: number, message
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+  }
+}
+
+async function removeOwnedDirectory(directory: string): Promise<void> {
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    try {
+      await rm(directory, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EBUSY" || attempt === 19) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
   }
 }
 
@@ -1241,30 +1160,6 @@ async function cleanupMxcProcess(
     try { mxcProcess.dispose(); } catch (error) { errors.push(error); }
   }
   try { await removeScratch(); } catch (error) { errors.push(error); }
-  return errors;
-}
-
-async function cleanupOrdinaryLease(
-  lease: PackPreviewProcessLeaseV1,
-  waitForExit: (pid: number) => Promise<boolean> = waitForPidExit,
-): Promise<unknown[]> {
-  const errors: unknown[] = [];
-  try { await lease.pipe.close(); } catch (error) { errors.push(error); }
-  try {
-    if (!await lease.terminateAndWait()) {
-      errors.push(new Error(`The display process tree ${lease.identity} did not stop.`));
-    }
-  } catch (error) {
-    errors.push(error);
-  }
-  const pid = Number(lease.identity.slice("electron-helper:".length));
-  if (!Number.isSafeInteger(pid) || pid <= 0) {
-    errors.push(new Error(`The display helper process identity is invalid: ${lease.identity}`));
-  } else {
-    try {
-      if (!await waitForExit(pid)) errors.push(new Error(`The display helper process ${pid} did not exit.`));
-    } catch (error) { errors.push(error); }
-  }
   return errors;
 }
 
@@ -1343,27 +1238,11 @@ test("native test failures retain startup, cleanup, command, and stderr details"
   assert.match(combined.message, /stderr: early exit/);
 });
 
-test("display helper cleanup reports an owned process that remains alive", async () => {
-  let closed = false;
-  const lease = {
-    identity: "electron-helper:43210",
-    binding: {} as PackPreviewBindingV1,
-    generation: 1,
-    pipe: { async close() { closed = true; }, async read() { return null; }, async write() {} },
-    async terminateAndWait() { return false; },
-  } satisfies PackPreviewProcessLeaseV1;
-  const errors = await cleanupOrdinaryLease(lease, async () => false);
-  assert.equal(closed, true);
-  assert.equal(errors.length, 2);
-  assert.match(String(errors[0]), /electron-helper:43210/);
-  assert.match(String(errors[1]), /43210 did not exit/);
-});
-
-test("native freshness gate rejects a stale unpacked helper artifact", async () => {
-  const sourcePath = "src/main/pack-preview-helper.ts";
-  const outputPath = "dist/main/pack-preview-helper.js";
+test("native freshness gate rejects a stale unpacked Pack build worker", async () => {
+  const sourcePath = "src/main/pack-build-worker-entry.ts";
+  const outputPath = "dist/main/pack-build-worker.js";
   const source = Buffer.from("current source");
-  const output = Buffer.from("current packaged helper");
+  const output = Buffer.from("current packaged worker");
   const record = (path: string, bytes: Uint8Array): NativeBuildArtifactRecord => ({
     path,
     byteLength: bytes.byteLength,
@@ -1383,6 +1262,6 @@ test("native freshness gate rejects a stale unpacked helper artifact", async () 
       async () => output,
       async () => Buffer.from("xurrent packaged helper"),
     ),
-    /Packaged artifact hash mismatch: dist\/main\/pack-preview-helper\.js/,
+    /Packaged artifact hash mismatch: dist\/main\/pack-build-worker\.js/,
   );
 });

@@ -566,7 +566,7 @@
   gap: var(--size100);
 }
 
-.pack-preview-helper-view {
+.pack-preview-view {
   min-width: 0;
   margin-top: var(--size120);
   padding: var(--size120);
@@ -576,8 +576,16 @@
   overflow-wrap: anywhere;
 }
 
-.pack-preview-helper-view > :last-child {
+.pack-preview-view > :last-child {
   margin-bottom: 0;
+}
+
+.pack-preview-viewport {
+  min-height: 320px;
+  overflow: hidden;
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground1);
 }
 
 .pack-disabled-reason {

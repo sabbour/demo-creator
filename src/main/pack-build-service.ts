@@ -113,7 +113,6 @@ function loaderFor(filePath: string): "tsx" | "ts" | "css" | "json" | null {
 
 function sourcePlugin(
   input: PackDraftPackageV1,
-  componentId: string,
   resolveDirectory: string,
 ): Plugin {
   const fileMap = new Map(input.files.map((file) => [file.path, file]));
@@ -124,10 +123,10 @@ function sourcePlugin(
     "react/jsx-dev-runtime": "jsxdev.js",
     "@fluentui/react-components": "fluent.js",
   };
+  const entryComponents = new Map(input.manifest.components.map((component) =>
+    [`__pack_entry__/${component.componentId}.tsx`, component]));
   let runtimePromise: Promise<Map<string, Uint8Array>> | undefined;
-  const component = input.manifest.components.find((item) => item.componentId === componentId)!;
-  const entryPath = `__pack_entry__/${componentId}.tsx`;
-  const imports = [
+  const entrySource = (component: PackManifestV1["components"][number]) => [
     'import React from "react";',
     'import { createRoot } from "react-dom/client";',
     `import Component from "../${component.sourceEntry}";`,
@@ -147,7 +146,7 @@ function sourcePlugin(
         schemaVersion: 1,
         binding,
         kind: "ready",
-        componentId: ${JSON.stringify(componentId)},
+        componentId: ${JSON.stringify(component.componentId)},
       });
     }, []);
     return React.createElement(Component, {
@@ -186,7 +185,7 @@ function sourcePlugin(
     setup(build) {
       build.onResolve({ filter: /.*/ }, (args) => {
         if (args.kind === "entry-point") {
-          if (args.path === entryPath) return { path: entryPath, namespace: "pack-source" };
+          if (entryComponents.has(args.path)) return { path: args.path, namespace: "pack-source" };
           return { errors: [{ text: "Pack entry is outside the declared component." }] };
         }
         if (args.namespace === "pack-runtime") {
@@ -209,13 +208,15 @@ function sourcePlugin(
           return { errors: [{ text: "Only static Pack imports are allowed." }] };
         }
         if (!args.path.startsWith("./") && !args.path.startsWith("../")) {
-          const appRuntimeImport = args.importer === entryPath && args.path === "react-dom/client";
+          const appRuntimeImport = entryComponents.has(args.importer) && args.path === "react-dom/client";
           const allowed = appRuntimeImport || (packStaticImportsV1 as readonly string[]).includes(args.path);
           if (!allowed) return { errors: [{ text: `Pack import "${args.path}" is not allowed.` }] };
           const entry = runtimeEntries[args.path];
-          return entry
-            ? { path: entry, namespace: "pack-runtime" }
-            : { errors: [{ text: `Pack runtime import "${args.path}" is not available.` }] };
+          if (entry) return { path: entry, namespace: "pack-runtime" };
+          if (args.path === "@demo-creator/pack-runtime" || args.path === "@demo-creator/pack-primitives") {
+            return { errors: [{ text: `Pack runtime import "${args.path}" is type-only; use import type.` }] };
+          }
+          return { errors: [{ text: `Pack runtime import "${args.path}" is not available.` }] };
         }
         const resolved = resolveCandidateFile(args.importer, args.path, fileMap);
         if (!resolved) return { errors: [{ text: "Pack import is not a declared source file." }] };
@@ -236,8 +237,9 @@ function sourcePlugin(
           : { errors: [{ text: "The Pack runtime file is not in the artifact manifest." }] };
       });
       build.onLoad({ filter: /.*/, namespace: "pack-source" }, (args) => {
-        if (args.path === entryPath) {
-          return { contents: imports, loader: "tsx", resolveDir: resolveDirectory };
+        const component = entryComponents.get(args.path);
+        if (component) {
+          return { contents: entrySource(component), loader: "tsx", resolveDir: resolveDirectory };
         }
         const file = fileMap.get(args.path);
         const loader = loaderFor(args.path);
@@ -256,22 +258,23 @@ function sourcePlugin(
 
 function buildOptions(
   input: PackDraftPackageV1,
-  componentId: string,
   resolveDirectory: string,
 ): BuildOptions {
   return {
     absWorkingDir: resolveDirectory,
-    entryPoints: { [componentId]: `__pack_entry__/${componentId}.tsx` },
+    entryPoints: Object.fromEntries(input.manifest.components.map((component) =>
+      [component.componentId, `__pack_entry__/${component.componentId}.tsx`])),
     bundle: true,
     write: false,
     outdir: path.resolve(resolveDirectory, ".pack-build-output"),
     entryNames: "build/[name]",
+    chunkNames: "build/chunk-[hash]",
     assetNames: "assets/[name]-[hash]",
     sourcemap: "external",
     sourcesContent: false,
     metafile: true,
     minify: true,
-    splitting: false,
+    splitting: true,
     platform: "browser",
     format: "esm",
     target: "chrome132",
@@ -280,7 +283,7 @@ function buildOptions(
     conditions: ["browser", "production"],
     resolveExtensions: [".tsx", ".ts", ".css", ".json"],
     logLevel: "silent",
-    plugins: [sourcePlugin(input, componentId, resolveDirectory)],
+    plugins: [sourcePlugin(input, resolveDirectory)],
   };
 }
 
@@ -397,7 +400,7 @@ export class PackBuildService {
           target: "chrome132",
           jsx: "automatic",
           production: true,
-          splitting: false,
+          splitting: true,
         },
         diagnostics: [],
         outputs: [],
@@ -424,78 +427,78 @@ export class PackBuildService {
     const sourcePaths = new Set(draftPackage.manifest.files.map((file) => file.path));
     const sourceFiles = new Map(draftPackage.files.map((file) => [file.path, file.bytes]));
     const outputRoot = path.resolve(this.resolveDirectory, ".pack-build-output");
-    const outputs: Array<{ path: string; bytes: Uint8Array; componentId: string }> = [];
+    const outputs: Array<{ path: string; bytes: Uint8Array }> = [];
     const diagnostics: PackDiagnosticV1[] = [];
     const entries = new Map<string, string>();
     let outputBytes = 0;
-    for (const component of inspected.manifest.components) {
-      let context: PackBuildContext | undefined;
-      try {
-        if (signal.aborted) throw new BuildInterrupted("cancelled");
-        const contextPromise = compiler.context(buildOptions(draftPackage, component.componentId, this.resolveDirectory))
-          .then((created) => {
-            context = created;
-            if (signal.aborted || Date.now() >= deadline) {
-              created.cancel();
-              void created.dispose();
-              throw new BuildInterrupted(signal.aborted ? "cancelled" : "timed-out");
-            }
-            return created;
-          });
-        context = await this.withDeadline(contextPromise, deadline, signal);
-        const result = await this.withDeadline(context.rebuild(), deadline, signal, () => context?.cancel());
-        diagnostics.push(...compilerDiagnostics(result, sourcePaths));
-        if (result.errors.length) {
-          return this.failure(basePackage, "failed", "The Pack source did not compile.", diagnostics);
-        }
-        const jsPathPrefix = `build/${component.componentId}.`;
-        for (const output of result.outputFiles ?? []) {
-          const relative = outputPath(outputRoot, output.path);
-          const role = relative && outputRole(relative);
-          if (!relative || !role) {
-            return this.failure(basePackage, "failed", "The Pack compiler returned an unsupported output.", diagnostics);
+    let context: PackBuildContext | undefined;
+    try {
+      if (signal.aborted) throw new BuildInterrupted("cancelled");
+      const contextPromise = compiler.context(buildOptions(draftPackage, this.resolveDirectory))
+        .then((created) => {
+          context = created;
+          if (signal.aborted || Date.now() >= deadline) {
+            created.cancel();
+            void created.dispose();
+            throw new BuildInterrupted(signal.aborted ? "cancelled" : "timed-out");
           }
-          let bytes = output.contents;
-          if (role === "source-map") {
-            const map = JSON.parse(new TextDecoder().decode(bytes)) as { sources: string[]; sourcesContent?: Array<string | null> };
-            map.sourcesContent = map.sources.map((source) => {
-              const prefix = "pack-source:";
-              const file = source.startsWith(prefix) ? sourceFiles.get(source.slice(prefix.length)) : undefined;
-              return file ? new TextDecoder().decode(file) : null;
-            });
-            bytes = new TextEncoder().encode(JSON.stringify(map));
-          }
-          outputBytes += bytes.byteLength;
-          if (outputBytes > packLimitsV1.outputBytes) {
-            return this.failure(basePackage, "failed", "The Pack build output limit was reached.", [
-              ...diagnostics,
-              diagnostic("error", "The Pack build output limit was reached."),
-            ]);
-          }
-          const record = this.fileRecord(relative, role, bytes);
-          outputs.push({ path: relative, bytes, componentId: component.componentId });
-          if (role === "built-js" && relative.startsWith(jsPathPrefix)) entries.set(component.componentId, relative);
-        }
-        if (!entries.has(component.componentId)) {
-          return this.failure(basePackage, "failed", "A Pack component has no emitted JavaScript entry.", diagnostics);
-        }
-      } catch (error) {
-        if (error instanceof BuildInterrupted) {
-          return this.failure(basePackage, error.status, error.status === "cancelled"
-            ? "Pack build was cancelled."
-            : "The Pack build exceeded its time limit.", diagnostics);
-        }
-        return this.failure(basePackage, "failed", safeErrorMessage(error), [
-          ...diagnostics,
-          diagnostic("error", safeErrorMessage(error)),
-        ]);
-      } finally {
-        if (context) await context.dispose().catch(() => undefined);
+          return created;
+        });
+      context = await this.withDeadline(contextPromise, deadline, signal);
+      const result = await this.withDeadline(context.rebuild(), deadline, signal, () => context?.cancel());
+      diagnostics.push(...compilerDiagnostics(result, sourcePaths));
+      if (result.errors.length) {
+        return this.failure(basePackage, "failed", "The Pack source did not compile.", diagnostics);
       }
+      for (const output of result.outputFiles ?? []) {
+        const relative = outputPath(outputRoot, output.path);
+        const role = relative && outputRole(relative);
+        if (!relative || !role) {
+          return this.failure(basePackage, "failed", "The Pack compiler returned an unsupported output.", diagnostics);
+        }
+        let bytes = output.contents;
+        if (role === "source-map") {
+          const map = JSON.parse(new TextDecoder().decode(bytes)) as { sources: string[]; sourcesContent?: Array<string | null> };
+          map.sourcesContent = map.sources.map((source) => {
+            const prefix = "pack-source:";
+            const file = source.startsWith(prefix) ? sourceFiles.get(source.slice(prefix.length)) : undefined;
+            return file ? new TextDecoder().decode(file) : null;
+          });
+          bytes = new TextEncoder().encode(JSON.stringify(map));
+        }
+        outputBytes += bytes.byteLength;
+        if (outputBytes > packLimitsV1.outputBytes) {
+          return this.failure(basePackage, "failed", "The Pack build output limit was reached.", [
+            ...diagnostics,
+            diagnostic("error", "The Pack build output limit was reached."),
+          ]);
+        }
+        outputs.push({ path: relative, bytes });
+        if (role === "built-js") {
+          for (const component of inspected.manifest.components) {
+            if (relative === `build/${component.componentId}.js`) entries.set(component.componentId, relative);
+          }
+        }
+      }
+      if (inspected.manifest.components.some((component) => !entries.has(component.componentId))) {
+        return this.failure(basePackage, "failed", "A Pack component has no emitted JavaScript entry.", diagnostics);
+      }
+    } catch (error) {
+      if (error instanceof BuildInterrupted) {
+        return this.failure(basePackage, error.status, error.status === "cancelled"
+          ? "Pack build was cancelled."
+          : "The Pack build exceeded its time limit.", diagnostics);
+      }
+      return this.failure(basePackage, "failed", safeErrorMessage(error), [
+        ...diagnostics,
+        diagnostic("error", safeErrorMessage(error)),
+      ]);
+    } finally {
+      if (context) await context.dispose().catch(() => undefined);
     }
 
     if (signal.aborted) return this.failure(basePackage, "cancelled", "Pack build was cancelled.", diagnostics);
-    if (!outputs.length || outputs.length > 128) {
+    if (!outputs.length || outputs.length > packLimitsV1.files) {
       return this.failure(basePackage, "failed", "The Pack compiler returned an invalid output set.", diagnostics);
     }
     const buildHash = hashJson([
@@ -513,7 +516,7 @@ export class PackBuildService {
         target: "chrome132",
         jsx: "automatic",
         production: true,
-        splitting: false,
+        splitting: true,
       },
       diagnostics,
       outputs: outputs.map(({ path: outputFilePath, bytes }) =>
@@ -547,7 +550,7 @@ export class PackBuildService {
         target: "chrome132",
         jsx: "automatic",
         production: true,
-        splitting: false,
+        splitting: true,
       },
       diagnostics: diagnostics.slice(0, packLimitsV1.diagnostics),
       outputs: [],
@@ -558,7 +561,7 @@ export class PackBuildService {
 
   private withBuildArtifacts(
     input: PackDraftPackageV1,
-    outputs: Array<{ path: string; bytes: Uint8Array; componentId: string }>,
+    outputs: Array<{ path: string; bytes: Uint8Array }>,
     build: { result: PackBuildResultV1; entries?: Map<string, string> } | null,
   ): PackDraftPackageV1 {
     const buildRoles = new Set(["built-js", "built-css", "source-map"]);
