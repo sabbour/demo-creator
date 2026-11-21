@@ -3,6 +3,7 @@ import { mkdir, lstat, readFile, readdir, rename, rm, unlink, writeFile } from "
 import path from "node:path";
 import {
   packLimitsV1,
+  packLimitsIconCollectionV2,
   packLibraryRecordSchemaV1,
   type PackLibraryRecordV1,
   type PackManifestV1,
@@ -128,8 +129,9 @@ function inspectIconDraft(
     .filter((file) => file.role === "icon-original")
     .map((file) => [file.path, files.get(file.path)!]));
   const inventory = new Map(manifest.files.map((file) => [file.path, file]));
+  const receiptByEvidenceId = new Map(manifest.references.map((entry) => [entry.evidenceId, entry]));
   for (const asset of manifest.assets) {
-    const receipt = manifest.references.find((entry) => entry.evidenceId === asset.evidenceId)!;
+    const receipt = receiptByEvidenceId.get(asset.evidenceId)!;
     const original = originalFiles.get(receipt.filePath);
     const packaged = files.get(asset.filePath);
     const originalMetadata = inventory.get(receipt.filePath);
@@ -517,12 +519,22 @@ export class PackLibraryStore {
     signal?: AbortSignal,
   ): Promise<void> {
     await this.writeRegularFile(path.join(directory, "manifest.yaml"), new TextEncoder().encode(draft.manifestYaml));
+    const directories = new Set<string>();
     for (const file of draft.files) {
-      if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
       const filePath = packPathSchema.parse(file.path);
-      const target = path.join(directory, ...filePath.split("/"));
-      await this.ensureDirectory(path.dirname(target));
-      await this.writeRegularFile(target, file.bytes);
+      directories.add(path.dirname(path.join(directory, ...filePath.split("/"))));
+    }
+    for (const dir of directories) {
+      await this.ensureDirectory(dir);
+    }
+    for (let offset = 0; offset < draft.files.length; offset += 32) {
+      if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
+      const chunk = draft.files.slice(offset, offset + 32);
+      await Promise.all(chunk.map(async (file) => {
+        const filePath = packPathSchema.parse(file.path);
+        const target = path.join(directory, ...filePath.split("/"));
+        await this.writeRegularFile(target, file.bytes);
+      }));
     }
   }
 
@@ -534,12 +546,26 @@ export class PackLibraryStore {
     if (manifest.schemaVersion !== 2 || manifest.kind !== "icon-collection") {
       throw new Error("The accepted Pack is not an icon collection.");
     }
-    const files: PackIconCollectionDraftPackageV2["files"] = [];
+    let totalBytes = 0;
     for (const entry of manifest.files) {
-      const filePath = packPathSchema.parse(entry.path);
-      const bytes = await this.readRegularFile(path.join(directory, ...filePath.split("/")));
-      if (!bytes) throw new Error(`The accepted icon Pack file "${filePath}" is missing.`);
-      files.push({ path: filePath, bytes: new Uint8Array(bytes) });
+      totalBytes += entry.byteCount;
+      if (totalBytes > packLimitsIconCollectionV2.aggregateBytes) {
+        throw new Error("The accepted icon Pack exceeds its aggregate byte limit.");
+      }
+    }
+    const files: PackIconCollectionDraftPackageV2["files"] = [];
+    for (let offset = 0; offset < manifest.files.length; offset += 32) {
+      const chunk = manifest.files.slice(offset, offset + 32);
+      const loaded = await Promise.all(chunk.map(async (entry) => {
+        const filePath = packPathSchema.parse(entry.path);
+        const bytes = await this.readRegularFile(path.join(directory, ...filePath.split("/")));
+        if (!bytes) throw new Error(`The accepted icon Pack file "${filePath}" is missing.`);
+        if (bytes.byteLength !== entry.byteCount) {
+          throw new Error(`The accepted icon Pack file "${filePath}" size changed.`);
+        }
+        return { path: filePath, bytes: new Uint8Array(bytes) };
+      }));
+      files.push(...loaded);
     }
     return { manifest, manifestYaml, files };
   }

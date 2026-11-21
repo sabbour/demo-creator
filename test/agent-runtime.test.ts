@@ -1,0 +1,581 @@
+import assert from "node:assert/strict";
+import { cp, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import type {
+  GetAuthStatusResponse,
+  ModelInfo,
+  SessionConfig,
+  Tool
+} from "@github/copilot-sdk";
+import {
+  assembleAgentTaskRuntime,
+  formatAgentDisclosure,
+  formatAgentTaskSendPrompt,
+  resolveAgentRuntimeDirectory
+} from "../src/main/agent-runtime.js";
+import { ChatService } from "../src/main/chat-service.js";
+import { ProjectStore } from "../src/main/project-store.js";
+import {
+  CopilotService,
+  type DraftClient,
+  type DraftSession
+} from "../src/main/copilot.js";
+import type { PackChatActivityUpdate } from "../src/shared/pack-chat-activity.js";
+import { makeTestDirectory, sampleProject } from "./helpers.js";
+
+function fakeTool(name: string): Tool {
+  return {
+    name,
+    description: `Fake ${name}`,
+    parameters: { type: "object", properties: {}, required: [] },
+    handler: async () => "ok",
+  };
+}
+
+class InspectableClient implements DraftClient {
+  configs: SessionConfig[] = [];
+  prompts: string[] = [];
+  response: unknown = { message: "Done.", a2uiMessages: [] };
+  eventsToEmitOnCreate: Array<{ type: string; agentId?: string; data: Record<string, unknown> }> = [];
+  selectedAgentMode: "from-config" | "missing" | "null-rpc" | "wrong-rpc" = "from-config";
+
+  async start(): Promise<void> {}
+  async stop(): Promise<Error[]> { return []; }
+  async getAuthStatus(): Promise<GetAuthStatusResponse> {
+    return { isAuthenticated: true, authType: "user", host: "https://github.com", login: "alice" };
+  }
+  async listModels(): Promise<ModelInfo[]> {
+    return [{
+      id: "model-live",
+      name: "Live model",
+      capabilities: { supports: { vision: false, reasoningEffort: false }, limits: { max_context_window_tokens: 10_000 } },
+    }];
+  }
+  async createSession(config: SessionConfig): Promise<DraftSession> {
+    this.configs.push(config);
+    for (const event of this.eventsToEmitOnCreate) {
+      config.onEvent?.(event as never);
+    }
+    const mode = this.selectedAgentMode;
+    const canvases = config.canvases ?? [];
+    const extensionId = config.canvasProvider?.id ?? "";
+    return {
+      ...(canvases.length ? {
+        canvasSession: {
+          sessionId: "inspectable-session",
+          rpc: {
+            canvas: {
+              list: async () => ({
+                canvases: canvases.map((canvas) => ({
+                  ...canvas.declaration,
+                  extensionId,
+                  canvasId: canvas.declaration.id,
+                })),
+              }),
+              listOpen: async () => ({ openCanvases: [] }),
+              open: async () => { throw new Error("Not used."); },
+              close: async () => { throw new Error("Not used."); },
+              action: { invoke: async () => { throw new Error("Not used."); } },
+            },
+          },
+        },
+      } : {}),
+      ...(mode === "from-config"
+        ? { getSelectedAgent: async () => config.agent ?? null }
+        : mode === "null-rpc"
+          ? { getSelectedAgent: async () => null }
+          : mode === "wrong-rpc"
+            ? { getSelectedAgent: async () => "unexpected-agent" }
+            : {}),
+      sendAndWait: async (prompt) => {
+        this.prompts.push(prompt);
+        return this.response;
+      },
+      disconnect: async () => {},
+    };
+  }
+}
+
+test("resolves agent-runtime from app root regardless of cwd and from resourcesPath when packaged", () => {
+  const originalCwd = process.cwd();
+  try {
+    process.chdir(path.dirname(originalCwd));
+    const devDir = resolveAgentRuntimeDirectory();
+    assert.equal(devDir, path.join(originalCwd, "resources", "agent-runtime"));
+    const pkgResources = path.join("C:\\Program Files", "Demo Creator", "resources");
+    assert.equal(
+      resolveAgentRuntimeDirectory(pkgResources),
+      path.join(pkgResources, "agent-runtime"),
+    );
+  } finally {
+    process.chdir(originalCwd);
+  }
+});
+
+test("ignores profile front matter configuration and scopes tools and skills per agent and task", async () => {
+  const dir = await makeTestDirectory();
+  const runtimeDir = path.join(dir.path, "agent-runtime");
+  await cp(resolveAgentRuntimeDirectory(), runtimeDir, { recursive: true });
+  // Inject disallowed front-matter keys into pack.agent.md to prove host ignores them.
+  await writeFile(path.join(runtimeDir, "agents", "pack.agent.md"), [
+    "---",
+    "name: pack",
+    "displayName: Pack",
+    "description: Pack profile.",
+    "tools:",
+    "  - bash",
+    "skills:",
+    "  - arbitrary-skill",
+    "model: evil-model",
+    "---",
+    "",
+    "Role instructions for Pack."
+  ].join("\n"));
+
+  try {
+    const allBrowserTools = [
+      "browser_open_tab",
+      "browser_list_tabs",
+      "browser_list_viewports",
+      "browser_set_viewport",
+      "browser_switch_tab",
+      "browser_close_tab",
+      "browser_snapshot",
+      "browser_icon_candidates",
+      "browser_discover_icon_inventory",
+      "browser_click",
+      "browser_type",
+      "browser_press",
+      "browser_scroll",
+      "browser_navigate",
+      "canvas_list_capabilities",
+      "canvas_get_state",
+      "canvas_invoke_action",
+    ].map(fakeTool);
+
+    const demoSingle = assembleAgentTaskRuntime("demo-story-single", {
+      agentRuntimeDirectory: runtimeDir,
+      browserTools: allBrowserTools,
+    });
+    assert.equal(demoSingle.agentName, "demo");
+    assert.deepEqual(demoSingle.skillNames, ["demo-story-a2ui", "demo-shared-browser"]);
+    assert.deepEqual(demoSingle.tools.map((t) => t.name), [
+      "browser_open_tab",
+      "browser_list_tabs",
+      "browser_list_viewports",
+      "browser_set_viewport",
+      "browser_switch_tab",
+      "browser_close_tab",
+      "browser_snapshot",
+      "browser_click",
+      "browser_type",
+      "browser_press",
+      "browser_scroll",
+      "browser_navigate",
+      "canvas_list_capabilities",
+      "canvas_get_state",
+      "canvas_invoke_action",
+    ]);
+
+    const demoBatchNoBrowser = assembleAgentTaskRuntime("demo-story-batch", {
+      agentRuntimeDirectory: runtimeDir,
+      browserTools: [],
+    });
+    assert.equal(demoBatchNoBrowser.enableSkills, false);
+    assert.deepEqual(demoBatchNoBrowser.skillNames, []);
+    assert.equal(demoBatchNoBrowser.profile.skills, undefined);
+
+    const packIcons = assembleAgentTaskRuntime("pack-icons-chat", {
+      agentRuntimeDirectory: runtimeDir,
+      browserTools: allBrowserTools,
+    });
+    assert.equal(packIcons.profile.tools, undefined);
+    assert.equal(packIcons.profile.model, undefined);
+    assert.deepEqual(packIcons.profile.skills, [
+      "pack-canvas-protocol",
+      "pack-icon-target",
+      "pack-shared-browser",
+    ]);
+    assert.equal(packIcons.tools.length, 17);
+    const iconSkill = await readFile(
+      path.join(runtimeDir, "skills", "pack-icon-target", "SKILL.md"),
+      "utf8",
+    );
+    const canvasSkill = await readFile(
+      path.join(runtimeDir, "skills", "pack-canvas-protocol", "SKILL.md"),
+      "utf8",
+    );
+    assert.match(iconSkill, /categorySelector/u);
+    assert.match(iconSkill, /Do not stop after one category/u);
+    assert.match(canvasSkill, /set the initial Pack version to `1\.0\.0`/u);
+    assert.match(canvasSkill, /do not present it as a source release/u);
+
+    const packCandidate = assembleAgentTaskRuntime("pack-candidate", {
+      agentRuntimeDirectory: runtimeDir,
+      browserTools: allBrowserTools,
+    });
+    assert.equal(packCandidate.enableSkills, true);
+    assert.deepEqual(packCandidate.skillNames, [
+      "pack-canvas-protocol",
+      "pack-icon-target",
+      "pack-website-target",
+      "pack-shared-browser",
+    ]);
+  } finally {
+    await dir.cleanup();
+  }
+});
+
+test("Pack target tasks disclose opening tools without an existing browser", () => {
+  const tools = [
+    "browser_open_tab",
+    "browser_list_tabs",
+    "canvas_list_capabilities",
+    "canvas_get_state",
+    "canvas_invoke_action",
+  ].map(fakeTool);
+  for (const taskName of [
+    "pack-intake",
+    "pack-icons-chat",
+    "pack-components-chat",
+    "pack-candidate",
+  ] as const) {
+    const runtime = assembleAgentTaskRuntime(taskName, {
+      agentRuntimeDirectory: resolveAgentRuntimeDirectory(),
+      browserTools: tools,
+    });
+    assert.deepEqual(runtime.tools.map((tool) => tool.name), [
+      "browser_open_tab",
+      "browser_list_tabs",
+      "canvas_list_capabilities",
+      "canvas_get_state",
+      "canvas_invoke_action",
+    ]);
+    assert.ok(runtime.skillNames.includes("pack-shared-browser"));
+  }
+  const demo = assembleAgentTaskRuntime("demo-story-single", {
+    agentRuntimeDirectory: resolveAgentRuntimeDirectory(),
+    browserTools: tools.filter((tool) => tool.name.startsWith("canvas_")),
+  });
+  assert.deepEqual(demo.tools.map((tool) => tool.name), [
+    "canvas_list_capabilities",
+    "canvas_get_state",
+    "canvas_invoke_action",
+  ]);
+});
+
+test("fails explicitly before Send when a required asset is missing, invalid, or symlinked", async (t) => {
+  const dir = await makeTestDirectory();
+  const runtimeDir = path.join(dir.path, "agent-runtime");
+  await cp(resolveAgentRuntimeDirectory(), runtimeDir, { recursive: true });
+  const fake = new InspectableClient();
+  const service = new CopilotService(dir.path, () => fake, undefined, undefined, 120_000, runtimeDir);
+
+  try {
+    await service.check();
+    // Corrupt SKILL.md name mismatch
+    await writeFile(
+      path.join(runtimeDir, "skills", "pack-canvas-protocol", "SKILL.md"),
+      "---\nname: wrong-name\ndescription: Broken.\n---\n\nBody.",
+    );
+    await assert.rejects(
+      () => service.generatePackChatResponse("Update brief", "model-live", [], new AbortController().signal),
+      /mismatched name/,
+    );
+    assert.equal(fake.configs.length, 0);
+
+    // Restore valid skill, then delete system.md
+    await cp(
+      path.join(resolveAgentRuntimeDirectory(), "skills", "pack-canvas-protocol", "SKILL.md"),
+      path.join(runtimeDir, "skills", "pack-canvas-protocol", "SKILL.md"),
+    );
+    await writeFile(path.join(runtimeDir, "system.md"), "   \n");
+    await assert.rejects(
+      () => service.generateWelcomeProject("Create demo", "model-live"),
+      /is empty/,
+    );
+    assert.equal(fake.configs.length, 0);
+
+    // Next valid request still works (requestInFlight was not left stuck)
+    await cp(path.join(resolveAgentRuntimeDirectory(), "system.md"), path.join(runtimeDir, "system.md"));
+    const welcome = await service.generateWelcomeProject("Create demo", "model-live");
+    assert.equal(welcome.message, "Done.");
+    assert.equal(fake.configs.length, 1);
+
+    // Symlinked skill directory is rejected if symlinks can be created
+    const outsideDir = path.join(dir.path, "outside-skill");
+    await mkdir(outsideDir, { recursive: true });
+    await writeFile(path.join(outsideDir, "SKILL.md"), "---\nname: demo-story-a2ui\ndescription: x\n---\n\ndemo-creator.chat.v1");
+    const linkTarget = path.join(runtimeDir, "skills", "demo-story-a2ui");
+    await writeFile(path.join(runtimeDir, "tasks", "demo-story-batch.md"), "Bad {{UNRESOLVED}} template.");
+    assert.throws(
+      () => assembleAgentTaskRuntime("demo-story-batch", { agentRuntimeDirectory: runtimeDir }),
+      /unresolved placeholders/,
+    );
+    try {
+      await cp(linkTarget, path.join(dir.path, "backup-a2ui"), { recursive: true });
+      const fsPromises = await import("node:fs/promises");
+      await fsPromises.rm(linkTarget, { recursive: true, force: true });
+      await symlink(outsideDir, linkTarget, "junction");
+      assert.throws(
+        () => assembleAgentTaskRuntime("demo-story-single", { agentRuntimeDirectory: runtimeDir }),
+        /must be a real directory/,
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EPERM") {
+        t.diagnostic("Skipping symlink check without privilege.");
+      } else {
+        throw error;
+      }
+    }
+  } finally {
+    await service.stop();
+    await dir.cleanup();
+  }
+});
+
+test("records skill-invoked only from runtime skill.invoked events and rejects agent mismatch", async () => {
+  const dir = await makeTestDirectory();
+  const fake = new InspectableClient();
+  const service = new CopilotService(dir.path, () => fake);
+
+  try {
+    await service.check();
+    fake.response = { message: "Updated.", scope: { productName: null, surfaces: null }, a2uiMessages: [] };
+
+    // No skill.invoked emitted -> no skill-invoked activity inferred
+    const updatesWithoutEvent: PackChatActivityUpdate[] = [];
+    await service.generatePackIntakeResponse(
+      "Create pack",
+      "model-live",
+      new AbortController().signal,
+      JSON.stringify({ message: "Create pack", sentinel: "UNTRUSTED_JSON_SENTINEL" }),
+      (u) => updatesWithoutEvent.push(u),
+    );
+    assert.deepEqual(updatesWithoutEvent, []);
+    assert.doesNotMatch(JSON.stringify(fake.configs[0]?.systemMessage ?? ""), /UNTRUSTED_JSON_SENTINEL/);
+    assert.match(fake.prompts[0] ?? "", /UNTRUSTED_JSON_SENTINEL/);
+
+    // Emits subagent.selected + skill.invoked during createSession
+    fake.eventsToEmitOnCreate = [
+      { type: "subagent.selected", data: { agentName: "pack" } },
+      { type: "skill.invoked", data: { name: "pack-canvas-protocol", source: "custom" } },
+      { type: "skill.invoked", data: { name: "pack-canvas-protocol", source: "custom" } },
+      { type: "skill.invoked", data: { name: "unauthorized-skill", source: "custom" } },
+      { type: "skill.invoked", data: { name: "pack-shared-browser", source: "builtin" } },
+    ];
+    const updatesWithEvent: PackChatActivityUpdate[] = [];
+    await service.generatePackIntakeResponse(
+      "Create pack",
+      "model-live",
+      new AbortController().signal,
+      undefined,
+      (u) => updatesWithEvent.push(u),
+    );
+    assert.deepEqual(updatesWithEvent, [{ type: "skill-invoked", skillName: "pack-canvas-protocol" }]);
+
+    // Mismatched agent selection event fails before Send
+    fake.eventsToEmitOnCreate = [
+      { type: "subagent.selected", data: { agentName: "demo" } },
+    ];
+    const sendsBeforeMismatch = fake.prompts.length;
+    await assert.rejects(
+      () => service.generatePackIntakeResponse("Create pack", "model-live", new AbortController().signal),
+      /Expected agent "pack" but runtime selected "demo"/,
+    );
+    assert.equal(fake.prompts.length, sendsBeforeMismatch);
+
+    // Missing selection (neither subagent.selected nor getSelectedAgent) fails closed before Send
+    fake.eventsToEmitOnCreate = [];
+    fake.selectedAgentMode = "missing";
+    await assert.rejects(
+      () => service.generatePackIntakeResponse("Create pack", "model-live", new AbortController().signal),
+      /did not confirm selection of agent "pack" before Send/,
+    );
+    assert.equal(fake.prompts.length, sendsBeforeMismatch);
+
+    // Null getSelectedAgent result fails closed before Send
+    fake.selectedAgentMode = "null-rpc";
+    await assert.rejects(
+      () => service.generatePackIntakeResponse("Create pack", "model-live", new AbortController().signal),
+      /Expected agent "pack" to be selected before Send, but runtime reported "none"/,
+    );
+    assert.equal(fake.prompts.length, sendsBeforeMismatch);
+
+    // Wrong getSelectedAgent result fails closed before Send
+    fake.selectedAgentMode = "wrong-rpc";
+    await assert.rejects(
+      () => service.generatePackIntakeResponse("Create pack", "model-live", new AbortController().signal),
+      /Expected agent "pack" to be selected before Send, but runtime reported "unexpected-agent"/,
+    );
+    assert.equal(fake.prompts.length, sendsBeforeMismatch);
+  } finally {
+    await service.stop();
+    await dir.cleanup();
+  }
+});
+
+test("production paths keep system, agent role, task instructions, and bound data separate without cross-agent leakage", async () => {
+  const dir = await makeTestDirectory();
+  const fake = new InspectableClient();
+  const service = new CopilotService(dir.path, () => fake);
+  const runtimeDir = resolveAgentRuntimeDirectory();
+
+  try {
+    await service.check();
+    const projectDirectory = path.join(dir.path, "project");
+    await mkdir(projectDirectory);
+    const store = new ProjectStore();
+    const project = sampleProject();
+    project.description = "DEMO_PROJECT_SECRET_SENTINEL";
+    await store.create(projectDirectory, project);
+    const chat = new ChatService(store, service, undefined, undefined, async () => {});
+
+    // 1. Demo Story Chat through ChatService (preview + Send)
+    fake.response = {
+      message: "Updated.",
+      story: {
+        cues: [{ id: "cue-1", narration: "Updated cue.", actions: [], componentRef: null }],
+      },
+      a2uiMessages: [],
+    };
+    const preview = await chat.prepareRequest("DEMO_USER_MSG_SENTINEL", "edition-1", "model-live");
+    const expectedDemo = assembleAgentTaskRuntime("demo-story-single", {
+      agentRuntimeDirectory: runtimeDir,
+    });
+    assert.equal(preview.instructions, formatAgentDisclosure(expectedDemo));
+    assert.match(preview.instructions, /^Agent: Demo \(demo\)/u);
+    assert.match(preview.instructions, /Skills: demo-story-a2ui/u);
+    assert.match(preview.instructions, /System instructions:/u);
+    assert.match(preview.instructions, /Agent role instructions:/u);
+    assert.match(preview.instructions, /Task instructions \(sent with request data\):/u);
+
+    const sentDemo = await chat.sendPreparedRequest(preview.consentId);
+    const demoConfig = fake.configs[0]!;
+    const demoSendPrompt = fake.prompts[0]!;
+    assert.equal(demoConfig.agent, "demo");
+    assert.equal(demoConfig.systemMessage?.mode, "customize");
+    assert.equal(demoConfig.systemMessage?.content, expectedDemo.systemInstructions);
+    assert.doesNotMatch(demoConfig.systemMessage?.content ?? "", /Propose an M1 story replacement|DEMO_USER_MSG_SENTINEL|DEMO_PROJECT_SECRET_SENTINEL/);
+    assert.equal(demoConfig.customAgents?.[0]?.prompt, expectedDemo.profile.prompt);
+    assert.deepEqual(demoConfig.customAgents?.[0]?.skills, ["demo-story-a2ui"]);
+    assert.equal(demoSendPrompt, formatAgentTaskSendPrompt(expectedDemo.taskInstructions, preview.prompt));
+    assert.match(demoSendPrompt, /Propose an M1 story replacement/);
+    assert.match(demoSendPrompt, /DEMO_USER_MSG_SENTINEL/);
+
+    // 2. Pack Intake with browser sharing enabled (must not include Demo context)
+    service.setBrowserToolsProvider(() => [fakeTool("browser_snapshot"), fakeTool("browser_icon_candidates")]);
+    fake.response = {
+      message: "Inspected.",
+      scope: { productName: "Fluent", surfaces: null },
+      a2uiMessages: [],
+    };
+    const packContext = JSON.stringify({
+      kind: "components",
+      currentScope: { productName: "Fluent", surfaces: [] },
+      message: "PACK_USER_MSG_SENTINEL",
+    });
+    await service.generatePackIntakeResponse(
+      "PACK_USER_MSG_SENTINEL",
+      "model-live",
+      new AbortController().signal,
+      packContext,
+    );
+    const expectedPack = assembleAgentTaskRuntime("pack-intake", {
+      agentRuntimeDirectory: runtimeDir,
+      browserTools: [fakeTool("browser_snapshot"), fakeTool("browser_icon_candidates")],
+    });
+    const packConfig = fake.configs[1]!;
+    const packSendPrompt = fake.prompts[1]!;
+    assert.equal(packConfig.agent, "pack");
+    assert.equal(packConfig.systemMessage?.content, expectedPack.systemInstructions);
+    assert.equal(packConfig.customAgents?.[0]?.prompt, expectedPack.profile.prompt);
+    assert.deepEqual(packConfig.customAgents?.[0]?.skills, [
+      "pack-canvas-protocol",
+      "pack-icon-target",
+      "pack-website-target",
+      "pack-shared-browser",
+    ]);
+    assert.equal(packSendPrompt, formatAgentTaskSendPrompt(expectedPack.taskInstructions, packContext));
+    assert.match(packSendPrompt, /PACK_USER_MSG_SENTINEL/);
+    assert.doesNotMatch(packSendPrompt, /DEMO_USER_MSG_SENTINEL|DEMO_PROJECT_SECRET_SENTINEL/);
+    assert.doesNotMatch(JSON.stringify(packConfig), /DEMO_USER_MSG_SENTINEL|DEMO_PROJECT_SECRET_SENTINEL/);
+
+    // 3. Disclosure reflects active browser skill when browser is shared
+    const demoDisclosureWithBrowser = service.getTaskInstructions("demo-story-single");
+    assert.match(demoDisclosureWithBrowser, /Skills: demo-story-a2ui, demo-shared-browser/);
+
+    // 4. Prepare-then-send rejects if browser sharing changes between prepare and send
+    let sharedTools: Tool[] = [];
+    service.setBrowserToolsProvider(() => sharedTools);
+    const preparedWithoutBrowser = await chat.prepareRequest("Without browser.", "edition-1", "model-live");
+    assert.match(preparedWithoutBrowser.instructions, /Skills: demo-story-a2ui\n/);
+    sharedTools = [fakeTool("browser_snapshot")];
+    const sessionsBeforeChange = fake.configs.length;
+    await assert.rejects(
+      () => chat.sendPreparedRequest(preparedWithoutBrowser.consentId),
+      /shared browser or agent instructions changed/i,
+    );
+    assert.equal(fake.configs.length, sessionsBeforeChange);
+
+    // Turning browser sharing OFF after preparing with browser ON also rejects before createSession
+    chat.discardCandidate(sentDemo.candidateId);
+    const projectAfter = store.getSavedProject();
+    const savedBatch = await store.save(
+      { ...projectAfter, editions: [...projectAfter.editions, { ...structuredClone(projectAfter.editions[0]!), id: "edition-2", name: "Second" }] },
+      store.getOpenProjectContext().version,
+    );
+    const preparedBatchWithBrowser = await chat.prepareBatchRequest(
+      "With browser.",
+      ["edition-1", "edition-2"],
+      "model-live",
+      savedBatch.version,
+    );
+    assert.match(preparedBatchWithBrowser.instructions, /Skills: demo-shared-browser\n/);
+    sharedTools = [];
+    await assert.rejects(
+      () => chat.sendPreparedBatchRequest(preparedBatchWithBrowser.consentId),
+      /shared browser or agent instructions changed/i,
+    );
+    assert.equal(fake.configs.length, sessionsBeforeChange);
+
+    // Changing browser sharing during beforeSend/resource recheck stops before sendAndWait
+    sharedTools = [];
+    const batchBeforeSend = await chat.prepareBatchRequest(
+      "Check beforeSend.",
+      ["edition-1", "edition-2"],
+      "model-live",
+      savedBatch.version,
+    );
+    // Simulate browser toggling after preflight while sendPreparedBatchRequest's beforeSend runs
+    const originalGetTask = service.getTaskInstructions.bind(service);
+    let callsToTask = 0;
+    service.getTaskInstructions = (taskName) => {
+      callsToTask += 1;
+      if (callsToTask === 2) sharedTools = [fakeTool("browser_snapshot")];
+      return originalGetTask(taskName);
+    };
+    const sendsBeforeToggle = fake.prompts.length;
+    await assert.rejects(
+      () => chat.sendPreparedBatchRequest(batchBeforeSend.consentId),
+      /shared browser or agent instructions changed/i,
+    );
+    assert.equal(fake.prompts.length, sendsBeforeToggle);
+  } finally {
+    await service.stop();
+    await dir.cleanup();
+  }
+});
+
+test("package.json copies agent-runtime outside app.asar and app.ts passes explicit runtime path", async () => {
+  const pkg = JSON.parse(await readFile("package.json", "utf8")) as {
+    build: { extraResources?: Array<{ from: string; to: string }> };
+  };
+  assert.deepEqual(pkg.build.extraResources, [
+    { from: "resources/agent-runtime", to: "agent-runtime" },
+  ]);
+  const appSource = await readFile("src/main/app.ts", "utf8");
+  assert.match(appSource, /path\.join\(process\.resourcesPath, "agent-runtime"\)/);
+  assert.match(appSource, /path\.join\(app\.getAppPath\(\), "resources", "agent-runtime"\)/);
+});

@@ -53,6 +53,14 @@ export function registerBrowserAgentIpc(options: BrowserAgentIpcOptions): () => 
     return control.share(browserId, true);
   });
   handle(browserAgentChannels.state, 0, (window) => options.getControl(window).state());
+  handle(browserAgentChannels.selectTab, 1, async (window, args) => {
+    const tabId = z.string().min(1).max(128).parse(args[0]);
+    return options.getControl(window).selectTab(tabId);
+  });
+  handle(browserAgentChannels.selectViewport, 1, async (window, args) => {
+    const presetId = z.string().min(1).max(64).parse(args[0]);
+    return options.getControl(window).selectViewport(presetId);
+  });
 
   return () => {
     for (const channel of Object.values(browserAgentChannels)) {

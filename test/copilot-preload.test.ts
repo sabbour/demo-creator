@@ -3,7 +3,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import { buildSync } from "esbuild";
 import type { DesktopApi } from "../src/shared/ipc.js";
-import { copilotRequestFailedMessage, unsupportedModelMessage } from "../src/shared/copilot-errors.js";
+import { copilotRequestFailedMessage, copilotRequestFormatMessage, unsupportedModelMessage } from "../src/shared/copilot-errors.js";
 import { chatStreamChannel, type ChatStreamEvent } from "../src/shared/chat-stream.js";
 import { resourcePreviewChannels } from "../src/shared/reference-preview.js";
 
@@ -42,10 +42,21 @@ test("real preload maps Copilot IPC errors and forwards the description-only dra
   assert.deepEqual(calls.pop(), ["copilot:generate-description-draft", "edition-1", "gpt-6.1-sol", "version", "session", "user"]);
   const received: ChatStreamEvent[] = [];
   const unsubscribe = api.onChatStream((event) => received.push(event));
-  const streamEvent: ChatStreamEvent = { type: "delta", requestId: "request", projectId: "project",
-    projectVersion: "version", editionIds: ["edition-1"], sequence: 2, delta: "**Markdown**" };
+  const streamEvent: ChatStreamEvent = {
+    type: "delta",
+    agent: "Demo",
+    requestId: "request",
+    binding: {
+      kind: "demo-project",
+      projectId: "project",
+      projectVersion: "version",
+      editionIds: ["edition-1"],
+    },
+    sequence: 2,
+    delta: "**Markdown**",
+  };
   listeners.get(chatStreamChannel)!({}, streamEvent);
-  assert.deepEqual(received, [streamEvent]);
+  assert.deepEqual(JSON.parse(JSON.stringify(received)), [streamEvent]);
   unsubscribe();
   assert.equal(listeners.size, 0);
   await api.openExternalLink("https://example.test/guide");
@@ -80,5 +91,5 @@ test("real preload maps Copilot IPC errors and forwards the description-only dra
   failure = new Error("Error invoking remote method 'copilot:generate': Error: Execution failed: 503 Request ID: private-id");
   await assert.rejects(() => api.generateDraft("model"), { message: copilotRequestFailedMessage });
   failure = new Error("Error invoking remote method 'chat:send-message': Error: Execution failed: 400 Invalid schema for response_format 'response': schema must have a 'type' key. Request ID: private-id");
-  await assert.rejects(() => api.sendChatRequest("message", "edition-1", "gpt-6.1-sol"), { message: copilotRequestFailedMessage });
+  await assert.rejects(() => api.sendChatRequest("message", "edition-1", "gpt-6.1-sol"), { message: copilotRequestFormatMessage });
 });

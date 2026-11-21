@@ -67,7 +67,7 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
   handle(referenceBrowserChannels.projectOwner, 0, (window) =>
     options.controller.projectOwner(window));
   handle(referenceBrowserChannels.packOwner, 0, (window) =>
-    options.controller.packOwner(window));
+    options.controller.packBrowserOwner(window));
   handle(referenceBrowserChannels.navigateReference, 2, (window, args) =>
     options.controller.navigateReference(
       window,
@@ -324,6 +324,18 @@ function requireOwnedOpenAction(value: unknown): ReferenceBrowserOwnerOpenReques
     }
     return {
       kind: "pack",
+      expectedRevision: action.expectedRevision,
+      expectedOwnerGeneration: generation
+    };
+  }
+  if (action.kind === "pack-intake") {
+    if (Object.keys(action).sort().join(",") !== "expectedOwnerGeneration,expectedRevision,kind" ||
+        typeof action.expectedRevision !== "number" ||
+        !Number.isSafeInteger(action.expectedRevision) || action.expectedRevision < 0) {
+      throw new Error("The browser owner request is invalid.");
+    }
+    return {
+      kind: "pack-intake",
       expectedRevision: action.expectedRevision,
       expectedOwnerGeneration: generation
     };

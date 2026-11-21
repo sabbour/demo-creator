@@ -9,7 +9,9 @@ import {
   packCandidateOutputSchemaV1,
   packHashSchema,
   packIdSchema,
+  packLimitsIconCollectionV2,
   packTextSchema,
+  packVersionSchema,
 } from "./packs.js";
 
 export const packChatReviewSchemaV1 = z.strictObject({
@@ -27,14 +29,8 @@ export type PackChatReviewV1 = z.infer<typeof packChatReviewSchemaV1>;
 export const packChatResponseSchemaV1 = z.strictObject({
   message: z.string().min(1).max(16_384).refine((value) => value.trim().length > 0),
   changeSet: z.union([
-    z.strictObject({
-      summary: packTextSchema,
-      candidate: packCandidateOutputSchemaV1,
-    }),
-    z.strictObject({
-      summary: packTextSchema,
-      brief: packBriefSchemaV1,
-    }),
+    z.strictObject({ summary: packTextSchema, candidate: packCandidateOutputSchemaV1 }),
+    z.strictObject({ summary: packTextSchema, brief: packBriefSchemaV1 }),
     z.strictObject({
       summary: packTextSchema,
       change: z.discriminatedUnion("kind", [
@@ -60,8 +56,16 @@ export type PackChatResponseV1 = z.infer<typeof packChatResponseSchemaV1>;
 
 export const packIconChatChangeSchemaV2 = z.discriminatedUnion("kind", [
   z.strictObject({
+    kind: z.literal("update-brief"),
+    version: packVersionSchema,
+    intendedContents: packTextSchema,
+    references: z.array(z.string().url().max(2048)).max(128)
+      .refine((references) => new Set(references).size === references.length),
+    sourceLabel: z.string().trim().min(1).max(2048),
+  }),
+  z.strictObject({
     kind: z.literal("select-icons"),
-    assetIds: z.array(packIdSchema).min(1).max(128)
+    assetIds: z.array(packIdSchema).min(1).max(packLimitsIconCollectionV2.assets)
       .refine((assetIds) => new Set(assetIds).size === assetIds.length),
   }),
   z.strictObject({
@@ -79,6 +83,22 @@ export const packIconChatChangeSchemaV2 = z.discriminatedUnion("kind", [
     licenseText: z.string().trim().min(1).max(1024 * 1024),
     restrictions: z.array(packTextSchema).min(1).max(32),
     attribution: packTextSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("acquire-browser-assets"),
+    sourceLabel: z.string().trim().min(1).max(2048),
+    assets: z.array(z.strictObject({
+      name: z.string().trim().min(1).max(120),
+      selector: z.string().trim().min(1).max(4000),
+      tabId: z.string().trim().min(1).max(128).optional(),
+    })).min(1).max(32),
+  }),
+  z.strictObject({
+    kind: z.literal("acquire-browser-inventory"),
+    sourceLabel: z.string().trim().min(1).max(2048),
+    pageUrl: z.string().url().max(2048),
+    inventoryHash: packHashSchema,
+    expectedCount: z.number().int().min(1).max(packLimitsIconCollectionV2.assets),
   }),
 ]);
 export type PackIconChatChangeV2 = z.infer<typeof packIconChatChangeSchemaV2>;
@@ -202,6 +222,7 @@ export const packChatPrepareRequestSchemaV1 = z.strictObject({
   binding: packWorkspaceBindingSchemaV1,
   message: z.string().trim().min(1).max(16_384),
   modelId: packIdSchema,
+  preserveDraft: z.boolean().optional(),
 });
 export type PackChatPrepareRequestV1 = z.infer<typeof packChatPrepareRequestSchemaV1>;
 

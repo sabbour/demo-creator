@@ -294,6 +294,7 @@ export class SdkCanvasAdapter {
     if (binding.state !== "open") {
       throw new CanvasError("canvas_instance_unavailable", "This editor panel is not ready for SDK actions.");
     }
+
     this.assertBinding(owner, {
       projectId: owner.context.projectId,
       projectVersion,
@@ -336,6 +337,29 @@ export class SdkCanvasAdapter {
       this.reportUnavailable(owner);
       throw error;
     }
+  }
+
+  async agentState(): Promise<{
+    canvasType: "edition-editor";
+    revision: string;
+    state: unknown;
+  }> {
+    const owner = this.requireReadyOwner();
+    const open = await this.listOpen();
+    return {
+      canvasType: "edition-editor",
+      revision: owner.storyRevision,
+      state: {
+        projectId: owner.context.projectId,
+        projectVersion: owner.context.projectVersion,
+        editionId: owner.context.editionId,
+        story: owner.context.sourceStory,
+        openInstances: open.openCanvases.filter((canvas) =>
+          canvas.extensionId === sdkCanvasProvider.id &&
+          canvas.canvasId === editionEditorCanvasId,
+        ).map((canvas) => canvas.instanceId),
+      },
+    };
   }
 
   invalidate(): void {

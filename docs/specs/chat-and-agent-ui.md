@@ -73,6 +73,16 @@ into the Editor. The cue/action authoring and completion contract is
 [PIPE-M1-UI-9](./demo-authoring-pipeline.md#cue-first-authoring-and-plan-completion-proposed).
 Implementation and acceptance for this amendment remain Planned.
 
+**Status of CHAT-74 through CHAT-76:** Proposed. Use one Chat control and
+activity stream across chat surfaces. The workspace determines the agent.
+Acceptance is Planned.
+
+**Status of CHAT-77:** Proposed on 2026-11-20. Separate Pack and Demo agent
+profiles, system instructions, task prompts, skills, and tools. Pack requests
+that name a URL or website open an author-visible Pack-owned browser target.
+Implementation is in the current worktree; proposal approval and full acceptance
+remain Planned.
+
 **Live browser control:** The author requested this capability and chose
 Playwright over loopback CDP on 2026-11-11. The accepted sharing and approval
 contract is in
@@ -283,6 +293,86 @@ or catalog expansion still needs its applicable approval. Retain CHAT-50's
 SDK ownership boundary. The accepted choices and proposed implementation
 mechanisms are recorded separately in
 [ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#shared-task-state-and-send-policy--accepted).
+
+### Shared Chat and workspace agents — Proposed
+
+The app already uses one panel with separate Pack, Welcome, and project chat
+paths. Pack shows live activity; project chat streams reply text.
+
+- **CHAT-74 — Share the Chat control.** Use the same transcript, composer,
+  Send/Stop controls, and activity display on every chat surface.
+  Each path keeps its own task context, draft, history, tools, disclosure,
+  A2UI and Canvas bindings, and host-approved actions.
+- **CHAT-75 — Use the workspace's agent.** Pack intake and component or icon
+  Pack workspaces use the **Pack** agent. Home (Welcome project setup) and
+  project workspaces, including edition work, use the **Demo** agent. Show
+  the agent name as a non-interactive label in the composer. To use the other
+  agent, open its workspace. The workspace determines which task context,
+  instructions, and tools the agent uses.
+  The separate model control selects the Copilot model and supported
+  reasoning effort. Opening a workspace does not send a message or grant
+  a permission.
+- **CHAT-76 — Show live, request-bound activity.** Show the same activity
+  display for both agents, beside the reply as it arrives. Reuse Pack's
+  activity display and Demo's live text path. Show real intent, tool status,
+  and progress when the request provides safe display data. Show a neutral
+  working state when it does not. Keep focus stable, retain keyboard access,
+  and announce meaningful status changes without reading each text delta.
+- **CHAT-77 — Separate agent instructions from tasks and authority.** Use
+  app-owned GitHub Copilot agent profiles for Pack and Demo and open Agent
+  Skills for reusable procedures. Keep shared runtime instructions, task
+  prompts, and tool handlers separate. The host chooses the agent and task
+  from the owning workspace before Send. Users choose the model as in CHAT-75,
+  not the agent, skill roots, or tool permissions. Pack intake, component
+  Packs, and icon Packs use separate tasks under Pack. Welcome, project, and
+  edition Chat use their existing tasks under Demo. Keep the existing workflows
+  and their inputs, outputs, and approvals.
+  Pack intake and Pack Chat inspect named website targets before asking for
+  details shown by those targets. The agent opens the first tab through a
+  Pack-only tool. The host binds every tab to the current Pack intake or
+  workspace. The author can see every tab
+  and take control for sign-in. The agent never enters credentials, codes, or
+  payment details. The Pack browser supports at most four tabs, opens only HTTP
+  or HTTPS targets, and closes only tabs the agent opened. Source proposals
+  retain the inspected page URL. Host confirmation still controls capture,
+  acquisition, rights, validation, build, preview, and acceptance.
+  Pack intake has canvas, icon-target, website-target, and target-browser
+  skills. Icon Chat has canvas, icon-target, and target-browser skills.
+  Component Chat has canvas, website-target, and target-browser skills.
+  Candidate generation has the same Pack target skills and browser allowlist.
+  When the author and target give no Pack version, Pack uses `1.0.0` as the
+  initial Pack metadata version and continues. An explicit author version wins.
+  An observed source version remains source evidence, not a Pack release claim.
+  A full-library icon request can inspect category controls, lazy grids, and
+  paged grids as one inventory. The proposed acquisition retains the category
+  replay path, and the existing host gate still controls byte acquisition.
+  Demo receives its own browser skill and the same tab-tool names, bound to
+  its Project owner. Demo does not receive Pack-specific skills or Pack state.
+  Tool lifecycle events
+  continue through the existing Pack activity stream. Demo and Pack receive
+  the same `canvas_list_capabilities`, `canvas_get_state`, and
+  `canvas_invoke_action` interface. Each tool binds to the current request's
+  Demo editor or Pack Canvas. A capability response supplies the valid
+  actions and input schemas. Action calls carry the current revision and fail
+  on stale revisions or a foreign owner. Immediate Canvas actions update the
+  visible state. Protected acquisition, capture, rights, validation, build,
+  and acceptance actions return an approval-required result and retain the
+  existing host confirmation.
+  Any authorized agent controlling the shared browser shows a transient,
+  non-interactive action indicator. It never includes typed values or
+  credentials. The browser uses an actual desktop page viewport that is
+  independent from the surrounding panel. Pack and Demo expose the same
+  viewport list/select tools and the author can select the same presets.
+  The native host letterboxes the page into the panel without distortion.
+
+Keep a running turn and its **Stop** control bound to the conversation that
+started it. Workspace navigation follows the existing exit, cancellation,
+and cleanup rules. When navigation succeeds, the destination workspace
+determines the agent for the next Send. Keep partial replies under their
+current rules. Reject events from an old request, task revision, or
+conversation. The next turn follows the existing Send and approval rules.
+See [ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#shared-chat-control-and-activity--proposed)
+for the implementation plan.
 
 ### M1b foundation and later capabilities
 
@@ -3055,6 +3145,33 @@ Extend those boundaries for chat rather than changing the M1 generation input.
   only presentation and user gestures. The canvas host owns instances and
   selection; `ProjectStore` remains the only source write boundary.
 
+### Pack and Demo agent separation — Proposed
+
+[ADR 0018](../architecture/decisions/0018-pack-authoring-in-shared-workspace.md#pack-and-demo-agent-assembly--proposed)
+defines how the host loads the app-owned assets and assembles each Copilot
+Software Development Kit (SDK) session.
+
+| Layer | Owns | Boundary |
+| --- | --- | --- |
+| Agent profile | Stable agent identity and role instructions | The host selects Pack or Demo. Profiles carry no task data, tool grants, or model selection. |
+| System instructions | Shared app rules and SDK system-message configuration | Keep these separate from role instructions and task input. Enforce permissions and validation in host code, not in prompt text. |
+| Task prompt and request | A task-specific prompt template and an immutable, disclosed snapshot of the current Send or Create | The host assembles the request from fields the workflow already permits. User text, selected history, answers, and approved evidence remain request data. The shared Chat control does not widen disclosure or move context between owners. |
+| Skill | Reusable procedure in an app-owned `SKILL.md` | Expose only eligible skills for the current agent and task. Skill content and activation do not grant tools, context, or approvals. CHAT-51/52 still govern the proposed bundled skill set and marketplace. |
+| Tool | A named local operation with an input validator and handler | Register only tools authorized for this request. Recheck owner, current revision, permission, and applicable approval at execution. Validate tool results before returning them to the model. |
+| Structured output | The task's output schema and validator | Validate structured responses before showing or staging candidates. A valid response is not acceptance. |
+
+Keep Chat text, safe intent, tool status, skill activity, and the final outcome
+bound to the request and its original conversation. Show skill activation from
+runtime evidence, not from discovery, a mention in text, or a filename. Preserve
+the send, cancellation, stale-event, and approval rules in CHAT-69 through
+CHAT-76. Keep public source discovery, provider choice, and query disclosure
+in the [Pack specification](./product-packs.md).
+
+[ADR 0010](../architecture/decisions/0010-m1-electron-and-copilot-sdk.md)
+continues to govern description-only M1 drafting. That route keeps its fixed
+instructions, description and output schema, with no Chat context, skills,
+attachments, or tools.
+
 ### Story session metadata and request binding — Proposed
 
 CHAT-59/60 extend CHAT-39's existing app-local record to `schemaVersion: 2`.
@@ -3696,6 +3813,11 @@ the wider CHAT-13 function list.
 
 ## Failure and recovery
 
+- Under CHAT-77, if a required profile, task asset, skill, or SDK restriction
+  is unavailable, stop the affected request and preserve drafts, history, and
+  approvals. Explain what prevents the request from running. Do not select
+  the default agent, widen tool or context access, or resend automatically.
+
 - Under CHAT-73, a lost or unavailable Copilot connection blocks setup
   advancement, not existing local editing, saving, recovery, or deterministic
   local checks. Preserve the task and show **Connect Copilot to continue
@@ -3809,6 +3931,19 @@ unknown or changed bytes. The A2UI integration must preserve these guards.
 Failure and recovery checks remain Planned.
 
 ## Acceptance and validation
+
+### Shared Chat and workspace agents — all checks Planned
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Every Chat surface uses the shared control and its workspace's agent (CHAT-74/75). | Open Home, a Demo project and edition, Pack intake, and component and icon Pack workspaces. Assert the agent label is readable and non-interactive. Change the model and assert the agent stays the same. Inspect the next Send for the workspace's task, history, tools, and disclosure. Navigation does not send, create, or approve anything. | Planned |
+| Both agents show real activity alongside live text (CHAT-76). | Exercise both agents, including Demo Welcome and single- and multi-edition turns. Assert ordered text, safe tool labels and progress, one final response, a neutral state without progress data, and meaningful screen reader announcements without token-by-token chatter. | Planned |
+| Workspace navigation preserves request ownership and authority (CHAT-74/75/76). | Navigate during a turn. Assert that a blocked exit leaves the original reply and Stop in place, and an allowed exit follows the existing cancellation and cleanup rules. Inject late, duplicate, wrong-agent, wrong-context, and stale-revision events. Assert that no text or activity moves to the destination and no stale action applies. Check that each path retains its existing draft, history, review, and permission behavior. | Planned |
+| Agent assembly keeps profile, system instructions, and request data separate (CHAT-77). | Inspect SDK configuration and outbound requests for Pack intake, component and icon Packs, Welcome, and project and edition Chat. Assert the selected agent, separate role and system instructions, task template and schema, and exact disclosed context. Seed the other owner and local configuration with identifiable values; assert none enter the request. Repeat description-only M1 drafting and assert it still sends only its approved inputs and has no tools or skills. | Planned |
+| Skills load without expanding capabilities (CHAT-77). | In source and the Windows package, check the selected profile, exact eligible skill inventory, and activation evidence under the real runtime tool filters. Assert that unrelated local skills and disallowed built-in and MCP tools stay unavailable. Remove a required asset and assert that the affected request stops without fallback or data loss. | Planned |
+| The request owns tool execution and output validation (CHAT-77). | Attempt a cross-agent tool call, a wrong-target call, and a call after revocation, cancellation, or revision change. Assert no protected effect and no extra data sent to the model. Submit malformed and valid-but-unapproved structured results; assert invalid results never stage and valid candidates follow the existing review and save gates. Assert activity and the terminal result stay on their original request. | Planned |
+| Agents open independent live target browsers (CHAT-77). | Send Pack and Demo requests with and without URLs. Assert the same browser tool names are disclosed, each open creates a separate visible native host for the current owner, switching preserves each page's input and identity, owner and generation checks reject stale tools, and all hosts close with the workspace. Exercise agent tools and keyboard-accessible author controls. | Planned |
+| Both agents use one Canvas tool contract (CHAT-77). | Inspect Demo single-edition and Pack intake, component, icon, and candidate sessions. Assert the same three Canvas tool names and outer schemas. List valid actions, read current state, invoke an immediate action, reject stale revisions and another owner, and assert approval-gated actions return pending without an effect. Check tool events in the existing activity stream. | Planned |
 
 ### Product-wide interaction contract — all checks Planned
 
@@ -4168,6 +4303,14 @@ requires an explicit reviewed catalog revision and compatibility fixtures;
 never silently enable a component or action that a newer model emits.
 
 ## Open questions and decisions
+
+**Skill activation — Lead/Integrations:** Name the approved skills for each
+task before enabling them. Start with explicit preload of required skills
+under the existing built-in tool deny rule. Add on-demand activation only
+after the packaged SDK runtime shows which exact capability it needs and
+how to keep it request-scoped. See
+[ADR 0018](../architecture/decisions/0018-pack-authoring-in-shared-workspace.md#pack-and-demo-agent-assembly--proposed)
+for the validation gate.
 
 **Resolved — setup connection prerequisite, 2026-11-16:** The product owner
 chose **Require Copilot for setup** through decision

@@ -14,7 +14,12 @@ import {
   type WelcomeProjectSetupForm,
   type WelcomeProjectSetupContinuation
 } from "../shared/welcome-chat.js";
-import { welcomeProjectSetupInstructions, type CopilotService } from "./copilot.js";
+import {
+  assembleAgentTaskRuntime,
+  formatAgentDisclosure,
+  resolveAgentRuntimeDirectory
+} from "./agent-runtime.js";
+import type { CopilotService } from "./copilot.js";
 import {
   bindWelcomeA2UIForm,
   validateWelcomeA2UIBatch,
@@ -24,6 +29,8 @@ import { ProjectCreationOutcomeError } from "./project-lifecycle-store.js";
 import type { ProjectStore } from "./project-store.js";
 import type { ProjectCreationAttempt } from "./project-lifecycle-ipc.js";
 import type { WelcomeChatStore } from "./welcome-chat-store.js";
+import { chatStreamEventSchema, type ChatStreamEvent, type ChatStreamPayload } from "../shared/chat-stream.js";
+import { copilotErrorMessage } from "../shared/copilot-errors.js";
 
 interface CreationAttemptState {
   id: string;
@@ -49,7 +56,7 @@ export interface WelcomeChatIpcOptions {
   store: WelcomeChatStore;
   copilot: Pick<CopilotService,
     "generateWelcomeProject" | "abortCurrentRequest" | "isModelAvailable" |
-    "isReasoningEffortAvailable" | "getModelChoice">;
+    "isReasoningEffortAvailable" | "getModelChoice"> & Partial<Pick<CopilotService, "getTaskInstructions">>;
   projectStore: Pick<ProjectStore, "hasOpenProject" | "onDidChange">;
   isProjectBusy(): boolean;
   requireTrustedWindow(event: IpcMainInvokeEvent): unknown;
@@ -58,6 +65,7 @@ export interface WelcomeChatIpcOptions {
     project: DemoProject,
     attempt: ProjectCreationAttempt
   ): Promise<CreateProjectResult | null>;
+  onStream?(event: ChatStreamEvent): void;
 }
 
 export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): void {
@@ -281,17 +289,38 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
 
       const requestId = randomUUID();
       activeRequest = { requestId, contextId: expected, cancelled: false };
+      let sequence = 0;
+      let terminal = false;
+      const stream = (payload: ChatStreamPayload) => {
+        if (terminal) return;
+        if (activeRequest?.requestId === requestId && activeRequest.cancelled &&
+            payload.type !== "complete" && payload.type !== "error" &&
+            payload.type !== "cancelled") return;
+        if (payload.type === "complete" || payload.type === "error" || payload.type === "cancelled") {
+          terminal = true;
+        }
+        options.onStream?.(chatStreamEventSchema.parse({
+          agent: "Demo",
+          requestId,
+          sequence: ++sequence,
+          binding: { kind: "demo-welcome", contextId: expected },
+          ...payload,
+        }));
+      };
       try {
         event.sender.send(welcomeChatChannels.requestStarted, {
           contextId: expected,
           requestId
         });
+        stream({ type: "start" });
         const history = welcomeSetupHistory(savedState.messages);
         const generated = await options.copilot.generateWelcomeProject(
           message,
           modelId,
           typeof reasoningEffort === "string" ? reasoningEffort : undefined,
-          history
+          history,
+          (delta) => stream({ type: "delta", delta }),
+          (update) => stream(update)
         );
         const response = welcomeProjectSetupResponseSchema.parse(generated);
         if (typeof message === "string" && isProjectCreationRequest(message) &&
@@ -302,11 +331,15 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
           throw new Error("The Welcome Chat request was stopped.");
         }
         requireCurrent(expected);
+        const instructions = options.copilot.getTaskInstructions?.("demo-welcome-setup") ??
+          formatAgentDisclosure(assembleAgentTaskRuntime("demo-welcome-setup", {
+            agentRuntimeDirectory: resolveAgentRuntimeDirectory()
+          }));
         const details: WelcomeChatRequestDetails = {
           requestId,
           modelId,
           prompt: welcomeSetupPrompt(message, history),
-          instructions: welcomeProjectSetupInstructions,
+          instructions,
           responseSchema: welcomeProjectSetupResponseSchema.toJSONSchema() as Record<string, unknown>,
           ...(typeof reasoningEffort === "string" ? { reasoningEffort } : {})
         };
@@ -325,7 +358,13 @@ export function registerWelcomeChatIpcHandlers(options: WelcomeChatIpcOptions): 
           result.surface = a2ui.surface;
           result.creationIntentId = creationIntentId;
         }
+        stream({ type: "complete", message: response.message });
         return result;
+      } catch (error) {
+        stream(activeRequest?.cancelled
+          ? { type: "cancelled" }
+          : { type: "error", message: copilotErrorMessage(error) });
+        throw error;
       } finally {
         if (activeRequest?.requestId === requestId) activeRequest = undefined;
       }

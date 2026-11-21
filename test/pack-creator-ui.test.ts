@@ -480,6 +480,12 @@ function createMounted(options: {
     reviewPackIconRights: options.reviewPackIconRights ?? (async () => {
       throw new Error("No icon rights review is configured for this test.");
     }),
+    reviewPackIconRightsGroup: async () => {
+      throw new Error("No group icon rights review is configured for this test.");
+    },
+    discoverPackIconBrowserInventory: async () => {
+      throw new Error("No browser icon discovery is configured for this test.");
+    },
     startPackIconCreationTask: async () => {
       throw new Error("No icon creation is configured for this test.");
     },
@@ -1313,13 +1319,16 @@ test("icon file intake uses the accepted Chat source before opening the host pic
 
   const source = findByFocus(harness.root, "icon-source-label")!;
   assert.equal(source.innerText, "Source repository");
+  assert.equal(findByFocus(harness.root, "icon-brief-version")?.innerText, "1.0.0");
+  assert.equal(findByFocus(harness.root, "icon-brief-intended-contents")?.innerText,
+    "Reusable icon resources.");
   source.innerText = "First-party icon set";
   source.dispatch("input");
   assert.equal(requestRunning, false);
   source.dispatch("blur");
   await flushPromises();
-  assert.equal(canvasEdits[0]?.change.kind, "set-source-label");
-  if (canvasEdits[0]?.change.kind === "set-source-label") {
+  assert.equal(canvasEdits[0]?.change.kind, "update-brief");
+  if (canvasEdits[0]?.change.kind === "update-brief") {
     assert.equal(canvasEdits[0].change.sourceLabel, "First-party icon set");
   }
   assert.equal(findByFocus(harness.root, "icon-source-label")?.innerText, "First-party icon set");
@@ -1590,6 +1599,73 @@ test("New Pack starts a Chat intake without a blocking product or surface form",
   assert.equal(findByFocus(intakeMounted.root, "pack-intake-canvas-surfaces")?.innerText, "");
   assert.equal(findButton(intakeMounted.root, "Create Pack").disabled, true);
   intakeMounted.dispose();
+});
+
+test("a lazy Pack intake opens the existing scope Canvas without a second intake", async () => {
+  let intake: PackIntakeStateV1 | null = null;
+  let starts = 0;
+  const mounted = createMounted({
+    getCopilotState: () => ({
+      state: "ready",
+      ready: true,
+      message: "",
+      models: [],
+      selectedModelId: "model-live",
+    }),
+    getPackIntakeState: () => intake,
+    onStartPackIntake: async () => {
+      starts += 1;
+      return createPackIntakeState("intake-unused");
+    },
+  });
+  await flushPromises();
+  intake = createPackIntakeState("intake-lazy");
+  intake.draft = "Use the shared page.";
+
+  mounted.dispose.openIntake();
+  await flushPromises();
+
+  assert.equal(starts, 0);
+  assert.equal(mounted.root.querySelector("h1")?.textContent, "New Pack");
+  assert.match(mounted.root.textContent, /Describe the Pack in Chat/u);
+  assert.equal(findButton(mounted.root, "Create Pack").disabled, true);
+  mounted.dispose();
+});
+
+test("a Chat-driven intake kind change switches the same Canvas to icon collection scope", async () => {
+  const intake = createPackIntakeState("intake-kind-change");
+  const mounted = createMounted({
+    getCopilotState: () => ({
+      state: "ready",
+      ready: true,
+      message: "",
+      models: [],
+      selectedModelId: "model-live",
+    }),
+    getPackIntakeState: () => intake,
+    onStartPackIntake: async () => intake,
+    onCreatePackIntake: async () => makeSnapshot(),
+  });
+  await flushPromises();
+  findButton(mounted.root, "New Pack").click();
+  await flushPromises();
+  assert.match(mounted.root.textContent, /Pack scope/u);
+
+  intake.kind = "icons";
+  intake.scope.productName = "Shared page icons";
+  intake.scope.version = "1.0.0";
+  intake.scope.intendedContents = "Reusable interface icons";
+  mounted.dispose.refresh();
+  await flushPromises();
+
+  assert.match(mounted.root.textContent, /Icon collection scope/u);
+  assert.equal(findByFocus(mounted.root, "pack-intake-canvas-productName")?.innerText, "Shared page icons");
+  assert.equal(findByFocus(mounted.root, "pack-intake-canvas-version")?.innerText, "1.0.0");
+  assert.equal(findByFocus(mounted.root, "pack-intake-canvas-intendedContents")?.innerText,
+    "Reusable interface icons");
+  assert.equal(findButton(mounted.root, "Create icon collection").disabled, false);
+  assert.equal(intake.intakeId, "intake-kind-change");
+  mounted.dispose();
 });
 
 test("disconnected Copilot blocks new Pack setup with the required message", async () => {

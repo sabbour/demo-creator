@@ -1,5 +1,7 @@
 export const browserAgentChannels = {
   share: "browser-agent:share",
+  selectTab: "browser-agent:select-tab",
+  selectViewport: "browser-agent:select-viewport",
   state: "browser-agent:state",
   stateChanged: "browser-agent:state-changed"
 } as const;
@@ -8,10 +10,27 @@ export interface BrowserAgentState {
   browserId: string | null;
   sharing: boolean;
   error: string | null;
+  viewport?: BrowserViewportPreset;
+  action?: { label: string; sequence: number } | null;
+  tabs?: Array<{
+    tabId: string;
+    address: string;
+    active: boolean;
+  }>;
 }
+
+export const browserViewportPresets = [
+  { id: "desktop-1440", label: "Desktop 1440 × 900", width: 1440, height: 900 },
+  { id: "desktop-1280", label: "Desktop 1280 × 800", width: 1280, height: 800 },
+  { id: "wide-1600", label: "Wide 1600 × 900", width: 1600, height: 900 },
+] as const;
+
+export type BrowserViewportPreset = typeof browserViewportPresets[number];
 
 export interface BrowserAgentApi {
   share(browserId: string, enabled: boolean): Promise<BrowserAgentState>;
+  selectTab(tabId: string): Promise<BrowserAgentState>;
+  selectViewport(presetId: string): Promise<BrowserAgentState>;
   state(): Promise<BrowserAgentState>;
   onStateChanged(listener: (state: BrowserAgentState) => void): () => void;
 }

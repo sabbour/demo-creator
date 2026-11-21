@@ -42,5 +42,6 @@ export const packCreatorIpcChannels = {
   intakeAddReference: "pack-creator:intake-add-reference",
   intakeCancel: "pack-creator:intake-cancel",
   intakeCreate: "pack-creator:intake-create",
+  intakeChanged: "pack-creator:intake-changed",
   changed: "pack-creator:changed",
 } as const;

@@ -1039,6 +1039,12 @@ summary:focus-visible {
   border-radius: var(--borderRadiusMedium);
 }
 
+.chat-proposal-summary-stale,
+.a2ui-surface-stale {
+  border-color: var(--colorNeutralStroke3);
+  background: var(--colorNeutralBackground2);
+}
+
 .chat-message .fui-MessageBar {
   min-width: 0;
   font-size: var(--fontSizeBase300);
@@ -1123,6 +1129,113 @@ summary:focus-visible {
   line-height: var(--lineHeightCaption);
 }
 
+.chat-message-failed .chat-message-body {
+  border-left: 3px solid var(--colorStatusDangerForeground1);
+  padding-left: var(--size80);
+}
+
+.pack-chat-failure-status {
+  display: flex;
+  align-items: center;
+  gap: var(--size60);
+  margin-top: var(--size60);
+}
+
+.pack-chat-failure-status .chat-message-outcome {
+  margin: 0;
+  color: var(--colorStatusDangerForeground1);
+}
+
+.pack-chat-failure-icon {
+  color: var(--colorStatusDangerForeground1);
+}
+
+.pack-chat-activity {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size60);
+  margin-bottom: var(--size80);
+  padding: 0;
+}
+
+.pack-chat-activity-toggle,
+.pack-chat-activity-static {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--size60);
+  font-size: var(--fontSizeBase200);
+  line-height: var(--lineHeightBase200);
+  color: var(--colorNeutralForeground2);
+}
+
+.pack-chat-activity-toggle {
+  padding: 0;
+  min-height: 22px;
+}
+
+.pack-chat-activity-details {
+  display: flex;
+  flex-direction: column;
+  gap: var(--size60);
+  padding-left: var(--size240);
+}
+
+.pack-chat-activity-intent {
+  font-size: var(--fontSizeBase200);
+  line-height: var(--lineHeightBase200);
+  color: var(--colorNeutralForeground2);
+}
+
+.pack-chat-activity-skills {
+  font-size: var(--fontSizeBase200);
+  line-height: var(--lineHeightBase200);
+  color: var(--colorNeutralForeground2);
+}
+
+.pack-chat-activity-tools {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--size40);
+}
+
+.pack-chat-activity-tool {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--size60);
+  font-size: var(--fontSizeBase200);
+  line-height: var(--lineHeightBase200);
+  color: var(--colorNeutralForeground2);
+}
+
+.pack-chat-activity-tool-progress {
+  grid-column: 2;
+}
+
+.pack-chat-activity-tool-outcome {
+  grid-column: 2;
+  color: var(--colorNeutralForeground3);
+}
+
+.pack-chat-activity-icon-unknown {
+  color: var(--colorNeutralForeground3);
+}
+
+.pack-chat-activity-icon-complete {
+  color: var(--colorStatusSuccessForeground1);
+}
+
+.pack-chat-activity-icon-failed {
+  color: var(--colorStatusDangerForeground1);
+}
+
+.pack-chat-activity-icon-stopped {
+  color: var(--colorStatusWarningForeground1);
+}
+
 .chat-live-card,
 .chat-preview {
   max-height: min(42vh, 360px);
@@ -1154,9 +1267,12 @@ summary:focus-visible {
 .a2ui-surface {
   display: grid;
   gap: var(--size80);
-  margin: var(--size80) 0;
-  padding: var(--size80) 0;
-  border-block: 1px solid var(--colorNeutralStroke2);
+  margin: var(--size120) 0 0;
+  padding: 0;
+}
+
+.a2ui-surface .a2ui-text:first-child {
+  font-weight: var(--fontWeightSemibold);
 }
 
 .a2ui-row,
@@ -2004,6 +2120,14 @@ summary:focus-visible {
 .composer-settings-controls {
   display: flex;
   min-width: 0;
+}
+
+.chat-agent-label {
+  align-self: center;
+  color: var(--colorNeutralForeground3);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
   align-items: center;
   gap: var(--size20);
 }
@@ -2814,6 +2938,103 @@ summary:focus-visible {
 .reference-browser-address input:focus-visible {
   outline: 0;
 }
+
+.reference-browser-address .reference-browser-address-go.button-primary {
+  flex: 0 0 auto;
+  min-width: 40px;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-color: var(--colorNeutralStroke1);
+  color: var(--colorBrandForeground1);
+  background: var(--colorNeutralBackground1);
+  font-size: var(--fontSizeCaption);
+  box-shadow: none;
+}
+
+.reference-browser-address .reference-browser-address-go.button-primary:hover:not(:disabled) {
+  border-color: var(--colorNeutralStroke1Hover);
+  color: var(--colorBrandForeground1Hover);
+  background: var(--colorNeutralBackground1Hover);
+}
+
+.reference-browser-address .reference-browser-address-go.button-primary:active:not(:disabled) {
+  border-color: var(--colorNeutralStroke1Pressed);
+  background: var(--colorNeutralBackground1Pressed);
+}
+
+.reference-browser-address .reference-browser-address-go.button-primary:disabled {
+  border-color: var(--colorNeutralStrokeDisabled);
+  color: var(--colorNeutralForegroundDisabled);
+  background: var(--colorNeutralBackgroundDisabled);
+}
+
+.browser-agent-tabs {
+  display: flex;
+  min-height: 36px;
+  flex: 0 0 auto;
+  align-items: stretch;
+  gap: var(--size40);
+  padding: var(--size40) var(--size80);
+  overflow-x: auto;
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground2);
+}
+
+.browser-agent-tab {
+  min-height: 28px;
+  max-width: 220px;
+  padding: 4px 10px;
+  overflow: hidden;
+  border: 1px solid transparent;
+  border-radius: var(--borderRadiusMedium);
+  color: var(--colorNeutralForeground2);
+  background: transparent;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-agent-tab.active {
+  border-color: var(--colorNeutralStroke1);
+  color: var(--colorNeutralForeground1);
+  background: var(--colorNeutralBackground1);
+}
+
+.reference-browser-viewport-select {
+  width: 180px;
+  max-width: 180px;
+  min-width: 180px;
+  height: 32px;
+  border: 1px solid var(--colorNeutralStroke1);
+  border-radius: var(--borderRadiusMedium);
+  color: var(--colorNeutralForeground1);
+  background: var(--colorNeutralBackground1);
+}
+
+.browser-agent-action-row {
+  display: flex;
+  min-height: 32px;
+  flex: 0 0 auto;
+  align-items: center;
+  padding: 0 var(--size120);
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground2);
+}
+
+.browser-agent-action-row[hidden] {
+  display: none !important;
+}
+
+.browser-agent-action-indicator {
+  padding: 4px 10px;
+  border-radius: 999px;
+  color: #fff;
+  background: #005fb8;
+  box-shadow: 0 0 0 3px rgb(0 120 212 / 28%), 0 6px 18px rgb(0 0 0 / 24%);
+  font-size: var(--fontSizeCaption);
+  font-weight: 600;
+  pointer-events: none;
+}
+
 
 .reference-browser-status {
   flex: 0 0 auto;

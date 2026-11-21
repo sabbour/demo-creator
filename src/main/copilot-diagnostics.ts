@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { copilotRuntimeReason } from "../shared/copilot-errors.js";
 
 const execFileAsync = promisify(execFile);
 const maximumBytes = 1_048_576;
@@ -60,6 +61,7 @@ export function copilotDiagnostic(error: unknown, requestId: string, operation: 
   const response = ownValue(error, "response");
   const httpStatus = status(ownValue(error, "status")) ?? status(ownValue(error, "statusCode")) ??
     status(ownValue(response, "status"));
+  const runtime = copilotRuntimeReason(error);
   return {
     timestamp: new Date().toISOString(),
     event: "copilot-request-failed",
@@ -68,7 +70,10 @@ export function copilotDiagnostic(error: unknown, requestId: string, operation: 
       ? { requestId } : {}),
     ...(httpStatus === undefined ? {} : { httpStatus }),
     ...(typeof code === "string" && allowedCodes.has(code) ? { code } : {}),
-    ...(typeof code === "number" && allowedRpcCodes.has(code) ? { rpcCode: code } : {})
+    ...(typeof code === "number" && allowedRpcCodes.has(code)
+      ? { rpcCode: code }
+      : runtime ? { rpcCode: runtime.code } : {}),
+    ...(runtime ? { runtimeReason: runtime.category } : {}),
   };
 }
 

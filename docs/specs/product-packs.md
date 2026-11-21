@@ -22,8 +22,8 @@ This specification is for contributors who build or maintain product packs.
 A product pack is a standalone, versioned library resource for websites,
 product interfaces, or icon collections. Creating, reviewing, and saving a
 Pack requires no story, project, or edition. Authors reuse accepted Packs
-across projects and editions. The proposed icon-only extension is defined
-in PACK-43 and
+across projects and editions. The local icon-only design is defined in
+[PACK-43](#pack-43--standalone-icon-only-collections) and
 [ADR 0021](../architecture/decisions/0021-icon-only-pack-collections.md).
 This specification also owns the Pack Creator workflow, called
 Pack Builder in the existing roadmap. These names describe one capability,
@@ -61,7 +61,7 @@ Requirement IDs use the prefix `PACK`.
 ### Pack contents
 
 **PACK-1:** A component Pack contains the following parts. An icon-only
-collection follows proposed PACK-43 instead of requiring screens or controls.
+collection follows PACK-43 instead of requiring screens or controls.
 
 | Part | Requirement |
 | --- | --- |
@@ -289,8 +289,8 @@ tool-level consent. This does not establish runtime validation.
   dependency, not a new `Reference.kind` or copied project reference. Its
   content enters a model request only through explicit selection and the
   disclosed reference-send policy.
-  Proposed PACK-43 adds direct icon asset selection without a component
-  mapping. It preserves the component path above.
+  The proposed direct icon reuse in PACK-43 selects assets without a
+  component mapping. It preserves the component path above.
 - **PACK-31 — Cross-output compatibility:** The accepted Pack declares the
   runtime API and render profiles it supports. Test the same fixture/control
   sequence in Pack preview, demo preview, published runtime, and frame
@@ -678,14 +678,28 @@ surface list must not block the conversation.
 | Information | Conversational rule |
 | --- | --- |
 | Product or resource name | Ask when the name is missing or ambiguous. Use generic wording with no preset or branded sample text. Confirm the name before generation. |
-| Content type | Default to **UI components**. **Icon collection** selects proposed PACK-43. The author sees these names, not schema tags. |
+| Content type | Default to **UI components**. **Icon collection** selects the local PACK-43 workflow. The author sees these names, not schema tags. |
 | Intended contents | Ask which pages, UI surfaces, or reusable assets the author needs and their purpose. For a broad request, propose a bounded scope for the author to confirm or revise. Derive the surface list from confirmed answers instead of requiring a separate list form. Do not require a story or scenario. |
 | References | Ask for useful reference URLs when missing. Collect URLs and metadata through contextual A2UI in Chat and bound Canvas state before and after workspace creation. Keep **Add reference**, the supported host file picker, and a named list with **Remove**. References remain optional for saving and starting the local task; required reviewed evidence gates generation and acceptance. Show whether each item is a link or reviewed evidence. |
 | Example scenario | Optional for UI components. Ask when useful; leave it empty by default and omit it for icon collections. Creation, review, and library storage never depend on it. |
 
-Ask for the information still missing; reuse confirmed answers rather than
-asking for the same scope again. When an answer is unclear, ask a focused
-follow-up. Reflect each confirmed answer into the Pack Canvas scope summary:
+Before it asks anything, the agent infers every value that the author's
+request, the current Canvas state, and an explicitly shared browser page
+support. It writes these values into the Pack Canvas in the same response.
+It then shows at most one grouped A2UI card for the choices that remain
+ambiguous. It does not ask about a value that is already supported, and it
+does not split related questions across turns. Reuse confirmed answers. When
+an answer is unclear, ask a focused follow-up in one grouped card. The
+generic Pack system prompt defines this protocol and the A2UI wire format.
+Product code holds only generic schemas, permissions, state synchronization,
+and rendering. It holds no source-specific Pack values, URLs, or sequences.
+The normal user prompt contains only the author's message.
+
+Main keeps each valid card in a response and drops invalid card strings.
+Pack Chat shows the text fallback only when no valid card remains. A card
+stays current until the author sends a later message. Answers to the
+questions in one card become one combined draft for one Send.
+Reflect each confirmed answer into the Pack Canvas scope summary:
 product/resource name, content type, intended contents, and added references.
 Keep unanswered items visible as questions, not invented values or a
 completed draft. For an icon collection, summarize assets rather than
@@ -717,6 +731,32 @@ scope under CHAT-70. An edit during generation pauses affected stale work;
 it never silently changes an already disclosed request or overwrites a
 newer author edit.
 
+When the author opens a browser tab on the Packs screen, shares it, and
+messages Pack Chat (including `@`-tagging the shared tab), Pack Chat uses
+the shared browser tools (`browser_snapshot`,
+`browser_discover_icon_inventory`, `browser_icon_candidates`, and page
+navigation or interaction controls) to inspect the page, fill supported
+scope fields, and propose `acquire-browser-inventory` or
+`acquire-browser-assets` changes without requiring an existing Pack first.
+The first Browser open or Pack Chat Send creates one provisional intake owner
+when connected Copilot is ready. The author can start from the Packs landing
+screen; they do not select a content type first. When the request or shared
+page supports icons, Pack Chat changes the same intake from UI components
+to an icon collection while it keeps the draft and browser owner unchanged.
+A shared-tab mention binds to the exact
+open, loaded, shared browser tab. It stays blocked if the page closes,
+sharing stops, navigation fails, or the tab owner changes.
+
+After the fixed **Create Pack** confirmation binds an icon workspace, Pack
+Chat continues the original shared-tab request once into discovery and a
+reviewable acquisition proposal. It does not treat a bounded icon request
+as a request for every icon. The author still accepts the exact proposed
+change before acquisition starts.
+
+Pack Chat resolves routine details from the request, the Canvas, and the
+shared page, reports true blockers directly, and asks only for open
+decisions or host-confirmed approvals.
+
 Main derives schema-valid product and surface IDs from their names. Use
 lowercase ASCII letters and digits with single hyphen separators. Prefix a
 non-letter start with `product-` or `surface-`; use those words as the base
@@ -725,7 +765,10 @@ bases within the brief with `-2`, `-3`, and later suffixes, within the
 128-character ID limit. Retain the derived IDs when a display name changes.
 Main also owns the workspace ID and initial Pack ID; the initial Pack ID
 uses the product ID. A version collision follows PACK-42, not a silent
-identity change. Internal IDs are implementation details, not author-facing
+identity change. Main normalizes a shorter version, such as one with only
+major and minor parts, to `MAJOR.MINOR.PATCH` before it validates or saves
+it. A version is never used as an ID. If a malformed value reaches the IPC
+boundary, the author sees a plain field error, not a schema pattern. Internal IDs are implementation details, not author-facing
 labels or instructions. No creation, reopen, selection, inspection, recovery,
 or acceptance action asks the author to type, read, compare, or remember a
 product, Pack, surface, component, control, or workspace ID. Use names and
@@ -1031,18 +1074,27 @@ including when non-isolated preview was selected. Whether a future non-isolated 
 contract permits library acceptance is an open question below. Until that
 question is resolved, keep acceptance blocked and offer draft recovery;
 do not treat preview-mode selection as a validation result.
-For proposed icon-only artifacts, apply PACK-43's asset-specific gates and
+For icon-only artifacts, apply PACK-43's asset-specific gates and
 recovery actions instead of inventing passing build/control/isolation records.
 
-##### PACK-43 — Standalone icon-only collections (Proposed)
+<a id="pack-43--standalone-icon-only-collections-proposed"></a>
+
+##### PACK-43 — Standalone icon-only collections
+
+**Local design approved — 2026-11-19.** Ahmed Sabbour approved local
+icon-only creation, draft save and reopen, full-library shared-page intake,
+asset validation, and exact-version library acceptance. Demo asset bindings
+and direct reuse remain Proposed. Implementation, tests, live acceptance,
+and deployment remain Planned. The author still decides on source
+agreements, Pack rights, and each eligible Send to a model.
 
 An icon collection is a Pack of one or more reviewed icon assets. It has no
 component, authorable source file, screen, fixture, target, or control.
 Do not create a dummy component, generated wrapper, or story to fit the
 current component schema. Component Packs can still include icons and keep
 their existing creation, generated-code preview, controls, and acceptance.
-The canonical extension is proposed in
-[PACKFMT-15–19](./product-pack-format.md#icon-only-collection-extension-proposed);
+The approved local format is defined in
+[PACKFMT-15–18](./product-pack-format.md#icon-only-collection-extension);
 [ADR 0021](../architecture/decisions/0021-icon-only-pack-collections.md)
 records the architectural choice.
 
@@ -1116,20 +1168,76 @@ Save, stale revision, same-version collision, and interrupted library writes
 use PACK-40/42 unchanged. Preview-mode settings cannot clear icon safety or
 rights failures.
 
-**Reuse.** Select an accepted collection and named icon from the library for
-an authored icon/image position. Main resolves an exact Pack/version/asset
-binding and package hash, not a `componentRef`. Use the same immutable
-resource in multiple projects and editions. The authored layout chooses
-placement; selecting a dependency does not invent a screen or layout.
+**Reuse in a Demo (Proposed).** Select an accepted collection and named icon
+from the library for an authored icon/image position. Main resolves an exact
+Pack/version/asset binding and package hash, not a `componentRef`. Use the
+same immutable resource in multiple projects and editions. The authored
+layout chooses placement; selecting a dependency does not invent a screen
+or layout.
 Missing, changed, or incompatible assets block the affected use with
 **Choose another icon** or **Restore exact version**. Do not silently use the
 latest version or a look-alike. A component Pack's existing fixture/control
 mapping remains unchanged.
 
+<a id="full-library-intake-from-a-shared-browser-page-proposed"></a>
+
+###### Full-library intake from a shared browser page
+
+Use the shared IconCloud browser page for the requested Azure Icons Pack:
+one collection containing all 1,466 selected icons. This is a user-selected
+source and scope, not a built-in Pack preset.
+
+1. **Find and select.** In Pack Chat and its bound Canvas, show the source,
+   named icons, and discovered and selected counts. **Select all** covers
+   the complete inventory across pages, not just the visible icons. Enable
+   full-library acquisition when the app can establish that inventory and
+   identify each icon by a stable source identity. If the page cannot supply
+   a complete inventory or original bytes, show the missing capability and
+   offer **Save draft**. Do not substitute screenshots or a manual import.
+2. **Approve and acquire.** Show the exact selected set and source before
+   the existing inline draft-change approval. One approval covers bounded
+   batches for that set while the share, page, and draft remain current.
+   Show progress as acquired originals out of the selected total. Match
+   every original to the approved inventory. A failed or stopped batch,
+   changed inventory, lost share, or exceeded limit leaves the last saved
+   draft and accepted version intact. Name the failure and offer a retry
+   with fresh approval when the source is available. Never mark partial
+   intake complete or silently reduce the selection.
+3. **Review rights.** The author accepts the rights change, confirms review
+   of the content and terms, confirms permission to include the icons in the
+   Pack, and selects **Record review**. Before offering group review, verify
+   that the same terms apply to every member of the exact set. Show member
+   names and count, terms, permitted uses and restrictions, and
+   attribution. Review exceptions separately. Changed membership, original
+   bytes, or terms invalidate the affected review. Sharing, selecting, and
+   approving acquisition do not grant Pack rights. Pack-level rights still
+   apply. Pack review does not authorize sending assets to a model,
+   redistribution, or hosted use.
+4. **Save, validate, and accept.** Save and reopen the draft with the exact
+   selection, originals, and recorded reviews. Missing rights keep it a
+   draft. After all icon checks pass on the saved revision, show its name,
+   version, and complete icon count in PACK-42's exact-version review.
+   Only the author's **Accept this exact version** installs it. Reopen the
+   accepted collection and inspect individual icons and rights offline.
+
+**Source terms for this request.** On its
+[official Azure architecture icons page](https://learn.microsoft.com/en-us/azure/architecture/icons/#icon-terms),
+Microsoft permits use of its published icons in architectural diagrams,
+training materials, or documentation. It limits copying, distribution, and
+display to those uses unless Microsoft gives explicit permission. The
+download presents an agreement to those terms. The author decides whether
+to accept any applicable source agreement; the app does not agree for them.
+The Microsoft page establishes neither author consent nor the provenance
+or terms of the IconCloud selection. Verify which terms apply to each
+IconCloud original and whether they cover the intended Pack use.
+
+See [PACKFMT-16–18](./product-pack-format.md#icon-only-collection-extension)
+for capacity, evidence, and storage requirements.
+
 ###### Icon draft repairs (Accepted)
 
-The author approved these five repairs on 2026-11-13. This approval covers
-the repairs, not the wider PACK-43 proposal or ADR 0021. Implementation and
+The author's 2026-11-13 decision covered these five repairs. The
+2026-11-19 local design approval above is separate. Implementation and
 validation remain Planned.
 
 The current icon editor keeps its snapshot separate from the component-only
@@ -1404,7 +1512,7 @@ Minimum sequence:
 | The workspace makes task and candidate state clear. | Test save failure before creation, a review pause, a stopped run, and a failed newer build. Verify the author sees the correct next action, real activity only, the displayed preview revision, and the reason acceptance is blocked. | Planned |
 | Pack authoring is usable with a keyboard and at narrow widths. | Test canvas tabs, browser takeover, focus return, Stop, unsent chat, and gallery controls at 720 CSS pixels and 200% zoom. Confirm status updates do not steal focus or create a trap. | Planned |
 | Targeted changes and blocked states remain actionable without extra Send approvals. | Select and remove component/control targets; reject stale revision bindings while preserving text. After a newer build fails, keep the old preview interactive but reject target selection from it. With an existing stale chip, close the current-target list and verify it remains unchanged; then select a real component and control by keyboard. Check that the replacement chip shows names while its internal binding retains the exact IDs and revision. Change the draft while the list is open, remove a current target, and make current metadata unavailable; verify no silent retarget, invented target, message loss, or code execution. Make discovery unavailable, add a reference and resume only permitted work. Exercise each reference state and its next action, keyboard access to findings while acceptance is disabled, and the blocked gallery's real metadata. Confirm normal Send needs no second approval and no metadata view executes Pack code. | Planned |
-| PACK-37 gathers missing scope in Pack Chat through A2UI and binds it to the Pack Canvas in both directions before generation. | Open New Pack without a product name, surface list, or references; keep Chat usable. Submit a broad request, answer focused questions through A2UI and typed replies, edit scope directly in Canvas, and confirm or revise proposed surfaces. Assert both views update and the next agent action uses the current permitted state; hold stale dependent work after edits during generation. Require the fixed Create Pack scope confirmation before generating a candidate. Cover reference collection before and after creation, icon setup and source/rights entry without static forms, optional references/scenario, multiple surfaces, duplicate/non-ASCII names, display-name edits, invalid/stale A2UI, scope errors, and a failed initial save. Preserve answers, references, stable internal bindings, and profile defaults; require persistence and exact disclosure before generation. Exercise create, reopen, target selection, inspection, recovery, and acceptance without author-facing IDs. | Planned |
+| PACK-37 gathers missing scope in Pack Chat through A2UI and binds it to the Pack Canvas in both directions before generation. | Open New Pack without a product name, surface list, or references; keep Chat usable. Submit a broad request, answer focused questions through A2UI and typed replies, edit scope directly in Canvas, and confirm or revise proposed surfaces. Assert both views update and the next agent action uses the current permitted state; hold stale dependent work after edits during generation. Require the fixed Create Pack scope confirmation before generating a candidate. Cover reference collection before and after creation, icon setup and source/rights entry without static forms, optional references/scenario, multiple surfaces, duplicate/non-ASCII names, display-name edits, invalid/stale A2UI, scope errors, and a failed initial save. Preserve answers, references, stable internal bindings, and profile defaults; require persistence and exact disclosure before generation. Exercise create, reopen, target selection, inspection, recovery, and acceptance without author-facing IDs. Start from the Packs landing screen, share a page, and insert its `@` mention. Send one request, verify same-turn icon intent and one original request continuation after Create, and assert stale, failed, closed, or unshared tabs cannot become context. Verify that the user message appears and the composer clears before the response, supported values prefill the Canvas, at most one grouped A2UI card asks only the remaining choices, a two-part version becomes `MAJOR.MINOR.PATCH`, browser tools exist only while a page is shared, the draft is accepted, and a runtime failure keeps the exact message with Failed/Retry. | Planned; offline caller-level journey test in `test\pack-creator-workspace.test.ts` |
 | PACK-38 joins confirmed-scope creation into one stoppable task with honest pauses. | Use normal Send or a CHAT-57 answer for each disclosed intake request. Disclose the exact generation inputs before Create. With controlled adapters, drive scope confirmation → saved brief → authorized initial generation dispatch, or a required-evidence pause and fresh Send → generation → save → build → preview → validation. Keep text-only scope questions usable when product evidence is missing; pause evidence-dependent generation. Require no separate Start, schema-approval checkbox, or candidate Continue. Stop while each stage promise is unresolved, including preparation; reject duplicate Stop, owner changes, and late results without mutation or consent replay. Keep capture, rights, redaction, provenance, validation, and publication gates unchanged. A blocked preview is not completion. | Planned |
 | PACK-39 puts a real gallery beside an independent Pack conversation. | Select at least two components and both 100%/125% profiles; verify the selected embedded-view content, fixture/reset behavior, and matching theme/scale. Switch during pending preview and reject stale results after cleanup. Refine, reject/accept a change, fail a newer build, and inspect current/old labels and contextual findings. Preserve separate Home/Project/Pack messages, accessible selection, 720 CSS pixels, and 200% zoom. | Planned |
 | PACK-40 lists and reopens every complete saved draft and protects every exit. | Save/reopen a brief, pre-candidate reviewed evidence, and a candidate with validation. Test loading/list/load failure. Run Back, Close, Home, Project, another Pack/project, and normal window close through Save/Discard/Stay. While work is pending, opening the decision and choosing Stay must make zero cancellation calls and retain text/task identity. Save/Discard must stop and drain before leaving; field/save/stale-owner/cleanup failures keep the workspace open. Preserve saved revisions and prior library bytes. | Planned |
@@ -1418,6 +1526,9 @@ Minimum sequence:
 | PACK-43 icon guidance identifies the current stage and next action. | Exercise no assets, assets with no selection, selected unreviewed assets, incomplete rights, running checks, failed/stale checks, a validated saved package, and accepted library state. Verify progressive rights disclosure and a nearby reason for each disabled review/check/acceptance action. Save/reopen midway; confirm the next step follows stored state and unresolved rights or checks still block acceptance. | Planned |
 | PACK-43 checkbox labels stay readable and operable. | Check icon-selection and both rights confirmations at desktop width, 720 CSS pixels, and 200% zoom. Verify compact controls, full labels with no clipping/overflow, label-click toggling, keyboard toggling, visible focus, and unchanged text-field sizing. | Planned |
 | PACK-43 rights instructions agree with their stored meaning. | Verify the exact label and placeholder, separate license/attribution fields, and one entered permitted use or restriction per stored `restrictions` item after save/reopen. Confirm blank required fields and unchecked confirmations still block recording rights; wording changes grant no permission. | Planned |
+| PACK-43 saves and accepts one 1,466-icon Pack from a shared page. | Use a controlled shared page with 1,466 distinct SVG originals across pages, including icons outside the initial view. Select all and approve the exact inventory once. Run the real intake, rights, validation, draft, and library paths. Reopen the draft, accept its exact package hash, then reopen the accepted version offline. Compare every original, derivative, source receipt, and license link with the expected inventory. | Planned; controlled fixture |
+| PACK-43 never promotes incomplete or unauthorized intake. | Test duplicate or missing entries and changed identities at the same count. Reject direct acquisition without approval, approval made stale by navigation, revocation or a draft edit, and redirects outside the permitted origins. Stop or fail a late batch and confirm the last saved draft and accepted version are unchanged. | Planned |
+| PACK-43 records rights for the exact icons and use. | Supply only the Microsoft terms link for IconCloud icons without evidence that the terms apply. Require unresolved rights and no inferred consent. Test verified shared terms, mixed or missing terms, skipped author approvals, and changes to group membership, bytes, or terms. Deny acceptance until all affected reviews and checks pass. | Planned |
 | Icon collection previews and validation use the asset boundary, while component behavior is preserved. | Reject active/external SVG, unknown kinds, invented receipts, stale checks, and executable files in a collection. Verify required asset checks and explicit component-check applicability. Run existing component schema/build/control/isolation cases unchanged. | Planned |
 | An icon-only Pack is reused without a component dependency. | Pin one accepted icon by asset in two projects/editions, render its exact packaged bytes at authored positions, and reopen without a `componentRef`. Reject missing/altered assets and incompatible formats without replacing the old pin. | Planned |
 
@@ -1427,14 +1538,16 @@ After the UI is ready, the coordinator creates the following Packs through
 the real app with Computer Use. These names are acceptance requests, not
 built-in presets, seeded data, fixtures, or sample text in code or UI.
 Use generic intake and actual references, generation, review, and saves.
-Keep the optional scenario empty. Reopen each accepted resource from the
-library and select it for reuse across projects and editions.
+Keep the optional scenario empty. Reopen each accepted resource from the library and select it for reuse
+across projects and editions. The Azure Icons run ends at offline library
+reopen; project reuse is a separate check.
 
 | Acceptance request | What to verify | State or evidence |
 | --- | --- | --- |
 | Website Pack: Azure.com | Create and review reusable website content without a story, project, or edition. | Planned; real-app Computer Use |
 | Product UI Pack: Visual Studio Code | Create and review reusable UI. The intended scope includes Light Modern and Dark themes, a shared title bar, activity bar, Explorer, editor/diff, Chat panel, status bar, and Foundry Toolkit view. | Planned; real-app Computer Use |
 | Icon collection Pack: Fluent UI icons | Use PACK-43 through the real UI to select actual original icons, review rights and differences, save/reopen, accept an exact version, and reuse selected icons without components. | Planned; real-app Computer Use after icon-only implementation |
+| Icon collection Pack: all 1,466 Azure Icons selected on the shared IconCloud page | Confirm the supported inventory and original-byte path, permission to acquire and retain originals for review, and applicable terms. Use PACK-43 in the real app and verify the accepted version reopens offline with every selected icon. | Planned; authorized live run after the open decisions below |
 
 ## Rollout and compatibility
 
@@ -1463,10 +1576,11 @@ reopenable outside the accepted library.
    [Product Pack format](./product-pack-format.md): PACKFMT-1–4, 6, 8, 13 and 14.
    PACKFMT-11/12 and ADR 0017 remain Accepted. This approval unblocks shared
    validators, candidate save and reopen, immutable library installation,
-   and exact-version acceptance records. Demo pins, the production
-   recipe/lock, published runtime controls, Demo Preview feedback, ZIP/Git
-   exchange, and icon-only v2 remain Proposed. Implementation acceptance
-   remains Planned. Questions 7, 8 and 9 remain open.
+   and exact-version acceptance records. Demo pins, including asset
+   bindings, the production recipe/lock, published runtime controls,
+   Demo Preview feedback, and ZIP/Git exchange remain Proposed.
+   Implementation acceptance remains Planned. Questions 7, 8 and 9 remain
+   open.
 4. How often does drift watch run for each pack?
 5. Which sandbox subscription runs CLI structure checks, and who owns it?
 6. Do the Microsoft product UI terms allow a hosted demo site that people
@@ -1485,12 +1599,29 @@ reopenable outside the accepted library.
    rights for the first Azure portal Pack, and who supplies that record?
    Receipt-level rights and permission to send bytes to a model do not
    answer this question.
+10. Pipeline, with Integrations: which supported read-only path on the
+    shared IconCloud page provides complete enumeration, stable icon
+    identities, and original bytes? Confirm the permitted page, asset, and
+    redirect origins before a live run. Prefer an inventory the page already
+    exposes to scanning rendered elements; without a complete supported
+    path, leave the full-library request blocked.
+11. Pipeline, with Quality: set the finite icon-only budgets in
+    [PACKFMT-16–18](./product-pack-format.md#icon-only-collection-extension)
+    before enabling full-library intake. Measure peak memory, disk use, and
+    elapsed time for the complete fixture across discovery, save, reopen,
+    validation, and installation. Adjust icon-only budgets, not the v1
+    component limits.
+12. Pipeline, with the author: which source and terms apply to each
+    IconCloud original? Does that source require an agreement before
+    acquisition? The author handles applicable agreements and separately
+    reviews permission for the intended Pack use. Group review requires
+    verified common terms; unresolved Pack rights keep the full selection
+    as a draft. Review redistribution or hosted-use permission separately
+    if either use is requested.
 
-The icon-only representation proposal is now defined by PACK-43,
-PACKFMT-15–19, and
-[ADR 0021](../architecture/decisions/0021-icon-only-pack-collections.md).
-It is a proposed format extension, not an implemented schema or a remaining
-question about whether authors need dummy components.
+The [2026-11-19 local design decision](#pack-43--standalone-icon-only-collections)
+settles the Pack representation and intake design. Questions 10–12 remain
+open for live IconCloud use.
 
 PACK-28 records the resolved preview-mode selection, session-only reset,
 saved-preference handling, and warning decisions.

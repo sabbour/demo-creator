@@ -29,6 +29,7 @@ type HostNode = {
   id: string;
   className: string;
   textContent: string;
+  dataset: Record<string, string>;
   children: HostNode[];
   classList: { toggle(name: string, force?: boolean): void; add(...names: string[]): void };
   append(...items: HostNode[]): void;
@@ -44,6 +45,7 @@ function hostNode(): HostNode {
     id: "",
     className: "",
     textContent: "",
+    dataset: {},
     children: [],
     classList: { toggle() {}, add() {} },
     append(...items) { this.children.push(...items); },
@@ -139,6 +141,19 @@ test("SDK canvas navigation acknowledges guarded local application only", async 
   assert.equal(notices.length, 2);
 });
 
+function tabIds(node: HostNode): string[] {
+  return node.children.flatMap((child) => [child.id, ...tabIds(child)]).filter(Boolean);
+}
+
+function findTab(node: HostNode, id: string): HostNode | undefined {
+  for (const child of node.children) {
+    if (child.id === id) return child;
+    const nested = findTab(child, id);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
 test("renderCanvasHost keeps Home and Pack content visible and switches to the active browser", async () => {
   const source = await readFile(path.join(process.cwd(), "src", "renderer", "index.ts"), "utf8");
   const canvasTabs = hostNode();
@@ -172,8 +187,18 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
     HTMLInputElement: class HTMLInputElement {},
     HTMLTextAreaElement: class HTMLTextAreaElement {},
     mustGet: (selector: string) => selector === "#close-canvas" ? closeCanvas : canvasHost,
-    button: (label: string) => Object.assign(hostNode(), { textContent: label }),
+    button: (label: string, _onClick: unknown, options: { className?: string; disabled?: boolean } = {}) =>
+      Object.assign(hostNode(), {
+        textContent: label,
+        className: options.className ?? "",
+        disabled: options.disabled ?? false,
+      }),
     browserIconButton: () => hostNode(),
+    packView: "editor",
+    packIntakeState: null,
+    packChatWorkspaceSnapshot: null,
+    packOwner: null,
+    selectPackViewTab: () => {},
     fluentTextElement: (_tag: string, text: string) => Object.assign(hostNode(), { textContent: text }),
     updateFluentButton: () => {},
     canvasLabel: () => "Editor",
@@ -200,6 +225,26 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   assert.equal(canvasTitle.textContent, "Pack workspace");
   assert.equal(canvasWorkArea.hidden, false);
   assert.equal(browserHost.hidden, true);
+  assert.deepEqual(tabIds(canvasTabs), [
+    "canvas-tab-pack-editor",
+    "canvas-tab-pack-references",
+    "canvas-tab-browser",
+  ]);
+  assert.equal(findTab(canvasTabs, "canvas-tab-browser")!.disabled, false);
+
+  context.packChatWorkspaceSnapshot = { workspaceId: "workspace-1", revision: 0 };
+  render();
+  assert.deepEqual(tabIds(canvasTabs), [
+    "canvas-tab-pack-editor",
+    "canvas-tab-pack-references",
+    "canvas-tab-browser",
+  ]);
+  assert.match(findTab(canvasTabs, "canvas-tab-pack-editor")!.className, /active/u);
+  assert.equal(findTab(canvasTabs, "canvas-tab-browser")!.disabled, true);
+
+  context.packOwner = { workspaceId: "workspace-1", revision: 0, ownerGeneration: 1 };
+  render();
+  assert.equal(findTab(canvasTabs, "canvas-tab-browser")!.disabled, false);
 
   context.m1dBrowserPaneOpen = true;
   context.m1dBrowserTabActive = true;
@@ -207,6 +252,12 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
   assert.equal(canvasTitle.textContent, "Pack workspace");
   assert.equal(canvasWorkArea.hidden, true);
   assert.equal(browserHost.hidden, false);
+  const browserGroup = canvasTabs.children.find((child) => child.className === "canvas-tab-group");
+  assert.ok(browserGroup);
+  assert.match(findTab(browserGroup, "canvas-tab-browser")!.className, /active/u);
+  assert.doesNotMatch(findTab(canvasTabs, "canvas-tab-pack-editor")!.className, /active/u);
+  context.packChatWorkspaceSnapshot = null;
+  context.packOwner = null;
 
   context.packScreen = false;
   context.project = {

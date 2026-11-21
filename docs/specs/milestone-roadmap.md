@@ -62,7 +62,7 @@ author's explicit acceptance of named remaining gaps.
 | F4, next authoring milestone proposal; no numbered milestone assigned | Chief Director across projects; [routing and inventory contract](chat-and-agent-ui.md#chief-director-across-active-projects-proposed-next-authoring-milestone) | Proposed; acceptance Planned. Depends on verified F1 identities and a real active-project inventory/routing producer. A producer-contract handoff is not an implemented dashboard. |
 | [M1c](#m1c--project-version-history-and-github-publishing-proposed) | Local version checkpoints, history compare/restore, then GitHub publishing; [version history](project-version-history-and-github-publishing.md) | Proposed; acceptance Planned. Bounded initialization policy accepted, not full implementation. Autosave and C6 acceptance remain prerequisites; GitHub transfer is a separate stage with separate permissions. |
 | [M1d](#m1d--authenticated-reference-reading-proposed) | Authenticated reference browser; [live capture browser](live-capture-browser.md), [ADR 0014](../architecture/decisions/0014-authenticated-reference-capture.md) | Native evidence recorded for the synthetic-fixture handoff. This is not M1d acceptance. On 2026-11-11 at 10:14 Pacific, a user-approved native self-test passed Open, Takeover, and Return to `agent` at epoch 2. Return produced one fresh 1235×480 local viewport PNG, which was held in memory and then discarded. Local capture and closure also passed. The run recorded 0 external requests, 0 model calls, and 0 SDK calls. All 12 owned PIDs exited, and the 24 input hashes were unchanged. This run supersedes the 2026-11-06 Return failure at epoch 2; that failure record stays below. Physical input proof is still false. Full reference-reading/Send acceptance and explicit M1d acceptance remain open. Normal-app, real-web, and model access remain disabled. |
-| [M2.1](#m21--approve-production-contracts) | Pack/Demo schemas, compatibility, recipe/lock, runtime controls, and Preview feedback; [Pack format](product-pack-format.md), [Demo pipeline](demo-authoring-pipeline.md), [runtime controls](playback-and-stage-mode.md#published-demo-control-contract-proposed) | Partially approved; acceptance Planned. Ahmed Sabbour approved standalone local v1 Pack format scope on 2026-11-16; see the contract table. The remaining Pack format scope and four downstream contracts remain Proposed. Approve each contract before dependent work starts. M2.2 does not wait for all five. M2.1 remains incomplete until all five are approved. |
+| [M2.1](#m21--approve-production-contracts) | Pack/Demo schemas, compatibility, recipe/lock, runtime controls, and Preview feedback; [Pack format](product-pack-format.md), [Demo pipeline](demo-authoring-pipeline.md), [runtime controls](playback-and-stage-mode.md#published-demo-control-contract-proposed) | Partially approved; acceptance Planned. Ahmed Sabbour approved standalone local v1 on 2026-11-16 and the local icon-only v2 design on 2026-11-19; see the contract table. The remaining Pack format scope and four downstream contracts remain Proposed. Approve each contract before dependent work starts. M2.2 does not wait for all five. M2.1 remains incomplete until all five are approved. |
 | [M2.2](#m22--build-the-standalone-pack-creator-and-local-library) | Standalone Pack Creator / Pack Builder, Pack-owned references, isolated component preview, and local immutable library; [Product Packs](product-packs.md#pack-builder), [library format](product-pack-format.md#local-library-and-later-pack-exchange) | Planned; no implementation acceptance recorded. User priority is Pack Creator, focused on creating the Azure portal Pack for testing. Requested direction: LLM-powered adaptive navigation through the existing app browser, with reusable structured output in the canonical Pack schema. Ahmed Sabbour accepted C8 with known gaps and explicitly authorized M2 on 2026-11-16. Each part depends on the M2.1 contract that it uses; approve that contract before the part is implemented. Pack creation must work without an open Demo project; component preview and exact-version acceptance are part of this checkpoint. |
 | [M2.3](#m23--capture-the-first-selected-azure-portal-pack) | First selected Azure portal Pack and read-only capture; [Pack capture/fidelity](product-packs.md#reference-captures-and-fidelity-tests), [browser safety](live-capture-browser.md) | Planned; no accepted first Pack recorded. Depends on M2.2 and on the M2.1 contracts that capture uses; selected screens, provenance, rights, fidelity, and author acceptance remain required. M1d browser work does not complete this Pack. |
 | [M2.4a](#m24a--save-a-reference-grounded-recipe-and-compile-the-demo) | Saved production recipe/lock and compiled Demo; [production pipeline](demo-authoring-pipeline.md#repeatable-demo-production-proposed) | Planned. Depends on M2.1-M2.3 and an accepted exact Pack version. Implement provenance, typed stage outputs, invalidation, reset, and seek. |
@@ -1053,13 +1053,13 @@ model authority.
 [ADR 0001](../architecture/decisions/0001-single-source-story-compiles-to-site-and-film.md);
 [ADR 0004](../architecture/decisions/0004-packs-built-from-live-product-captures.md).
 
-**Contract review, updated 2026-11-16:** M2.1 is not complete. Under the sequencing
-rule, that does not block M2.2 work that uses only approved contract scope.
-The approval boundaries include the standalone local v1 decision below:
+**Contract review, updated 2026-11-19:** M2.1 is not complete. Under the
+sequencing rule, M2.2 work can proceed within approved contract scope.
+The table records the approved scope for each contract:
 
 | Contract | Recorded approval and remaining scope |
 | --- | --- |
-| [Pack format](product-pack-format.md#structured-creation-and-minimum-v1-bundle-proposed) | Approved for standalone local v1: PACKFMT-1–4, 6, 8, 13 and 14, by Ahmed Sabbour on 2026-11-16 (Option 1: full standalone local v1 scope). PACKFMT-11/12 and ADR 0017 remain Accepted. Demo pins and downstream compatibility, ZIP/Git exchange, and icon-only v2 remain Proposed. |
+| [Pack format](product-pack-format.md#structured-creation-and-minimum-v1-bundle-proposed) | Approved for standalone local v1: PACKFMT-1–4, 6, 8, 13 and 14, by Ahmed Sabbour on 2026-11-16 (Option 1: full standalone local v1 scope). PACKFMT-11/12 and ADR 0017 remain Accepted. On 2026-11-19 Ahmed Sabbour approved the [local icon-only v2 design](product-pack-format.md#icon-only-collection-extension): PACKFMT-15–18, local [PACK-43](product-packs.md#pack-43--standalone-icon-only-collections), and local [ADR 0021](../architecture/decisions/0021-icon-only-pack-collections.md). PACKFMT-19 and Demo asset bindings remain Proposed, along with other downstream compatibility and ZIP/Git exchange. |
 | [Demo-schema compatibility](demo-authoring-pipeline.md#data-model) | The future M2 Pack compatibility contract remains Proposed. Accepted M1 authoring and PIPE-RESOURCE-12 do not approve it. |
 | [Published runtime controls](playback-and-stage-mode.md#published-demo-control-contract-proposed) | Proposed. The accepted local Pack preview controls do not approve compiled-Demo or published-runtime controls. |
 | [Production recipe/lock](demo-authoring-pipeline.md#repeatable-demo-production-proposed) | Proposed. Approval for recipe provenance and invalidation is not recorded. |
@@ -1071,10 +1071,17 @@ It unblocks shared validators, candidate save and reopen, immutable library
 installation, and exact-version acceptance records. Questions 7, 8 and 9
 remain open for source discovery, non-isolated library validation, and
 first-Pack rights evidence.
+The local icon-only approval covers creation, draft save and reopen,
+full-library intake, asset validation, and exact-version library acceptance.
+The author still decides on source agreements, Pack rights, and model Send.
+The [IconCloud access, budget, and rights questions](product-packs.md#open-questions-and-decisions)
+remain open. Implementation, tests, live acceptance, and deployment remain
+Planned.
+
 Under the sequencing rule above, approve the remaining contract scope when
 the work needs it. Demo pins, the production recipe/lock, published runtime
-controls, Demo Preview feedback, ZIP/Git exchange, and icon-only v2 remain
-Proposed. Keep existing accepted amendments accepted; do not request approval
+controls, Demo Preview feedback, and ZIP/Git exchange remain Proposed.
+Keep existing accepted amendments accepted; do not request approval
 for them again. M2.1 and M2 remain incomplete. Acceptance criteria remain
 Planned.
 
@@ -1107,7 +1114,9 @@ from Pack-owned references is the primary workflow.
 Preview component controls without a live service action or source-system
 mutation. Bind author acceptance to the exact Pack version and content hash.
 Reject failed fidelity checks, changed bytes, or unaccepted versions from the
-library.
+library. For the [local icon-only design](product-packs.md#pack-43--standalone-icon-only-collections),
+verify save, validation, exact-version acceptance, and offline library
+reopen with the 1,466-icon fixture. Live IconCloud acceptance is separate.
 **Canonical contracts:** [Pack Builder](product-packs.md#pack-builder);
 [fixtures and stable targets](product-packs.md#fixture-schema-and-stable-targets);
 [Pack preview and fidelity](product-packs.md#reference-captures-and-fidelity-tests);

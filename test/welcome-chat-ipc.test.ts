@@ -24,6 +24,11 @@ import {
   type WelcomeProjectSetupResponse,
   type WelcomeChatState
 } from "../src/shared/welcome-chat.js";
+import {
+  assembleAgentTaskRuntime,
+  formatAgentDisclosure,
+  resolveAgentRuntimeDirectory
+} from "../src/main/agent-runtime.js";
 import type { WelcomeChatIpcOptions } from "../src/main/welcome-chat-ipc.js";
 import {
   bindWelcomeA2UIForm,
@@ -34,6 +39,8 @@ import type { ProjectCreationAttempt } from "../src/main/project-lifecycle-ipc.j
 import type { ProjectStore } from "../src/main/project-store.js";
 import { WelcomeChatStore } from "../src/main/welcome-chat-store.js";
 import { isTrustedAppWindow } from "../src/main/trusted-app-window.js";
+import { chatStreamEventSchema } from "../src/shared/chat-stream.js";
+import { copilotErrorMessage } from "../src/shared/copilot-errors.js";
 import { makeTestDirectory } from "./helpers.js";
 
 type InvokeHandler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
@@ -106,36 +113,26 @@ function findClassSource(source: string, name: string): string {
   return declaration.getText(file).replace(/^export\s+/u, "");
 }
 
-function findVariableStatementSource(source: string, name: string): string {
-  const file = ts.createSourceFile("source.ts", source, ts.ScriptTarget.Latest, true);
-  const statement = file.statements.find((candidate) =>
-    ts.isVariableStatement(candidate) && candidate.declarationList.declarations.some((declaration) =>
-      ts.isIdentifier(declaration.name) && declaration.name.text === name
-    )
-  );
-  assert.ok(statement && ts.isVariableStatement(statement), `Expected variable ${name}.`);
-  return statement.getText(file).replace(/^export\s+/u, "");
-}
-
 test.before(async () => {
   const sourceRoot = path.join(process.cwd(), "src", "main");
-  const [ipcSource, lifecycleSource, copilotSource] = await Promise.all([
+  const [ipcSource, lifecycleSource] = await Promise.all([
     readFile(path.join(sourceRoot, "welcome-chat-ipc.ts"), "utf8"),
     readFile(path.join(sourceRoot, "project-lifecycle-store.ts"), "utf8"),
-    readFile(path.join(sourceRoot, "copilot.ts"), "utf8")
   ]);
   const code = [
     findClassSource(lifecycleSource, "ProjectCreationOutcomeError"),
-    findVariableStatementSource(copilotSource, "welcomeProjectSetupInstructions"),
     findFunctionSource(ipcSource, "isProjectCreationRequest"),
     findFunctionSource(ipcSource, "registerWelcomeChatIpcHandlers"),
-    "globalThis.__welcomeFixture = { ProjectCreationOutcomeError, registerWelcomeChatIpcHandlers, welcomeProjectSetupInstructions };"
+    "globalThis.__welcomeFixture = { ProjectCreationOutcomeError, registerWelcomeChatIpcHandlers };"
   ].join("\n");
   const javascript = ts.transpileModule(code, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
   const context: Record<string, unknown> = {
     randomUUID,
+    assembleAgentTaskRuntime,
+    formatAgentDisclosure,
+    resolveAgentRuntimeDirectory,
     defaultWelcomeChatState,
     welcomeProjectSetupTemplate,
     welcomeChatChannels,
@@ -147,17 +144,20 @@ test.before(async () => {
     validateWelcomeA2UIBatch,
     validateWelcomeA2UIForm,
     isTrustedAppWindow,
+    chatStreamEventSchema,
+    copilotErrorMessage,
     console
   };
   runInNewContext(javascript, context);
   const fixture = context.__welcomeFixture as {
     ProjectCreationOutcomeError: ProjectCreationOutcomeErrorConstructor;
     registerWelcomeChatIpcHandlers: (options: WelcomeChatIpcOptions) => void;
-    welcomeProjectSetupInstructions: string;
   };
   ProjectCreationOutcomeError = fixture.ProjectCreationOutcomeError;
   registerWelcomeChatIpcHandlers = fixture.registerWelcomeChatIpcHandlers;
-  welcomeSetupInstructionsForTest = fixture.welcomeProjectSetupInstructions;
+  welcomeSetupInstructionsForTest = formatAgentDisclosure(assembleAgentTaskRuntime("demo-welcome-setup", {
+    agentRuntimeDirectory: resolveAgentRuntimeDirectory()
+  }));
 });
 
 const createdResult = {
@@ -181,7 +181,9 @@ function createHarness(options: {
   generateProject?: (
     message: string,
     modelId: string,
-    reasoningEffort?: string
+    reasoningEffort?: string,
+    onDelta?: (delta: string) => void,
+    onActivity?: (update: import("../src/shared/pack-chat-activity.js").PackChatActivityUpdate) => void,
   ) => Promise<WelcomeProjectSetupResponse>;
   onAbort?: () => void | Promise<void>;
   store?: WelcomeChatStore;
@@ -207,6 +209,7 @@ function createHarness(options: {
     handle: (channel: string, handler: InvokeHandler) => handlers.set(channel, handler)
   } as unknown as Pick<IpcMain, "handle">;
   const storedState = defaultWelcomeChatState();
+  const streamEvents: Array<import("../src/shared/chat-stream.js").ChatStreamEvent> = [];
   const replaceStoredState = (state: unknown): WelcomeChatState => {
     const next = validateWelcomeChatState(state);
     for (const key of Object.keys(storedState) as Array<keyof typeof storedState>) {
@@ -250,13 +253,15 @@ function createHarness(options: {
       message: string,
       modelId: string,
       reasoningEffort?: string,
-      history: WelcomeSetupTurn[] = []
+      history: WelcomeSetupTurn[] = [],
+      onDelta?: (delta: string) => void,
+      onActivity?: (update: import("../src/shared/pack-chat-activity.js").PackChatActivityUpdate) => void,
     ) => {
       histories.push(structuredClone(history));
       calls.push({ message, modelId, ...(reasoningEffort ? { reasoningEffort } : {}) });
       if (generationError) throw generationError;
       return options.generateProject
-        ? options.generateProject(message, modelId, reasoningEffort)
+        ? options.generateProject(message, modelId, reasoningEffort, onDelta, onActivity)
         : structuredClone(response);
     },
     abortCurrentRequest: async () => {
@@ -295,6 +300,7 @@ function createHarness(options: {
     store,
     copilot,
     projectStore,
+    onStream: (event) => streamEvents.push(event),
     isProjectBusy: () => false,
     requireTrustedWindow,
     createProject: async (event, project, attempt) => {
@@ -323,6 +329,7 @@ function createHarness(options: {
     setResponse: (value: WelcomeProjectSetupResponse) => { response = value; },
     storedState,
     startedEvents,
+    streamEvents,
     trustedEvent,
     untrustedEvent,
     notifyProjectChange: () => changeListeners.forEach((listener) =>
@@ -521,6 +528,7 @@ test("Welcome setup sends one message and requires an explicit, validated creati
     name: "Feature demo",
     description: "Show the feature."
   });
+
   assert.equal(harness.createCount(), 0, "A model response must not create a project.");
 
   await assert.rejects(
@@ -570,6 +578,46 @@ test("Welcome setup sends one message and requires an explicit, validated creati
   );
   assert.deepEqual(duplicate, createdResult);
   assert.equal(harness.createCount(), 1);
+});
+
+test("Welcome streams ordered text and tool activity and suppresses late callbacks after cancellation", async () => {
+  let delta: ((value: string) => void) | undefined;
+  let activity: ((update: import("../src/shared/pack-chat-activity.js").PackChatActivityUpdate) => void) | undefined;
+  let resolveResponse!: (response: WelcomeProjectSetupResponse) => void;
+  const responseGate = new Promise<WelcomeProjectSetupResponse>((resolve) => {
+    resolveResponse = resolve;
+  });
+  const harness = createHarness({
+    generateProject: async (_message, _model, _effort, onDelta, onActivity) => {
+      delta = onDelta;
+      activity = onActivity;
+      return responseGate;
+    },
+  });
+  const contextId = await loadContext(harness);
+  const pending = requestProposal(harness, contextId);
+  await waitFor(() => Boolean(delta && activity));
+  activity?.({ type: "intent", intent: "Reviewing project details" });
+  activity?.({ type: "tool-start", toolCallId: "tool-1", label: "Inspecting shared page" });
+  delta?.("Ready");
+  activity?.({ type: "tool-complete", toolCallId: "tool-1", success: true });
+  assert.deepEqual(harness.streamEvents.map((event) => event.type), [
+    "start", "intent", "tool-start", "delta", "tool-complete",
+  ]);
+  const requestId = harness.streamEvents[0]!.requestId;
+  assert.ok(harness.streamEvents.every((event) =>
+    event.requestId === requestId && event.agent === "Demo" &&
+    event.binding.kind === "demo-welcome" &&
+    event.binding.contextId === contextId));
+
+  await harness.invoke(welcomeChatChannels.cancel, contextId, requestId);
+  activity?.({ type: "tool-start", toolCallId: "late", label: "Late tool" });
+  delta?.(" late");
+  resolveResponse({ message: "Ready", a2uiMessages: projectSetupMessages() });
+  await assert.rejects(pending, /stopped/u);
+  assert.deepEqual(harness.streamEvents.map((event) => event.type), [
+    "start", "intent", "tool-start", "delta", "tool-complete", "cancelled",
+  ]);
 });
 
 test("Welcome rejects invalid forms and keeps partial project values without creating", async () => {

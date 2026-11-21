@@ -1,0 +1,466 @@
+import assert from "node:assert/strict";
+import { mock, test } from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { ModelInfo, SessionConfig } from "@github/copilot-sdk";
+import type { DraftClient, DraftSession } from "../src/main/copilot.js";
+import { PackChatActivity } from "../src/renderer/pack-chat-activity.js";
+import {
+  applyPackChatActivityEvent,
+  createPackChatActivityState,
+  finalizePackChatActivity,
+  packChatActivityEventSchema,
+  sanitizePackChatActivityText,
+  summarizePackChatActivity,
+  trustedPackChatToolLabel,
+  type PackChatActivityEvent,
+  type PackChatActivityPayload,
+  type PackChatActivityScope,
+  type PackChatActivityUpdate,
+} from "../src/shared/pack-chat-activity.js";
+
+const moduleMock = mock as unknown as {
+  module(specifier: string, options: { exports: Record<string, unknown> }): unknown;
+};
+
+type SessionEventHandler = (event: {
+  type: string;
+  agentId?: string;
+  data: Record<string, unknown>;
+}) => void;
+
+const sessionHandlers = new Map<string, Set<SessionEventHandler>>();
+
+class FakeSdkSession {
+  constructor(private readonly agentName?: string) {}
+  rpc = {
+    agent: {
+      getCurrent: async () => ({ agent: this.agentName ? { name: this.agentName } : null }),
+    },
+  };
+  on(eventType: string, handler: SessionEventHandler): () => void {
+    let handlers = sessionHandlers.get(eventType);
+    if (!handlers) {
+      handlers = new Set();
+      sessionHandlers.set(eventType, handlers);
+    }
+    handlers.add(handler);
+    return () => {
+      handlers?.delete(handler);
+    };
+  }
+  async sendAndWait(): Promise<unknown> {
+    return {
+      message: "Checked the shared page.",
+      changeSet: null,
+      a2uiMessages: [],
+    };
+  }
+  async abort(): Promise<void> {}
+  async disconnect(): Promise<void> {}
+}
+
+function emitSdkEvent(eventType: string, event: { agentId?: string; data: Record<string, unknown> }): void {
+  const handlers = sessionHandlers.get(eventType);
+  if (!handlers) return;
+  for (const handler of handlers) {
+    handler({ type: eventType, ...event });
+  }
+}
+
+class UnusedSdkExport {}
+
+moduleMock.module("@github/copilot-sdk", {
+  exports: {
+    CopilotClient: class {
+      async start() {}
+      async stop() { return []; }
+      async getAuthStatus() { return { isAuthenticated: true, authType: "user" }; }
+      async listModels(): Promise<ModelInfo[]> {
+        return [{
+          id: "model-live",
+          name: "Model Live",
+          capabilities: { supports: { vision: false, reasoningEffort: false }, limits: { max_context_window_tokens: 10000 } },
+        }];
+      }
+      async createSession(config: SessionConfig) {
+        return new FakeSdkSession(config.agent);
+      }
+    },
+    RuntimeConnection: { forStdio() { throw new Error("The SDK runtime must not be used."); } },
+    CanvasError: UnusedSdkExport,
+    createCanvas() { throw new Error("The SDK canvas must not be used."); },
+  },
+});
+
+moduleMock.module("node:fs/promises", {
+  exports: {
+    async mkdir() {},
+    async readdir() { return []; },
+    async rm() {},
+  },
+});
+
+const copilotModule = import("../src/main/copilot.js");
+
+const intakeScope: PackChatActivityScope = {
+  kind: "intake",
+  intakeId: "intake-1",
+  intakeRevision: 2,
+};
+
+const workspaceScope: PackChatActivityScope = {
+  kind: "workspace",
+  workspaceKind: "components",
+  binding: {
+    workspaceId: "pack-1",
+    expectedWorkspaceRevision: 3,
+    requestId: null,
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  },
+};
+
+function makeEvent(
+  sequence: number,
+  payload: PackChatActivityPayload,
+  overrides: Partial<Pick<PackChatActivityEvent, "requestId" | "scope">> = {},
+): PackChatActivityEvent {
+  return packChatActivityEventSchema.parse({
+    requestId: overrides.requestId ?? "req-1",
+    sequence,
+    scope: overrides.scope ?? intakeScope,
+    ...payload,
+  });
+}
+
+test("applies incremental ordering and correlates concurrent same-name tool calls out of order", () => {
+  let state = createPackChatActivityState("req-1", intakeScope);
+  state = applyPackChatActivityEvent(state, makeEvent(1, { type: "start" }));
+  state = applyPackChatActivityEvent(state, makeEvent(2, { type: "intent", intent: "Checking the shared page" }));
+  assert.equal(summarizePackChatActivity(state), "Checking the shared page");
+  state = applyPackChatActivityEvent(state, makeEvent(3, { type: "tool-start", toolCallId: "call-1", label: "Inspecting shared page" }));
+  assert.equal(summarizePackChatActivity(state), "Inspecting shared page…");
+  state = applyPackChatActivityEvent(state, makeEvent(4, { type: "tool-start", toolCallId: "call-2", label: "Inspecting shared page" }));
+  state = applyPackChatActivityEvent(state, makeEvent(5, { type: "tool-progress", toolCallId: "call-1", completed: 2, total: 5 }));
+  assert.equal(state.tools[0]?.progressMessage, "2 of 5");
+  // Out-of-order completion: call-2 succeeds before call-1 fails.
+  state = applyPackChatActivityEvent(state, makeEvent(6, { type: "tool-complete", toolCallId: "call-2", success: true }));
+  state = applyPackChatActivityEvent(state, makeEvent(7, { type: "tool-complete", toolCallId: "call-1", success: false }));
+  state = applyPackChatActivityEvent(state, makeEvent(8, { type: "skill-invoked", skillName: "pack-canvas-protocol" }));
+  state = applyPackChatActivityEvent(state, makeEvent(9, { type: "skill-invoked", skillName: "pack-canvas-protocol" }));
+
+  assert.equal(state.lastSequence, 9);
+  assert.equal(state.intent, "Checking the shared page");
+  assert.deepEqual(state.skills, ["pack-canvas-protocol"]);
+  assert.deepEqual(state.tools, [
+    { toolCallId: "call-1", label: "Inspecting shared page", status: "failed" },
+    { toolCallId: "call-2", label: "Inspecting shared page", status: "complete" },
+  ]);
+
+  // Duplicate or lower sequence events are ignored.
+  const unchanged = applyPackChatActivityEvent(state, makeEvent(9, { type: "intent", intent: "Stale" }));
+  assert.equal(unchanged, state);
+
+  state = applyPackChatActivityEvent(state, makeEvent(10, { type: "complete" }));
+  assert.equal(state.status, "complete");
+  assert.equal(summarizePackChatActivity(state), "Used 2 tools");
+});
+
+test("ignores events for mismatched requestId, scope, or after terminal stop/error", () => {
+  let state = createPackChatActivityState("req-1", workspaceScope);
+  state = applyPackChatActivityEvent(state, makeEvent(1, { type: "start" }, { scope: workspaceScope }));
+  state = applyPackChatActivityEvent(
+    state,
+    makeEvent(2, { type: "tool-start", toolCallId: "call-1", label: "Finding icons on page" }, { scope: workspaceScope }),
+  );
+
+  // Wrong requestId
+  assert.equal(
+    applyPackChatActivityEvent(
+      state,
+      makeEvent(3, { type: "tool-complete", toolCallId: "call-1", success: true }, { requestId: "req-other", scope: workspaceScope }),
+    ),
+    state,
+  );
+
+  // Wrong binding revision
+  assert.equal(
+    applyPackChatActivityEvent(
+      state,
+      makeEvent(3, { type: "tool-complete", toolCallId: "call-1", success: true }, {
+        scope: {
+          ...workspaceScope,
+          binding: { ...workspaceScope.binding, expectedWorkspaceRevision: 99 },
+        },
+      }),
+    ),
+    state,
+  );
+
+  // Stopping marks still-running tools as stopped and ignores late events.
+  state = applyPackChatActivityEvent(state, makeEvent(3, { type: "stopped" }, { scope: workspaceScope }));
+  assert.equal(state.status, "stopped");
+  assert.equal(state.tools[0]?.status, "stopped");
+  assert.equal(summarizePackChatActivity(state), "Stopped (1 tool)");
+
+  const afterStop = applyPackChatActivityEvent(
+    state,
+    makeEvent(4, { type: "tool-complete", toolCallId: "call-1", success: true }, { scope: workspaceScope }),
+  );
+  assert.equal(afterStop, state);
+});
+
+test("terminal caller outcomes finish missed request events and preserve earlier terminal outcomes", () => {
+  let state = createPackChatActivityState("req-final", intakeScope);
+  state = applyPackChatActivityEvent(state, makeEvent(1, { type: "start" }, { requestId: "req-final" }));
+  state = applyPackChatActivityEvent(
+    state,
+    makeEvent(2, {
+      type: "tool-start",
+      toolCallId: "call-running",
+      label: "Inspecting shared page",
+    }, { requestId: "req-final" }),
+  );
+
+  const completed = finalizePackChatActivity(state, "complete");
+  assert.equal(completed.status, "complete");
+  assert.equal(completed.tools[0]?.status, "unknown");
+
+  state = {
+    ...createPackChatActivityState("req-final", intakeScope),
+    tools: [
+      { toolCallId: "call-failed", label: "Inspecting shared page", status: "failed" },
+      { toolCallId: "call-missed", label: "Finding icons on page", status: "running" },
+    ],
+  };
+  state = applyPackChatActivityEvent(
+    state,
+    makeEvent(2, {
+      type: "tool-complete",
+      toolCallId: "call-failed",
+      success: false,
+    }, { requestId: "req-final" }),
+  );
+  const failed = finalizePackChatActivity(state, "error");
+  assert.equal(failed.status, "error");
+  assert.equal(failed.tools[0]?.status, "failed");
+  assert.equal(failed.tools[1]?.status, "failed");
+  assert.equal(finalizePackChatActivity(failed, "complete"), failed);
+});
+
+test("redacts secret sentinels, bounds text, and maps only trusted tool labels", () => {
+  assert.equal(trustedPackChatToolLabel("browser_snapshot"), "Inspecting shared page");
+  assert.equal(trustedPackChatToolLabel("secret_internal_tool"), "Running tool");
+  assert.equal(trustedPackChatToolLabel(null), "Running tool");
+
+  const redacted = sanitizePackChatActivityText(
+    "Fetching https://alice:SENTINEL_PASS@example.com with Bearer SENTINEL_BEARER token=SENTINEL_TOK ghp_SENTINEL1234567890",
+    200,
+  );
+  assert.ok(redacted);
+  assert.equal(redacted.includes("SENTINEL"), false);
+  assert.match(redacted, /\[redacted\]/);
+
+  const bounded = sanitizePackChatActivityText("a".repeat(200), 40);
+  assert.equal(bounded?.length, 40);
+  assert.ok(bounded?.endsWith("…"));
+});
+
+test("CopilotService forwards safe SDK tool/intent events, ignores reasoning, and blocks late updates after abort", async () => {
+  sessionHandlers.clear();
+  const { CopilotService } = await copilotModule;
+
+  let capturedListener: ((update: PackChatActivityUpdate) => void) | undefined;
+  let unsubscribed = false;
+  let resolveSend!: (value: unknown) => void;
+  const sendPromise = new Promise<unknown>((resolve) => { resolveSend = resolve; });
+
+  const customClient: DraftClient = {
+    async start() {},
+    async stop() { return []; },
+    async getAuthStatus() { return { isAuthenticated: true, authType: "user" }; },
+    async listModels() {
+      return [{
+        id: "model-live",
+        name: "Model Live",
+        capabilities: { supports: { vision: false, reasoningEffort: false }, limits: { max_context_window_tokens: 10000 } },
+      }];
+    },
+    async createSession(config: SessionConfig): Promise<DraftSession> {
+      return {
+        getSelectedAgent: async () => config.agent ?? null,
+        onPackActivity(listener) {
+          capturedListener = listener;
+          return () => { unsubscribed = true; };
+        },
+        async sendAndWait() {
+          return sendPromise;
+        },
+        async abort() {},
+        async disconnect() {},
+      };
+    },
+  };
+
+  const service = new CopilotService("unused-test-path", () => customClient);
+  await service.check();
+
+  const controller = new AbortController();
+  const updates: PackChatActivityUpdate[] = [];
+  const pending = service.generatePackChatResponse(
+    "Inspect the page",
+    "model-live",
+    [],
+    controller.signal,
+    undefined,
+    (update) => updates.push(update),
+  );
+
+  // Wait for createSession + onPackActivity subscription.
+  await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  assert.ok(capturedListener);
+
+  capturedListener({ type: "intent", intent: "Inspecting page" });
+  capturedListener({ type: "tool-start", toolCallId: "c1", label: "Inspecting shared page" });
+  controller.abort();
+
+  await assert.rejects(pending, /stopped/i);
+  assert.equal(unsubscribed, true);
+
+  // Late update after abort must be ignored.
+  capturedListener({ type: "tool-complete", toolCallId: "c1", success: true });
+  assert.deepEqual(updates, [
+    { type: "intent", intent: "Inspecting page" },
+    { type: "tool-start", toolCallId: "c1", label: "Inspecting shared page" },
+  ]);
+
+  resolveSend({ message: "late", changeSet: null, a2uiMessages: [] });
+});
+
+test("default SDK client maps tool/intent events safely and never subscribes to reasoning events", async () => {
+  sessionHandlers.clear();
+  const { CopilotService } = await copilotModule;
+  const service = new CopilotService("unused-test-path");
+  await service.check();
+
+  const controller = new AbortController();
+  const updates: PackChatActivityUpdate[] = [];
+
+  // Override FakeSdkSession.sendAndWait temporarily by spying via sessionHandlers during the call.
+  const originalSend = FakeSdkSession.prototype.sendAndWait;
+  FakeSdkSession.prototype.sendAndWait = async function () {
+    assert.equal(sessionHandlers.has("assistant.reasoning"), false);
+    assert.equal(sessionHandlers.has("assistant.reasoning_delta"), false);
+
+    emitSdkEvent("assistant.intent", { data: { intent: "Checking Bearer SECRET_SENTINEL_123" } });
+    emitSdkEvent("tool.execution_start", {
+      data: {
+        toolCallId: "t1",
+        toolName: "browser_snapshot",
+        toolTitle: "SECRET_PAGE_TITLE",
+        arguments: { secret: "SECRET_ARG" },
+      },
+    });
+    emitSdkEvent("tool.execution_start", {
+      data: {
+        toolCallId: "t-unknown",
+        toolName: "custom_unlisted_tool",
+      },
+    });
+    emitSdkEvent("tool.execution_start", {
+      agentId: "subagent-1",
+      data: { toolCallId: "t-sub", toolName: "browser_click" },
+    });
+    // Free-form progressMessage with an unlabelled secret sentinel must never be relayed.
+    emitSdkEvent("tool.execution_progress", {
+      data: {
+        toolCallId: "t1",
+        progressMessage: "UNLABELLED_PAGE_SECRET_999",
+        structuredContent: { completed: 2, total: 5, raw: "SECRET_STRUCTURED" },
+      },
+    });
+    // Unknown tools cannot relay even structured progress.
+    emitSdkEvent("tool.execution_progress", {
+      data: {
+        toolCallId: "t-unknown",
+        progressMessage: "UNLABELLED_UNKNOWN_TOOL_SECRET",
+        structuredContent: { completed: 1, total: 3 },
+      },
+    });
+    emitSdkEvent("tool.execution_complete", {
+      data: {
+        toolCallId: "t1",
+        success: false,
+        error: { message: "SECRET_ERROR_STRING" },
+        result: { content: "SECRET_RESULT" },
+      },
+    });
+    emitSdkEvent("skill.invoked", {
+      data: {
+        name: "pack-canvas-protocol",
+        source: "custom",
+        content: "SECRET_SKILL_BODY",
+        path: "C:\\secret\\path\\SKILL.md",
+      },
+    });
+    return originalSend.call(this);
+  };
+
+  try {
+    await service.generatePackChatResponse(
+      "Inspect the page",
+      "model-live",
+      [],
+      controller.signal,
+      undefined,
+      (update) => updates.push(update),
+    );
+  } finally {
+    FakeSdkSession.prototype.sendAndWait = originalSend;
+  }
+
+  const serialized = JSON.stringify(updates);
+  assert.equal(serialized.includes("SECRET_"), false);
+  assert.equal(serialized.includes("UNLABELLED_"), false);
+  assert.deepEqual(updates, [
+    { type: "intent", intent: "Checking Bearer [redacted]" },
+    { type: "tool-start", toolCallId: "t1", label: "Inspecting shared page" },
+    { type: "tool-start", toolCallId: "t-unknown", label: "Running tool" },
+    { type: "tool-progress", toolCallId: "t1", completed: 2, total: 5 },
+    { type: "tool-complete", toolCallId: "t1", success: false },
+    { type: "skill-invoked", skillName: "pack-canvas-protocol" },
+  ]);
+
+  let uiState = createPackChatActivityState("req-1", intakeScope);
+  let seq = 1;
+  uiState = applyPackChatActivityEvent(uiState, makeEvent(seq++, { type: "start" }));
+  for (const update of updates) {
+    uiState = applyPackChatActivityEvent(uiState, makeEvent(seq++, update));
+  }
+  const uiSerialized = JSON.stringify(uiState);
+  assert.equal(uiSerialized.includes("UNLABELLED_"), false);
+  assert.equal(uiSerialized.includes("SECRET_"), false);
+  assert.equal(uiState.tools[0]?.status, "failed");
+});
+
+test("PackChatActivity renders a polite status live region and accessible collapsible toggle", () => {
+  let state = createPackChatActivityState("req-a11y", intakeScope);
+  state = applyPackChatActivityEvent(state, makeEvent(1, { type: "start" }, { requestId: "req-a11y" }));
+  state = applyPackChatActivityEvent(
+    state,
+    makeEvent(2, { type: "tool-start", toolCallId: "t1", label: "Inspecting shared page" }, { requestId: "req-a11y" }),
+  );
+  const html = renderToStaticMarkup(React.createElement(PackChatActivity, { state }));
+  assert.match(html, /role="status"/u);
+  assert.match(html, /aria-live="polite"/u);
+  assert.match(html, /aria-atomic="true"/u);
+  assert.match(html, /aria-expanded="true"/u);
+  assert.match(html, /aria-controls="/u);
+  assert.match(html, /Inspecting shared page/u);
+  assert.doesNotMatch(html, /— 0 of/u);
+});
+
+test.after(() => mock.restoreAll());

@@ -40,8 +40,10 @@ import {
 } from "./reference-browser.js";
 import { registerReferenceBrowserIpc } from "./reference-browser-ipc.js";
 import { BrowserAgentControl } from "./browser-agent-control.js";
+import { completeAgentBrowserTargetOpen } from "./browser-agent-target.js";
 import { registerBrowserAgentIpc } from "./browser-agent-ipc.js";
 import { browserAgentChannels } from "../shared/browser-agent.js";
+import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
 import { ProjectReferenceOwnerResolverV3 } from "./project-reference-owner.js";
 import { PackCreatorBrowserOwnerRegistry } from "./pack-creator-owner.js";
 import { PackCreatorWorkspaceService } from "./pack-creator-workspace.js";
@@ -367,7 +369,12 @@ const projectLifecycle = new ProjectLifecycleStore({
 const copilot = new CopilotService(
   app.getPath("userData"),
   electronSmoke ? createElectronSmokeDraftClientFactory() : undefined,
-  app.isPackaged ? process.resourcesPath : undefined
+  app.isPackaged ? process.resourcesPath : undefined,
+  undefined,
+  undefined,
+  app.isPackaged
+    ? path.join(process.resourcesPath, "agent-runtime")
+    : path.join(app.getAppPath(), "resources", "agent-runtime")
 );
 copilot.setDiagnosticLoggingFailureListener(() => reportDiagnosticLoggingFailure({
   showMessageBox: options => mainWindow && !mainWindow.isDestroyed()
@@ -453,9 +460,37 @@ const chatMetadata = new ChatMetadataStore(app.getPath("userData"), async (sourc
 const welcomeChatStore = new WelcomeChatStore(app.getPath("userData"));
 let mainWindow: BrowserWindow | null = null;
 const browserAgentControls = new Map<number, BrowserAgentControl>();
-copilot.setBrowserToolsProvider(() =>
-  mainWindow ? browserAgentControls.get(mainWindow.id)?.tools() ?? [] : []
-);
+copilot.setBrowserToolsProvider((taskName) => {
+  if (!mainWindow) return [];
+  const referenceWindow = mainWindow as ReferenceBrowserWindow;
+  const packOwner = packOwners.getBrowserBinding(referenceWindow);
+  const project = projectStore.hasOpenProject() ? projectStore.getOpenProjectContext() : null;
+  const owner = taskName?.startsWith("pack-")
+    ? packOwner ? {
+        kind: "pack" as const,
+        id: packOwner.kind === "pack-intake" ? packOwner.intakeId : packOwner.workspaceId,
+        generation: packOwner.ownerGeneration,
+      } : null
+    : project ? {
+        kind: "project" as const,
+        id: project.project.id,
+        generation: projectReferenceOwners.getBinding(mainWindow as ReferenceBrowserWindow)?.ownerGeneration ?? 1,
+        projectVersion: project.version,
+      } : null;
+  const canvasTools = mainWindow
+    ? taskName?.startsWith("pack-")
+      ? packWorkspaces.canvasTools(mainWindow as ReferenceBrowserWindow)
+      : copilot.canvasTools()
+    : [];
+  if (taskName?.startsWith("pack-")) {
+    return mainWindow
+      ? [...(browserAgentControls.get(mainWindow.id)?.packTools(owner) ?? []), ...canvasTools]
+      : [];
+  }
+  return mainWindow
+    ? [...(browserAgentControls.get(mainWindow.id)?.demoTools(owner) ?? []), ...canvasTools]
+    : [];
+});
 
 function getBrowserAgentControl(window: BrowserWindow): BrowserAgentControl {
   const control = browserAgentControls.get(window.id);
@@ -648,11 +683,40 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
       window.webContents.send(packCreatorIpcChannels.changed, snapshot);
     }
-  }
+  },
+  onIntakeSnapshot: (window, state) => {
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send(packCreatorIpcChannels.intakeChanged, state);
+    }
+  },
 });
 packIconCollections = new PackIconCollectionWorkspaceService({
   store: packIconCollectionStore,
   library: packLibrary,
+  acquireBrowserAssets: async (window, requests) => {
+    const control = getBrowserAgentControl(window as BrowserWindow);
+    const state = control.state();
+    if (!state.sharing || !state.browserId) {
+      throw new Error("Share the page with Pack Chat before acquiring approved icons.");
+    }
+    return control.acquireIconAssets(state.browserId, requests);
+  },
+  discoverBrowserInventory: async (window) => {
+    const control = getBrowserAgentControl(window as BrowserWindow);
+    const state = control.state();
+    if (!state.sharing || !state.browserId) {
+      throw new Error("Share the page with Pack Chat before discovering icons.");
+    }
+    return control.discoverIconInventory(state.browserId);
+  },
+  acquireBrowserInventory: async (window, request, options) => {
+    const control = getBrowserAgentControl(window as BrowserWindow);
+    const state = control.state();
+    if (!state.sharing || !state.browserId) {
+      throw new Error("Share the page with Pack Chat before acquiring approved icons.");
+    }
+    return control.acquireIconInventory(state.browserId, request, options);
+  },
   chooseSourceFiles: async (window) => {
     const result = await dialog.showOpenDialog(window, {
       title: "Choose icon source files",
@@ -1243,8 +1307,134 @@ function createWindow(): void {
   }
   mainWindow = window;
   let browserWasShared = false;
+  const browserOwnerToken = () => {
+    const referenceWindow = window as ReferenceBrowserWindow;
+    const packOwner = packOwners.getBrowserBinding(referenceWindow);
+    if (packOwner) return {
+      kind: "pack" as const,
+      id: packOwner.kind === "pack-intake" ? packOwner.intakeId : packOwner.workspaceId,
+      generation: packOwner.ownerGeneration,
+    };
+    if (!projectStore.hasOpenProject()) return null;
+    const project = projectStore.getOpenProjectContext();
+    return {
+      kind: "project" as const,
+      id: project.project.id,
+      generation: projectReferenceOwners.getBinding(referenceWindow)?.ownerGeneration ?? 1,
+      projectVersion: project.version,
+    };
+  };
   const browserAgentControl = new BrowserAgentControl({
-    getTarget: () => referenceBrowser.agentControlTarget(window as ReferenceBrowserWindow),
+    getTarget: () => referenceBrowser.ownedControlTarget(window as ReferenceBrowserWindow),
+    getOwnerToken: browserOwnerToken,
+    getRequestSignal: () => copilot.currentRequestSignal(),
+    onViewportChanged: (browserId) =>
+      referenceBrowser.viewportChanged(window as ReferenceBrowserWindow, browserId),
+    openTarget: async (address, expectedOwner, isCurrent) => {
+      if (!isAllowedPublicReferenceUrl(address)) {
+        throw new Error("Use a public HTTP or HTTPS website address.");
+      }
+      const referenceWindow = window as ReferenceBrowserWindow;
+      let opened;
+      if (expectedOwner.kind === "pack") {
+        const owner = packOwners.getBrowserBinding(referenceWindow);
+        if (!owner || owner.ownerGeneration !== expectedOwner.generation ||
+            (owner.kind === "pack-intake" ? owner.intakeId : owner.workspaceId) !== expectedOwner.id) {
+          throw new Error("The Pack browser owner changed.");
+        }
+        const additional = referenceBrowser.listOwnedTabs(referenceWindow).length > 0;
+        opened = await (additional
+          ? referenceBrowser.openAdditionalOwned(referenceWindow, {
+              kind: owner.kind === "pack-intake" ? "pack-intake" : "pack",
+              expectedRevision: owner.revision,
+              expectedOwnerGeneration: owner.ownerGeneration,
+            })
+          : referenceBrowser.openOwned(referenceWindow, {
+          kind: owner.kind === "pack-intake" ? "pack-intake" : "pack",
+          expectedRevision: owner.revision,
+          expectedOwnerGeneration: owner.ownerGeneration,
+        }));
+      } else {
+        const resolution = await projectReferenceOwners.resolve(referenceWindow);
+        if (resolution.kind !== "ready" ||
+            resolution.binding.projectId !== expectedOwner.id ||
+            resolution.binding.projectVersion !== expectedOwner.projectVersion) {
+          throw new Error("The project browser owner changed.");
+        }
+        const additional = referenceBrowser.listOwnedTabs(referenceWindow).length > 0;
+        opened = await (additional
+          ? referenceBrowser.openAdditionalOwned(referenceWindow, {
+              kind: "project",
+              expectedOwnerVersion: resolution.binding.projectVersion,
+              expectedOwnerGeneration: resolution.binding.ownerGeneration,
+            })
+          : referenceBrowser.openOwned(referenceWindow, {
+          kind: "project",
+          expectedOwnerVersion: resolution.binding.projectVersion,
+          expectedOwnerGeneration: resolution.binding.ownerGeneration,
+        }));
+      }
+      if (opened.kind === "cleanup-pending") {
+        throw new Error("Finish browser cleanup before inspecting the target.");
+      }
+      return completeAgentBrowserTargetOpen(address, isCurrent, {
+        navigate: (value) =>
+          referenceBrowser.navigateReference(referenceWindow, opened.browserId, value),
+        wait: (current) => referenceBrowser.waitForAgentHandoff(
+          referenceWindow,
+          opened.browserId,
+          undefined,
+          current,
+        ),
+        returnControl: () =>
+          referenceBrowser.returnControlForAgent(referenceWindow, opened.browserId),
+        state: () => referenceBrowser.stateV3(referenceWindow, opened.browserId),
+        restoreManual: (expectedControlEpoch) =>
+          referenceBrowser.takeOver(
+            referenceWindow,
+            opened.browserId,
+            expectedControlEpoch,
+          ),
+        target: () => {
+          const target = referenceBrowser.agentControlTarget(referenceWindow, opened.browserId);
+          if (!target) return null;
+          return {
+            ...target,
+            cancel: async () => {
+              const state = await referenceBrowser.stateV3(referenceWindow, opened.browserId);
+              if (state.kind === "ready" && state.controlState === "app") {
+                await referenceBrowser.takeOver(
+                  referenceWindow,
+                  opened.browserId,
+                  state.controlEpoch,
+                );
+              }
+            },
+          };
+        },
+      });
+    },
+    switchTarget: async (browserId, expectedOwner) => {
+      const current = browserOwnerToken();
+      if (!current || current.kind !== expectedOwner.kind ||
+          current.id !== expectedOwner.id ||
+          current.generation !== expectedOwner.generation ||
+          current.projectVersion !== expectedOwner.projectVersion) {
+        throw new Error("The browser workspace owner changed.");
+      }
+      const referenceWindow = window as ReferenceBrowserWindow;
+      await referenceBrowser.switchOwnedTab(referenceWindow, browserId);
+    },
+    closeTarget: async (browserId, expectedOwner) => {
+      const current = browserOwnerToken();
+      if (!current || current.kind !== expectedOwner.kind ||
+          current.id !== expectedOwner.id ||
+          current.generation !== expectedOwner.generation ||
+          current.projectVersion !== expectedOwner.projectVersion) {
+        throw new Error("The browser workspace owner changed.");
+      }
+      await referenceBrowser.close(window as ReferenceBrowserWindow, browserId);
+    },
     onStateChanged: (state) => {
       if (browserWasShared && !state.sharing) {
         void copilot.abortBrowserToolRequest().catch((error: unknown) =>
@@ -1582,6 +1772,11 @@ registerWelcomeChatIpcHandlers({
   copilot,
   projectStore,
   isProjectBusy: projectOperationBusy,
+  onStream: (event) => {
+    if (mainWindow && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send(chatStreamChannel, event);
+    }
+  },
   requireTrustedWindow: (event) => requireTrustedAppWindow(event),
   createProject: (event, project, attempt) =>
     createProjectWithLifecycle(projectLifecycleIpcOptions, event, project, attempt)

@@ -108,6 +108,25 @@ export type ReferenceBrowserOwnerOpenRequestV3 =
       kind: "pack";
       expectedRevision: number;
       expectedOwnerGeneration: number;
+    }
+  | {
+      kind: "pack-intake";
+      expectedRevision: number;
+      expectedOwnerGeneration: number;
+    };
+
+export type PackReferenceBrowserOwnerSnapshotV3 =
+  | {
+      kind: "pack-workspace";
+      workspaceId: string;
+      revision: number;
+      ownerGeneration: number;
+    }
+  | {
+      kind: "pack-intake";
+      intakeId: string;
+      revision: number;
+      ownerGeneration: number;
     };
 
 export type ReferenceBrowserCloseResult =
@@ -210,6 +229,7 @@ export interface ReferenceBrowserStateV3 {
     textVisibility: "supported" | "unsupported";
   };
   pageMode: ReferenceBrowserPageModeV3;
+  active: boolean;
   visible: boolean;
   supplyState: "unreviewed" | "reviewing" | "reviewed" | "submitting" | "sent" | "cancelled" | "stale" | "failed";
   maySend: boolean;
@@ -401,11 +421,7 @@ export interface ReferenceBrowserApi {
     expectedOwnerGeneration: number;
   }): Promise<ProjectReferenceOpenResultV3>;
   projectOwner(): Promise<ProjectReferenceOwnerSnapshotV3>;
-  packOwner(): Promise<{
-    workspaceId: string;
-    revision: number;
-    ownerGeneration: number;
-  }>;
+  packOwner(): Promise<PackReferenceBrowserOwnerSnapshotV3>;
   navigateReference(browserId: string, url: string): Promise<ReferenceBrowserStateV3>;
   goBack(browserId: string): Promise<ReferenceBrowserStateV3>;
   goForward(browserId: string): Promise<ReferenceBrowserStateV3>;

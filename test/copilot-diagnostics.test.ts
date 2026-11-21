@@ -94,6 +94,19 @@ test("invalid fields, accessors and hostile objects cannot inject diagnostic tex
   const rpc = copilotDiagnostic({ code: -32603, response: { status: 429 } }, randomUUID(), "send");
   assert.equal(rpc.rpcCode, -32603);
   assert.equal(rpc.httpStatus, 429);
+  assert.equal(rpc.runtimeReason, "unknown");
+  const timeout = copilotDiagnostic({
+    cause: { code: -32603, data: { message: "Upstream request timed out." } },
+  }, randomUUID(), "send");
+  assert.equal(timeout.rpcCode, -32603);
+  assert.equal(timeout.runtimeReason, "timeout");
+  assert.doesNotMatch(JSON.stringify(timeout), /message|prompt|token|secret/u);
+  const format = copilotDiagnostic({
+    code: -32603,
+    message: "Execution failed: 400 The compiled grammar is too large. Request ID: private-id",
+  }, randomUUID(), "send");
+  assert.equal(format.runtimeReason, "request-format");
+  assert.doesNotMatch(JSON.stringify(format), /grammar|private-id/u);
 });
 
 test("a hard-linked diagnostic file is rejected without changing its target", async () => {

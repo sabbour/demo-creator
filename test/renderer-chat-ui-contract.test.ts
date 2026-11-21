@@ -7,10 +7,11 @@ import { runInNewContext } from "node:vm";
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Listbox, Option } from "@fluentui/react-components";
-import { DocumentRegular, LinkRegular } from "@fluentui/react-icons";
+import { DocumentRegular, GlobeRegular, LinkRegular } from "@fluentui/react-icons";
 import * as ts from "typescript";
 import { buildStoryDiff } from "../src/shared/chat.js";
 import type { Story } from "../src/shared/model.js";
+import { finalizePackChatActivity } from "../src/shared/pack-chat-activity.js";
 
 type TestContext = Record<string, unknown>;
 type TestFunction = (...args: unknown[]) => unknown;
@@ -57,6 +58,27 @@ function loadFunction(source: string, name: string, context: TestContext): TestF
   context.updatePlanReviewControls ??= () => {};
   context.updateReviewCopyControls ??= () => {};
   context.welcomeChatLoadGeneration ??= 0;
+  context.welcomeRenderedMessageNodes ??= new Map();
+  context.attachWelcomeCompletedActivity ??= () => {};
+  context.updateWelcomeChatStreamNode ??= () => {};
+  context.createPackChatActivityState ??= (requestId: string, scope: unknown) => ({
+    requestId, scope, status: "running", lastSequence: 0, tools: []
+  });
+  context.applyPackChatActivityEvent ??= (state: unknown) => state;
+  context.finalizePackChatActivity ??= finalizePackChatActivity;
+  context.fluentPackChatActivity ??= () => ({ host: {}, update() {} });
+  context.sameStringSet ??= (left: string[], right: string[]) =>
+    left.length === right.length && new Set(left).size === left.length &&
+    left.every((value) => right.includes(value));
+  context.attachCompletedChatActivity ??= () => {};
+  context.reconcileChatNodes ??= (nodes: unknown[]) => {
+    const history = context.chatHistory as { children: unknown[] } | undefined;
+    if (history) history.children.splice(0, history.children.length, ...nodes);
+  };
+  context.captureActivityFocus ??= () => undefined;
+  context.restoreActivityFocus ??= () => {};
+  context.isActivityWidgetMounted ??= (widget: { host: { isConnected: boolean }; isMounted?(): boolean }) =>
+    widget.isMounted?.() ?? widget.host.isConnected;
   if (["applyChatProposal", "applyChatBatchProposal", "discardChatCandidate", "discardChatBatchCandidate"].includes(name)) {
     context.chatState ??= { messages: [] };
     context.chatProposalHistory ??= new Map();
@@ -84,6 +106,7 @@ test("a stale Pack workspace response cannot close the current owner's workspace
   const previousReferences = new Promise<unknown[]>((resolve) => { finishPreviousReferences = resolve; });
   const currentReferences = [{ referenceId: "current-reference", url: "https://example.com/current" }];
   const context: TestContext = {
+    HTMLElement: (globalThis as { HTMLElement?: unknown }).HTMLElement ?? class {},
     packReferenceGeneration: 0,
     packScreen: true,
     packSnapshot: null,
@@ -113,7 +136,7 @@ test("a stale Pack workspace response cannot close the current owner's workspace
   };
   loadFunction(source, "packChatWorkspaceBinding", context);
   const updatePackWorkspace = loadFunction(source, "updatePackWorkspace", context);
-  assert.match(source, /onWorkspaceChange:\s*\(snapshot\)\s*=>\s*\{\s*void updatePackWorkspace\(snapshot\)/);
+  assert.match(source, /onWorkspaceChange:\s*\(snapshot\)\s*=>\s*\{\s*if \(snapshot && "kind" in snapshot\)[\s\S]*?void updatePackWorkspace\(snapshot\)/);
 
   const previousUpdate = updatePackWorkspace({ workspaceId: "pack-a", revision: 0 }) as Promise<void>;
   await started;
@@ -394,6 +417,7 @@ test("mention suggestions use a direct Fluent listbox with named, typed options"
     Listbox,
     Option,
     DocumentRegular,
+    GlobeRegular,
     LinkRegular
   }) as (props: unknown) => React.ReactElement<{
     id: string;
@@ -405,7 +429,8 @@ test("mention suggestions use a direct Fluent listbox with named, typed options"
     controller: {
       options: [
         { value: "edition:one", label: "Launch", kind: "edition", detail: "saved story" },
-        { value: "reference:brief", label: "Brief", kind: "reference", detail: "document · context only" }
+        { value: "reference:brief", label: "Brief", kind: "reference", detail: "document · context only" },
+        { value: "browser:tab", label: "Shared browser tab", kind: "browser", detail: "shared page" }
       ],
       activeValue: "edition:one",
       disabled: false,
@@ -413,10 +438,10 @@ test("mention suggestions use a direct Fluent listbox with named, typed options"
     }
   });
   assert.equal(element.type, Listbox);
-  assert.equal(element.props["aria-label"], "Available editions and References");
+  assert.equal(element.props["aria-label"], "Available chat context");
   assert.equal(element.props.id, "chat-mention-listbox");
   const options = React.Children.toArray(element.props.children) as React.ReactElement[];
-  assert.equal(options.length, 2);
+  assert.equal(options.length, 3);
   assert.ok(options.every((option) => option.type === Option));
   element.props.onOptionSelect({}, { optionValue: "reference:brief" });
   assert.deepEqual(selected, ["reference:brief"]);
@@ -428,11 +453,14 @@ test("mention suggestions use a direct Fluent listbox with named, typed options"
   assert.match(markup, /Edition/);
   assert.match(markup, /Brief/);
   assert.match(markup, /Reference/);
+  assert.match(markup, /Shared browser tab/);
+  assert.match(markup, /Browser/);
 });
 
 test("mention options keep stable IDs, disambiguate duplicate names, and filter by name or type", async () => {
   const source = await readSource("index.ts");
   const context: TestContext = {
+    packScreen: false,
     project: {
       name: "Demo",
       editions: [
@@ -471,6 +499,104 @@ test("mention options keep stable IDs, disambiguate duplicate names, and filter 
     JSON.parse(JSON.stringify(filter(options, "launch"))).map((option: { value: string }) => option.value),
     ["edition:edition-1", "edition:edition-2"]
   );
+});
+
+test("Pack mentions use the actual shared browser and reject stale or unshared tabs", async () => {
+  const source = await readSource("index.ts");
+  const state = {
+    kind: "ready",
+    browserId: "browser-current",
+    ownerGeneration: 7,
+    navigationGeneration: 4,
+    pageRevision: 9,
+    navigationStatus: "loaded",
+    address: "https://example.test/icons",
+  };
+  const context: TestContext = {
+    packScreen: true,
+    packIntakeState: { intakeId: "intake", revision: 0 },
+    packChatWorkspaceSnapshot: null,
+    packOwner: null,
+    m1dReferenceBrowserState: state,
+    m1dBrowserAgentState: { browserId: state.browserId, sharing: true, error: null },
+    isAllowedPublicReferenceUrl: (value: string) => /^https?:\/\//u.test(value),
+    URL,
+    project: null,
+    chatMentions: [],
+    chatMessageInput: { value: "Create from @Shared browser tab" },
+  };
+  loadFunction(source, "validPackBrowserMention", context);
+  loadFunction(source, "sameValidPackBrowserMention", context);
+  loadFunction(source, "getPackBrowserMentionError", context);
+  const options = loadFunction(source, "getMentionOptions", context)() as Array<{
+    value: string;
+    label: string;
+    kind: string;
+    detail: string;
+  }>;
+  assert.deepEqual(JSON.parse(JSON.stringify(options)), [{
+    value: "browser:browser-current",
+    label: "Shared browser tab",
+    kind: "browser",
+    detail: "shared page",
+  }]);
+
+  const mention = {
+    kind: "browser",
+    browserId: state.browserId,
+    ownerGeneration: state.ownerGeneration,
+    navigationGeneration: state.navigationGeneration,
+    pageRevision: state.pageRevision,
+    address: state.address,
+    label: "Shared browser tab",
+    start: 12,
+    end: 31,
+  };
+  context.chatMentions = [mention];
+  assert.equal(loadFunction(source, "getPackBrowserMentionError", context)(), null);
+
+  context.m1dBrowserAgentState = { browserId: state.browserId, sharing: false, error: null };
+  assert.match(
+    loadFunction(source, "getPackBrowserMentionError", context)() as string,
+    /closed, unshared, or changed/u,
+  );
+  context.m1dBrowserAgentState = { browserId: state.browserId, sharing: true, error: null };
+  context.m1dReferenceBrowserState = { ...state, pageRevision: state.pageRevision + 1 };
+  assert.equal(loadFunction(source, "getPackBrowserMentionError", context)(), null);
+  context.m1dReferenceBrowserState = { ...state, ownerGeneration: state.ownerGeneration + 1 };
+  assert.match(
+    loadFunction(source, "getPackBrowserMentionError", context)() as string,
+    /closed, unshared, or changed/u,
+  );
+  context.m1dReferenceBrowserState = { ...state, navigationStatus: "failed" };
+  assert.match(
+    loadFunction(source, "getPackBrowserMentionError", context)() as string,
+    /closed, unshared, or changed/u,
+  );
+  context.m1dReferenceBrowserState = { ...state, kind: "stopped" };
+  assert.match(
+    loadFunction(source, "getPackBrowserMentionError", context)() as string,
+    /closed, unshared, or changed/u,
+  );
+});
+
+test("switching Pack canvas tabs keeps the shared browser active", async () => {
+  const source = await readSource("index.ts");
+  let changed = 0;
+  let stopped = 0;
+  const context: TestContext = {
+    packScreen: true,
+    m1dBrowserTabActive: true,
+    m1dReferenceBrowserState: { browserId: "browser-tab" },
+    m1dBrowserAgentState: { browserId: "browser-tab", sharing: true, error: null },
+    stopSharingBrowserAgent: async () => { stopped += 1; },
+  };
+  const leave = loadFunction(source, "leaveBrowserBeforeCanvasChange", context);
+
+  leave(() => { changed += 1; });
+
+  assert.equal(changed, 1);
+  assert.equal(stopped, 0);
 });
 
 test("mention keyboard navigation selects a visible row without sending", async () => {
@@ -676,6 +802,66 @@ test("choosing a mention replaces the typed token with a removable stable-ID tag
   assert.match(source, /inputType === "insertText"[\s\S]*?inputEvent\.data === "@"/);
 });
 
+test("choosing a Pack browser mention keeps its tab stamp and serializes the shared page", async () => {
+  const source = await readSource("index.ts");
+  const browser = {
+    browserId: "browser-tab",
+    ownerGeneration: 8,
+    navigationGeneration: 5,
+    pageRevision: 11,
+    address: "https://example.test/icons",
+    label: "Shared browser tab",
+  };
+  const input = {
+    value: "Create @",
+    selectionStart: 8,
+    selectionEnd: 8,
+    focus() {},
+    setSelectionRange(start: number, end: number) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    },
+  };
+  const mentions: unknown[] = [];
+  const context: TestContext = {
+    packScreen: true,
+    mentionInsertionRange: { start: 7, end: 8 },
+    chatMentions: mentions,
+    chatMessageInput: input,
+    composerValueBeforeInput: input.value,
+    validPackBrowserMention: () => browser,
+    sameValidPackBrowserMention: () => true,
+    getMentionDisplayLabel: () => null,
+    project: null,
+    isHomeDestination: () => false,
+    updateMentionRanges: () => {},
+    markComposerDraftChange: () => {},
+    closeMentionPicker: () => {},
+    resizeChatComposer: () => {},
+    recordComposerSelection: () => {},
+    renderChatPanel: () => {},
+    setNotice: () => {},
+    getReferenceRepresentation: () => null,
+  };
+  const insert = loadFunction(source, "insertChatMention", context);
+  insert("browser:browser-tab");
+
+  assert.equal(input.value, "Create @Shared browser tab ");
+  assert.deepEqual(JSON.parse(JSON.stringify(mentions)), [{
+    kind: "browser",
+    browserId: "browser-tab",
+    ownerGeneration: 8,
+    navigationGeneration: 5,
+    pageRevision: 11,
+    address: "https://example.test/icons",
+    label: "Shared browser tab",
+    start: 7,
+    end: 26,
+  }]);
+  const serialize = loadFunction(source, "packMessageBrowserContext", context);
+  assert.equal(serialize(), "\n\nShared browser tab: https://example.test/icons");
+});
+
 test("removing a mention tag removes only its typed token and keeps the remaining draft", async () => {
   const source = await readSource("index.ts");
   const mention = { kind: "edition", editionId: "edition-1", label: "Launch", start: 4, end: 11 };
@@ -731,8 +917,9 @@ test("renamed mentions keep their stable ID and deleted mentions stay blocked", 
   assert.equal(mention.label, "Renamed");
 
   const selection = loadFunction(source, "getChatSelection", {
-    project: { editions: [], references: [] },
+    project: { id: "project", editions: [], references: [] },
     chatMentions: [{ kind: "edition", editionId: "deleted-edition", label: "Deleted", start: 0, end: 8 }],
+    voiceMentionState: null,
     chatSelectedEditionId: "",
     selectedResourceContent: new Set<string>(),
     getReferenceRepresentation: () => null
@@ -800,6 +987,9 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
     children: MockNode[];
     dataset: Record<string, string>;
     parentElement?: unknown;
+    readonly isConnected: boolean;
+    contains(element: MockNode): boolean;
+    focus(): void;
     setAttribute(name: string, value: string): void;
     append(...items: MockNode[]): void;
     prepend(...items: MockNode[]): void;
@@ -809,6 +999,7 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
     querySelectorAll(): MockNode[];
   };
   let history: ChatHistory;
+  let activeNode: MockNode | null = null;
   const node = (tag: string): MockNode => ({
     tag,
     className: "",
@@ -816,6 +1007,7 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
     attributes: new Map<string, string>(),
     children: [],
     dataset: {},
+    get isConnected() { return Boolean(this.parentElement); },
     setAttribute(name: string, value: string) { this.attributes.set(name, value); },
     append(...items: MockNode[]) {
       this.children.push(...items);
@@ -825,11 +1017,23 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
       this.children.unshift(...items);
       for (const item of items) item.parentElement = this;
     },
-    replaceChildren(...items: MockNode[]) { this.children = [...items]; },
+    replaceChildren(...items: MockNode[]) {
+      for (const child of this.children) {
+        if (activeNode && child.contains(activeNode)) activeNode = null;
+        child.parentElement = undefined;
+      }
+      this.children = [...items];
+      for (const item of items) item.parentElement = this;
+    },
     remove() {
+      if (activeNode && this.contains(activeNode)) activeNode = null;
       const index = history?.children.indexOf(this) ?? -1;
       if (index >= 0) history.children.splice(index, 1);
     },
+    contains(element: MockNode) {
+      return element === this || this.children.some((child) => child.contains(element));
+    },
+    focus() { activeNode = this; },
     querySelector() { return null; },
     querySelectorAll() { return []; }
   });
@@ -862,7 +1066,11 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
     }
   };
   const context: TestContext = {
-    document: { createElement: node, getElementById: () => null },
+    document: {
+      createElement: node,
+      getElementById: () => null,
+      get activeElement() { return activeNode; },
+    },
     packScreen: false,
     chatHistory: history,
     chatState: {
@@ -879,6 +1087,7 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
     syncCurrentChatSession: () => {},
     chatTranscriptQuiet: false,
     chatRenderedMessageNodes: new Map(),
+    chatCompletedActivity: new Map(),
     chatProposalHistory: new Map(),
     project: { id: "project-1", editions: [] },
     chatCandidate: null,
@@ -893,6 +1102,14 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
     chatRequestActive: true,
     chatRequestDispatched: true,
     chatStream: null,
+    applyPackChatActivityEvent: (state: unknown) => state,
+    createPackChatActivityState: (requestId: string, scope: unknown) => ({
+      requestId, scope, status: "running", lastSequence: 0, tools: []
+    }),
+    fluentPackChatActivity: () => ({ host: node("activity"), update() {} }),
+    captureActivityFocus: (widget: { host: MockNode }) =>
+      activeNode && widget.host.contains(activeNode) ? activeNode : undefined,
+    restoreActivityFocus: (control?: MockNode) => control?.focus(),
     fluentChatProgress: (label: string) => Object.assign(node("progress"), { label }),
     renderChatMarkdown: (text: string) => Object.assign(node("markdown"), { text }),
     textElement: (_tag: string, text: string) => Object.assign(node("text"), { text }),
@@ -903,6 +1120,8 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
   loadFunction(source, "chatPendingLabel", context);
   loadFunction(source, "updateChatStreamNode", context);
   loadFunction(source, "renderChatHistoryEntry", context);
+  loadFunction(source, "bindChatStreamNode", context);
+  loadFunction(source, "attachCompletedChatActivity", context);
   const render = loadFunction(source, "renderChatHistory", context);
 
   render();
@@ -914,10 +1133,24 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
 
   const streamNode = node("article");
   const streamBody = node("div");
+  const activityHost = node("activity");
+  const activityControl = node("activity-control");
+  activityHost.append(activityControl);
+  activityControl.focus();
+  activityHost.parentElement = streamNode;
+  (activityHost as MockNode & { focused?: boolean; expanded?: boolean }).focused = true;
+  (activityHost as MockNode & { focused?: boolean; expanded?: boolean }).expanded = true;
+  const activityWidget = {
+    host: activityHost,
+    update() {},
+  };
   context.chatTranscriptQuiet = true;
   context.chatStream = {
     requestId: "request-1", sequence: 2, text: "Partial", terminal: false, incomplete: false,
-    node: streamNode, body: streamBody
+    node: streamNode, body: streamBody,
+    messageId: "stream-message",
+    activityState: { requestId: "request-1", status: "complete", tools: [] },
+    activityWidget: activityWidget,
   };
   render();
   assert.equal(history.attributes.get("aria-live"), "off");
@@ -938,9 +1171,34 @@ test("chat history keeps saved replies and shows pending, streaming, and incompl
   if (!completed) throw new Error("Expected the completed stream text to remain visible until it enters history.");
   assert.equal(completed, streamNode);
   assert.equal(history.children.some((item) => item.className.includes("chat-progress")), false);
+  context.chatRenderedMessageNodes = (context.chatRenderedMessageNodes as Map<string, unknown>);
+  context.chatCompletedActivity = new Map();
+  loadFunction(source, "bindChatStreamNode", context)("assistant-complete");
+  context.chatStream = null;
+  (context.chatState as { messages: Array<Record<string, unknown>> }).messages.push({
+    id: "assistant-complete",
+    role: "assistant",
+    text: "Complete",
+    createdAt: "2026-11-06T08:00:00.000Z",
+    outcome: "sent",
+    sessionId: "00000000-0000-4000-8000-000000000101",
+  });
+  render();
+  assert.equal(context.chatCompletedActivity && true, true);
+  assert.equal(
+    (context.chatCompletedActivity as Map<string, { widget: unknown }>).get("assistant-complete")?.widget,
+    activityWidget,
+  );
+  assert.equal((activityHost as MockNode & { focused?: boolean }).focused, true);
+  assert.equal((activityHost as MockNode & { expanded?: boolean }).expanded, true);
+  assert.equal(activeNode, activityControl);
 
   context.chatRequestActive = false;
   context.chatTranscriptQuiet = false;
+  context.chatStream = {
+    requestId: "request-2", sequence: 4, text: "Partial", terminal: true, incomplete: true,
+    node: node("article"), body: node("div"), messageId: "stream-incomplete",
+  };
   Object.assign(context.chatStream as object, {
     sequence: 4, text: "Partial", terminal: true, incomplete: true
   });
@@ -2482,13 +2740,28 @@ test("stream events stop at terminal state and cannot cross request generations"
   begin(["edition-1"], 1);
   const event = (type: string, sequence: number, extra: Record<string, unknown> = {}) => ({
     requestId: "request-1",
-    projectId: "project-1",
-    projectVersion: "version-1",
-    editionIds: ["edition-1"],
+    agent: "Demo",
+    binding: {
+      kind: "demo-project",
+      projectId: "project-1",
+      projectVersion: "version-1",
+      editionIds: ["edition-1"],
+    },
     sequence,
     type,
     ...extra
   });
+
+  listeners[0]!({
+    ...event("start", 1),
+    binding: {
+      kind: "demo-project",
+      projectId: "project-1",
+      projectVersion: "version-1",
+      editionIds: ["edition-1", "edition-1"],
+    },
+  });
+  assert.equal((context.chatStream as { requestId: string }).requestId, "");
   listeners[0]!(event("start", 1));
   listeners[0]!(event("delta", 2, { delta: "Partial" }));
   assert.equal((context.chatStream as { text: string }).text, "Partial");
@@ -2511,7 +2784,6 @@ test("stream events stop at terminal state and cannot cross request generations"
   listeners[1]!(event("delta", 4, { delta: "late" }));
   assert.equal((context.chatStream as { text: string }).text, "Current");
   assert.equal(renders, terminalRenders);
-
   context.chatRequestGeneration = 3;
   begin(["edition-1"], 3);
   listeners[2]!(event("start", 1, { requestId: "request-3" }));
@@ -2519,7 +2791,7 @@ test("stream events stop at terminal state and cannot cross request generations"
     requestId: "request-3",
     message: "x".repeat(16050)
   }));
-  assert.equal((context.chatStream as { text: string }).text.length, 16000);
+  assert.equal((context.chatStream as { text: string }).text.length, 16050);
   assert.equal((context.chatStream as { terminal: boolean }).terminal, true);
   assert.equal((context.chatStream as { incomplete: boolean }).incomplete, false);
   const failedStream = { requestId: "request-error", sequence: 2, text: "Partial", terminal: false, incomplete: false };
@@ -2528,6 +2800,145 @@ test("stream events stop at terminal state and cannot cross request generations"
   assert.equal(failedStream.incomplete, true);
   assert.match(source, /chatStream !== stream \|\| generation !== chatRequestGeneration/);
   assert.match(source, /event\.sequence <= stream\.sequence/);
+});
+
+test("workspace route labels the agent without adding a picker", async () => {
+  const source = await readSource("index.ts");
+  const label = loadFunction(source, "chatAgentLabel", {});
+  assert.equal(label(true), "Pack agent");
+  assert.equal(label(false), "Demo agent");
+  assert.match(findFunction(source, "renderChatPanel").getText(),
+    /chatAgentLabel\(isPackChat\)/);
+  assert.equal(source.includes('id="chat-agent-label"'), true);
+  assert.equal(source.includes('id="chat-agent-label" class="chat-agent-label" aria-label='), false);
+  assert.equal(source.includes("<select id=\"chat-agent"), false);
+});
+
+test("completed Demo project activity stays attached to its own reply across a second turn and rerender", async () => {
+  const source = await readSource("index.ts");
+  const widgetHost = { isConnected: true, parentElement: null as unknown, remove() {} };
+  const widget = { host: widgetHost, update() {} };
+  const firstBody = { prependCalls: 0, prepend(host: unknown) {
+    this.prependCalls += 1;
+    widgetHost.parentElement = this;
+  } };
+  const firstNode = {
+    dataset: {},
+    querySelector: (selector: string) => selector === ".chat-message-body" ? firstBody : null,
+  };
+  const context: TestContext = {
+    chatRenderedMessageNodes: new Map(),
+    chatCompletedActivity: new Map(),
+    chatStream: {
+      requestId: "request-1",
+      messageId: "stream-1",
+      node: firstNode,
+      activityState: { requestId: "request-1", status: "complete", tools: [] },
+      activityWidget: widget,
+    },
+  };
+  loadFunction(source, "bindChatStreamNode", context)("assistant-1");
+  loadFunction(source, "attachCompletedChatActivity", context)("assistant-1", firstNode);
+  const secondBody = { prepend() {} };
+  const secondNode = {
+    querySelector: (selector: string) => selector === ".chat-message-body" ? secondBody : null,
+  };
+  loadFunction(source, "attachCompletedChatActivity", context)("assistant-1", firstNode);
+  loadFunction(source, "attachCompletedChatActivity", context)("assistant-2", secondNode);
+  assert.equal(firstBody.prependCalls, 1);
+  assert.equal((context.chatCompletedActivity as Map<string, unknown>).size, 1);
+});
+
+test("completed Demo project activity remounts after navigation unmount and preserves mounted identity", async () => {
+  const source = await readSource("index.ts");
+  let replacements = 0;
+  const replacement = {
+    host: { isConnected: true, parentElement: null as unknown },
+    update() {},
+  };
+  const activity = {
+    state: { requestId: "request-1", status: "complete", tools: [] },
+    widget: {
+      host: { isConnected: false, parentElement: null as unknown },
+      update() { assert.fail("Detached React root must not be updated."); },
+    },
+  };
+  const body = { prepend(host: unknown) {
+    (host as { parentElement: unknown }).parentElement = body;
+  } };
+  const context: TestContext = {
+    chatCompletedActivity: new Map([["assistant-1", activity]]),
+    fluentPackChatActivity: () => { replacements += 1; return replacement; },
+  };
+  const attach = loadFunction(source, "attachCompletedChatActivity", context);
+  attach("assistant-1", { querySelector: () => body });
+  assert.equal(activity.widget, replacement);
+  const identity = activity.widget;
+  attach("assistant-1", { querySelector: () => body });
+  assert.equal(activity.widget, identity);
+  assert.equal(replacements, 1);
+});
+
+test("Demo caller outcome finalizes activity when completion events are missing", async () => {
+  const source = await readSource("index.ts");
+  const activity = {
+    requestId: "request-final",
+    status: "running",
+    tools: [
+      { toolCallId: "failed", label: "Failed tool", status: "failed" },
+      { toolCallId: "running", label: "Unfinished tool", status: "running" },
+    ],
+  };
+  const node = { dataset: {}, querySelector: () => null };
+  const context: TestContext = {
+    chatStream: {
+      requestId: "request-final",
+      messageId: "stream-final",
+      node,
+      activityState: activity,
+      activityWidget: { host: {}, update() {} },
+    },
+    chatRenderedMessageNodes: new Map(),
+    chatCompletedActivity: new Map(),
+  };
+  loadFunction(source, "bindChatStreamNode", context)("assistant-final", "error");
+  const stored = (context.chatCompletedActivity as Map<string, { state: {
+    status: string; tools: Array<{ status: string }>;
+  }}>).get("assistant-final")!;
+  assert.equal(stored.state.status, "error");
+  assert.deepEqual(stored.state.tools.map((tool) => tool.status), ["failed", "failed"]);
+});
+
+test("Demo finalization remounts a detached activity root", async () => {
+  const source = await readSource("index.ts");
+  let remounts = 0;
+  const detached = {
+    host: { isConnected: false },
+    update() { assert.fail("A detached React root must not be updated."); },
+  };
+  const replacement = { host: { isConnected: true }, update() {} };
+  const context: TestContext = {
+    chatStream: {
+      requestId: "request-final",
+      messageId: "stream-final",
+      node: { dataset: {} },
+      activityState: {
+        requestId: "request-final",
+        status: "running",
+        tools: [],
+      },
+      activityWidget: detached,
+    },
+    chatRenderedMessageNodes: new Map(),
+    chatCompletedActivity: new Map(),
+    fluentPackChatActivity: () => { remounts += 1; return replacement; },
+  };
+  loadFunction(source, "bindChatStreamNode", context)("assistant-final", "complete");
+  assert.equal(remounts, 1);
+  assert.equal(
+    (context.chatCompletedActivity as Map<string, { widget: unknown }>).get("assistant-final")?.widget,
+    replacement,
+  );
 });
 
 test("saved setup resumes into the name field and Back restores focus", async () => {
@@ -2579,6 +2990,7 @@ test("saved setup resumes into the name field and Back restores focus", async ()
     welcomeChatState: restoredState,
     welcomeChatContextId: "",
     welcomeChatLoading: true,
+    welcomeChatStream: null,
     welcomeProposal: null,
     welcomeSetupContinuationInFlight: false,
     welcomeSetupReviewExitInFlight: false,

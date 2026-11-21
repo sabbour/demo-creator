@@ -4,6 +4,11 @@ import { generatedChatBatchResponseSchema, resourceMetadataSchema } from "../src
 import { generatedChatResponseSchema, generatedStorySchema, normalizeGeneratedChatResponse } from "../src/shared/validation.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import { welcomeProjectSetupResponseSchema } from "../src/shared/welcome-chat.js";
+import { z } from "zod";
+import { strictResponseSchema } from "../src/main/strict-response-schema.js";
+import { packCandidateOutputSchemaV1 } from "../src/shared/packs.js";
+import { packChatResponseSchemaV1, packIconChatResponseSchemaV2 } from "../src/shared/pack-chat.js";
+import { packIntakeResponseSchemaV1 } from "../src/shared/pack-intake.js";
 
 type JsonSchema = Record<string, unknown>;
 
@@ -62,7 +67,7 @@ test("every SDK response schema has typed nodes and closed objects with all prop
   assert.throws(() => assertStrictSchema(optionalObject), /must require every property/);
 });
 
-test("SDK response schemas omit keywords that model providers reject and keep app-side bounds", () => {
+function rejectedKeywordFindings(schema: unknown, name: string): string[] {
   const rejected = ["maxItems", "minimum", "maximum", "oneOf", "$ref", "propertyNames"];
   const findings: string[] = [];
   const walk = (node: unknown, location: string): void => {
@@ -75,10 +80,15 @@ test("SDK response schemas omit keywords that model providers reject and keep ap
       walk(value, `${location}.${key}`);
     }
   };
-  for (const [name, schema] of Object.entries({
+  walk(schema, name);
+  return findings;
+}
+
+test("SDK response schemas omit keywords that model providers reject and keep app-side bounds", () => {
+  const findings = Object.entries({
     generatedStorySchema, generatedChatResponseSchema, generatedChatBatchResponseSchema,
     resourceMetadataSchema, welcomeProjectSetupResponseSchema
-  })) walk(schema.toJSONSchema(), name);
+  }).flatMap(([name, schema]) => rejectedKeywordFindings(schema.toJSONSchema(), name));
   assert.deepEqual(findings, []);
 
   const wire = { message: "A reply.", story: { cues: [] }, a2uiMessages: Array.from({ length: 32 }, () => "{}") };
@@ -105,4 +115,53 @@ test("JSON-string A2UI transport is decoded and strictly checked without losing 
     assert.deepEqual(normalized.story.cues[0], { id: "cue", narration: "A plan.", actions: [] });
     assert.equal(normalized.a2uiMessages, undefined);
   }
+});
+
+test("strict Pack wire schemas meet provider rules and decode back to app values", () => {
+  const grammarSize = (node: unknown) => JSON.stringify(node, (key, value: unknown) =>
+    key === "description" && typeof value === "string" ? undefined : value).length;
+  for (const [name, schema] of Object.entries({
+    packCandidateOutputSchemaV1, packChatResponseSchemaV1, packIconChatResponseSchemaV2, packIntakeResponseSchemaV1
+  })) {
+    const wire = strictResponseSchema(schema).toJSONSchema();
+    assertStrictSchema(wire, name);
+    assert.deepEqual(rejectedKeywordFindings(wire, name), []);
+    assert.ok(grammarSize(wire) <= 4500, `${name} grammar is ${grammarSize(wire)} characters`);
+  }
+
+  const large = z.object(Object.fromEntries(Array.from({ length: 150 }, (_, index) =>
+    [`descriptive_property_name_${index}`, index % 2 ? z.string().optional() : z.string()])));
+  const app = z.object({
+    title: z.string(),
+    note: z.string().optional(),
+    kind: z.discriminatedUnion("type", [
+      z.object({ type: z.literal("a"), count: z.number().max(3) }),
+      z.object({ type: z.literal("b"), labels: z.record(z.string(), z.string()) }),
+    ]),
+    large,
+  });
+  const strict = strictResponseSchema(app);
+  const wire = strict.toJSONSchema();
+  assertStrictSchema(wire);
+  assert.ok(grammarSize(wire) <= 4500);
+  const properties = wire.properties as Record<string, JsonSchema>;
+  assert.equal(properties.large!.type, "string");
+  assert.match(String(properties.large!.description), /descriptive_property_name_149/u);
+  assert.equal((properties.title as JsonSchema).type, "string");
+
+  const largeValue = Object.fromEntries(Array.from({ length: 150 }, (_, index) =>
+    [`descriptive_property_name_${index}`, index % 2 ? null : `value ${index}`]));
+  const decoded = strict.parse({
+    title: "Title",
+    note: null,
+    kind: { type: "b", labels: JSON.stringify({ east: "East" }) },
+    large: JSON.stringify(largeValue),
+  }) as z.infer<typeof app>;
+  assert.equal("note" in decoded, false);
+  assert.deepEqual(decoded.kind, { type: "b", labels: { east: "East" } });
+  assert.equal(Object.keys(decoded.large).length, 75);
+  assert.equal(decoded.large.descriptive_property_name_148, "value 148");
+  assert.throws(() => strict.parse({
+    title: "Title", note: null, kind: { type: "a", count: 4 }, large: JSON.stringify(largeValue),
+  }));
 });

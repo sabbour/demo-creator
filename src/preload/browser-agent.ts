@@ -11,6 +11,10 @@ export function createBrowserAgentApi(
   return Object.freeze({
     share: (browserId: string, enabled: boolean) =>
       ipcRenderer.invoke(browserAgentChannels.share, browserId, enabled) as Promise<BrowserAgentState>,
+    selectTab: (tabId: string) =>
+      ipcRenderer.invoke(browserAgentChannels.selectTab, tabId) as Promise<BrowserAgentState>,
+    selectViewport: (presetId: string) =>
+      ipcRenderer.invoke(browserAgentChannels.selectViewport, presetId) as Promise<BrowserAgentState>,
     state: () => ipcRenderer.invoke(browserAgentChannels.state) as Promise<BrowserAgentState>,
     onStateChanged: (listener: (state: BrowserAgentState) => void) => {
       const handler = (_event: IpcRendererEvent, state: BrowserAgentState) => listener(state);

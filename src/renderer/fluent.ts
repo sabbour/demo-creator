@@ -76,6 +76,8 @@ import {
 } from "@fluentui/react-icons";
 import { copilotIconPaths } from "./icons.js";
 import { ComposerSettings, type ComposerSettingsState } from "./composer-settings.js";
+import { PackChatActivity } from "./pack-chat-activity.js";
+import type { PackChatActivityState } from "../shared/pack-chat-activity.js";
 
 export const fluentIcons = {
   add: AddRegular,
@@ -447,6 +449,23 @@ export function fluentComposerSettings(initial: ComposerSettingsState): {
     "composer-settings-host"
   );
   return { host, update: (next) => { state = next; mounted.render(); } };
+}
+
+export function fluentPackChatActivity(initial: PackChatActivityState): {
+  host: HTMLElement;
+  update(state: PackChatActivityState): void;
+  isMounted(): boolean;
+} {
+  let state = initial;
+  const { host, mounted } = createFluentNode(
+    () => React.createElement(PackChatActivity, { state }),
+    "pack-chat-activity-host"
+  );
+  return {
+    host,
+    update: (next) => { state = next; mounted.render(); },
+    isMounted: () => mountedRoots.has(mounted),
+  };
 }
 
 export function fluentText<K extends keyof HTMLElementTagNameMap>(
@@ -853,7 +872,7 @@ export interface FluentDropdownOption {
 export interface FluentMentionOption {
   value: string;
   label: string;
-  kind: "edition" | "reference";
+  kind: "edition" | "reference" | "browser";
   detail: string;
 }
 
@@ -965,8 +984,10 @@ function FluentMentionListView({
   controller: FluentMentionListController;
 }): ReactElement {
   const options = controller.options.map((option) => {
-    const Icon = option.kind === "edition" ? DocumentRegular : LinkRegular;
-    const type = option.kind === "edition" ? "Edition" : "Reference";
+    const Icon = option.kind === "edition" ? DocumentRegular
+      : option.kind === "browser" ? GlobeRegular : LinkRegular;
+    const type = option.kind === "edition" ? "Edition"
+      : option.kind === "browser" ? "Browser" : "Reference";
     return React.createElement(
       Option,
       {
@@ -1000,7 +1021,7 @@ function FluentMentionListView({
     Listbox,
     {
       id: "chat-mention-listbox",
-      "aria-label": "Available editions and References",
+      "aria-label": "Available chat context",
       className: "chat-mention-listbox",
       selectedOptions: controller.activeValue ? [controller.activeValue] : [],
       onOptionSelect: (_event, data) => {

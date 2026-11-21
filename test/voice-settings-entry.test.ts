@@ -477,6 +477,7 @@ test("active voice input blocks Chat send and clear while preserving Stop", asyn
   const context = {
     localVoiceController: controller,
     packScreen: false,
+    packIntakeRequestActive: false,
     packChatRequestActive: false,
     chatRequestActive: false,
     welcomeRequestActive: false,
@@ -486,6 +487,7 @@ test("active voice input blocks Chat send and clear while preserving Stop", asyn
     isHomeDestination: () => context.home,
     clearCurrentChat: async () => { calls.push("clear"); },
     preparePackChatMessage: async () => { calls.push("prepare-pack"); },
+    stopPackIntakeRequest: async () => { calls.push("stop-intake"); },
     stopPackChatRequest: async () => { calls.push("stop-pack"); },
     stopChatRequest: async () => { calls.push("stop-chat"); },
     sendWelcomeChatMessage: async () => { calls.push("welcome"); },

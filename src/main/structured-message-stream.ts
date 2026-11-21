@@ -80,7 +80,7 @@ export class StructuredMessageStream {
   private append(character: string): void {
     if (this.role === "message") {
       this.message += character;
-      if (this.message.length > 16_000) this.failed = true;
+      if (this.message.length > 16_384) this.failed = true;
     } else if (this.role === "key") {
       this.token += character;
       if (this.token.length > 128) this.failed = true;

@@ -14,13 +14,49 @@ export const packLimitsV1 = Object.freeze({
   jsonNodes: 4096,
 });
 
+export const packLimitsIconCollectionV2 = Object.freeze({
+  assets: 2048,
+  sources: 128,
+  files: 8192,
+  fileBytes: 32 * 1024 * 1024,
+  aggregateBytes: 128 * 1024 * 1024,
+  manifestBytes: 8 * 1024 * 1024,
+  diagnostics: 512,
+  jsonDepth: 24,
+  jsonNodes: 262_144,
+  discoveryPageSize: 128,
+  discoveryMaxPages: 64,
+  acquisitionBatchSize: 32,
+  acquisitionConcurrency: 4,
+  acquisitionItemTimeoutMs: 10_000,
+  acquisitionTotalTimeoutMs: 120_000,
+});
+
 export const packIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z][A-Za-z0-9._-]*$/);
 export const packTextSchema = z.string().min(1).max(4096).refine((s) => s.trim().length > 0);
 export const packHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 export const packRevisionSchema = z.number().int().nonnegative();
+export const packVersionFieldError = "Enter the version as three numbers separated by periods.";
 export const packVersionSchema = z.string().max(128).regex(
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/,
+  packVersionFieldError,
 );
+
+/**
+ * Normalizes a displayed version to MAJOR.MINOR.PATCH.
+ * Removes a leading "v" and pads a one- or two-part version with zeros. Returns null when the text is not a version.
+ */
+export function normalizePackVersion(value: string | null | undefined): string | null {
+  const text = value?.trim().replace(/^v(?=\d)/i, "") ?? "";
+  if (!text) return null;
+  if (packVersionSchema.safeParse(text).success) return text;
+  const match = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/.exec(text);
+  if (!match) return null;
+  const normalized = [match[1]!, match[2] ?? "0", match[3] ?? "0"]
+    .map((part) => String(Number.parseInt(part, 10)))
+    .join(".");
+  return packVersionSchema.safeParse(normalized).success ? normalized : null;
+}
 
 export function isSafePackPath(path: string): boolean {
   if (path.length === 0 || path.length > 240 || path.includes("\\")) return false;
@@ -40,7 +76,7 @@ export const packJsonValueSchema: z.ZodType<PackJsonValue> = z.lazy(() => z.unio
   z.null(), z.boolean(), z.number().finite(), z.string().max(65_536),
   z.array(packJsonValueSchema).max(256),
   z.record(packIdSchema, packJsonValueSchema),
-]));
+])).describe("Any JSON value: null, boolean, finite number, string, array of at most 256 values, or object with Pack ID keys.");
 
 export type PackLocalSchemaV1 =
   | { type: "object"; properties: Record<string, PackLocalSchemaV1>; required: string[]; additionalProperties: false }
@@ -67,7 +103,14 @@ export const packLocalSchemaV1: z.ZodType<PackLocalSchemaV1> = z.lazy(() => z.un
     enum: z.array(z.number().finite()).min(1).max(128).optional(),
   }),
   z.strictObject({ type: z.literal("boolean"), enum: z.array(z.boolean()).min(1).max(2).optional() }),
-]));
+])).describe(
+  "Pack local schema. Use exactly one form: " +
+  "{\"type\":\"object\",\"properties\":{\"key\":<local schema>},\"required\":[\"key\"],\"additionalProperties\":false}; " +
+  "{\"type\":\"array\",\"items\":<local schema>,\"minItems\":0,\"maxItems\":16}; " +
+  "{\"type\":\"string\",\"minLength\":0,\"maxLength\":200,\"enum\":[\"optional\"]}; " +
+  "{\"type\":\"number\" or \"integer\",\"minimum\":0,\"maximum\":100,\"enum\":[optional]}; " +
+  "{\"type\":\"boolean\",\"enum\":[optional]}. Property keys are Pack IDs.",
+);
 
 export const packRuntimePinsV1 = Object.freeze({
   react: "19.3.1", reactDom: "19.3.1", fluent: "9.75.1", esbuild: "0.28.2", controlApi: 1,
@@ -178,8 +221,8 @@ export const packCandidateOutputSchemaV2IconCollection = z.strictObject({
   identity: packIdentitySchemaV1,
   components: z.array(z.never()).length(0),
   files: z.array(z.never()).length(0),
-  selectedEvidenceIds: z.array(packIdSchema).min(1).max(128),
-  selectedAssetIds: z.array(packIdSchema).min(1).max(128),
+  selectedEvidenceIds: z.array(packIdSchema).min(1).max(packLimitsIconCollectionV2.assets),
+  selectedAssetIds: z.array(packIdSchema).min(1).max(packLimitsIconCollectionV2.assets),
 });
 export type PackCandidateOutputV2IconCollection = z.infer<typeof packCandidateOutputSchemaV2IconCollection>;
 export const packCandidateOutputSchema = z.union([
@@ -225,7 +268,7 @@ export const packIconCollectionValidationRecordSchemaV2 = z.strictObject({
   testVersion: packVersionSchema,
   status: z.enum(["passing", "failing", "blocked", "not-run"]),
   input: packIconCollectionValidationBindingSchemaV2,
-  evidencePaths: z.array(packPathSchema).max(packLimitsV1.files),
+  evidencePaths: z.array(packPathSchema).max(packLimitsIconCollectionV2.files),
   reason: packTextSchema.nullable(),
   decisionRecordId: packIdSchema.nullable(),
 });
@@ -322,10 +365,19 @@ export const packIconSourceFileEvidenceReceiptSchemaV2 = z.strictObject({
   review: packEvidenceReceiptSchemaV1.shape.review,
   rights: packRightsSchemaV1,
   supplyPurposes: packEvidenceReceiptSchemaV1.shape.supplyPurposes,
-  provenance: z.strictObject({
-    kind: z.literal("source-file"),
-    sourceRevisionHash: packHashSchema,
-  }),
+  provenance: z.discriminatedUnion("kind", [
+    z.strictObject({
+      kind: z.literal("source-file"),
+      sourceRevisionHash: packHashSchema,
+    }),
+    z.strictObject({
+      kind: z.literal("shared-browser"),
+      pageUrl: z.string().url().refine(isAllowedPublicReferenceUrl, "The shared page URL is not allowed."),
+      sourceUrl: z.string().url().refine(isAllowedPublicReferenceUrl, "The shared asset URL is not allowed.").nullable(),
+      selector: z.string().trim().min(1).max(4000),
+      sourceRevisionHash: packHashSchema,
+    }),
+  ]),
 });
 export type PackIconSourceFileEvidenceReceiptV2 = z.infer<typeof packIconSourceFileEvidenceReceiptSchemaV2>;
 export const packIconCollectionEvidenceReceiptSchemaV2 = z.union([
@@ -423,9 +475,9 @@ const iconCollectionManifestFieldsV2 = {
   transformVersion: packVersionSchema,
   assetVerifierCompatibility: packVersionSchema,
   components: z.array(z.never()).length(0),
-  files: z.array(packIconCollectionFileSchemaV2).min(1).max(packLimitsV1.files),
-  references: z.array(packIconCollectionEvidenceReceiptSchemaV2).min(1).max(128),
-  assets: z.array(packAssetRecordSchemaV1).min(1).max(128),
+  files: z.array(packIconCollectionFileSchemaV2).min(1).max(packLimitsIconCollectionV2.files),
+  references: z.array(packIconCollectionEvidenceReceiptSchemaV2).min(1).max(packLimitsIconCollectionV2.assets),
+  assets: z.array(packAssetRecordSchemaV1).min(1).max(packLimitsIconCollectionV2.assets),
   rights: packRightsSchemaV1,
   validation: z.array(packIconCollectionValidationRecordSchemaV2).min(packIconCollectionValidationChecksV2.length).max(128),
 };
@@ -433,7 +485,7 @@ export const packManifestSchemaV2IconCollection = z.discriminatedUnion("status",
   z.strictObject({
     ...iconCollectionManifestFieldsV2,
     status: z.literal("draft"),
-    blockedReasons: z.array(packTextSchema).min(1).max(128),
+    blockedReasons: z.array(packTextSchema).min(1).max(packLimitsIconCollectionV2.diagnostics),
   }),
   z.strictObject({
     ...iconCollectionManifestFieldsV2,

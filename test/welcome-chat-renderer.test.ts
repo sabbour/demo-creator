@@ -5,6 +5,10 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
 import {
+  finalizePackChatActivity,
+  type PackChatActivityState,
+} from "../src/shared/pack-chat-activity.js";
+import {
   defaultWelcomeChatState,
   type WelcomeChatState,
   type WelcomeProjectSetupResponse
@@ -22,12 +26,19 @@ type RendererApi = {
   createWelcomeProjectFromProposal: () => Promise<void>;
   persistWelcomeChatState: () => Promise<boolean>;
   renderWelcomeChatHistory: (previousScrollTop: number, scrollToEnd: boolean) => void;
+  renderChatHistory: () => void;
   retryWelcomeChatLoad: () => Promise<void>;
   selectHomeDestination: () => Promise<void>;
   selectProjectDestination: () => Promise<void>;
   sendCurrentChatRequest: () => Promise<void>;
   sendWelcomeChatMessage: () => Promise<void>;
   stopWelcomeChatRequest: () => Promise<void>;
+  receiveWelcomeChatStream: (event: import("../src/shared/chat-stream.js").ChatStreamEvent) => void;
+  receiveWelcomeChatRequestStarted: (request: { contextId: string; requestId: string }) => void;
+  updateWelcomeChatStreamNode: () => void;
+  updatePackChatStreamNode: () => void;
+  reconcileChatNodes: (nodes: unknown[]) => void;
+  attachWelcomeCompletedActivity: (messageId: string, node: unknown) => void;
   updateWelcomeMessageOutcome: (...args: unknown[]) => void;
 };
 
@@ -44,6 +55,38 @@ function findFunction(source: string, name: string): ts.FunctionDeclaration {
 }
 
 function loadFunctions(source: string, names: string[], context: TestContext): RendererApi {
+  context.welcomeCompletedActivity ??= new Map();
+  context.welcomeRenderedMessageNodes ??= new Map();
+  context.welcomeChatStream ??= null;
+  context.welcomeRequestActive ??= false;
+  context.welcomeStopping ??= false;
+  context.chatHistory ??= { setAttribute() {} };
+  context.chatRequestStatus ??= { textContent: "" };
+  context.isChatAtBottom ??= () => {
+    const history = context.chatHistory as {
+      scrollHeight: number; scrollTop: number; clientHeight: number;
+    };
+    return history.scrollHeight - history.scrollTop <= history.clientHeight + 20;
+  };
+  context.followChatBottom ??= (follow: boolean) => {
+    const history = context.chatHistory as { scrollHeight: number; scrollTop: number };
+    if (follow) history.scrollTop = history.scrollHeight;
+  };
+  context.reconcileChatNodes ??= (nodes: unknown[]) => {
+    const history = context.chatHistory as {
+      children: unknown[];
+      insertBefore?(node: unknown, before: unknown): void;
+    } | undefined;
+    if (!history) return;
+    history.children.splice(0, history.children.length, ...nodes);
+  };
+  context.captureActivityFocus ??= () => undefined;
+  context.restoreActivityFocus ??= () => {};
+  context.isActivityWidgetMounted ??= (widget: { host: { isConnected: boolean }; isMounted?(): boolean }) =>
+    widget.isMounted?.() ?? widget.host.isConnected;
+  context.attachWelcomeCompletedActivity ??= () => {};
+  context.updateWelcomeChatStreamNode ??= () => {};
+  context.finalizePackChatActivity ??= finalizePackChatActivity;
   const file = ts.createSourceFile("renderer.ts", source, ts.ScriptTarget.Latest, true);
   const declarations = names.map((name) => findFunction(source, name).getText(file));
   const code = [
@@ -418,6 +461,7 @@ test("Welcome Stop keeps a late response stale and preserves the message as inte
   const response = new Promise<WelcomeProjectSetupResponse>((resolve) => {
     resolveResponse = resolve;
   });
+
   let signalSendStarted!: () => void;
   const sendStarted = new Promise<void>((resolve) => { signalSendStarted = resolve; });
   const cancellationCalls: unknown[][] = [];
@@ -482,6 +526,615 @@ test("Welcome Stop keeps a late response stale and preserves the message as inte
   assert.equal(state.messages.length, 1);
   assert.equal(state.messages[0]?.outcome, "interrupted");
   assert.equal(state.draft, message);
+});
+
+test("Welcome rejects late stream events during an open Stop while keeping one stable response node", () => {
+  const widgetHost = { isConnected: true, parentElement: null as unknown, remove() {} };
+  const widget = { host: widgetHost, updateCalls: 0, update() { this.updateCalls += 1; } };
+  const body = {
+    dataset: {} as Record<string, string>,
+    parentElement: null as unknown,
+    children: [] as unknown[],
+    replaceChildren(...children: unknown[]) { this.children = children; },
+  };
+  const node = {
+    className: "",
+    attributes: new Map<string, string>(),
+    parentElement: null as unknown,
+    children: [] as unknown[],
+    prepend(child: unknown) {
+      if (child && widgetHost.parentElement !== node) {
+        this.children.unshift(child);
+        widgetHost.parentElement = node;
+      }
+    },
+    append(child: unknown) { this.children.push(child); body.parentElement = node; },
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); },
+  };
+  const context: TestContext = {
+    welcomeChatStream: {
+      requestId: "request-1",
+      contextId: "welcome-context",
+      generation: 1,
+      sequence: 1,
+      text: "Partial",
+      terminal: false,
+      activity: {
+        requestId: "request-1",
+        agent: "Demo",
+        scope: { kind: "demo-welcome", contextId: "welcome-context" },
+        status: "running",
+        lastSequence: 1,
+        tools: [],
+      },
+      node,
+      body,
+      widget,
+    },
+    welcomeRequestGeneration: 2,
+    welcomeStopping: true,
+    welcomeRequestActive: false,
+    applyPackChatActivityEvent: (state: unknown) => state,
+    fluentPackChatActivity: () => widget,
+    renderChatMarkdown: (text: string) => ({ text }),
+    run: (callback: () => unknown) => callback(),
+  };
+  const api = loadFunctions(rendererSource, [
+    "receiveWelcomeChatStream",
+    "updateWelcomeChatStreamNode",
+  ], context);
+  context.updateWelcomeChatStreamNode = api.updateWelcomeChatStreamNode;
+  api.updateWelcomeChatStreamNode();
+  const nodeIdentity = (context.welcomeChatStream as { node: unknown }).node;
+  const focusedWidget = widget;
+  (widget as Record<string, unknown>).expanded = true;
+  (widgetHost as Record<string, unknown>).focused = true;
+  api.receiveWelcomeChatStream({
+    agent: "Demo",
+    requestId: "request-1",
+    sequence: 2,
+    binding: { kind: "demo-welcome", contextId: "welcome-context" },
+    type: "delta",
+    delta: " late",
+  });
+
+  assert.equal((context.welcomeChatStream as { text: string }).text, "Partial");
+  assert.equal((context.welcomeChatStream as { sequence: number }).sequence, 1);
+  assert.equal((context.welcomeChatStream as { node: unknown }).node, nodeIdentity);
+  assert.equal((context.welcomeChatStream as { widget: unknown }).widget, focusedWidget);
+  assert.equal((widget as Record<string, unknown>).expanded, true);
+  assert.equal((widgetHost as Record<string, unknown>).focused, true);
+  assert.equal(widget.updateCalls, 1);
+});
+
+test("Welcome Stop before request-started retains and cancels the late request ID exactly once", async () => {
+  let resolveResponse!: (result: WelcomeProjectSetupResponse) => void;
+  const response = new Promise<WelcomeProjectSetupResponse>((resolve) => {
+    resolveResponse = resolve;
+  });
+  const cancellations: unknown[][] = [];
+  const state = { ...defaultWelcomeChatState(), draft: "Set up a feature demo." };
+  const context: TestContext = {
+    Error, Date,
+    welcomeChatState: state,
+    welcomeChatContextId: "welcome-context",
+    welcomeChatLoading: false,
+    welcomeRequestActive: false,
+    welcomeStopping: false,
+    welcomeSetupContinuationInFlight: false,
+    welcomeRequestGeneration: 0,
+    activeWelcomeRequest: null,
+    welcomeProposal: null,
+    welcomeRequestDetails: null,
+    welcomeMetadataNeedsRetry: false,
+    chatMessageInput: { value: state.draft },
+    copilotReady: true,
+    selectedModelId: "model-live",
+    selectedReasoningEffort: "",
+    newId: () => "user-message",
+    setNotice() {},
+    renderChatPanel() {},
+    render() {},
+    persistWelcomeChatState: async () => true,
+    document: { createElement: () => ({ className: "", dataset: {} }) },
+    createPackChatActivityState: (requestId: string, scope: unknown) => ({
+      requestId, scope, status: "running", lastSequence: 0, tools: [],
+    }),
+    chatRequestStatus: { textContent: "" },
+    renderChatHistory() {},
+    window: {
+      demoCreator: {
+        sendWelcomeChat: () => response,
+        cancelWelcomeChat: async (...args: unknown[]) => { cancellations.push(args); },
+      },
+    },
+  };
+  const api = loadFunctions(rendererSource, [
+    "appendWelcomeMessage",
+    "cancelActiveWelcomeRequest",
+    "updateWelcomeMessageOutcome",
+    "sendWelcomeChatMessage",
+    "stopWelcomeChatRequest",
+    "receiveWelcomeChatRequestStarted",
+  ], context);
+  context.cancelActiveWelcomeRequest = api.cancelActiveWelcomeRequest;
+  const pending = api.sendWelcomeChatMessage();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await api.stopWelcomeChatRequest();
+  assert.deepEqual(cancellations, []);
+  api.receiveWelcomeChatRequestStarted({
+    contextId: "welcome-context",
+    requestId: "late-request",
+  });
+  api.receiveWelcomeChatRequestStarted({
+    contextId: "welcome-context",
+    requestId: "late-request",
+  });
+  await Promise.resolve();
+  assert.deepEqual(cancellations, [["welcome-context", "late-request"]]);
+  resolveResponse({ message: "Late result.", a2uiMessages: [] });
+  await pending;
+  assert.equal(state.messages.some((entry) =>
+    entry.role === "assistant" && entry.text === "Late result."), false);
+  assert.equal(context.welcomeChatStream, null);
+});
+
+test("completed Welcome activity remains attached to its reply across a second turn and rerender", () => {
+  const firstWidgetHost = { isConnected: true, parentElement: null as unknown };
+  const firstWidget = { host: firstWidgetHost, updateCalls: 0, update() { this.updateCalls += 1; } };
+  const firstBody = {
+    prepend(host: unknown) { firstWidgetHost.parentElement = firstBody; assert.equal(host, firstWidgetHost); },
+  };
+  const context: TestContext = {
+    welcomeCompletedActivity: new Map([
+      ["assistant-1", {
+        state: { requestId: "request-1", status: "complete", tools: [] },
+        widget: firstWidget,
+      }],
+    ]),
+  };
+  const api = loadFunctions(rendererSource, ["attachWelcomeCompletedActivity"], context);
+  const firstNode = { querySelector: () => firstBody };
+  api.attachWelcomeCompletedActivity("assistant-1", firstNode);
+  api.attachWelcomeCompletedActivity("assistant-1", firstNode);
+  api.attachWelcomeCompletedActivity("assistant-2", {
+    querySelector: () => ({ prepend() { assert.fail("Second reply received first activity."); } }),
+  });
+  assert.equal(firstWidget.updateCalls, 2);
+  assert.equal(firstWidgetHost.parentElement, firstBody);
+});
+
+test("Welcome caller outcome completes activity when the completion stream event is missing", async () => {
+  let resolveSend!: (result: import("../src/shared/welcome-chat.js").WelcomeChatSendResult) => void;
+  const state = { ...defaultWelcomeChatState(), draft: "Create a demo." };
+  const activity: PackChatActivityState = {
+    requestId: "request-final",
+    agent: "Demo",
+    scope: { kind: "demo-welcome", contextId: "welcome-context" },
+    status: "running",
+    lastSequence: 1,
+    tools: [{ toolCallId: "tool-1", label: "Inspecting shared page", status: "running" }],
+  };
+  const context: TestContext = {
+    Error, Date,
+    welcomeChatState: state,
+    welcomeChatContextId: "welcome-context",
+    welcomeChatLoading: false,
+    welcomeRequestActive: false,
+    welcomeStopping: false,
+    welcomeSetupContinuationInFlight: false,
+    welcomeRequestGeneration: 0,
+    activeWelcomeRequest: null,
+    welcomeProposal: null,
+    welcomeRequestDetails: null,
+    welcomeMetadataNeedsRetry: false,
+    chatMessageInput: { value: state.draft },
+    copilotReady: true,
+    selectedModelId: "model-live",
+    selectedReasoningEffort: "",
+    newId: () => "message",
+    setNotice() {},
+    renderChatPanel() {},
+    render() {},
+    persistWelcomeChatState: async () => true,
+    appendWelcomeMessage: undefined,
+    welcomeCompletedActivity: new Map(),
+    welcomeChatStream: null,
+    window: {
+      demoCreator: {
+        sendWelcomeChat: () => new Promise<import("../src/shared/welcome-chat.js").WelcomeChatSendResult>((resolve) => {
+          resolveSend = resolve;
+        }),
+      },
+    },
+  };
+  const api = loadFunctions(rendererSource, ["appendWelcomeMessage", "sendWelcomeChatMessage", "updateWelcomeMessageOutcome"], context);
+  Object.assign(context, api);
+  const pending = api.sendWelcomeChatMessage();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  (context.activeWelcomeRequest as Record<string, unknown>).requestId = "request-final";
+  context.welcomeChatStream = {
+    requestId: "request-final",
+    contextId: "welcome-context",
+    generation: 1,
+    sequence: 1,
+    text: "",
+    terminal: false,
+    node: {},
+    body: {},
+    widget: { host: {}, update() {} },
+    activity,
+  };
+  resolveSend({
+    requestId: "request-final",
+    response: { message: "Done", a2uiMessages: [] },
+    details: {
+      requestId: "request-final",
+      modelId: "model-live",
+      prompt: "{}",
+      instructions: "",
+      responseSchema: {},
+    },
+  });
+  await pending;
+  const stored = [...(context.welcomeCompletedActivity as Map<string, {
+    state: PackChatActivityState;
+  }>).values()][0]!;
+  assert.equal(stored.state.status, "complete");
+  assert.equal(stored.state.tools[0]?.status, "unknown");
+});
+
+test("completed Welcome activity remounts after navigation unmount and preserves mounted identity", () => {
+  let replacements = 0;
+  const connectedWidget: {
+    host: { isConnected: boolean; parentElement: unknown };
+    update(): void;
+  } = {
+    host: { isConnected: false, parentElement: null as unknown },
+    update() { assert.fail("Disconnected widget must be replaced."); },
+  };
+  const replacement: {
+    host: { isConnected: boolean; parentElement: unknown };
+    update(): void;
+  } = {
+    host: { isConnected: true, parentElement: null as unknown },
+    update() {},
+  };
+  const body = { prepend(host: unknown) { (host as { parentElement: unknown }).parentElement = body; } };
+  const node = { querySelector: () => body };
+  const activity = { state: { status: "complete", tools: [] }, widget: connectedWidget };
+  const context: TestContext = {
+    welcomeCompletedActivity: new Map([["assistant-1", activity]]),
+    fluentPackChatActivity: () => { replacements += 1; return replacement; },
+  };
+  const api = loadFunctions(rendererSource, ["attachWelcomeCompletedActivity"], context);
+  api.attachWelcomeCompletedActivity("assistant-1", node);
+  assert.equal(activity.widget, replacement);
+  const identity = activity.widget;
+  activity.widget.host.isConnected = true;
+  activity.widget.update = () => {};
+  api.attachWelcomeCompletedActivity("assistant-1", node);
+  assert.equal(activity.widget, identity);
+  assert.equal(replacements, 1);
+});
+
+test("Welcome pending message rerenders one body for sent and interrupted outcomes", () => {
+  class MessageNode {
+    children: unknown[] = [];
+    title = "";
+    className = "";
+    replaceChildren(...children: unknown[]) { this.children = children; }
+    append(...children: unknown[]) { this.children.push(...children); }
+    setAttribute() {}
+  }
+  const entry = {
+    id: "assistant-1",
+    role: "assistant" as const,
+    text: "Response",
+    outcome: "pending" as const,
+    createdAt: "2026-11-20",
+  };
+  const context: TestContext = {
+    welcomeChatState: {
+      messages: [entry],
+      projectName: "",
+      projectDescription: "",
+    },
+    welcomeChatLoadError: "",
+    welcomeChatLoading: false,
+    welcomeRequestActive: false,
+    welcomeStopping: false,
+    welcomeProposal: null,
+    welcomeChatStream: null,
+    renderWelcomeProposalCard() {},
+    renderWelcomeCreationAttemptCard() {},
+    renderWelcomeSetupContinuation() {},
+    fluentChatProgress() {},
+    welcomeCompletedActivity: new Map(),
+    welcomeRenderedMessageNodes: new Map(),
+    attachWelcomeCompletedActivity() {},
+    renderChatMarkdown: (text: string) => ({ text }),
+    textElement: (_tag: string, text: string) => ({ text }),
+    formatChatTime: () => "now",
+    chatHistory: {
+      children: [] as unknown[],
+      scrollTop: 0,
+      scrollHeight: 0,
+      append(this: { children: unknown[] }, node: unknown) { this.children.push(node); },
+    },
+    document: { createElement: () => new MessageNode() },
+  };
+  const api = loadFunctions(rendererSource, ["renderWelcomeChatHistory"], context);
+  api.renderWelcomeChatHistory(0, false);
+  let cached = (context.welcomeRenderedMessageNodes as Map<string, { node: MessageNode }>).get(entry.id)!;
+  assert.equal(cached.node.children.length, 1);
+  (entry as { outcome: string }).outcome = "sent";
+  api.renderWelcomeChatHistory(0, false);
+  cached = (context.welcomeRenderedMessageNodes as Map<string, { node: MessageNode }>).get(entry.id)!;
+  assert.equal(cached.node.children.length, 1);
+  (entry as { outcome: string }).outcome = "interrupted";
+  api.renderWelcomeChatHistory(0, false);
+  assert.equal(cached.node.children.length, 1);
+});
+
+test("Welcome completion moves the focused activity widget without disconnecting or remounting it", () => {
+  let activeElement: LifecycleElement | null = null;
+  class LifecycleElement {
+    children: LifecycleElement[] = [];
+    className = "";
+    title = "";
+    dataset: Record<string, string> = {};
+    parentElement: LifecycleElement | null = null;
+    focused = false;
+    expanded = false;
+    constructor(readonly connected = false, readonly label = "") {}
+    get isConnected(): boolean {
+      return this.connected || this.parentElement?.isConnected === true;
+    }
+    append(...children: LifecycleElement[]) {
+      for (const child of children) {
+        child.remove();
+        child.parentElement = this;
+        this.children.push(child);
+      }
+    }
+    prepend(...children: LifecycleElement[]) {
+      for (const child of children.reverse()) this.insertBefore(child, this.children[0] ?? null);
+    }
+    insertBefore(child: LifecycleElement, before: LifecycleElement | null) {
+      child.remove();
+      const index = before ? this.children.indexOf(before) : -1;
+      child.parentElement = this;
+      if (index < 0) this.children.push(child);
+      else this.children.splice(index, 0, child);
+    }
+    replaceChildren(...children: LifecycleElement[]) {
+      for (const child of this.children) child.parentElement = null;
+      this.children = [];
+      this.append(...children);
+    }
+    remove() {
+      if (!this.parentElement) return;
+      if (activeElement && this.contains(activeElement)) activeElement = null;
+      const index = this.parentElement.children.indexOf(this);
+      if (index >= 0) this.parentElement.children.splice(index, 1);
+      this.parentElement = null;
+    }
+    contains(element: LifecycleElement): boolean {
+      return element === this || this.children.some((child) => child.contains(element));
+    }
+    focus() { activeElement = this; }
+    closest(selector: string) {
+      if (selector !== ".pack-chat-activity-host") return null;
+      let current: LifecycleElement | null = this;
+      while (current) {
+        if (current.className.includes("pack-chat-activity-host")) return current;
+        current = current.parentElement;
+      }
+      return null;
+    }
+    querySelector(selector: string): LifecycleElement | null {
+      if (selector === ".chat-message-body" && this.className === "chat-message-body") return this;
+      return this.children.map((child) => child.querySelector(selector)).find(Boolean) ?? null;
+    }
+    setAttribute() {}
+  }
+  const history = new LifecycleElement(true);
+  history.className = "chat-history";
+  const activityHost = new LifecycleElement();
+  activityHost.className = "pack-chat-activity-host";
+  const activityControl = new LifecycleElement();
+  activityHost.append(activityControl);
+  activityControl.focus();
+  activityHost.expanded = true;
+  let mounts = 0;
+  const widget = {
+    host: activityHost,
+    update() {},
+  };
+  const node = new LifecycleElement();
+  const body = new LifecycleElement();
+  body.className = "chat-message-body";
+  node.append(body, activityHost);
+  history.append(node);
+  const activity = {
+    requestId: "request-1",
+    status: "running",
+    lastSequence: 1,
+    tools: [],
+  };
+  const stream = {
+    requestId: "request-1",
+    contextId: "welcome-context",
+    generation: 1,
+    sequence: 1,
+    text: "Partial",
+    terminal: false,
+    node,
+    body,
+    widget,
+    activity,
+  };
+  const context: TestContext = {
+    chatHistory: history,
+    packScreen: false,
+    isHomeDestination: () => true,
+    welcomeRequestActive: true,
+    welcomeStopping: false,
+    welcomeChatStream: stream,
+    welcomeChatLoadError: "",
+    welcomeChatLoading: false,
+    welcomeChatState: {
+      messages: [],
+      projectName: "",
+      projectDescription: "",
+    },
+    welcomeProposal: null,
+    welcomeCompletedActivity: new Map(),
+    welcomeRenderedMessageNodes: new Map(),
+    document: {
+      createElement: () => new LifecycleElement(),
+      get activeElement() { return activeElement; },
+    },
+    HTMLElement: LifecycleElement,
+    captureActivityFocus: (widget: { host: LifecycleElement }) =>
+      activeElement && widget.host.contains(activeElement) ? activeElement : undefined,
+    restoreActivityFocus: (control?: LifecycleElement) => control?.focus(),
+    fluentPackChatActivity: () => { mounts += 1; return widget; },
+    renderChatMarkdown: (text: string) => new LifecycleElement(true, text),
+    run: (callback: () => unknown) => callback(),
+    renderWelcomeProposalCard: () => new LifecycleElement(),
+    renderWelcomeCreationAttemptCard: () => new LifecycleElement(),
+    renderWelcomeSetupContinuation: () => new LifecycleElement(),
+    textElement: (_tag: string, text: string) => new LifecycleElement(true, text),
+    formatChatTime: () => "now",
+    attachWelcomeCompletedActivity: undefined,
+    updateWelcomeChatStreamNode: undefined,
+    reconcileChatNodes: undefined,
+  };
+  const api = loadFunctions(rendererSource, [
+    "renderChatHistory",
+    "renderWelcomeChatHistory",
+    "attachWelcomeCompletedActivity",
+    "updateWelcomeChatStreamNode",
+    "reconcileChatNodes",
+  ], context);
+  Object.assign(context, {
+    attachWelcomeCompletedActivity: api.attachWelcomeCompletedActivity,
+    updateWelcomeChatStreamNode: api.updateWelcomeChatStreamNode,
+    reconcileChatNodes: api.reconcileChatNodes,
+  });
+  api.renderChatHistory();
+  assert.equal(activityHost.parentElement, node);
+  assert.equal(activeElement, activityControl);
+  assert.equal(activityHost.expanded, true);
+  (context.welcomeCompletedActivity as Map<string, unknown>).set("assistant-1", {
+    state: { ...activity, status: "complete" },
+    widget,
+  });
+  context.welcomeChatState = {
+    messages: [{
+      id: "assistant-1",
+      role: "assistant",
+      text: "Final",
+      outcome: "sent",
+      createdAt: "2026-11-20",
+    }],
+    projectName: "",
+    projectDescription: "",
+  };
+  context.welcomeChatStream = null;
+  context.welcomeRequestActive = false;
+  api.renderChatHistory();
+  assert.equal(activityHost.isConnected, true);
+  assert.equal(activeElement, activityControl);
+  assert.equal(activityHost.expanded, true);
+  assert.equal(mounts, 0);
+  history.replaceChildren();
+  activityHost.parentElement = null;
+  assert.equal(activityHost.isConnected, false);
+  api.renderChatHistory();
+  assert.equal(mounts, 1);
+});
+
+test("Welcome transcript quiets during request and restores after terminal outcomes", () => {
+  const attributes = new Map<string, string>();
+  const history = {
+    scrollTop: 0, scrollHeight: 0, clientHeight: 0,
+    setAttribute(name: string, value: string) { attributes.set(name, value); },
+    replaceChildren() {},
+  };
+  const context: TestContext = {
+    document: { activeElement: null },
+    chatHistory: history,
+    packScreen: false,
+    isHomeDestination: () => true,
+    welcomeRequestActive: true,
+    welcomeStopping: false,
+    welcomeChatStream: null,
+    renderWelcomeChatHistory() {},
+  };
+  const api = loadFunctions(rendererSource, ["renderChatHistory"], context);
+  api.renderChatHistory();
+  assert.equal(attributes.get("aria-live"), "off");
+  assert.equal(attributes.get("aria-busy"), "true");
+  context.welcomeRequestActive = false;
+  context.welcomeStopping = true;
+  api.renderChatHistory();
+  assert.equal(attributes.get("aria-live"), "off");
+  assert.equal(attributes.get("aria-busy"), "true");
+  context.welcomeStopping = false;
+  api.renderChatHistory();
+  assert.equal(attributes.get("aria-live"), "polite");
+  assert.equal(attributes.get("aria-busy"), "false");
+});
+
+test("Pack and Welcome delta updates follow the bottom without moving a scrolled-up reader", () => {
+  for (const welcome of [false, true]) {
+    const history = { scrollTop: 80, scrollHeight: 200, clientHeight: 100 };
+    const body = {
+      dataset: {} as Record<string, string>,
+      parentElement: null as unknown,
+      replaceChildren() {},
+    };
+    const node = {
+      prepend() {},
+      append() { body.parentElement = node; },
+      setAttribute() {},
+      className: "",
+    };
+    const widget = { host: { isConnected: true, parentElement: node }, update() {} };
+    const stream = { node, body, widget, activity: { status: "running" }, text: "Partial" };
+    const activityState = { requestId: "request", status: "running" };
+    const context: TestContext = {
+      chatHistory: history,
+      packChatStreamNode: welcome ? null : { requestId: "request", ...stream },
+      packChatActivityState: welcome ? null : activityState,
+      packChatStreamText: "Partial",
+      welcomeChatStream: welcome ? {
+        ...stream,
+        requestId: "request",
+        terminal: false,
+      } : null,
+      fluentPackChatActivity: () => widget,
+      renderChatMarkdown: () => ({}),
+      run: (callback: () => unknown) => callback(),
+    };
+    const name = welcome ? "updateWelcomeChatStreamNode" : "updatePackChatStreamNode";
+    const update = loadFunctions(rendererSource, [
+      name,
+      "isChatAtBottom",
+      "followChatBottom",
+    ], context);
+    if (welcome) update.updateWelcomeChatStreamNode();
+    else update.updatePackChatStreamNode();
+    assert.equal(history.scrollTop, 200);
+    history.scrollTop = 10;
+    history.scrollHeight = 300;
+    if (welcome) update.updateWelcomeChatStreamNode();
+    else update.updatePackChatStreamNode();
+    assert.equal(history.scrollTop, 10);
+  }
 });
 
 test("A failed Welcome save keeps local metadata and enables retry", async () => {

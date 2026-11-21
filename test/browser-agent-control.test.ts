@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
-import type { Browser, Page } from "playwright-core";
+import { chromium, type Browser, type Page } from "playwright-core";
 import type { IpcMainInvokeEvent } from "electron";
 import { BrowserAgentControl } from "../src/main/browser-agent-control.js";
+import { completeAgentBrowserTargetOpen } from "../src/main/browser-agent-target.js";
 import { registerBrowserAgentIpc } from "../src/main/browser-agent-ipc.js";
 import { browserAgentChannels } from "../src/shared/browser-agent.js";
 
@@ -26,6 +27,7 @@ function makePage(initialUrl = "https://example.test/") {
   let navigations = 0;
   let inputType: string | null = null;
   let autocomplete: string | null = null;
+  let inputValue = "";
   const page = {
     url: () => address,
     isClosed: () => closed,
@@ -35,7 +37,7 @@ function makePage(initialUrl = "https://example.test/") {
       getAttribute: async (name: string) => name === "type" ? inputType : name === "autocomplete" ? autocomplete : null,
       ariaSnapshot: async () => "- heading \"Example\"",
       click: async () => { clicks += 1; },
-      fill: async () => { fills += 1; }
+      fill: async (value: string) => { fills += 1; inputValue = value; }
     }),
     keyboard: { press: async () => { keyPresses += 1; } },
     mouse: { wheel: async () => { scrolls += 1; } },
@@ -54,7 +56,8 @@ function makePage(initialUrl = "https://example.test/") {
     get fills() { return fills; },
     get keyPresses() { return keyPresses; },
     get scrolls() { return scrolls; },
-    get navigations() { return navigations; }
+    get navigations() { return navigations; },
+    get inputValue() { return inputValue; }
   };
 }
 
@@ -72,6 +75,12 @@ function makeBrowser(pages: Page[]) {
 function getTool(control: BrowserAgentControl, name: string) {
   const tool = control.tools().find((item) => item.name === name);
   assert.ok(tool, `Missing browser tool: ${name}`);
+  return tool.handler as (args: unknown) => Promise<unknown>;
+}
+
+function getPackTool(control: BrowserAgentControl, name: string) {
+  const tool = control.packTools().find((item) => item.name === name);
+  assert.ok(tool, `Missing Pack browser tool: ${name}`);
   return tool.handler as (args: unknown) => Promise<unknown>;
 }
 
@@ -104,10 +113,138 @@ test("browser tools are absent until the author shares a valid single web page",
   assert.deepEqual(control.tools(), []);
   await control.share(browserId, true);
   assert.equal(control.state().sharing, true);
-  assert.equal(control.tools().length, 6);
+  assert.equal(control.tools().length, 14);
   await control.share(browserId, false);
   assert.equal(control.state().sharing, false);
   assert.equal(browser.closeCount, 1);
+});
+
+test("Pack agent switches independent native browser targets and preserves page state", async () => {
+  const first = makePage("https://first.test/");
+  const second = makePage("https://second.test/");
+  const firstBrowser = makeBrowser([first.page]).browser;
+  const secondBrowser = makeBrowser([second.page]).browser;
+  const owner = { kind: "pack" as const, id: "workspace-tabs", generation: 7 };
+  let active = browserId;
+  const ports = new Map([[browserId, 43210], [secondBrowserId, 43211]]);
+  const pagesById = new Map([[browserId, firstBrowser], [secondBrowserId, secondBrowser]]);
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId: active, port: ports.get(active)! }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async (endpoint) => endpoint.endsWith("43210") ? firstBrowser : secondBrowser,
+    openTarget: async (url) => {
+      active = secondBrowserId;
+      second.address = url;
+      return { browserId: active, port: ports.get(active)! };
+    },
+    switchTarget: async (id) => { active = id; },
+    closeTarget: async (id) => {
+      if (id === active) active = browserId;
+    },
+  });
+  await control.attachTarget({ browserId, port: 43210 }, true);
+  const tools = control.packTools(owner);
+  const invoke = (name: string, args: unknown) =>
+    (tools.find((tool) => tool.name === name)!.handler as (value: unknown) => Promise<unknown>)(args);
+  const listedBefore = JSON.parse(await invoke("browser_list_tabs", {}) as string) as {
+    tabs: Array<{ tabId: string }>;
+  };
+  await invoke("browser_open_tab", { url: "https://second.test/" });
+  const firstSwitch = await invoke("browser_switch_tab", {
+    tabId: listedBefore.tabs[0]!.tabId,
+  });
+  assert.match(JSON.stringify(firstSwitch), /Switched/u);
+  first.setField("text");
+  await invoke("browser_type", { target: "input", text: "persisted-a" });
+  const listed = JSON.parse(await invoke("browser_list_tabs", {}) as string) as {
+    activeTabId: string;
+    tabs: Array<{ tabId: string }>;
+  };
+  assert.equal(listed.tabs.length, 2);
+  assert.equal(first.fills, 1);
+  assert.equal(first.inputValue, "persisted-a");
+  assert.equal(active, browserId);
+  const secondSwitch = await invoke("browser_switch_tab", {
+    tabId: listed.tabs[1]!.tabId,
+  });
+  assert.match(JSON.stringify(secondSwitch), /Switched/u);
+  assert.equal(active, secondBrowserId);
+  assert.equal(first.fills, 1);
+  assert.equal(pagesById.size, 2);
+  const closed = await invoke("browser_close_tab", {
+    tabId: listed.tabs[1]!.tabId,
+  });
+  assert.match(JSON.stringify(closed), /Closed/u);
+  assert.equal(control.state().browserId, browserId);
+});
+
+test("Pack open tab lazily creates an owner-bound browser and rejects non-http targets", async () => {
+  const page = makePage("https://target.test/");
+  const browser = makeBrowser([page.page]);
+  let target: { browserId: string; port: number } | null = null;
+  let openedAddress = "";
+  let owner = { kind: "pack" as const, id: "workspace-1", generation: 3 };
+  let control!: BrowserAgentControl;
+  control = new BrowserAgentControl({
+    getTarget: () => target,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    getOwnerToken: () => owner,
+    openTarget: async (address) => {
+      openedAddress = address;
+      page.address = address;
+      target = { browserId, port: 43210 };
+      return target;
+    },
+    switchTarget: async (address) => {
+      page.address = address;
+    },
+  });
+
+  assert.equal(control.tools().length, 0);
+  const tools = control.packTools(owner);
+  assert.ok(tools.some((tool) => tool.name === "browser_open_tab"));
+  const get = (name: string) => {
+    const tool = tools.find((item) => item.name === name)!;
+    return tool.handler as (args: unknown) => Promise<unknown>;
+  };
+  const rejected = await get("browser_open_tab")({
+    url: "file:///C:/private.txt",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(rejected.resultType, "failure");
+  assert.match(rejected.textResultForLlm ?? "", /http|https/u);
+  assert.equal(openedAddress, "");
+
+  const opened = await get("browser_open_tab")({
+    url: "https://target.test/",
+  }) as string;
+  assert.match(opened, /"tabId":"tab-/u);
+  assert.equal(openedAddress, "https://target.test/");
+  const listed = JSON.parse(await get("browser_list_tabs")({}) as string) as {
+    activeTabId: string;
+  };
+  assert.match(listed.activeTabId, /^tab-/u);
+  const snapshot = await get("browser_snapshot")({}) as string;
+  assert.match(snapshot, /Address: https:\/\/target\.test/u);
+  const second = await get("browser_open_tab")({ url: "https://docs.target.test/" }) as string;
+  assert.match(second, /"tabId":"tab-/u);
+  await get("browser_navigate")({ url: "https://target.test/settings" });
+  assert.equal(page.navigations, 1);
+  await control.stop();
+  await control.share(browserId, true);
+  const staleGeneration = await get("browser_open_tab")({
+    url: "https://stale.test/",
+  }) as { resultType: string };
+  assert.equal(staleGeneration.resultType, "failure");
+  assert.notEqual(page.address, "https://stale.test/");
+  owner = { ...owner, generation: 4 };
+  const stale = await get("browser_open_tab")({
+    url: "https://replacement.test/",
+  }) as { resultType: string; textResultForLlm: string };
+  assert.equal(stale.resultType, "failure");
+  assert.match(stale.textResultForLlm, /owner changed/u);
+  assert.notEqual(page.address, "https://replacement.test/");
 });
 
 test("page snapshots do not return URL paths, queries, or fragments", async () => {
@@ -118,6 +255,248 @@ test("page snapshots do not return URL paths, queries, or fragments", async () =
   const result = await getTool(control, "browser_snapshot")({}) as string;
   assert.match(result, /Address: https:\/\/example\.test/u);
   assert.doesNotMatch(result, /account|secret|access_token|private|session/u);
+});
+
+test("cancelling a lazy tab open prevents late attach and sharing", async () => {
+  const page = makePage("https://target.test/");
+  const browser = makeBrowser([page.page]);
+  const owner = { kind: "project" as const, id: "project-1", generation: 2, projectVersion: "v1" };
+  let target: { browserId: string; port: number } | null = null;
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  let openedIsCurrent = true;
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    openTarget: async (_address, _owner, isCurrent) => {
+      await waiting;
+      openedIsCurrent = isCurrent();
+      if (!openedIsCurrent) throw new Error("The browser open request is no longer current.");
+      target = { browserId, port: 43210 };
+      return target;
+    },
+  });
+  const tool = control.demoTools(owner).find((item) => item.name === "browser_open_tab")!;
+  const opening = (tool.handler as (args: unknown) => Promise<unknown>)({
+    url: "https://target.test/",
+  });
+  await control.stop();
+  release();
+  const result = await opening as { resultType: string; textResultForLlm: string };
+  assert.equal(openedIsCurrent, false);
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm, /no longer current/u);
+  assert.equal(control.state().sharing, false);
+  assert.equal(control.state().browserId, null);
+  assert.equal(browser.closeCount, 0);
+});
+
+test("app target lifecycle waits for load and layout and restores a cancelled handoff", async () => {
+  const load = deferred<void>();
+  const layout = deferred<void>();
+  const order: string[] = [];
+  let current = true;
+  const waiting = completeAgentBrowserTargetOpen(
+    "https://target.test/",
+    () => current,
+    {
+      navigate: async (address) => {
+        assert.equal(address, "https://target.test/");
+        order.push("navigate");
+      },
+      wait: async (isCurrent) => {
+        order.push("wait");
+        await load.promise;
+        assert.equal(isCurrent(), true);
+        await layout.promise;
+        assert.equal(isCurrent(), true);
+      },
+      returnControl: async () => { order.push("return"); current = false; },
+      state: async () => ({
+        kind: "ready",
+        protocolVersion: 3,
+        browserId,
+        active: true,
+        ownerGeneration: 1,
+        navigationGeneration: 1,
+        pageRevision: 1,
+        collectorCapabilities: {
+          viewportRevision: "supported",
+          textVisibility: "supported",
+        },
+        pageMode: "unreferenced",
+        visible: true,
+        supplyState: "unreviewed",
+        maySend: false,
+        controlState: "app",
+        controlEpoch: 4,
+        driverKind: "none",
+        taskBound: false,
+        overlayHidden: false,
+        overlayEpoch: 0,
+        connection: null,
+      }),
+      restoreManual: async (epoch) => {
+        assert.equal(epoch, 4);
+        order.push("restore-manual");
+      },
+      target: () => ({ browserId, port: 43210 }),
+    },
+  );
+  await Promise.resolve();
+  assert.deepEqual(order, ["navigate", "wait"]);
+  load.resolve();
+  await Promise.resolve();
+  assert.deepEqual(order, ["navigate", "wait"]);
+  layout.resolve();
+  await assert.rejects(waiting, /no longer current/u);
+  assert.deepEqual(order, ["navigate", "wait", "return", "restore-manual"]);
+});
+
+test("approved icon acquisition rejects an unshared browser", async () => {
+  const { control } = makeControl();
+  await assert.rejects(
+    control.acquireIconAssets(browserId, [{ name: "Selected icon", selector: "img" }]),
+    /not sharing/u,
+  );
+});
+
+test("icon candidate selectors use DOM ancestry and same-tag sibling positions", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+    <main id="icons:root">
+      <section><img src="data:image/svg+xml,<svg/>" alt="first"><img src="data:image/svg+xml,<svg/>" alt="target"></section>
+      <section><img src="data:image/svg+xml,<svg/>" alt="other"></section>
+      <svg id="safe-icon" aria-label="unique"></svg>
+    </main>
+  `,
+  }));
+  await page.goto("https://example.test/");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+  const output = await getTool(control, "browser_icon_candidates")({}) as string;
+  const candidates = (JSON.parse(output) as { candidates: Array<{
+    name: string;
+    selector: string;
+  }> }).candidates;
+  assert.deepEqual(candidates.map(({ name, selector }) => ({ name, selector })), [
+    {
+      name: "first",
+      selector: "#icons\\:root > section:nth-of-type(1) > img:nth-of-type(1)",
+    },
+    {
+      name: "target",
+      selector: "#icons\\:root > section:nth-of-type(1) > img:nth-of-type(2)",
+    },
+    {
+      name: "other",
+      selector: "#icons\\:root > section:nth-of-type(2) > img:nth-of-type(1)",
+    },
+    {
+      name: "unique",
+      selector: "#safe-icon",
+    },
+  ]);
+  for (const candidate of candidates) {
+    assert.equal(await page.locator(candidate.selector).count(), 1, candidate.name);
+  }
+  await control.stop();
+});
+
+test("browser_discover_icon_inventory enumerates icons without downloading and reports empty pages", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  let mode: "icons" | "empty" = "icons";
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: mode === "icons"
+      ? `<main><svg data-icon-id="az-1" data-icon-name="Storage" width="16" height="16"></svg><svg data-icon-id="az-2" data-icon-name="Compute" width="16" height="16"></svg></main>`
+      : `<main><p>No icons here</p></main>`,
+  }));
+  await page.goto("https://example.test/");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+
+  const output = await getTool(control, "browser_discover_icon_inventory")({}) as string;
+  const parsed = JSON.parse(output) as {
+    pageUrl: string;
+    inventoryHash: string;
+    totalCount: number;
+    sampleNames: string[];
+    note: string;
+  };
+  assert.equal(parsed.pageUrl, "https://example.test/");
+  assert.match(parsed.inventoryHash, /^[a-f0-9]{64}$/u);
+  assert.equal(parsed.totalCount, 2);
+  assert.equal("items" in parsed, false);
+  assert.deepEqual(parsed.sampleNames, ["Storage", "Compute"]);
+  assert.match(parsed.note, /acquire-browser-inventory/u);
+
+  mode = "empty";
+  await page.goto("https://example.test/empty");
+  const failure = await getTool(control, "browser_discover_icon_inventory")({}) as {
+    textResultForLlm: string;
+    resultType: string;
+  };
+  assert.equal(failure.resultType, "failure");
+  assert.match(failure.textResultForLlm, /did not expose any icon elements/u);
+  await control.stop();
+});
+
+test("icon acquisition rejects zero, multiple, or mismatched approved selectors", async (t) => {
+  for (const mutation of ["zero", "multiple", "mismatch"] as const) {
+    const browser = await chromium.launch({ headless: true });
+    t.after(() => browser.close());
+    const context = browser.contexts()[0] ?? await browser.newContext();
+    const page = await context.newPage();
+    await page.route("https://example.test/**", (route) => route.fulfill({
+      contentType: "text/html",
+      body: '<img id="approved" src="data:image/svg+xml,<svg/>" alt="Approved icon">',
+    }));
+    await page.goto("https://example.test/");
+    const control = new BrowserAgentControl({
+      getTarget: () => ({ browserId, port: 43210 }),
+      onStateChanged: () => undefined,
+      connect: async () => browser,
+    });
+    await control.share(browserId, true);
+    const result = await getTool(control, "browser_icon_candidates")({}) as string;
+    const selector = (JSON.parse(result) as { candidates: Array<{ selector: string }> })
+      .candidates[0]!.selector;
+    assert.equal(selector, "#approved");
+    if (mutation === "zero") await page.locator(selector).evaluate((element) => element.remove());
+    if (mutation === "multiple") {
+      await page.locator(selector).evaluate((element) =>
+        element.insertAdjacentHTML(
+          "afterend",
+          "<img id=\"approved\" src=\"data:image/svg+xml,<svg/>\" alt=\"duplicate\">",
+        ));
+    }
+    if (mutation === "mismatch") {
+      await page.locator(selector).evaluate((element) => element.replaceWith(
+        Object.assign(document.createElement("img"), {
+          id: "approved",
+          alt: "Replacement",
+          src: "data:image/svg+xml,<svg/>",
+        })
+      ));
+    }
+    await assert.rejects(
+      control.acquireIconAssets(browserId, [{ name: "Approved icon", selector }]),
+      mutation === "mismatch" ? /different page element/u : /no longer unique/u,
+    );
+    await control.stop();
+    await browser.close();
+  }
 });
 
 test("shared browser actions run without prompts and keep working across origins", async () => {
@@ -191,8 +570,11 @@ test("ambiguous pages and unsafe navigation arguments fail closed", async () => 
   const second = makePage("https://other.test/");
   const browser = makeBrowser([first.page, second.page]);
   const { control } = makeControl({ onConnect: async () => browser.browser });
-  await assert.rejects(control.share(browserId, true), /more than one page/);
-  assert.equal(control.state().sharing, false);
+  await control.share(browserId, true);
+  const listed = JSON.parse(await getTool(control, "browser_list_tabs")({}) as string) as {
+    tabs: unknown[];
+  };
+  assert.equal(listed.tabs.length, 1);
 
   const singleBrowser = makeBrowser([first.page]);
   const single = makeControl({ onConnect: async () => singleBrowser.browser }).control;
@@ -265,6 +647,14 @@ test("browser agent IPC rejects untrusted or malformed requests and scopes stop 
     await assert.rejects(invoke(browserAgentChannels.state, {}), /untrusted window/);
     await assert.rejects(invoke(browserAgentChannels.share, trustedSender, browserId, "yes"), /expected boolean/);
     await invoke(browserAgentChannels.share, trustedSender, browserId, true);
+    const activeTabId = control.state().tabs?.[0]?.tabId;
+    assert.ok(activeTabId);
+    const selected = await invoke(
+      browserAgentChannels.selectTab,
+      trustedSender,
+      activeTabId,
+    ) as ReturnType<BrowserAgentControl["state"]>;
+    assert.equal(selected.tabs?.[0]?.active, true);
     await assert.rejects(
       invoke(browserAgentChannels.share, trustedSender, secondBrowserId, false),
       /no longer current/
@@ -277,4 +667,536 @@ test("browser agent IPC rejects untrusted or malformed requests and scopes stop 
     dispose();
     assert.equal(handlers.size, 0);
   }
+});
+
+test("browser inventory discovery paginates across pages and rejects duplicates, stale hashes, and off-origin redirects", async () => {
+  let currentUrl = "https://iconcloud.example/azure?page=1";
+  let currentPageIndex = 0;
+  let redirectTarget = "https://evil.example/icon.png";
+  const page1Items = [
+    { stableId: "az-1", name: "Compute", selector: "#az-1", kind: "svg" as const },
+    { stableId: "az-2", name: "Storage", selector: "#az-2", kind: "image" as const },
+  ];
+  const page2Items = [
+    { stableId: "az-3", name: "Network", selector: "#az-3", kind: "svg" as const },
+  ];
+  let duplicateOnPage2 = false;
+
+  const mockPage = {
+    url: () => currentUrl,
+    isClosed: () => false,
+    locator: (sel: string) => {
+      if (sel === "img, svg") {
+        const items = currentPageIndex === 0
+          ? page1Items
+          : duplicateOnPage2
+            ? [{ stableId: "az-1", name: "Dup", selector: "#dup", kind: "svg" as const }]
+            : page2Items;
+        return {
+          count: async () => items.length,
+          evaluateAll: async () => items,
+        };
+      }
+      return {
+        first: () => ({
+          count: async () => (currentPageIndex === 0 ? 1 : 0),
+          evaluate: async () => false,
+          click: async () => {
+            currentPageIndex = 1;
+            currentUrl = "https://iconcloud.example/azure?page=2";
+          },
+        }),
+      };
+    },
+    evaluate: async (_fn: unknown, entries: Array<{ selector: string }>) => entries.map(({ selector }) => {
+      if (selector === "#az-1" || selector === "#az-3") {
+        return { kind: "svg" as const, content: `<svg xmlns="http://www.w3.org/2000/svg" id="${selector.slice(1)}"></svg>`, sourceUrl: null };
+      }
+      return { kind: "image" as const, content: null, sourceUrl: "https://iconcloud.example/icons/az-2.png" };
+    }),
+    goto: async (url: string) => {
+      currentUrl = url;
+      currentPageIndex = url.includes("page=2") ? 1 : 0;
+    },
+    request: {
+      get: async () => ({
+        status: () => 302,
+        headers: () => ({ location: redirectTarget }),
+        ok: () => false,
+      }),
+    },
+  };
+  const mockBrowser = {
+    contexts: () => [{ pages: () => [mockPage] }],
+    on: () => {},
+    close: async () => {},
+  };
+
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: () => undefined,
+    connect: async () => mockBrowser as never,
+  });
+  await control.share(browserId, true);
+
+  const discovery = await control.discoverIconInventory(browserId);
+  assert.equal(discovery.totalCount, 3);
+  assert.deepEqual(discovery.items.map((i) => i.stableId), ["az-1", "az-2", "az-3"]);
+
+  // Stale inventory hash is rejected.
+  await assert.rejects(
+    control.acquireIconInventory(browserId, {
+      pageUrl: discovery.pageUrl,
+      inventoryHash: "0".repeat(64),
+      expectedCount: 3,
+      items: discovery.items,
+    }),
+    /stale or no longer matches/u,
+  );
+
+  // Off-origin redirect during image fetch is rejected.
+  await assert.rejects(
+    control.acquireIconInventory(browserId, {
+      pageUrl: discovery.pageUrl,
+      inventoryHash: discovery.inventoryHash,
+      expectedCount: 3,
+      items: discovery.items,
+    }),
+    /redirected outside the permitted origins/u,
+  );
+
+  // Duplicate identity across pages fails closed.
+  currentPageIndex = 0;
+  currentUrl = "https://iconcloud.example/azure?page=1";
+  duplicateOnPage2 = true;
+  await assert.rejects(
+    control.discoverIconInventory(browserId),
+    /Duplicate icon identity/u,
+  );
+
+  // Revoking share blocks acquisition.
+  await control.stop();
+  await assert.rejects(
+    control.acquireIconInventory(browserId, {
+      pageUrl: discovery.pageUrl,
+      inventoryHash: discovery.inventoryHash,
+      expectedCount: 3,
+      items: discovery.items,
+    }),
+    /stale or no longer matches/u,
+  );
+});
+
+test("discoverIconInventory targets the icon grid, excludes page chrome, preserves button names, handles lazy load, and rejects partial totals", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+    <html>
+      <body>
+        <header><svg width="32" height="32" aria-label="Site Brand"><rect width="32" height="32"/></svg></header>
+        <aside><button aria-label="General Collection"><svg width="16" height="16"><circle cx="8" cy="8" r="6"/></svg></button></aside>
+        <main>
+          <div id="icon-grid" style="min-height: 2000px">
+            <button data-icon-id="az-vm" aria-label="Virtual Machines">
+              <svg aria-hidden="true" width="24" height="24"><path d="M1 1h20v20H1z"/></svg>
+            </button>
+            <button data-icon-id="az-blob">
+              <svg aria-hidden="true" width="24" height="24"><path d="M2 2h20v20H2z"/></svg>
+              <span>Storage Blob</span>
+            </button>
+          </div>
+        </main>
+        <script>
+          let loaded = false;
+          window.addEventListener("scroll", () => {
+            if (loaded) return;
+            loaded = true;
+            const btn = document.createElement("button");
+            btn.setAttribute("data-icon-id", "az-func");
+            btn.setAttribute("aria-label", "Function Apps");
+            btn.innerHTML = '<svg aria-hidden="true" width="24" height="24"><path d="M3 3h20v20H3z"/></svg>';
+            document.getElementById("icon-grid").appendChild(btn);
+          });
+        </script>
+      </body>
+    </html>
+    `,
+  }));
+  await page.goto("https://example.test/browse/azure-icons");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+
+  // Without containerSelector and before scroll: excludes header/aside and preserves button names.
+  const initial = await control.discoverIconInventory(browserId);
+  assert.deepEqual(
+    initial.items.map((item) => ({ stableId: item.stableId, name: item.name })),
+    [
+      { stableId: "az-vm", name: "Virtual Machines" },
+      { stableId: "az-blob", name: "Storage Blob" },
+    ],
+  );
+
+  // Expected total mismatch rejects partial inventory.
+  await assert.rejects(
+    control.discoverIconInventory(browserId, { expectedTotal: 3 }),
+    /Discovered 2 icons, which does not match the expected 3-icon library/u,
+  );
+
+  // With scrollToLoad enabled and containerSelector targeting the grid, lazy-loaded icon is included.
+  const full = await control.discoverIconInventory(browserId, {
+    containerSelector: "#icon-grid",
+    scrollToLoad: true,
+    expectedTotal: 3,
+  });
+  assert.deepEqual(
+    full.items.map((item) => ({ stableId: item.stableId, name: item.name })),
+    [
+      { stableId: "az-vm", name: "Virtual Machines" },
+      { stableId: "az-blob", name: "Storage Blob" },
+      { stableId: "az-func", name: "Function Apps" },
+    ],
+  );
+  await control.stop();
+});
+
+test("discoverIconInventory visits every category and replays category state for acquisition", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main>
+        <nav id="categories">
+          <button data-category="compute">Compute</button>
+          <button data-category="storage">Storage</button>
+        </nav>
+        <div id="grid"></div>
+      </main>
+      <script>
+        const icons = {
+          compute: '<button data-icon-id="vm" aria-label="VM"><svg width="24" height="24"><circle/></svg></button>',
+          storage: '<button data-icon-id="blob" aria-label="Blob"><svg width="24" height="24"><path d="M0 0h20v20z"/></svg></button>',
+        };
+        for (const button of document.querySelectorAll("[data-category]")) {
+          button.addEventListener("click", () => {
+            document.querySelector("#grid").innerHTML = icons[button.dataset.category];
+          });
+        }
+        document.querySelector('[data-category="compute"]').click();
+      </script>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+  const inventory = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+    categorySelector: "[data-category]",
+    expectedTotal: 2,
+  });
+  assert.equal(inventory.totalCount, 2);
+  assert.deepEqual(inventory.items.map((item) => item.stableId), ["vm", "blob"]);
+  const assets = await control.acquireIconInventory(browserId, {
+    pageUrl: inventory.pageUrl,
+    inventoryHash: inventory.inventoryHash,
+    expectedCount: inventory.totalCount,
+  });
+  assert.deepEqual(assets.map((asset) => asset.stableId), ["vm", "blob"]);
+  await control.stop();
+});
+
+test("shared browser shows action feedback and applies a real viewport preset", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://indicator.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+    <button id="target">Run</button>
+    <script>
+      document.querySelector("#target").addEventListener("click", () => {
+        globalThis.__indicatorAtAction =
+          document.querySelector("#__demo_creator_agent_action")?.textContent ?? "";
+      });
+    </script>
+    `,
+  }));
+  await page.goto("https://indicator.test/");
+  const browser = makeBrowser([page]);
+  const actions: string[] = [];
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: (state) => { if (state.action) actions.push(state.action.label); },
+    connect: async () => browser.browser,
+  });
+  await control.share(browserId, true);
+  assert.deepEqual(await page.evaluate(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  })), { width: 1440, height: 900 });
+  const viewports = JSON.parse(await getTool(control, "browser_list_viewports")({}) as string);
+  assert.equal(viewports.active.id, "desktop-1440");
+  await getTool(control, "browser_set_viewport")({ presetId: "wide-1600" });
+  assert.deepEqual(await page.evaluate(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  })), { width: 1600, height: 900 });
+  assert.equal(control.state().viewport?.id, "wide-1600");
+  await getTool(control, "browser_click")({ target: "#target" });
+  assert.ok(actions.includes("Agent is selecting on the page"));
+  assert.equal(control.state().action, null);
+  await control.stop();
+});
+
+test("open-tab action remains visible during asynchronous open and clears on failure", async () => {
+  const owner = { kind: "pack" as const, id: "pack-action", generation: 1 };
+  const opening = deferred<void>();
+  const seen: string[] = [];
+  let target: { browserId: string; port: number } | null = null;
+  const page = makePage("https://open.test/");
+  const browser = makeBrowser([page.page]);
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    getOwnerToken: () => owner,
+    onStateChanged: (state) => { if (state.action) seen.push(state.action.label); },
+    connect: async () => browser.browser,
+    openTarget: async () => {
+      await opening.promise;
+      target = { browserId, port: 43210 };
+      return target;
+    },
+  });
+  const handler = control.packTools(owner).find((tool) =>
+    tool.name === "browser_open_tab")!.handler!;
+  const pending = handler({ url: "https://open.test/" }, {} as never) as Promise<unknown>;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(control.state().action?.label, "Agent is opening a browser tab");
+  opening.resolve();
+  await pending;
+  assert.equal(control.state().action, null);
+  assert.ok(seen.length > 0);
+});
+
+test("overlapping browser actions keep the newest indicator until all calls finish", async () => {
+  const { control } = makeControl();
+  const first = deferred<void>();
+  const second = deferred<void>();
+  const page = makePage();
+  await control.attachTarget({ browserId, port: 43210 }, false);
+  const originalPage = control["browser"]!.contexts().flatMap((context) => context.pages())[0]!;
+  let runs = 0;
+  originalPage.goto = async () => {
+    runs++;
+    await (runs === 1 ? first.promise : second.promise);
+    return null;
+  };
+  const navigate = getTool(control, "browser_navigate");
+  const one = navigate({ url: "https://one.test/" });
+  const two = navigate({ url: "https://two.test/" });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(control.state().action?.label, "Agent is opening a page");
+  second.resolve();
+  await two;
+  assert.equal(control.state().action?.label, "Agent is opening a page");
+  first.resolve();
+  await one;
+  assert.equal(control.state().action, null);
+  await control.stop();
+});
+
+test("author can resize an owned unshared browser without enabling sharing", async () => {
+  const page = makePage("https://resize.test/");
+  const browser = makeBrowser([page.page]);
+  let viewport = { width: 0, height: 0 };
+  const realPage = page.page as Page & {
+    setViewportSize?: (value: { width: number; height: number }) => Promise<void>;
+  };
+  realPage.setViewportSize = async (value) => { viewport = value; };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+  });
+  const state = await control.selectViewport("desktop-1280");
+  assert.deepEqual(viewport, { width: 1280, height: 800 });
+  assert.equal(state.sharing, false);
+  assert.equal(state.browserId, null);
+  assert.equal(state.viewport?.id, "desktop-1280");
+  assert.equal(browser.closeCount, 1);
+});
+
+test("browser_discover_icon_inventory tool passes containerSelector, scrollToLoad, and expectedTotal across a nested async scroll container", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+    <html>
+      <body>
+        <aside><svg width="24" height="24" aria-label="Sidebar Icon"><circle cx="12" cy="12" r="10"/></svg></aside>
+        <main id="scroll-main" style="height: 300px; overflow-y: auto;">
+          <div id="icon-grid" style="min-height: 1200px">
+            <button data-icon-id="az-1" aria-label="Compute"><svg width="24" height="24"><rect width="24" height="24"/></svg></button>
+            <button data-icon-id="az-2" aria-label="Network"><svg width="24" height="24"><rect width="24" height="24"/></svg></button>
+          </div>
+        </main>
+        <script>
+          let appended = false;
+          document.getElementById("scroll-main").addEventListener("scroll", () => {
+            if (appended) return;
+            appended = true;
+            setTimeout(() => {
+              const btn = document.createElement("button");
+              btn.setAttribute("data-icon-id", "az-3");
+              btn.setAttribute("aria-label", "Database");
+              btn.innerHTML = '<svg width="24" height="24"><rect width="24" height="24"/></svg>';
+              document.getElementById("icon-grid").appendChild(btn);
+            }, 900);
+          });
+        </script>
+      </body>
+    </html>
+    `,
+  }));
+  await page.goto("https://example.test/browse/azure-icons");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+
+  const discoverTool = getTool(control, "browser_discover_icon_inventory");
+  // Omitted options continue to work.
+  const basic = JSON.parse(await discoverTool({}) as string) as { totalCount: number };
+  assert.equal(basic.totalCount, 2);
+
+  // Scoped nested scroll with >400ms delayed async load and exact expectedTotal succeeds and stops at target.
+  const startedAt = Date.now();
+  const rawFull = await discoverTool({
+    containerSelector: "#icon-grid",
+    scrollToLoad: true,
+    expectedTotal: 3,
+  }) as string;
+  const full = JSON.parse(rawFull) as { totalCount: number; sampleNames: string[] };
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(full.totalCount, 3);
+  assert.equal("items" in full, false);
+  assert.ok(rawFull.length < 2048);
+  assert.ok(elapsedMs < 3_500, `Expected immediate stop at target, took ${elapsedMs}ms`);
+  assert.deepEqual(full.sampleNames, ["Compute", "Network", "Database"]);
+
+  // Mismatched expectedTotal fails explicitly rather than returning a partial inventory.
+  const partialFailure = await discoverTool({
+    containerSelector: "#icon-grid",
+    scrollToLoad: true,
+    expectedTotal: 4,
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(partialFailure.resultType, "failure");
+  assert.match(partialFailure.textResultForLlm ?? "", /Discovered 3 icons, which does not match the expected 4-icon library/u);
+  await control.stop();
+});
+
+test("acquireIconInventory rejects reordered page elements and discoverIconInventory rejects same-URL JS pagination", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+    <html>
+      <body>
+        <main id="icon-grid">
+          <button data-icon-id="az-1" aria-label="First"><svg width="24" height="24"><path id="a" d="M1 1h10v10H1z"/></svg></button>
+          <button data-icon-id="az-2" aria-label="Second"><svg width="24" height="24"><path id="b" d="M2 2h10v10H2z"/></svg></button>
+        </main>
+        <button id="next-btn" onclick="document.getElementById('icon-grid').dataset.page = '2'">Next</button>
+      </body>
+    </html>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+
+  // Same-URL JS pagination is rejected rather than re-reading stale selectors.
+  await assert.rejects(
+    control.discoverIconInventory(browserId, {
+      containerSelector: "#icon-grid",
+      nextPageSelector: "#next-btn",
+    }),
+    /Same-URL JavaScript pagination cannot be replayed safely/u,
+  );
+
+  // Discover without pagination, then reorder the two buttons in the DOM before acquisition.
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#icon-grid",
+    nextPageSelector: "#does-not-exist",
+  });
+  assert.equal(discovered.totalCount, 2);
+
+  await page.evaluate(() => {
+    const grid = document.getElementById("icon-grid")!;
+    grid.appendChild(grid.firstElementChild!);
+  });
+
+  await assert.rejects(
+    control.acquireIconInventory(browserId, {
+      pageUrl: discovered.pageUrl,
+      inventoryHash: discovered.inventoryHash,
+      expectedCount: 2,
+    }),
+    /Icon identity changed/u,
+  );
+  await control.stop();
+});
+
+test("acquireIconInventory rejects reordered unnamed inline SVGs via content identity", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+    <html>
+      <body>
+        <main id="icon-grid">
+          <svg width="24" height="24"><path d="M1 1h10v10H1z"/></svg>
+          <svg width="24" height="24"><circle cx="12" cy="12" r="8"/></svg>
+        </main>
+      </body>
+    </html>
+    `,
+  }));
+  await page.goto("https://example.test/unnamed-icons");
+  const browser = makeBrowser([page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#icon-grid",
+  });
+  assert.equal(discovered.totalCount, 2);
+  assert.match(discovered.items[0]!.stableId, /^svg-[a-f0-9]{64}$/u);
+
+  // Swap the two unnamed inline SVGs; positional "Page icon N" names would have matched without content identity.
+  await page.evaluate(() => {
+    const grid = document.getElementById("icon-grid")!;
+    grid.appendChild(grid.firstElementChild!);
+  });
+
+  await assert.rejects(
+    control.acquireIconInventory(browserId, {
+      pageUrl: discovered.pageUrl,
+      inventoryHash: discovered.inventoryHash,
+      expectedCount: 2,
+    }),
+    /Icon identity changed/u,
+  );
+  await control.stop();
 });

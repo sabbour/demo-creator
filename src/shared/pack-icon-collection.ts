@@ -11,6 +11,7 @@ import {
   packIdSchema,
   packIconSourceFileEvidenceReceiptSchemaV2,
   packIconCollectionValidationRecordSchemaV2,
+  packLimitsIconCollectionV2,
   packRevisionSchema,
   packTextSchema,
   packVersionSchema,
@@ -22,9 +23,19 @@ export const packIconCollectionBriefSchemaV2 = z.strictObject({
   product: z.strictObject({ productId: packIdSchema, name: packTextSchema }),
   version: packVersionSchema,
   intendedContents: packTextSchema,
+  sourceLabel: packTextSchema.optional(),
   sourceIds: z.array(packIdSchema).max(128),
 });
 export type PackIconCollectionBriefV2 = z.infer<typeof packIconCollectionBriefSchemaV2>;
+export const packIconCollectionBriefUpdateSchemaV2 = z.strictObject({
+  binding: packWorkspaceBindingSchemaV1,
+  version: packVersionSchema,
+  intendedContents: packTextSchema,
+  references: z.array(z.string().url().max(2048)).max(128)
+    .refine((references) => new Set(references).size === references.length),
+  sourceLabel: z.string().trim().min(1).max(2048),
+});
+export type PackIconCollectionBriefUpdateV2 = z.infer<typeof packIconCollectionBriefUpdateSchemaV2>;
 
 export const packIconCollectionIntakeSchemaV2 = z.strictObject({
   schemaVersion: z.literal(2),
@@ -49,9 +60,11 @@ export const packIconWorkspaceAssetSchemaV2 = z.strictObject({
   assetId: packIdSchema,
   name: packTextSchema,
   sourceId: packIdSchema,
+  stableId: z.string().trim().min(1).max(256).optional(),
   mime: z.enum(["image/png", "image/jpeg", "image/webp", "image/svg+xml"]),
   selected: z.boolean(),
   rightsLicenseHash: packHashSchema.nullable(),
+  rightsGroupHash: packHashSchema.nullable().optional(),
   safety: z.strictObject({
     status: z.enum(["passing", "failing", "blocked", "not-run"]),
     reason: packTextSchema.nullable(),
@@ -89,10 +102,15 @@ export const packIconCollectionWorkspaceSnapshotSchemaV2 = z.strictObject({
     referenceId: packIdSchema,
     url: z.string().url(),
   })).max(128),
-  assets: z.array(packIconWorkspaceAssetSchemaV2).max(128),
+  assets: z.array(packIconWorkspaceAssetSchemaV2).max(packLimitsIconCollectionV2.assets),
   candidate: packIconWorkspaceCandidateSchemaV2.nullable(),
   creationTask: packCreationTaskSchemaV1.nullable(),
-  findings: z.array(packIconWorkspaceFindingSchemaV2).max(128),
+  intakeProgress: z.strictObject({
+    acquired: z.number().int().nonnegative(),
+    total: z.number().int().positive(),
+    sourceLabel: packTextSchema,
+  }).nullable().optional(),
+  findings: z.array(packIconWorkspaceFindingSchemaV2).max(packLimitsIconCollectionV2.diagnostics),
 });
 export type PackIconCollectionWorkspaceSnapshotV2 = z.infer<typeof packIconCollectionWorkspaceSnapshotSchemaV2>;
 
@@ -112,6 +130,21 @@ export const packIconCollectionRightsReviewSchemaV2 = z.strictObject({
   allowPackAsset: z.literal(true),
 });
 export type PackIconCollectionRightsReviewV2 = z.infer<typeof packIconCollectionRightsReviewSchemaV2>;
+
+export const packIconCollectionGroupRightsReviewSchemaV2 = z.strictObject({
+  binding: packWorkspaceBindingSchemaV1,
+  assetIds: z.array(packIdSchema).min(1).max(packLimitsIconCollectionV2.assets)
+    .refine((assetIds) => new Set(assetIds).size === assetIds.length, {
+      message: "Icon IDs must be unique.",
+      path: ["assetIds"],
+    }),
+  contentReviewed: z.literal(true),
+  licenseText: z.string().trim().min(1).max(1024 * 1024),
+  restrictions: z.array(packTextSchema).min(1).max(32),
+  attribution: packTextSchema,
+  allowPackAsset: z.literal(true),
+});
+export type PackIconCollectionGroupRightsReviewV2 = z.infer<typeof packIconCollectionGroupRightsReviewSchemaV2>;
 
 export const packIconPreviewHandleSchemaV2 = z.strictObject({
   handleId: z.string().uuid(),
@@ -145,12 +178,50 @@ export type PackIconCollectionLibraryAcceptanceV2 = z.infer<typeof packIconColle
 
 export const packIconCollectionSelectionSchemaV2 = z.strictObject({
   binding: packWorkspaceBindingSchemaV1,
-  assetIds: z.array(packIdSchema).max(128),
+  assetIds: z.array(packIdSchema).max(packLimitsIconCollectionV2.assets),
 }).refine((value) => new Set(value.assetIds).size === value.assetIds.length, {
   message: "Icon names must be unique.",
   path: ["assetIds"],
 });
 export type PackIconCollectionSelectionV2 = z.infer<typeof packIconCollectionSelectionSchemaV2>;
+
+export const packIconCollectionBrowserAssetRequestSchemaV2 = z.strictObject({
+  binding: packWorkspaceBindingSchemaV1,
+  sourceLabel: packTextSchema,
+  assets: z.array(z.strictObject({
+    name: z.string().trim().min(1).max(120),
+    selector: z.string().trim().min(1).max(4000),
+    tabId: z.string().trim().min(1).max(128).optional(),
+  })).min(1).max(32),
+});
+export type PackIconCollectionBrowserAssetRequestV2 =
+  z.infer<typeof packIconCollectionBrowserAssetRequestSchemaV2>;
+
+export const packIconCollectionBrowserInventoryItemSchemaV2 = z.strictObject({
+  stableId: z.string().trim().min(1).max(256),
+  name: z.string().trim().min(1).max(120),
+  selector: z.string().trim().min(1).max(4000),
+  pageUrl: z.string().url().max(2048),
+});
+export type PackIconCollectionBrowserInventoryItemV2 =
+  z.infer<typeof packIconCollectionBrowserInventoryItemSchemaV2>;
+
+export const packIconCollectionBrowserInventoryRequestSchemaV2 = z.strictObject({
+  binding: packWorkspaceBindingSchemaV1,
+  sourceLabel: packTextSchema,
+  pageUrl: z.string().url().max(2048),
+  inventoryHash: packHashSchema,
+  expectedCount: z.number().int().min(1).max(packLimitsIconCollectionV2.assets),
+  items: z.array(packIconCollectionBrowserInventoryItemSchemaV2)
+    .min(1).max(packLimitsIconCollectionV2.assets)
+    .refine((items) => new Set(items.map((item) => item.stableId)).size === items.length, {
+      message: "Discovered icon identities must be unique.",
+      path: ["items"],
+    })
+    .optional(),
+});
+export type PackIconCollectionBrowserInventoryRequestV2 =
+  z.infer<typeof packIconCollectionBrowserInventoryRequestSchemaV2>;
 
 export interface PackIconCollectionSourceFileV2 {
   fileName: string;

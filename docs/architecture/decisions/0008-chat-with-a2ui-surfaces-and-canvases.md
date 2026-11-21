@@ -152,6 +152,81 @@ command-sequence/watermark algorithm, serialization, abort/cleanup,
 transport, and persistence mechanisms in the following subsection remain
 Proposed.
 
+### Shared Chat control and activity — Proposed
+
+[CHAT-74 through CHAT-76](../../specs/chat-and-agent-ui.md#shared-chat-and-workspace-agents--proposed)
+extend [ADR 0018's shared Pack and project controls](./0018-pack-authoring-in-shared-workspace.md)
+with workspace-owned agents and a common live activity stream. This proposal
+keeps the accepted task-state, disclosure, and single-turn ownership rules above.
+
+| Option | Benefit | Cost |
+| --- | --- | --- |
+| Share the renderer control and event contract; keep the existing request owners (proposed) | One activity and text experience without merging conversations or authority | Each request owner maps its events into the shared contract |
+| Keep separate stream contracts and controls | Each path changes independently | Each path must implement and maintain the same progress, accessibility, and stale-event rules |
+| Use one service and session for both agents | One dispatch path | Replaces existing lifecycle and approval boundaries and risks mixing task data |
+
+#### Implementation plan
+
+1. **Share the control.** In `src/renderer/index.ts`, use `renderChatPanel`,
+   `renderChatHistory`, and `sendCurrentChatRequest` as the shared entry points.
+   Derive the agent label and route from the same workspace branch already
+   used for Send: Pack for Pack intake and workspaces, Demo for Home and
+   projects. Render the name as plain text in the composer without storing
+   a separate agent preference. Reuse `fluentPackChatActivity` in
+   `src/renderer/fluent.ts` for both agents. Keep each path's draft and
+   history store, card renderer, and Send/Stop handlers.
+2. **Share the event contract.** Extend `ChatStreamEvent` and
+   `ChatStreamPayload` in `src/shared/chat-stream.ts` on `chat:stream`.
+   Include the agent, request ID, sequence, and typed task binding: Pack
+   intake ID and revision or component/icon workspace binding; Demo Welcome
+   context ID or project ID, project version, and edition set. Reuse the
+   bounded intent, tool lifecycle, and progress payloads and reducer from
+   `src/shared/pack-chat-activity.ts`. Use one sequence per request for
+   start, reply text, activity, and a single terminal outcome. Map Pack
+   `stopped` to the common `cancelled` event; keep **Stopped** in the UI.
+   Migrate `onChatStream` and retire `onPackChatActivity` in
+   `src/shared/ipc.ts` and `src/preload/index.ts` together with their callers.
+   Validate the event shape before passing it to the renderer. Route events
+   to the owning window through the existing main-process paths, including
+   `src/main/app.ts`.
+3. **Keep the producers and their authority.** Extend `ChatService.startStream`
+   in `src/main/chat-service.ts` for Demo project turns, including reviewed
+   page requests. Reuse `createPackChatActivityEmitter` in
+   `src/main/pack-creator-workspace.ts` for Pack intake and workspace turns.
+   Connect `registerWelcomeChatIpcHandlers` in `src/main/welcome-chat-ipc.ts`
+   to the shared stream using its existing context and request IDs.
+   In `src/main/copilot.ts`, generalize `onPackActivity` and reuse
+   `onMessageDelta` and `StructuredMessageStream` in
+   `src/main/structured-message-stream.ts` to project reply text rather than
+   stream raw structured output. Keep raw tool arguments, results, hidden reasoning, and
+   credentials out of activity events. Use trusted tool labels and bounded
+   progress counts. Each producer retains its own validation, permissions,
+   cancellation, persisted result, and author-action bindings. Stream events
+   report work; they do not apply changes or authorize an effect.
+4. **Fence the active turn.** Main derives the agent from the existing
+   request path and owns the frozen task binding, request lifecycle, and
+   event sequence. The renderer keeps transient text and
+   activity for that turn. Bind the stream to the request ID for the current
+   dispatch before consuming updates, using the existing request or
+   request-start path. Reject mismatched bindings, including a task revision
+   the owner has invalidated. Reject older or duplicate sequences and updates
+   after the terminal event. Keep watching the active
+   turn until completion or Stop and cleanup; retain partial text under the
+   owning path's rules. Attach activity to the matching reply without
+   duplicating streamed text in history. Existing owner invalidation and
+   navigation guards still govern workspace exits and stale results.
+   Navigation does not reassign the active turn to the destination.
+
+Extend `test/chat-stream.test.ts`, `test/pack-chat-activity.test.ts`, and
+`test/copilot-preload.test.ts` for the shared event contract. Extend
+`test/renderer-chat-ui-contract.test.ts`, `test/welcome-chat-renderer.test.ts`,
+and `test/pack-reference-flow.test.ts` for workspace routing, the agent
+label, text, activity, and focus.
+Use `test/chat-ipc.test.ts`, `test/welcome-chat-ipc.test.ts`, and
+`test/pack-creator-workspace.test.ts` for request ownership, cancellation,
+and protected action regressions. The [acceptance criteria](../../specs/chat-and-agent-ui.md#shared-chat-and-workspace-agents--all-checks-planned)
+remain Planned.
+
 ### Task-state synchronization — Proposed
 
 **Implementation recommendation:** Use typed local edit commands and

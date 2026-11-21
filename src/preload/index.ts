@@ -12,7 +12,7 @@ import { permissionChannels } from "../shared/permissions-ipc.js";
 import { sandboxStatusChannels, type SandboxStatus } from "../shared/sandbox-status.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
 import { appSettingsChannels, chatModelPreferenceResultSchema, requestDiagnosticsSettingSchema } from "../shared/app-settings.js";
-import { chatStreamChannel, type ChatStreamEvent } from "../shared/chat-stream.js";
+import { chatStreamChannel, chatStreamEventSchema, type ChatStreamEvent } from "../shared/chat-stream.js";
 import { resourcePreviewChannels } from "../shared/reference-preview.js";
 import { createReferenceBrowserApi } from "./reference-browser.js";
 import { createBrowserAgentApi } from "./browser-agent.js";
@@ -23,6 +23,7 @@ import { packIconCollectionIpcChannels as iconPackChannels } from "../shared/pac
 import { packPreviewSettingsChannels as previewChannels, packPreviewSettingsStatusSchemaV1 } from "../shared/pack-preview-settings.js";
 import { packPreviewLayoutChannel, packPreviewLayoutSchemaV1 } from "../shared/pack-preview-layout.js";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
+import type { PackIntakeStateV1 } from "../shared/pack-intake.js";
 import type { PackIconCollectionWorkspaceSnapshotV2 } from "../shared/pack-icon-collection.js";
 import {
   sdkCanvasNavigationAckChannel,
@@ -67,6 +68,9 @@ const api: DesktopApi = {
   addPackIconFiles: (request) => ipcRenderer.invoke(iconPackChannels.addFiles, request),
   selectPackIconAssets: (request) => ipcRenderer.invoke(iconPackChannels.selectAssets, request),
   reviewPackIconRights: (request) => ipcRenderer.invoke(iconPackChannels.reviewRights, request),
+  reviewPackIconRightsGroup: (request) => ipcRenderer.invoke(iconPackChannels.reviewRightsGroup, request),
+  discoverPackIconBrowserInventory: (binding) =>
+    ipcRenderer.invoke(iconPackChannels.discoverBrowserInventory, binding),
   startPackIconCreationTask: (request) => ipcRenderer.invoke(iconPackChannels.startTask, request),
   stopPackIconCreationTask: (binding, taskId) =>
     ipcRenderer.invoke(iconPackChannels.stopTask, binding, taskId),
@@ -127,6 +131,11 @@ const api: DesktopApi = {
   addPackIntakeReference: (request) => ipcRenderer.invoke(packChannels.intakeAddReference, request),
   cancelPackIntake: (intakeId) => ipcRenderer.invoke(packChannels.intakeCancel, intakeId),
   createPackWorkspaceFromIntake: (request) => ipcRenderer.invoke(packChannels.intakeCreate, request),
+  onPackIntakeChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: PackIntakeStateV1) => listener(state);
+    ipcRenderer.on(packChannels.intakeChanged, handler);
+    return () => ipcRenderer.removeListener(packChannels.intakeChanged, handler);
+  },
   onPackWorkspaceChanged: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, snapshot: PackWorkspaceSnapshotV1) => listener(snapshot);
     ipcRenderer.on(packChannels.changed, handler);
@@ -197,7 +206,10 @@ const api: DesktopApi = {
   },
   openExternalLink: (url) => invokeCopilot("external:open-url", url),
   onChatStream: (listener) => {
-    const handler = (_event: Electron.IpcRendererEvent, event: ChatStreamEvent) => listener(event);
+    const handler = (_event: Electron.IpcRendererEvent, value: unknown) => {
+      const event = chatStreamEventSchema.safeParse(value);
+      if (event.success) listener(event.data);
+    };
     ipcRenderer.on(chatStreamChannel, handler);
     return () => ipcRenderer.removeListener(chatStreamChannel, handler);
   },

@@ -32,6 +32,7 @@ import type { ProjectSettingsStore } from "../src/main/project-settings-store.js
 import { makeTestDirectory, sampleProject } from "./helpers.js";
 import type { IpcMainInvokeEvent, IpcRenderer } from "electron";
 import type { ChatBatchSendResult } from "../src/shared/chat.js";
+import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import type {
   FrozenPageRequestV3,
   ReferenceSiteActionV3,
@@ -726,7 +727,9 @@ test("the workspace service owns the browser and revision changes close its prof
   const binding = owners.getBinding(window)!;
   assert.equal(binding.workspaceId, created.workspaceId);
   assert.equal(binding.canonicalWorkspaceDirectory, await realpath(workspaceDirectory));
-  const host = new FakeHost();
+  const initialHost = new FakeHost();
+  const hosts: FakeHost[] = [initialHost];
+  let hostConstructed = false;
   let profile = "";
   const controller = new ReferenceBrowserController({
     tempDirectory: root,
@@ -744,7 +747,17 @@ test("the workspace service owns the browser and revision changes close its prof
     removeProfile: (directory) => rm(directory, { recursive: true, force: true }),
     loadNativeAddon: () => ({
       runtimeVersion: () => "local-fixture",
-      WebView2Host: class { constructor() { return host; } } as unknown as new () => FakeHost
+      WebView2Host: class {
+        constructor() {
+          if (!hostConstructed) {
+            hostConstructed = true;
+            return initialHost;
+          }
+          const host = new FakeHost();
+          hosts.push(host);
+          return host;
+        }
+      } as unknown as new () => FakeHost
     })
   });
   t.after(() => controller.dispose());
@@ -754,7 +767,7 @@ test("the workspace service owns the browser and revision changes close its prof
     expectedOwnerGeneration: binding.ownerGeneration
   });
   assert.equal(opened.kind, "ready");
-  assert.equal(host.referenceUrl, "http://127.0.0.1:4242/local");
+  assert.equal(hosts[0]!.referenceUrl, "http://127.0.0.1:4242/local");
   await workspaces.command(window, {
     schemaVersion: 1,
     kind: "update-brief",
@@ -763,9 +776,154 @@ test("the workspace service owns the browser and revision changes close its prof
   });
   assert.throws(() => owners.assertCurrent(binding), /owner changed/i);
   assert.deepEqual(await controller.close(window, opened.browserId), { kind: "closed" });
-  assert.equal(host.closed, true);
+  assert.equal(hosts[0]!.closed, true);
   await assert.rejects(() => stat(profile), { code: "ENOENT" });
   workspaces.close(window);
+});
+
+test("shared intake browser stays open across state revisions and closes on intake replacement", async (t) => {
+  await mkdir(tempRoot, { recursive: true });
+  const root = await mkdtemp(path.join(tempRoot, "pack-intake-owner-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const window = createWindow(8016);
+  const owners = new PackCreatorBrowserOwnerRegistry();
+  let releaseModel!: () => void;
+  const modelGate = new Promise<void>((resolve) => { releaseModel = resolve; });
+  const workspaces = new PackCreatorWorkspaceService({
+    store: {} as PackStore,
+    model: {
+      isModelAvailable: () => true,
+      generatePackCandidate: async () => { throw new Error("No Pack request is expected."); },
+      generatePackIntakeResponse: async () => {
+        await modelGate;
+        return {
+          message: "Which overview should the Pack include?",
+          scope: { productName: "Sample product", surfaces: ["Overview"] },
+          a2uiMessages: [JSON.stringify({
+            version: "1.0",
+            createSurface: {
+              surfaceId: "intake-question",
+              catalogId: a2uiCatalogId,
+              components: [
+                { id: "root", component: "Column", children: ["question", "choice"] },
+                { id: "question", component: "Text", text: "Which overview?" },
+                {
+                  id: "choice",
+                  component: "Button",
+                  child: "choice-label",
+                  action: {
+                    functionCall: {
+                      "@call": "answerQuestion",
+                      catalogId: a2uiCatalogId,
+                      args: {},
+                    },
+                  },
+                },
+                { id: "choice-label", component: "Text", text: "Overview" },
+              ],
+            },
+          })],
+        };
+      },
+    },
+    isCopilotReady: () => true,
+    createEvidenceStore: () => new PackCreatorEvidenceStore(),
+    browserOwners: owners,
+    workspaceOwnerDirectory: root,
+    onSnapshot: () => undefined,
+  });
+  const hosts: FakeHost[] = [];
+  const controller = new ReferenceBrowserController({
+    tempDirectory: root,
+    fixtures: new Map([["synthetic-reference", fixture]]),
+    packOwners: owners,
+    getScaleFactor: () => 1,
+    createProfile: (parent, prefix) => mkdtemp(path.join(parent, prefix)),
+    removeProfile: (directory) => rm(directory, { recursive: true, force: true }),
+    loadNativeAddon: () => ({
+      runtimeVersion: () => "local-fixture",
+      WebView2Host: class {
+        constructor() {
+          const host = new FakeHost();
+          hosts.push(host);
+          return host;
+        }
+      } as unknown as new () => FakeHost,
+    }),
+  });
+  t.after(() => controller.dispose());
+  let state = workspaces.startPackIntake(window, "intake-browser-stable");
+  const initialOwner = owners.getBrowserBinding(window);
+  assert.equal(initialOwner?.kind, "pack-intake");
+  const opened = await controller.openOwned(window, {
+    kind: "pack-intake",
+    expectedRevision: initialOwner!.revision,
+    expectedOwnerGeneration: initialOwner!.ownerGeneration,
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack intake browser did not open.");
+  const second = await controller.openAdditionalOwned(window, {
+    kind: "pack-intake",
+    expectedRevision: initialOwner!.revision,
+    expectedOwnerGeneration: initialOwner!.ownerGeneration,
+  });
+  assert.equal(second.kind, "ready");
+  if (second.kind !== "ready") throw new Error("The second Pack intake browser did not open.");
+
+  const assertOpen = async () => {
+    const owner = owners.getBrowserBinding(window);
+    assert.equal(owner?.ownerRequestId, initialOwner?.ownerRequestId);
+    assert.equal(owner?.ownerGeneration, initialOwner?.ownerGeneration);
+    assert.equal((await controller.stateV3(window, opened.browserId)).kind, "ready");
+    assert.equal((await controller.stateV3(window, second.browserId)).kind, "ready");
+    assert.equal(hosts[0]!.closed, false);
+    assert.equal(hosts[1]!.closed, false);
+  };
+
+  state = workspaces.savePackIntakeDraft(window, state.intakeId, "Build an overview Pack.");
+  await assertOpen();
+  const review = await workspaces.preparePackIntake(window, {
+    intakeId: state.intakeId,
+    revision: state.revision,
+    message: state.draft,
+    modelId: "model-live",
+  });
+  const sending = workspaces.sendPackIntake(window, {
+    intakeId: state.intakeId,
+    reviewId: review.reviewId,
+  });
+  await assertOpen();
+  releaseModel();
+  state = await sending;
+  await assertOpen();
+  const surface = state.messages.find((message) => message.a2uiSurface)?.a2uiSurface;
+  assert.ok(surface);
+  state = workspaces.answerPackIntakeQuestion(window, {
+    intakeId: state.intakeId,
+    revision: state.revision,
+    requestId: review.reviewId,
+    surfaceId: surface.surfaceId,
+    buttonId: "choice",
+  });
+  await assertOpen();
+
+  const intakeOwner = owners.getBrowserBinding(window);
+  assert.equal(intakeOwner?.kind, "pack-intake");
+  const adopted = owners.adoptIntake(window, intakeOwner!, "workspace-adopted", 0);
+  assert.equal(adopted.ownerRequestId, initialOwner?.ownerRequestId);
+  assert.equal(adopted.ownerGeneration, initialOwner?.ownerGeneration);
+  await assertOpen();
+
+  workspaces.startPackIntake(window, "intake-browser-replaced");
+  const replacement = owners.getBrowserBinding(window);
+  assert.equal(replacement?.kind, "pack-intake");
+  assert.notEqual(replacement?.ownerRequestId, initialOwner?.ownerRequestId);
+  assert.equal(replacement?.ownerGeneration, initialOwner!.ownerGeneration + 1);
+  await new Promise((resolve) => setImmediate(resolve));
+  await assert.rejects(controller.stateV3(window, opened.browserId), /not available/i);
+  await assert.rejects(controller.stateV3(window, second.browserId), /not available/i);
+  assert.equal(hosts[0]!.closed, true);
+  assert.equal(hosts[1]!.closed, true);
 });
 
 test("Pack owner expires on renderer reload or loss without reviving old work", () => {
@@ -819,6 +977,9 @@ async function makePackBrowserHarness(
   const window = createWindow(8021);
   const owners = new PackCreatorBrowserOwnerRegistry();
   const binding = owners.bind(window, "workspace-real", 1, await realpath(workspace));
+  const initialHost = new FakeHost();
+  const hosts: FakeHost[] = [initialHost];
+  let hostConstructed = false;
   const host = new FakeHost();
   let profile = "";
   let nativeOptions: unknown;
@@ -843,6 +1004,12 @@ async function makePackBrowserHarness(
       WebView2Host: class {
         constructor(_handle: Buffer, _profile: string, options: unknown) {
           nativeOptions = options;
+          if (!hostConstructed) {
+            hostConstructed = true;
+            return initialHost;
+          }
+          const host = new FakeHost();
+          hosts.push(host);
           return host;
         }
       } as unknown as new () => FakeHost
@@ -855,7 +1022,7 @@ async function makePackBrowserHarness(
     expectedOwnerGeneration: binding.ownerGeneration
   };
   return {
-    root, workspace, window, owners, binding, host, controller, action,
+    root, workspace, window, owners, binding, hosts, get host() { return hosts[0]!; }, controller, action,
     get profile() { return profile; },
     get nativeOptions() { return nativeOptions; }
   };
@@ -874,7 +1041,7 @@ test("Pack startup selects native author sign-in with and without agent control"
 });
 
 test("Pack reference uses its own owner, browser controls, and isolated profile", async (t) => {
-  const h = await makePackBrowserHarness(t);
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
   const opened = await h.controller.openPackReference(h.window, h.action);
   assert.equal(opened.kind, "ready");
   if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
@@ -890,6 +1057,11 @@ test("Pack reference uses its own owner, browser controls, and isolated profile"
     /Pack browser screenshots are not available/);
   assert.equal(h.host.nativeCalls.includes("captureLocal"), false);
   assert.equal(opened.controlState, "manual");
+  assert.deepEqual(h.controller.ownedControlTarget(h.window), {
+    browserId: opened.browserId,
+    port: 43210,
+  });
+  assert.equal(h.controller.agentControlTarget(h.window), null);
   await h.controller.navigateReference(h.window, opened.browserId, "https://next.example.test/");
   assert.equal(h.host.referenceUrl, "https://next.example.test/");
   const returned = await h.controller.giveControlBack(h.window, opened.browserId, opened.controlEpoch);
@@ -905,6 +1077,102 @@ test("Pack browser can hand control to the agent and remains navigable", async (
     expectedRevision: h.binding.revision,
     expectedOwnerGeneration: h.binding.ownerGeneration
   });
+
+  test("agent handoff waits for owner-bound layout and load, and rejects owner cancellation", async (t) => {
+    const h = await makePackBrowserHarness(t, undefined, false, 43210);
+    const opened = await h.controller.openOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    assert.equal(opened.kind, "ready");
+    if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+    h.host.navigationPending = true;
+    const waiting = h.controller.waitForAgentHandoff(h.window, opened.browserId, 200);
+    await h.controller.navigateReference(h.window, opened.browserId, "https://delayed.test/");
+    const waitingForLoad = await Promise.race([
+      waiting.then(() => "ready"),
+      new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), 20)),
+    ]);
+    assert.equal(waitingForLoad, "waiting");
+    h.host.navigationPending = false;
+    h.host.navigationCompleted?.();
+    const waitingForLayout = await Promise.race([
+      waiting.then(() => "ready"),
+      new Promise<"waiting">((resolve) => setTimeout(() => resolve("waiting"), 20)),
+    ]);
+    assert.equal(waitingForLayout, "waiting");
+    await h.controller.layout(h.window, opened.browserId, {
+      x: 0, y: 0, width: 40, height: 40, sequence: 1, overlayEpoch: 0,
+    });
+    await waiting;
+    await h.controller.returnControlForAgent(h.window, opened.browserId);
+    assert.deepEqual(h.controller.agentControlTarget(h.window, opened.browserId), {
+      browserId: opened.browserId,
+      port: 43210,
+    });
+
+    const next = await h.controller.openAdditionalOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    assert.equal(next.kind, "ready");
+    if (next.kind !== "ready") throw new Error("The second Pack browser did not open.");
+    await assert.rejects(
+      h.controller.waitForAgentHandoff(h.window, next.browserId, 200, () => false),
+      /no longer current/iu,
+    );
+    assert.equal((await h.controller.stateV3(h.window, next.browserId)).controlState, "manual");
+    const cancelled = h.controller.waitForAgentHandoff(h.window, next.browserId, 200);
+    h.owners.bind(
+      h.window,
+      h.binding.workspaceId,
+      h.binding.revision + 1,
+      h.binding.canonicalWorkspaceDirectory,
+    );
+    await assert.rejects(cancelled, /owner changed/iu);
+  });
+
+  test("owned Pack tabs use independent native hosts and retain page identity when switched", async (t) => {
+    const h = await makePackBrowserHarness(t, undefined, false, 43210);
+    const first = await h.controller.openOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    assert.equal(first.kind, "ready");
+    if (first.kind !== "ready") throw new Error("The first tab did not open.");
+    assert.equal(first.active, true);
+    await h.controller.navigateReference(h.window, first.browserId, "https://a.test/");
+    h.hosts[0]!.visiblePageText = "form-a=retained";
+    const second = await h.controller.openAdditionalOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    assert.equal(second.kind, "ready");
+    if (second.kind !== "ready") throw new Error("The second tab did not open.");
+    assert.notEqual(second.browserId, first.browserId);
+    assert.equal(h.hosts.length, 2);
+    await h.controller.navigateReference(h.window, second.browserId, "https://b.test/");
+    h.hosts[1]!.visiblePageText = "form-b";
+    assert.equal(h.hosts[0]!.visiblePageText, "form-a=retained");
+    await h.controller.switchOwnedTab(h.window, first.browserId);
+    assert.equal(h.hosts[0]!.visible, true);
+    assert.equal(h.hosts[1]!.visible, false);
+    assert.equal((await h.controller.stateV3(h.window, first.browserId)).active, true);
+    assert.equal((await h.controller.stateV3(h.window, second.browserId)).active, false);
+    assert.equal(h.hosts[0]!.visiblePageText, "form-a=retained");
+    assert.equal((await h.controller.stateV3(h.window, first.browserId)).browserId, first.browserId);
+    await h.controller.switchOwnedTab(h.window, second.browserId);
+    assert.equal(h.hosts[0]!.visible, false);
+    assert.equal(h.hosts[1]!.visible, true);
+    assert.equal(h.hosts[1]!.visiblePageText, "form-b");
+    assert.equal((await h.controller.stateV3(h.window, first.browserId)).active, false);
+    assert.equal((await h.controller.stateV3(h.window, second.browserId)).active, true);
+    assert.equal(h.controller.listOwnedTabs(h.window).length, 2);
+  });
   assert.equal(opened.kind, "ready");
   if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
   await h.controller.layout(h.window, opened.browserId, {
@@ -913,7 +1181,7 @@ test("Pack browser can hand control to the agent and remains navigable", async (
   await h.controller.navigateReference(
     h.window,
     opened.browserId,
-    "https://iconcloud.design/",
+    "https://example.com/",
   );
   h.host.navigationCompleted?.();
   await new Promise((resolve) => setImmediate(resolve));
@@ -926,9 +1194,9 @@ test("Pack browser can hand control to the agent and remains navigable", async (
   const navigated = await h.controller.navigateReference(
     h.window,
     opened.browserId,
-    "https://iconcloud.design/",
+    "https://example.com/",
   );
-  assert.equal(h.host.referenceUrl, "https://iconcloud.design/");
+  assert.equal(h.host.referenceUrl, "https://example.com/");
   assert.equal(navigated.navigationStatus, "loaded");
 });
 

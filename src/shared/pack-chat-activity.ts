@@ -1,0 +1,369 @@
+import { z } from "zod";
+import { packWorkspaceBindingSchemaV1, type PackWorkspaceBindingV1 } from "./pack-creator.js";
+import { packIdSchema, packRevisionSchema } from "./packs.js";
+import type { ChatStreamEvent, ChatTaskBinding } from "./chat-stream.js";
+
+const maxActivityTextLength = 160;
+const maxToolCallIdLength = 128;
+const maxTrackedTools = 50;
+const maxTrackedSkills = 20;
+const validSkillNamePattern = /^[a-z0-9-]+$/u;
+
+export function sanitizePackChatSkillName(skillName: unknown): string | undefined {
+  if (typeof skillName !== "string") return undefined;
+  const cleaned = skillName.trim();
+  if (!cleaned || cleaned.length > maxToolCallIdLength || !validSkillNamePattern.test(cleaned)) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+const trustedToolLabels: Record<string, string> = {
+  browser_snapshot: "Inspecting shared page",
+  canvas_list_capabilities: "Inspecting Canvas actions",
+  canvas_get_state: "Reading Canvas state",
+  canvas_invoke_action: "Updating Canvas",
+  browser_open_tab: "Opening target tab",
+  browser_list_tabs: "Listing target tabs",
+  browser_switch_tab: "Switching target tab",
+  browser_close_tab: "Closing target tab",
+  browser_icon_candidates: "Finding icons on page",
+  browser_discover_icon_inventory: "Discovering icon library",
+  browser_click: "Clicking page element",
+  browser_type: "Entering text on page",
+  browser_press: "Pressing key on page",
+  browser_scroll: "Scrolling shared page",
+  browser_navigate: "Opening page in browser",
+};
+
+const secretReplacementPatterns: RegExp[] = [
+  /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/giu,
+  /\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{12,})\b/gu,
+  /\b(?:sk-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{8,}|AIza[0-9A-Za-z_-]{12,})\b/gu,
+  /(https?:\/\/)([^/\s@:]+):([^/\s@]+)@/giu,
+];
+
+const keySecretPattern =
+  /\b(password|secret|token|api[-_]?key|authorization|cookie)\s*([:=])\s*([^\s,;]+)/giu;
+
+export function trustedPackChatToolLabel(toolName: unknown): string {
+  if (typeof toolName !== "string") return "Running tool";
+  return trustedToolLabels[toolName.trim()] ?? "Running tool";
+}
+
+export function isKnownPackChatHostTool(toolName: unknown): boolean {
+  if (typeof toolName !== "string") return false;
+  return Object.hasOwn(trustedToolLabels, toolName.trim());
+}
+
+export function extractStructuredPackChatToolProgress(
+  toolName: unknown,
+  structuredContent: unknown,
+): { completed: number; total: number } | undefined {
+  if (!isKnownPackChatHostTool(toolName)) return undefined;
+  if (!structuredContent || typeof structuredContent !== "object" || Array.isArray(structuredContent)) {
+    return undefined;
+  }
+  const record = structuredContent as Record<string, unknown>;
+  const completed = record.completed;
+  const total = record.total;
+  if (
+    typeof completed !== "number" ||
+    typeof total !== "number" ||
+    !Number.isInteger(completed) ||
+    !Number.isInteger(total) ||
+    completed < 0 ||
+    total <= 0 ||
+    completed > total
+  ) {
+    return undefined;
+  }
+  return { completed, total };
+}
+
+export function sanitizePackChatToolCallId(toolCallId: unknown): string | undefined {
+  if (typeof toolCallId !== "string") return undefined;
+  const cleaned = toolCallId.replace(/[\u0000-\u001f\u007f]/gu, "").trim();
+  if (!cleaned || cleaned.length > maxToolCallIdLength) return undefined;
+  return cleaned;
+}
+
+export function sanitizePackChatActivityText(
+  text: unknown,
+  maxLength = maxActivityTextLength,
+): string | undefined {
+  if (typeof text !== "string") return undefined;
+  let cleaned = text.replace(/[\u0000-\u001f\u007f]+/gu, " ").replace(/\s+/gu, " ").trim();
+  if (!cleaned) return undefined;
+
+  cleaned = cleaned.replace(
+    /(https?:\/\/)([^/\s@:]+):([^/\s@]+)@/giu,
+    "$1[redacted]@",
+  );
+  for (const pattern of secretReplacementPatterns) {
+    if (pattern.source.includes("@")) continue;
+    cleaned = cleaned.replace(pattern, (match, schemeOrAuth?: string) => {
+      if (typeof schemeOrAuth === "string" && /^(Bearer|Basic)$/iu.test(schemeOrAuth)) {
+        return `${schemeOrAuth} [redacted]`;
+      }
+      return "[redacted]";
+    });
+  }
+  cleaned = cleaned.replace(keySecretPattern, "$1$2[redacted]");
+  cleaned = cleaned.trim();
+  if (!cleaned) return undefined;
+
+  if (cleaned.length <= maxLength) return cleaned;
+  return `${cleaned.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`;
+}
+
+export const packChatActivityScopeSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("intake"),
+    intakeId: packIdSchema,
+    intakeRevision: packRevisionSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("workspace"),
+    workspaceKind: z.enum(["components", "icons"]),
+    binding: packWorkspaceBindingSchemaV1,
+  }),
+]);
+export type PackChatActivityScope = z.infer<typeof packChatActivityScopeSchema>;
+
+const boundedActivityTextSchema = z.string().min(1).max(maxActivityTextLength);
+const boundedToolCallIdSchema = z.string().min(1).max(maxToolCallIdLength);
+
+export const packChatActivityPayloadSchema = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("start") }),
+  z.strictObject({ type: z.literal("intent"), intent: boundedActivityTextSchema }),
+  z.strictObject({
+    type: z.literal("tool-start"),
+    toolCallId: boundedToolCallIdSchema,
+    label: boundedActivityTextSchema,
+  }),
+  z.strictObject({
+    type: z.literal("tool-progress"),
+    toolCallId: boundedToolCallIdSchema,
+    completed: z.number().int().nonnegative(),
+    total: z.number().int().positive(),
+  }),
+  z.strictObject({
+    type: z.literal("tool-complete"),
+    toolCallId: boundedToolCallIdSchema,
+    success: z.boolean(),
+  }),
+  z.strictObject({
+    type: z.literal("skill-invoked"),
+    skillName: z.string().regex(/^[a-z0-9-]+$/u).max(maxToolCallIdLength),
+  }),
+  z.strictObject({ type: z.literal("complete") }),
+  z.strictObject({ type: z.literal("error") }),
+  z.strictObject({ type: z.literal("stopped") }),
+]);
+export type PackChatActivityPayload = z.infer<typeof packChatActivityPayloadSchema>;
+
+export type PackChatActivityUpdate =
+  | { type: "intent"; intent: string }
+  | { type: "tool-start"; toolCallId: string; label: string }
+  | { type: "tool-progress"; toolCallId: string; completed: number; total: number }
+  | { type: "tool-complete"; toolCallId: string; success: boolean }
+  | { type: "skill-invoked"; skillName: string };
+
+export const packChatActivityEventSchema = z.intersection(
+  z.strictObject({
+    requestId: packIdSchema,
+    sequence: z.number().int().positive(),
+    scope: packChatActivityScopeSchema,
+  }),
+  packChatActivityPayloadSchema,
+);
+export type PackChatActivityEvent = z.infer<typeof packChatActivityEventSchema>;
+
+export interface PackChatActivityToolItem {
+  toolCallId: string;
+  label: string;
+  status: "running" | "complete" | "failed" | "stopped" | "unknown";
+  progressMessage?: string;
+}
+
+export interface PackChatActivityState {
+  requestId: string;
+  agent?: "Pack" | "Demo";
+  scope: PackChatActivityScope | ChatTaskBinding;
+  status: "running" | "complete" | "error" | "stopped";
+  lastSequence: number;
+  intent?: string;
+  skills?: string[];
+  tools: PackChatActivityToolItem[];
+}
+
+export type PackChatActivityOutcome = "complete" | "error" | "stopped";
+
+export function finalizePackChatActivity(
+  state: PackChatActivityState,
+  outcome: PackChatActivityOutcome,
+): PackChatActivityState {
+  if (state.status !== "running") return state;
+  const toolStatus: PackChatActivityToolItem["status"] =
+    outcome === "complete" ? "unknown" : outcome === "stopped" ? "stopped" : "failed";
+  return {
+    ...state,
+    status: outcome,
+    tools: state.tools.map((tool) =>
+      tool.status === "running"
+        ? {
+            toolCallId: tool.toolCallId,
+            label: tool.label,
+            status: toolStatus,
+          }
+        : tool,
+    ),
+  };
+}
+
+export function samePackChatActivityScope(
+  left: PackChatActivityScope | ChatTaskBinding,
+  right: PackChatActivityScope | ChatTaskBinding,
+): boolean {
+  if (left.kind === "demo-welcome" || left.kind === "demo-project" ||
+      right.kind === "demo-welcome" || right.kind === "demo-project" ||
+      left.kind === "pack-intake" || left.kind === "pack-workspace" ||
+      right.kind === "pack-intake" || right.kind === "pack-workspace") {
+    return JSON.stringify(left) === JSON.stringify(right);
+  }
+  if (left.kind !== right.kind) return false;
+  if (left.kind === "intake" && right.kind === "intake") {
+    return left.intakeId === right.intakeId && left.intakeRevision === right.intakeRevision;
+  }
+  if (left.kind === "workspace" && right.kind === "workspace") {
+    return (
+      left.workspaceKind === right.workspaceKind &&
+      sameWorkspaceBinding(left.binding, right.binding)
+    );
+  }
+  return false;
+}
+
+function sameWorkspaceBinding(left: PackWorkspaceBindingV1, right: PackWorkspaceBindingV1): boolean {
+  return (
+    left.workspaceId === right.workspaceId &&
+    left.expectedWorkspaceRevision === right.expectedWorkspaceRevision &&
+    left.requestId === right.requestId &&
+    left.candidateId === right.candidateId &&
+    left.expectedCandidateRevision === right.expectedCandidateRevision &&
+    left.candidateHash === right.candidateHash &&
+    left.browserEpoch === right.browserEpoch
+  );
+}
+
+export function createPackChatActivityState(
+  requestId: string,
+  scope: PackChatActivityScope | ChatTaskBinding,
+): PackChatActivityState {
+  return {
+    requestId,
+    scope,
+    status: "running",
+    lastSequence: 0,
+    tools: [],
+  };
+}
+
+export function applyPackChatActivityEvent(
+  state: PackChatActivityState,
+  event: PackChatActivityEvent | ChatStreamEvent,
+): PackChatActivityState {
+  if (event.requestId !== state.requestId) return state;
+  if ("agent" in event && state.agent && event.agent !== state.agent) return state;
+  const scope = "scope" in event ? event.scope : event.binding;
+  if (!samePackChatActivityScope(state.scope, scope)) return state;
+  if (event.sequence <= state.lastSequence) return state;
+  if (state.status !== "running") return state;
+
+  const base = { ...state, lastSequence: event.sequence };
+  switch (event.type) {
+    case "start":
+      return base;
+    case "delta":
+      return base;
+    case "intent": {
+      const intent = sanitizePackChatActivityText(event.intent);
+      return intent ? { ...base, intent } : base;
+    }
+    case "tool-start": {
+      const toolCallId = sanitizePackChatToolCallId(event.toolCallId);
+      const label = sanitizePackChatActivityText(event.label);
+      if (!toolCallId || !label) return base;
+      if (base.tools.some((tool) => tool.toolCallId === toolCallId)) return base;
+      if (base.tools.length >= maxTrackedTools) return base;
+      return {
+        ...base,
+        tools: [...base.tools, { toolCallId, label, status: "running" }],
+      };
+    }
+    case "tool-progress": {
+      const toolCallId = sanitizePackChatToolCallId(event.toolCallId);
+      if (!toolCallId || event.completed > event.total) return base;
+      const message = `${event.completed} of ${event.total}`;
+      let changed = false;
+      const tools = base.tools.map((tool) => {
+        if (tool.toolCallId !== toolCallId || tool.status !== "running") return tool;
+        changed = true;
+        return { ...tool, progressMessage: message };
+      });
+      return changed ? { ...base, tools } : base;
+    }
+    case "tool-complete": {
+      const toolCallId = sanitizePackChatToolCallId(event.toolCallId);
+      if (!toolCallId) return base;
+      let changed = false;
+      const tools = base.tools.map((tool) => {
+        if (tool.toolCallId !== toolCallId) return tool;
+        changed = true;
+        return {
+          toolCallId: tool.toolCallId,
+          label: tool.label,
+          status: event.success ? ("complete" as const) : ("failed" as const),
+        };
+      });
+      return changed ? { ...base, tools } : base;
+    }
+    case "skill-invoked": {
+      const skillName = sanitizePackChatSkillName(event.skillName);
+      if (!skillName) return base;
+      const existing = base.skills ?? [];
+      if (existing.includes(skillName) || existing.length >= maxTrackedSkills) return base;
+      return { ...base, skills: [...existing, skillName] };
+    }
+    case "complete":
+      return finalizePackChatActivity(base, "complete");
+    case "error":
+      return finalizePackChatActivity(base, "error");
+    case "stopped":
+    case "cancelled":
+      return finalizePackChatActivity(base, "stopped");
+  }
+}
+
+export function summarizePackChatActivity(state: PackChatActivityState): string {
+  const count = state.tools.length;
+  const countText = count === 1 ? "1 tool" : `${count} tools`;
+  if (state.status === "running") {
+    const activeTool = [...state.tools].reverse().find((tool) => tool.status === "running");
+    if (activeTool) {
+      return activeTool.progressMessage
+        ? `${activeTool.label}: ${activeTool.progressMessage}`
+        : `${activeTool.label}…`;
+    }
+    if (state.intent) return state.intent;
+    return count > 0 ? `Running (${countText})` : "Working…";
+  }
+  if (state.status === "complete") {
+    return count > 0 ? `Used ${countText}` : "Finished";
+  }
+  if (state.status === "stopped") {
+    return count > 0 ? `Stopped (${countText})` : "Stopped";
+  }
+  return count > 0 ? `Failed (${countText})` : "Failed";
+}

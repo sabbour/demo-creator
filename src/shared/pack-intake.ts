@@ -56,9 +56,12 @@ export type PackIntakeStateV1 = z.infer<typeof packIntakeStateSchemaV1>;
 
 export const packIntakeResponseSchemaV1 = z.strictObject({
   message: z.string().trim().min(1).max(16_384),
+  kind: z.enum(["components", "icons"]).optional(),
   scope: z.strictObject({
+    kind: z.enum(["components", "icons"]).optional(),
     productName: z.string().trim().min(1).max(120).nullable(),
     surfaces: z.array(z.string().trim().min(1).max(2048)).max(64).nullable(),
+    references: z.array(z.string().trim().min(1).max(2048)).max(64).nullable().optional(),
     version: z.string().trim().min(1).max(128).nullable().optional(),
     intendedContents: z.string().trim().min(1).max(4096).nullable().optional(),
   }),
@@ -71,6 +74,7 @@ export const packIntakePrepareRequestSchemaV1 = z.strictObject({
   revision: z.number().int().nonnegative(),
   message: z.string().trim().min(1).max(16_384),
   modelId: packIdSchema,
+  preserveDraft: z.boolean().optional(),
 });
 export type PackIntakePrepareRequestV1 = z.infer<typeof packIntakePrepareRequestSchemaV1>;
 
@@ -145,4 +149,50 @@ export function isPackIntakeAnswerComponent(
 ): component is Extract<A2UIChatComponent, { component: "Button" }> {
   return component.component === "Button" &&
     component.action.functionCall["@call"] === "answerQuestion";
+}
+
+/**
+ * Adds one A2UI answer to the composer draft. When the card shows a question heading
+ * before the chosen button, the line holds the question and the answer and replaces an earlier
+ * answer to the same question, so one Send can carry every answer in a grouped card.
+ */
+export function composePackAnswerDraft(
+  draft: string,
+  components: readonly A2UIChatComponent[],
+  buttonId: string,
+): string | null {
+  const byId = new Map(components.map((component) => [component.id, component]));
+  const button = byId.get(buttonId);
+  if (!button || !isPackIntakeAnswerComponent(button)) return null;
+  const label = byId.get(button.child);
+  if (!label || label.component !== "Text" || !label.text.trim()) return null;
+  const answer = label.text.trim().replace(/\s+/gu, " ");
+  const parents = new Map<string, Extract<A2UIChatComponent, { component: "Row" | "Column" }>>();
+  for (const component of components) {
+    if (component.component === "Row" || component.component === "Column") {
+      for (const child of component.children) parents.set(child, component);
+    }
+  }
+  let question = "";
+  for (let branch = buttonId, parent = parents.get(branch); parent && !question;
+    branch = parent.id, parent = parents.get(branch)) {
+    for (let index = parent.children.indexOf(branch) - 1; index >= 0; index -= 1) {
+      const sibling = byId.get(parent.children[index]!);
+      if (sibling?.component === "Text" && sibling.text.trim()) {
+        question = sibling.text.trim().split(/\r?\n/u)[0]!.replace(/\s+/gu, " ").replace(/[\s:]+$/u, "");
+        break;
+      }
+    }
+  }
+  const lines = draft.split(/\r?\n/u).filter((line) => line.trim());
+  if (!question) {
+    if (lines.includes(answer)) return draft;
+    return [...lines, answer].join("\n");
+  }
+  const prefix = question.endsWith("?") ? `${question} ` : `${question}: `;
+  const line = `${prefix}${answer}`;
+  const existing = lines.findIndex((item) => item.startsWith(prefix));
+  if (existing >= 0) lines[existing] = line;
+  else lines.push(line);
+  return lines.join("\n");
 }

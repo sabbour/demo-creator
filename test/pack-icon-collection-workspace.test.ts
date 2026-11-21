@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
@@ -9,6 +9,8 @@ import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collec
 import { PackLibraryStore } from "../src/main/pack-library-store.js";
 import type { PackWorkspaceBindingV1 } from "../src/shared/pack-creator.js";
 import type { PackIconCollectionWorkspaceSnapshotV2 } from "../src/shared/pack-icon-collection.js";
+import { validatePackManifest } from "../src/shared/pack-validation.js";
+import { packLimitsIconCollectionV2 } from "../src/shared/packs.js";
 
 const svg = Buffer.from(
   '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><path id="shape" d="M1 1h30v30H1z" fill="#000"/></svg>',
@@ -27,7 +29,14 @@ function binding(snapshot: PackIconCollectionWorkspaceSnapshotV2): PackWorkspace
   };
 }
 
-async function setup() {
+async function setup(browserAssets: Array<{
+  name: string;
+  selector: string;
+  pageUrl: string;
+  sourceUrl: string | null;
+  mime: "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml";
+  bytes: Uint8Array;
+}> = []) {
   const root = path.join(process.cwd(), "test", `.test-work-icon-${randomUUID()}`);
   const sourcePath = path.join(root, "original.svg");
   await mkdir(root, { recursive: true });
@@ -38,6 +47,11 @@ async function setup() {
     store,
     library,
     chooseSourceFiles: async () => [sourcePath],
+    acquireBrowserAssets: async (_window, requests) => {
+      if (!browserAssets.length) throw new Error("Share an approved page before acquiring icon bytes.");
+      assert.deepEqual(requests, browserAssets.map(({ name, selector }) => ({ name, selector })));
+      return browserAssets;
+    },
     decodeImage: () => ({ width: 32, height: 32 }),
     onSnapshot: () => {},
   });
@@ -119,16 +133,17 @@ test("reopening an icon draft rejects changed candidate file bytes", async (t) =
   const candidate = await waitForTask(context.service, started.creationTask!.taskId);
   await context.service.close(window, binding(candidate));
 
-  const workspaceFile = path.join(context.store.workspaceDirectory(candidate.workspaceId), "workspace.json");
+  const workspaceDir = context.store.workspaceDirectory(candidate.workspaceId);
+  const workspaceFile = path.join(workspaceDir, "workspace.json");
   const saved = JSON.parse(await readFile(workspaceFile, "utf8")) as {
-    draftPackage: { files: Array<{ contentBase64: string }> };
+    draftPackage: { files: Array<{ blob: { sha256: string } }> };
   };
-  saved.draftPackage.files[0]!.contentBase64 = Buffer.from("changed file bytes").toString("base64");
-  await writeFile(workspaceFile, JSON.stringify(saved), "utf8");
+  const blobPath = path.join(workspaceDir, "staged", "blobs", saved.draftPackage.files[0]!.blob.sha256);
+  await writeFile(blobPath, Buffer.from("changed file bytes"));
 
   await assert.rejects(
     context.service.load(window, candidate.workspaceId),
-    /saved icon Pack file .* changed/u,
+    /staged icon Pack file is missing or changed/u,
   );
 });
 
@@ -146,6 +161,90 @@ test("icon Pack creation stops on the current workspace binding", async (t) => {
   assert.equal(stopped.candidate, null);
 });
 
+test("the saved icon brief updates intent, version, references, and source", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const created = await context.service.create(window, {
+    schemaVersion: 2,
+    productName: "Azure Icons",
+    version: "1.0.0",
+    intendedContents: "Azure service icons.",
+    references: ["https://example.test/old"],
+  });
+
+  const updated = await context.service.updateBrief(window, {
+    binding: binding(created),
+    version: "2.1.0",
+    intendedContents: "Azure architecture icons for reusable diagrams.",
+    references: ["https://learn.microsoft.com/azure/architecture/icons/"],
+    sourceLabel: "Microsoft Azure Architecture Center",
+  });
+
+  assert.equal(updated.brief.version, "2.1.0");
+  assert.equal(updated.brief.intendedContents, "Azure architecture icons for reusable diagrams.");
+  assert.equal(updated.brief.sourceLabel, "Microsoft Azure Architecture Center");
+  assert.deepEqual(updated.references.map((reference) => reference.url), [
+    "https://learn.microsoft.com/azure/architecture/icons/",
+  ]);
+  assert.equal(updated.sources[0]?.locator.kind, "public-url");
+  assert.equal(updated.sources[0]?.locator.value, "https://learn.microsoft.com/azure/architecture/icons/");
+  assert.deepEqual(updated.brief.sourceIds, updated.sources.map((source) => source.sourceId));
+  assert.equal((await context.store.load(updated.workspaceId))?.snapshot.brief.version, "2.1.0");
+});
+
+test("a source-label-only brief edit keeps the validated candidate package usable", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const { reviewed, assetId } = await createReviewedDraft(context.service);
+  const started = await context.service.startCreationTask(window, { binding: binding(reviewed) });
+  const candidate = await waitForTask(context.service, started.creationTask!.taskId);
+  assert.equal(candidate.candidate?.status, "validated-candidate");
+
+  const updated = await context.service.updateBrief(window, {
+    binding: binding(candidate),
+    version: candidate.brief.version,
+    intendedContents: candidate.brief.intendedContents,
+    references: candidate.references.map((reference) => reference.url),
+    sourceLabel: "Microsoft Azure Architecture Center",
+  });
+  assert.equal(updated.candidate?.contentHash, candidate.candidate?.contentHash);
+  assert.equal(updated.candidate?.packageContentHash, candidate.candidate?.packageContentHash);
+
+  const preview = await context.service.preview(window, {
+    binding: binding(updated),
+    assetId,
+    variant: "packaged",
+  });
+  assert.ok(preview.handleId);
+  const accepted = await context.service.acceptLibrary(window, {
+    binding: binding(updated),
+    packageContentHash: updated.candidate!.packageContentHash!,
+  });
+  assert.equal(accepted.contentHash, updated.candidate?.packageContentHash);
+});
+
+test("icon brief edits keep references used by saved icon files", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const created = await context.service.create(window, {
+    schemaVersion: 2,
+    productName: "Azure Icons",
+    intendedContents: "Azure icons.",
+    references: ["https://example.test/icons"],
+  });
+  const added = await context.service.addFiles(window, {
+    binding: binding(created),
+    sourceLabel: "https://example.test/icons",
+  });
+  await assert.rejects(context.service.updateBrief(window, {
+    binding: binding(added),
+    version: "1.0.1",
+    intendedContents: "Azure icons.",
+    references: [],
+    sourceLabel: "Azure icons",
+  }), /Keep the reference/u);
+});
+
 test("unsafe SVG files are rejected before they enter the saved icon inventory", async (t) => {
   const context = await setup();
   t.after(() => rm(context.root, { recursive: true, force: true }));
@@ -161,4 +260,326 @@ test("unsafe SVG files are rejected before they enter the saved icon inventory",
     /active or external content/u,
   );
   assert.equal(context.service.currentSnapshot(window)?.assets.length, 0);
+});
+
+test("approved shared-browser icons become reviewed original assets in a validated Pack draft", async (t) => {
+  const browserAssets = [{
+    name: "Approved page icon",
+    selector: "svg[data-approved-icon]",
+    pageUrl: "https://example.test/gallery",
+    sourceUrl: null,
+    mime: "image/svg+xml" as const,
+    bytes: new Uint8Array(svg),
+  }];
+  const context = await setup(browserAssets);
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const created = await context.service.create(window, {
+    schemaVersion: 2,
+    productName: "Approved Page Assets",
+    version: "1.0.0",
+    intendedContents: "Icons selected and approved from a shared page.",
+    references: ["https://example.test/gallery"],
+  });
+  const acquired = await context.service.addBrowserAssets(window, {
+    binding: binding(created),
+    sourceLabel: "Shared page originals",
+    assets: browserAssets.map(({ name, selector }) => ({ name, selector })),
+  });
+  const asset = acquired.assets[0]!;
+  assert.equal(acquired.assets.length, 1);
+  assert.equal(asset.receipt.provenance.kind, "shared-browser");
+  assert.equal(asset.receipt.provenance.pageUrl, "https://example.test/gallery");
+  assert.equal(asset.receipt.provenance.selector, "svg[data-approved-icon]");
+  assert.equal(asset.receipt.review, "pending");
+  assert.deepEqual(asset.receipt.supplyPurposes, ["local-review"]);
+
+  const reviewed = await context.service.reviewRights(window, {
+    binding: binding(acquired),
+    assetId: asset.assetId,
+    contentReviewed: true,
+    licenseText: "The selected original can be redistributed in this Pack.",
+    restrictions: ["Keep the source attribution."],
+    attribution: "Shared page originals",
+    allowPackAsset: true,
+  });
+  const started = await context.service.startCreationTask(window, { binding: binding(reviewed) });
+  const candidate = await waitForTask(context.service, started.creationTask!.taskId);
+  assert.equal(candidate.candidate?.status, "validated-candidate");
+  assert.equal(candidate.assets[0]?.receipt.provenance.kind, "shared-browser");
+  assert.deepEqual(candidate.candidate?.validation.map((check) => check.status), [
+    "passing", "passing", "passing", "passing", "passing",
+  ]);
+  assert.equal(candidate.candidate?.output.selectedAssetIds[0], asset.assetId);
+  assert.equal(candidate.candidate?.packageContentHash?.length, 64);
+  const accepted = await context.service.acceptLibrary(window, {
+    binding: binding(candidate),
+    packageContentHash: candidate.candidate!.packageContentHash!,
+  });
+  const loaded = await context.service.loadAcceptedPack(accepted.packId, accepted.version);
+  assert.equal(loaded?.manifest.references[0]?.filePath, asset.receipt.filePath);
+  assert.deepEqual(
+    loaded?.files.find((file) => file.path === asset.receipt.filePath)?.bytes,
+    new Uint8Array(svg),
+  );
+  assert.equal(loaded!.manifest.references[0]!.provenance!.kind, "shared-browser");
+});
+
+test("unapproved shared-browser assets never enter the icon workspace", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const created = await context.service.create(window, {
+    schemaVersion: 2,
+    productName: "No Page Assets",
+    intendedContents: "A collection without approved browser assets.",
+    references: [],
+  });
+  await assert.rejects(
+    context.service.addBrowserAssets(window, {
+      binding: binding(created),
+      sourceLabel: "Unshared page",
+      assets: [{ name: "Page icon", selector: "img" }],
+    }),
+    /Share an approved page/u,
+  );
+  assert.equal(context.service.currentSnapshot(window)?.assets.length, 0);
+});
+
+test("full-library 1,466-distinct-SVG intake saves, reopens, validates, reviews rights, accepts, and reopens offline", async (t) => {
+  const root = path.join(process.cwd(), "test", `.test-work-1466-${randomUUID()}`);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(root, { recursive: true });
+  const library = new PackLibraryStore(path.join(root, "user-data"));
+  const store = new PackIconCollectionStore(path.join(root, "user-data"));
+
+  const totalIcons = 1466;
+  const fixtureIcons = Array.from({ length: totalIcons }, (_, index) => {
+    const num = String(index + 1).padStart(4, "0");
+    const pageNum = Math.floor(index / 200) + 1;
+    const svgBytes = Buffer.from(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><path id="icon-${num}" d="M${(index % 10) + 1} 1h20v20H1z" fill="#0078d4"/></svg>`,
+    );
+    return {
+      stableId: `azure-icon-${num}`,
+      name: `Azure Icon ${num}`,
+      selector: `#azure-icon-${num}`,
+      pageUrl: `https://iconcloud.example/azure/page-${pageNum}`,
+      sourceUrl: null,
+      mime: "image/svg+xml" as const,
+      bytes: new Uint8Array(svgBytes),
+    };
+  });
+  const inventoryHash = createHash("sha256")
+    .update(JSON.stringify(fixtureIcons.map((item) => [item.stableId, item.name, item.selector, item.pageUrl])))
+    .digest("hex");
+  const progressEvents: number[] = [];
+
+  const service = new PackIconCollectionWorkspaceService({
+    store,
+    library,
+    chooseSourceFiles: async () => [],
+    acquireBrowserInventory: async (_window, request, options) => {
+      assert.equal(request.expectedCount, totalIcons);
+      assert.equal(request.inventoryHash, inventoryHash);
+      for (let offset = 0; offset < fixtureIcons.length; offset += 250) {
+        if (options?.signal?.aborted) throw new Error("Cancelled");
+        options?.onProgress?.(Math.min(offset + 250, totalIcons), totalIcons);
+      }
+      return fixtureIcons;
+    },
+    decodeImage: () => ({ width: 32, height: 32 }),
+    onSnapshot: (_window, snapshot) => {
+      if (snapshot.intakeProgress) progressEvents.push(snapshot.intakeProgress.acquired);
+    },
+  });
+
+  const created = await service.create(window, {
+    schemaVersion: 2,
+    productName: "Azure Icons",
+    version: "1.0.0",
+    intendedContents: "All 1,466 selected Azure Icons from IconCloud.",
+    references: ["https://iconcloud.example/azure"],
+  });
+
+  const acquired = await service.addBrowserInventory(window, {
+    binding: binding(created),
+    sourceLabel: "IconCloud Azure Icons",
+    pageUrl: "https://iconcloud.example/azure",
+    inventoryHash,
+    expectedCount: totalIcons,
+    items: fixtureIcons.map(({ stableId, name, selector, pageUrl }) => ({
+      stableId,
+      name,
+      selector,
+      pageUrl,
+    })),
+  });
+  assert.equal(acquired.assets.length, totalIcons);
+  assert.ok(progressEvents.includes(totalIcons));
+  assert.equal(acquired.intakeProgress, null);
+
+  // Reopen the saved draft from staged files and verify exact count and hashes.
+  await service.close(window, binding(acquired));
+  const reopened = await service.load(window, acquired.workspaceId);
+  assert.ok(reopened);
+  assert.equal(reopened.assets.length, totalIcons);
+  assert.equal(reopened.assets[0]?.receipt.sha256, createHash("sha256").update(fixtureIcons[0]!.bytes).digest("hex"));
+  assert.equal(
+    reopened.assets[totalIcons - 1]?.receipt.sha256,
+    createHash("sha256").update(fixtureIcons[totalIcons - 1]!.bytes).digest("hex"),
+  );
+
+  // Record explicit group rights review on the reopened draft.
+  const licenseText = "Microsoft Azure Architecture Icons License";
+  const restrictions = ["Permitted in architecture diagrams and documentation."];
+  const attribution = "Microsoft Corporation";
+  const reviewed = await service.reviewRightsGroup(window, {
+    binding: binding(reopened),
+    assetIds: reopened.assets.map((asset) => asset.assetId),
+    contentReviewed: true,
+    licenseText,
+    restrictions,
+    attribution,
+    allowPackAsset: true,
+  });
+  assert.equal(reviewed.assets.every((asset) => asset.receipt.review === "reviewed"), true);
+
+  // Create and validate candidate.
+  const started = await service.startCreationTask(window, { binding: binding(reviewed) });
+  const deadline = Date.now() + 90_000;
+  let current = service.currentSnapshot(window);
+  while (Date.now() < deadline) {
+    if (current?.creationTask?.taskId === started.creationTask!.taskId &&
+        current.creationTask.status !== "running") {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    current = service.currentSnapshot(window);
+  }
+  assert.equal(current?.creationTask?.status, "paused", current?.creationTask?.message);
+  assert.equal(current?.candidate?.status, "validated-candidate");
+  assert.equal(current?.candidate?.output.selectedAssetIds.length, totalIcons);
+
+  // Accept exact package hash and reopen offline.
+  const record = await service.acceptLibrary(window, {
+    binding: binding(current!),
+    packageContentHash: current!.candidate!.packageContentHash!,
+  });
+  assert.equal(record.status, "accepted");
+  assert.equal(record.contentHash, current!.candidate!.packageContentHash);
+
+  const offline = await service.loadAcceptedPack(record.packId, record.version);
+  assert.ok(offline);
+  assert.equal(offline.manifest.assets.length, totalIcons);
+  assert.equal(offline.manifest.references.length, totalIcons);
+  // 1466 originals + 1466 transformed + 1 shared group license + pack.txt + 2 check JSONs = 2936
+  assert.equal(offline.manifest.files.length, totalIcons * 2 + 4);
+  for (let index = 0; index < totalIcons; index++) {
+    const expectedHash = createHash("sha256").update(fixtureIcons[index]!.bytes).digest("hex");
+    assert.equal(offline.manifest.references[index]!.sha256, expectedHash);
+  }
+
+  // Verify component v1 32,768-node limit remains strictly enforced.
+  const oversizedV1 = { schemaVersion: 1, extra: Array.from({ length: 33_000 }, (_, i) => i) };
+  assert.throws(() => validatePackManifest(oversizedV1), /JSON limit reached/u);
+});
+
+test("failed, unsafe, duplicate, or cancelled full-library intake preserves prior saved draft", async (t) => {
+  const root = path.join(process.cwd(), "test", `.test-work-intake-fail-${randomUUID()}`);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(root, { recursive: true });
+  const library = new PackLibraryStore(path.join(root, "user-data"));
+  const store = new PackIconCollectionStore(path.join(root, "user-data"));
+
+  let mode: "unsafe-svg" | "changed-identity" | "cancel" = "unsafe-svg";
+  const controller = new AbortController();
+  const service = new PackIconCollectionWorkspaceService({
+    store,
+    library,
+    chooseSourceFiles: async () => [],
+    acquireBrowserInventory: async (_window, request, options) => {
+      if (mode === "cancel") {
+        controller.abort();
+        if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
+      }
+      if (mode === "changed-identity") {
+        return request.items!.map((item) => ({
+          ...item,
+          stableId: `${item.stableId}-tampered`,
+          sourceUrl: null,
+          mime: "image/svg+xml" as const,
+          bytes: new Uint8Array(svg),
+        }));
+      }
+      return request.items!.map((item) => ({
+        ...item,
+        sourceUrl: null,
+        mime: "image/svg+xml" as const,
+        bytes: new Uint8Array(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')),
+      }));
+    },
+    decodeImage: () => ({ width: 32, height: 32 }),
+    onSnapshot: () => {},
+  });
+
+  const created = await service.create(window, {
+    schemaVersion: 2,
+    productName: "Guarded Icons",
+    version: "1.0.0",
+    intendedContents: "Test failure preservation.",
+    references: [],
+  });
+
+  const item = {
+    stableId: "icon-1",
+    name: "Icon 1",
+    selector: "#icon-1",
+    pageUrl: "https://iconcloud.example/azure",
+  };
+  const inventoryHash = createHash("sha256")
+    .update(JSON.stringify([[item.stableId, item.name, item.selector, item.pageUrl]]))
+    .digest("hex");
+
+  mode = "unsafe-svg";
+  await assert.rejects(
+    service.addBrowserInventory(window, {
+      binding: binding(created),
+      sourceLabel: "IconCloud",
+      pageUrl: "https://iconcloud.example/azure",
+      inventoryHash,
+      expectedCount: 1,
+      items: [item],
+    }),
+    /active or external content/u,
+  );
+  assert.equal(service.currentSnapshot(window)?.revision, created.revision);
+  assert.equal(service.currentSnapshot(window)?.assets.length, 0);
+
+  mode = "changed-identity";
+  await assert.rejects(
+    service.addBrowserInventory(window, {
+      binding: binding(created),
+      sourceLabel: "IconCloud",
+      pageUrl: "https://iconcloud.example/azure",
+      inventoryHash,
+      expectedCount: 1,
+      items: [item],
+    }),
+    /no longer matches the approved inventory/u,
+  );
+  assert.equal(service.currentSnapshot(window)?.assets.length, 0);
+
+  mode = "cancel";
+  await assert.rejects(
+    service.addBrowserInventory(window, {
+      binding: binding(created),
+      sourceLabel: "IconCloud",
+      pageUrl: "https://iconcloud.example/azure",
+      inventoryHash,
+      expectedCount: 1,
+      items: [item],
+    }, { signal: controller.signal }),
+    /cancelled/u,
+  );
+  assert.equal(service.currentSnapshot(window)?.assets.length, 0);
+  assert.ok(packLimitsIconCollectionV2.assets >= 1466);
 });

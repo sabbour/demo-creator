@@ -3,13 +3,21 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
+import { composePackAnswerDraft } from "../src/shared/pack-intake.js";
+import {
+  applyPackChatActivityEvent,
+  createPackChatActivityState,
+  finalizePackChatActivity,
+} from "../src/shared/pack-chat-activity.js";
 
 const source = readFileSync("src/renderer/index.ts", "utf8");
 const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
 const names = ["updatePackWorkspace", "openPackReference", "closePackWorkspace",
   "runPackOperation", "renderPackReferencePanel", "renderPackChatLiveCard",
   "iconWorkspaceBinding", "queuePackChatDraftSave", "flushPackChatDraft", "savePackIntakeForReturn",
-  "preparePackChatMessage", "preparePackIntakeMessage", "renderPackChatA2UISurface"];
+  "preparePackChatMessage", "preparePackIntakeMessage", "sendReviewedPackChat",
+  "sendReviewedPackIntake", "finishPackChatActivity", "packChatActivityOutcome",
+  "renderPackChatChangeSet", "renderPackChatA2UISurface"];
 const declarations = names.map((name) => {
   const declaration = parsed.statements.find((item) =>
     ts.isFunctionDeclaration(item) && item.name?.text === name);
@@ -80,17 +88,69 @@ function intakeSaveHarness(options: {
 }
 
 class FakeElement {
+  static activeElement: FakeElement | null = null;
   children: FakeElement[] = [];
   id = "";
   className = "";
   hidden = false;
+  disabled = false;
+  connected = false;
+  scrollTop = 0;
+  scrollHeight = 0;
+  clientHeight = 0;
+  parentElement: FakeElement | null = null;
   text = "";
   style = { minHeight: "" };
   constructor(readonly label = "", readonly action?: () => unknown) {}
-  append(...children: FakeElement[]) { this.children.push(...children); }
-  replaceChildren(...children: FakeElement[]) { this.children = children; }
+  get isConnected(): boolean {
+    return this.connected || this.parentElement?.isConnected === true;
+  }
+  append(...children: FakeElement[]) {
+    for (const child of children) child.remove();
+    this.children.push(...children);
+    for (const child of children) child.parentElement = this;
+  }
+  prepend(...children: FakeElement[]) {
+    for (const child of children.reverse()) this.insertBefore(child, this.children[0] ?? null);
+  }
+  dataset: Record<string, string> = {};
+  replaceChildren(...children: FakeElement[]) {
+    for (const child of this.children) child.parentElement = null;
+    this.children = [];
+    this.append(...children);
+  }
   addEventListener() {}
-  setAttribute() {}
+  attributes = new Map<string, string>();
+  setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+  insertBefore(element: FakeElement, before: FakeElement | null) {
+    element.remove();
+    const next = before ? this.children.indexOf(before) : -1;
+    element.parentElement = this;
+    if (next >= 0) this.children.splice(next, 0, element);
+    else this.children.push(element);
+  }
+  remove() {
+    if (!this.parentElement) return;
+    if (FakeElement.activeElement && this.contains(FakeElement.activeElement)) {
+      FakeElement.activeElement = null;
+    }
+    const index = this.parentElement.children.indexOf(this);
+    if (index >= 0) this.parentElement.children.splice(index, 1);
+    this.parentElement = null;
+  }
+  contains(element: FakeElement): boolean {
+    return element === this || this.children.some((child) => child.contains(element));
+  }
+  focus() {
+    FakeElement.activeElement = this;
+  }
+  get classList() {
+    return {
+      add: (...tokens: string[]) => {
+        this.className = [...new Set([...this.className.split(/\s+/u).filter(Boolean), ...tokens])].join(" ");
+      },
+    };
+  }
   set textContent(value: string) { this.text = value; }
   get textContent() { return this.text || `${this.label}${this.children.map((child) => child.textContent).join("")}`; }
   find(label: string): FakeElement | undefined {
@@ -131,6 +191,10 @@ function harness() {
       return true;
     },
     referenceBrowser: {
+      packOwner: async (): Promise<
+        | { kind: "pack-workspace"; workspaceId: string; revision: number; ownerGeneration: number }
+        | { kind: "pack-intake"; intakeId: string; revision: number; ownerGeneration: number }
+      > => ({ ...owner, kind: "pack-workspace" }),
       openOwned: async (request: unknown) => {
         ownedRequests.push(request);
         return state;
@@ -145,6 +209,10 @@ function harness() {
       clearTimeout: () => {},
       demoCreator: api,
     },
+    activeProjectFilePath: null as string | null,
+    project: null,
+    version: "",
+    requestAnimationFrame: (_callback: () => void) => {},
     packScreen: true, packSnapshot: null as typeof snapshot | null,
     packExitGuard: null as (() => Promise<boolean>) | null,
     packOwner: null as typeof owner | null, packReferences: [] as unknown[],
@@ -153,12 +221,19 @@ function harness() {
     packChatState: null as any, packChatDraftSaveTimer: null, packChatDraftSaveOperation: null,
     packChatDraftGeneration: 0, packReturnComposer: null, packChatNotice: "",
     packChatWorkspaceSnapshot: null as typeof snapshot | null,
-    packIntakeState: null, packIntakeReview: null,
+    packIntakeState: null as IntakeState | null, packIntakeReview: null,
+    packIntakeStartPromise: null,
+    packIntakeContinuation: null,
+    packLandingChatDraft: "",
+    packChatActivityState: null,
+    packChatActivityWidget: null,
+    finalizePackChatActivity,
     packChatWorkspaceId: "", packChatReview: null as unknown,
     modelChoices: [],
     chatLiveCard,
     localVoiceController: null,
     usedPackChatA2UIActions: new Set<string>(),
+    composePackAnswerDraft,
     packChatWorkspaceBinding: () => ({
       workspaceId: owner.workspaceId,
       expectedWorkspaceRevision: owner.revision,
@@ -199,7 +274,10 @@ function harness() {
     packAddress: "https://example.test/", packBusy: false, packOperation: null,
     flushPackChatDraft: async () => {},
     cancelVoiceBeforeComposerSwitch: () => true,
-    document: { createElement: () => new FakeElement() },
+    document: {
+      createElement: () => new FakeElement(),
+      getElementById: () => null,
+    },
     textElement: (_tag: string, text: string) => new FakeElement(text),
     makeSection: (name: string) => new FakeElement(name),
     inputField: () => new FakeElement("address"),
@@ -207,13 +285,19 @@ function harness() {
     button: (label: string, action: () => unknown) => new FakeElement(label, action),
     run: async (action: () => unknown) => action(),
     renderChatPanel: () => {},
+    getPackBrowserMessageError: () => null,
+    startPackChatActivityTracking: () => {},
+    stopPackChatActivityTracking: () => {},
+    chatRequestStatus: { textContent: "" },
+    clearPackChatActivityState: () => {},
   };
-  const actions = runInNewContext(`${code}; ({updatePackWorkspace, openPackReference, closePackWorkspace, renderPackReferencePanel, renderPackChatLiveCard, renderPackChatA2UISurface})`, context) as {
+  const actions = runInNewContext(`${code}; ({updatePackWorkspace, openPackReference, closePackWorkspace, renderPackReferencePanel, renderPackChatLiveCard, renderPackChatChangeSet, renderPackChatA2UISurface})`, context) as {
     updatePackWorkspace(value: typeof snapshot | null): Promise<void>;
     openPackReference(referenceId: string): Promise<void>;
     closePackWorkspace(): Promise<boolean>;
     renderPackReferencePanel(page: FakeElement): void;
     renderPackChatLiveCard(): void;
+    renderPackChatChangeSet(changeSet: Record<string, unknown>): FakeElement;
     renderPackChatA2UISurface(surface: {
       binding: unknown;
       requestId: string;
@@ -272,7 +356,7 @@ test("Pack address submission opens and navigates the owned browser", async () =
   const context = {
     m1dReferenceBrowserState: null as { kind: string } | null,
     m1dBrowserOperationPending: false,
-    normalizeBrowserAddress: (value: string) => value ? "https://iconcloud.design/" : null,
+    normalizeBrowserAddress: (value: string) => value ? "https://example.com/" : null,
     openSharedBrowser: async () => {
       context.m1dReferenceBrowserState = { kind: "ready" };
     },
@@ -283,10 +367,214 @@ test("Pack address submission opens and navigates the owned browser", async () =
   let navigated = "";
   context.navigateM1dReferenceBrowser = async (value: string) => { navigated = value; };
 
-  await submit("iconcloud.design");
+  await submit("example.com");
 
   assert.equal(context.m1dReferenceBrowserState?.kind, "ready");
-  assert.equal(navigated, "iconcloud.design");
+  assert.equal(navigated, "example.com");
+});
+
+test("New Pack intake opens the browser with sharing off by default", async () => {
+  const h = harness();
+  const intake = { intakeId: "intake-open", revision: 4, draft: "" };
+  h.context.packIntakeState = intake;
+  h.context.packChatWorkspaceSnapshot = null;
+  h.context.packOwner = null;
+  h.api.referenceBrowser.packOwner = async () => ({
+    kind: "pack-intake",
+    intakeId: intake.intakeId,
+    revision: intake.revision,
+    ownerGeneration: 11,
+  });
+  h.api.referenceBrowser.openOwned = async (request: unknown) => {
+    h.ownedRequests.push(request);
+    return { ...h.state, ownerGeneration: 11 };
+  };
+  h.api.referenceBrowser.stateV3 = async () => ({ ...h.state, ownerGeneration: 11 });
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declarations = ["openSharedBrowser"].map((name) => {
+    const item = parsed.statements.find((statement) =>
+      ts.isFunctionDeclaration(statement) && statement.name?.text === name);
+    assert.ok(item);
+    return item.getText();
+  }).join("\n");
+  const code = ts.transpileModule(declarations, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  const actions = runInNewContext(`${code}; ({openSharedBrowser})`, h.context) as {
+    openSharedBrowser(): Promise<void>;
+  };
+
+  await actions.openSharedBrowser();
+
+  assert.deepEqual(JSON.parse(JSON.stringify(h.ownedRequests)), [{
+    kind: "pack-intake",
+    expectedRevision: intake.revision,
+    expectedOwnerGeneration: 11,
+  }]);
+  assert.equal(h.context.m1dBrowserAgentState.sharing, false);
+  assert.equal(h.context.m1dReferenceBrowserState?.browserId, "browser");
+});
+
+test("unbound Pack controls keep the draft and create one provisional intake owner", async () => {
+  const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
+    ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "ensurePackIntake");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const calls: string[] = [];
+  let opens = 0;
+  const context = {
+    packScreen: true,
+    packChatWorkspaceSnapshot: null,
+    packIntakeState: null as { intakeId: string; revision: number; draft: string } | null,
+    packIntakeStartPromise: null,
+    copilotReady: true,
+    packChatNotice: "",
+    packIntakeReview: null,
+    packLandingChatDraft: "",
+    chatMessageInput: { value: "Create an icon Pack from the shared page." },
+    composerValueBeforeInput: "",
+    window: { demoCreator: {
+      startPackIntake: async () => {
+        calls.push("start");
+        return { intakeId: "intake-provisional", revision: 0, draft: "" };
+      },
+      savePackIntakeDraft: async (_id: string, draft: string) => {
+        calls.push(`draft:${draft}`);
+        return { intakeId: "intake-provisional", revision: 1, draft };
+      },
+    } },
+    newId: () => "provisional-id",
+    disposePackCreator: { openIntake: () => { opens += 1; } },
+    render: () => {},
+    renderChatPanel: () => {},
+  };
+  const ensure = runInNewContext(`${code}; ensurePackIntake`, context) as
+    () => Promise<typeof context.packIntakeState>;
+
+  const [first, second] = await Promise.all([ensure(), ensure()]);
+
+  assert.equal(first, second);
+  assert.deepEqual(calls, [
+    "start",
+    "draft:Create an icon Pack from the shared page.",
+  ]);
+  assert.equal(opens, 1);
+  assert.equal(context.packIntakeState?.intakeId, "intake-provisional");
+  assert.equal(context.packIntakeState?.draft, "Create an icon Pack from the shared page.");
+  assert.equal(context.chatMessageInput.value, context.packIntakeState?.draft);
+});
+
+test("unbound Pack Chat exposes an editable, sendable composer", () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatControls");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const elements = new Map<string, FakeElement>();
+  const element = (id: string) => {
+    const item = elements.get(id) ?? new FakeElement();
+    item.id = id;
+    elements.set(id, item);
+    return item;
+  };
+  const sendUpdates: Array<{ disabled?: boolean; tooltip?: string }> = [];
+  const input = Object.assign(new FakeElement(), {
+    value: "Create an icon Pack from this page.",
+    disabled: true,
+  });
+  const context = {
+    packIntakeState: null,
+    packChatWorkspaceSnapshot: null,
+    packChatState: null,
+    packLandingChatDraft: input.value,
+    packIntakeRequestActive: false,
+    packChatRequestActive: false,
+    packChatBusy: false,
+    copilotReady: true,
+    selectedModelId: "model-live",
+    localVoiceController: null,
+    chatMessageInput: input,
+    composerValueBeforeInput: "",
+    chatModeSelect: { disabled: true },
+    chatContextSummary: element("chat-context-summary"),
+    chatContextButton: element("chat-context-button"),
+    chatContextMenu: element("chat-context-menu"),
+    chatImageTiles: element("chat-image-tiles"),
+    chatStateStatus: element("chat-state-status"),
+    chatPreview: element("chat-preview"),
+    chatRequestStatus: element("chat-request-status"),
+    retryChatStateButton: element("retry-chat-state"),
+    chatMentionTokensContainer: element("chat-mention-tokens"),
+    markComposerDraftChange: () => {},
+    resizeChatComposer: () => {},
+    getPackBrowserMentionError: () => null,
+    getPackBrowserMessageError: () => null,
+    renderChatMentionPicker: () => {},
+    renderMentionTokens: () => {},
+    getMentionOptions: () => [],
+    updateFluentButton: (target: FakeElement, value: { disabled?: boolean; tooltip?: string }) => {
+      target.disabled = Boolean(value.disabled);
+      if (target.id === "chat-send") sendUpdates.push(value);
+    },
+    mustGet: (selector: string) => element(selector.slice(1)),
+    chatBusy: false,
+  };
+  const render = runInNewContext(`${code}; renderPackChatControls`, context) as () => void;
+
+  render();
+
+  assert.equal(input.disabled, false);
+  assert.equal(input.value, "Create an icon Pack from this page.");
+  assert.equal(element("chat-send").disabled, false);
+  assert.equal(sendUpdates.at(-1)?.tooltip, "Send this message");
+});
+
+test("sending from Packs Chat starts one intake before the first real Send", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "sendCurrentChatRequest");
+  assert.ok(declaration);
+  const javascript = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  let starts = 0;
+  let sends = 0;
+  const context = {
+    localVoiceController: null,
+    packScreen: true,
+    packIntakeState: null as { intakeId: string } | null,
+    packChatWorkspaceSnapshot: null,
+    packIntakeRequestActive: false,
+    packChatRequestActive: false,
+    chatMessageInput: { value: "Create an icon Pack from the shared tab." },
+    ensurePackIntake: async () => {
+      starts += 1;
+      context.packIntakeState = { intakeId: "intake-first-send" };
+      return context.packIntakeState;
+    },
+    preparePackIntakeMessage: async () => { sends += 1; },
+    preparePackChatMessage: async () => { throw new Error("The unbound request used workspace Chat."); },
+    stopPackIntakeRequest: async () => {},
+    stopPackChatRequest: async () => {},
+    isClearChatCommand: () => false,
+    isHomeDestination: () => false,
+  };
+  const send = runInNewContext(`${javascript}; sendCurrentChatRequest`, context) as () => Promise<void>;
+
+  await send();
+
+  assert.equal(starts, 1);
+  assert.equal(sends, 1);
+  assert.equal(context.packIntakeState?.intakeId, "intake-first-send");
 });
 
 test("Pack browser sharing controls are enabled for a ready owned page", async () => {
@@ -337,6 +625,8 @@ test("Pack browser sharing controls are enabled for a ready owned page", async (
   const toolbar = new Element();
   const context = {
     packScreen: true,
+    packOwner: { workspaceId: "workspace", revision: 1, ownerGeneration: 7 },
+    packIntakeState: null,
     m1dBrowserAgentState: sharedState,
     m1dBrowserOperationPending: false,
     document: {
@@ -393,7 +683,12 @@ test("Pack Chat A2UI actions reject stale surfaces and ignore replayed choices",
     surfaceId: "surface-a2ui",
     root: "root",
     components: [
-      { id: "answer", component: "Button", child: "label" },
+      {
+        id: "answer",
+        component: "Button",
+        child: "label",
+        action: { functionCall: { "@call": "answerQuestion", args: {} } },
+      },
       { id: "label", component: "Text", text: "Use the overview surface" },
     ],
   };
@@ -406,6 +701,15 @@ test("Pack Chat A2UI actions reject stale surfaces and ignore replayed choices",
   action.onAction!("answerQuestion", "answer");
   assert.equal(h.context.chatMessageInput.value, "Use the overview surface");
 
+  h.context.usedPackChatA2UIActions.clear();
+  h.context.packChatState.messages.push({
+    role: "user",
+    requestId: "freeform-answer",
+  });
+  h.actions.renderPackChatA2UISurface(surface);
+  const answeredAction = h.a2uiOptions!;
+  assert.equal(answeredAction.isActionCurrent!("answerQuestion", "answer"), false);
+
   h.context.packChatState.messages.push({
     role: "assistant",
     requestId: "newer-request",
@@ -416,6 +720,592 @@ test("Pack Chat A2UI actions reject stale surfaces and ignore replayed choices",
   assert.equal(staleAction.isActionCurrent!("answerQuestion", "answer"), false);
   staleAction.onAction!("answerQuestion", "answer");
   assert.equal(h.context.chatMessageInput.value, "Use the overview surface");
+});
+
+test("stale Pack approvals stay visible without active actions", () => {
+  const h = harness();
+  h.context.packChatWorkspaceSnapshot = h.snapshot;
+  const current = h.context.packChatWorkspaceBinding();
+  h.context.packChatState = {
+    workspaceId: h.owner.workspaceId,
+    messages: [{ role: "user", requestId: "old-request" }],
+  };
+  const stale = h.actions.renderPackChatChangeSet({
+    changeSetId: "old-change",
+    requestId: "old-request",
+    binding: { ...current, expectedWorkspaceRevision: current.expectedWorkspaceRevision - 1 },
+    summary: "Use the earlier source.",
+    change: { kind: "set-source-label", sourceLabel: "Earlier source" },
+    changeHash: "a".repeat(64),
+    status: "proposed",
+  });
+  assert.match(stale.textContent, /out of date/u);
+  assert.equal(stale.find("Accept change"), undefined);
+  assert.equal(stale.find("Reject change"), undefined);
+  assert.match(stale.className, /chat-proposal-summary-stale/u);
+
+  h.context.packChatState.messages = [
+    { role: "user", requestId: "old-request" },
+    { role: "user", requestId: "current-request" },
+  ];
+  const historical = h.actions.renderPackChatChangeSet({
+    changeSetId: "historical-change",
+    requestId: "old-request",
+    binding: current,
+    summary: "Use the earlier value.",
+    change: { kind: "set-source-label", sourceLabel: "Earlier value" },
+    changeHash: "c".repeat(64),
+    status: "proposed",
+  });
+  assert.equal(historical.find("Accept change"), undefined);
+  assert.match(historical.textContent, /out of date/u);
+
+  const active = h.actions.renderPackChatChangeSet({
+    changeSetId: "current-change",
+    requestId: "current-request",
+    binding: current,
+    summary: "Use the current source.",
+    change: { kind: "set-source-label", sourceLabel: "Current source" },
+    changeHash: "b".repeat(64),
+    status: "proposed",
+  });
+  assert.ok(active.find("Accept change"));
+  assert.ok(active.find("Reject change"));
+});
+
+test("inventory proposals say discovered before the author approves", () => {
+  const h = harness();
+  h.context.packChatWorkspaceSnapshot = h.snapshot;
+  const binding = h.context.packChatWorkspaceBinding();
+  h.context.packChatState = {
+    workspaceId: h.owner.workspaceId,
+    messages: [{ role: "user", requestId: "request-inventory" }],
+  };
+  const card = h.actions.renderPackChatChangeSet({
+    changeSetId: "change-inventory",
+    requestId: "request-inventory",
+    binding,
+    summary: "Acquire the discovered icon inventory.",
+    change: {
+      kind: "acquire-browser-inventory",
+      sourceLabel: "Shared page originals",
+      pageUrl: "https://example.test/icons",
+      inventoryHash: "a".repeat(64),
+      expectedCount: 24,
+    },
+    changeHash: "b".repeat(64),
+    status: "proposed",
+  });
+  assert.match(card.textContent, /Acquire all 24 discovered icons/u);
+  assert.doesNotMatch(card.textContent, /24 approved icons/u);
+});
+
+test("Pack Chat renders a request proposal once on the assistant response", () => {
+  const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
+    ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const chatHistory = new FakeElement();
+  const snapshot = { workspaceId: "workspace", revision: 1 };
+  let cards = 0;
+  const context = {
+    chatHistory,
+    isActivityWidgetMounted: (widget: { host: { isConnected: boolean }; isMounted?(): boolean }) =>
+      widget.isMounted?.() ?? widget.host.isConnected,
+    packChatRequestActive: false,
+    packIntakeRequestActive: false,
+    packChatRequestId: null,
+    packIntakeRequestId: null,
+    packChatBusy: false,
+    packChatWorkspaceSnapshot: snapshot,
+    packIntakeState: null,
+    packChatState: {
+      workspaceId: snapshot.workspaceId,
+      draft: "",
+      messages: [
+        { role: "user", status: "complete", text: "Use Azure icons", requestId: "request-one" },
+        { role: "assistant", status: "complete", text: "Review the update.", requestId: "request-one" },
+      ],
+      changeSets: [{
+        requestId: "request-one",
+        changeSetId: "change-one",
+        status: "proposed",
+      }],
+    },
+    packChatActivityState: null,
+    packChatActivityWidget: null,
+    document: {
+      createElement: () => new FakeElement(),
+      get activeElement() { return FakeElement.activeElement; },
+    },
+    chatRequestStatus: { textContent: "" },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    fluentIcon: (_name: string, className: string) => Object.assign(new FakeElement(), { className }),
+    fluentChatProgress: (text: string) => new FakeElement(text),
+    renderChatMarkdown: (text: string) => new FakeElement(text),
+    emptyState: (_icon: string, title: string) => new FakeElement(title),
+    renderPackChatA2UISurface: () => new FakeElement(),
+    renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderPackChatChangeSet: () => {
+      cards += 1;
+      return new FakeElement("proposal");
+    },
+    button: (label: string) => new FakeElement(label),
+    run: (action: () => unknown) => action(),
+    preparePackChatMessage: () => {},
+    preparePackIntakeMessage: () => {},
+    window: { demoCreator: { openExternalLink: async () => {} } },
+  };
+  const render = runInNewContext(`${code}; renderPackChatHistory`, context) as
+    (previousScrollTop: number, scrollToEnd: boolean) => void;
+  render(0, true);
+  assert.equal(cards, 1);
+  assert.equal(chatHistory.children[0]?.find("proposal"), undefined);
+  assert.ok(chatHistory.children[1]?.find("proposal"));
+});
+
+test("Pack Chat replaces a detached activity root after an asynchronous teardown", async () => {
+  const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
+    ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const chatHistory = new FakeElement();
+  chatHistory.connected = true;
+  const staleHost = new FakeElement("stale activity");
+  let staleRootMounted = false;
+  let replacementRootMounted = true;
+  let replacements = 0;
+  const state = {
+    requestId: "request-activity",
+    scope: { kind: "intake", intakeId: "intake", intakeRevision: 1 },
+    status: "running",
+    lastSequence: 1,
+    tools: [],
+  };
+  const context = {
+    chatHistory,
+    packChatRequestActive: false,
+    packIntakeRequestActive: true,
+    packIntakeRequestId: state.requestId as string | null,
+    packChatRequestId: null,
+    packChatBusy: false,
+    packChatWorkspaceSnapshot: null,
+    packIntakeState: {
+      intakeId: "intake",
+      messages: [{
+        role: "user",
+        status: "sending",
+        text: "Create an icon collection.",
+        requestId: state.requestId,
+      }],
+    },
+    packChatState: null,
+    packChatActivityState: state,
+    packChatStreamNode: null,
+    packChatStreamText: "",
+    packChatActivityWidget: {
+      requestId: state.requestId,
+      host: staleHost,
+      update() {
+        if (!staleRootMounted) throw new Error("Cannot update an unmounted root.");
+      },
+    },
+    fluentPackChatActivity: () => {
+      replacements += 1;
+      const replacement = new FakeElement("activity");
+      return {
+        host: replacement,
+        update() {
+          if (!replacementRootMounted) throw new Error("Cannot update an unmounted root.");
+        },
+      };
+    },
+    document: { createElement: () => new FakeElement() },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    fluentIcon: () => new FakeElement(),
+    fluentChatProgress: (text: string) => new FakeElement(text),
+    renderChatMarkdown: (text: string) => new FakeElement(text),
+    emptyState: () => new FakeElement(),
+    renderPackChatA2UISurface: () => new FakeElement(),
+    renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderPackChatChangeSet: () => new FakeElement(),
+    button: () => new FakeElement(),
+    run: (action: () => unknown) => action(),
+    preparePackChatMessage: () => {},
+    preparePackIntakeMessage: () => {},
+    window: { demoCreator: { openExternalLink: async () => {} } },
+  };
+  const render = runInNewContext(`${code}; renderPackChatHistory`, context) as
+    (previousScrollTop: number, scrollToEnd: boolean) => void;
+
+  render(0, true);
+  assert.equal(replacements, 1);
+  assert.ok(chatHistory.find("activity"));
+  assert.equal(chatHistory.attributes.get("aria-live"), "off");
+  assert.equal(chatHistory.attributes.get("aria-busy"), "true");
+
+  context.packIntakeRequestActive = false;
+  context.packIntakeRequestId = null;
+  context.packIntakeState = {
+    intakeId: "intake",
+    messages: [{
+      role: "assistant",
+      status: "complete",
+      text: "The icon collection scope is ready.",
+      requestId: state.requestId,
+    }],
+  };
+  context.packChatActivityState.status = "complete";
+  render(0, true);
+
+  await Promise.resolve();
+  replacementRootMounted = false;
+  assert.doesNotThrow(() => render(0, true));
+  assert.equal(context.packChatActivityWidget, null);
+  assert.equal(replacements, 1);
+});
+
+test("late Pack Chat activity rerenders instead of updating a detached root", async () => {
+  const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
+    ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "startPackChatActivityTracking");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const scope = { kind: "pack-intake", intakeId: "intake", intakeRevision: 1 };
+  let listener: ((event: Record<string, unknown>) => void) | null = null;
+  let renders = 0;
+  const context = {
+    document: { createElement: () => ({
+      className: "", dataset: {}, parentElement: null,
+      append() {}, prepend() {},
+    }) },
+    isActivityWidgetMounted: (widget: { host: { isConnected: boolean }; isMounted?(): boolean }) =>
+      widget.isMounted?.() ?? widget.host.isConnected,
+    stopPackChatActivityTracking: () => {},
+    chatRequestStatus: { textContent: "" },
+    packChatStreamText: "",
+    packChatActivityState: null,
+    packChatStreamNode: null,
+    packChatActivityUnsubscribe: null,
+    packChatActivityWidget: {
+      requestId: "request-activity",
+      host: { isConnected: false },
+      update() { throw new Error("Cannot update an unmounted root."); },
+    },
+    createPackChatActivityState: (requestId: string, requestScope: unknown) => ({
+      requestId,
+      scope: requestScope,
+      status: "running",
+      lastSequence: 0,
+      tools: [],
+    }),
+    applyPackChatActivityEvent: (
+      state: Record<string, unknown>,
+      event: Record<string, unknown>,
+    ) => ({ ...state, lastSequence: event.sequence }),
+    sameChatTaskBinding: (left: unknown, right: unknown) =>
+      JSON.stringify(left) === JSON.stringify(right),
+    renderChatPanel: () => { renders += 1; },
+    updatePackChatStreamNode: () => {},
+    window: {
+      demoCreator: {
+        onChatStream: (next: typeof listener) => {
+          listener = next;
+          return () => {};
+        },
+      },
+    },
+  };
+  const start = runInNewContext(`${code}; startPackChatActivityTracking`, context) as
+    (requestId: string, requestScope: unknown) => void;
+  start("request-activity", scope);
+
+  await Promise.resolve();
+  assert.doesNotThrow(() =>
+    listener?.({
+      agent: "Pack",
+      requestId: "request-activity",
+      sequence: 1,
+      type: "start",
+      binding: scope,
+    }),
+  );
+  assert.equal(renders, 1);
+});
+
+test("Pack saved activity remounts after navigation without updating an unmounted root", () => {
+  const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
+    ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");
+  assert.ok(declaration);
+  const javascript = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const chatHistory = new FakeElement();
+  chatHistory.connected = true;
+  const detached = new FakeElement("detached");
+  let replacements = 0;
+  const oldWidget = {
+    host: detached,
+    update() { throw new Error("Cannot update an unmounted root."); },
+  };
+  const replacement = { host: new FakeElement("remounted"), update() {} };
+  const state = {
+    requestId: "request-activity",
+    scope: { kind: "pack-workspace" },
+    status: "complete",
+    lastSequence: 2,
+    tools: [],
+    intent: "Finished",
+  };
+  const streamNode = new FakeElement();
+  const context = {
+    chatHistory,
+    isActivityWidgetMounted: (widget: { host: { isConnected: boolean }; isMounted?(): boolean }) =>
+      widget.isMounted?.() ?? widget.host.isConnected,
+    packChatRequestActive: false,
+    packIntakeRequestActive: false,
+    packIntakeRequestId: null,
+    packChatRequestId: null,
+    packChatBusy: false,
+    packChatWorkspaceSnapshot: {
+      workspaceId: "workspace", brief: { product: { name: "Pack" } },
+    },
+    packIntakeState: null,
+    packChatState: {
+      workspaceId: "workspace",
+      messages: [{ role: "assistant", status: "complete", text: "Done", requestId: state.requestId }],
+      changeSets: [],
+    },
+    packChatActivityState: state,
+    packChatActivityWidget: { requestId: state.requestId, ...oldWidget },
+    packChatStreamNode: {
+      requestId: state.requestId,
+      node: streamNode,
+      body: new FakeElement(),
+      widget: oldWidget,
+    },
+    fluentPackChatActivity: () => { replacements += 1; return replacement; },
+    updatePackChatStreamNode() {},
+    document: { createElement: () => new FakeElement() },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    fluentIcon: () => new FakeElement(),
+    fluentChatProgress: (text: string) => new FakeElement(text),
+    renderChatMarkdown: (text: string) => new FakeElement(text),
+    emptyState: () => new FakeElement(),
+    renderPackChatA2UISurface: () => new FakeElement(),
+    renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderPackChatChangeSet: () => new FakeElement(),
+    button: () => new FakeElement(),
+    run: (action: () => unknown) => action(),
+    preparePackChatMessage() {},
+    preparePackIntakeMessage() {},
+    window: { demoCreator: { openExternalLink: async () => {} } },
+  };
+  const render = runInNewContext(`${javascript}; renderPackChatHistory`, context) as
+    (top: number, bottom: boolean) => void;
+  render(0, false);
+  assert.equal(replacements, 1);
+  assert.equal(context.packChatStreamNode.widget, replacement);
+  assert.ok(chatHistory.find("remounted"));
+});
+
+test("Pack completion keeps the connected activity widget and focused state", () => {
+  const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
+    ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");
+  assert.ok(declaration);
+  const javascript = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const history = new FakeElement();
+  history.connected = true;
+  const host = new FakeElement("activity");
+  const activityControl = new FakeElement("activity-control");
+  host.append(activityControl);
+  const widget = { host, update() {} };
+  const streamNode = new FakeElement();
+  const body = new FakeElement();
+  streamNode.append(body, host);
+  history.append(streamNode);
+  activityControl.focus();
+  (host as FakeElement & { focused?: boolean; expanded?: boolean }).focused = true;
+  (host as FakeElement & { focused?: boolean; expanded?: boolean }).expanded = true;
+  let mounts = 0;
+  const state = {
+    requestId: "request-complete",
+    status: "running",
+    lastSequence: 2,
+    tools: [],
+    intent: "Checking Pack",
+  };
+  const context = {
+    chatHistory: history,
+    isActivityWidgetMounted: (widget: { host: { isConnected: boolean }; isMounted?(): boolean }) =>
+      widget.isMounted?.() ?? widget.host.isConnected,
+    packChatRequestActive: true,
+    packIntakeRequestActive: false,
+    packIntakeRequestId: null,
+    packChatRequestId: state.requestId as string | null,
+    packChatBusy: false,
+    packChatWorkspaceSnapshot: {
+      workspaceId: "workspace", brief: { product: { name: "Pack" } },
+    },
+    packIntakeState: null,
+    packChatState: {
+      workspaceId: "workspace",
+      messages: [{ role: "user", status: "sending", text: "Update", requestId: state.requestId }],
+      changeSets: [],
+    },
+    packChatActivityState: state,
+    packChatActivityWidget: { requestId: state.requestId, ...widget },
+    packChatStreamNode: { requestId: state.requestId, node: streamNode, body, widget },
+    updatePackChatStreamNode() {},
+    fluentPackChatActivity: () => { mounts += 1; return { host: new FakeElement(), update() {} }; },
+    document: {
+      createElement: () => new FakeElement(),
+      get activeElement() { return FakeElement.activeElement; },
+    },
+    captureActivityFocus: (widget: { host: FakeElement }) =>
+      widget.host.contains(FakeElement.activeElement!) ? FakeElement.activeElement ?? undefined : undefined,
+    restoreActivityFocus: (control?: FakeElement) => control?.focus(),
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    fluentIcon: () => new FakeElement(),
+    fluentChatProgress: (text: string) => new FakeElement(text),
+    renderChatMarkdown: (text: string) => new FakeElement(text),
+    emptyState: () => new FakeElement(),
+    renderPackChatA2UISurface: () => new FakeElement(),
+    renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderPackChatChangeSet: () => new FakeElement(),
+    button: () => new FakeElement(),
+    run: (action: () => unknown) => action(),
+    preparePackChatMessage() {},
+    preparePackIntakeMessage() {},
+    window: { demoCreator: { openExternalLink: async () => {} } },
+  };
+  const render = runInNewContext(`${javascript}; renderPackChatHistory`, context) as
+    (top: number, bottom: boolean) => void;
+  render(0, true);
+  context.packChatRequestActive = false;
+  context.packChatRequestId = null;
+  context.packChatState.messages = [{
+    role: "assistant", status: "complete", text: "Updated", requestId: state.requestId,
+  }];
+  state.status = "complete";
+  render(0, true);
+  assert.equal(context.packChatActivityWidget.host, host);
+  assert.equal(host.isConnected, true);
+  assert.equal((host as FakeElement & { focused?: boolean }).focused, true);
+  assert.equal((host as FakeElement & { expanded?: boolean }).expanded, true);
+  assert.equal(FakeElement.activeElement, activityControl);
+  assert.equal(mounts, 0);
+});
+
+test("Pack intake and workspace live text updates one stable response and rejects stale or terminal deltas", () => {
+  const declarations = [
+    "startPackChatActivityTracking",
+    "updatePackChatStreamNode",
+    "isChatAtBottom",
+    "followChatBottom",
+  ].map((name) => {
+    const declaration = parsed.statements.find((item) =>
+      ts.isFunctionDeclaration(item) && item.name?.text === name);
+    assert.ok(declaration);
+    return declaration.getText();
+  }).join("\n");
+  const javascript = ts.transpileModule(declarations, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  for (const scope of [
+    { kind: "pack-intake", intakeId: "intake", intakeRevision: 1 },
+    { kind: "pack-workspace", workspaceKind: "components", binding: {
+      workspaceId: "workspace", expectedWorkspaceRevision: 1, requestId: null,
+      candidateId: null, expectedCandidateRevision: null, candidateHash: null,
+      browserEpoch: null,
+    } },
+  ] as const) {
+    const events: Array<Record<string, unknown>> = [];
+    const documentRoot = new FakeElement();
+    documentRoot.connected = true;
+    const context = {
+      document: { createElement: () => new FakeElement() },
+      captureActivityFocus: () => undefined,
+      restoreActivityFocus: () => {},
+      isActivityWidgetMounted: (widget: { host: { isConnected: boolean }; isMounted?(): boolean }) =>
+        widget.isMounted?.() ?? widget.host.isConnected,
+      chatRequestStatus: { textContent: "" },
+      chatHistory: { scrollTop: 80, scrollHeight: 100, clientHeight: 20 },
+      stopPackChatActivityTracking: () => {},
+      packChatStreamText: "",
+      packChatStreamNode: null as Record<string, unknown> | null,
+      packChatActivityState: null,
+      packChatActivityUnsubscribe: null,
+      packChatActivityWidget: null,
+      createPackChatActivityState,
+      applyPackChatActivityEvent,
+      sameChatTaskBinding: (left: unknown, right: unknown) =>
+        JSON.stringify(left) === JSON.stringify(right),
+      fluentPackChatActivity: (state: unknown) => ({
+        host: new FakeElement("activity"),
+        state,
+        update(next: unknown) { this.state = next; },
+      }),
+      renderChatMarkdown: (text: string) => new FakeElement(text),
+      run: (action: () => unknown) => action(),
+      renderChatPanel: () => {},
+      window: {
+        demoCreator: {
+          openExternalLink: async () => {},
+          onChatStream: (listener: (event: Record<string, unknown>) => void) => {
+            events.push({ listener });
+            return () => {};
+          },
+        },
+      },
+    };
+    runInNewContext(`${javascript}; Object.assign(globalThis, {
+      startPackChatActivityTracking,
+      updatePackChatStreamNode
+    });`, context);
+    const start = (context as unknown as {
+      startPackChatActivityTracking(id: string, binding: unknown): void;
+    }).startPackChatActivityTracking;
+    start("request", scope);
+    const listener = events[0]!.listener as (event: Record<string, unknown>) => void;
+    const node = context.packChatStreamNode!.node;
+    documentRoot.append(node as FakeElement);
+    listener({ agent: "Pack", requestId: "request", sequence: 1, binding: scope, type: "start" });
+    const widgetIdentity = context.packChatStreamNode!.widget;
+    const widgetExpanded = { value: true };
+    (widgetIdentity as Record<string, unknown>).expanded = widgetExpanded;
+    listener({ agent: "Pack", requestId: "request", sequence: 3, binding: scope,
+      type: "delta", delta: " later" });
+    listener({ agent: "Pack", requestId: "request", sequence: 2, binding: scope,
+      type: "delta", delta: " stale" });
+    listener({ agent: "Pack", requestId: "request", sequence: 4, binding: scope,
+      type: "complete", message: "Final authoritative response" });
+    listener({ agent: "Pack", requestId: "request", sequence: 5, binding: scope,
+      type: "delta", delta: " after terminal" });
+    assert.equal(context.packChatStreamNode!.node, node);
+    assert.equal(context.packChatStreamNode!.widget, widgetIdentity);
+    assert.equal((context.packChatStreamNode!.widget as Record<string, unknown>).expanded, widgetExpanded);
+    assert.equal(context.packChatStreamText, "Final authoritative response");
+    assert.equal((context.packChatStreamNode!.body as FakeElement).textContent,
+      "Final authoritative response");
+  }
 });
 
 test("Canvas save publishes its new binding before the next Pack Chat Send", async () => {
@@ -437,11 +1327,34 @@ test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
   const snapshot = { workspaceId: "workspace", revision: 1 };
   let latestSnapshot = snapshot;
   const chatState = { workspaceId: "workspace", draft: "" };
+  let admitted = false;
   const sent: unknown[] = [];
+  let sends = 0;
+  let composerAtSend = "";
   const context = {
     window: { demoCreator: {
-      preparePackChat: async (request: unknown) => { sent.push(request); return {}; },
-      loadPackChat: async () => chatState,
+      preparePackChat: async (request: unknown) => {
+        const value = request as { binding: unknown; message: string; modelId: string };
+        sent.push(request);
+        return {
+          reviewId: "review-pack",
+          binding: value.binding,
+          message: value.message,
+          modelId: value.modelId,
+        };
+      },
+      sendPackChat: async () => {
+        sends += 1;
+        composerAtSend = context.chatMessageInput.value;
+        admitted = true;
+        return { ...chatState, draft: "" };
+      },
+      loadPackChat: async () => ({
+        ...chatState,
+        messages: admitted ? [{
+          role: "user", requestId: "review-pack", text: "Use the edited Canvas values.",
+        }] : [],
+      }),
     } },
     packChatWorkspaceSnapshot: snapshot,
     packChatState: chatState,
@@ -451,8 +1364,14 @@ test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
     localVoiceController: null,
     packChatDraftSaveTimer: null,
     packChatReview: null,
+    packChatRequestActive: false,
+    packChatRequestId: null,
+    packChatRequestBinding: null,
     packChatNotice: "",
     chatMessageInput: { value: "Use the edited Canvas values." },
+    chatMentions: [],
+    composerValueBeforeInput: "Use the edited Canvas values.",
+    resizeChatComposer: () => {},
     packChatWorkspaceBinding: (value: typeof snapshot) => ({
       workspaceId: value.workspaceId,
       expectedWorkspaceRevision: value.revision,
@@ -466,6 +1385,11 @@ test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
         return true;
       },
     },
+    getPackBrowserMentionError: () => null,
+    getPackBrowserMessageError: () => null,
+    packMessageBrowserContext: () => "",
+    startPackChatActivityTracking: () => {},
+    stopPackChatActivityTracking: () => {},
   };
   const actions = runInNewContext(`${code}; ({preparePackChatMessage})`, context) as {
     preparePackChatMessage(): Promise<void>;
@@ -477,18 +1401,41 @@ test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
     message: "Use the edited Canvas values.",
     modelId: "model-live",
   }]);
+  assert.equal(sends, 1);
+  assert.equal(composerAtSend, "Use the edited Canvas values.");
+  assert.equal(context.chatMessageInput.value, "");
 });
 
 test("Pack intake Send uses the scope revision saved by the Canvas flush", async () => {
   const intake = { intakeId: "intake", revision: 1, draft: "" };
   let latestIntake = intake;
+  let admitted = false;
   const sent: unknown[] = [];
   const context = {
     window: {
       clearTimeout: () => {},
       demoCreator: {
-        preparePackIntake: async (request: unknown) => { sent.push(request); return {}; },
-        getPackIntake: async () => latestIntake,
+        preparePackIntake: async (request: unknown) => {
+          const value = request as { intakeId: string; revision: number; message: string; modelId: string };
+          sent.push(request);
+          return {
+            reviewId: "review-intake",
+            intakeId: value.intakeId,
+            revision: value.revision,
+            message: value.message,
+            modelId: value.modelId,
+          };
+        },
+        sendPackIntake: async () => {
+          admitted = true;
+          return { ...latestIntake, draft: "" };
+        },
+        getPackIntake: async () => ({
+          ...latestIntake,
+          messages: admitted ? [{
+            role: "user", requestId: "review-intake", text: "Use the edited scope.",
+          }] : [],
+        }),
       },
     },
     packIntakeState: intake,
@@ -499,8 +1446,13 @@ test("Pack intake Send uses the scope revision saved by the Canvas flush", async
     localVoiceController: null,
     packChatDraftSaveTimer: null,
     packIntakeReview: null,
+    packIntakeRequestActive: false,
+    packIntakeRequestId: null,
     packChatNotice: "",
     chatMessageInput: { value: "Use the edited scope." },
+    chatMentions: [],
+    composerValueBeforeInput: "Use the edited scope.",
+    resizeChatComposer: () => {},
     renderChatPanel: () => {},
     disposePackCreator: {
       flushCanvasEdits: async () => {
@@ -510,6 +1462,11 @@ test("Pack intake Send uses the scope revision saved by the Canvas flush", async
       },
       refresh: () => {},
     },
+    getPackBrowserMentionError: () => null,
+    getPackBrowserMessageError: () => null,
+    packMessageBrowserContext: () => "",
+    startPackChatActivityTracking: () => {},
+    stopPackChatActivityTracking: () => {},
   };
   const actions = runInNewContext(`${code}; ({preparePackIntakeMessage})`, context) as {
     preparePackIntakeMessage(): Promise<void>;
@@ -522,6 +1479,401 @@ test("Pack intake Send uses the scope revision saved by the Canvas flush", async
     message: "Use the edited scope.",
     modelId: "model-live",
   }]);
+  assert.equal(context.chatMessageInput.value, "");
+});
+
+test("one shared-tab intake Send serializes context and retains the icon continuation", async () => {
+  const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
+    ts.ScriptTarget.Latest, true);
+  const helper = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "packMessageBrowserContext");
+  assert.ok(helper);
+  const helperCode = ts.transpileModule(helper.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const browser = {
+    kind: "browser" as const,
+    browserId: "browser-shared",
+    ownerGeneration: 6,
+    navigationGeneration: 3,
+    pageRevision: 8,
+    address: "https://example.test/icons",
+    label: "Shared browser tab",
+    start: 12,
+    end: 25,
+  };
+  const rawMessage = "Create an icon Pack from @Shared browser tab";
+  const serializedMessage = `${rawMessage}\n\nShared browser tab: ${browser.address}`;
+  let prepared = "";
+  let sends = 0;
+  let admitted = false;
+  const base = {
+    intakeId: "intake-shared",
+    kind: "components",
+    revision: 2,
+    draft: rawMessage,
+  };
+  const finalState = {
+    ...base,
+    kind: "icons",
+    revision: 4,
+    draft: "",
+    messages: [
+      { role: "user", status: "complete", requestId: "review-shared", text: serializedMessage },
+      { role: "assistant", status: "complete", requestId: "review-shared", text: "The icon scope is ready." },
+    ],
+  };
+  const context = {
+    window: {
+      clearTimeout: () => {},
+      demoCreator: {
+        preparePackIntake: async (request: { message: string }) => {
+          prepared = request.message;
+          return {
+            reviewId: "review-shared",
+            intakeId: base.intakeId,
+            revision: 2,
+            message: request.message,
+            modelId: "model-live",
+          };
+        },
+        getPackIntake: async () => admitted
+          ? finalState
+          : { ...base, draft: prepared, messages: [] },
+        sendPackIntake: async () => {
+          sends += 1;
+          admitted = true;
+          return finalState;
+        },
+      },
+      setTimeout: (callback: () => void) => { callback(); return 1; },
+    },
+    structuredClone,
+    finalizePackChatActivity,
+    isActivityWidgetMounted: (widget: { host: { isConnected: boolean } }) => widget.host.isConnected,
+    packIntakeState: base,
+    packChatWorkspaceSnapshot: null,
+    packChatBusy: false,
+    copilotReady: true,
+    selectedModelId: "model-live",
+    localVoiceController: null,
+    packChatDraftSaveTimer: null,
+    packIntakeReview: null,
+    packIntakeRequestActive: false,
+    packIntakeRequestId: null,
+    packIntakeContinuation: null as Record<string, unknown> | null,
+    packChatNotice: "",
+    chatMessageInput: { value: rawMessage },
+    composerValueBeforeInput: rawMessage,
+    chatMentions: [browser],
+    resizeChatComposer: () => {},
+    renderChatPanel: () => {},
+    disposePackCreator: { flushCanvasEdits: async () => true, refresh: () => {} },
+    getPackBrowserMentionError: () => null,
+    getPackBrowserMessageError: () => null,
+    packChatActivityState: {
+      ...createPackChatActivityState("review-shared", {
+        kind: "pack-intake",
+        intakeId: "intake-shared",
+        intakeRevision: 2,
+      }),
+      agent: "Pack",
+      tools: [{ toolCallId: "missing-result", label: "Inspecting shared page", status: "running" }],
+    } as import("../src/shared/pack-chat-activity.js").PackChatActivityState,
+    packChatActivityWidget: null,
+    packChatStreamNode: null,
+    startPackChatActivityTracking: () => {},
+    stopPackChatActivityTracking: () => {},
+    sameValidPackBrowserMention: () => true,
+    validPackBrowserMention: () => browser,
+  };
+  runInNewContext(`${helperCode}; globalThis.packMessageBrowserContext = packMessageBrowserContext;`, context);
+  const actions = runInNewContext(`${code}; ({preparePackIntakeMessage})`, context) as {
+    preparePackIntakeMessage(): Promise<void>;
+  };
+
+  await actions.preparePackIntakeMessage();
+
+  assert.equal(sends, 1);
+  assert.equal(prepared, serializedMessage);
+  assert.deepEqual(JSON.parse(JSON.stringify(context.packIntakeContinuation)), {
+    intakeId: "intake-shared",
+    workspaceId: null,
+    message: serializedMessage,
+    modelId: "model-live",
+    browser,
+  });
+  assert.equal(context.chatMessageInput.value, "");
+  assert.equal(context.chatMentions.length, 0);
+  assert.equal(context.packChatActivityState?.status, "complete");
+  assert.equal(context.packChatActivityState?.tools[0]?.status, "unknown");
+  assert.match(finalState.messages.at(-1)?.text ?? "", /icon scope is ready/u);
+});
+
+test("a stale or unshared browser mention blocks Pack Send", async () => {
+  let prepares = 0;
+  const context = {
+    packIntakeState: { intakeId: "intake-stale", revision: 0, draft: "Create from the tab." },
+    packChatWorkspaceSnapshot: null,
+    packChatBusy: false,
+    copilotReady: true,
+    selectedModelId: "model-live",
+    localVoiceController: null,
+    chatMessageInput: { value: "Create from the tab." },
+    packChatNotice: "",
+    packChatDraftSaveTimer: null,
+    getPackBrowserMessageError: () => "The shared page is closed or unshared.",
+    getPackBrowserMentionError: () => "The shared page is closed or unshared.",
+    packMessageBrowserContext: () => "",
+    disposePackCreator: { flushCanvasEdits: async () => true },
+    renderChatPanel: () => {},
+    window: { demoCreator: {
+      preparePackIntake: async () => { prepares += 1; },
+    } },
+  };
+  const prepare = runInNewContext(`${code}; ({preparePackIntakeMessage})`, context)
+    .preparePackIntakeMessage as () => Promise<void>;
+
+  await prepare();
+
+  assert.equal(prepares, 0);
+  assert.equal(context.chatMessageInput.value, "Create from the tab.");
+  assert.match(context.packChatNotice, /closed or unshared/u);
+});
+
+test("the bound icon workspace continues the original shared-tab request once", async () => {
+  const source = readFileSync("src/renderer/index.ts", "utf8");
+  const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "continuePackIntakeInWorkspace");
+  assert.ok(declaration);
+  const javascript = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const snapshot = {
+    workspaceId: "icon-workspace",
+    revision: 0,
+    schemaVersion: 2,
+    kind: "icon-collection",
+  };
+  const original =
+    "Create an icon Pack from @Shared browser tab\n\nShared browser tab: https://example.test/icons";
+  const browser = {
+    kind: "browser",
+    browserId: "browser-shared",
+    ownerGeneration: 6,
+    navigationGeneration: 3,
+    pageRevision: 8,
+    address: "https://example.test/icons",
+    label: "Shared browser tab",
+    start: 0,
+    end: 13,
+  };
+  const draft = "Keep this later draft.";
+  const binding = {
+    workspaceId: snapshot.workspaceId,
+    expectedWorkspaceRevision: snapshot.revision,
+  };
+  const prepares: unknown[] = [];
+  let sends = 0;
+  let admitted = false;
+  const initialState = {
+    workspaceId: snapshot.workspaceId,
+    draft,
+    revision: 2,
+    messages: [],
+    changeSets: [],
+  };
+  const finalState = {
+    ...initialState,
+    revision: 4,
+    messages: [
+      { messageId: "message-continuation-user", role: "user", status: "complete",
+        requestId: "review-continuation", text: original },
+      { messageId: "message-continuation-assistant", role: "assistant", status: "complete",
+        requestId: "review-continuation",
+        text: "Review the discovered page icons." },
+    ],
+    changeSets: [{
+      changeSetId: "change-discovery",
+      requestId: "review-continuation",
+      status: "proposed",
+      binding,
+      summary: "Acquire the requested shared-page icons.",
+      change: {
+        kind: "acquire-browser-assets",
+        sourceLabel: "Shared page originals",
+        assets: [{ name: "Requested icon", selector: "svg[data-icon]" }],
+      },
+    }],
+  };
+  let servedState = finalState;
+  const context = {
+    packIntakeContinuation: {
+      intakeId: "intake-shared",
+      workspaceId: snapshot.workspaceId,
+      message: original,
+      modelId: "model-live",
+      browser,
+    } as Record<string, unknown> | null,
+    window: {
+      setTimeout: (callback: () => void) => { callback(); return 1; },
+      clearTimeout: () => {},
+      demoCreator: {
+        preparePackChat: async (request: unknown) => {
+          prepares.push(request);
+          return {
+            reviewId: "review-continuation",
+            binding,
+            message: original,
+            modelId: "model-live",
+          };
+        },
+        loadPackChat: async () => admitted ? servedState : initialState,
+        sendPackChat: async () => {
+          sends += 1;
+          admitted = true;
+          servedState = {
+            ...finalState,
+            revision: finalState.revision + sends,
+            messages: finalState.messages.map((message) => ({
+              ...message,
+              messageId: `${message.messageId}-${sends}`,
+            })),
+          };
+          return servedState;
+        },
+      },
+    },
+    packChatWorkspaceSnapshot: snapshot,
+    packOwner: {
+      workspaceId: snapshot.workspaceId,
+      revision: snapshot.revision,
+      ownerGeneration: 6,
+    },
+    packChatState: initialState,
+    packChatWorkspaceId: snapshot.workspaceId,
+    packChatReview: null,
+    packChatDraftSaveTimer: null,
+    packChatBusy: false,
+    packChatRequestActive: false,
+    packChatRequestId: null,
+    packChatRequestBinding: null,
+    packChatNotice: "",
+    selectedModelId: "model-current",
+    copilotReady: true,
+    localVoiceController: null,
+    chatMessageInput: { value: draft },
+    composerValueBeforeInput: draft,
+    chatMentions: [],
+    resizeChatComposer: () => {},
+    disposePackCreator: { flushCanvasEdits: async () => true },
+    packChatWorkspaceBinding: () => binding,
+    replacePackChatState: (state: typeof initialState) => { context.packChatState = state; },
+    getPackBrowserMentionError: () => null,
+    getPackBrowserMessageError: () => null,
+    packMessageBrowserContext: () => "",
+    sameValidPackBrowserMention: () => true,
+    renderChatPanel: () => {},
+    startPackChatActivityTracking: () => {},
+    stopPackChatActivityTracking: () => {},
+  };
+  const continueRequest = runInNewContext(
+    `${javascript}\n${code}; continuePackIntakeInWorkspace`,
+    context,
+  ) as
+    (value: typeof snapshot) => Promise<void>;
+
+  await continueRequest(snapshot);
+  await continueRequest(snapshot);
+
+  assert.equal(sends, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(prepares)), [{
+    binding,
+    message: original,
+    modelId: "model-live",
+    preserveDraft: true,
+  }]);
+  assert.equal(context.packIntakeContinuation, null);
+  assert.equal(context.chatMessageInput.value, draft);
+  assert.equal(
+    (context.packChatState as { changeSets: Array<{ status: string }> }).changeSets[0]?.status,
+    "proposed",
+  );
+
+  context.packIntakeContinuation = {
+    intakeId: "intake-stale",
+    workspaceId: snapshot.workspaceId,
+    message: original,
+    modelId: "model-live",
+    browser,
+  };
+  context.sameValidPackBrowserMention = () => false;
+  await continueRequest(snapshot);
+  assert.equal(sends, 1);
+  assert.match(context.packChatNotice, /no longer current/u);
+  assert.notEqual(context.packIntakeContinuation, null);
+  context.sameValidPackBrowserMention = () => true;
+  await continueRequest(snapshot);
+  assert.equal(sends, 2);
+  assert.equal(context.packIntakeContinuation, null);
+});
+
+test("Pack Chat keeps the draft when Send admission fails", async () => {
+  const snapshot = { workspaceId: "workspace", revision: 1 };
+  const review = {
+    reviewId: "review-admission",
+    binding: { workspaceId: snapshot.workspaceId, expectedWorkspaceRevision: snapshot.revision },
+    message: "Keep this draft.",
+    modelId: "model-live",
+  };
+  const context = {
+    window: {
+      setTimeout: (callback: () => void, delay: number) => setTimeout(callback, delay),
+      demoCreator: {
+        preparePackChat: async () => review,
+        loadPackChat: async () => ({
+          workspaceId: snapshot.workspaceId,
+          draft: review.message,
+          messages: [],
+        }),
+        sendPackChat: async () => { throw new Error("The Pack workspace changed."); },
+      },
+    },
+    packChatWorkspaceSnapshot: snapshot,
+    packChatState: { workspaceId: snapshot.workspaceId, draft: review.message },
+    packChatBusy: false,
+    copilotReady: true,
+    selectedModelId: "model-live",
+    localVoiceController: null,
+    packChatDraftSaveTimer: null,
+    packChatReview: null,
+    packChatRequestActive: false,
+    packChatRequestId: null,
+    packChatRequestBinding: null,
+    packChatNotice: "",
+    chatMessageInput: { value: review.message },
+    chatMentions: [],
+    composerValueBeforeInput: review.message,
+    resizeChatComposer: () => {},
+    packChatWorkspaceBinding: () => review.binding,
+    replacePackChatState: () => {},
+    renderChatPanel: () => {},
+    disposePackCreator: { flushCanvasEdits: async () => true },
+    getPackBrowserMentionError: () => null,
+    getPackBrowserMessageError: () => null,
+    packMessageBrowserContext: () => "",
+    startPackChatActivityTracking: () => {},
+    stopPackChatActivityTracking: () => {},
+  };
+  const send = runInNewContext(`${code}; ({ preparePackChatMessage })`, context)
+    .preparePackChatMessage as () => Promise<void>;
+
+  await send();
+
+  assert.equal(context.chatMessageInput.value, review.message);
+  assert.equal(context.packChatNotice, "Pack Chat could not send this message.");
+  assert.equal(context.packChatReview, null);
 });
 
 test("a stale owner during opening closes the browser rather than showing it", async () => {
@@ -583,7 +1935,7 @@ test("leaving an icon Pack closes its workspace through the renderer IPC caller"
   assert.equal(h.context.packScreen, false);
 });
 
-test("workspace review discloses the exact model prompt and selected evidence", () => {
+test("ordinary Pack Chat has no review card after the message is sent", () => {
   const h = harness();
   const selectedReference = "https://example.test/selected/";
   const selectedEvidence = "selected-evidence";
@@ -616,13 +1968,167 @@ test("workspace review discloses the exact model prompt and selected evidence", 
   };
   h.actions.renderPackChatLiveCard();
 
-  assert.equal(h.chatLiveCard.find("Show exact request")?.label, "Show exact request");
-  assert.equal(h.chatLiveCard.find(prompt)?.label, prompt);
-  assert.equal(h.chatLiveCard.find("Selected evidence (1)")?.label, "Selected evidence (1)");
-  assert.match(h.chatLiveCard.textContent, new RegExp(selectedReference.replaceAll("/", "\\/")));
-  assert.match(h.chatLiveCard.textContent, new RegExp(selectedEvidence));
-  assert.doesNotMatch(h.chatLiveCard.textContent, new RegExp(unselectedEvidence));
+  assert.equal(h.chatLiveCard.find("Review Pack Chat message"), undefined);
+  assert.equal(h.chatLiveCard.find("Send reviewed message"), undefined);
+  const review = h.context.packChatReview as { prompt: string };
+  assert.match(review.prompt, /selected-evidence/u);
+  assert.doesNotMatch(review.prompt, new RegExp(unselectedEvidence));
+  assert.match(review.prompt, new RegExp(selectedReference.replaceAll("/", "\\/")));
   assert.equal(JSON.stringify(JSON.parse(prompt).canvasChanges).includes("After sign in."), true);
+});
+
+test("idle Pack Chat does not repeat onboarding below the conversation", () => {
+  const h = harness();
+  h.actions.renderPackChatLiveCard();
+  assert.equal(h.chatLiveCard.hidden, true);
+  assert.equal(h.chatLiveCard.find("Pack Chat"), undefined);
+
+  h.context.packIntakeState = { intakeId: "intake", revision: 1, draft: "" };
+  h.actions.renderPackChatLiveCard();
+  assert.equal(h.chatLiveCard.hidden, true);
+  assert.equal(h.chatLiveCard.find("Describe the Pack you want."), undefined);
+
+  h.context.packChatNotice = "The draft could not be saved.";
+  h.actions.renderPackChatLiveCard();
+  assert.equal(h.chatLiveCard.hidden, false);
+  assert.match(h.chatLiveCard.textContent, /could not be saved/u);
+});
+
+test("Pack terminal outcomes finalize missing completion events without hiding failed tools", () => {
+  const h = harness();
+  const actions = runInNewContext(
+    `${code}; ({finishPackChatActivity, packChatActivityOutcome})`,
+    h.context,
+  ) as {
+    finishPackChatActivity(requestId: string, outcome: "complete" | "error" | "stopped"): void;
+    packChatActivityOutcome(
+      requestId: string,
+      messages: Array<{ requestId: string; role: string; status: string }>,
+    ): "complete" | "error" | "stopped" | undefined;
+  };
+  const activityContext = h.context as unknown as {
+    packChatActivityState: {
+      requestId: string;
+      status: "running" | "complete" | "error" | "stopped";
+      lastSequence: number;
+      tools: Array<{ toolCallId: string; label: string; status: "running" | "complete" | "failed" | "stopped" }>;
+    } | null;
+  };
+  activityContext.packChatActivityState = {
+    requestId: "request-pack",
+    status: "running",
+    lastSequence: 2,
+    tools: [
+      { toolCallId: "failed", label: "Failed tool", status: "failed" },
+      { toolCallId: "missed", label: "Unfinished tool", status: "running" },
+    ],
+  };
+  const outcome = actions.packChatActivityOutcome("request-pack", [{
+    requestId: "request-pack",
+    role: "assistant",
+    status: "failed",
+  }]);
+  assert.equal(outcome, "error");
+  actions.finishPackChatActivity("request-pack", outcome!);
+  assert.equal(activityContext.packChatActivityState?.status, "error");
+  assert.deepEqual(activityContext.packChatActivityState?.tools.map((tool) => tool.status), [
+    "failed",
+    "failed",
+  ]);
+});
+
+test("Pack finalization remounts a detached activity root", () => {
+  const h = harness();
+  let remounts = 0;
+  const detached = {
+    requestId: "request-detached",
+    host: { isConnected: false },
+    update() { assert.fail("A detached React root must not be updated."); },
+  };
+  const replacement = {
+    host: { isConnected: true },
+    update() {},
+  };
+  Object.assign(h.context, {
+    packChatActivityState: {
+      requestId: "request-detached",
+      status: "running",
+      lastSequence: 1,
+      tools: [],
+    },
+    packChatActivityWidget: detached,
+    packChatStreamNode: null,
+    isActivityWidgetMounted: (widget: { host: { isConnected: boolean } }) => widget.host.isConnected,
+    fluentPackChatActivity: () => { remounts += 1; return replacement; },
+  });
+  const finish = runInNewContext(`${code}; finishPackChatActivity`, h.context) as
+    (requestId: string, outcome: "complete") => void;
+  finish("request-detached", "complete");
+  assert.equal(remounts, 1);
+  const remounted = (h.context as unknown as {
+    packChatActivityWidget: { host: unknown };
+  }).packChatActivityWidget;
+  assert.equal(remounted.host, replacement.host);
+});
+
+test("failed Pack Chat message shows warning and retries its saved text", () => {
+  const parsed = ts.createSourceFile("index.ts", readFileSync("src/renderer/index.ts", "utf8"),
+    ts.ScriptTarget.Latest, true);
+  const declaration = parsed.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "renderPackChatHistory");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const chatHistory = new FakeElement();
+  const retried: unknown[][] = [];
+  const snapshot = { workspaceId: "workspace", revision: 1 };
+  const context = {
+    chatHistory,
+    packChatRequestActive: false,
+    packIntakeRequestActive: false,
+    packChatRequestId: null,
+    packIntakeRequestId: null,
+    packChatBusy: false,
+    packChatWorkspaceSnapshot: snapshot,
+    packIntakeState: null,
+    packChatState: {
+      workspaceId: snapshot.workspaceId,
+      draft: "",
+      messages: [
+        { role: "user", status: "failed", text: "Retry this exact request", requestId: "request-failed" },
+        { role: "assistant", status: "failed", text: "The Copilot runtime could not complete this request.", requestId: "request-failed" },
+      ],
+      changeSets: [],
+    },
+    packChatActivityState: null,
+    packChatActivityWidget: null,
+    document: { createElement: () => new FakeElement() },
+    textElement: (_tag: string, text: string) => new FakeElement(text),
+    fluentIcon: (_name: string, className: string) => Object.assign(new FakeElement(), { className }),
+    fluentChatProgress: (text: string) => new FakeElement(text),
+    renderChatMarkdown: (text: string) => new FakeElement(text),
+    emptyState: (_icon: string, title: string) => new FakeElement(title),
+    renderPackChatA2UISurface: () => new FakeElement(),
+    renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderPackChatChangeSet: () => new FakeElement(),
+    button: (label: string, action: () => unknown) => new FakeElement(label, action),
+    run: (action: () => unknown) => action(),
+    preparePackChatMessage: (...args: unknown[]) => { retried.push(args); },
+    preparePackIntakeMessage: (...args: unknown[]) => { retried.push(args); },
+    window: { demoCreator: { openExternalLink: async () => {} } },
+  };
+  const render = runInNewContext(`${code}; renderPackChatHistory`, context) as
+    (previousScrollTop: number, scrollToEnd: boolean) => void;
+
+  render(0, true);
+  const failed = chatHistory.children[0]!;
+  assert.match(failed.className, /chat-message-failed/u);
+  assert.match(failed.textContent, /Failed/u);
+  assert.ok(failed.find("Retry"));
+  failed.find("Retry")?.action?.();
+  assert.deepEqual(retried, [["Retry this exact request", true]]);
+  assert.match(chatHistory.textContent, /Copilot runtime could not complete/u);
 });
 
 test("Save and return flushes intake text before the debounce timer", async () => {

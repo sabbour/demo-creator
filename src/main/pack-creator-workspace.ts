@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import type { Tool } from "@github/copilot-sdk";
 import { z } from "zod";
 import {
   packBriefSchemaV1,
@@ -36,11 +37,23 @@ import {
   type PackChatWorkspaceChangeV1,
   type PackChatWorkspaceChangeSetV1,
 } from "../shared/pack-chat.js";
+import type { PackChatActivityUpdate } from "../shared/pack-chat-activity.js";
+import {
+  chatStreamChannel,
+  chatStreamEventSchema,
+  type ChatStreamPayload,
+  type ChatTaskBinding,
+} from "../shared/chat-stream.js";
+import { copilotErrorMessage } from "../shared/copilot-errors.js";
 import {
   packEvidenceReceiptSchemaV1,
   packIdSchema,
   packCandidateOutputJsonSchemaV1,
   packRuntimeProfileV1,
+  packVersionFieldError,
+  packVersionSchema,
+  packTextSchema,
+  normalizePackVersion,
   type PackLibraryRecordV1,
 } from "../shared/packs.js";
 import {
@@ -75,9 +88,10 @@ import {
   type PackSha256V1,
 } from "../shared/pack-validation.js";
 import {
-  packCreatorInstructions,
-  packIntakeInstructions,
-} from "../shared/pack-creator-prompt.js";
+  assembleAgentTaskRuntime,
+  formatAgentDisclosure,
+  resolveAgentRuntimeDirectory,
+} from "./agent-runtime.js";
 import {
   packBriefHash,
   preparePackCreatorModelContext,
@@ -92,6 +106,7 @@ import {
 import { PackCreatorEvidenceStore } from "./pack-creator-evidence.js";
 import {
   PackCreatorBrowserOwnerRegistry,
+  type PackWorkspaceBrowserOwnerBinding,
   type PackBrowserOwnerBinding,
 } from "./pack-creator-owner.js";
 import type { PackBuildService } from "./pack-build-service.js";
@@ -107,8 +122,8 @@ import type {
 import { packIconCollectionIntakeSchemaV2 } from "../shared/pack-icon-collection.js";
 import type { PackIconCollectionWorkspaceService } from "./pack-icon-collection-workspace.js";
 import {
+  composePackAnswerDraft,
   createPackIntakeState,
-  isPackIntakeAnswerComponent,
   packIntakeAnswerRequestSchemaV1,
   packIntakeCreateRequestSchemaV1,
   packIntakePrepareRequestSchemaV1,
@@ -119,11 +134,12 @@ import {
   packIntakeReviewSchemaV1,
   packIntakeSendRequestSchemaV1,
   packIntakeStateSchemaV1,
+  type PackIntakeScopeV1,
   packIntakeStopRequestSchemaV1,
   type PackIntakeReviewV1,
   type PackIntakeStateV1,
 } from "../shared/pack-intake.js";
-import { validateA2UIBatch } from "./a2ui.js";
+import { validateA2UIMessageStrings } from "./a2ui.js";
 
 interface OpenPackWorkspace {
   service: PackCreatorService;
@@ -150,6 +166,8 @@ interface PendingPackChatReview {
   workspace: PackChatWorkspace;
   review: PackChatReviewV1;
   stateRevision: number;
+  context: string;
+  preserveDraft: boolean;
   attachments: import("../shared/resources.js").ResourceBlob[];
   evidence: Map<string, PreparedPackEvidenceV1>;
 }
@@ -157,16 +175,20 @@ interface PendingPackChatReview {
 interface ActivePackChatRequest extends PendingPackChatReview {
   controller: AbortController;
   completion: Promise<PackChatStateV1> | null;
+  canvasToolUpdated: boolean;
 }
 
 interface PendingPackIntakeReview {
   review: PackIntakeReviewV1;
+  context: string;
+  preserveDraft: boolean;
 }
 
 interface ActivePackIntakeRequest extends PendingPackIntakeReview {
   controller: AbortController;
   completion: Promise<PackIntakeStateV1> | null;
   stateRevision: number;
+  canvasToolUpdated: boolean;
 }
 
 interface PendingPackIntakeWorkspace {
@@ -332,6 +354,7 @@ export interface PackCreatorWorkspaceOptions {
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
   getIconCollections?(): PackIconCollectionWorkspaceService | null;
   onSnapshot(window: ReferenceBrowserWindow, snapshot: PackWorkspaceSnapshotV1): void;
+  onIntakeSnapshot?(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void;
 }
 
 export class PackCreatorWorkspaceService {
@@ -348,6 +371,10 @@ export class PackCreatorWorkspaceService {
   private readonly creationTasks = new WeakMap<ReferenceBrowserWindow, ActivePackCreationTask>();
   private readonly pendingPackChatReviews = new WeakMap<ReferenceBrowserWindow, PendingPackChatReview>();
   private readonly activePackChatRequests = new WeakMap<ReferenceBrowserWindow, ActivePackChatRequest>();
+  private readonly acceptingPackChatChangeSets = new WeakMap<
+    ReferenceBrowserWindow,
+    Promise<PackChatStateV1>
+  >();
   private readonly packChatMutations = new WeakMap<ReferenceBrowserWindow, Promise<void>>();
   private readonly packIntakes = new WeakMap<ReferenceBrowserWindow, PackIntakeStateV1>();
   private readonly pendingPackIntakeReviews = new WeakMap<ReferenceBrowserWindow, PendingPackIntakeReview>();
@@ -372,7 +399,7 @@ export class PackCreatorWorkspaceService {
     }
     this.clearPackIntake(window);
     const state = createPackIntakeState(intakeId, kind);
-    this.packIntakes.set(window, state);
+    this.setPackIntake(window, state);
     return structuredClone(state);
   }
 
@@ -385,7 +412,7 @@ export class PackCreatorWorkspaceService {
     }
     const state = await this.options.store.loadPackIntake(intakeId);
     if (!state) throw new Error("The saved Pack intake is no longer available.");
-    this.packIntakes.set(window, state);
+    this.setPackIntake(window, state);
     this.persistedPackIntakeRevisions.set(window, state.revision);
     return structuredClone(state);
   }
@@ -425,6 +452,11 @@ export class PackCreatorWorkspaceService {
       }
     }
     const scope = packIntakeScopeSchemaV1.parse(request.scope);
+    if (scope.version?.trim()) {
+      const version = normalizePackVersion(scope.version);
+      if (!version) throw new Error(packVersionFieldError);
+      scope.version = version;
+    }
     const references = scope.references.map((reference) => {
       if (!isAllowedPublicReferenceUrl(reference)) throw new Error("Enter an HTTP or HTTPS reference URL.");
       return new URL(reference).toString();
@@ -434,7 +466,7 @@ export class PackCreatorWorkspaceService {
       revision: state.revision + 1,
       scope: { ...scope, references: [...new Set(references)].slice(-64) },
     });
-    this.packIntakes.set(window, updated);
+    this.setPackIntake(window, updated);
     this.pendingPackIntakeReviews.delete(window);
     return structuredClone(updated);
   }
@@ -455,7 +487,7 @@ export class PackCreatorWorkspaceService {
       revision: state.revision + 1,
       draft,
     });
-    this.packIntakes.set(window, updated);
+    this.setPackIntake(window, updated);
     this.pendingPackIntakeReviews.delete(window);
     return structuredClone(updated);
   }
@@ -471,10 +503,10 @@ export class PackCreatorWorkspaceService {
     }
     const updated = packIntakeStateSchemaV1.parse({
       ...state,
-      revision: state.revision + (state.draft === request.message ? 0 : 1),
-      draft: request.message,
+      revision: state.revision + (request.preserveDraft || state.draft === request.message ? 0 : 1),
+      draft: request.preserveDraft ? state.draft : request.message,
     });
-    this.packIntakes.set(window, updated);
+    this.setPackIntake(window, updated);
     const contextSummary = (state.kind === "icons"
       ? [
           `Collection: ${state.scope.productName || "not confirmed"}`,
@@ -502,9 +534,13 @@ export class PackCreatorWorkspaceService {
       message: request.message,
       modelId: request.modelId,
       contextSummary,
-      prompt,
+      prompt: request.message,
     });
-    this.pendingPackIntakeReviews.set(window, { review });
+    this.pendingPackIntakeReviews.set(window, {
+      review,
+      context: prompt,
+      preserveDraft: request.preserveDraft ?? false,
+    });
     return review;
   }
 
@@ -514,7 +550,8 @@ export class PackCreatorWorkspaceService {
     const pending = this.pendingPackIntakeReviews.get(window);
     const state = this.requirePackIntake(window, request.intakeId);
     if (!pending || pending.review.reviewId !== request.reviewId ||
-        pending.review.revision !== state.revision || state.draft !== pending.review.message) {
+        pending.review.revision !== state.revision ||
+        (!pending.preserveDraft && state.draft !== pending.review.message)) {
       throw new Error("Review the current Pack Chat message before sending.");
     }
     if (this.activePackIntakeRequests.has(window)) throw new Error("A Pack Chat request is already running.");
@@ -523,6 +560,7 @@ export class PackCreatorWorkspaceService {
       controller: new AbortController(),
       completion: null,
       stateRevision: state.revision + 1,
+      canvasToolUpdated: false,
     };
     this.pendingPackIntakeReviews.delete(window);
     this.activePackIntakeRequests.set(window, active);
@@ -539,7 +577,7 @@ export class PackCreatorWorkspaceService {
       revision: state.revision + 1,
       messages: [...state.messages, userMessage].slice(-200),
     });
-    this.packIntakes.set(window, sending);
+    this.setPackIntake(window, sending);
     active.stateRevision = sending.revision;
     active.completion = this.runPackIntakeRequest(window, active, userMessage.messageId);
     return active.completion;
@@ -564,22 +602,20 @@ export class PackCreatorWorkspaceService {
     if (state.revision !== request.revision || this.activePackIntakeRequests.has(window)) {
       throw new Error("This Pack Chat question is no longer current.");
     }
-    const message = state.messages.find((item) =>
+    const messageIndex = state.messages.findIndex((item) =>
       item.requestId === request.requestId && item.a2uiSurface?.surfaceId === request.surfaceId);
-    if (!message?.a2uiSurface || message.a2uiSurface.intakeRevision !== state.revision) {
+    const message = state.messages[messageIndex];
+    if (!message?.a2uiSurface || state.messages.slice(messageIndex + 1).some((item) => item.role === "user")) {
       throw new Error("This Pack Chat question is no longer current.");
     }
-    const components = new Map(message.a2uiSurface.components.map((component) => [component.id, component]));
-    const button = components.get(request.buttonId);
-    if (!button || !isPackIntakeAnswerComponent(button)) throw new Error("This Pack Chat answer is unavailable.");
-    const label = components.get(button.child);
-    if (!label || label.component !== "Text") throw new Error("This Pack Chat answer is unavailable.");
+    const draft = composePackAnswerDraft(state.draft, message.a2uiSurface.components, request.buttonId);
+    if (draft === null) throw new Error("This Pack Chat answer is unavailable.");
     const updated = packIntakeStateSchemaV1.parse({
       ...state,
       revision: state.revision + 1,
-      draft: label.text,
+      draft,
     });
-    this.packIntakes.set(window, updated);
+    this.setPackIntake(window, updated);
     return structuredClone(updated);
   }
 
@@ -596,7 +632,7 @@ export class PackCreatorWorkspaceService {
       revision: state.revision + 1,
       scope: { ...state.scope, references: [...state.scope.references, url].slice(-64) },
     });
-    this.packIntakes.set(window, updated);
+    this.setPackIntake(window, updated);
     this.pendingPackIntakeReviews.delete(window);
     return structuredClone(updated);
   }
@@ -645,6 +681,12 @@ export class PackCreatorWorkspaceService {
     messageId: string,
   ): Promise<PackIntakeStateV1> {
     const review = active.review;
+    const activity = this.createPackChatActivityEmitter(window, review.reviewId, {
+      kind: "pack-intake",
+      intakeId: review.intakeId,
+      intakeRevision: review.revision,
+    });
+    activity.emitStart();
     try {
       if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
       if (!this.options.model.generatePackIntakeResponse ||
@@ -655,27 +697,31 @@ export class PackCreatorWorkspaceService {
         review.prompt,
         review.modelId,
         active.controller.signal,
+        active.context,
+        (update) => activity.emitUpdate(update),
+        (delta) => activity.emitDelta(delta),
       );
       if (active.controller.signal.aborted) throw new Error("Pack Chat request stopped.");
       const response = packIntakeResponseSchemaV1.parse(raw);
       let a2uiSurface: PackIntakeStateV1["messages"][number]["a2uiSurface"];
       let a2uiUnavailable = false;
       if (response.a2uiMessages.length) {
-        try {
-          const batch = response.a2uiMessages.map((message) => JSON.parse(message) as unknown);
-          const validated = validateA2UIBatch(batch, review.reviewId, String(review.revision));
-          if (validated.surface) {
-            a2uiSurface = {
-              requestId: review.reviewId,
-              intakeId: review.intakeId,
-              intakeRevision: review.revision,
-              sequence: validated.surface.sequence,
-              surfaceId: validated.surface.surfaceId,
-              root: "root",
-              components: validated.surface.components,
-            };
-          }
-        } catch {
+        const validated = validateA2UIMessageStrings(
+          response.a2uiMessages,
+          review.reviewId,
+          String(review.revision),
+        );
+        if (validated?.surface) {
+          a2uiSurface = {
+            requestId: review.reviewId,
+            intakeId: review.intakeId,
+            intakeRevision: review.revision,
+            sequence: validated.surface.sequence,
+            surfaceId: validated.surface.surfaceId,
+            root: "root",
+            components: validated.surface.components,
+          };
+        } else if (!validated) {
           a2uiUnavailable = true;
         }
       }
@@ -685,11 +731,37 @@ export class PackCreatorWorkspaceService {
         throw new Error("The Pack intake changed before the response arrived.");
       }
       const explicitReferences = this.extractPackIntakeReferences(review.message);
-      const references = Array.from(new Set([...current.scope.references, ...explicitReferences])).slice(-64);
-      const productName = response.scope.productName ?? current.scope.productName;
-      const surfaces = response.scope.surfaces ?? current.scope.surfaces;
-      const version = response.scope.version ?? current.scope.version ?? "";
-      const intendedContents = response.scope.intendedContents ?? current.scope.intendedContents ?? "";
+      const inferredReferences = (response.scope.references ?? [])
+        .flatMap((reference) => this.extractPackIntakeReferences(reference));
+      const references = active.canvasToolUpdated
+        ? current.scope.references
+        : Array.from(new Set([
+            ...current.scope.references,
+            ...explicitReferences,
+            ...inferredReferences,
+          ])).slice(-64);
+      const productName = active.canvasToolUpdated
+        ? current.scope.productName
+        : response.scope.productName ?? current.scope.productName;
+      const surfaces = active.canvasToolUpdated
+        ? current.scope.surfaces
+        : response.scope.surfaces ?? current.scope.surfaces;
+      const version = active.canvasToolUpdated
+        ? current.scope.version ?? ""
+        : normalizePackVersion(response.scope.version) ?? current.scope.version ?? "";
+      const intendedContents = active.canvasToolUpdated
+        ? current.scope.intendedContents ?? ""
+        : response.scope.intendedContents ?? current.scope.intendedContents ?? "";
+      if (!active.canvasToolUpdated &&
+          response.kind && response.scope.kind && response.kind !== response.scope.kind) {
+        throw new Error("Pack Chat returned conflicting content types.");
+      }
+      const responseKind = active.canvasToolUpdated ? current.kind : response.scope.kind ?? response.kind;
+      const inferredKind = responseKind ?? (
+        /\bpack\b/iu.test(review.message) && /\bicons?\b/iu.test(review.message)
+          ? "icons"
+          : current.kind
+      );
       if (a2uiSurface) {
         a2uiSurface.intakeRevision = current.revision + 1;
       }
@@ -705,8 +777,9 @@ export class PackCreatorWorkspaceService {
       };
       const updated = packIntakeStateSchemaV1.parse({
         ...current,
+        kind: inferredKind,
         revision: current.revision + 1,
-        draft: "",
+        draft: active.preserveDraft ? current.draft : "",
         scope: { productName, surfaces, references, version, intendedContents },
         messages: [
           ...current.messages.map((message) => message.messageId === messageId
@@ -715,20 +788,24 @@ export class PackCreatorWorkspaceService {
           assistantMessage,
         ].slice(-200),
       });
-      this.packIntakes.set(window, updated);
+      this.setPackIntake(window, updated);
+      activity.emitTerminal("complete", updated.messages.at(-1)?.text);
       return structuredClone(updated);
     } catch (error) {
+      const stopped = active.controller.signal.aborted;
       const current = this.packIntakes.get(window);
       if (!current || current.intakeId !== review.intakeId) {
         throw error;
       }
-      const stopped = active.controller.signal.aborted;
       const message = stopped ? "Pack Chat request stopped."
         : error instanceof Error ? error.message : "Pack Chat request failed.";
+      activity.emitTerminal(stopped ? "stopped" : "error", stopped ? undefined : copilotErrorMessage(error));
       const updated = packIntakeStateSchemaV1.parse({
         ...current,
         revision: current.revision + 1,
-        draft: current.revision === active.stateRevision ? review.message : current.draft,
+        draft: active.preserveDraft
+          ? current.draft
+          : current.draft === review.message ? "" : current.draft,
         messages: [
           ...current.messages.map((entry) => entry.messageId === messageId
             ? { ...entry, status: stopped ? "stopped" as const : "failed" as const }
@@ -743,7 +820,7 @@ export class PackCreatorWorkspaceService {
           },
         ].slice(-200),
       });
-      this.packIntakes.set(window, updated);
+      this.setPackIntake(window, updated);
       return structuredClone(updated);
     } finally {
       if (this.activePackIntakeRequests.get(window) === active) this.activePackIntakeRequests.delete(window);
@@ -762,9 +839,20 @@ export class PackCreatorWorkspaceService {
   private clearPackIntake(window: ReferenceBrowserWindow): void {
     const active = this.activePackIntakeRequests.get(window);
     if (active) active.controller.abort();
+    const state = this.packIntakes.get(window);
+    const owner = this.options.browserOwners.getBrowserBinding(window);
+    if (state && owner?.kind === "pack-intake" && owner.intakeId === state.intakeId) {
+      this.options.browserOwners.clear(window);
+    }
     this.pendingPackIntakeReviews.delete(window);
     this.packIntakes.delete(window);
     this.persistedPackIntakeRevisions.delete(window);
+  }
+
+  private setPackIntake(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void {
+    this.packIntakes.set(window, state);
+    this.options.browserOwners.bindIntake(window, state.intakeId, state.revision);
+    this.options.onIntakeSnapshot?.(window, structuredClone(state));
   }
 
   create(window: ReferenceBrowserWindow, briefValue: unknown): PackWorkspaceSnapshotV1 {
@@ -831,10 +919,11 @@ export class PackCreatorWorkspaceService {
       if (state.kind === "icons") {
         const iconCollections = this.options.getIconCollections?.();
         if (!iconCollections) throw new Error("The icon Pack workspace is unavailable.");
-        const version = state.scope.version?.trim();
-        if (!state.scope.productName.trim() || !version || !state.scope.intendedContents?.trim()) {
+        if (!state.scope.productName.trim() || !state.scope.version?.trim() || !state.scope.intendedContents?.trim()) {
           throw new Error("Confirm the collection name, version, and intended contents in Pack Chat before creating it.");
         }
+        const version = normalizePackVersion(state.scope.version);
+        if (!version) throw new Error(packVersionFieldError);
         snapshot = await iconCollections.create(window, packIconCollectionIntakeSchemaV2.parse({
           schemaVersion: 2,
           productName: state.scope.productName.trim(),
@@ -969,6 +1058,334 @@ export class PackCreatorWorkspaceService {
     return workspace ? workspace.service.currentSnapshot() : null;
   }
 
+  canvasTools(window: ReferenceBrowserWindow): Tool[] {
+    const initialOwner = this.options.browserOwners.getBrowserBinding(window);
+    const ownerGeneration = initialOwner?.ownerGeneration ?? -1;
+    const ownerKey = initialOwner
+      ? initialOwner.kind === "pack-intake"
+        ? `intake:${initialOwner.intakeId}`
+        : `workspace:${initialOwner.workspaceId}`
+      : null;
+    const assertOwner = () => {
+      const current = this.options.browserOwners.getBrowserBinding(window);
+      const currentKey = current
+        ? current.kind === "pack-intake"
+          ? `intake:${current.intakeId}`
+          : `workspace:${current.workspaceId}`
+        : null;
+      if (!ownerKey || currentKey !== ownerKey ||
+          current?.ownerGeneration !== ownerGeneration) {
+        throw new Error("The Pack canvas owner changed.");
+      }
+      return current!;
+    };
+    const read = async () => {
+      assertOwner();
+      const intake = this.currentPackIntake(window);
+      if (intake) return {
+        canvasType: "pack-intake",
+        canvasId: intake.intakeId,
+        revision: intake.revision,
+        state: intake.scope,
+      };
+      const workspace = this.currentPackChatWorkspace(window);
+      if (!workspace) throw new Error("The Pack Canvas is unavailable.");
+      if (workspace.kind === "icons") {
+        const snapshot = this.requireIconPackChatSnapshot(window, workspace,
+          packChatBinding(workspace.service.currentSnapshot(window)!));
+        return {
+          canvasType: "pack-icons",
+          canvasId: snapshot.workspaceId,
+          revision: snapshot.revision,
+          state: {
+            brief: snapshot.brief,
+            references: snapshot.references,
+            assets: snapshot.assets.map(({ assetId, name, selected }) => ({ assetId, name, selected })),
+          },
+        };
+      }
+      const snapshot = workspace.workspace.service.currentSnapshot();
+      return {
+        canvasType: "pack-components",
+        canvasId: snapshot.workspaceId,
+        revision: snapshot.revision,
+        state: { brief: snapshot.brief, references: await this.options.store.listReferences(snapshot.workspaceId) },
+      };
+    };
+    const capabilities = () => {
+      const state = this.currentPackIntake(window) ? "pack-intake"
+        : this.currentPackChatWorkspace(window)?.kind === "icons" ? "pack-icons" : "pack-components";
+      const actions = state === "pack-intake"
+        ? ["set-scope"]
+        : state === "pack-icons"
+          ? ["update-brief", "select-icons", "set-source", "acquire-icons", "review-rights"]
+          : ["set-brief", "add-reference", "remove-reference", "capture", "review-rights", "validate", "build", "accept"];
+      const objectSchema = (properties: Record<string, unknown>, required: string[]) => ({
+        type: "object",
+        properties,
+        required,
+        additionalProperties: false,
+      });
+      const inputSchemas: Record<string, Record<string, unknown>> = {
+        "set-scope": objectSchema({
+          kind: { type: "string", enum: ["components", "icons"] },
+          productName: { type: "string" },
+          surfaces: { type: "array", items: { type: "string" } },
+          references: { type: "array", items: { type: "string", format: "uri" } },
+          version: { type: "string" },
+          intendedContents: { type: "string" },
+        }, ["productName", "surfaces", "references"]),
+        "update-brief": objectSchema({
+          version: { type: "string" },
+          intendedContents: { type: "string" },
+          references: { type: "array", items: { type: "string", format: "uri" } },
+          sourceLabel: { type: "string" },
+        }, ["version", "intendedContents", "references", "sourceLabel"]),
+        "select-icons": objectSchema({
+          assetIds: { type: "array", items: { type: "string" }, minItems: 1 },
+        }, ["assetIds"]),
+        "set-source": objectSchema({ sourceLabel: { type: "string" } }, ["sourceLabel"]),
+        "set-brief": objectSchema({ brief: { type: "object", additionalProperties: true } }, ["brief"]),
+        "add-reference": objectSchema({ url: { type: "string", format: "uri" } }, ["url"]),
+        "remove-reference": objectSchema({ referenceId: { type: "string" } }, ["referenceId"]),
+        "acquire-icons": objectSchema({
+          sourceLabel: { type: "string" },
+          pageUrl: { type: "string", format: "uri" },
+          inventoryHash: { type: "string", pattern: "^[a-f0-9]{64}$" },
+          expectedCount: { type: "integer", minimum: 1 },
+        }, ["sourceLabel", "pageUrl", "inventoryHash", "expectedCount"]),
+        capture: objectSchema({
+          referenceId: { type: "string" },
+          surfaceId: { type: "string" },
+          profileId: { type: "string" },
+          stateDescription: { type: "string" },
+        }, ["referenceId", "surfaceId", "profileId", "stateDescription"]),
+        "review-rights": objectSchema({
+          licenseText: { type: "string" },
+          restrictions: { type: "array", items: { type: "string" }, minItems: 1 },
+          attribution: { type: "string" },
+        }, ["licenseText", "restrictions", "attribution"]),
+        validate: objectSchema({}, []),
+        build: objectSchema({}, []),
+        accept: objectSchema({}, []),
+      };
+      return {
+        canvasType: state,
+        actions: actions.map((name) => ({
+          name,
+          inputSchema: inputSchemas[name] ?? objectSchema({}, []),
+          approvalRequired: /^(acquire|capture|review-rights|validate|build|accept)/u.test(name),
+        })),
+      };
+    };
+    const invoke = async (raw: unknown) => {
+      const request = z.strictObject({
+        action: z.string().min(1).max(64),
+        input: z.record(z.string(), z.unknown()),
+        expectedRevision: z.number().int().nonnegative(),
+      }).parse(raw);
+      assertOwner();
+      const actionNames = capabilities().actions.map((action) => action.name);
+      if (!actionNames.includes(request.action)) {
+        throw new Error("Unknown Pack Canvas action.");
+      }
+      if (/^(acquire|capture|review-rights|validate|build|accept)/u.test(request.action)) {
+        const current = await read();
+        if (request.expectedRevision !== current.revision) {
+          throw new Error("The Pack Canvas revision is stale.");
+        }
+        const schemas: Record<string, z.ZodType> = {
+          "acquire-icons": z.strictObject({
+            sourceLabel: packTextSchema,
+            pageUrl: z.string().url(),
+            inventoryHash: z.string().regex(/^[a-f0-9]{64}$/u),
+            expectedCount: z.number().int().positive(),
+          }),
+          capture: z.strictObject({
+            referenceId: packIdSchema,
+            surfaceId: packIdSchema,
+            profileId: packIdSchema,
+            stateDescription: packTextSchema,
+          }),
+          "review-rights": z.strictObject({
+            licenseText: packTextSchema,
+            restrictions: z.array(packTextSchema).min(1),
+            attribution: packTextSchema,
+          }),
+          validate: z.strictObject({}),
+          build: z.strictObject({}),
+          accept: z.strictObject({}),
+        };
+        schemas[request.action]?.parse(request.input);
+        return JSON.stringify({
+          status: "approval-required",
+          action: request.action,
+          expectedRevision: request.expectedRevision,
+          input: request.input,
+        });
+      }
+      const intake = this.currentPackIntake(window);
+      if (intake) {
+        if (request.action !== "set-scope") throw new Error("Unknown Pack Canvas action.");
+        if (request.expectedRevision !== intake.revision) throw new Error("The Pack Canvas revision is stale.");
+        const parsed = packIntakeScopeSchemaV1.extend({
+          kind: z.enum(["components", "icons"]).optional(),
+        }).strict().parse(request.input);
+        const { kind, ...scope } = parsed;
+        await this.updatePackIntakeScopeForAgent(window, intake.intakeId, scope, kind);
+        return JSON.stringify({ status: "applied", state: await read() });
+      }
+      const workspace = this.currentPackChatWorkspace(window);
+      if (!workspace) throw new Error("The Pack Canvas is unavailable.");
+      if (workspace.kind === "icons") {
+        const snapshot = this.requireIconPackChatSnapshot(window, workspace,
+          packChatBinding(workspace.service.currentSnapshot(window)!));
+        if (request.expectedRevision !== snapshot.revision) throw new Error("The Pack Canvas revision is stale.");
+        if (request.action === "update-brief") {
+          const input = z.strictObject({
+            version: packVersionSchema,
+            intendedContents: packTextSchema,
+            references: z.array(z.string().url()).max(128),
+            sourceLabel: z.string().trim().min(1).max(2048),
+          }).parse(request.input);
+          await workspace.service.updateBrief(window, {
+            binding: iconWorkspaceBinding(snapshot),
+            ...input,
+          });
+        } else if (request.action === "select-icons") {
+          const input = z.strictObject({ assetIds: z.array(packIdSchema).min(1) }).parse(request.input);
+          await workspace.service.selectAssets(window, {
+            binding: iconWorkspaceBinding(snapshot),
+            assetIds: input.assetIds,
+          });
+        } else if (request.action === "set-source") {
+          const input = z.strictObject({ sourceLabel: packTextSchema }).parse(request.input);
+          await workspace.service.updateBrief(window, {
+            binding: iconWorkspaceBinding(snapshot),
+            version: snapshot.brief.version,
+            intendedContents: snapshot.brief.intendedContents,
+            references: snapshot.references.map((item) => item.url),
+            sourceLabel: input.sourceLabel,
+          });
+        } else {
+          throw new Error("Unknown Pack Canvas action.");
+        }
+        this.refreshActivePackChatBinding(window, workspace);
+      } else {
+        const snapshot = workspace.workspace.service.currentSnapshot();
+        if (request.expectedRevision !== snapshot.revision) throw new Error("The Pack Canvas revision is stale.");
+        if (request.action === "set-brief") {
+          const input = z.strictObject({ brief: packBriefSchemaV1 }).parse(request.input);
+          workspace.workspace.service.updateBrief(input.brief, workspaceBinding(snapshot));
+          await workspace.workspace.service.saveBrief(
+            workspaceBinding(workspace.workspace.service.currentSnapshot()),
+            () => this.assertPackChatWorkspaceCurrent(
+              window,
+              workspace,
+              workspaceBinding(snapshot),
+            ),
+          );
+        } else if (request.action === "add-reference") {
+          const input = z.strictObject({ url: z.string().url() }).parse(request.input);
+          const owner = this.options.browserOwners.getBinding(window);
+          if (!owner) throw new Error("The Pack Canvas owner changed.");
+          await this.saveReference(window, input.url, {
+            workspaceId: owner.workspaceId,
+            revision: owner.revision,
+            ownerGeneration: owner.ownerGeneration,
+          });
+        } else if (request.action === "remove-reference") {
+          const input = z.strictObject({ referenceId: packIdSchema }).parse(request.input);
+          if (!snapshot.brief.sourceIds.includes(input.referenceId)) {
+            throw new Error("The Pack reference is no longer in scope.");
+          }
+          workspace.workspace.service.updateBrief({
+            ...snapshot.brief,
+            sourceIds: snapshot.brief.sourceIds.filter((id: string) => id !== input.referenceId),
+          }, workspaceBinding(snapshot));
+          await workspace.workspace.service.saveBrief(
+                  workspaceBinding(workspace.workspace.service.currentSnapshot()),
+                  () => this.assertPackChatWorkspaceCurrent(window, workspace, workspaceBinding(snapshot)),
+          );
+        } else {
+          throw new Error("Unknown Pack Canvas action.");
+        }
+        this.refreshActivePackChatBinding(window, workspace);
+      }
+      return JSON.stringify({ status: "applied", state: await read() });
+    };
+    const tool = (name: string, description: string, handler: (args: unknown) => Promise<string>): Tool => ({
+      name,
+      description,
+      parameters: {
+        type: "object",
+        properties: name === "canvas_invoke_action"
+          ? {
+              action: { type: "string" },
+              input: { type: "object", additionalProperties: true },
+              expectedRevision: { type: "integer", minimum: 0 },
+            }
+          : {},
+        required: name === "canvas_invoke_action"
+          ? ["action", "input", "expectedRevision"] : [],
+        additionalProperties: false,
+      },
+      skipPermission: true,
+      handler: async (args) => {
+        try {
+          return await handler(args);
+        } catch (error) {
+          return {
+            textResultForLlm: error instanceof Error ? error.message : String(error),
+            resultType: "failure",
+          };
+        }
+      },
+    });
+    return [
+      tool("canvas_list_capabilities", "List actions for the current Pack Canvas.", async () =>
+        JSON.stringify(capabilities())),
+      tool("canvas_get_state", "Read the current Pack Canvas state and revision.", async () =>
+        JSON.stringify(await read())),
+      tool("canvas_invoke_action", "Run one validated action on the current Pack Canvas.", invoke),
+    ];
+  }
+
+  private async updatePackIntakeScopeForAgent(
+    window: ReferenceBrowserWindow,
+    intakeId: string,
+    scope: PackIntakeScopeV1,
+    kind?: PackIntakeStateV1["kind"],
+  ): Promise<void> {
+    const current = this.requirePackIntake(window, intakeId);
+    const updated = packIntakeStateSchemaV1.parse({
+      ...current,
+      kind: kind ?? current.kind,
+      revision: current.revision + 1,
+      scope,
+    });
+    this.setPackIntake(window, updated);
+    const active = this.activePackIntakeRequests.get(window);
+    if (active) {
+      active.stateRevision = updated.revision;
+      active.review.revision = updated.revision;
+      active.canvasToolUpdated = true;
+    }
+  }
+
+  private refreshActivePackChatBinding(
+    window: ReferenceBrowserWindow,
+    workspace: PackChatWorkspace,
+  ): void {
+    const active = this.activePackChatRequests.get(window);
+    if (!active || active.workspace !== workspace) return;
+    active.canvasToolUpdated = true;
+    const current = workspace.kind === "icons"
+      ? iconWorkspaceBinding(workspace.service.currentSnapshot(window)!)
+      : workspaceBinding(workspace.workspace.service.currentSnapshot());
+    active.review.binding = current;
+  }
+
   async saveReference(window: ReferenceBrowserWindow, address: string, expected: PackWorkspaceOwner): Promise<string> {
     const workspace = this.requireWorkspace(window);
     const owner = this.options.browserOwners.getBinding(window);
@@ -991,7 +1408,24 @@ export class PackCreatorWorkspaceService {
     return referenceId;
   }
 
-  async resolveReference(binding: PackBrowserOwnerBinding, referenceId: string): Promise<string> {
+  private iconReferences(window: ReferenceBrowserWindow, workspaceId: string, revision: number) {
+    if (this.openWorkspaces.has(window)) return null;
+    const snapshot = this.options.getIconCollections?.()?.currentSnapshot(window);
+    if (!snapshot) return null;
+    if (snapshot.workspaceId !== workspaceId || snapshot.revision !== revision) {
+      throw new Error("The Pack workspace owner changed.");
+    }
+    return snapshot.references;
+  }
+
+  async resolveReference(binding: PackWorkspaceBrowserOwnerBinding, referenceId: string): Promise<string> {
+    const iconReferences = this.iconReferences(binding.window, binding.workspaceId, binding.revision);
+    if (iconReferences) {
+      this.options.browserOwners.assertCurrent(binding);
+      const reference = iconReferences.find((item) => item.referenceId === referenceId);
+      if (!reference) throw new Error("The Pack reference was not found.");
+      return reference.url;
+    }
     const workspace = this.requireWorkspace(binding.window);
     const snapshot = workspace.service.currentSnapshot();
     if (snapshot.workspaceId !== binding.workspaceId || snapshot.revision !== binding.revision) {
@@ -1008,6 +1442,16 @@ export class PackCreatorWorkspaceService {
   }
 
   async listReferences(window: ReferenceBrowserWindow, expected: PackWorkspaceOwner): Promise<Array<{ referenceId: string; url: string }>> {
+    const iconReferences = this.iconReferences(window, expected.workspaceId, expected.revision);
+    if (iconReferences) {
+      const owner = this.options.browserOwners.getBinding(window);
+      if (!owner || owner.workspaceId !== expected.workspaceId || owner.revision !== expected.revision ||
+          owner.ownerGeneration !== expected.ownerGeneration) {
+        throw new Error("The Pack workspace owner changed.");
+      }
+      this.options.browserOwners.assertCurrent(owner);
+      return iconReferences.map(({ referenceId, url }) => ({ referenceId, url }));
+    }
     const workspace = this.requireWorkspace(window);
     const owner = this.options.browserOwners.getBinding(window);
     if (!owner || owner.workspaceId !== workspace.service.currentSnapshot().workspaceId ||
@@ -1581,6 +2025,9 @@ export class PackCreatorWorkspaceService {
     const request = packChatPrepareRequestSchemaV1.parse(requestValue);
     const workspace = this.requirePackChatWorkspace(window, request.binding);
     this.assertPackChatMigrationComplete(window, request.binding.workspaceId);
+    if (this.activePackChatRequests.has(window)) {
+      throw new Error("A Pack Chat request is already running.");
+    }
     if (!this.options.isCopilotReady()) throw new Error("Connect Copilot to continue setup.");
     const generateResponse = workspace.kind === "icons"
       ? this.options.model.generateIconPackChatResponse
@@ -1590,7 +2037,7 @@ export class PackCreatorWorkspaceService {
     }
     await this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
       ...current,
-      draft: request.message,
+      draft: request.preserveDraft ? current.draft : request.message,
     }));
     const state = await this.options.store.loadChat(
       request.binding.workspaceId,
@@ -1706,7 +2153,7 @@ export class PackCreatorWorkspaceService {
       modelId: request.modelId,
       contextSummary,
       evidence: reviewEvidence,
-      prompt,
+      prompt: request.message,
     });
     this.assertPackChatWorkspaceCurrent(window, workspace, request.binding);
     this.clearPendingPackChatReview(window);
@@ -1716,6 +2163,8 @@ export class PackCreatorWorkspaceService {
       stateRevision: state.revision,
       attachments,
       evidence,
+      context: prompt,
+      preserveDraft: request.preserveDraft ?? false,
     });
     return review;
   }
@@ -1731,37 +2180,59 @@ export class PackCreatorWorkspaceService {
       throw new Error("Review the current Pack Chat message before sending.");
     }
     if (this.activePackChatRequests.has(window)) throw new Error("A Pack Chat request is already running.");
-    const saved = await this.options.store.loadChat(
-      request.binding.workspaceId,
-      this.packChatKind(workspace),
-    );
-    if (saved.revision !== pending.stateRevision || saved.draft !== pending.review.message) {
-      throw new Error("The Pack Chat task changed. Review it again before sending.");
+    if (this.acceptingPackChatChangeSets.has(window)) {
+      throw new Error("Wait for the current Pack Chat approval to finish before sending.");
     }
     const active: ActivePackChatRequest = {
       ...pending,
       controller: new AbortController(),
       completion: null,
+      canvasToolUpdated: false,
     };
-    this.pendingPackChatReviews.delete(window);
     this.activePackChatRequests.set(window, active);
+    active.completion = this.admitPackChat(window, workspace, pending, active);
+    return active.completion;
+  }
+
+  private async admitPackChat(
+    window: ReferenceBrowserWindow,
+    workspace: PackChatWorkspace,
+    pending: PendingPackChatReview,
+    active: ActivePackChatRequest,
+  ): Promise<PackChatStateV1> {
+    const { review } = pending;
+    const saved = await this.options.store.loadChat(
+      review.binding.workspaceId,
+      this.packChatKind(workspace),
+    ).catch((error) => {
+      if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
+      throw error;
+    });
     try {
-      await this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
+      if (saved.revision !== pending.stateRevision ||
+          (!pending.preserveDraft && saved.draft !== review.message)) {
+        throw new Error("The Pack Chat task changed. Review it again before sending.");
+      }
+      await this.mutatePackChat(window, review.binding.workspaceId, (current) => ({
         ...current,
+        changeSets: current.changeSets.map((changeSet) =>
+          changeSet.status === "proposed"
+            ? { ...changeSet, status: "stale" as const }
+            : changeSet),
         messages: [...current.messages, {
           messageId: `message-${randomUUID()}`,
-          requestId: pending.review.reviewId,
+          requestId: review.reviewId,
           role: "user" as const,
-          text: pending.review.message,
+          text: review.message,
           status: "sending" as const,
           createdAt: new Date().toISOString(),
         }].slice(-200),
       }));
     } catch (error) {
-      this.activePackChatRequests.delete(window);
-      this.clearPreparedPackChat(active);
+      if (this.activePackChatRequests.get(window) === active) this.activePackChatRequests.delete(window);
       throw error;
     }
+    if (this.pendingPackChatReviews.get(window) === pending) this.pendingPackChatReviews.delete(window);
     active.completion = this.runPackChatRequest(window, active);
     return active.completion;
   }
@@ -1800,6 +2271,27 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     requestValue: unknown,
   ): Promise<PackChatStateV1> {
+    if (this.activePackChatRequests.has(window)) {
+      throw new Error("Stop or wait for the current Pack Chat request before approving a change.");
+    }
+    if (this.acceptingPackChatChangeSets.has(window)) {
+      throw new Error("Wait for the current Pack Chat approval to finish.");
+    }
+    const operation = this.acceptPackChatChangeSetCore(window, requestValue);
+    this.acceptingPackChatChangeSets.set(window, operation);
+    try {
+      return await operation;
+    } finally {
+      if (this.acceptingPackChatChangeSets.get(window) === operation) {
+        this.acceptingPackChatChangeSets.delete(window);
+      }
+    }
+  }
+
+  private async acceptPackChatChangeSetCore(
+    window: ReferenceBrowserWindow,
+    requestValue: unknown,
+  ): Promise<PackChatStateV1> {
     const request = packChatChangeSetRequestSchemaV1.parse(requestValue);
     const workspace = this.requirePackChatWorkspace(window, request.binding);
     this.assertPackChatMigrationComplete(window, request.binding.workspaceId);
@@ -1809,7 +2301,13 @@ export class PackCreatorWorkspaceService {
     );
     const changeSet = state.changeSets.find((item) => item.changeSetId === request.changeSetId);
     if (!changeSet || changeSet.status !== "proposed") throw new Error("The Pack change set is no longer available.");
+    const proposalMessageIndex = state.messages.findIndex((message) =>
+      message.role === "user" && message.requestId === changeSet.requestId);
+    const latestUserMessageIndex = state.messages
+      .map((message) => message.role === "user").lastIndexOf(true);
+    const historical = proposalMessageIndex >= 0 && latestUserMessageIndex > proposalMessageIndex;
     const stale = !samePackChatBinding(changeSet.binding, request.binding) ||
+      historical ||
       ("brief" in changeSet && changeSet.briefHash !== packBriefHash(changeSet.brief)) ||
       ("change" in changeSet && changeSet.changeHash !== packChatChangeHash(changeSet.change));
     if (stale) {
@@ -1822,7 +2320,23 @@ export class PackCreatorWorkspaceService {
     if (workspace.kind === "icons") {
       if (!("change" in changeSet)) throw new Error("The icon Pack response is invalid.");
       const snapshot = this.requireIconPackChatSnapshot(window, workspace, request.binding);
-      if (changeSet.change.kind === "select-icons") {
+      if (changeSet.change.kind === "update-brief") {
+        await workspace.service.updateBrief(window, {
+          binding: request.binding,
+          version: changeSet.change.version,
+          intendedContents: changeSet.change.intendedContents,
+          references: changeSet.change.references,
+          sourceLabel: changeSet.change.sourceLabel,
+        });
+      } else if (changeSet.change.kind === "set-source-label") {
+        await workspace.service.updateBrief(window, {
+          binding: request.binding,
+          version: snapshot.brief.version,
+          intendedContents: snapshot.brief.intendedContents,
+          references: snapshot.references.map((reference) => reference.url),
+          sourceLabel: changeSet.change.sourceLabel,
+        });
+      } else if (changeSet.change.kind === "select-icons") {
         const available = new Set(snapshot.assets.map((asset) => asset.assetId));
         if (changeSet.change.assetIds.some((assetId) => !available.has(assetId))) {
           throw new Error("The icon selection proposal refers to an asset outside this collection.");
@@ -1856,6 +2370,20 @@ export class PackCreatorWorkspaceService {
         if (!snapshot.assets.some((asset) => asset.assetId === change.assetId && asset.selected)) {
           throw new Error("Select the source icon before accepting its rights details.");
         }
+      } else if (changeSet.change.kind === "acquire-browser-assets") {
+        await workspace.service.addBrowserAssets(window, {
+          binding: request.binding,
+          sourceLabel: changeSet.change.sourceLabel,
+          assets: changeSet.change.assets,
+        });
+      } else if (changeSet.change.kind === "acquire-browser-inventory") {
+        await workspace.service.addBrowserInventory(window, {
+          binding: request.binding,
+          sourceLabel: changeSet.change.sourceLabel,
+          pageUrl: changeSet.change.pageUrl,
+          inventoryHash: changeSet.change.inventoryHash,
+          expectedCount: changeSet.change.expectedCount,
+        });
       }
       this.assertIconPackChatOwnerCurrent(window, workspace, request.binding.workspaceId);
     } else if ("brief" in changeSet) {
@@ -1950,8 +2478,21 @@ export class PackCreatorWorkspaceService {
       request.binding.workspaceId,
       this.packChatKind(workspace),
     );
-    if (!state.changeSets.some((item) => item.changeSetId === request.changeSetId)) {
+    const changeSet = state.changeSets.find((item) => item.changeSetId === request.changeSetId);
+    if (!changeSet) {
       throw new Error("The Pack change set is no longer available.");
+    }
+    const proposalMessageIndex = state.messages.findIndex((message) =>
+      message.role === "user" && message.requestId === changeSet.requestId);
+    const latestUserMessageIndex = state.messages
+      .map((message) => message.role === "user").lastIndexOf(true);
+    if (changeSet.status === "proposed" && proposalMessageIndex >= 0 &&
+        latestUserMessageIndex > proposalMessageIndex) {
+      return this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
+        ...current,
+        changeSets: current.changeSets.map((item) =>
+          item.changeSetId === changeSet.changeSetId ? { ...item, status: "stale" } : item),
+      }));
     }
     return this.mutatePackChat(window, request.binding.workspaceId, (current) => ({
       ...current,
@@ -1967,7 +2508,14 @@ export class PackCreatorWorkspaceService {
     active: ActivePackChatRequest,
   ): Promise<PackChatStateV1> {
     const { workspace, review } = active;
+    const activity = this.createPackChatActivityEmitter(window, review.reviewId, {
+      kind: "pack-workspace",
+      workspaceKind: workspace.kind === "icons" ? "icons" : "components",
+      binding: review.binding,
+    });
+    activity.emitStart();
     try {
+      if (active.controller.signal.aborted) throw new Error("Pack Chat request stopped.");
       this.assertPackChatWorkspaceCurrent(window, workspace, review.binding);
       const model = workspace.kind === "icons"
         ? this.options.model.generateIconPackChatResponse
@@ -1981,12 +2529,18 @@ export class PackCreatorWorkspaceService {
           review.prompt,
           review.modelId,
           active.controller.signal,
+          active.context,
+          (update) => activity.emitUpdate(update),
+          (delta) => activity.emitDelta(delta),
         )
         : await this.options.model.generatePackChatResponse!(
           review.prompt,
           review.modelId,
           active.attachments,
           active.controller.signal,
+          active.context,
+          (update) => activity.emitUpdate(update),
+          (delta) => activity.emitDelta(delta),
         );
       if (active.controller.signal.aborted) throw new Error("Pack Chat request stopped.");
       this.assertPackChatWorkspaceCurrent(window, workspace, review.binding);
@@ -2011,6 +2565,12 @@ export class PackCreatorWorkspaceService {
           } else if (change.kind === "review-rights" && !snapshot.assets.some((asset) =>
             asset.assetId === change.assetId && asset.selected)) {
             throw new Error("The rights proposal refers to an unselected icon.");
+          } else if (change.kind === "acquire-browser-assets" &&
+              (!change.assets.length || change.assets.some((asset) => !asset.selector || !asset.name))) {
+            throw new Error("The browser asset proposal is invalid.");
+          } else if (change.kind === "acquire-browser-inventory" &&
+              change.expectedCount < 1) {
+            throw new Error("The browser inventory proposal is invalid.");
           }
           changeSet = {
             changeSetId: `change-${randomUUID()}`,
@@ -2099,11 +2659,12 @@ export class PackCreatorWorkspaceService {
         ({ surface: a2uiSurface, unavailable: a2uiUnavailable } =
           this.packChatA2UISurface(response.a2uiMessages, review));
       }
+      if (active.canvasToolUpdated) changeSet = null;
       const committed = await this.mutatePackChat(window, review.binding.workspaceId, (state) => {
         this.assertPackChatWorkspaceCurrent(window, workspace, review.binding);
         return {
           ...state,
-          draft: "",
+          draft: active.preserveDraft ? state.draft : "",
           messages: [
             ...state.messages.map((message) => message.requestId === review.reviewId
               ? { ...message, status: "complete" as const }
@@ -2124,14 +2685,18 @@ export class PackCreatorWorkspaceService {
             : state.changeSets,
         };
       });
+      activity.emitTerminal("complete", responseMessage);
       return committed;
     } catch (error) {
       const stopped = active.controller.signal.aborted;
       const message = stopped ? "Pack Chat request stopped."
         : error instanceof Error ? error.message : "Pack Chat request failed.";
+      activity.emitTerminal(stopped ? "stopped" : "error", stopped ? undefined : copilotErrorMessage(error));
       return this.mutatePackChat(window, review.binding.workspaceId, (state) => ({
         ...state,
-        draft: review.message,
+        draft: active.preserveDraft
+          ? state.draft
+          : state.draft === review.message ? "" : state.draft,
         messages: [
           ...state.messages.map((entry) => entry.requestId === review.reviewId && entry.role === "user"
             ? { ...entry, status: stopped ? "stopped" as const : "failed" as const }
@@ -2152,33 +2717,73 @@ export class PackCreatorWorkspaceService {
     }
   }
 
+  private createPackChatActivityEmitter(
+    window: ReferenceBrowserWindow,
+    requestId: string,
+    scope: Extract<ChatTaskBinding, { kind: "pack-intake" | "pack-workspace" }>,
+  ): {
+    emitStart(): void;
+    emitDelta(delta: string): void;
+    emitUpdate(update: PackChatActivityUpdate): void;
+    emitTerminal(type: "complete" | "error" | "stopped", message?: string): void;
+  } {
+    let sequence = 0;
+    let settled = false;
+    const send = (payload: ChatStreamPayload) => {
+      if (settled || window.isDestroyed()) return;
+      const contents = window.webContents as { isDestroyed?(): boolean; send?(channel: string, value: unknown): void } | undefined;
+      if (!contents || contents.isDestroyed?.() || typeof contents.send !== "function") return;
+      const terminal = payload.type === "complete" ||
+        payload.type === "error" || payload.type === "cancelled";
+      try {
+        const event = chatStreamEventSchema.parse({
+          agent: "Pack",
+          requestId,
+          sequence: sequence + 1,
+          binding: scope,
+          ...payload,
+        });
+        sequence += 1;
+        contents.send(chatStreamChannel, event);
+        if (terminal) settled = true;
+      } catch (error) {
+        if (terminal) settled = true;
+        console.error("Chat stream delivery failed:", { requestId, error });
+      }
+    };
+    return {
+      emitStart: () => send({ type: "start" }),
+      emitDelta: (delta) => send({ type: "delta", delta }),
+      emitUpdate: (update) => send(update),
+      emitTerminal: (type, message) => send(type === "stopped"
+        ? { type: "cancelled" }
+        : { type, message: message ?? "" }),
+    };
+  }
+
   private packChatA2UISurface(
     messages: string[] | undefined,
     review: PackChatReviewV1,
   ): { surface?: PackChatMessageV1["a2uiSurface"]; unavailable: boolean } {
     if (!messages?.length) return { unavailable: false };
-    try {
-      const batch = messages.map((message) => JSON.parse(message) as unknown);
-      const validated = validateA2UIBatch(
-        batch,
-        review.reviewId,
-        String(review.binding.expectedWorkspaceRevision),
-      );
-      if (!validated.surface) return { unavailable: false };
-      return {
-        surface: {
-          requestId: review.reviewId,
-          binding: review.binding,
-          sequence: validated.surface.sequence,
-          surfaceId: validated.surface.surfaceId,
-          root: "root",
-          components: validated.surface.components,
-        },
-        unavailable: false,
-      };
-    } catch {
-      return { unavailable: true };
-    }
+    const validated = validateA2UIMessageStrings(
+      messages,
+      review.reviewId,
+      String(review.binding.expectedWorkspaceRevision),
+    );
+    if (!validated) return { unavailable: true };
+    if (!validated.surface) return { unavailable: false };
+    return {
+      surface: {
+        requestId: review.reviewId,
+        binding: review.binding,
+        sequence: validated.surface.sequence,
+        surfaceId: validated.surface.surfaceId,
+        root: "root",
+        components: validated.surface.components,
+      },
+      unavailable: false,
+    };
   }
 
   private requirePackChatWorkspace(
@@ -2192,6 +2797,7 @@ export class PackCreatorWorkspaceService {
           !sameBinding(binding, iconWorkspaceBinding(iconSnapshot))) {
         throw new Error("The Pack Chat request is stale.");
       }
+
       return { kind: "icons", service: iconService };
     }
     const workspace = this.requireWorkspace(window);
@@ -2199,6 +2805,13 @@ export class PackCreatorWorkspaceService {
       throw new Error("The Pack Chat request is stale.");
     }
     return { kind: "component", workspace };
+  }
+
+  private currentPackChatWorkspace(window: ReferenceBrowserWindow): PackChatWorkspace | null {
+    const component = this.openWorkspaces.get(window);
+    if (component) return { kind: "component", workspace: component };
+    const icons = this.options.getIconCollections?.();
+    return icons?.currentSnapshot(window) ? { kind: "icons", service: icons } : null;
   }
 
   private assertPackChatMigrationComplete(
@@ -2610,13 +3223,17 @@ export class PackCreatorWorkspaceService {
         item.sentAs = "user-message";
       }
     }
+    const instructions = this.options.model.getTaskInstructions?.("pack-candidate") ??
+      formatAgentDisclosure(assembleAgentTaskRuntime("pack-candidate", {
+        agentRuntimeDirectory: resolveAgentRuntimeDirectory(),
+      }));
     const disclosure = packSendDisclosureSchemaV1.parse({
       schemaVersion: 1,
       binding,
       briefHash,
       modelId,
       selectedEvidenceIds: receipts.map((receipt) => receipt.evidenceId),
-      instructions: packCreatorInstructions,
+      instructions,
       responseSchema: packCandidateOutputJsonSchemaV1,
       prompt,
       evidence,
@@ -2727,12 +3344,18 @@ export class PackCreatorWorkspaceService {
   ): void {
     const directory = this.options.iconWorkspaceOwnerDirectory;
     if (directory !== undefined) {
-      this.options.browserOwners.bind(
-        window,
-        snapshot.workspaceId,
-        snapshot.revision,
-        typeof directory === "function" ? directory(snapshot.workspaceId) : directory,
-      );
+      const workspaceDirectory = typeof directory === "function"
+        ? directory(snapshot.workspaceId)
+        : directory;
+      const intake = this.options.browserOwners.getBrowserBinding(window);
+      const owner = intake?.kind === "pack-intake"
+        ? this.options.browserOwners.adoptIntake(
+            window, intake, snapshot.workspaceId, snapshot.revision, workspaceDirectory)
+        : this.options.browserOwners.bind(
+            window, snapshot.workspaceId, snapshot.revision, workspaceDirectory);
+      if (this.options.browserOwners.getBinding(window) !== owner) {
+        throw new Error("The Pack workspace owner changed.");
+      }
     }
     const active = this.activePackChatRequests.get(window);
     if (active?.workspace.kind === "icons" &&
@@ -2938,7 +3561,8 @@ export class PackCreatorWorkspaceService {
       }
       if (pending.size === 0) this.pendingBrowserCaptures.delete(window);
     }
-    const previous = this.options.browserOwners.getBinding(window);
+    const previous = this.options.browserOwners.getBinding(window) ??
+      this.options.browserOwners.getBrowserBinding(window);
     assertPublicationCurrent();
     if (workspace.owner && previous !== workspace.owner) throw new Error("The Pack workspace owner changed.");
     if (previous) this.options.browserOwners.assertCurrent(previous);
@@ -2948,7 +3572,11 @@ export class PackCreatorWorkspaceService {
     assertPublicationCurrent();
     workspace.bindingOwner = true;
     try {
-      const owner = this.options.browserOwners.bind(window, snapshot.workspaceId, snapshot.revision, directory);
+      const intake = this.packIntakes.get(window);
+      const owner = previous?.kind === "pack-intake" && intake?.intakeId === previous.intakeId
+        ? this.options.browserOwners.adoptIntake(
+            window, previous, snapshot.workspaceId, snapshot.revision, directory)
+        : this.options.browserOwners.bind(window, snapshot.workspaceId, snapshot.revision, directory);
       assertPublicationCurrent();
       const boundOwner = this.options.browserOwners.getBinding(window);
       assertPublicationCurrent();
@@ -2968,7 +3596,7 @@ export class PackCreatorWorkspaceService {
     window: ReferenceBrowserWindow,
     workspaceId: string,
     revision: number,
-  ): Extract<ReturnType<PackCreatorBrowserOwnerRegistry["getBinding"]>, { kind: "pack-workspace" }> {
+  ): NonNullable<ReturnType<PackCreatorBrowserOwnerRegistry["getBinding"]>> {
     const owner = this.options.browserOwners.getBinding(window);
     if (!owner || owner.kind !== "pack-workspace" ||
         owner.workspaceId !== workspaceId || owner.revision !== revision) {

@@ -15,6 +15,17 @@ test("navigation reports the actual error and never calls a pending page loaded"
   assert.match(navigationNotice({ ...state, navigationError: 999 })!, /could not load/);
 });
 
+test("loaded pages use a neutral success notice and stale snapshots keep review warnings", async () => {
+  const loaded = { navigationStatus: "loaded" } as ReferenceBrowserStateV3;
+  assert.equal(navigationNotice(loaded), "Page loaded.");
+  assert.doesNotMatch(navigationNotice(loaded)!, /Read it again before review/);
+
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  assert.match(source, /event\.state === "stale" \|\| event\.state === "cancelled"[\s\S]*clearM1dPageData\(\);[\s\S]*m1dBrowserNotice = "The page changed\. Read and review it again\."/);
+  assert.match(source, /The reviewed-page request failed\. Review it again before sending\./);
+  assert.match(source, /if \(!review \|\| !evidence \|\| !review\.maySend \|\| m1dPageReviewDirty\) \{[\s\S]*Update the selected page preview before Chat Send\./);
+});
+
 test("the address bar combines the current URL, page icon, and editable field", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
@@ -27,26 +38,49 @@ test("the address bar combines the current URL, page icon, and editable field", 
   class Element {
     children: Element[] = [];
     attributes = new Map<string, string>();
+    listeners = new Map<string, Array<(event: { preventDefault(): void }) => void>>();
     className = "";
     disabled = false;
     id = "";
     placeholder = "";
+    parentElement: Element | null = null;
+    textContent = "";
+    type = "";
     value = "";
     tagName: string;
     selection: [number, number] = [0, 0];
     constructor(tagName: string) { this.tagName = tagName; }
-    addEventListener() {}
-    append(...children: Element[]) { this.children.push(...children); }
+    addEventListener(name: string, listener: (event: { preventDefault(): void }) => void) {
+      const listeners = this.listeners.get(name) ?? [];
+      listeners.push(listener);
+      this.listeners.set(name, listeners);
+    }
+    dispatch(name: string): void {
+      for (const listener of this.listeners.get(name) ?? []) listener({ preventDefault() {} });
+    }
+    append(...children: Element[]) {
+      for (const child of children) {
+        child.parentElement = this;
+        this.children.push(child);
+      }
+    }
+    click(): void {
+      if (this.tagName === "button" && this.type === "submit") this.parentElement?.dispatch("submit");
+    }
+    pressEnter(): void {
+      if (this.tagName === "input") this.parentElement?.dispatch("submit");
+    }
     setAttribute(name: string, value: string) { this.attributes.set(name, value); }
     getAttribute(name: string) { return this.attributes.get(name) ?? null; }
     setSelectionRange(start: number, end: number) { this.selection = [start, end]; }
   }
+  const submittedAddresses: string[] = [];
   const context = {
     document: { createElement: (tag: string) => new Element(tag) },
     m1dAddressValue: "",
     m1dBrowserOperationPending: false,
     fluentIcon: (_name: string, className: string) => Object.assign(new Element("span"), { className }),
-    submitM1dBrowserAddress: async () => {}
+    submitM1dBrowserAddress: async (value: string) => { submittedAddresses.push(value); }
   };
   const create = runInNewContext(
     `${code}; createM1dReferenceBrowserAddressBar`,
@@ -61,14 +95,24 @@ test("the address bar combines the current URL, page icon, and editable field", 
     address: "https://contoso.com/final",
     navigationStatus: "loaded"
   } as ReferenceBrowserStateV3);
-  const [icon, address] = form.children;
+  const [icon, address, go] = form.children;
   assert.equal(form.getAttribute("aria-label"), "Address and navigation");
-  assert.deepEqual(form.children.map((child) => child.tagName), ["span", "input"]);
+  assert.deepEqual(form.children.map((child) => child.tagName), ["span", "input", "button"]);
   assert.equal(icon?.className, "reference-browser-address-icon");
   assert.equal(address?.id, "m1d-reference-browser-address");
   assert.equal(address?.value, "https://contoso.com/final");
   assert.equal(address?.placeholder, "Enter a URL");
   assert.equal(address?.getAttribute("aria-label"), "Website address");
+  assert.equal(go?.id, "m1d-reference-browser-go");
+  assert.equal(go?.textContent, "Go");
+  assert.equal(go?.type, "submit");
+  assert.equal(go?.getAttribute("aria-label"), "Go");
+  address!.value = "https://example.test/go";
+  go!.click();
+  assert.deepEqual(submittedAddresses, ["https://example.test/go"]);
+  address!.value = "https://example.test/enter";
+  address!.pressEnter();
+  assert.deepEqual(submittedAddresses, ["https://example.test/go", "https://example.test/enter"]);
 
   const emptyForm = create({
     kind: "ready",
@@ -81,6 +125,20 @@ test("the address bar combines the current URL, page icon, and editable field", 
   } as ReferenceBrowserStateV3);
   assert.equal(emptyForm.children[1]?.value, "");
   assert.equal(emptyForm.children[1]?.placeholder, "Enter a URL");
+  assert.equal(emptyForm.children[2]?.textContent, "Go");
+
+  context.m1dBrowserOperationPending = true;
+  const pendingForm = create({
+    kind: "ready",
+    browserId: "browser",
+    ownerGeneration: 1,
+    navigationGeneration: 4,
+    pageRevision: 4,
+    address: "https://contoso.com/pending",
+    navigationStatus: "loaded"
+  } as ReferenceBrowserStateV3);
+  assert.equal(pendingForm.children[1]?.disabled, true);
+  assert.equal(pendingForm.children[2]?.disabled, true);
 });
 
 test("late navigation IPC response cannot overwrite a completed failure", async () => {
@@ -171,6 +229,73 @@ test("completed link and redirect navigation updates the address bar", async () 
   } as ReferenceBrowserStateV3);
 
   assert.equal(context.m1dAddressValue, "https://contoso.com/final");
+});
+
+test("renderer lays out the active Demo and Pack browser tabs and ignores hidden stale events", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "receiveM1dReferenceBrowserState");
+  assert.ok(declaration);
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+  }).outputText;
+  const layouts: string[] = [];
+  const renders: string[] = [];
+  const context = {
+    m1dReferenceBrowserState: null as ReferenceBrowserStateV3 | null,
+    m1dAddressValue: "",
+    m1dBrowserNotice: "",
+    m1dBrowserPaneOpen: false,
+    m1dBrowserTabActive: false,
+    m1dBrowserCleanup: {
+      activate: () => {},
+      remember: () => {},
+    },
+    m1dInitializedViewports: new Set<string>(),
+    m1dBrowserAgentState: { sharing: false, viewport: { id: "desktop-1440" } },
+    browserViewportPresets: [{ id: "desktop-1440" }],
+    window: { demoCreator: { browserAgent: {
+      selectViewport: async () => ({ browserId: null, sharing: false, error: null }),
+    } } },
+    packScreen: false,
+    packChatWorkspaceSnapshot: null,
+    requestAnimationFrame: (callback: () => void) => callback(),
+    layoutM1dReferenceBrowser: async () => {
+      const state = context.m1dReferenceBrowserState;
+      if (state) layouts.push(state.browserId);
+    },
+    navigationNotice: () => null,
+    clearM1dPageData: () => {},
+    updateM1dCleanupButton: () => {},
+    updateM1dReferenceBrowserPanel: () => {},
+    render: () => renders.push(context.m1dReferenceBrowserState?.browserId ?? "none"),
+    continuePackIntakeInWorkspace: async () => {},
+  };
+  const receive = runInNewContext(
+    `${code}; receiveM1dReferenceBrowserState`,
+    context
+  ) as (state: ReferenceBrowserStateV3) => void;
+  const base = {
+    kind: "ready", ownerGeneration: 3, navigationGeneration: 1,
+    pageRevision: 1, navigationStatus: "loaded", controlEpoch: 1,
+    overlayEpoch: 0, connection: null, popupStatus: "none",
+    visible: true, overlayHidden: false,
+  };
+  receive({ ...base, active: true, browserId: "demo-a", address: "https://a.test/" } as ReferenceBrowserStateV3);
+  context.packScreen = true;
+  receive({ ...base, active: true, browserId: "pack-b", address: "https://b.test/" } as ReferenceBrowserStateV3);
+  receive({ ...base, active: false, browserId: "pack-a", address: "https://a.test/" } as ReferenceBrowserStateV3);
+  assert.equal(context.m1dReferenceBrowserState!.browserId, "pack-b");
+  receive({ ...base, active: true, browserId: "pack-a", address: "https://a.test/" } as ReferenceBrowserStateV3);
+  receive({ ...base, active: true, browserId: "pack-b", address: "https://b.test/" } as ReferenceBrowserStateV3);
+  receive({
+    ...base, active: true, browserId: "pack-a", ownerGeneration: 2, address: "https://stale.test/"
+  } as ReferenceBrowserStateV3);
+  assert.equal(context.m1dReferenceBrowserState!.browserId, "pack-b");
+  assert.equal(context.m1dAddressValue, "https://b.test/");
+  assert.deepEqual(layouts, ["demo-a", "pack-b", "pack-a", "pack-b"]);
+  assert.deepEqual(renders, layouts);
 });
 
 test("a late start response keeps the final redirected address", async () => {

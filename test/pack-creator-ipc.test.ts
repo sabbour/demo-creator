@@ -84,7 +84,8 @@ function harness() {
 test("registers trusted Pack IPC calls with exact channel arguments", async () => {
   const { handlers, calls, window, unregister, removed } = harness();
   assert.deepEqual([...handlers.keys()].sort(), [
-    ...Object.values(packCreatorIpcChannels).filter((channel) => channel !== packCreatorIpcChannels.changed),
+    ...Object.values(packCreatorIpcChannels).filter((channel) =>
+      channel !== packCreatorIpcChannels.changed && channel !== packCreatorIpcChannels.intakeChanged),
     ...Object.values(packIconCollectionIpcChannels).filter((channel) => channel !== packIconCollectionIpcChannels.changed),
   ].sort());
   assert.equal(await handlers.get(packCreatorIpcChannels.create)!(
@@ -273,9 +274,13 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "icons",
   ]);
 
+  assert.equal(handlers.has("pack-icon-collection:add-browser-assets"), false);
+  assert.equal("addBrowserAssets" in packIconCollectionIpcChannels, false);
+
   unregister();
   assert.deepEqual(removed.sort(), [
-    ...Object.values(packCreatorIpcChannels).filter((channel) => channel !== packCreatorIpcChannels.changed),
+    ...Object.values(packCreatorIpcChannels).filter((channel) =>
+      channel !== packCreatorIpcChannels.changed && channel !== packCreatorIpcChannels.intakeChanged),
     ...Object.values(packIconCollectionIpcChannels).filter((channel) => channel !== packIconCollectionIpcChannels.changed),
   ].sort());
 });

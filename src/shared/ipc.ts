@@ -185,6 +185,19 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   addPackIconFiles(request: import("./pack-icon-collection.js").PackIconCollectionFileSelectionV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
   selectPackIconAssets(request: import("./pack-icon-collection.js").PackIconCollectionSelectionV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
   reviewPackIconRights(request: import("./pack-icon-collection.js").PackIconCollectionRightsReviewV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  reviewPackIconRightsGroup(request: import("./pack-icon-collection.js").PackIconCollectionGroupRightsReviewV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
+  discoverPackIconBrowserInventory(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<{
+    pageUrl: string;
+    inventoryHash: string;
+    totalCount: number;
+    items: Array<{
+      stableId: string;
+      name: string;
+      selector: string;
+      kind: "image" | "svg";
+      pageUrl: string;
+    }>;
+  }>;
   startPackIconCreationTask(request: import("./pack-icon-collection.js").PackIconCollectionCreateCandidateV2): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
   stopPackIconCreationTask(binding: import("./pack-creator.js").PackWorkspaceBindingV1, taskId: string): Promise<import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
   previewPackIcon(request: import("./pack-icon-collection.js").PackIconPreviewRequestV2): Promise<import("./pack-icon-collection.js").PackIconPreviewHandleV2>;
@@ -276,6 +289,7 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   ): Promise<import("./pack-creator.js").PackWorkspaceSnapshotV1 |
     import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2>;
   onPackWorkspaceChanged(listener: (snapshot: import("./pack-creator.js").PackWorkspaceSnapshotV1) => void): () => void;
+  onPackIntakeChanged(listener: (state: import("./pack-intake.js").PackIntakeStateV1) => void): () => void;
   packWorkspace: import("./pack-workspace-ipc.js").PackWorkspaceApi;
   referenceBrowser: ReferenceBrowserApi;
   browserAgent: BrowserAgentApi;

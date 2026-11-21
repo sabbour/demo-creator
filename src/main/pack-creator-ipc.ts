@@ -1,4 +1,5 @@
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron";
+import { ZodError } from "zod";
 import { packHashSchema, packIdSchema, packVersionSchema } from "../shared/packs.js";
 import { packIconCollectionIpcChannels as iconChannels } from "../shared/pack-icon-collection-ipc.js";
 import { packCreatorIpcChannels } from "../shared/pack-creator-ipc.js";
@@ -8,6 +9,18 @@ import type { ReferenceBrowserWindow } from "./reference-browser.js";
 import { parsePackWorkspaceOwner } from "./pack-workspace-ipc.js";
 
 type Handler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
+
+const generatedZodMessage = /^(Invalid|Too (small|big)|Expected|Unrecognized|Required)\b/u;
+
+/** Turns a schema error into one plain field message, so raw patterns never reach the UI. */
+export function plainPackFieldError(error: unknown): unknown {
+  if (!(error instanceof ZodError)) return error;
+  const issue = error.issues[0];
+  if (issue?.message && !generatedZodMessage.test(issue.message)) return new Error(issue.message);
+  const field = [...(issue?.path ?? [])].reverse().find((part): part is string => typeof part === "string");
+  const label = field ? field.replace(/([a-z])([A-Z])/gu, "$1 $2").toLowerCase() : "request";
+  return new Error(`Check the ${label} value and try again.`);
+}
 
 export interface PackCreatorIpcOptions {
   ipcMain: Pick<IpcMain, "handle" | "removeHandler">;
@@ -25,7 +38,11 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     const handler: Handler = async (event, ...args) => {
       const window = options.requireTrustedWindow(event);
       if (args.length !== count) throw new Error("The Pack workspace operation has invalid arguments.");
-      return operation(window as ReferenceBrowserWindow, args);
+      try {
+        return await operation(window as ReferenceBrowserWindow, args);
+      } catch (error) {
+        throw plainPackFieldError(error);
+      }
     };
     options.ipcMain.handle(channel, handler);
   };
@@ -138,6 +155,10 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
       options.iconCollections!.selectAssets(window, args[0]));
     handle(iconChannels.reviewRights, 1, (window, args) =>
       options.iconCollections!.reviewRights(window, args[0]));
+    handle(iconChannels.reviewRightsGroup, 1, (window, args) =>
+      options.iconCollections!.reviewRightsGroup(window, args[0]));
+    handle(iconChannels.discoverBrowserInventory, 1, (window, args) =>
+      options.iconCollections!.discoverBrowserInventory(window, args[0]));
     handle(iconChannels.startTask, 1, (window, args) =>
       options.iconCollections!.startCreationTask(window, args[0]));
     handle(iconChannels.stopTask, 2, (window, args) =>
@@ -154,7 +175,10 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
 
   return () => {
     for (const channel of Object.values(packCreatorIpcChannels)) {
-      if (channel !== packCreatorIpcChannels.changed) options.ipcMain.removeHandler(channel);
+      if (channel !== packCreatorIpcChannels.changed &&
+          channel !== packCreatorIpcChannels.intakeChanged) {
+        options.ipcMain.removeHandler(channel);
+      }
     }
     for (const channel of Object.values(iconChannels)) {
       if (channel !== iconChannels.changed) options.ipcMain.removeHandler(channel);

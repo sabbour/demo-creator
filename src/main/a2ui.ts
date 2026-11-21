@@ -120,6 +120,64 @@ export function validateA2UIBatch(
   };
 }
 
+/**
+ * Decodes model-supplied A2UI message strings and returns the first valid chat surface.
+ * Strings that do not parse are dropped. A string that holds an array is flattened.
+ * When the full batch fails, each createSurface with its own updateComponents is tried alone.
+ * Returns null when the strings hold no valid batch.
+ */
+export function validateA2UIMessageStrings(
+  value: readonly string[],
+  requestId: string,
+  projectVersion: string
+): A2UIBatchResult | null {
+  const decoded: unknown[] = [];
+  for (const text of value) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      continue;
+    }
+    if (Array.isArray(parsed)) decoded.push(...parsed);
+    else decoded.push(parsed);
+  }
+  if (!decoded.length) return null;
+  const attempt = (batch: unknown[]): A2UIBatchResult | null => {
+    try {
+      return validateA2UIBatch(batch, requestId, projectVersion);
+    } catch {
+      return null;
+    }
+  };
+  const whole = attempt(decoded);
+  if (whole) return whole;
+  return salvageSurface(decoded, attempt);
+}
+
+function salvageSurface(
+  decoded: unknown[],
+  attempt: (batch: unknown[]) => A2UIBatchResult | null
+): A2UIBatchResult | null {
+  const surfaceIdOf = (message: unknown, key: "createSurface" | "updateComponents"): string | null => {
+    if (!message || typeof message !== "object" || !(key in message)) return null;
+    const body = (message as Record<string, unknown>)[key];
+    if (!body || typeof body !== "object") return null;
+    const surfaceId = (body as Record<string, unknown>).surfaceId;
+    return typeof surfaceId === "string" ? surfaceId : null;
+  };
+  for (const message of decoded) {
+    const surfaceId = surfaceIdOf(message, "createSurface");
+    if (!surfaceId) continue;
+    const result = attempt([
+      message,
+      ...decoded.filter((item) => surfaceIdOf(item, "updateComponents") === surfaceId)
+    ]);
+    if (result?.surface) return result;
+  }
+  return null;
+}
+
 export function validateWelcomeA2UIBatch(
   value: unknown,
   requestId: string,

@@ -44,11 +44,7 @@ export function createReferenceBrowserApi(
     projectOwner: () =>
       ipcRenderer.invoke(referenceBrowserChannels.projectOwner) as Promise<ProjectReferenceOwnerSnapshotV3>,
     packOwner: () =>
-      ipcRenderer.invoke(referenceBrowserChannels.packOwner) as Promise<{
-        workspaceId: string;
-        revision: number;
-        ownerGeneration: number;
-      }>,
+      ipcRenderer.invoke(referenceBrowserChannels.packOwner) as ReturnType<ReferenceBrowserApi["packOwner"]>,
     navigateReference: (browserId: string, url: string) =>
       ipcRenderer.invoke(referenceBrowserChannels.navigateReference, browserId, url) as Promise<ReferenceBrowserStateV3>,
     goBack: (browserId: string) =>

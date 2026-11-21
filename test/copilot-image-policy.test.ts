@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import type { GetAuthStatusResponse, ModelInfo } from "@github/copilot-sdk";
+import type { GetAuthStatusResponse, ModelInfo, SessionConfig } from "@github/copilot-sdk";
 import { CopilotService, type DraftClient, type DraftSession } from "../src/main/copilot.js";
 import { copilotRequestFailedMessage } from "../src/shared/copilot-errors.js";
 import type { ResourceBlob } from "../src/shared/resources.js";
@@ -107,8 +107,9 @@ class FakeImageClient implements DraftClient {
     return this.modelQueue.shift() ?? this.models;
   }
 
-  async createSession(): Promise<DraftSession> {
+  async createSession(config: SessionConfig): Promise<DraftSession> {
     return {
+      getSelectedAgent: async () => config.agent ?? null,
       getActiveAccount: async () => this.activeAccountQueue.shift() ?? this.activeAccountValue,
       sendAndWait: async () => { throw new Error("Image Send must use the byte attachment route."); },
       sendWithAttachments: async (prompt, _schema, attachments) => {

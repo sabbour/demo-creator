@@ -24,17 +24,21 @@ import type { DemoProject, Story } from "../shared/model.js";
 import type { A2UIChatAction } from "../shared/a2ui.js";
 import { generatedChatResponseSchema, validateStory } from "../shared/validation.js";
 import {
-  chatBatchInstructions,
-  chatStoryInstructions,
   descriptionChatInstructions,
   CopilotService,
   generatedChatBatchResponseSchema
 } from "./copilot.js";
+import {
+  assembleAgentTaskRuntime,
+  formatAgentDisclosure,
+  resolveAgentRuntimeDirectory,
+} from "./agent-runtime.js";
 import type { EditionCanvasOwnerContext } from "./sdk-canvas-adapter.js";
 import { ExternalProjectEditError, ProjectStore } from "./project-store.js";
 import { prepareResourceContent } from "./resource-service.js";
 import { docxMimeType, type ResourceBlob } from "../shared/resources.js";
 import type { ChatStreamEvent, ChatStreamPayload } from "../shared/chat-stream.js";
+import type { PackChatActivityUpdate } from "../shared/pack-chat-activity.js";
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
 import type {
   FrozenPageRequestV3,
@@ -248,7 +252,10 @@ export class ChatService {
       projectVersion: context.version,
       modelId,
       prompt,
-      instructions: chatStoryInstructions,
+      instructions: this.copilot.getTaskInstructions?.("demo-story-single") ??
+        formatAgentDisclosure(assembleAgentTaskRuntime("demo-story-single", {
+          agentRuntimeDirectory: resolveAgentRuntimeDirectory(),
+        })),
       responseSchema: generatedStorySchemaForPreview(),
       ...(typeof reasoningEffort === "string" ? { reasoningEffort } : {}),
       ...(typeof contextWindowTokens === "number" ? { contextWindowTokens } : {}),
@@ -409,7 +416,10 @@ export class ChatService {
         }
       } : {}),
       prompt: JSON.stringify(payload),
-      instructions: chatBatchInstructions,
+      instructions: this.copilot.getTaskInstructions?.("demo-story-batch") ??
+        formatAgentDisclosure(assembleAgentTaskRuntime("demo-story-batch", {
+          agentRuntimeDirectory: resolveAgentRuntimeDirectory(),
+        })),
       responseSchema: generatedChatBatchResponseSchema.toJSONSchema() as Record<string, unknown>,
       ...(typeof reasoningEffort === "string" ? { reasoningEffort } : {}),
       ...(typeof contextWindowTokens === "number" ? { contextWindowTokens } : {}),
@@ -773,6 +783,10 @@ export class ChatService {
       assertBatchRequestCurrent(request, current, this.copilot.isModelAvailable(request.modelId));
       await this.assertResourceBytesCurrent(request, current, Boolean(request.reviewedPage));
       await request.reviewedPage?.assertCurrent();
+      if (typeof this.copilot.getTaskInstructions === "function" &&
+          this.copilot.getTaskInstructions("demo-story-batch") !== request.instructions) {
+        throw new Error("The shared browser or agent instructions changed after request preparation. Review the request again before sending.");
+      }
       if (request.refinement) {
         this.candidate = undefined;
         this.batchCandidate = undefined;
@@ -788,6 +802,10 @@ export class ChatService {
           await this.projectStore.assertCurrentVersion(request.projectVersion);
           const beforeSend = this.projectStore.getOpenProjectContext();
           assertBatchRequestCurrent(request, beforeSend, this.copilot.isModelAvailable(request.modelId));
+          if (typeof this.copilot.getTaskInstructions === "function" &&
+              this.copilot.getTaskInstructions("demo-story-batch") !== request.instructions) {
+            throw new Error("The shared browser or agent instructions changed after request preparation. Review the request again before sending.");
+          }
           await this.assertResourceBytesCurrent(request, beforeSend, Boolean(request.reviewedPage));
           await request.reviewedPage?.assertCurrent();
         },
@@ -801,7 +819,9 @@ export class ChatService {
                 request.reviewedPage!.beforeDispatch();
               }
             }
-          : undefined
+          : undefined,
+        (update) => stream.activity(update),
+        typeof this.copilot.getTaskInstructions === "function" ? request.instructions : undefined
       );
       const result = validateChatBatchResult(
         generated,
@@ -948,15 +968,22 @@ export class ChatService {
       if (!edition || JSON.stringify(edition.story) !== JSON.stringify(request.sourceStory)) {
         throw new Error("The selected story changed. Prepare a new request and review its consent preview.");
       }
+      if (!request.descriptionOnly &&
+          typeof this.copilot.getTaskInstructions === "function" &&
+          this.copilot.getTaskInstructions("demo-story-single") !== request.instructions) {
+        throw new Error("The shared browser or agent instructions changed after request preparation. Review the request again before sending.");
+      }
 
       const generated = request.descriptionOnly
-        ? await this.copilot.generateDescriptionChat(request.prompt, request.modelId, stream.delta)
+        ? await this.copilot.generateDescriptionChat(request.prompt, request.modelId, stream.delta, stream.activity)
         : await this.copilot.generateChat(
         request.prompt,
         request.modelId,
         request.reasoningEffort,
         stream.delta,
-        this.canvasOwnerContext(request)
+        this.canvasOwnerContext(request),
+        stream.activity,
+        typeof this.copilot.getTaskInstructions === "function" ? request.instructions : undefined
       );
       canvasOwnerCreated = !request.descriptionOnly;
       const story = preserveSavedCueComponentRefs(
@@ -1096,8 +1123,18 @@ export class ChatService {
     let terminal = false;
     const emit = (event: ChatStreamPayload) => {
       try {
-        this.onStream({ requestId: request.requestId, projectId: request.projectId,
-          projectVersion: request.projectVersion, editionIds, sequence: ++sequence, ...event });
+        this.onStream({
+          agent: "Demo",
+          requestId: request.requestId,
+          binding: {
+            kind: "demo-project",
+            projectId: request.projectId,
+            projectVersion: request.projectVersion,
+            editionIds,
+          },
+          sequence: ++sequence,
+          ...event,
+        });
       } catch (error) {
         console.error("Chat stream delivery failed:", { requestId: request.requestId, error });
       }
@@ -1107,6 +1144,11 @@ export class ChatService {
       delta: (delta: string) => {
         if (!terminal && this.activeRequestId === request.requestId && this.abandonedRequestId !== request.requestId) {
           emit({ type: "delta", delta });
+        }
+      },
+      activity: (update: PackChatActivityUpdate) => {
+        if (!terminal && this.activeRequestId === request.requestId && this.abandonedRequestId !== request.requestId) {
+          emit(update);
         }
       },
       complete: (message: string) => {

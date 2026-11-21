@@ -86,6 +86,7 @@ import {
 
 export interface PackCreatorModel {
   isModelAvailable(modelId: string): boolean;
+  getTaskInstructions?(taskName: "pack-candidate" | "pack-components-chat" | "pack-icons-chat" | "pack-intake"): string;
   generatePackCandidate(
     prompt: string,
     modelId: string,
@@ -97,16 +98,25 @@ export interface PackCreatorModel {
     modelId: string,
     attachments: ResourceBlob[],
     signal: AbortSignal,
+    context?: string,
+    onActivity?: (update: import("../shared/pack-chat-activity.js").PackChatActivityUpdate) => void,
+    onMessageDelta?: (delta: string) => void,
   ): Promise<unknown>;
   generateIconPackChatResponse?(
     prompt: string,
     modelId: string,
     signal: AbortSignal,
+    context?: string,
+    onActivity?: (update: import("../shared/pack-chat-activity.js").PackChatActivityUpdate) => void,
+    onMessageDelta?: (delta: string) => void,
   ): Promise<unknown>;
   generatePackIntakeResponse?(
     prompt: string,
     modelId: string,
     signal: AbortSignal,
+    context?: string,
+    onActivity?: (update: import("../shared/pack-chat-activity.js").PackChatActivityUpdate) => void,
+    onMessageDelta?: (delta: string) => void,
   ): Promise<unknown>;
 }
 

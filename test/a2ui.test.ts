@@ -11,7 +11,7 @@ import catalogDefinition from "../src/shared/a2ui/upstream/v1_0/catalog_definiti
 import commonTypes from "../src/shared/a2ui/upstream/v1_0/common_types.json";
 import manifest from "../src/shared/a2ui/upstream/v1_0/manifest.json";
 import appCatalog from "../src/shared/a2ui/v1_0/catalog.json";
-import { validateA2UIBatch, validateWelcomeA2UIBatch } from "../src/main/a2ui.js";
+import { validateA2UIBatch, validateA2UIMessageStrings, validateWelcomeA2UIBatch } from "../src/main/a2ui.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
 
 const upstreamSchemaBase = "https://a2ui.org/specification/v1_0/";
@@ -174,6 +174,36 @@ test("A2UI 1.0 lifecycle updates and deletion stay bound to one surface", () => 
       }
     }
   ], "request-4", projectVersion));
+});
+
+test("A2UI message strings keep the valid card and fall back only when no card is valid", () => {
+  const projectVersion = "c".repeat(64);
+  const card = [
+    JSON.stringify({ version: "1.0", createSurface: { surfaceId: "open-details", catalogId: a2uiCatalogId } }),
+    JSON.stringify({
+      version: "1.0",
+      updateComponents: {
+        surfaceId: "open-details",
+        components: [{ id: "root", component: "Text", text: "Which layout?" }]
+      }
+    })
+  ];
+  const broken = "```json\n{\"createSurface\":";
+  const hostile = JSON.stringify({
+    version: "1.0",
+    createSurface: {
+      surfaceId: "hostile",
+      catalogId: a2uiCatalogId,
+      components: [{ id: "root", component: "Link", url: "https://example.com/" }]
+    }
+  });
+
+  const salvaged = validateA2UIMessageStrings([broken, hostile, ...card], "request-5", projectVersion);
+  assert.equal(salvaged?.surface?.surfaceId, "dc_request5");
+  assert.deepEqual(salvaged?.surface?.components, [{ id: "root", component: "Text", text: "Which layout?" }]);
+
+  assert.equal(validateA2UIMessageStrings([broken, hostile], "request-6", projectVersion), null);
+  assert.equal(validateA2UIMessageStrings([], "request-7", projectVersion), null);
 });
 
 test("Welcome A2UI accepts one bounded project form and preserves the Story profile", () => {

@@ -64,3 +64,38 @@ test("does not publish an owner for a destroyed window", () => {
   assert.equal(registry.getCurrentOwner(window), null);
   assert.throws(() => registry.bind(window, "workspace-one", 0), /closed/i);
 });
+
+test("adopts an intake browser owner without changing its request identity", () => {
+  const registry = new PackCreatorBrowserOwnerRegistry();
+  const window = makeWindow(4);
+  const intake = registry.bindIntake(window, "intake-one", 3);
+
+  assert.equal(registry.getBinding(window), null);
+  assert.equal(registry.getBrowserBinding(window), intake);
+  const workspace = registry.adoptIntake(window, intake, "workspace-one", 0);
+
+  assert.equal(workspace.kind, "pack-workspace");
+  assert.equal(workspace.ownerRequestId, intake.ownerRequestId);
+  assert.equal(workspace.ownerGeneration, intake.ownerGeneration);
+  assert.equal(registry.getBinding(window), workspace);
+  assert.throws(() => registry.assertCurrent(intake), /changed/i);
+});
+
+test("retains intake ownership across revisions and rotates it for a new intake", () => {
+  const registry = new PackCreatorBrowserOwnerRegistry();
+  const window = makeWindow(5);
+  const intake = registry.bindIntake(window, "intake-one", 0);
+  const revised = registry.bindIntake(window, "intake-one", 4);
+
+  assert.notEqual(revised, intake);
+  assert.equal(revised.revision, 4);
+  assert.equal(revised.ownerRequestId, intake.ownerRequestId);
+  assert.equal(revised.ownerGeneration, intake.ownerGeneration);
+  assert.doesNotThrow(() => registry.assertCurrent(revised));
+  assert.throws(() => registry.assertCurrent(intake), /changed/i);
+
+  const replacement = registry.bindIntake(window, "intake-two", 0);
+  assert.notEqual(replacement.ownerRequestId, intake.ownerRequestId);
+  assert.equal(replacement.ownerGeneration, intake.ownerGeneration + 1);
+  assert.throws(() => registry.assertCurrent(revised), /changed/i);
+});

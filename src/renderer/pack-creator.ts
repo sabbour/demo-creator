@@ -51,6 +51,8 @@ export interface PackCreatorOptions {
     | "addPackIconFiles"
     | "selectPackIconAssets"
     | "reviewPackIconRights"
+    | "reviewPackIconRightsGroup"
+    | "discoverPackIconBrowserInventory"
     | "startPackIconCreationTask"
     | "stopPackIconCreationTask"
     | "previewPackIcon"
@@ -344,6 +346,7 @@ function disclosureEvidenceCanBeReviewed(item: PackSendDisclosureV1["evidence"][
 
 export type PackCreatorDisposer = (() => void) & {
   refresh(): void;
+  openIntake(): void;
   flushCanvasEdits(): Promise<boolean>;
 };
 
@@ -397,6 +400,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let iconGeneration = 0;
   let iconContentReviewed = false;
   let iconAllowPackAsset = false;
+  let iconSearchQuery = "";
+  let iconPageIndex = 0;
+  const iconPageSize = 50;
   let iconDrafts: PackIconCollectionDraftListItemV2[] = [];
   let iconDraftsLoading = false;
   let iconDraftsError = "";
@@ -921,7 +927,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function latestAcceptedIconChange(
-    kind: "set-source-label" | "review-rights",
+    kind: "update-brief" | "set-source-label" | "review-rights",
     assetId?: string,
   ): PackIconChatChangeV2 | null {
     const state = options.getPackChatState?.();
@@ -935,6 +941,37 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return change as PackIconChatChangeV2;
     }
     return null;
+  }
+
+  function currentIconBriefChange(): Extract<PackIconChatChangeV2, { kind: "update-brief" }> | null {
+    const snapshot = iconSnapshot;
+    if (!snapshot) return null;
+    const latestUpdate = latestAcceptedIconChange("update-brief");
+    const state = options.getPackChatState?.();
+    let sourceLabel = snapshot.brief.sourceLabel ??
+      (latestUpdate?.kind === "update-brief" ? latestUpdate.sourceLabel : "");
+    if (state?.workspaceId === snapshot.workspaceId) {
+      const sourceChange = [...state.changeSets].reverse().find((item) =>
+        item.status === "accepted" && "change" in item &&
+        (item.change.kind === "update-brief" || item.change.kind === "set-source-label"));
+      if (sourceChange && "change" in sourceChange &&
+          (sourceChange.change.kind === "update-brief" ||
+            sourceChange.change.kind === "set-source-label")) {
+        sourceLabel = sourceChange.change.sourceLabel;
+      }
+    }
+    return {
+      kind: "update-brief",
+      version: snapshot.brief.version,
+      intendedContents: snapshot.brief.intendedContents,
+      references: snapshot.references.map((reference) => reference.url),
+      sourceLabel,
+    };
+  }
+
+  function currentIconSourceChange(): Extract<PackIconChatChangeV2, { kind: "set-source-label" }> | null {
+    const brief = currentIconBriefChange();
+    return brief ? { kind: "set-source-label", sourceLabel: brief.sourceLabel } : null;
   }
 
   function latestAcceptedCaptureChange(
@@ -961,6 +998,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function latestAcceptedPackChatCanvasChange(key: string): PackChatCanvasChange | null {
+    if (key === "icon:brief") return currentIconBriefChange();
     if (key === "icon:source") return latestAcceptedIconChange("set-source-label");
     if (key.startsWith("icon:rights:")) {
       return latestAcceptedIconChange("review-rights", key.slice("icon:rights:".length));
@@ -971,6 +1009,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function emptyPackChatCanvasChange(key: string): PackChatCanvasChange {
+    if (key === "icon:brief") {
+      return {
+        kind: "update-brief",
+        version: "1.0.0",
+        intendedContents: "",
+        references: [],
+        sourceLabel: "",
+      };
+    }
     if (key === "icon:source") return { kind: "set-source-label", sourceLabel: "" };
     if (key.startsWith("icon:rights:")) {
       return {
@@ -1009,7 +1056,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   ): PackChatCanvasChange {
     return {
       ...change,
-      [field]: field === "restrictions" ? lines(value) : value,
+      [field]: field === "restrictions" || field === "references" ? lines(value) : value,
     } as PackChatCanvasChange;
   }
 
@@ -1062,6 +1109,25 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   function packChatCanvasChangeError(key: string, change: PackChatCanvasChange): string {
     const nonEmpty = (value: string) => value.trim().length > 0;
+    if (change.kind === "update-brief") {
+      if (!/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u.test(change.version)) {
+        return "Enter the version as MAJOR.MINOR.PATCH.";
+      }
+      if (!nonEmpty(change.intendedContents) || change.intendedContents.length > 4096) {
+        return "Enter the intended contents.";
+      }
+      if (change.references.some((reference) => {
+        try {
+          const url = new URL(reference);
+          return url.protocol !== "http:" && url.protocol !== "https:";
+        } catch {
+          return true;
+        }
+      })) return "Enter one HTTP or HTTPS reference URL per line.";
+      return nonEmpty(change.sourceLabel) && change.sourceLabel.length <= 2048
+        ? ""
+        : "Enter the icon source.";
+    }
     if (change.kind === "set-source-label") {
       return nonEmpty(change.sourceLabel) && change.sourceLabel.length <= 2048
         ? ""
@@ -1101,6 +1167,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function packChatCanvasSummary(key: string): string {
+    if (key === "icon:brief") return "Update the saved icon Pack brief";
     if (key === "icon:source") return "Set the icon source label";
     if (key.startsWith("icon:rights:")) return "Set icon source rights";
     if (key === "capture:setup") return "Set reference capture details";
@@ -1260,13 +1327,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const conflicts = packChatCanvasConflicts(draft, remote);
     for (const field of conflicts) {
       const label = field === "sourceLabel" ? "Icon source"
-        : field === "licenseText" ? "License terms"
-          : field === "restrictions" ? "Permitted uses and restrictions"
-            : field === "attribution" ? "Attribution"
-              : field === "referenceId" ? "Reference"
-                : field === "surfaceId" ? "Intended surface"
-                  : field === "profileId" ? "Render profile"
-                    : "Page state";
+        : field === "version" ? "Version"
+          : field === "intendedContents" ? "Intended contents"
+            : field === "references" ? "Reference URLs"
+              : field === "licenseText" ? "License terms"
+                : field === "restrictions" ? "Permitted uses and restrictions"
+                  : field === "attribution" ? "Attribution"
+                    : field === "referenceId" ? "Reference"
+                      : field === "surfaceId" ? "Intended surface"
+                        : field === "profileId" ? "Render profile"
+                          : "Page state";
       const conflict = node("section", undefined, "pack-canvas-conflict");
       conflict.setAttribute("role", "alert");
       conflict.append(
@@ -1862,7 +1932,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function addIconFiles(): Promise<void> {
     if (!await flushCanvasEdits()) return;
-    const sourceChange = latestAcceptedIconChange("set-source-label");
+    const sourceChange = currentIconSourceChange();
     if (!iconSnapshot || busy || sourceChange?.kind !== "set-source-label") {
       setNotice("Set the source in the Canvas or Pack Chat and accept the change before choosing files.", true);
       render();
@@ -1915,6 +1985,31 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       installIconSnapshot(updated);
       iconPreview = null;
       setNotice("Icon selection saved.");
+    } catch (error) {
+      if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
+    } finally {
+      if (iconOperationIsCurrent(token)) {
+        busy = "";
+        render();
+      }
+    }
+  }
+
+  async function selectAllIconAssets(selected: boolean): Promise<void> {
+    if (!iconSnapshot || busy) return;
+    const token = iconOperation();
+    busy = selected ? "Selecting all icons…" : "Clearing icon selection…";
+    setNotice("");
+    render();
+    try {
+      const updated = await options.api.selectPackIconAssets({
+        binding: iconWorkspaceBinding(iconSnapshot),
+        assetIds: selected ? iconSnapshot.assets.map((asset) => asset.assetId) : [],
+      });
+      if (!iconOperationIsCurrent(token)) return;
+      installIconSnapshot(updated);
+      iconPreview = null;
+      setNotice(selected ? `Selected all ${updated.assets.length} icons.` : "Cleared icon selection.");
     } catch (error) {
       if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
     } finally {
@@ -2591,6 +2686,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   function render(): void {
     if (!mounted) return;
+    const activeIntake = options.getPackIntakeState?.() ?? null;
+    if (activeIntake && !current && !iconSnapshot) {
+      selectedKind = activeIntake.kind;
+      iconMode = activeIntake.kind === "icons";
+    }
     const focus = focusState();
     previewLayoutObserver?.disconnect();
     previewLayoutTarget = null;
@@ -2736,10 +2836,13 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
     const section = node("section", undefined, "pack-create-view pack-panel");
 
-    if (selectedKind === null) {
+    const intake = options.getPackIntakeState?.() ?? null;
+    if (intake) {
+      selectedKind = intake.kind;
+      iconMode = intake.kind === "icons";
+    } else if (selectedKind === null) {
       selectedKind = "components";
     }
-    const intake = options.getPackIntakeState?.() ?? null;
     const copilotReady = options.getCopilotState().ready;
     if (!copilotReady) {
       const connection = node("p", "Connect Copilot to continue setup.", "pack-notice-error");
@@ -2866,6 +2969,37 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const primary = node("div", undefined, "pack-primary-column");
     const review = node("aside", undefined, "pack-review-column");
 
+    const briefPanel = node("section", undefined, "pack-panel");
+    heading(briefPanel, "pack-icon-brief-title", "Saved Pack task Canvas");
+    briefPanel.append(node(
+      "p",
+      "Edit the saved icon Pack brief here. Pack Chat uses the same values in both directions.",
+      "pack-panel-hint",
+    ));
+    const briefCanvas = node("section", undefined, "pack-bound-canvas");
+    briefCanvas.setAttribute("aria-label", "Saved icon Pack task values");
+    const briefChange = currentIconBriefChange();
+    const emptyBrief = emptyPackChatCanvasChange("icon:brief");
+    appendPackChatCanvasField(
+      briefCanvas, "icon:brief", "intendedContents", "Intended contents",
+      "icon-brief-intended-contents", true, briefChange, emptyBrief,
+    );
+    appendPackChatCanvasField(
+      briefCanvas, "icon:brief", "version", "Version",
+      "icon-brief-version", false, briefChange, emptyBrief,
+    );
+    appendPackChatCanvasField(
+      briefCanvas, "icon:brief", "references", "Reference URLs",
+      "icon-brief-references", true, briefChange, emptyBrief,
+    );
+    appendPackChatCanvasField(
+      briefCanvas, "icon:brief", "sourceLabel", "Icon source",
+      "icon-source-label", false, briefChange, emptyBrief,
+    );
+    appendPackChatCanvasConflicts(briefCanvas, "icon:brief");
+    briefPanel.append(briefCanvas);
+    primary.append(briefPanel);
+
     const sourcePanel = node("section", undefined, "pack-panel");
     heading(sourcePanel, "pack-icon-sources-title", "Original icon files");
     sourcePanel.append(node(
@@ -2873,18 +3007,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       "Choose source files from your device. The app keeps the original bytes and checks each file before it enters the Pack.",
       "pack-panel-hint",
     ));
-    const sourceChange = latestAcceptedIconChange("set-source-label");
-    appendPackChatCanvasField(
-      sourcePanel,
-      "icon:source",
-      "sourceLabel",
-      "Icon source",
-      "icon-source-label",
-      false,
-      sourceChange,
-      emptyPackChatCanvasChange("icon:source"),
-    );
-    appendPackChatCanvasConflicts(sourcePanel, "icon:source");
+    const sourceChange = currentIconSourceChange();
     sourcePanel.append(node("p",
       sourceChange?.kind === "set-source-label"
         ? `Source: ${sourceChange.sourceLabel}`
@@ -2895,11 +3018,58 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       disabled: Boolean(busy) || sourceChange?.kind !== "set-source-label",
       focusKey: "choose-icon-files",
     }));
+    if (snapshot.intakeProgress) {
+      sourcePanel.append(node(
+        "p",
+        `Acquiring icons from ${snapshot.intakeProgress.sourceLabel}: ${snapshot.intakeProgress.acquired} of ${snapshot.intakeProgress.total}…`,
+        "pack-panel-hint",
+      ));
+    }
     if (!snapshot.assets.length) {
       sourcePanel.append(node("p", "No icon files have been added.", "pack-panel-hint"));
     } else {
+      const selectedCount = snapshot.assets.filter((asset) => asset.selected).length;
+      const galleryToolbar = node("div", undefined, "pack-inline-actions");
+      if (snapshot.assets.length > 1) {
+        const searchInput = document.createElement("input");
+        searchInput.type = "search";
+        searchInput.value = iconSearchQuery;
+        searchInput.placeholder = "Filter icons by name";
+        searchInput.setAttribute("aria-label", "Filter icons by name");
+        searchInput.addEventListener("input", () => {
+          iconSearchQuery = searchInput.value;
+          iconPageIndex = 0;
+          render();
+        });
+        galleryToolbar.append(searchInput);
+        galleryToolbar.append(actionButton("Select all", () => {
+          void selectAllIconAssets(true);
+        }, { disabled: Boolean(busy) || selectedCount === snapshot.assets.length }));
+        galleryToolbar.append(actionButton("Clear selection", () => {
+          void selectAllIconAssets(false);
+        }, { disabled: Boolean(busy) || selectedCount === 0 }));
+      }
+      sourcePanel.append(galleryToolbar);
+
+      const query = iconSearchQuery.trim().toLowerCase();
+      const filteredAssets = query
+        ? snapshot.assets.filter((asset) => asset.name.toLowerCase().includes(query))
+        : snapshot.assets;
+      const totalPages = Math.max(1, Math.ceil(filteredAssets.length / iconPageSize));
+      const currentPage = Math.min(iconPageIndex, totalPages - 1);
+      const pageStart = currentPage * iconPageSize;
+      const pageAssets = filteredAssets.slice(pageStart, pageStart + iconPageSize);
+
+      if (snapshot.assets.length > iconPageSize || query) {
+        sourcePanel.append(node(
+          "p",
+          `Showing ${pageAssets.length ? pageStart + 1 : 0}–${pageStart + pageAssets.length} of ${filteredAssets.length} icons (${selectedCount} selected).`,
+          "pack-panel-hint",
+        ));
+      }
+
       const list = node("ul", undefined, "pack-icon-asset-list");
-      for (const asset of snapshot.assets) {
+      for (const asset of pageAssets) {
         const row = node("li", undefined, "pack-icon-asset");
         const label = node("label", undefined, "pack-icon-asset-select");
         const checkbox = node("input");
@@ -2937,6 +3107,20 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         list.append(row);
       }
       sourcePanel.append(list);
+
+      if (totalPages > 1) {
+        const pager = node("div", undefined, "pack-inline-actions");
+        pager.append(actionButton("Previous page", () => {
+          iconPageIndex = Math.max(0, currentPage - 1);
+          render();
+        }, { disabled: currentPage === 0 }));
+        pager.append(node("span", `Page ${currentPage + 1} of ${totalPages}`, "pack-panel-hint"));
+        pager.append(actionButton("Next page", () => {
+          iconPageIndex = Math.min(totalPages - 1, currentPage + 1);
+          render();
+        }, { disabled: currentPage >= totalPages - 1 }));
+        sourcePanel.append(pager);
+      }
     }
 
     if (iconPreview) {
@@ -3009,7 +3193,15 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       });
       allowPackAsset.append(allowCheckbox, node("span", "I can include this icon in the Pack."));
       rightsPanel.append(allowPackAsset);
-      for (const asset of selectedAssets) {
+      const visibleSelectedAssets = selectedAssets.slice(0, iconPageSize);
+      if (selectedAssets.length > iconPageSize) {
+        rightsPanel.append(node(
+          "p",
+          `Showing rights for the first ${visibleSelectedAssets.length} of ${selectedAssets.length} selected icons.`,
+          "pack-panel-hint",
+        ));
+      }
+      for (const asset of visibleSelectedAssets) {
         const change = latestAcceptedIconChange("review-rights", asset.assetId);
         rightsPanel.append(node("h3", asset.name));
         const key = `icon:rights:${asset.assetId}`;
@@ -4940,6 +5132,14 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }).catch(() => undefined);
   };
   dispose.refresh = render;
+  dispose.openIntake = () => {
+    const intake = options.getPackIntakeState?.() ?? null;
+    if (current || iconSnapshot || !intake) return;
+    createOpen = true;
+    selectedKind = intake.kind;
+    iconMode = intake.kind === "icons";
+    render();
+  };
   dispose.flushCanvasEdits = flushCanvasEdits;
   return dispose;
 }

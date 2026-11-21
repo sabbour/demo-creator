@@ -4,7 +4,7 @@ import { parsePlainYaml } from "./validation.js";
 import {
   packCandidateOutputSchemaV1, packCandidateOutputSchemaV2IconCollection, packManifestSchemaV1,
   packManifestSchemaV2IconCollection, packLibraryRecordSchemaV1, packLocalSchemaV1,
-  packBuildResultSchemaV1, packLimitsV1, packValidationChecksV1,
+  packBuildResultSchemaV1, packLimitsV1, packLimitsIconCollectionV2, packValidationChecksV1,
   packIconCollectionValidationChecksV2, type PackCandidateOutputV1,
   type PackCandidateOutputV2IconCollection, type PackManifestV1, type PackManifestV2IconCollection,
   type PackManifest, type PackLibraryRecordV1, type PackIconCollectionEvidenceReceiptV2,
@@ -46,12 +46,16 @@ function equalJson(left: unknown, right: unknown): boolean {
 }
 
 // Bound untrusted JSON before recursive Zod parsing, including cyclic in-process inputs.
-function assertBoundedJson(value: unknown, local = false): void {
+function assertBoundedJson(
+  value: unknown,
+  local = false,
+  maxNodes = local ? packLimitsV1.jsonNodes : 32_768,
+  maxDepth = packLimitsV1.jsonDepth + (local ? 0 : 12),
+): void {
   const ancestors = new Set<object>();
   let nodes = 0;
   function visit(item: unknown, depth: number): void {
-    requireThat(++nodes <= (local ? packLimitsV1.jsonNodes : 32_768) &&
-      depth <= packLimitsV1.jsonDepth + (local ? 0 : 12), "$", "JSON limit reached.");
+    requireThat(++nodes <= maxNodes && depth <= maxDepth, "$", "JSON limit reached.");
     if (item === null || typeof item === "boolean") return;
     if (typeof item === "number") {
       requireThat(Number.isFinite(item), "$", "A finite JSON number is required.");
@@ -75,8 +79,13 @@ function assertBoundedJson(value: unknown, local = false): void {
   }
   visit(value, 0);
 }
-function parse<T>(schema: z.ZodType<T>, value: unknown): T {
-  assertBoundedJson(value);
+function parse<T>(
+  schema: z.ZodType<T>,
+  value: unknown,
+  maxNodes = 32_768,
+  maxDepth = packLimitsV1.jsonDepth + 12,
+): T {
+  assertBoundedJson(value, false, maxNodes, maxDepth);
   const result = schema.safeParse(value);
   if (!result.success) {
     const issue = result.error.issues[0];
@@ -343,24 +352,36 @@ export interface PackCandidateSelectionV2IconCollection {
 }
 
 function packFormatBranch(value: unknown, field: string): "component-v1" | "icon-collection-v2" {
-  assertBoundedJson(value);
   requireThat(value !== null && typeof value === "object" && !Array.isArray(value), field, "A Pack record is required.");
   const record = value as Record<string, unknown>;
   if (record.schemaVersion === 1) {
+    assertBoundedJson(value);
     requireThat(!Object.hasOwn(record, "kind"), "kind", "Format version 1 does not define a kind.");
     return "component-v1";
   }
   if (record.schemaVersion === 2) {
     requireThat(record.kind === "icon-collection", "kind", "Unsupported Pack kind.");
+    assertBoundedJson(
+      value,
+      false,
+      packLimitsIconCollectionV2.jsonNodes,
+      packLimitsIconCollectionV2.jsonDepth,
+    );
     return "icon-collection-v2";
   }
+  assertBoundedJson(value);
   throw new PackContractError("schemaVersion", "Unsupported Pack format version.");
 }
 
 export function validatePackCandidateOutputV2IconCollection(
   value: unknown, selection: PackCandidateSelectionV2IconCollection,
 ): PackCandidateOutputV2IconCollection {
-  const candidate = parse(packCandidateOutputSchemaV2IconCollection, value);
+  const candidate = parse(
+    packCandidateOutputSchemaV2IconCollection,
+    value,
+    packLimitsIconCollectionV2.jsonNodes,
+    packLimitsIconCollectionV2.jsonDepth,
+  );
   const assetIds = unique(selection.assetEvidence.map((item) => item.assetId), "selection.assetEvidence.assetId");
   const evidenceIds = unique(selection.assetEvidence.map((item) => item.evidenceId), "selection.assetEvidence.evidenceId");
   links(candidate.selectedAssetIds, assetIds, "selectedAssetIds");
@@ -489,9 +510,16 @@ export function validatePackManifest(value: unknown, sha256?: PackSha256V1): Pac
 export function validatePackManifestV2IconCollection(
   value: unknown, sha256?: PackSha256V1,
 ): PackManifestV2IconCollection {
-  const manifest = parse(packManifestSchemaV2IconCollection, value);
+  const manifest = parse(
+    packManifestSchemaV2IconCollection,
+    value,
+    packLimitsIconCollectionV2.jsonNodes,
+    packLimitsIconCollectionV2.jsonDepth,
+  );
   validateFileRoles(manifest.files);
   validateMime(manifest.files);
+  const aggregateBytes = manifest.files.reduce((sum, file) => sum + file.byteCount, 0);
+  requireThat(aggregateBytes <= packLimitsIconCollectionV2.aggregateBytes, "files", "Icon collection aggregate byte limit reached.");
   unique(manifest.assets.map((asset) => asset.assetId), "assets.assetId");
   unique(manifest.assets.map((asset) => asset.evidenceId), "assets.evidenceId");
   unique(manifest.references.map((receipt) => receipt.evidenceId), "references.evidenceId");
@@ -508,7 +536,8 @@ export function validatePackManifestV2IconCollection(
     requireThat(receipt.review !== "rejected" && receipt.provenance?.kind !== "synthetic-browser-fixture",
       "references.review", "Synthetic or rejected evidence cannot supply an original icon.");
     if (receipt.schemaVersion === 2) {
-      requireThat(receipt.provenance.kind === "source-file", "references.provenance", "Source-file evidence needs source revision provenance.");
+      requireThat(["source-file", "shared-browser"].includes(receipt.provenance.kind),
+        "references.provenance", "Icon evidence needs source revision provenance.");
     }
     const original = inventory.get(receipt.filePath);
     requireThat(original?.role === "icon-original" && original.sha256 === receipt.sha256 &&
@@ -520,8 +549,9 @@ export function validatePackManifestV2IconCollection(
     }
   }
 
+  const receiptByEvidenceId = new Map(manifest.references.map((item) => [item.evidenceId, item]));
   for (const asset of manifest.assets) {
-    const receipt = manifest.references.find((item) => item.evidenceId === asset.evidenceId);
+    const receipt = receiptByEvidenceId.get(asset.evidenceId);
     requireThat(receipt?.assetId === asset.assetId && receipt.supplyPurposes.includes("pack-asset"),
       "assets.evidenceId", "The selected icon must link to its Pack-asset receipt.");
     const original = inventory.get(receipt.filePath)!;
@@ -562,13 +592,14 @@ export function validatePackManifestV2IconCollection(
     }
     if (record.status === "passing") {
       requireThat(record.reason === null, "validation.reason", "A passing check cannot have a blocking reason.");
+      const evidencePathSet = new Set(record.evidencePaths);
       if (record.check === "asset-safety" || record.check === "icon-identity") {
         requireThat(record.evidencePaths.some((path) => inventory.get(path)?.role === "test-evidence"),
           "validation.evidencePaths", "Asset safety and identity checks need test evidence.");
       }
       if (record.check === "source-evidence") {
         requireThat(manifest.references.every((receipt) => receipt.review === "reviewed" &&
-          hasSourceRevisionBinding(receipt) && record.evidencePaths.includes(receipt.filePath)),
+          hasSourceRevisionBinding(receipt) && evidencePathSet.has(receipt.filePath)),
         "validation.source-evidence", "Reviewed source bytes and revision evidence are required.");
       }
       if (record.check === "rights") {
@@ -578,7 +609,7 @@ export function validatePackManifestV2IconCollection(
         ];
         requireThat(manifest.rights.status === "reviewed" &&
           manifest.references.every((receipt) => receipt.rights.status === "reviewed") &&
-          licensePaths.every((path) => record.evidencePaths.includes(path)),
+          licensePaths.every((path) => evidencePathSet.has(path)),
         "validation.rights", "Reviewed Pack and icon rights need linked license evidence.");
       }
     } else {
@@ -629,7 +660,12 @@ export function getPackValidationApplicability(value: unknown): PackValidationAp
     parse(packManifestSchemaV1, value);
     return packValidationChecksV1.map((check) => ({ check, applicability: "required", reason: null }));
   }
-  parse(packManifestSchemaV2IconCollection, value);
+  parse(
+    packManifestSchemaV2IconCollection,
+    value,
+    packLimitsIconCollectionV2.jsonNodes,
+    packLimitsIconCollectionV2.jsonDepth,
+  );
   return [
     ...packIconCollectionValidationChecksV2.map((check) => ({ check, applicability: "required" as const, reason: null })),
     ...iconCollectionNotApplicableChecksV2.map(([check, reason]) => ({ check, applicability: "not-applicable" as const, reason })),

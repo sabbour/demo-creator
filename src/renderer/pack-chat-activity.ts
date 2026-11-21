@@ -1,0 +1,140 @@
+import React, { type ReactElement } from "react";
+import { Button, Spinner } from "@fluentui/react-components";
+import {
+  CheckmarkRegular,
+  ChevronDownRegular,
+  ChevronRightRegular,
+  DismissRegular,
+  WarningRegular,
+  QuestionRegular,
+} from "@fluentui/react-icons";
+import {
+  summarizePackChatActivity,
+  type PackChatActivityState,
+  type PackChatActivityToolItem,
+} from "../shared/pack-chat-activity.js";
+
+const h = React.createElement;
+
+function statusIcon(status: PackChatActivityToolItem["status"] | PackChatActivityState["status"]): ReactElement {
+  if (status === "running") {
+    return h(Spinner, { size: "extra-tiny", "aria-hidden": true });
+  }
+  if (status === "complete") {
+    return h(CheckmarkRegular, { className: "pack-chat-activity-icon pack-chat-activity-icon-complete", "aria-hidden": true });
+  }
+  if (status === "stopped") {
+    return h(WarningRegular, { className: "pack-chat-activity-icon pack-chat-activity-icon-stopped", "aria-hidden": true });
+  }
+  if (status === "unknown") {
+    return h(QuestionRegular, { className: "pack-chat-activity-icon pack-chat-activity-icon-unknown", "aria-hidden": true });
+  }
+  return h(DismissRegular, { className: "pack-chat-activity-icon pack-chat-activity-icon-failed", "aria-hidden": true });
+}
+
+export function PackChatActivity({ state }: { state: PackChatActivityState }): ReactElement {
+  const [expandedOverride, setExpandedOverride] = React.useState<boolean | null>(null);
+  const hasDetails = Boolean(state.intent) || Boolean(state.skills?.length) || state.tools.length > 0;
+  const expanded = hasDetails && (expandedOverride ?? state.status === "running");
+  const regionId = React.useId();
+  const summary = summarizePackChatActivity(state);
+
+  return h(
+    "div",
+    {
+      className: `pack-chat-activity pack-chat-activity-${state.status}`,
+      "data-request-id": state.requestId,
+    },
+    h(
+      "div",
+      { className: "pack-chat-activity-header" },
+      hasDetails
+        ? h(
+            Button,
+            {
+              type: "button",
+              appearance: "transparent",
+              size: "small",
+              className: "pack-chat-activity-toggle",
+              "aria-expanded": expanded,
+              "aria-controls": regionId,
+              onClick: () => setExpandedOverride(!expanded),
+            },
+            statusIcon(state.status),
+            h(
+              "span",
+              {
+                className: "pack-chat-activity-summary",
+                role: "status",
+                "aria-live": "polite",
+                "aria-atomic": true,
+              },
+              summary,
+            ),
+            expanded
+              ? h(ChevronDownRegular, { className: "pack-chat-activity-chevron", "aria-hidden": true })
+              : h(ChevronRightRegular, { className: "pack-chat-activity-chevron", "aria-hidden": true }),
+          )
+        : h(
+            "div",
+            { className: "pack-chat-activity-static" },
+            statusIcon(state.status),
+            h(
+              "span",
+              {
+                className: "pack-chat-activity-summary",
+                role: "status",
+                "aria-live": "polite",
+                "aria-atomic": true,
+              },
+              summary,
+            ),
+          ),
+    ),
+    expanded
+      ? h(
+          "div",
+          {
+            id: regionId,
+            className: "pack-chat-activity-details",
+            role: "region",
+            "aria-label": "Chat activity",
+          },
+          state.intent
+            ? h("div", { className: "pack-chat-activity-intent" }, state.intent)
+            : null,
+          state.skills?.length
+            ? h(
+                "div",
+                { className: "pack-chat-activity-skills" },
+                `Active skills: ${state.skills.join(", ")}`,
+              )
+            : null,
+          state.tools.length > 0
+            ? h(
+                "ul",
+                { className: "pack-chat-activity-tools" },
+                state.tools.map((tool) =>
+                  h(
+                    "li",
+                    {
+                      key: tool.toolCallId,
+                      className: `pack-chat-activity-tool pack-chat-activity-tool-${tool.status}`,
+                      "data-tool-call-id": tool.toolCallId,
+                    },
+                    statusIcon(tool.status),
+                    h("span", { className: "pack-chat-activity-tool-label" }, tool.label),
+                    tool.status === "unknown"
+                      ? h("span", { className: "pack-chat-activity-tool-outcome" }, "Result unavailable")
+                      : null,
+                    tool.progressMessage
+                      ? h("span", { className: "pack-chat-activity-tool-progress" }, tool.progressMessage)
+                      : null,
+                  ),
+                ),
+              )
+            : null,
+        )
+      : null,
+  );
+}

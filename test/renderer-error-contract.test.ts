@@ -214,19 +214,30 @@ function makeChatRequestContext(
 function connectChatStream(context: TestContext, source: string): (requestId: string) => void {
   const listeners: Array<(event: Record<string, unknown>) => void> = [];
   const window = context.window as { demoCreator: Record<string, unknown> };
+  context.sameStringSet = (left: string[], right: string[]) =>
+    left.length === right.length && new Set(left).size === left.length &&
+    left.every((value) => right.includes(value));
   context.document = { createElement: () => ({ className: "", dataset: {}, setAttribute() {} }) };
   window.demoCreator.onChatStream = (listener: (event: Record<string, unknown>) => void) => {
     listeners.push(listener);
     return () => {};
   };
   context.beginChatStream = loadFunction(source, "beginChatStream", context);
+  context.createPackChatActivityState = (requestId: string, scope: unknown) => ({
+    requestId, scope, status: "running", lastSequence: 0, tools: [],
+  });
+  context.applyPackChatActivityEvent = (state: unknown) => state;
   return (requestId) => {
     const listener = listeners.at(-1);
     assert.ok(listener, "Expected the request to subscribe to chat stream events.");
     listener({
-      projectId: "project-1",
-      projectVersion: "version-1",
-      editionIds: ["edition-1"],
+      agent: "Demo",
+      binding: {
+        kind: "demo-project",
+        projectId: "project-1",
+        projectVersion: "version-1",
+        editionIds: ["edition-1"],
+      },
       sequence: 1,
       type: "start",
       requestId
