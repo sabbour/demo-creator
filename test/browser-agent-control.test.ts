@@ -1404,8 +1404,9 @@ test("Pack agent origin approval: cross-origin link click is intercepted and blo
   await control.stop();
 });
 
-test("BrowserOriginApprovalManager denies on timeout and resolves matching window", async () => {
-  const manager = new BrowserOriginApprovalManager(20);
+test("BrowserOriginApprovalManager keeps approvals pending until explicit resolution", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const manager = new BrowserOriginApprovalManager();
   const sent: Array<{ channel: string; payload: { requestId: string; origin: string } }> = [];
   const emitter = new EventEmitter();
   const fakeWindow = Object.assign(emitter, {
@@ -1418,16 +1419,40 @@ test("BrowserOriginApprovalManager denies on timeout and resolves matching windo
     },
   }) as unknown as Parameters<BrowserOriginApprovalManager["requestApproval"]>[0];
 
-  // Timeout defaults to deny.
-  assert.equal(await manager.requestApproval(fakeWindow, "https://timeout.test"), false);
+  const pending = manager.requestApproval(fakeWindow, "https://pending.test");
   assert.equal(sent.length, 1);
-  assert.equal(sent[0]!.payload.origin, "https://timeout.test");
-
-  // Explicit allow resolves true.
-  const pending = manager.requestApproval(fakeWindow, "https://allow.test");
-  assert.equal(sent.length, 2);
-  manager.resolve(fakeWindow, sent[1]!.payload.requestId, true);
+  assert.equal(sent[0]!.payload.origin, "https://pending.test");
+  let settled = false;
+  void pending.then(() => { settled = true; });
+  t.mock.timers.tick(60_001);
+  await Promise.resolve();
+  assert.equal(settled, false);
+  manager.resolve(fakeWindow, sent[0]!.payload.requestId, true);
   assert.equal(await pending, true);
+});
+
+test("BrowserOriginApprovalManager denies pending approval on abort and close", async () => {
+  const manager = new BrowserOriginApprovalManager();
+  const sent: Array<{ channel: string; payload: { requestId: string; origin: string } }> = [];
+  const emitter = new EventEmitter();
+  const fakeWindow = Object.assign(emitter, {
+    isDestroyed: () => false,
+    webContents: {
+      isDestroyed: () => false,
+      send: (channel: string, payload: { requestId: string; origin: string }) => {
+        sent.push({ channel, payload });
+      },
+    },
+  }) as unknown as Parameters<BrowserOriginApprovalManager["requestApproval"]>[0];
+
+  const controller = new AbortController();
+  const aborted = manager.requestApproval(fakeWindow, "https://abort.test", controller.signal);
+  controller.abort();
+  assert.equal(await aborted, false);
+
+  const closed = manager.requestApproval(fakeWindow, "https://close.test");
+  fakeWindow.emit("closed");
+  assert.equal(await closed, false);
 });
 
 test("Pack agent origin approval: self-navigation between calls prompts before snapshot returns content", async () => {

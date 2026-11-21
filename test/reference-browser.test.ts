@@ -15,6 +15,7 @@ import type { PackStore } from "../src/main/pack-store.js";
 import { makeBinding, makeBrief } from "./pack-creator-fixtures.js";
 import { ProjectReferenceOwnerResolverV3 } from "../src/main/project-reference-owner.js";
 import { registerReferenceBrowserIpc } from "../src/main/reference-browser-ipc.js";
+import { completeAgentBrowserTargetOpen } from "../src/main/browser-agent-target.js";
 import { createReferenceBrowserApi } from "../src/preload/reference-browser.js";
 import type { CopilotService } from "../src/main/copilot.js";
 import {
@@ -693,8 +694,8 @@ test("Pack workspace ownership is main-bound, revisioned, and exclusive", () => 
   assert.throws(() => registry.bind(foreign, "workspace-local", 1), /already open/);
   assert.throws(() => registry.bind(first, "workspace-local", 0), /stale/);
   const updated = registry.bind(first, "workspace-local", 2);
-  assert.notEqual(updated.ownerRequestId, binding.ownerRequestId);
-  assert.ok(updated.ownerGeneration > binding.ownerGeneration);
+  assert.equal(updated.ownerRequestId, binding.ownerRequestId);
+  assert.equal(updated.ownerGeneration, binding.ownerGeneration);
   assert.throws(() => registry.assertCurrent(binding), /changed/);
   registry.clear(first);
   assert.equal(registry.getBinding(first), null);
@@ -703,7 +704,7 @@ test("Pack workspace ownership is main-bound, revisioned, and exclusive", () => 
   assert.throws(() => registry.assertCurrent(updated), /changed/);
 });
 
-test("the workspace service owns the browser and revision changes close its profile", async (t) => {
+test("the workspace service retains its browser across same-workspace revisions", async (t) => {
   await mkdir(tempRoot, { recursive: true });
   const root = await mkdtemp(path.join(tempRoot, "pack-workspace-owner-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -775,6 +776,11 @@ test("the workspace service owns the browser and revision changes close its prof
     brief: { ...makeBrief(), request: "Changed request." }
   });
   assert.throws(() => owners.assertCurrent(binding), /owner changed/i);
+  const revised = owners.getBinding(window)!;
+  assert.equal(revised.ownerRequestId, binding.ownerRequestId);
+  assert.equal(revised.ownerGeneration, binding.ownerGeneration);
+  assert.equal(hosts[0]!.closed, false);
+  await controller.navigateReference(window, opened.browserId, "http://127.0.0.1:4242/revised");
   assert.deepEqual(await controller.close(window, opened.browserId), { kind: "closed" });
   assert.equal(hosts[0]!.closed, true);
   await assert.rejects(() => stat(profile), { code: "ENOENT" });
@@ -1127,8 +1133,8 @@ test("Pack browser can hand control to the agent and remains navigable", async (
     const cancelled = h.controller.waitForAgentHandoff(h.window, next.browserId, 200);
     h.owners.bind(
       h.window,
-      h.binding.workspaceId,
-      h.binding.revision + 1,
+      `${h.binding.workspaceId}-replacement`,
+      0,
       h.binding.canonicalWorkspaceDirectory,
     );
     await assert.rejects(cancelled, /owner changed/iu);
@@ -1228,6 +1234,58 @@ test("late Pack layout follows the live owned browser in the same window", async
   assert.equal(h.controller.ownedControlTarget(h.window)?.browserId, second.browserId);
 });
 
+test("Pack target-tab open survives a same-workspace revision change", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  let current = true;
+  const targetOpen = completeAgentBrowserTargetOpen(
+    "https://target.test/",
+    () => current,
+    {
+      navigate: (address) =>
+        h.controller.navigateReference(h.window, opened.browserId, address),
+      wait: (isCurrent) =>
+        h.controller.waitForAgentHandoff(h.window, opened.browserId, 500, isCurrent),
+      returnControl: () =>
+        h.controller.returnControlForAgent(h.window, opened.browserId),
+      state: () => h.controller.stateV3(h.window, opened.browserId),
+      restoreManual: (expectedControlEpoch) =>
+        h.controller.takeOver(h.window, opened.browserId, expectedControlEpoch),
+      cancel: () => h.controller.close(h.window, opened.browserId),
+      target: () => h.controller.agentControlTarget(h.window, opened.browserId),
+    },
+  );
+  await h.controller.navigateReference(h.window, opened.browserId, "https://target.test/sign-in");
+  const revised = h.owners.bind(
+    h.window,
+    h.binding.workspaceId,
+    h.binding.revision + 1,
+    h.binding.canonicalWorkspaceDirectory,
+  );
+  assert.equal(revised.ownerRequestId, h.binding.ownerRequestId);
+  assert.equal(revised.ownerGeneration, h.binding.ownerGeneration);
+  h.host.navigationPending = false;
+  h.host.navigationCompleted?.();
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+  });
+  const target = await targetOpen;
+  current = false;
+  assert.equal(target.browserId, opened.browserId);
+  assert.equal(target.port, 43210);
+  assert.deepEqual(h.controller.agentControlTarget(h.window), {
+    browserId: opened.browserId,
+    port: 43210,
+  });
+  assert.equal((await h.controller.stateV3(h.window, opened.browserId)).kind, "ready");
+});
+
 test("Pack preview resources cannot use the reference Browser Canvas path", async (t) => {
   const h = await makePackBrowserHarness(t, async () => "pack-preview://scope/index.html");
   await assert.rejects(
@@ -1269,7 +1327,7 @@ test("a late Pack reference cannot open after its owner changes", async (t) => {
   const source = new Promise<string>((resolve) => { release = resolve; });
   const h = await makePackBrowserHarness(t, () => source);
   const opening = h.controller.openPackReference(h.window, h.action);
-  h.owners.bind(h.window, h.binding.workspaceId, h.binding.revision + 1, h.binding.canonicalWorkspaceDirectory);
+  h.owners.bind(h.window, `${h.binding.workspaceId}-replacement`, 0, h.binding.canonicalWorkspaceDirectory);
   release("https://author.example.test/");
   await assert.rejects(opening, /owner changed/);
   assert.equal(h.host.ready, false);
@@ -1287,7 +1345,7 @@ test("foreign windows and stale Pack selectors cannot establish an owner", async
   assert.equal(h.host.ready, false);
 });
 
-test("a Pack revision change while native initialization is pending cannot publish a browser", async (t) => {
+test("a Pack replacement while native initialization is pending cannot publish a browser", async (t) => {
   const h = await makePackBrowserHarness(t);
   let release!: () => void;
   let started!: () => void;
@@ -1301,7 +1359,7 @@ test("a Pack revision change while native initialization is pending cannot publi
   };
   const opening = h.controller.openPackReference(h.window, h.action);
   await began;
-  h.owners.bind(h.window, h.binding.workspaceId, h.binding.revision + 1, h.binding.canonicalWorkspaceDirectory);
+  h.owners.bind(h.window, `${h.binding.workspaceId}-replacement`, 0, h.binding.canonicalWorkspaceDirectory);
   release();
   await assert.rejects(opening, /owner changed/);
   assert.equal(h.host.closed, true);
@@ -1317,13 +1375,25 @@ test("Pack profile cannot overlap its canonical workspace", async (t) => {
   assert.ok((await stat(h.profile)).isDirectory());
 });
 
-test("changing a Pack revision invalidates its browser and cleans its profile", async (t) => {
+test("changing a Pack revision keeps its browser owned and usable", async (t) => {
   const h = await makePackBrowserHarness(t);
   const opened = await h.controller.openPackReference(h.window, h.action);
   assert.equal(opened.kind, "ready");
-  h.owners.bind(h.window, h.binding.workspaceId, h.binding.revision + 1, h.binding.canonicalWorkspaceDirectory);
-  await assert.rejects(() => h.controller.navigateReference(h.window, opened.browserId,
-    "https://example.test/"), /not available|owner changed/);
+  const revised = h.owners.bind(
+    h.window,
+    h.binding.workspaceId,
+    h.binding.revision + 1,
+    h.binding.canonicalWorkspaceDirectory,
+  );
+  assert.equal(revised.ownerRequestId, h.binding.ownerRequestId);
+  assert.equal(revised.ownerGeneration, h.binding.ownerGeneration);
+  const navigated = await h.controller.navigateReference(
+    h.window,
+    opened.browserId,
+    "https://example.test/",
+  );
+  assert.equal(navigated.kind, "ready");
+  assert.equal(h.host.closed, false);
   assert.deepEqual(await h.controller.close(h.window, opened.browserId), { kind: "closed" });
   await assert.rejects(() => stat(h.profile), { code: "ENOENT" });
   assert.equal(await readFile(path.join(h.workspace, "brief.txt"), "utf8"), "Pack workspace fixture");

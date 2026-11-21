@@ -110,10 +110,24 @@ test("all application dialog constructors use the browser handoff", async () => 
   assert.match(source, /hideForOverlay\(/);
   assert.match(source, /releaseOverlay\(/);
   assert.match(source, /settingsDialog, newProjectDialog, projectDeleteDialog, defaultEditionDeleteDialog,\s*migrationCompleteDialog, previewDialog/);
-  assert.equal((source.match(/m1dDialogs\.guard\(/g) ?? []).length, 4);
+  assert.equal((source.match(/m1dDialogs\.guard\(/g) ?? []).length, 5);
   assert.match(source, /referenceBrowser\.canShowOverlay\(/);
   const fluent = await readFile("src/renderer/fluent.ts", "utf8");
   assert.match(fluent, /if \(surface === element\) \{\s*setPortalVisibility\(open\);\s*return;/);
+});
+
+test("browser-origin approval dialog has no automatic close timer", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const callbackStart = source.indexOf("window.demoCreator.browserAgent.onOriginApprovalRequested");
+  const callbackEnd = source.indexOf(
+    "window.demoCreator.referenceBrowser.onStateChangedV3",
+    callbackStart,
+  );
+  assert.ok(callbackStart >= 0 && callbackEnd > callbackStart);
+  const approvalCallback = source.slice(callbackStart, callbackEnd);
+  assert.doesNotMatch(approvalCallback, /setTimeout|autoCloseTimer/);
+  assert.match(approvalCallback, /deny\.addEventListener\("click", \(\) => finish\(false\)\)/);
+  assert.match(approvalCallback, /allow\.addEventListener\("click", \(\) => finish\(true\)\)/);
 });
 
 test("the author can stop sharing while the browser is loading", async () => {

@@ -58,6 +58,14 @@ export class PackCreatorBrowserOwnerRegistry {
         sameDirectory(previous, identity)) {
       return previous;
     }
+    const retained = previous?.kind === "pack-workspace" &&
+        previous.workspaceId === workspaceId &&
+        sameDirectory(previous, identity)
+      ? {
+          ownerRequestId: previous.ownerRequestId,
+          ownerGeneration: previous.ownerGeneration,
+        }
+      : undefined;
     return this.publishBinding(window, {
       kind: "pack-workspace",
       workspaceId,
@@ -65,7 +73,7 @@ export class PackCreatorBrowserOwnerRegistry {
       canonicalWorkspaceDirectory: identity?.directory ?? null,
       directoryDevice: identity?.device ?? null,
       directoryInode: identity?.inode ?? null
-    });
+    }, retained);
   }
 
   bindIntake(

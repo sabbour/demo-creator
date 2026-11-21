@@ -3470,7 +3470,7 @@ test("accepted capture Canvas edits invalidate prepared Pack Chat reviews", asyn
   }
 });
 
-test("workspace revisions invalidate the previous owner and exclude another window", async () => {
+test("workspace revisions retain browser ownership and exclude another window", async () => {
   const harness = createHarness(async () => null);
   const created = harness.service.create(harness.window, makeBrief());
   const owner = harness.browserOwners.getBinding(harness.window)!;
@@ -3490,8 +3490,8 @@ test("workspace revisions invalidate the previous owner and exclude another wind
   const next = harness.browserOwners.getBinding(harness.window)!;
   assert.equal(next.workspaceId, created.workspaceId);
   assert.equal(next.revision, updated.revision);
-  assert.ok(next.ownerGeneration > owner.ownerGeneration);
-  assert.notEqual(next.ownerRequestId, owner.ownerRequestId);
+  assert.equal(next.ownerGeneration, owner.ownerGeneration);
+  assert.equal(next.ownerRequestId, owner.ownerRequestId);
   assert.throws(() => harness.browserOwners.assertCurrent(owner), /owner changed/i);
   harness.service.close(harness.window);
   assert.throws(() => harness.browserOwners.assertCurrent(next), /owner changed/i);

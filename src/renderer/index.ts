@@ -1200,12 +1200,10 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
   const finish = (approved: boolean) => {
     if (resolved) return;
     resolved = true;
-    clearTimeout(autoCloseTimer);
     host.close();
     host.remove();
     void window.demoCreator.browserAgent.resolveOriginApproval(request.requestId, approved);
   };
-  const autoCloseTimer = setTimeout(() => finish(false), 60_000);
   deny.addEventListener("click", () => finish(false));
   allow.addEventListener("click", () => finish(true));
   m1dDialogs.guard(host, () => finish(false));

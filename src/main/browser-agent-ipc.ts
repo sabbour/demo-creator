@@ -16,15 +16,11 @@ export interface BrowserAgentIpcOptions {
   resolveOriginApproval?(window: BrowserWindow, requestId: string, approved: boolean): void;
 }
 
-const defaultApprovalTimeoutMs = 60_000;
-
 export class BrowserOriginApprovalManager {
   private readonly pending = new Map<string, {
     window: BrowserWindow;
     finish: (approved: boolean) => void;
   }>();
-
-  constructor(private readonly timeoutMs = defaultApprovalTimeoutMs) {}
 
   requestApproval(
     window: BrowserWindow,
@@ -40,7 +36,6 @@ export class BrowserOriginApprovalManager {
       const finish = (approved: boolean) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
         window.removeListener("closed", onClosed);
         this.pending.delete(requestId);
@@ -48,7 +43,6 @@ export class BrowserOriginApprovalManager {
       };
       const onAbort = () => finish(false);
       const onClosed = () => finish(false);
-      const timer = setTimeout(() => finish(false), this.timeoutMs);
       this.pending.set(requestId, { window, finish });
       signal?.addEventListener("abort", onAbort, { once: true });
       window.once("closed", onClosed);

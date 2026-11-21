@@ -26,13 +26,15 @@ test("publishes Pack workspace identity and revisions to the browser owner port"
   assert.deepEqual(registry.getCurrentOwner(window), first);
 
   const revised = registry.bind(window, "workspace-one", 3);
-  assert.equal(revised.ownerGeneration, first.ownerGeneration + 1);
+  assert.equal(revised.ownerRequestId, first.ownerRequestId);
+  assert.equal(revised.ownerGeneration, first.ownerGeneration);
   assert.equal(revised.revision, 3);
   assert.throws(() => registry.assertCurrent(first), /changed/i);
   assert.deepEqual(changed, [window, window]);
 
   const replacement = registry.bind(window, "workspace-two", 0);
-  assert.equal(replacement.ownerGeneration, 3);
+  assert.notEqual(replacement.ownerRequestId, revised.ownerRequestId);
+  assert.equal(replacement.ownerGeneration, revised.ownerGeneration + 1);
   const currentOwner = registry.getCurrentOwner(window);
   assert.equal(currentOwner?.kind, "pack-workspace");
   if (currentOwner?.kind === "pack-workspace") {

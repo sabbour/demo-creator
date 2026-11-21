@@ -48,11 +48,12 @@ per-Pack-session approval as the browser boundary:
   current Pack session's approvals. An origin is the URL's scheme, host, and
   port. Recheck when navigation or a redirect changes the origin. Do not expose
   the new page or act on it under the old approval.
-- For an unapproved origin, show the exact origin and wait for the user.
-  The [approval manager](../../src/main/browser-agent-ipc.ts) denies the request
-  on rejection, after 60 seconds without an answer, or when the window closes.
-  Denial stops the requested operation. A new Pack session starts without the
-  previous session's approvals.
+- For an unapproved origin, the [approval manager](../../src/main/browser-agent-ipc.ts)
+  shows the exact origin in an approval dialog. The dialog has no timeout.
+  It stays open until the user approves or denies access, the owning request
+  is canceled, or the owning window closes. Denial, cancellation, or window
+  closure stops the requested operation. A new Pack session starts without
+  the previous session's approvals.
 - Approval authorizes existing browser operations for that origin. It grants no
   workspace network access, host command execution, or new canvas authority.
 
@@ -159,7 +160,7 @@ Windows tests cover OS enforcement.
 | Workspace execution fails closed. | Simulate missing MXC, an unsupported tier, a failed probe, and a launch error. Verify a clear tool error, no host execution, and no store write. Confirm the unsupported-tier behavior on a representative Windows configuration. | Planned |
 | Only validated output reaches the Pack store. | Accept a valid package after process-tree exit. Reject invalid, oversized, out-of-area, linked, failed, canceled, and stale output. Verify the store is unchanged on rejection and the host does not execute output. | Planned |
 | Per-call cleanup stops the whole process tree and removes the scratch directory. | Complete and cancel calls with test child processes. Verify all processes stop before deletion. Simulate termination and deletion failures; check that cleanup can retry without import or reuse. | Planned |
-| Browser approval preserves SSO and gates the exact origin for each Pack session. | On an approved test site, verify Windows SSO and allow a read or action after approval. Verify no page data or action before approval, after denial, timeout, or close, or on a new origin reached by navigation until it is approved. Verify a new session prompts again. | Planned |
+| Browser approval preserves SSO and gates the exact origin for each Pack session. | On an approved test site, verify Windows SSO and allow a read or action after approval. Wait more than 60 seconds without answering and verify that the dialog stays open. Verify that approval, denial, cancellation of the owning request, and closure of the owning window each dismiss the dialog. Verify that the tool neither returns page data nor acts before approval, after denial, cancellation, or closure, or on a new origin until the user approves it. Verify that a new session prompts again. | Planned |
 | The Pack Chat indicator reports workspace isolation, not build or preview. | Exercise idle, active, unavailable, and task-switch states. Run build and preview alone and verify they do not activate the Pack workspace indicator. Check its accessible text. | Planned |
 
 ## Rollout and compatibility

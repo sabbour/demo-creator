@@ -209,7 +209,7 @@ test("trusted IPC creates a saved workspace and opens its saved reference", asyn
   const referenceOwner = await call("owner") as PackWorkspaceOwner;
   assert.equal(referenceOwner.workspaceId, oldOwner.workspaceId);
   assert.equal(referenceOwner.revision, oldOwner.revision + 1);
-  assert.ok(referenceOwner.ownerGeneration > oldOwner.ownerGeneration);
+  assert.equal(referenceOwner.ownerGeneration, oldOwner.ownerGeneration);
   await assert.rejects(async () => call("open-reference", referenceId, oldOwner), /owner changed/i);
   assert.equal(await call("open-reference", referenceId, referenceOwner), "https://example.test/");
   assert.throws(() => handlers.get("pack-workspace:references")!({} as IpcMainInvokeEvent), /Untrusted/);
