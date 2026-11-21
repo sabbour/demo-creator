@@ -384,6 +384,8 @@ export class ReferenceBrowserController {
   private readonly closeResults = new Map<string, Promise<ReferenceBrowserCloseResult>>();
   private readonly terminalStates = new Map<string, {
     windowId: number;
+    owner: CanonicalOwner;
+    owned: boolean;
     state: ReferenceBrowserState;
   }>();
   private readonly stateChangedListeners = new Set<
@@ -2257,7 +2259,7 @@ export class ReferenceBrowserController {
     browserId: string,
     layout: ReferenceBrowserLayout
   ): Promise<void> {
-    const session = this.requireSession(window, browserId);
+    const session = this.requireLayoutSession(window, browserId);
     this.assertCurrent(session);
     validateLayout(layout);
     if (session.overlayTransition) {
@@ -2270,6 +2272,29 @@ export class ReferenceBrowserController {
       throw new Error("The browser layout sequence is stale.");
     }
     await this.applyLayout(session, layout);
+  }
+
+  private requireLayoutSession(
+    window: ReferenceBrowserWindow,
+    browserId: string
+  ): BrowserSession {
+    const requested = this.sessions.get(browserId);
+    if (requested && requested.window === window && !requested.closed) return requested;
+    if (requested && requested.window !== window) {
+      throw new Error("This fixture browser is not available to this window.");
+    }
+    const terminal = this.terminalStates.get(browserId);
+    const activeId = this.windows.get(window.id);
+    const active = activeId ? this.sessions.get(activeId) : undefined;
+    if (terminal?.windowId === window.id && terminal.owned && active &&
+        active.browserId !== browserId &&
+        active.ownerGeneration === terminal.state.ownerGeneration &&
+        sameOwner(active.owner, terminal.owner) &&
+        (active.projectOwnerBinding || active.packOwnerBinding) &&
+        this.isCurrent(active)) {
+      return active;
+    }
+    throw new Error("This fixture browser is not available to this window.");
   }
 
   private async applyLayout(session: BrowserSession, layout: ReferenceBrowserLayout): Promise<void> {
@@ -3559,6 +3584,8 @@ export class ReferenceBrowserController {
     const stoppedState = this.terminalState(session);
     this.terminalStates.set(session.browserId, {
       windowId: session.window.id,
+      owner: session.owner,
+      owned: Boolean(session.projectOwnerBinding || session.packOwnerBinding),
       state: stoppedState
     });
     while (this.terminalStates.size > maxRecentCloseResults) {

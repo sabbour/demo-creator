@@ -1200,6 +1200,34 @@ test("Pack browser can hand control to the agent and remains navigable", async (
   assert.equal(navigated.navigationStatus, "loaded");
 });
 
+test("late Pack layout follows the live owned browser in the same window", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const first = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(first.kind, "ready");
+  if (first.kind !== "ready") throw new Error("The first Pack browser did not open.");
+
+  const second = await h.controller.openAdditionalOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(second.kind, "ready");
+  if (second.kind !== "ready") throw new Error("The second Pack browser did not open.");
+  await h.controller.close(h.window, first.browserId);
+
+  await h.controller.layout(h.window, first.browserId, {
+    x: 4, y: 6, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+  });
+
+  assert.equal(h.hosts[1]?.visible, true);
+  assert.deepEqual(h.hosts[1]?.bounds, { x: 4, y: 6, width: 80, height: 50 });
+  assert.equal(h.controller.ownedControlTarget(h.window)?.browserId, second.browserId);
+});
+
 test("Pack preview resources cannot use the reference Browser Canvas path", async (t) => {
   const h = await makePackBrowserHarness(t, async () => "pack-preview://scope/index.html");
   await assert.rejects(

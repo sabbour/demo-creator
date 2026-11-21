@@ -2725,8 +2725,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       ));
     }
     pageHeader.append(titleBlock);
+    const headerActions = node("div", undefined, "pack-creator-header-actions");
     if (!current && !iconSnapshot && !createOpen) {
-      pageHeader.append(actionButton("New Pack", () => {
+      headerActions.append(actionButton("New Pack", () => {
         if (!options.getCopilotState().ready) {
           setNotice("Connect Copilot to continue setup.", true);
           render();
@@ -2746,7 +2747,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         disabled: Boolean(busy),
         focusKey: "new-pack",
       }));
-      pageHeader.append(actionButton("New icon collection", () => {
+      headerActions.append(actionButton("New icon collection", () => {
         if (!options.getCopilotState().ready) {
           setNotice("Connect Copilot to continue setup.", true);
           render();
@@ -2766,12 +2767,12 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         focusKey: "new-icon-collection",
       }));
     } else if (createOpen && !current && !iconSnapshot) {
-      pageHeader.append(actionButton("Cancel", () => { void cancelCreate(); }, {
+      headerActions.append(actionButton("Cancel", () => { void cancelCreate(); }, {
         disabled: Boolean(busy),
         focusKey: "cancel-create",
       }));
     } else if (current || iconSnapshot) {
-      pageHeader.append(actionButton("Back to Packs", () => {
+      headerActions.append(actionButton("Back to Packs", () => {
         if (iconSnapshot) void closeIconWorkspace();
         else void closeWorkspace();
       }, {
@@ -2779,6 +2780,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         focusKey: "close-workspace",
       }));
     }
+    pageHeader.append(headerActions);
     root.append(pageHeader);
 
     if (busy) {

@@ -88,7 +88,28 @@
 
 .pack-creator-header {
   align-items: flex-start;
+  flex-wrap: wrap;
   margin-bottom: var(--size240);
+}
+
+.pack-creator-header > div:first-child {
+  min-width: 0;
+}
+
+.pack-creator-header-actions {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--size100);
+}
+
+.pack-creator-header-actions .fui-Button {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .pack-workspace-toolbar {
