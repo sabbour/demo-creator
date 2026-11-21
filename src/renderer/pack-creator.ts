@@ -111,8 +111,8 @@ export interface PackCreatorOptions {
   onWorkspaceChange?(
     snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2 | null,
   ): void;
-  beforeCloseWorkspace?(): Promise<void>;
-  registerExitGuard?(guard: (() => Promise<boolean>) | null): void;
+  beforeCloseWorkspace?(appExit?: boolean): Promise<void>;
+  registerExitGuard?(guard: ((appExit?: boolean) => Promise<boolean>) | null): void;
   getPackReferences?(): Array<{ referenceId: string; url: string }>;
   getPackBrowserId?(): string | null;
   openReference?(referenceId: string): Promise<void>;
@@ -1522,7 +1522,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
-  async function requestExitWorkspace(): Promise<boolean> {
+  async function requestExitWorkspaceDecision(): Promise<boolean> {
     if (busy) return false;
     if (!current && !iconSnapshot && !hasUnsavedWorkspaceChanges()) return true;
     if (iconMode) {
@@ -1542,6 +1542,12 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     exitDecision = new Promise((resolve) => { resolveExitDecision = resolve; });
     render();
     return exitDecision;
+  }
+
+  async function requestExitWorkspace(appExit = false): Promise<boolean> {
+    const allowed = await requestExitWorkspaceDecision();
+    if (allowed && appExit) await options.beforeCloseWorkspace?.(true);
+    return allowed;
   }
 
   async function cancelCreate(): Promise<void> {

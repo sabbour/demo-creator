@@ -170,13 +170,6 @@ summary:focus-visible {
   flex: 1;
 }
 
-#sandbox-status {
-  align-self: center;
-  margin-inline: var(--size120);
-  color: var(--colorNeutralForeground2);
-  font-size: var(--fontSizeBase200);
-}
-
 .titlebar-drag-region {
   display: flex;
   min-width: 0;
@@ -799,6 +792,27 @@ summary:focus-visible {
   background: var(--surface);
 }
 
+.chat-header-title {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--size40);
+}
+
+.chat-sandbox-status {
+  display: inline-flex;
+}
+
+.chat-sandbox-status .chat-sandbox-status-button,
+.chat-sandbox-status .chat-sandbox-status-button button {
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
+  color: var(--colorNeutralForeground2);
+}
+
 .chat-header h2 {
   margin: 0;
 }
@@ -1156,6 +1170,33 @@ summary:focus-visible {
   gap: var(--size60);
   margin-bottom: var(--size80);
   padding: 0;
+}
+
+.pack-chat-tool-status-slot {
+  display: inline-flex;
+  margin-left: 6px;
+}
+
+.pack-chat-tool-status-host,
+.pack-chat-tool-status {
+  display: inline-flex;
+  align-items: center;
+}
+
+.pack-chat-tool-status {
+  width: 18px;
+  height: 18px;
+  justify-content: center;
+  border-radius: 50%;
+  color: var(--colorNeutralForeground3);
+}
+
+.pack-chat-tool-status-running {
+  color: var(--colorPaletteGreenForeground1);
+}
+
+.pack-chat-tool-status-unavailable {
+  color: var(--colorPaletteRedForeground1);
 }
 
 .pack-chat-activity-toggle,
@@ -3043,6 +3084,26 @@ summary:focus-visible {
   color: var(--colorNeutralForeground2);
   font-size: var(--fontSizeCaption);
   line-height: var(--lineHeightCaption);
+}
+
+.reference-browser-status-row {
+  display: flex;
+  min-height: 32px;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--size80);
+  border-bottom: 1px solid var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground2);
+}
+
+.reference-browser-status-row .reference-browser-status {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.reference-browser-cleanup-retry {
+  flex: 0 0 auto;
+  margin-inline-end: var(--size120);
 }
 
 .reference-browser-agent-status,

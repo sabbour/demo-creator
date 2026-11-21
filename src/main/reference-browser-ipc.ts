@@ -21,6 +21,7 @@ export interface ReferenceBrowserIpcOptions {
   ipcMain: Pick<IpcMain, "handle" | "removeHandler">;
   controller: ReferenceBrowserController;
   requireTrustedWindow(event: IpcMainInvokeEvent): BrowserWindow;
+  onUserNavigated?(window: ReferenceBrowserWindow, url: string): void;
 }
 
 export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions): () => void {
@@ -68,12 +69,16 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
     options.controller.projectOwner(window));
   handle(referenceBrowserChannels.packOwner, 0, (window) =>
     options.controller.packBrowserOwner(window));
-  handle(referenceBrowserChannels.navigateReference, 2, (window, args) =>
-    options.controller.navigateReference(
+  handle(referenceBrowserChannels.navigateReference, 2, async (window, args) => {
+    const url = requireWebsiteAddress(args[1]);
+    const state = await options.controller.navigateReference(
       window,
       requireBrowserId(args[0]),
-      requireWebsiteAddress(args[1])
-    ));
+      url
+    );
+    options.onUserNavigated?.(window, url);
+    return state;
+  });
   handle(referenceBrowserChannels.goBack, 1, (window, args) =>
     options.controller.goBack(window, requireBrowserId(args[0])));
   handle(referenceBrowserChannels.goForward, 1, (window, args) =>
@@ -86,12 +91,21 @@ export function registerReferenceBrowserIpc(options: ReferenceBrowserIpcOptions)
     }
     return options.controller.closePopup(window, requireBrowserId(args[0]), args[1]);
   });
-  handle(referenceBrowserChannels.openProjectReference, 1, (window, args) =>
-    options.controller.openProjectReference(window, requireProjectAction(args[0])));
-  handle(referenceBrowserChannels.openPackReference, 1, (window, args) =>
-    options.controller.openPackReference(window, requirePackReferenceAction(args[0])));
-  handle(referenceBrowserChannels.openOwned, 1, (window, args) =>
-    options.controller.openOwned(window, requireOwnedOpenAction(args[0])));
+  handle(referenceBrowserChannels.openProjectReference, 1, async (window, args) => {
+    const state = await options.controller.openProjectReference(window, requireProjectAction(args[0]));
+    if (state.kind === "ready" && state.address) options.onUserNavigated?.(window, state.address);
+    return state;
+  });
+  handle(referenceBrowserChannels.openPackReference, 1, async (window, args) => {
+    const state = await options.controller.openPackReference(window, requirePackReferenceAction(args[0]));
+    if (state.kind === "ready" && state.address) options.onUserNavigated?.(window, state.address);
+    return state;
+  });
+  handle(referenceBrowserChannels.openOwned, 1, async (window, args) => {
+    const state = await options.controller.openOwned(window, requireOwnedOpenAction(args[0]));
+    if (state.kind === "ready" && state.address) options.onUserNavigated?.(window, state.address);
+    return state;
+  });
   handle(referenceBrowserChannels.connectSite, 1, (window, args) =>
     options.controller.connectSite(window, requireProjectAction(args[0])));
   handle(referenceBrowserChannels.completeSiteConnect, 1, (window, args) =>

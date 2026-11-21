@@ -94,6 +94,76 @@ test("browser success status is hidden while loading and failure feedback remain
   assert.equal(status.textContent, "Opening the page…");
 });
 
+test("cleanup retry is inside the browser status area", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const styles = await readFile("src/renderer/styles.css", "utf8");
+  const statusRow = source.indexOf('statusRow.className = "reference-browser-status-row"');
+  const statusAppend = source.indexOf("statusRow.append(status)");
+  const retryAppend = source.indexOf("statusRow.append(retry)", statusRow);
+  const viewportInsert = source.indexOf("viewport.before(statusRow)", statusRow);
+  assert.ok(statusRow >= 0);
+  assert.ok(statusAppend > statusRow);
+  assert.ok(retryAppend > statusAppend);
+  assert.ok(viewportInsert > retryAppend);
+  assert.match(styles, /\.reference-browser-status-row\s*\{[^}]*display:\s*flex/s);
+  assert.doesNotMatch(source, /workspace-command-status[\s\S]*?Retry browser cleanup[\s\S]*?<\/div>/);
+});
+
+test("cleanup lookup failure remains reachable from a closed Home view", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declarations = file.statements.filter((item) =>
+    ts.isFunctionDeclaration(item) && item.name &&
+    ["renderSharedBrowserPane", "recoverM1dBrowserCleanup"].includes(item.name.text));
+  assert.equal(declarations.length, 2);
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const retry = { id: "m1d-browser-retry-cleanup", hidden: false };
+  const panel = { retry };
+  const browserHost = {
+    hidden: true,
+    children: [] as unknown[],
+    contains: () => false,
+    replaceChildren: (...children: unknown[]) => { browserHost.children = children; },
+  };
+  const context = {
+    m1dBrowserPaneOpen: false,
+    m1dBrowserTabActive: false,
+    m1dReferenceBrowserState: null,
+    m1dBrowserCleanupRestoreError: false,
+    m1dBrowserCleanupRestoring: false,
+    m1dBrowserCleanup: { remember: () => {} },
+    m1dBrowserNotice: "",
+    browserHost,
+    packScreen: false,
+    document: { activeElement: null },
+    HTMLInputElement: class {},
+    HTMLTextAreaElement: class {},
+    HTMLElement: class {},
+    isHomeDestination: () => true,
+    createM1dReferenceBrowserPanel: () => panel,
+    updateM1dReferenceBrowserPanel: () => {},
+    updateM1dCleanupButton: () => {},
+    window: { demoCreator: { referenceBrowser: {
+      pendingCleanup: async () => { throw new Error("lookup unavailable"); },
+    } } },
+    render: () => {},
+  };
+  const recover = runInNewContext(`${code}; recoverM1dBrowserCleanup`, context) as
+    () => Promise<void>;
+  context.render = runInNewContext(
+    `${code}; renderSharedBrowserPane`,
+    context,
+  ) as () => void;
+  await recover();
+
+  assert.equal(context.m1dBrowserCleanupRestoreError, true);
+  assert.equal(browserHost.hidden, false);
+  assert.equal(browserHost.children.length, 1);
+  assert.equal((browserHost.children[0] as typeof panel).retry.id, retry.id);
+});
+
 test("layout follows scroll and view changes without exposing a hidden surface", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   assert.match(source, /content\.addEventListener\("scroll",/);

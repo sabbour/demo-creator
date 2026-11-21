@@ -152,6 +152,10 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "canvas_list_capabilities",
       "canvas_get_state",
       "canvas_invoke_action",
+      "pack_workspace_list",
+      "pack_workspace_read",
+      "pack_workspace_write",
+      "pack_build",
     ].map(fakeTool);
 
     const demoSingle = assembleAgentTaskRuntime("demo-story-single", {
@@ -197,7 +201,8 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack-icon-target",
       "pack-shared-browser",
     ]);
-    assert.equal(packIcons.tools.length, 17);
+    assert.equal(packIcons.tools.length, 18);
+    assert.equal(packIcons.tools.at(-1)?.name, "pack_build");
     const iconSkill = await readFile(
       path.join(runtimeDir, "skills", "pack-icon-target", "SKILL.md"),
       "utf8",
@@ -221,6 +226,16 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack-icon-target",
       "pack-website-target",
       "pack-shared-browser",
+    ]);
+    const packComponents = assembleAgentTaskRuntime("pack-components-chat", {
+      agentRuntimeDirectory: runtimeDir,
+      browserTools: allBrowserTools,
+    });
+    assert.deepEqual(packComponents.tools.map((tool) => tool.name).slice(-4), [
+      "pack_workspace_list",
+      "pack_workspace_read",
+      "pack_workspace_write",
+      "pack_build",
     ]);
   } finally {
     await dir.cleanup();

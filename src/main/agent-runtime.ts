@@ -59,6 +59,13 @@ const packComponentBrowserTools = [
   ...commonBrowserTools,
 ] as const;
 
+const packWorkspaceTools = [
+  "pack_workspace_list",
+  "pack_workspace_read",
+  "pack_workspace_write",
+  "pack_build",
+] as const;
+
 const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
   "pack-intake": {
     agent: "pack",
@@ -72,14 +79,14 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
     taskFile: "pack-components-chat.md",
     baseSkills: ["pack-canvas-protocol", "pack-website-target"],
     browserSkill: "pack-shared-browser",
-    allowedBrowserTools: packComponentBrowserTools,
+    allowedBrowserTools: [...packComponentBrowserTools, ...packWorkspaceTools],
   },
   "pack-icons-chat": {
     agent: "pack",
     taskFile: "pack-icons-chat.md",
     baseSkills: ["pack-canvas-protocol", "pack-icon-target"],
     browserSkill: "pack-shared-browser",
-    allowedBrowserTools: packIconBrowserTools,
+    allowedBrowserTools: [...packIconBrowserTools, "pack_build"],
   },
   "pack-candidate": {
     agent: "pack",

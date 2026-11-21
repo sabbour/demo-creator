@@ -1,9 +1,51 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { runInNewContext } from "node:vm";
+import * as ts from "typescript";
 import type { ProbeOutput } from "@microsoft/mxc-sdk/v1";
 import { MxcProcessIsolation } from "../src/main/mxc-process-isolation.js";
 import { createPackPreviewMxcPolicyV1 } from "../src/main/pack-preview-mxc-policy.js";
 import { getSandboxStatus, onSandboxStatus, reportSandboxStatus } from "../src/main/sandbox-status.js";
+
+test("chat shows sandbox details for active status and hides the icon for idle", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  assert.doesNotMatch(source, /id="sandbox-status"/u);
+  assert.match(source, /id="chat-sandbox-status"/u);
+  assert.match(source, /"shield"/u);
+
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declarations = file.statements.filter((item) =>
+    ts.isFunctionDeclaration(item) && item.name &&
+    ["sandboxStatusTooltip", "renderChatSandboxStatus"].includes(item.name.text));
+  assert.equal(declarations.length, 2);
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const host = { hidden: true };
+  const button = {};
+  const updates: unknown[] = [];
+  const context = {
+    chatSandboxStatus: host,
+    chatSandboxButton: button,
+    updateFluentButton: (target: unknown, update: unknown) => {
+      assert.equal(target, button);
+      updates.push(update);
+    },
+  };
+  const render = runInNewContext(`${code}; renderChatSandboxStatus`, context) as
+    (status: "idle" | "active") => void;
+
+  render("active");
+  assert.equal(host.hidden, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(updates.at(-1))), {
+    ariaLabel: "Pack builds and previews run in a sandbox (Windows isolated process). Status: running.",
+    tooltip: "Pack builds and previews run in a sandbox (Windows isolated process). Status: running.",
+  });
+  render("idle");
+  assert.equal(host.hidden, true);
+  assert.equal(updates.length, 1);
+});
 
 test("sandbox aggregation retains cleanup uncertainty while another runner is active", () => {
   const first = {}, second = {};

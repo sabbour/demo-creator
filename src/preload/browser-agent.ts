@@ -2,7 +2,8 @@ import type { IpcRenderer, IpcRendererEvent } from "electron";
 import {
   browserAgentChannels,
   type BrowserAgentApi,
-  type BrowserAgentState
+  type BrowserAgentState,
+  type BrowserOriginApprovalRequest
 } from "../shared/browser-agent.js";
 
 export function createBrowserAgentApi(
@@ -20,6 +21,13 @@ export function createBrowserAgentApi(
       const handler = (_event: IpcRendererEvent, state: BrowserAgentState) => listener(state);
       ipcRenderer.on(browserAgentChannels.stateChanged, handler);
       return () => ipcRenderer.removeListener(browserAgentChannels.stateChanged, handler);
-    }
+    },
+    onOriginApprovalRequested: (listener: (request: BrowserOriginApprovalRequest) => void) => {
+      const handler = (_event: IpcRendererEvent, request: BrowserOriginApprovalRequest) => listener(request);
+      ipcRenderer.on(browserAgentChannels.originApprovalRequested, handler);
+      return () => ipcRenderer.removeListener(browserAgentChannels.originApprovalRequested, handler);
+    },
+    resolveOriginApproval: (requestId: string, approved: boolean) =>
+      ipcRenderer.invoke(browserAgentChannels.resolveOriginApproval, requestId, approved) as Promise<void>
   });
 }

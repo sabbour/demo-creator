@@ -9,9 +9,16 @@ const fixedPaths = [
   "dist/main/pack-build-worker.js",
   "dist/main/package.json",
   "node_modules/@esbuild/win32-x64/esbuild.exe",
+  "node_modules/@resvg/resvg-js/package.json",
+  "node_modules/@resvg/resvg-js/index.js",
+  "node_modules/@resvg/resvg-js/js-binding.js",
+  "node_modules/@resvg/resvg-js-win32-x64-msvc/package.json",
+  "node_modules/@resvg/resvg-js-win32-x64-msvc/resvgjs.win32-x64-msvc.node",
 ];
 const artifactSchema = z.strictObject({
   path: z.string().refine((value) => fixedPaths.includes(value) ||
+    value.startsWith("node_modules/@resvg/resvg-js/") ||
+    value.startsWith("node_modules/@resvg/resvg-js-win32-x64-msvc/") ||
     (value.startsWith(runtimePrefix) &&
       (runtimeEntries.includes(value.slice(runtimePrefix.length)) ||
         /^chunk-[A-Z0-9]+\.js$/.test(value.slice(runtimePrefix.length))))),

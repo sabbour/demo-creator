@@ -53,6 +53,10 @@ import type {
 } from "./browser-agent-control.js";
 import { PackIconCollectionStore, type PackIconStoredAssetV2 } from "./pack-icon-collection-store.js";
 import type { PackLibraryStore } from "./pack-library-store.js";
+import type {
+  MxcPackBuildWorkerService,
+  PackChatToolWorkerStatusListenerV1,
+} from "./pack-build-worker.js";
 import { assertMediaFile, renderSafeSvg, safeSvgRenderer, transformSafeSvgIds } from "./safe-media.js";
 import { rasterDimensions } from "./raster-image.js";
 
@@ -61,11 +65,11 @@ interface OpenIconWorkspace {
   assets: PackIconStoredAssetV2[];
   draftPackage: PackIconCollectionDraftPackageV2 | null;
 }
-
 interface ActiveIconTask {
   taskId: string;
   controller: AbortController;
   completion: Promise<void>;
+  onToolStatus?: PackChatToolWorkerStatusListenerV1;
 }
 
 interface PreviewHandleEntry {
@@ -95,6 +99,7 @@ export interface PackIconCollectionWorkspaceOptions {
     },
   ): Promise<PackBrowserIconInventoryAssetV2[]>;
   decodeImage(bytes: Uint8Array): { width: number; height: number } | null;
+  packageBuilder?: Pick<MxcPackBuildWorkerService, "buildIconCollection">;
   onSnapshot(window: ReferenceBrowserWindow, snapshot: PackIconCollectionWorkspaceSnapshotV2): void;
 }
 
@@ -188,6 +193,251 @@ function taskUpdate(
     },
   });
 }
+
+export function buildPackIconCollectionDraftPackage(
+  snapshot: PackIconCollectionWorkspaceSnapshotV2,
+  storedAssets: readonly PackIconStoredAssetV2[],
+): PackIconCollectionDraftPackageV2 {
+  const selected = snapshot.assets.filter((asset) => asset.selected);
+  if (!selected.length) throw new Error("Select at least one original icon before creating the Pack.");
+  const storedById = new Map(storedAssets.map((asset) => [asset.assetId, asset]));
+  const files: PackIconCollectionDraftPackageV2["files"] = [];
+  const receipts: PackIconSourceFileEvidenceReceiptV2[] = [];
+  const assets: PackManifestV2IconCollection["assets"] = [];
+  const safetyEvidence: unknown[] = [];
+  const identityEvidence: unknown[] = [];
+  const commonRestrictions: Set<string>[] = [];
+  const attributions = new Set<string>();
+  const emittedLicenses = new Map<string, Uint8Array>();
+  const licenseMembers = new Map<string, string[]>();
+  let allRightsReviewed = true;
+
+  for (const asset of selected) {
+    const stored = storedById.get(asset.assetId);
+    if (!stored || stored.original.byteLength !== asset.receipt.byteCount ||
+        sha256(stored.original) !== asset.receipt.sha256 || asset.safety.status !== "passing") {
+      throw new Error(`The original icon "${asset.name}" failed its source or safety check.`);
+    }
+    let packagedBytes = stored.original;
+    let packagedPath = asset.receipt.filePath;
+    let packagedRole: "icon-original" | "icon-transformed" = "icon-original";
+    if (asset.mime === "image/svg+xml") {
+      packagedBytes = new Uint8Array(transformSafeSvgIds(
+        Buffer.from(stored.original),
+        iconIdPrefix(asset.assetId),
+      ));
+      packagedPath = `icons/transformed/${asset.assetId}.svg`;
+      packagedRole = "icon-transformed";
+    }
+    files.push({
+      path: asset.receipt.filePath,
+      bytes: new Uint8Array(stored.original),
+    });
+    const originalFile = packageFile(asset.receipt.filePath, "icon-original", asset.mime, stored.original);
+    const packagedFile = packagedPath === asset.receipt.filePath
+      ? originalFile
+      : packageFile(packagedPath, packagedRole, "image/svg+xml", packagedBytes);
+    if (packagedPath !== asset.receipt.filePath) files.push({ path: packagedPath, bytes: packagedBytes });
+    receipts.push(asset.receipt);
+    assets.push({ assetId: asset.assetId, filePath: packagedPath, evidenceId: asset.receipt.evidenceId });
+    safetyEvidence.push({
+      asset: asset.assetId,
+      sourceHash: asset.receipt.sha256,
+      mime: asset.mime,
+      result: "passing",
+    });
+    identityEvidence.push({
+      asset: asset.assetId,
+      originalHash: originalFile.sha256,
+      packagedHash: packagedFile.sha256,
+      transform: asset.mime === "image/svg+xml" ? iconIdPrefix(asset.assetId) : "byte-identical",
+      result: "passing",
+    });
+
+    if (asset.receipt.rights.status === "reviewed" && stored.license &&
+        sha256(stored.license) === asset.rightsLicenseHash) {
+      const licensePath = asset.receipt.rights.licensePath;
+      const existingLicense = emittedLicenses.get(licensePath);
+      if (!existingLicense) {
+        emittedLicenses.set(licensePath, new Uint8Array(stored.license));
+        files.push({ path: licensePath, bytes: new Uint8Array(stored.license) });
+      } else if (!Buffer.from(existingLicense).equals(Buffer.from(stored.license))) {
+        throw new Error(`Shared license file "${licensePath}" has conflicting terms.`);
+      }
+      const members = licenseMembers.get(licensePath) ?? [];
+      members.push(asset.name);
+      licenseMembers.set(licensePath, members);
+      commonRestrictions.push(new Set(asset.receipt.rights.restrictions));
+      attributions.add(asset.receipt.rights.attribution);
+    } else {
+      allRightsReviewed = false;
+    }
+  }
+
+  const safetyBytes = new TextEncoder().encode(JSON.stringify(safetyEvidence));
+  const identityBytes = new TextEncoder().encode(JSON.stringify(identityEvidence));
+  files.push({ path: "checks/asset-safety.json", bytes: safetyBytes });
+  files.push({ path: "checks/icon-identity.json", bytes: identityBytes });
+  const packLicenseText = allRightsReviewed
+    ? [...emittedLicenses.entries()].map(([licensePath, licenseBytes]) => {
+        const members = licenseMembers.get(licensePath) ?? [];
+        const summary = members.length <= 10
+          ? members.join(", ")
+          : `${members.slice(0, 10).join(", ")} (+${members.length - 10} more; ${members.length} total)`;
+        return [
+          `License: ${licensePath} (${members.length} icon(s): ${summary})`,
+          new TextDecoder("utf-8", { fatal: true }).decode(licenseBytes),
+        ].join("\n");
+      }).join("\n\n")
+    : "Rights review required.";
+  const packLicenseBytes = new TextEncoder().encode(packLicenseText);
+  if (allRightsReviewed) files.push({ path: "licenses/pack.txt", bytes: packLicenseBytes });
+
+  const fileMetadata: PackManifestV2IconCollection["files"] = [];
+  const transformedFileByPath = new Map<string, Uint8Array>();
+  const assetByOriginalPath = new Map(selected.map((entry) => [entry.receipt.filePath, entry]));
+  const licensePathSet = new Set(emittedLicenses.keys());
+  for (const file of files) {
+    const asset = assetByOriginalPath.get(file.path);
+    if (asset) {
+      fileMetadata.push(packageFile(file.path, "icon-original", asset.mime, file.bytes));
+    } else if (licensePathSet.has(file.path) || file.path === "licenses/pack.txt") {
+      fileMetadata.push(packageFile(file.path, "license", "text/plain", file.bytes));
+    } else if (file.path === "checks/asset-safety.json" || file.path === "checks/icon-identity.json") {
+      fileMetadata.push(packageFile(file.path, "test-evidence", "application/json", file.bytes));
+    } else {
+      transformedFileByPath.set(file.path, file.bytes);
+      fileMetadata.push(packageFile(file.path, "icon-transformed", "image/svg+xml", file.bytes));
+    }
+  }
+  for (const asset of selected) {
+    if (asset.mime === "image/svg+xml" && !transformedFileByPath.has(`icons/transformed/${asset.assetId}.svg`)) {
+      throw new Error(`The transformed SVG for "${asset.name}" is missing.`);
+    }
+  }
+
+  const intersectedRestrictions = commonRestrictions.length
+    ? [...commonRestrictions[0]!].filter((item) => commonRestrictions.every((set) => set.has(item)))
+    : [];
+  const rights = allRightsReviewed
+    ? {
+        status: "reviewed" as const,
+        licensePath: "licenses/pack.txt",
+        restrictions: intersectedRestrictions.length
+          ? intersectedRestrictions
+          : ["Use is limited to each included icon's reviewed terms."],
+        attribution: [...attributions].join("; "),
+        sourceRevisionHash: null,
+      }
+    : { status: "unresolved" as const, reason: "Review rights for each selected icon before acceptance." };
+  const validationInput = computePackIconCollectionValidationBindingV2({
+    schemaVersion: 2,
+    kind: "icon-collection",
+    identity: {
+      packId: snapshot.brief.product.productId,
+      version: snapshot.brief.version,
+      name: snapshot.brief.product.name,
+      product: snapshot.brief.product,
+    },
+    assetFormatCompatibility: packAssetFormatCompatibilityV2,
+    transformVersion: "1.0.0",
+    assetVerifierCompatibility: "1.0.0",
+    components: [],
+    files: fileMetadata,
+    references: receipts,
+    assets,
+    rights,
+    validation: [],
+    status: "draft",
+    blockedReasons: ["Validation is being prepared."],
+  }, sha256);
+  const selectedRightPaths = [...new Set(receipts.flatMap((receipt) =>
+    receipt.rights.status === "reviewed" ? [receipt.rights.licensePath] : []))];
+  const filePathSet = new Set(files.map((file) => file.path));
+  const assetSafetyPassed = selected.every((asset) => asset.safety.status === "passing");
+  const sourceEvidencePassed = receipts.every((receipt) =>
+    receipt.review === "reviewed" &&
+    receipt.provenance.sourceRevisionHash === receipt.sha256 &&
+    sha256(storedById.get(receipt.assetId)?.original ?? new Uint8Array()) === receipt.sha256);
+  const rightsPassed = allRightsReviewed &&
+    receipts.every((receipt) => receipt.rights.status === "reviewed") &&
+    selectedRightPaths.every((licensePath) => filePathSet.has(licensePath)) &&
+    filePathSet.has("licenses/pack.txt");
+  const identityPassed = selected.every((asset) => {
+    const stored = storedById.get(asset.assetId);
+    if (!stored) return false;
+    if (asset.mime !== "image/svg+xml") return true;
+    return transformedFileByPath.has(`icons/transformed/${asset.assetId}.svg`);
+  });
+  const statuses = new Map<string, { passed: boolean; reason: string; evidencePaths: string[] }>([
+    ["schema", { passed: true, reason: "", evidencePaths: [] }],
+    ["asset-safety", {
+      passed: assetSafetyPassed,
+      reason: "One or more selected icons did not pass safety checks.",
+      evidencePaths: ["checks/asset-safety.json"],
+    }],
+    ["source-evidence", {
+      passed: sourceEvidencePassed,
+      reason: "Review every selected source file before acceptance.",
+      evidencePaths: receipts.map((receipt) => receipt.filePath),
+    }],
+    ["rights", {
+      passed: rightsPassed,
+      reason: "Review source rights and license terms for every selected icon.",
+      evidencePaths: [...selectedRightPaths, ...(allRightsReviewed ? ["licenses/pack.txt"] : [])],
+    }],
+    ["icon-identity", {
+      passed: identityPassed,
+      reason: "A packaged icon does not match the required deterministic transform.",
+      evidencePaths: ["checks/icon-identity.json"],
+    }],
+  ]);
+  const validation = packIconCollectionValidationChecksV2.map((check) => {
+    const result = statuses.get(check)!;
+    return packIconCollectionValidationRecordSchemaV2.parse({
+      validationId: `validation-${check}-${randomUUID()}`,
+      check,
+      testId: `icon-${check}`,
+      testVersion: "1.0.0",
+      status: result.passed ? "passing" : "blocked",
+      input: validationInput,
+      evidencePaths: result.evidencePaths,
+      reason: result.passed ? null : result.reason,
+      decisionRecordId: null,
+    });
+  });
+  const blockedReasons = validation.filter((record) => record.status !== "passing")
+    .map((record) => `${record.check}: ${record.reason}`);
+  const manifest: PackManifestV2IconCollection = validatePackManifestV2IconCollection({
+    schemaVersion: 2,
+    kind: "icon-collection",
+    identity: {
+      packId: snapshot.brief.product.productId,
+      version: snapshot.brief.version,
+      name: snapshot.brief.product.name,
+      product: snapshot.brief.product,
+    },
+    assetFormatCompatibility: packAssetFormatCompatibilityV2,
+    transformVersion: "1.0.0",
+    assetVerifierCompatibility: "1.0.0",
+    components: [],
+    files: fileMetadata,
+    references: receipts,
+    assets,
+    rights,
+    validation,
+    ...(blockedReasons.length
+      ? { status: "draft" as const, blockedReasons }
+      : { status: "validated-candidate" as const, blockedReasons: [] }),
+  }, sha256);
+  const manifestYaml = stringifyPackManifestYamlForFormat(manifest, sha256);
+  return {
+    manifest,
+    manifestYaml,
+    files: files.map((file) => ({ path: file.path, bytes: new Uint8Array(file.bytes) })),
+  };
+}
+
 
 export class PackIconCollectionWorkspaceService {
   private readonly open = new WeakMap<ReferenceBrowserWindow, OpenIconWorkspace>();
@@ -913,6 +1163,39 @@ export class PackIconCollectionWorkspaceService {
     return snapshot;
   }
 
+  async buildForAgent(
+    window: ReferenceBrowserWindow,
+    bindingValue: unknown,
+    signal?: AbortSignal,
+    onToolStatus?: PackChatToolWorkerStatusListenerV1,
+  ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
+    const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
+    this.requireWorkspace(window, binding);
+    const snapshot = await this.startCreationTask(window, { binding });
+    const active = this.tasks.get(window);
+    if (!active || snapshot.creationTask?.taskId !== active.taskId) {
+      throw new Error("The icon Pack task changed before it could build.");
+    }
+    if (onToolStatus) active.onToolStatus = onToolStatus;
+    const cancel = () => active.controller.abort();
+    signal?.addEventListener("abort", cancel, { once: true });
+    if (signal?.aborted) active.controller.abort();
+    try {
+      await active.completion;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
+    const current = this.open.get(window)?.snapshot;
+    if (!current || current.workspaceId !== snapshot.workspaceId ||
+        current.creationTask?.taskId !== snapshot.creationTask!.taskId ||
+        current.creationTask.status !== "paused" ||
+        current.creationTask.pauseReason !== "candidate-review" ||
+        !current.candidate) {
+      throw new Error("The icon Pack build did not produce a candidate.");
+    }
+    return current;
+  }
+
   async stopCreationTask(
     window: ReferenceBrowserWindow,
     bindingValue: unknown,
@@ -1040,7 +1323,14 @@ export class PackIconCollectionWorkspaceService {
       this.options.onSnapshot(window, workspace.snapshot);
       await new Promise<void>((resolve) => setImmediate(resolve));
       if (active.controller.signal.aborted) throw new Error("Icon Pack creation stopped.");
-      const draftPackage = this.buildDraftPackage(workspace.snapshot, workspace.assets);
+      const draftPackage = this.options.packageBuilder
+        ? await this.options.packageBuilder.buildIconCollection(
+            workspace.snapshot,
+            workspace.assets,
+            active.controller.signal,
+            active.onToolStatus,
+          )
+        : buildPackIconCollectionDraftPackage(workspace.snapshot, workspace.assets);
       const manifest = validatePackManifestV2IconCollection(draftPackage.manifest, sha256);
       const packageContentHash = computePackContentHashV2IconCollection(
         new TextEncoder().encode(draftPackage.manifestYaml),
@@ -1112,249 +1402,6 @@ export class PackIconCollectionWorkspaceService {
     }
   }
 
-  private buildDraftPackage(
-    snapshot: PackIconCollectionWorkspaceSnapshotV2,
-    storedAssets: readonly PackIconStoredAssetV2[],
-  ): PackIconCollectionDraftPackageV2 {
-    const selected = snapshot.assets.filter((asset) => asset.selected);
-    if (!selected.length) throw new Error("Select at least one original icon before creating the Pack.");
-    const storedById = new Map(storedAssets.map((asset) => [asset.assetId, asset]));
-    const files: PackIconCollectionDraftPackageV2["files"] = [];
-    const receipts: PackIconSourceFileEvidenceReceiptV2[] = [];
-    const assets: PackManifestV2IconCollection["assets"] = [];
-    const safetyEvidence: unknown[] = [];
-    const identityEvidence: unknown[] = [];
-    const commonRestrictions: Set<string>[] = [];
-    const attributions = new Set<string>();
-    const emittedLicenses = new Map<string, Uint8Array>();
-    const licenseMembers = new Map<string, string[]>();
-    let allRightsReviewed = true;
-
-    for (const asset of selected) {
-      const stored = storedById.get(asset.assetId);
-      if (!stored || stored.original.byteLength !== asset.receipt.byteCount ||
-          sha256(stored.original) !== asset.receipt.sha256 || asset.safety.status !== "passing") {
-        throw new Error(`The original icon "${asset.name}" failed its source or safety check.`);
-      }
-      let packagedBytes = stored.original;
-      let packagedPath = asset.receipt.filePath;
-      let packagedRole: "icon-original" | "icon-transformed" = "icon-original";
-      if (asset.mime === "image/svg+xml") {
-        packagedBytes = new Uint8Array(transformSafeSvgIds(
-          Buffer.from(stored.original),
-          iconIdPrefix(asset.assetId),
-        ));
-        packagedPath = `icons/transformed/${asset.assetId}.svg`;
-        packagedRole = "icon-transformed";
-      }
-      files.push({
-        path: asset.receipt.filePath,
-        bytes: new Uint8Array(stored.original),
-      });
-      const originalFile = packageFile(asset.receipt.filePath, "icon-original", asset.mime, stored.original);
-      const packagedFile = packagedPath === asset.receipt.filePath
-        ? originalFile
-        : packageFile(packagedPath, packagedRole, "image/svg+xml", packagedBytes);
-      if (packagedPath !== asset.receipt.filePath) files.push({ path: packagedPath, bytes: packagedBytes });
-      receipts.push(asset.receipt);
-      assets.push({ assetId: asset.assetId, filePath: packagedPath, evidenceId: asset.receipt.evidenceId });
-      safetyEvidence.push({
-        asset: asset.assetId,
-        sourceHash: asset.receipt.sha256,
-        mime: asset.mime,
-        result: "passing",
-      });
-      identityEvidence.push({
-        asset: asset.assetId,
-        originalHash: originalFile.sha256,
-        packagedHash: packagedFile.sha256,
-        transform: asset.mime === "image/svg+xml" ? iconIdPrefix(asset.assetId) : "byte-identical",
-        result: "passing",
-      });
-
-      if (asset.receipt.rights.status === "reviewed" && stored.license &&
-          sha256(stored.license) === asset.rightsLicenseHash) {
-        const licensePath = asset.receipt.rights.licensePath;
-        const existingLicense = emittedLicenses.get(licensePath);
-        if (!existingLicense) {
-          emittedLicenses.set(licensePath, new Uint8Array(stored.license));
-          files.push({ path: licensePath, bytes: new Uint8Array(stored.license) });
-        } else if (!Buffer.from(existingLicense).equals(Buffer.from(stored.license))) {
-          throw new Error(`Shared license file "${licensePath}" has conflicting terms.`);
-        }
-        const members = licenseMembers.get(licensePath) ?? [];
-        members.push(asset.name);
-        licenseMembers.set(licensePath, members);
-        commonRestrictions.push(new Set(asset.receipt.rights.restrictions));
-        attributions.add(asset.receipt.rights.attribution);
-      } else {
-        allRightsReviewed = false;
-      }
-    }
-
-    const safetyBytes = new TextEncoder().encode(JSON.stringify(safetyEvidence));
-    const identityBytes = new TextEncoder().encode(JSON.stringify(identityEvidence));
-    files.push({ path: "checks/asset-safety.json", bytes: safetyBytes });
-    files.push({ path: "checks/icon-identity.json", bytes: identityBytes });
-    const packLicenseText = allRightsReviewed
-      ? [...emittedLicenses.entries()].map(([licensePath, licenseBytes]) => {
-          const members = licenseMembers.get(licensePath) ?? [];
-          const summary = members.length <= 10
-            ? members.join(", ")
-            : `${members.slice(0, 10).join(", ")} (+${members.length - 10} more; ${members.length} total)`;
-          return [
-            `License: ${licensePath} (${members.length} icon(s): ${summary})`,
-            new TextDecoder("utf-8", { fatal: true }).decode(licenseBytes),
-          ].join("\n");
-        }).join("\n\n")
-      : "Rights review required.";
-    const packLicenseBytes = new TextEncoder().encode(packLicenseText);
-    if (allRightsReviewed) files.push({ path: "licenses/pack.txt", bytes: packLicenseBytes });
-
-    const fileMetadata: PackManifestV2IconCollection["files"] = [];
-    const transformedFileByPath = new Map<string, Uint8Array>();
-    const assetByOriginalPath = new Map(selected.map((entry) => [entry.receipt.filePath, entry]));
-    const licensePathSet = new Set(emittedLicenses.keys());
-    for (const file of files) {
-      const asset = assetByOriginalPath.get(file.path);
-      if (asset) {
-        fileMetadata.push(packageFile(file.path, "icon-original", asset.mime, file.bytes));
-      } else if (licensePathSet.has(file.path) || file.path === "licenses/pack.txt") {
-        fileMetadata.push(packageFile(file.path, "license", "text/plain", file.bytes));
-      } else if (file.path === "checks/asset-safety.json" || file.path === "checks/icon-identity.json") {
-        fileMetadata.push(packageFile(file.path, "test-evidence", "application/json", file.bytes));
-      } else {
-        transformedFileByPath.set(file.path, file.bytes);
-        fileMetadata.push(packageFile(file.path, "icon-transformed", "image/svg+xml", file.bytes));
-      }
-    }
-    for (const asset of selected) {
-      if (asset.mime === "image/svg+xml" && !transformedFileByPath.has(`icons/transformed/${asset.assetId}.svg`)) {
-        throw new Error(`The transformed SVG for "${asset.name}" is missing.`);
-      }
-    }
-
-    const intersectedRestrictions = commonRestrictions.length
-      ? [...commonRestrictions[0]!].filter((item) => commonRestrictions.every((set) => set.has(item)))
-      : [];
-    const rights = allRightsReviewed
-      ? {
-          status: "reviewed" as const,
-          licensePath: "licenses/pack.txt",
-          restrictions: intersectedRestrictions.length
-            ? intersectedRestrictions
-            : ["Use is limited to each included icon's reviewed terms."],
-          attribution: [...attributions].join("; "),
-          sourceRevisionHash: null,
-        }
-      : { status: "unresolved" as const, reason: "Review rights for each selected icon before acceptance." };
-    const validationInput = computePackIconCollectionValidationBindingV2({
-      schemaVersion: 2,
-      kind: "icon-collection",
-      identity: {
-        packId: snapshot.brief.product.productId,
-        version: snapshot.brief.version,
-        name: snapshot.brief.product.name,
-        product: snapshot.brief.product,
-      },
-      assetFormatCompatibility: packAssetFormatCompatibilityV2,
-      transformVersion: "1.0.0",
-      assetVerifierCompatibility: "1.0.0",
-      components: [],
-      files: fileMetadata,
-      references: receipts,
-      assets,
-      rights,
-      validation: [],
-      status: "draft",
-      blockedReasons: ["Validation is being prepared."],
-    }, sha256);
-    const selectedRightPaths = [...new Set(receipts.flatMap((receipt) =>
-      receipt.rights.status === "reviewed" ? [receipt.rights.licensePath] : []))];
-    const filePathSet = new Set(files.map((file) => file.path));
-    const assetSafetyPassed = selected.every((asset) => asset.safety.status === "passing");
-    const sourceEvidencePassed = receipts.every((receipt) =>
-      receipt.review === "reviewed" &&
-      receipt.provenance.sourceRevisionHash === receipt.sha256 &&
-      sha256(storedById.get(receipt.assetId)?.original ?? new Uint8Array()) === receipt.sha256);
-    const rightsPassed = allRightsReviewed &&
-      receipts.every((receipt) => receipt.rights.status === "reviewed") &&
-      selectedRightPaths.every((licensePath) => filePathSet.has(licensePath)) &&
-      filePathSet.has("licenses/pack.txt");
-    const identityPassed = selected.every((asset) => {
-      const stored = storedById.get(asset.assetId);
-      if (!stored) return false;
-      if (asset.mime !== "image/svg+xml") return true;
-      return transformedFileByPath.has(`icons/transformed/${asset.assetId}.svg`);
-    });
-    const statuses = new Map<string, { passed: boolean; reason: string; evidencePaths: string[] }>([
-      ["schema", { passed: true, reason: "", evidencePaths: [] }],
-      ["asset-safety", {
-        passed: assetSafetyPassed,
-        reason: "One or more selected icons did not pass safety checks.",
-        evidencePaths: ["checks/asset-safety.json"],
-      }],
-      ["source-evidence", {
-        passed: sourceEvidencePassed,
-        reason: "Review every selected source file before acceptance.",
-        evidencePaths: receipts.map((receipt) => receipt.filePath),
-      }],
-      ["rights", {
-        passed: rightsPassed,
-        reason: "Review source rights and license terms for every selected icon.",
-        evidencePaths: [...selectedRightPaths, ...(allRightsReviewed ? ["licenses/pack.txt"] : [])],
-      }],
-      ["icon-identity", {
-        passed: identityPassed,
-        reason: "A packaged icon does not match the required deterministic transform.",
-        evidencePaths: ["checks/icon-identity.json"],
-      }],
-    ]);
-    const validation = packIconCollectionValidationChecksV2.map((check) => {
-      const result = statuses.get(check)!;
-      return packIconCollectionValidationRecordSchemaV2.parse({
-        validationId: `validation-${check}-${randomUUID()}`,
-        check,
-        testId: `icon-${check}`,
-        testVersion: "1.0.0",
-        status: result.passed ? "passing" : "blocked",
-        input: validationInput,
-        evidencePaths: result.evidencePaths,
-        reason: result.passed ? null : result.reason,
-        decisionRecordId: null,
-      });
-    });
-    const blockedReasons = validation.filter((record) => record.status !== "passing")
-      .map((record) => `${record.check}: ${record.reason}`);
-    const manifest: PackManifestV2IconCollection = validatePackManifestV2IconCollection({
-      schemaVersion: 2,
-      kind: "icon-collection",
-      identity: {
-        packId: snapshot.brief.product.productId,
-        version: snapshot.brief.version,
-        name: snapshot.brief.product.name,
-        product: snapshot.brief.product,
-      },
-      assetFormatCompatibility: packAssetFormatCompatibilityV2,
-      transformVersion: "1.0.0",
-      assetVerifierCompatibility: "1.0.0",
-      components: [],
-      files: fileMetadata,
-      references: receipts,
-      assets,
-      rights,
-      validation,
-      ...(blockedReasons.length
-        ? { status: "draft" as const, blockedReasons }
-        : { status: "validated-candidate" as const, blockedReasons: [] }),
-    }, sha256);
-    const manifestYaml = stringifyPackManifestYamlForFormat(manifest, sha256);
-    return {
-      manifest,
-      manifestYaml,
-      files: files.map((file) => ({ path: file.path, bytes: new Uint8Array(file.bytes) })),
-    };
-  }
 
   private validateWorkspace(workspace: OpenIconWorkspace): void {
     const snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse(workspace.snapshot);

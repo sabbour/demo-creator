@@ -158,7 +158,7 @@ await build({
   platform: "node",
   format: "cjs",
   target: "node20.19",
-  external: ["esbuild"],
+  external: ["esbuild", "@resvg/resvg-js"],
   outfile: "dist/main/pack-build-worker.js"
 });
 if (process.platform === "win32") {
@@ -167,7 +167,11 @@ if (process.platform === "win32") {
     "dist/main/pack-build-worker.js",
     "dist/main/package.json",
     "node_modules/@esbuild/win32-x64/esbuild.exe",
-    ...runtimeArtifacts
+    ...runtimeArtifacts,
+    ...(await listFiles(resolve(root, "node_modules", "@resvg", "resvg-js")))
+      .map((path) => relative(root, path).split(sep).join("/")),
+    ...(await listFiles(resolve(root, "node_modules", "@resvg", "resvg-js-win32-x64-msvc")))
+      .map((path) => relative(root, path).split(sep).join("/")),
   ];
   const compilerVersion = JSON.parse(await readFile(resolve(root, "node_modules", "esbuild", "package.json"), "utf8")).version;
   await writeFile(resolve(output, "main", "pack-build-worker.manifest.json"), JSON.stringify({

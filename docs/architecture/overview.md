@@ -222,7 +222,7 @@ message order.*
 | Chat agent | Receives author messages, triages them, and acts through typed edit operations as diffable change sets | Conversations, change sets, chat audit log | [Chat and agent UI](../specs/chat-and-agent-ui.md#chat-steering) |
 | A2UI renderer and catalog | Validates and renders agent UI from the trusted Demo Creator catalog; binds actions only to allowlisted functions | Component catalog, schemas, function allowlist | [Chat and agent UI](../specs/chat-and-agent-ui.md#a2ui-in-the-conversation) |
 | Canvas host | Opens canvas instances, runs declared canvas actions, and shows agent changes | Canvas instances and their state | [Chat and agent UI](../specs/chat-and-agent-ui.md#canvases) |
-| Job monitor | Tracks every long-running job, shows progress, and detects stalls | Job status and progress events | [Chat and agent UI](../specs/chat-and-agent-ui.md#background-work-visibility) |
+| Job monitor | Tracks every long-running job, shows progress, and detects stalls | Job status and progress events | [Chat and agent UI](../specs/chat-and-agent-ui.md#agent-and-session-visibility) |
 
 ## 6. Runtime View
 
@@ -389,7 +389,7 @@ store; the per-workspace settings file holds identifiers only. See
   [ADR 0008](./decisions/0008-chat-with-a2ui-surfaces-and-canvases.md).
 - **Visible background work.** Every long-running job has a progress card and
   a jobs panel entry, and stalls are reported proactively. See
-  [Chat and agent UI](../specs/chat-and-agent-ui.md#background-work-visibility).
+  [Chat and agent UI](../specs/chat-and-agent-ui.md#agent-and-session-visibility).
 
 ## 9. Architecture Decisions
 
@@ -416,6 +416,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0019](./decisions/0019-main-owned-live-browser-control.md) | Control an explicitly shared WebView2 page with Playwright over loopback CDP | Accepted; implementation validation and packaged-app acceptance remain Planned |
 | [ADR 0020](./decisions/0020-shared-browser-workspace-pane.md) | Keep the live browser in a shared workspace pane | Accepted on 2026-11-11; implementation and acceptance remain Planned |
 | [ADR 0021](./decisions/0021-icon-only-pack-collections.md) | Represent icon-only Packs as asset collections, including [full-library intake from a shared page](../specs/product-packs.md#full-library-intake-from-a-shared-browser-page) | Accepted on 2026-11-19 for the local design (PACKFMT-15–18 and local PACK-43). PACKFMT-19 and Demo asset bindings remain Proposed. Implementation, tests, live acceptance, and deployment remain Planned. |
+| [ADR 0022](./decisions/0022-mxc-sandboxed-pack-agent-tools.md) | Run [Pack agent workspace and icon packaging tools](../specs/sandboxed-pack-agent-tools.md) in offline MXC processes | Accepted |
 
 ## 10. Quality Requirements
 

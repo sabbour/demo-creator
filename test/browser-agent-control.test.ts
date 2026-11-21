@@ -5,7 +5,10 @@ import { chromium, type Browser, type Page } from "playwright-core";
 import type { IpcMainInvokeEvent } from "electron";
 import { BrowserAgentControl } from "../src/main/browser-agent-control.js";
 import { completeAgentBrowserTargetOpen } from "../src/main/browser-agent-target.js";
-import { registerBrowserAgentIpc } from "../src/main/browser-agent-ipc.js";
+import {
+  BrowserOriginApprovalManager,
+  registerBrowserAgentIpc,
+} from "../src/main/browser-agent-ipc.js";
 import { browserAgentChannels } from "../src/shared/browser-agent.js";
 
 const browserId = "e6312725-7228-4a2d-bcb9-8485808d8432";
@@ -342,6 +345,7 @@ test("app target lifecycle waits for load and layout and restores a cancelled ha
         assert.equal(epoch, 4);
         order.push("restore-manual");
       },
+      cancel: async () => { order.push("cancel"); },
       target: () => ({ browserId, port: 43210 }),
     },
   );
@@ -353,6 +357,27 @@ test("app target lifecycle waits for load and layout and restores a cancelled ha
   layout.resolve();
   await assert.rejects(waiting, /no longer current/u);
   assert.deepEqual(order, ["navigate", "wait", "return", "restore-manual"]);
+});
+
+test("app target lifecycle closes a partially opened browser when handoff fails", async () => {
+  const order: string[] = [];
+  await assert.rejects(completeAgentBrowserTargetOpen(
+    "https://target.test/",
+    () => true,
+    {
+      navigate: async () => { order.push("navigate"); },
+      wait: async () => {
+        order.push("wait");
+        throw new Error("handoff failed");
+      },
+      returnControl: async () => { order.push("return"); },
+      state: async () => { throw new Error("state should not be read"); },
+      restoreManual: async () => { order.push("restore-manual"); },
+      cancel: async () => { order.push("cancel"); },
+      target: () => ({ browserId, port: 43210 }),
+    },
+  ), /handoff failed/u);
+  assert.deepEqual(order, ["navigate", "wait", "cancel"]);
 });
 
 test("approved icon acquisition rejects an unshared browser", async () => {
@@ -530,6 +555,21 @@ test("shared browser actions run without prompts and keep working across origins
   assert.match(await getTool(control, "browser_snapshot")({}) as string,
     /Address: https:\/\/other\.test/u);
   assert.equal(control.state().sharing, true);
+});
+
+test("browser state keeps the full URL for local display", async () => {
+  const page = makePage("https://example.test/library/icons?filter=outline#selected");
+  const browser = makeBrowser([page.page]);
+  const { control } = makeControl({ onConnect: async () => browser.browser });
+  await control.share(browserId, true);
+
+  assert.equal(
+    control.state().tabs?.[0]?.address,
+    "https://example.test/library/icons?filter=outline#selected",
+  );
+  const agentOutput = await getTool(control, "browser_snapshot")({}) as string;
+  assert.match(agentOutput, /Address: https:\/\/example\.test/u);
+  assert.doesNotMatch(agentOutput, /library|icons|filter|selected/u);
 });
 
 test("old tool handlers cannot use a later sharing generation", async () => {
@@ -1198,5 +1238,269 @@ test("acquireIconInventory rejects reordered unnamed inline SVGs via content ide
     }),
     /Icon identity changed/u,
   );
+  await control.stop();
+});
+
+test("Pack agent origin approval: unapproved origin prompts, deny blocks load, allow remembers per Pack session", async () => {
+  const page = makePage("https://start.test/");
+  const browser = makeBrowser([page.page]);
+  let target: { browserId: string; port: number } | null = null;
+  let openCalls = 0;
+  let owner = { kind: "pack" as const, id: "workspace-sso", generation: 10 };
+  const prompts: string[] = [];
+  let nextDecision = false;
+
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    openTarget: async (address) => {
+      openCalls += 1;
+      page.address = address;
+      target = { browserId, port: 43210 };
+      return target;
+    },
+    requestOriginApproval: async ({ origin }) => {
+      prompts.push(origin);
+      return nextDecision;
+    },
+  });
+
+  const invoke = (name: string, args: unknown) => {
+    const tool = control.packTools(owner).find((item) => item.name === name)!;
+    return (tool.handler as (value: unknown) => Promise<unknown>)(args);
+  };
+
+  // Deny on browser_open_tab blocks openTarget and returns clear error with origin only.
+  nextDecision = false;
+  const deniedOpen = await invoke("browser_open_tab", {
+    url: "https://portal.azure.test/secret?token=123",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(deniedOpen.resultType, "failure");
+  assert.match(deniedOpen.textResultForLlm ?? "", /The user did not approve access to https:\/\/portal\.azure\.test/u);
+  assert.doesNotMatch(deniedOpen.textResultForLlm ?? "", /secret|token/u);
+  assert.equal(openCalls, 0);
+  assert.deepEqual(prompts, ["https://portal.azure.test"]);
+
+  // Allow on browser_open_tab lets it load and later same-origin calls do not re-prompt.
+  nextDecision = true;
+  await invoke("browser_open_tab", { url: "https://portal.azure.test/home" });
+  assert.equal(openCalls, 1);
+  assert.deepEqual(prompts, ["https://portal.azure.test", "https://portal.azure.test"]);
+
+  await invoke("browser_navigate", { url: "https://portal.azure.test/settings" });
+  assert.equal(page.navigations, 1);
+  assert.equal(prompts.length, 2);
+
+  // Navigating to a new unapproved origin prompts and blocks page.goto on deny.
+  nextDecision = false;
+  const deniedNav = await invoke("browser_navigate", { url: "https://evil.test/steal" }) as {
+    resultType?: string;
+    textResultForLlm?: string;
+  };
+  assert.equal(deniedNav.resultType, "failure");
+  assert.match(deniedNav.textResultForLlm ?? "", /The user did not approve access to https:\/\/evil\.test/u);
+  assert.equal(page.navigations, 1);
+  assert.equal(page.address, "https://portal.azure.test/settings");
+
+  // New Pack session (new generation) does not inherit prior session approvals.
+  owner = { kind: "pack" as const, id: "workspace-sso-2", generation: 11 };
+  page.address = "https://start.test/";
+  nextDecision = false;
+  const newSessionDenied = await invoke("browser_navigate", { url: "https://portal.azure.test/other" }) as {
+    resultType?: string;
+    textResultForLlm?: string;
+  };
+  assert.equal(newSessionDenied.resultType, "failure");
+  assert.match(newSessionDenied.textResultForLlm ?? "", /The user did not approve access to https:\/\/portal\.azure\.test/u);
+  assert.equal(page.navigations, 1);
+});
+
+test("Pack agent origin approval: user-initiated and shared origins do not prompt", async () => {
+  const page = makePage("https://shared.test/page");
+  const browser = makeBrowser([page.page]);
+  const owner = { kind: "pack" as const, id: "workspace-shared", generation: 20 };
+  const prompts: string[] = [];
+
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    requestOriginApproval: async ({ origin }) => {
+      prompts.push(origin);
+      return false;
+    },
+  });
+
+  // Explicitly sharing a page approves its origin.
+  await control.share(browserId, true);
+  // User-initiated navigation approves that origin.
+  control.approveOrigin("https://typed-by-user.test/login");
+
+  const navigate = (url: string) => {
+    const tool = control.packTools(owner).find((item) => item.name === "browser_navigate")!;
+    return (tool.handler as (value: unknown) => Promise<unknown>)({ url });
+  };
+
+  assert.match(String(await navigate("https://shared.test/other")), /Opened https:\/\/shared\.test/u);
+  assert.match(String(await navigate("https://typed-by-user.test/dashboard")), /Opened https:\/\/typed-by-user\.test/u);
+  assert.deepEqual(prompts, []);
+  await control.stop();
+});
+
+test("Pack agent origin approval: cross-origin link click is intercepted and blocked when denied", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  let evilLoaded = false;
+  await page.route("**/*", (route) => {
+    const url = route.request().url();
+    if (url.startsWith("https://start.test/")) {
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<a id="go" href="https://sso.test/account">Go</a>',
+      });
+    }
+    if (url.startsWith("https://sso.test/")) {
+      evilLoaded = true;
+      return route.fulfill({ contentType: "text/html", body: "<p>SSO</p>" });
+    }
+    return route.abort();
+  });
+  await page.goto("https://start.test/");
+  const browser = makeBrowser([page]);
+  const owner = { kind: "pack" as const, id: "workspace-click", generation: 30 };
+  const prompts: string[] = [];
+  let decision = false;
+
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    requestOriginApproval: async ({ origin }) => {
+      prompts.push(origin);
+      return decision;
+    },
+  });
+  await control.share(browserId, true);
+
+  const click = control.packTools(owner).find((item) => item.name === "browser_click")!;
+  const denied = await (click.handler as (value: unknown) => Promise<unknown>)({ target: "#go" }) as {
+    resultType?: string;
+    textResultForLlm?: string;
+  };
+  assert.equal(denied.resultType, "failure");
+  assert.match(denied.textResultForLlm ?? "", /The user did not approve access to https:\/\/sso\.test/u);
+  assert.equal(evilLoaded, false);
+  assert.deepEqual(prompts, ["https://sso.test"]);
+
+  decision = true;
+  const allowed = await (click.handler as (value: unknown) => Promise<unknown>)({ target: "#go" }) as string;
+  assert.match(allowed, /Address: https:\/\/sso\.test/u);
+  assert.equal(evilLoaded, true);
+  await control.stop();
+});
+
+test("BrowserOriginApprovalManager denies on timeout and resolves matching window", async () => {
+  const manager = new BrowserOriginApprovalManager(20);
+  const sent: Array<{ channel: string; payload: { requestId: string; origin: string } }> = [];
+  const emitter = new EventEmitter();
+  const fakeWindow = Object.assign(emitter, {
+    isDestroyed: () => false,
+    webContents: {
+      isDestroyed: () => false,
+      send: (channel: string, payload: { requestId: string; origin: string }) => {
+        sent.push({ channel, payload });
+      },
+    },
+  }) as unknown as Parameters<BrowserOriginApprovalManager["requestApproval"]>[0];
+
+  // Timeout defaults to deny.
+  assert.equal(await manager.requestApproval(fakeWindow, "https://timeout.test"), false);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.payload.origin, "https://timeout.test");
+
+  // Explicit allow resolves true.
+  const pending = manager.requestApproval(fakeWindow, "https://allow.test");
+  assert.equal(sent.length, 2);
+  manager.resolve(fakeWindow, sent[1]!.payload.requestId, true);
+  assert.equal(await pending, true);
+});
+
+test("Pack agent origin approval: self-navigation between calls prompts before snapshot returns content", async () => {
+  const page = makePage("https://start.test/");
+  const browser = makeBrowser([page.page]);
+  const owner = { kind: "pack" as const, id: "workspace-self-nav", generation: 40 };
+  const prompts: string[] = [];
+  let decision = false;
+
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    requestOriginApproval: async ({ origin }) => {
+      prompts.push(origin);
+      return decision;
+    },
+  });
+  await control.share(browserId, true);
+
+  const snapshot = () => {
+    const tool = control.packTools(owner).find((item) => item.name === "browser_snapshot")!;
+    return (tool.handler as (value: unknown) => Promise<unknown>)({});
+  };
+
+  // Page self-navigates between tool calls (e.g., setTimeout or meta refresh).
+  page.address = "https://self-redirect.test/account";
+  const denied = await snapshot() as { resultType?: string; textResultForLlm?: string };
+  assert.equal(denied.resultType, "failure");
+  assert.match(denied.textResultForLlm ?? "", /The user did not approve access to https:\/\/self-redirect\.test/u);
+  assert.doesNotMatch(denied.textResultForLlm ?? "", /Example|heading/u);
+  assert.deepEqual(prompts, ["https://self-redirect.test"]);
+
+  decision = true;
+  const allowed = await snapshot() as string;
+  assert.match(allowed, /Address: https:\/\/self-redirect\.test/u);
+  assert.match(allowed, /heading "Example"/u);
+  await control.stop();
+});
+
+test("Pack agent origin approval: browser_open_tab prompts when load redirects to a different origin", async () => {
+  const page = makePage("https://requested.test/");
+  const browser = makeBrowser([page.page]);
+  let target: { browserId: string; port: number } | null = null;
+  const owner = { kind: "pack" as const, id: "workspace-open-redirect", generation: 41 };
+  const prompts: string[] = [];
+
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    openTarget: async () => {
+      // Simulate server redirect during initial load to an unapproved origin.
+      page.address = "https://redirected-sso.test/login?code=secret";
+      target = { browserId, port: 43210 };
+      return target;
+    },
+    requestOriginApproval: async ({ origin }) => {
+      prompts.push(origin);
+      return origin === "https://requested.test";
+    },
+  });
+
+  const openTab = control.packTools(owner).find((item) => item.name === "browser_open_tab")!;
+  const result = await (openTab.handler as (value: unknown) => Promise<unknown>)({
+    url: "https://requested.test/",
+  }) as { resultType?: string; textResultForLlm?: string };
+
+  assert.equal(result.resultType, "failure");
+  assert.match(result.textResultForLlm ?? "", /The user did not approve access to https:\/\/redirected-sso\.test/u);
+  assert.doesNotMatch(result.textResultForLlm ?? "", /tab-|code|secret/u);
+  assert.deepEqual(prompts, ["https://requested.test", "https://redirected-sso.test"]);
   await control.stop();
 });

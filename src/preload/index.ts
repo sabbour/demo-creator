@@ -19,6 +19,7 @@ import { createBrowserAgentApi } from "./browser-agent.js";
 import { voiceIpcChannels, voicePreferencesSchema } from "../shared/voice.js";
 import { welcomeChatChannels } from "../shared/welcome-chat.js";
 import { packCreatorIpcChannels as packChannels } from "../shared/pack-creator-ipc.js";
+import { packChatToolStatusSchemaV1 } from "../shared/pack-chat-tool-status.js";
 import { packIconCollectionIpcChannels as iconPackChannels } from "../shared/pack-icon-collection-ipc.js";
 import { packPreviewSettingsChannels as previewChannels, packPreviewSettingsStatusSchemaV1 } from "../shared/pack-preview-settings.js";
 import { packPreviewLayoutChannel, packPreviewLayoutSchemaV1 } from "../shared/pack-preview-layout.js";
@@ -108,6 +109,16 @@ const api: DesktopApi = {
   getPackLibraryAcceptanceData: (binding) => ipcRenderer.invoke(packChannels.acceptanceData, binding),
   acceptPackLibrary: (binding, hash) => ipcRenderer.invoke(packChannels.acceptLibrary, binding, hash),
   cancelPackBuild: (binding) => ipcRenderer.invoke(packChannels.cancelBuild, binding),
+  getPackChatToolStatus: async () => {
+    const value = await ipcRenderer.invoke(packChannels.chatToolStatus);
+    return value === null ? null : packChatToolStatusSchemaV1.parse(value);
+  },
+  onPackChatToolStatusChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, value: unknown) =>
+      listener(packChatToolStatusSchemaV1.parse(value));
+    ipcRenderer.on(packChannels.chatToolStatusChanged, handler);
+    return () => ipcRenderer.removeListener(packChannels.chatToolStatusChanged, handler);
+  },
   loadPackChat: (binding) => ipcRenderer.invoke(packChannels.chatLoad, binding),
   savePackChatDraft: (binding, draft) => ipcRenderer.invoke(packChannels.chatSaveDraft, binding, draft),
   preparePackChat: (request) => ipcRenderer.invoke(packChannels.chatPrepare, request),

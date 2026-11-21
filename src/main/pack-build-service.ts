@@ -45,6 +45,8 @@ export interface PackBuildOutcomeV1 {
   result: PackBuildResultV1;
   draftPackage: PackDraftPackageV1;
 }
+export type PackBuildToolStatusListenerV1 =
+  (status: "running" | "idle" | "unavailable") => void;
 
 type PackDiagnosticV1 = PackBuildResultV1["diagnostics"][number];
 
@@ -348,6 +350,7 @@ export class PackBuildService {
     snapshotValue: PackWorkspaceSnapshotV1,
     draftPackage: PackDraftPackageV1,
     signal: AbortSignal,
+    _onToolStatus?: PackBuildToolStatusListenerV1,
   ): Promise<PackBuildOutcomeV1> {
     const snapshot = validatePackWorkspaceSnapshot(snapshotValue, this.sha256);
     const candidate = snapshot.candidate;

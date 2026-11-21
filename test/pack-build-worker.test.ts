@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import type { BuildOptions, BuildResult } from "esbuild";
@@ -56,6 +56,13 @@ test("worker artifact verification accepts package metadata normalized by electr
   const workerPath = "dist/main/pack-build-worker.js";
   const compilerPath = "node_modules/@esbuild/win32-x64/esbuild.exe";
   const boundaryPath = "dist/main/package.json";
+  const resvgPaths = [
+    "node_modules/@resvg/resvg-js/package.json",
+    "node_modules/@resvg/resvg-js/index.js",
+    "node_modules/@resvg/resvg-js/js-binding.js",
+    "node_modules/@resvg/resvg-js-win32-x64-msvc/package.json",
+    "node_modules/@resvg/resvg-js-win32-x64-msvc/resvgjs.win32-x64-msvc.node",
+  ];
   const worker = Buffer.from("synthetic worker entry");
   const compiler = Buffer.from("synthetic compiler");
   const boundary = Buffer.from('{"type":"commonjs"}');
@@ -72,6 +79,10 @@ test("worker artifact verification accepts package metadata normalized by electr
     await writeFile(path.join(root, ...workerPath.split("/")), worker);
     await writeFile(path.join(root, ...boundaryPath.split("/")), boundary);
     await writeFile(path.join(root, ...compilerPath.split("/")), compiler);
+    for (const resvgPath of resvgPaths) {
+      await mkdir(path.dirname(path.join(root, ...resvgPath.split("/"))), { recursive: true });
+      await writeFile(path.join(root, ...resvgPath.split("/")), worker);
+    }
     for (const name of runtimeNames) {
       await writeFile(path.join(root, "dist", "main", "pack-runtime", name), worker);
     }
@@ -84,6 +95,7 @@ test("worker artifact verification accepts package metadata normalized by electr
         { path: workerPath, ...hash(worker) },
         { path: boundaryPath, ...hash(boundary) },
         { path: compilerPath, ...hash(compiler) },
+        ...resvgPaths.map((path) => ({ path, ...hash(worker) })),
         ...runtimeNames.map((name) => ({ path: `dist/main/pack-runtime/${name}`, ...hash(worker) })),
       ],
     }));
@@ -178,6 +190,250 @@ test("worker admission stays closed without loading the runtime or launching MXC
   );
   assert.equal(launched, false);
   assert.equal(verified, false);
+});
+
+test("worker workspace operations list, read, and write bounded Pack files per MXC call", async () => {
+  const snapshot = await createCandidateSnapshot();
+  const roots: string[] = [];
+  let terminated = 0;
+  const service = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const root = path.join(process.cwd(), `.mxc-workspace-operation-${randomUUID()}`);
+      roots.push(root);
+      await mkdir(root, { recursive: true });
+      const { main, worker } = createPipePair();
+      const task = runPackBuildWorker(worker, {
+        async build() { throw new Error("Workspace file operations must not compile."); },
+      } as unknown as PackBuildService, request.signal, root);
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-mxc-workspace",
+        pipe: main,
+        async terminateAndWait() {
+          await task;
+          terminated += 1;
+          await rm(root, { recursive: true, force: true });
+          return true;
+        },
+      };
+    },
+  }, "accepted");
+  try {
+    const listed = await service.operateWorkspace(snapshot, { kind: "list" }, new AbortController().signal);
+    assert.deepEqual(listed.result, {
+      kind: "list",
+      paths: ["src/overview.css", "src/Overview.tsx"],
+    });
+    const read = await service.operateWorkspace(
+      snapshot,
+      { kind: "read", path: "src/Overview.tsx" },
+      new AbortController().signal,
+    );
+    assert.equal(read.result.kind, "read");
+    assert.match(read.result.kind === "read" ? read.result.content : "", /Overview/);
+    const written = await service.operateWorkspace(snapshot, {
+      kind: "write",
+      path: "src/NewTokens.json",
+      role: "tokens",
+      content: '{"accent":"#0078d4"}',
+    }, new AbortController().signal);
+    assert.ok(written.files.some((file) =>
+      file.path === "src/NewTokens.json" && file.content === '{"accent":"#0078d4"}'));
+    assert.equal(terminated, 3);
+    for (const root of roots) assert.equal(await pathExists(root), false);
+  } finally {
+    for (const root of roots) await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("worker workspace tools reject absolute and parent-traversal paths before launch", async () => {
+  const snapshot = await createCandidateSnapshot();
+  let launched = 0;
+  const service = new MxcPackBuildWorkerService({
+    async launch() {
+      launched += 1;
+      throw new Error("Unsafe workspace paths must not launch MXC.");
+    },
+  }, "accepted");
+  for (const pathValue of ["C:\\host.txt", "/host.txt", "../host.txt", "src/../../host.txt"]) {
+    await assert.rejects(
+      service.operateWorkspace(
+        snapshot,
+        { kind: "read", path: pathValue },
+        new AbortController().signal,
+      ),
+      /Unsafe Pack path/,
+    );
+  }
+  assert.equal(launched, 0);
+});
+
+test("worker workspace output is validated only after confirmed tree cleanup", async () => {
+  const snapshot = await createCandidateSnapshot();
+  let terminated = 0;
+  const statuses: string[] = [];
+  const service = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const { main, worker } = createPipePair();
+      const task = (async () => {
+        const decoder = new PackBuildWorkerDecoderV1();
+        let ended = false;
+        while (!ended) {
+          const chunk = await worker.read(request.signal);
+          if (!chunk) throw new Error("The request pipe closed.");
+          for (const frame of decoder.push(chunk)) ended = frame.header.kind === "transfer-end";
+        }
+        decoder.finish();
+        const binding = decoder.getBinding()!;
+        const response = serializeForTest({
+          schemaVersion: 1,
+          operation: "write",
+          files: snapshot.candidate!.output.files.map((file) =>
+            file.path === "src/overview.css"
+              ? { ...file, content: "changed outside the operation" }
+              : file.path === "src/Overview.tsx"
+                ? { ...file, content: "requested content" }
+                : file),
+          result: { kind: "write", path: "src/Overview.tsx" },
+        });
+        for (const frame of packBuildWorkerTransferFramesV1(binding, "result", response)) {
+          await worker.write(frame, request.signal);
+        }
+        await worker.close();
+      })();
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-invalid-workspace",
+        pipe: main,
+        async terminateAndWait() {
+          terminated += 1;
+          await task;
+          return true;
+        },
+      };
+    },
+  }, "accepted");
+  await assert.rejects(service.operateWorkspace(snapshot, {
+    kind: "write",
+    path: "src/Overview.tsx",
+    role: "source",
+    content: "requested content",
+  }, new AbortController().signal, (status) => statuses.push(status)), /write changed another file/);
+  assert.equal(terminated, 1);
+  assert.deepEqual(statuses, ["running", "idle"]);
+});
+
+test("worker workspace cleanup failure blocks reuse until the process tree stops", async () => {
+  const snapshot = await createCandidateSnapshot();
+  let canStop = false;
+  const service = new MxcPackBuildWorkerService({
+    async launch(request) {
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-workspace-cleanup",
+        pipe: {
+          async read() { return null; },
+          async write() {},
+          async close() {},
+        },
+        async terminateAndWait() { return canStop; },
+      };
+    },
+  }, "accepted");
+  await assert.rejects(
+    service.operateWorkspace(snapshot, { kind: "list" }, new AbortController().signal),
+    (error: unknown) => error instanceof Error &&
+      "code" in error && error.code === "cleanup-unconfirmed",
+  );
+  await assert.rejects(service.ensureReady(), /previous Pack build worker/);
+  canStop = true;
+  await service.ensureReady();
+});
+
+test("worker status starts after launch and stays unavailable when cleanup is unconfirmed", async () => {
+  const snapshot = await createCandidateSnapshot();
+  const statuses: string[] = [];
+  const service = new MxcPackBuildWorkerService({
+    async launch(request) {
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-workspace-status",
+        pipe: {
+          async read() { return null; },
+          async write() {},
+          async close() {},
+        },
+        async terminateAndWait() { return false; },
+      };
+    },
+  }, "accepted");
+  await assert.rejects(
+    service.operateWorkspace(
+      snapshot,
+      { kind: "list" },
+      new AbortController().signal,
+      (status) => statuses.push(status),
+    ),
+    /tree did not stop/u,
+  );
+  assert.deepEqual(statuses, ["running", "unavailable"]);
+});
+
+test("worker status reports unavailable when MXC launch fails", async () => {
+  const snapshot = await createCandidateSnapshot();
+  const statuses: string[] = [];
+  const service = new MxcPackBuildWorkerService({
+    async launch() {
+      throw new Error("synthetic MXC launch failure");
+    },
+  }, "accepted");
+  await assert.rejects(
+    service.operateWorkspace(
+      snapshot,
+      { kind: "list" },
+      new AbortController().signal,
+      (status) => statuses.push(status),
+    ),
+    /synthetic MXC launch failure/u,
+  );
+  assert.deepEqual(statuses, ["unavailable"]);
+});
+
+test("worker status returns to idle after confirmed workspace process cleanup", async () => {
+  const snapshot = await createCandidateSnapshot();
+  const statuses: string[] = [];
+  const service = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const root = path.join(process.cwd(), `.mxc-workspace-status-${randomUUID()}`);
+      await mkdir(root, { recursive: true });
+      const { main, worker } = createPipePair();
+      const task = runPackBuildWorker(worker, {
+        async build() { throw new Error("Workspace file operations must not compile."); },
+      } as unknown as PackBuildService, request.signal, root);
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-workspace-idle",
+        pipe: main,
+        async terminateAndWait() {
+          await task;
+          await rm(root, { recursive: true, force: true });
+          return true;
+        },
+      };
+    },
+  }, "accepted");
+  await service.operateWorkspace(
+    snapshot,
+    { kind: "list" },
+    new AbortController().signal,
+    (status) => statuses.push(status),
+  );
+  assert.deepEqual(statuses, ["running", "idle"]);
 });
 
 test("worker builds restored Buffer-backed Pack files and confirms worker cleanup", async () => {
@@ -320,6 +576,50 @@ test("worker builds restored Buffer-backed Pack files and confirms worker cleanu
   canStop = true;
   await failingService.ensureReady();
 });
+
+async function createCandidateSnapshot(): Promise<PackWorkspaceSnapshotV1> {
+  const initial = makeWorkspace();
+  const evidence = makeEvidenceMap(initial.selectedEvidence);
+  const candidate = makeCandidate(initial);
+  const creator = new PackCreatorService(initial, {
+    model: {
+      isModelAvailable: () => true,
+      async generatePackCandidate() { return candidate; },
+    },
+    evidenceReader: {
+      async read(receipt) {
+        return evidence.get(receipt.evidenceId)!;
+      },
+    },
+    store: {
+      async saveDraft() {},
+    } as unknown as PackStore,
+  });
+  creator.start({ binding: makeBinding(initial), review: makeReview(initial) });
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (creator.currentSnapshot().request?.status === "completed") break;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  const snapshot = creator.currentSnapshot();
+  assert.equal(snapshot.request?.status, "completed");
+  return snapshot;
+}
+
+function serializeForTest(value: unknown): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(value));
+}
+
+async function pathExists(value: string): Promise<boolean> {
+  try {
+    await lstat(value);
+    return true;
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+}
 
 interface Queue {
   items: Array<Uint8Array | null>;

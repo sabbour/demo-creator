@@ -78,6 +78,8 @@ import { copilotIconPaths } from "./icons.js";
 import { ComposerSettings, type ComposerSettingsState } from "./composer-settings.js";
 import { PackChatActivity } from "./pack-chat-activity.js";
 import type { PackChatActivityState } from "../shared/pack-chat-activity.js";
+import { PackChatToolStatusIndicator } from "./pack-chat-tool-status.js";
+import type { PackChatToolStatusV1 } from "../shared/pack-chat-tool-status.js";
 
 export const fluentIcons = {
   add: AddRegular,
@@ -465,6 +467,21 @@ export function fluentPackChatActivity(initial: PackChatActivityState): {
     host,
     update: (next) => { state = next; mounted.render(); },
     isMounted: () => mountedRoots.has(mounted),
+  };
+}
+
+export function fluentPackChatToolStatus(initial: PackChatToolStatusV1["status"]): {
+  host: HTMLElement;
+  update(status: PackChatToolStatusV1["status"]): void;
+} {
+  let state = initial;
+  const { host, mounted } = createFluentNode(
+    () => React.createElement(PackChatToolStatusIndicator, { status: state }),
+    "pack-chat-tool-status-host"
+  );
+  return {
+    host,
+    update: (next) => { state = next; mounted.render(); },
   };
 }
 

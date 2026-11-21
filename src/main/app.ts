@@ -41,7 +41,10 @@ import {
 import { registerReferenceBrowserIpc } from "./reference-browser-ipc.js";
 import { BrowserAgentControl } from "./browser-agent-control.js";
 import { completeAgentBrowserTargetOpen } from "./browser-agent-target.js";
-import { registerBrowserAgentIpc } from "./browser-agent-ipc.js";
+import {
+  BrowserOriginApprovalManager,
+  registerBrowserAgentIpc
+} from "./browser-agent-ipc.js";
 import { browserAgentChannels } from "../shared/browser-agent.js";
 import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
 import { ProjectReferenceOwnerResolverV3 } from "./project-reference-owner.js";
@@ -460,6 +463,7 @@ const chatMetadata = new ChatMetadataStore(app.getPath("userData"), async (sourc
 const welcomeChatStore = new WelcomeChatStore(app.getPath("userData"));
 let mainWindow: BrowserWindow | null = null;
 const browserAgentControls = new Map<number, BrowserAgentControl>();
+const browserOriginApprovals = new BrowserOriginApprovalManager();
 copilot.setBrowserToolsProvider((taskName) => {
   if (!mainWindow) return [];
   const referenceWindow = mainWindow as ReferenceBrowserWindow;
@@ -484,7 +488,12 @@ copilot.setBrowserToolsProvider((taskName) => {
     : [];
   if (taskName?.startsWith("pack-")) {
     return mainWindow
-      ? [...(browserAgentControls.get(mainWindow.id)?.packTools(owner) ?? []), ...canvasTools]
+      ? [
+          ...(browserAgentControls.get(mainWindow.id)?.packTools(owner) ?? []),
+          ...canvasTools,
+          ...packWorkspaces.workspaceTools(referenceWindow),
+          ...packWorkspaces.iconWorkspaceTools(referenceWindow),
+        ]
       : [];
   }
   return mainWindow
@@ -677,11 +686,17 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
     }
   },
   builder: packBuilder,
+  workspaceAgent: packBuilder,
   library: packLibrary,
   previewHost: packPreviewHost,
   onSnapshot: (window, snapshot) => {
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
       window.webContents.send(packCreatorIpcChannels.changed, snapshot);
+    }
+  },
+  onPackChatToolStatus: (window, status) => {
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send(packCreatorIpcChannels.chatToolStatusChanged, status);
     }
   },
   onIntakeSnapshot: (window, state) => {
@@ -691,6 +706,7 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
   },
 });
 packIconCollections = new PackIconCollectionWorkspaceService({
+  packageBuilder: packBuilder,
   store: packIconCollectionStore,
   library: packLibrary,
   acquireBrowserAssets: async (window, requests) => {
@@ -795,7 +811,10 @@ const referenceBrowser = new ReferenceBrowserController({
 registerReferenceBrowserIpc({
   ipcMain,
   controller: referenceBrowser,
-  requireTrustedWindow: requireTrustedAppWindow
+  requireTrustedWindow: requireTrustedAppWindow,
+  onUserNavigated: (window, url) => {
+    browserAgentControls.get(window.id)?.approveOrigin(url);
+  }
 });
 registerBrowserAgentIpc({
   ipcMain,
@@ -805,7 +824,10 @@ registerBrowserAgentIpc({
     if (mainWindow === window) await copilot.abortBrowserToolRequest();
   },
   prepareShare: (window, browserId) =>
-    referenceBrowser.returnControlForAgent(window as ReferenceBrowserWindow, browserId)
+    referenceBrowser.returnControlForAgent(window as ReferenceBrowserWindow, browserId),
+  resolveOriginApproval: (window, requestId, approved) => {
+    browserOriginApprovals.resolve(window, requestId, approved);
+  }
 });
 referenceBrowser.onStateChangedV3((window, state) => {
   const control = browserAgentControls.get(window.id);
@@ -1330,6 +1352,8 @@ function createWindow(): void {
     getRequestSignal: () => copilot.currentRequestSignal(),
     onViewportChanged: (browserId) =>
       referenceBrowser.viewportChanged(window as ReferenceBrowserWindow, browserId),
+    requestOriginApproval: ({ origin, signal }) =>
+      browserOriginApprovals.requestApproval(window, origin, signal),
     openTarget: async (address, expectedOwner, isCurrent) => {
       if (!isAllowedPublicReferenceUrl(address)) {
         throw new Error("Use a public HTTP or HTTPS website address.");
@@ -1395,6 +1419,7 @@ function createWindow(): void {
             opened.browserId,
             expectedControlEpoch,
           ),
+        cancel: () => referenceBrowser.close(referenceWindow, opened.browserId),
         target: () => {
           const target = referenceBrowser.agentControlTarget(referenceWindow, opened.browserId);
           if (!target) return null;

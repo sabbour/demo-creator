@@ -204,13 +204,9 @@ test("failed open exposes retry until cleanup is confirmed without reviving a st
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
   const declarations = file.statements.filter((item) =>
     ts.isFunctionDeclaration(item) && item.name &&
-    ["openM1dReferenceBrowser", "updateM1dCleanupButton"].includes(item.name.text));
-  const listener = file.statements.find((item) =>
-    ts.isExpressionStatement(item) &&
-    item.getText().startsWith('mustGet<HTMLButtonElement>("#retry-browser-cleanup").addEventListener'));
-  assert.equal(declarations.length, 2);
-  assert.ok(listener);
-  const code = ts.transpileModule([...declarations, listener].map((item) => item.getText()).join("\n"), {
+    ["openM1dReferenceBrowser", "updateM1dCleanupButton", "retryM1dBrowserCleanup"].includes(item.name.text));
+  assert.equal(declarations.length, 3);
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
   for (const stale of [false, true]) {
@@ -253,6 +249,7 @@ test("failed open exposes retry until cleanup is confirmed without reviving a st
     };
     const open = runInNewContext(`${code}; openM1dReferenceBrowser`, context) as
       (referenceId: string) => Promise<void>;
+    click = runInNewContext(`${code}; retryM1dBrowserCleanup`, context) as () => void;
     const operation = open("reference");
     await enteredOpen;
     if (stale) {
@@ -284,8 +281,8 @@ test("stale cleanup from openOwned keeps retry state without replacing the new p
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
   const declarations = file.statements.filter((item) =>
     ts.isFunctionDeclaration(item) && item.name &&
-    ["openM1dReferenceBrowser", "updateM1dCleanupButton"].includes(item.name.text));
-  assert.equal(declarations.length, 2);
+    ["openM1dReferenceBrowser", "updateM1dCleanupButton", "retryM1dBrowserCleanup"].includes(item.name.text));
+  assert.equal(declarations.length, 3);
   const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
@@ -335,15 +332,11 @@ test("stale cleanup from openOwned keeps retry state without replacing the new p
 test("renderer reload recovers same-window cleanup and retries without browser control", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const names = ["recoverM1dBrowserCleanup", "updateM1dCleanupButton"];
+  const names = ["recoverM1dBrowserCleanup", "updateM1dCleanupButton", "retryM1dBrowserCleanup"];
   const declarations = file.statements.filter((item) =>
     ts.isFunctionDeclaration(item) && item.name && names.includes(item.name.text));
-  const listener = file.statements.find((item) =>
-    ts.isExpressionStatement(item) &&
-    item.getText().startsWith('mustGet<HTMLButtonElement>("#retry-browser-cleanup").addEventListener'));
-  assert.equal(declarations.length, 2);
-  assert.ok(listener);
-  const code = ts.transpileModule([...declarations, listener].map((item) => item.getText()).join("\n"), {
+  assert.equal(declarations.length, 3);
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
   for (const failFirst of [false, true]) {
@@ -374,6 +367,7 @@ test("renderer reload recovers same-window cleanup and retries without browser c
       } } }
     };
     const recover = runInNewContext(`${code}; recoverM1dBrowserCleanup`, context) as () => Promise<void>;
+    click = runInNewContext(`${code}; retryM1dBrowserCleanup`, context) as () => void;
     await recover();
     if (failFirst) {
       assert.equal(button.hidden, false);
@@ -394,15 +388,11 @@ test("renderer reload recovers same-window cleanup and retries without browser c
 test("unacknowledged close of a stale opening can be retried", async () => {
   const source = await readFile("src/renderer/index.ts", "utf8");
   const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
-  const names = ["openM1dReferenceBrowser", "updateM1dCleanupButton"];
+  const names = ["openM1dReferenceBrowser", "updateM1dCleanupButton", "retryM1dBrowserCleanup"];
   const declarations = file.statements.filter((item) =>
     ts.isFunctionDeclaration(item) && item.name && names.includes(item.name.text));
-  const listener = file.statements.find((item) =>
-    ts.isExpressionStatement(item) &&
-    item.getText().startsWith('mustGet<HTMLButtonElement>("#retry-browser-cleanup").addEventListener'));
-  assert.equal(declarations.length, 2);
-  assert.ok(listener);
-  const code = ts.transpileModule([...declarations, listener].map((item) => item.getText()).join("\n"), {
+  assert.equal(declarations.length, 3);
+  const code = ts.transpileModule(declarations.map((item) => item.getText()).join("\n"), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
   }).outputText;
   const cleanup = new ReferenceBrowserCleanup();
@@ -436,6 +426,7 @@ test("unacknowledged close of a stale opening can be retried", async () => {
     } } }
   };
   const open = runInNewContext(`${code}; openM1dReferenceBrowser`, context) as (id: string) => Promise<void>;
+  click = runInNewContext(`${code}; retryM1dBrowserCleanup`, context) as () => void;
   await open("reference");
   assert.equal(cleanup.has("old"), true);
   assert.equal(pendingClose.has("old"), true);

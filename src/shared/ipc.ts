@@ -244,6 +244,10 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   getPackLibraryAcceptanceData(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-creator-api.js").PackLibraryAcceptancePreviewV1>;
   acceptPackLibrary(binding: import("./pack-creator.js").PackWorkspaceBindingV1, packageContentHash: string): Promise<import("./packs.js").PackLibraryRecordV1>;
   cancelPackBuild(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<void>;
+  getPackChatToolStatus(): Promise<import("./pack-chat-tool-status.js").PackChatToolStatusV1 | null>;
+  onPackChatToolStatusChanged(
+    listener: (status: import("./pack-chat-tool-status.js").PackChatToolStatusV1) => void,
+  ): () => void;
   loadPackChat(binding: import("./pack-creator.js").PackWorkspaceBindingV1): Promise<import("./pack-chat.js").PackChatStateV1>;
   savePackChatDraft(
     binding: import("./pack-creator.js").PackWorkspaceBindingV1,

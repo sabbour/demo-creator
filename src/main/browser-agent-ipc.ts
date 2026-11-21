@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
 import { browserAgentChannels } from "../shared/browser-agent.js";
@@ -12,6 +13,61 @@ export interface BrowserAgentIpcOptions {
   cancelChatWork(window: BrowserWindow): Promise<void>;
   /** Returns the browser from manual control to app control before a new share. */
   prepareShare?(window: BrowserWindow, browserId: string): Promise<void>;
+  resolveOriginApproval?(window: BrowserWindow, requestId: string, approved: boolean): void;
+}
+
+const defaultApprovalTimeoutMs = 60_000;
+
+export class BrowserOriginApprovalManager {
+  private readonly pending = new Map<string, {
+    window: BrowserWindow;
+    finish: (approved: boolean) => void;
+  }>();
+
+  constructor(private readonly timeoutMs = defaultApprovalTimeoutMs) {}
+
+  requestApproval(
+    window: BrowserWindow,
+    origin: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (signal?.aborted || window.isDestroyed() || window.webContents.isDestroyed()) {
+      return Promise.resolve(false);
+    }
+    const requestId = randomUUID();
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (approved: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        window.removeListener("closed", onClosed);
+        this.pending.delete(requestId);
+        resolve(approved);
+      };
+      const onAbort = () => finish(false);
+      const onClosed = () => finish(false);
+      const timer = setTimeout(() => finish(false), this.timeoutMs);
+      this.pending.set(requestId, { window, finish });
+      signal?.addEventListener("abort", onAbort, { once: true });
+      window.once("closed", onClosed);
+      try {
+        window.webContents.send(browserAgentChannels.originApprovalRequested, {
+          requestId,
+          origin,
+        });
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
+  resolve(window: BrowserWindow, requestId: string, approved: boolean): void {
+    const entry = this.pending.get(requestId);
+    if (!entry || entry.window !== window) return;
+    entry.finish(approved);
+  }
 }
 
 const browserIdSchema = z.string().uuid();
@@ -61,10 +117,18 @@ export function registerBrowserAgentIpc(options: BrowserAgentIpcOptions): () => 
     const presetId = z.string().min(1).max(64).parse(args[0]);
     return options.getControl(window).selectViewport(presetId);
   });
+  handle(browserAgentChannels.resolveOriginApproval, 2, (window, args) => {
+    const requestId = browserIdSchema.parse(args[0]);
+    const approved = z.boolean().parse(args[1]);
+    options.resolveOriginApproval?.(window, requestId, approved);
+  });
 
   return () => {
     for (const channel of Object.values(browserAgentChannels)) {
-      if (channel !== browserAgentChannels.stateChanged) options.ipcMain.removeHandler(channel);
+      if (channel !== browserAgentChannels.stateChanged &&
+          channel !== browserAgentChannels.originApprovalRequested) {
+        options.ipcMain.removeHandler(channel);
+      }
     }
   };
 }

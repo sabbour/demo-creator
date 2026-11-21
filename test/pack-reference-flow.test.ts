@@ -17,7 +17,7 @@ const names = ["updatePackWorkspace", "openPackReference", "closePackWorkspace",
   "iconWorkspaceBinding", "queuePackChatDraftSave", "flushPackChatDraft", "savePackIntakeForReturn",
   "preparePackChatMessage", "preparePackIntakeMessage", "sendReviewedPackChat",
   "sendReviewedPackIntake", "finishPackChatActivity", "packChatActivityOutcome",
-  "renderPackChatChangeSet", "renderPackChatA2UISurface"];
+  "renderPackChatChangeSet", "renderPackChatA2UISurface", "handleWindowCloseRequest"];
 const declarations = names.map((name) => {
   const declaration = parsed.statements.find((item) =>
     ts.isFunctionDeclaration(item) && item.name?.text === name);
@@ -214,7 +214,7 @@ function harness() {
     version: "",
     requestAnimationFrame: (_callback: () => void) => {},
     packScreen: true, packSnapshot: null as typeof snapshot | null,
-    packExitGuard: null as (() => Promise<boolean>) | null,
+    packExitGuard: null as ((appExit?: boolean) => Promise<boolean>) | null,
     packOwner: null as typeof owner | null, packReferences: [] as unknown[],
     packReferenceGeneration: 0, packView: "references", packNotice: "",
     packChatBusy: false, packChatRequestActive: false, packIntakeRequestActive: false,
@@ -291,10 +291,11 @@ function harness() {
     chatRequestStatus: { textContent: "" },
     clearPackChatActivityState: () => {},
   };
-  const actions = runInNewContext(`${code}; ({updatePackWorkspace, openPackReference, closePackWorkspace, renderPackReferencePanel, renderPackChatLiveCard, renderPackChatChangeSet, renderPackChatA2UISurface})`, context) as {
+  const actions = runInNewContext(`${code}; ({updatePackWorkspace, openPackReference, closePackWorkspace, renderPackReferencePanel, renderPackChatLiveCard, renderPackChatChangeSet, renderPackChatA2UISurface, handleWindowCloseRequest})`, context) as {
     updatePackWorkspace(value: typeof snapshot | null): Promise<void>;
     openPackReference(referenceId: string): Promise<void>;
-    closePackWorkspace(): Promise<boolean>;
+    closePackWorkspace(appExit?: boolean): Promise<boolean>;
+    handleWindowCloseRequest(): Promise<void>;
     renderPackReferencePanel(page: FakeElement): void;
     renderPackChatLiveCard(): void;
     renderPackChatChangeSet(changeSet: Record<string, unknown>): FakeElement;
@@ -1895,13 +1896,51 @@ test("a stale owner during opening closes the browser rather than showing it", a
   assert.equal(h.context.packView, "references");
 });
 
-test("cleanup failure blocks leaving until cleanup is complete", async () => {
+test("cleanup failure blocks in-app leaving but not window close", async () => {
   const h = harness();
   h.cleanup.add("browser");
   await assert.rejects(h.actions.closePackWorkspace(), /Finish browser cleanup/);
   assert.equal(h.context.packScreen, true);
-  h.cleanup.delete("browser");
-  await h.actions.closePackWorkspace();
+  const exitGuards: Array<boolean | undefined> = [];
+  let browserCloses = 0;
+  h.context.m1dReferenceBrowserState = h.state;
+  h.context.closeM1dReferenceBrowser = async () => {
+    browserCloses++;
+    h.context.m1dReferenceBrowserState = null;
+  };
+  h.context.packExitGuard = async (appExit) => {
+    exitGuards.push(appExit);
+    if (appExit) await h.context.closeM1dReferenceBrowser();
+    return true;
+  };
+  const closeDecisions: boolean[] = [];
+  Object.assign(h.context, {
+    closeRequestActive: false,
+    actionFormDraft: null,
+    chatBusy: false,
+    welcomeRequestActive: false,
+    welcomeStopping: false,
+    generating: false,
+    imageMarkupOpen: false,
+    activeSave: null,
+    metadataSaveQueue: Promise.resolve(),
+    isDirty: () => false,
+    queueProjectEdit: () => {},
+    autosaveQueue: Promise.resolve(),
+    isHomeDestination: () => false,
+    metadataNeedsRetry: false,
+    chatModelSavePromise: undefined,
+    setNotice: () => {},
+  });
+  Object.assign(h.context.window.demoCreator, {
+    resolveWindowClose: async (allow: boolean) => { closeDecisions.push(allow); },
+  });
+
+  await h.actions.handleWindowCloseRequest();
+
+  assert.deepEqual(exitGuards, [true]);
+  assert.equal(browserCloses, 1);
+  assert.deepEqual(closeDecisions, [true]);
   assert.equal(h.context.packScreen, false);
 });
 

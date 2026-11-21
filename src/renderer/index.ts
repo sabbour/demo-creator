@@ -93,6 +93,7 @@ import {
   fluentComposerSettings,
   fluentChatProgress,
   fluentPackChatActivity,
+  fluentPackChatToolStatus,
   fluentDialogFromElement,
   fluentDocumentMenu,
   updateFluentDocumentMenu,
@@ -116,6 +117,10 @@ import {
   type FluentDialogElement,
   type FluentIconName
 } from "./fluent.js";
+import {
+  selectPackChatToolStatus,
+  type PackChatToolStatusV1,
+} from "../shared/pack-chat-tool-status.js";
 import { settingsRow, settingsSection } from "./settings-layout.js";
 import type {
   A2UIChatAction,
@@ -207,7 +212,6 @@ root.innerHTML = `
           <span>Demo Creator</span>
         </a>
       </div>
-      <span id="sandbox-status" role="status" aria-live="polite">Sandbox status unavailable</span>
       <div class="window-controls" role="group" aria-label="Window controls">
         <button id="window-minimize" class="window-control" type="button" aria-label="Minimize window" title="Minimize">
           <svg class="window-control-fallback-icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M3 8h10"/></svg>
@@ -243,7 +247,6 @@ root.innerHTML = `
             <span id="save-state" class="save-state"></span>
             <button id="retry-project-save" class="button button-quiet" type="button" hidden>Retry</button>
             <span id="notice" class="notice" role="status" aria-live="polite"></span>
-            <button id="retry-browser-cleanup" class="button button-quiet" type="button" hidden>Retry browser cleanup</button>
           </div>
           <div class="workspace-command-actions" role="group" aria-label="Workspace controls">
             <button id="new-pack-button" class="button button-quiet" type="button">New Pack</button>
@@ -285,7 +288,11 @@ root.innerHTML = `
           ></div>
           <aside id="chat-panel" class="chat-panel" aria-label="Chat">
             <header class="chat-header">
-              <h2>Chat</h2>
+              <div class="chat-header-title">
+                <h2>Chat</h2>
+                <span id="pack-chat-tool-status" class="pack-chat-tool-status-slot" hidden></span>
+                <span id="chat-sandbox-status" class="chat-sandbox-status" hidden></span>
+              </div>
               <div class="chat-header-actions">
                 <button id="new-chat" class="button button-quiet" type="button" aria-label="New chat" title="New chat">New chat</button>
                 <button id="collapse-chat" class="button icon-button panel-collapse-button" type="button" aria-label="Collapse Chat panel" title="Collapse Chat panel" aria-controls="chat-panel" aria-expanded="true"></button>
@@ -787,20 +794,64 @@ permissionPane.host.hidden = true;
 const packPreviewSettingsControl = createPackPreviewSettingsControl(window.demoCreator);
 mustGet<HTMLElement>("#settings-pack-preview-control").append(packPreviewSettingsControl.host);
 let showRequestDiagnostics = false;
-const sandboxStatus = mustGet<HTMLElement>("#sandbox-status");
-const sandboxLabels: Record<SandboxStatus, string> = {
-  idle: "No sandbox active", launching: "Sandbox starting", active: "Sandbox active",
-  cleaning: "Sandbox stopping", "cleanup-unconfirmed": "Sandbox cleanup needs confirmation"
-};
+const chatSandboxStatus = mustGet<HTMLElement>("#chat-sandbox-status");
+const packChatToolStatusSlot = mustGet<HTMLElement>("#pack-chat-tool-status");
+let packChatToolStatus: PackChatToolStatusV1 | null = null;
+let packChatToolTaskId: string | null = null;
+const packChatToolStatusIndicator = fluentPackChatToolStatus("idle");
+packChatToolStatusSlot.append(packChatToolStatusIndicator.host);
+function renderPackChatToolStatus(): void {
+  const workspaceId = packChatWorkspaceSnapshot?.workspaceId ??
+    packChatRequestBinding?.workspaceId ?? null;
+  const taskId = packChatRequestId ?? packChatToolTaskId;
+  const status = selectPackChatToolStatus(packChatToolStatus, workspaceId, taskId);
+  packChatToolStatusSlot.hidden = !packScreen || !packChatWorkspaceSnapshot;
+  packChatToolStatusIndicator.update(status);
+}
+window.demoCreator.onPackChatToolStatusChanged((status) => {
+  packChatToolStatus = status;
+  packChatToolTaskId = status.taskId;
+  renderPackChatToolStatus();
+});
+void window.demoCreator.getPackChatToolStatus().then((status) => {
+  packChatToolStatus = status;
+  packChatToolTaskId = status?.taskId ?? null;
+  renderPackChatToolStatus();
+}).catch((error: unknown) => {
+  console.error("Could not read Pack Chat tool status:", error);
+});
+const chatSandboxButton = fluentButton("", {
+  appearance: "transparent",
+  type: "button",
+  className: "chat-sandbox-status-button",
+  "aria-label": "Pack sandbox status",
+}, "shield");
+chatSandboxStatus.append(chatSandboxButton);
+function sandboxStatusTooltip(status: SandboxStatus): string {
+  const prefix = "Pack builds and previews run in a sandbox (Windows isolated process).";
+  const details: Record<SandboxStatus, string> = {
+    idle: "",
+    launching: " Status: starting.",
+    active: " Status: running.",
+    cleaning: " Status: stopping.",
+    "cleanup-unconfirmed": " The sandbox did not confirm cleanup.",
+  };
+  return prefix + details[status];
+}
+function renderChatSandboxStatus(status: SandboxStatus): void {
+  chatSandboxStatus.hidden = status === "idle";
+  if (status === "idle") return;
+  const tooltip = sandboxStatusTooltip(status);
+  updateFluentButton(chatSandboxButton, { ariaLabel: tooltip, tooltip });
+}
 let sandboxStatusReceived = false;
 window.demoCreator.onSandboxStatus((status) => {
   sandboxStatusReceived = true;
-  sandboxStatus.textContent = sandboxLabels[status] ?? "Sandbox status unavailable";
+  renderChatSandboxStatus(status);
 });
 void window.demoCreator.getSandboxStatus().then((status) => {
-  if (!sandboxStatusReceived) sandboxStatus.textContent = sandboxLabels[status] ?? "Sandbox status unavailable";
+  if (!sandboxStatusReceived) renderChatSandboxStatus(status);
 }).catch((error: unknown) => {
-  if (!sandboxStatusReceived) sandboxStatus.textContent = "Sandbox status unavailable";
   console.error("Could not read sandbox status:", error);
 });
 const copilotStatus = mustGet<HTMLElement>("#copilot-status");
@@ -958,7 +1009,7 @@ let m1dBrowserTabActive = false;
 let m1dPageAcquisitionPending = false;
 let m1dLayoutSequence = 0;
 let packScreen = false;
-let packExitGuard: (() => Promise<boolean>) | null = null;
+let packExitGuard: ((appExit?: boolean) => Promise<boolean>) | null = null;
 let packCreatorHost: HTMLElement | null = null;
 let disposePackCreator: PackCreatorDisposer | null = null;
 let packBusy = false;
@@ -1107,6 +1158,59 @@ function receiveBrowserAgentState(state: BrowserAgentState): void {
 window.demoCreator.browserAgent.onStateChanged(receiveBrowserAgentState);
 void window.demoCreator.browserAgent.state().then(receiveBrowserAgentState).catch((error: unknown) => {
   console.error("Could not read browser agent state:", error);
+});
+
+window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
+  const dialog = document.createElement("dialog");
+  dialog.className = "dialog";
+  const titleId = `browser-origin-approval-title-${request.requestId}`;
+  const descriptionId = `browser-origin-approval-desc-${request.requestId}`;
+  dialog.setAttribute("aria-labelledby", titleId);
+  dialog.setAttribute("aria-describedby", descriptionId);
+
+  const heading = document.createElement("div");
+  heading.className = "dialog-heading";
+  const title = document.createElement("h2");
+  title.id = titleId;
+  title.textContent = "Allow browser access?";
+  const description = document.createElement("p");
+  description.id = descriptionId;
+  description.textContent =
+    `The Pack agent wants to open ${request.origin} in the browser. ` +
+    "The browser uses your Windows sign-in on sites that ask for it.";
+  heading.append(title, description);
+
+  const actions = document.createElement("div");
+  actions.className = "dialog-actions";
+  const deny = document.createElement("button");
+  deny.className = "button button-quiet";
+  deny.type = "button";
+  deny.autofocus = true;
+  deny.textContent = "Deny";
+  const allow = document.createElement("button");
+  allow.className = "button button-primary";
+  allow.type = "button";
+  allow.textContent = "Allow once for this session";
+  actions.append(deny, allow);
+
+  dialog.append(heading, actions);
+  document.body.append(dialog);
+  const host = fluentDialogFromElement(dialog);
+  let resolved = false;
+  const finish = (approved: boolean) => {
+    if (resolved) return;
+    resolved = true;
+    clearTimeout(autoCloseTimer);
+    host.close();
+    host.remove();
+    void window.demoCreator.browserAgent.resolveOriginApproval(request.requestId, approved);
+  };
+  const autoCloseTimer = setTimeout(() => finish(false), 60_000);
+  deny.addEventListener("click", () => finish(false));
+  allow.addEventListener("click", () => finish(true));
+  m1dDialogs.guard(host, () => finish(false));
+  host.addEventListener("close", () => finish(false));
+  host.showModal();
 });
 
 window.demoCreator.referenceBrowser.onStateChangedV3(receiveM1dReferenceBrowserState);
@@ -3049,7 +3153,10 @@ function openCanvas(
 }
 
 function renderSharedBrowserPane(): void {
-  const isOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null;
+  const recoveryStatusVisible = m1dBrowserCleanupRestoreError &&
+    m1dReferenceBrowserState === null;
+  const isOpen = m1dBrowserPaneOpen || m1dReferenceBrowserState !== null ||
+    recoveryStatusVisible;
   const active = browserHost.contains(document.activeElement)
     ? document.activeElement as HTMLElement
     : null;
@@ -3058,7 +3165,8 @@ function renderSharedBrowserPane(): void {
     ? [active.selectionStart, active.selectionEnd] as const
     : null;
   const homeView = isHomeDestination() && !packScreen;
-  const browserVisible = !homeView && isOpen && m1dBrowserTabActive;
+  const browserVisible = isOpen && (recoveryStatusVisible ||
+    (!homeView && m1dBrowserTabActive));
   browserHost.hidden = !browserVisible;
   if (!isOpen) {
     browserHost.replaceChildren();
@@ -3708,6 +3816,7 @@ function renderChatPanel(): void {
   mustGet<HTMLElement>("#chat-agent-label").textContent = chatAgentLabel(isPackChat);
   chatPanel.classList.toggle("chat-panel-welcome", isWelcome);
   chatPanel.classList.toggle("chat-panel-pack", isPackChat);
+  renderPackChatToolStatus();
   chatContextButton.hidden = isPackChat;
   chatMentionTokensContainer.hidden = !isPackChat && chatMentions.length === 0;
   chatImageTiles.hidden = isPackChat;
@@ -5540,6 +5649,9 @@ function clearPackChatActivityState(): void {
   packChatActivityWidget = null;
   packChatStreamNode = null;
   packChatStreamText = "";
+  packChatToolStatus = null;
+  packChatToolTaskId = null;
+  renderPackChatToolStatus();
 }
 
 async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
@@ -5724,6 +5836,8 @@ async function sendReviewedPackChat(
   packChatBusy = true;
   packChatRequestActive = true;
   packChatRequestId = review.reviewId;
+  packChatToolTaskId = review.reviewId;
+  packChatToolStatus = null;
   packChatRequestBinding = review.binding;
   packChatNotice = "";
   packChatReview = null;
@@ -11412,9 +11526,10 @@ async function runPackOperation(action: () => Promise<void>): Promise<void> {
   }
 }
 
-async function closePackWorkspace(): Promise<boolean> {
+async function closePackWorkspace(appExit = false): Promise<boolean> {
   const previousView = packView;
   const previousBrowserTabActive = m1dBrowserTabActive;
+  let browserCloseHandled = false;
   if (packIntakeStartPromise) {
     await packIntakeStartPromise.catch(() => undefined);
   }
@@ -11424,12 +11539,13 @@ async function closePackWorkspace(): Promise<boolean> {
       m1dBrowserTabActive = false;
       render();
     }
-    if (!await packExitGuard()) {
+    if (!await packExitGuard(appExit)) {
       packView = previousView;
       m1dBrowserTabActive = previousBrowserTabActive;
       render();
       return false;
     }
+    browserCloseHandled = appExit;
   }
   if (packChatBusy && !packIntakeRequestActive) {
     throw new Error("Wait for Pack Chat to finish this action before leaving.");
@@ -11437,13 +11553,16 @@ async function closePackWorkspace(): Promise<boolean> {
   if (packIntakeRequestActive) await stopPackIntakeRequest();
   if (packChatRequestActive) await stopPackChatRequest();
   if (!cancelVoiceBeforeComposerSwitch()) return false;
-  await flushPackChatDraft();
-  await m1dBrowserOpening;
-  if (m1dReferenceBrowserState) {
-    await closeM1dReferenceBrowser();
-    if (m1dReferenceBrowserState) throw new Error("Close the browser before leaving the Pack workspace.");
+  if (!browserCloseHandled) {
+    await flushPackChatDraft();
+    await m1dBrowserOpening;
+    if (m1dReferenceBrowserState) {
+      await closeM1dReferenceBrowser();
+      if (m1dReferenceBrowserState) throw new Error("Close the browser before leaving the Pack workspace.");
+    }
   }
-  if (m1dBrowserCleanup.size || m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError) {
+  if (!appExit && (m1dBrowserCleanup.size || m1dBrowserCleanupRestoring ||
+      m1dBrowserCleanupRestoreError)) {
     throw new Error("Finish browser cleanup before leaving the Pack workspace.");
   }
   const workspaceSnapshot = packChatWorkspaceSnapshot;
@@ -11505,6 +11624,7 @@ async function closePackWorkspace(): Promise<boolean> {
   packChatReview = null;
   packChatRequestActive = false;
   packChatRequestId = null;
+  packChatToolTaskId = null;
   packChatRequestBinding = null;
   clearPackChatActivityState();
   packIntakeStartPromise = null;
@@ -11688,10 +11808,14 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
     packChatState = null;
     packChatWorkspaceId = "";
     packChatReview = null;
+    packChatToolStatus = null;
+    packChatToolTaskId = null;
     if (packScreen) render();
     return;
   }
   if (packChatWorkspaceId !== snapshot.workspaceId) {
+    packChatToolStatus = null;
+    packChatToolTaskId = null;
     packChatWorkspaceSnapshot = snapshot;
     packChatState = null;
     packChatWorkspaceId = "";
@@ -11745,11 +11869,17 @@ async function updateIconPackChat(
       packChatState = null;
       packChatWorkspaceId = "";
       packChatReview = null;
+      packChatToolStatus = null;
+      packChatToolTaskId = null;
     }
     if (packScreen) render();
     return;
   }
   packChatWorkspaceSnapshot = snapshot;
+  if (packChatToolStatus && packChatToolStatus.workspaceId !== snapshot.workspaceId) {
+    packChatToolStatus = null;
+    packChatToolTaskId = null;
+  }
   packSnapshot = null;
   packOwner = null;
   packReferences = [];
@@ -11860,12 +11990,6 @@ function renderPackReferencePanel(page: HTMLElement): void {
       references.append(row);
     }
     page.append(references);
-  }
-  if (m1dBrowserCleanup.size || m1dBrowserCleanupRestoreError) {
-    const retry = button("Retry browser cleanup", () =>
-      mustGet<HTMLButtonElement>("#retry-browser-cleanup").click(), { disabled: m1dBrowserCleanupRestoring });
-    retry.id = "pack-retry-browser-cleanup";
-    page.append(retry);
   }
 }
 
@@ -11999,12 +12123,12 @@ function renderContent(): void {
           else if (snapshot) void updatePackWorkspace(snapshot);
           else void updatePackWorkspace(null);
         },
-        beforeCloseWorkspace: async () => {
+        beforeCloseWorkspace: async (appExit = false) => {
           await flushPackChatDraft();
           await m1dBrowserOpening;
           if (m1dReferenceBrowserState) await closeM1dReferenceBrowser();
-          if (m1dReferenceBrowserState || m1dBrowserCleanup.size ||
-              m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError) {
+          if (!appExit && (m1dReferenceBrowserState || m1dBrowserCleanup.size ||
+              m1dBrowserCleanupRestoring || m1dBrowserCleanupRestoreError)) {
             throw new Error("Finish browser cleanup before closing the Pack workspace.");
           }
         },
@@ -12643,7 +12767,18 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
       : packScreen
         ? packOwner ? "Enter a URL above to open a website." : "Create or open a Pack workspace first."
         : project ? "Enter a URL above to open a website." : "Open or create a Project first.");
-  panel.append(status);
+  const statusRow = document.createElement("div");
+  statusRow.className = "reference-browser-status-row";
+  statusRow.append(status);
+  if (m1dBrowserCleanup.size || m1dBrowserCleanupRestoreError) {
+    const retry = button("Retry browser cleanup", retryM1dBrowserCleanup, {
+      className: "button button-quiet reference-browser-cleanup-retry",
+      disabled: m1dBrowserOpening !== null || m1dBrowserCleanupRestoring,
+    });
+    retry.id = "m1d-browser-retry-cleanup";
+    statusRow.append(retry);
+  }
+  viewport.before(statusRow);
   updateM1dReferenceBrowserPanel();
   return panel;
 }
@@ -13635,11 +13770,11 @@ async function closeM1dReferenceBrowser(): Promise<void> {
       clearM1dPageData();
       m1dReferenceBrowserState = null;
     }
-    m1dBrowserPaneOpen = false;
-    m1dBrowserTabActive = false;
     m1dBrowserNotice = result.kind === "cleanup-pending"
       ? "Browser cleanup is still pending."
       : "Browser closed.";
+    m1dBrowserPaneOpen = result.kind === "cleanup-pending";
+    m1dBrowserTabActive = result.kind === "cleanup-pending";
     render();
   });
   if (!m1dBrowserPaneOpen && !m1dReferenceBrowserState) {
@@ -13653,12 +13788,10 @@ async function closeM1dReferenceBrowser(): Promise<void> {
 }
 
 function updateM1dCleanupButton(): void {
-  for (const selector of ["#retry-browser-cleanup", "#pack-retry-browser-cleanup"]) {
-    const control = document.querySelector<HTMLButtonElement>(selector);
-    if (!control) continue;
-    control.hidden = m1dBrowserCleanup.size === 0 && !m1dBrowserCleanupRestoreError;
-    control.disabled = m1dBrowserOpening !== null || m1dBrowserCleanupRestoring;
-  }
+  const control = document.querySelector<HTMLButtonElement>("#m1d-browser-retry-cleanup");
+  if (!control) return;
+  control.hidden = m1dBrowserCleanup.size === 0 && !m1dBrowserCleanupRestoreError;
+  control.disabled = m1dBrowserOpening !== null || m1dBrowserCleanupRestoring;
 }
 
 async function recoverM1dBrowserCleanup(): Promise<void> {
@@ -13668,16 +13801,24 @@ async function recoverM1dBrowserCleanup(): Promise<void> {
     const pending = await window.demoCreator.referenceBrowser.pendingCleanup();
     for (const id of pending) m1dBrowserCleanup.remember(id);
     m1dBrowserCleanupRestoreError = false;
+    if (pending.length) {
+      m1dBrowserPaneOpen = true;
+      m1dBrowserTabActive = true;
+      m1dBrowserNotice = "Browser cleanup is still pending. Select Retry browser cleanup.";
+      render();
+    }
   } catch {
     m1dBrowserCleanupRestoreError = true;
-    setNotice("Browser cleanup status is unavailable. Try again.", true);
+    m1dBrowserNotice = "Browser cleanup status is unavailable. Select Retry browser cleanup.";
+    render();
   } finally {
     m1dBrowserCleanupRestoring = false;
     updateM1dCleanupButton();
+    render();
   }
 }
 
-mustGet<HTMLButtonElement>("#retry-browser-cleanup").addEventListener("click", () => {
+function retryM1dBrowserCleanup(): void {
   if (m1dBrowserCleanupRestoreError) {
     void recoverM1dBrowserCleanup();
     return;
@@ -13692,19 +13833,25 @@ mustGet<HTMLButtonElement>("#retry-browser-cleanup").addEventListener("click", (
     m1dOpeningClosePending.delete(id);
     return result;
   }).catch((error: unknown) => {
-      setNotice(error instanceof Error ? error.message : "Browser cleanup could not finish.", true);
-    }).finally(() => {
-      if (!m1dBrowserCleanup.has(browserId) &&
-          m1dReferenceBrowserState?.browserId === browserId) {
-        m1dReferenceBrowserState = null;
-        clearM1dPageData();
-        render();
-      }
-      updateM1dCleanupButton();
-      if (m1dBrowserCleanup.first) setNotice("Browser cleanup is still pending.");
-      else setNotice("Browser cleanup finished.");
-    });
-});
+    m1dBrowserNotice = error instanceof Error
+      ? error.message
+      : "Browser cleanup could not finish. Select Retry browser cleanup.";
+  }).finally(() => {
+    if (!m1dBrowserCleanup.has(browserId) &&
+        m1dReferenceBrowserState?.browserId === browserId) {
+      m1dReferenceBrowserState = null;
+      clearM1dPageData();
+    }
+    updateM1dCleanupButton();
+    if (m1dBrowserCleanup.first) {
+      m1dBrowserNotice = "Browser cleanup is still pending. Select Retry browser cleanup.";
+    } else if (!m1dBrowserCleanupRestoreError) {
+      m1dBrowserNotice = "Browser cleanup finished.";
+    }
+    render();
+  });
+}
+
 void recoverM1dBrowserCleanup();
 
 function focusReferenceInput(): void {
@@ -15760,7 +15907,7 @@ async function handleWindowCloseRequest(): Promise<void> {
   }
   closeRequestActive = true;
   try {
-    if (packScreen && !await closePackWorkspace()) {
+    if (packScreen && !await closePackWorkspace(true)) {
       await window.demoCreator.resolveWindowClose(false);
       return;
     }

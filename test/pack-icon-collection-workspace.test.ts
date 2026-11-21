@@ -4,6 +4,17 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
+import type { PackBuildService } from "../src/main/pack-build-service.js";
+import {
+  MxcPackBuildWorkerService,
+  runPackBuildWorker,
+} from "../src/main/pack-build-worker.js";
+import type { PackPreviewProcessPipeV1 } from "../src/shared/pack-preview-process.js";
+import {
+  PackBuildWorkerDecoderV1,
+  packBuildWorkerTransferFramesV1,
+  type PackBuildWorkerBindingV1,
+} from "../src/shared/pack-build-worker-protocol.js";
 import { PackIconCollectionStore } from "../src/main/pack-icon-collection-store.js";
 import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collection-workspace.js";
 import { PackLibraryStore } from "../src/main/pack-library-store.js";
@@ -36,7 +47,7 @@ async function setup(browserAssets: Array<{
   sourceUrl: string | null;
   mime: "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml";
   bytes: Uint8Array;
-}> = []) {
+}> = [], packageBuilder?: Pick<MxcPackBuildWorkerService, "buildIconCollection">) {
   const root = path.join(process.cwd(), "test", `.test-work-icon-${randomUUID()}`);
   const sourcePath = path.join(root, "original.svg");
   await mkdir(root, { recursive: true });
@@ -44,6 +55,7 @@ async function setup(browserAssets: Array<{
   const library = new PackLibraryStore(path.join(root, "user-data"));
   const store = new PackIconCollectionStore(path.join(root, "user-data"));
   const service = new PackIconCollectionWorkspaceService({
+    ...(packageBuilder ? { packageBuilder } : {}),
     store,
     library,
     chooseSourceFiles: async () => [sourcePath],
@@ -123,6 +135,136 @@ test("icon Pack creation saves original evidence, transforms SVG identity, and a
   const transformed = loaded.files.find((file) => file.path.startsWith("icons/transformed/"));
   assert.ok(transformed);
   assert.match(new TextDecoder().decode(transformed.bytes), /icon-[a-f0-9]{16}-shape/u);
+});
+
+test("agent icon build dispatches the fixed package operation through a per-call MXC worker", async (t) => {
+  let terminated = 0;
+  const worker = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const { main, child } = createPipePair();
+      const task = runPackBuildWorker(child, {
+        async build() { throw new Error("Icon packaging must not call the component compiler."); },
+      } as unknown as PackBuildService, request.signal);
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-icon-worker",
+        pipe: main,
+        async terminateAndWait() {
+          terminated += 1;
+          await task;
+          return true;
+        },
+      };
+    },
+  }, "accepted");
+  const context = await setup([], worker);
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const { reviewed } = await createReviewedDraft(context.service);
+  const result = await context.service.buildForAgent(window, binding(reviewed));
+  assert.equal(result.creationTask?.status, "paused");
+  assert.equal(result.candidate?.status, "validated-candidate");
+  assert.equal(terminated, 1);
+});
+
+test("agent icon build does not save a candidate when worker cleanup is unconfirmed", async (t) => {
+  const context = await setup([], {
+    async buildIconCollection() {
+      throw Object.assign(new Error("The icon Pack worker tree did not stop."), {
+        code: "cleanup-unconfirmed",
+      });
+    },
+  });
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const { reviewed } = await createReviewedDraft(context.service);
+  await assert.rejects(
+    context.service.buildForAgent(window, binding(reviewed)),
+    /did not produce a candidate/,
+  );
+  const snapshot = context.service.currentSnapshot(window);
+  assert.equal(snapshot?.candidate, null);
+  assert.equal(snapshot?.creationTask?.status, "failed");
+  assert.match(snapshot?.creationTask?.message ?? "", /worker tree did not stop/);
+});
+
+test("agent icon build rejects an undeclared worker file before candidate update", async (t) => {
+  let terminated = 0;
+  const statuses: string[] = [];
+  const worker = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const { main, child } = createPipePair();
+      const decoder = new PackBuildWorkerDecoderV1();
+      let bindingValue: PackBuildWorkerBindingV1 | undefined;
+      let response: Uint8Array | undefined;
+      let offset = 0;
+      const write = child.write.bind(child);
+      const hostileChild: PackPreviewProcessPipeV1 = {
+        read: child.read.bind(child),
+        close: child.close.bind(child),
+        async write(bytes, signal) {
+          for (const frame of decoder.push(bytes)) {
+            const header = frame.header;
+            if (header.kind === "transfer-start" && header.direction === "result") {
+              bindingValue = header.binding;
+              response = new Uint8Array(header.byteLength);
+            } else if (header.kind === "transfer-chunk" &&
+                header.direction === "result" && response) {
+              response.set(frame.payload, offset);
+              offset += frame.payload.byteLength;
+            } else if (header.kind === "transfer-end" &&
+                header.direction === "result" && response && bindingValue) {
+              const parsed = JSON.parse(new TextDecoder().decode(response));
+              parsed.files.push({
+                path: "extra.txt",
+                bytes: { __packBytesV1: Buffer.from("extra").toString("base64") },
+              });
+              const hostile = new TextEncoder().encode(JSON.stringify(parsed));
+              for (const hostileFrame of packBuildWorkerTransferFramesV1(
+                bindingValue,
+                "result",
+                hostile,
+              )) {
+                await write(hostileFrame, signal);
+              }
+            }
+          }
+        },
+      };
+      const task = runPackBuildWorker(hostileChild, {
+        async build() { throw new Error("Icon packaging must not call the component compiler."); },
+      } as unknown as PackBuildService, request.signal);
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-hostile-icon-worker",
+        pipe: main,
+        async terminateAndWait() {
+          terminated += 1;
+          await task;
+          return true;
+        },
+      };
+    },
+  }, "accepted");
+  const context = await setup([], worker);
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const { reviewed } = await createReviewedDraft(context.service);
+  await assert.rejects(
+    context.service.buildForAgent(
+      window,
+      binding(reviewed),
+      undefined,
+      (status) => statuses.push(status),
+    ),
+    /did not produce a candidate/,
+  );
+  const snapshot = context.service.currentSnapshot(window);
+  assert.equal(snapshot?.candidate, null);
+  assert.equal(snapshot?.creationTask?.status, "failed");
+  assert.match(snapshot?.creationTask?.message ?? "",
+    /file inventory does not match its manifest/);
+  assert.equal(terminated, 1);
+  assert.deepEqual(statuses, ["running", "idle"]);
 });
 
 test("reopening an icon draft rejects changed candidate file bytes", async (t) => {
@@ -583,3 +725,40 @@ test("failed, unsafe, duplicate, or cancelled full-library intake preserves prio
   assert.equal(service.currentSnapshot(window)?.assets.length, 0);
   assert.ok(packLimitsIconCollectionV2.assets >= 1466);
 });
+
+interface PipeQueue {
+  items: Array<Uint8Array | null>;
+  waiters: Array<(value: Uint8Array | null) => void>;
+  ended: boolean;
+}
+
+function createPipePair(): {
+  main: PackPreviewProcessPipeV1;
+  child: PackPreviewProcessPipeV1;
+} {
+  const toChild = createQueue();
+  const fromChild = createQueue();
+  const make = (readQueue: PipeQueue, writeQueue: PipeQueue): PackPreviewProcessPipeV1 => ({
+    async read(signal) {
+      if (signal.aborted) throw new Error("aborted");
+      if (readQueue.items.length) return readQueue.items.shift()!;
+      if (readQueue.ended) return null;
+      return new Promise((resolve) => readQueue.waiters.push((value) => resolve(value)));
+    },
+    async write(bytes, signal) {
+      if (signal.aborted) throw new Error("aborted");
+      const waiter = writeQueue.waiters.shift();
+      if (waiter) waiter(new Uint8Array(bytes));
+      else writeQueue.items.push(new Uint8Array(bytes));
+    },
+    async close() {
+      writeQueue.ended = true;
+      for (const waiter of writeQueue.waiters.splice(0)) waiter(null);
+    },
+  });
+  return { main: make(toChild, fromChild), child: make(fromChild, toChild) };
+}
+
+function createQueue(): PipeQueue {
+  return { items: [], waiters: [], ended: false };
+}

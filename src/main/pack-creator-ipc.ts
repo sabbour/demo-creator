@@ -92,6 +92,8 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.acceptLibrary(window, args[0], packHashSchema.parse(args[1])));
   handle(packCreatorIpcChannels.cancelBuild, 1, (window, args) =>
     options.workspaces.cancelBuild(window, args[0]));
+  handle(packCreatorIpcChannels.chatToolStatus, 0, (window) =>
+    options.workspaces.currentPackChatToolStatus(window));
   handle(packCreatorIpcChannels.chatLoad, 1, (window, args) =>
     options.workspaces.loadPackChat(window, args[0]));
   handle(packCreatorIpcChannels.chatSaveDraft, 2, (window, args) =>
@@ -176,7 +178,8 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
   return () => {
     for (const channel of Object.values(packCreatorIpcChannels)) {
       if (channel !== packCreatorIpcChannels.changed &&
-          channel !== packCreatorIpcChannels.intakeChanged) {
+          channel !== packCreatorIpcChannels.intakeChanged &&
+          channel !== packCreatorIpcChannels.chatToolStatusChanged) {
         options.ipcMain.removeHandler(channel);
       }
     }

@@ -39,6 +39,10 @@ import {
 } from "../shared/pack-chat.js";
 import type { PackChatActivityUpdate } from "../shared/pack-chat-activity.js";
 import {
+  packChatToolStatusSchemaV1,
+  type PackChatToolStatusV1,
+} from "../shared/pack-chat-tool-status.js";
+import {
   chatStreamChannel,
   chatStreamEventSchema,
   type ChatStreamPayload,
@@ -47,7 +51,9 @@ import {
 import { copilotErrorMessage } from "../shared/copilot-errors.js";
 import {
   packEvidenceReceiptSchemaV1,
+  packAuthorableFileRoleSchemaV1,
   packIdSchema,
+  packLimitsV1,
   packCandidateOutputJsonSchemaV1,
   packRuntimeProfileV1,
   packVersionFieldError,
@@ -110,6 +116,10 @@ import {
   type PackBrowserOwnerBinding,
 } from "./pack-creator-owner.js";
 import type { PackBuildService } from "./pack-build-service.js";
+import type {
+  MxcPackBuildWorkerService,
+  PackWorkspaceOperationV1,
+} from "./pack-build-worker.js";
 import type { PackLibraryStore } from "./pack-library-store.js";
 import type { PackDraftPackageV1, PackStore } from "./pack-store.js";
 import type { ReferenceBrowserWindow } from "./reference-browser.js";
@@ -349,11 +359,16 @@ export interface PackCreatorWorkspaceOptions {
   captureBrowser?(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCapture>;
   decodeImage?(bytes: Uint8Array): { width: number; height: number } | null;
   builder?: Pick<PackBuildService, "build">;
+  workspaceAgent?: Pick<MxcPackBuildWorkerService, "operateWorkspace">;
   acceptanceChecks?: Partial<PackAcceptanceCheckRunnersV1>;
   library?: Pick<PackLibraryStore, "accept" | "listRecords" | "load">;
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
   getIconCollections?(): PackIconCollectionWorkspaceService | null;
   onSnapshot(window: ReferenceBrowserWindow, snapshot: PackWorkspaceSnapshotV1): void;
+  onPackChatToolStatus?(
+    window: ReferenceBrowserWindow,
+    status: PackChatToolStatusV1,
+  ): void;
   onIntakeSnapshot?(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void;
 }
 
@@ -382,6 +397,10 @@ export class PackCreatorWorkspaceService {
   private readonly pendingPackIntakeWorkspaces = new WeakMap<ReferenceBrowserWindow, PendingPackIntakeWorkspace>();
   private readonly creatingPackIntakes = new WeakSet<ReferenceBrowserWindow>();
   private readonly persistedPackIntakeRevisions = new WeakMap<ReferenceBrowserWindow, number>();
+  private readonly packChatToolStatuses = new WeakMap<
+    ReferenceBrowserWindow,
+    PackChatToolStatusV1
+  >();
 
   constructor(private readonly options: PackCreatorWorkspaceOptions) {}
 
@@ -1056,6 +1075,279 @@ export class PackCreatorWorkspaceService {
   currentSnapshot(window: ReferenceBrowserWindow): PackWorkspaceSnapshotV1 | null {
     const workspace = this.openWorkspaces.get(window);
     return workspace ? workspace.service.currentSnapshot() : null;
+  }
+
+  currentPackChatToolStatus(
+    window: ReferenceBrowserWindow,
+  ): PackChatToolStatusV1 | null {
+    const status = this.packChatToolStatuses.get(window);
+    return status ? structuredClone(status) : null;
+  }
+
+  workspaceTools(window: ReferenceBrowserWindow): Tool[] {
+    if (!this.options.workspaceAgent || !this.options.builder) return [];
+    const initialOwner = this.options.browserOwners.getBrowserBinding(window);
+    const initialWorkspace = this.openWorkspaces.get(window);
+    const initialCandidate = initialWorkspace?.service.currentSnapshot().candidate;
+    if (!initialOwner || initialOwner.kind !== "pack-workspace" ||
+        !initialWorkspace || !initialCandidate) {
+      return [];
+    }
+    const owner = {
+      workspaceId: initialOwner.workspaceId,
+      generation: initialOwner.ownerGeneration,
+    };
+    const assertCurrent = () => {
+      const current = this.options.browserOwners.getBrowserBinding(window);
+      const workspace = this.openWorkspaces.get(window);
+      if (!current || current.kind !== "pack-workspace" ||
+          current.workspaceId !== owner.workspaceId ||
+          current.ownerGeneration !== owner.generation ||
+          workspace !== initialWorkspace) {
+        throw new Error("The Pack workspace owner changed.");
+      }
+      const snapshot = workspace.service.currentSnapshot();
+      if (!snapshot.candidate) throw new Error("The Pack candidate is unavailable.");
+      return { workspace, snapshot, binding: workspaceBinding(snapshot) };
+    };
+    const execute = async (
+      operation: PackWorkspaceOperationV1,
+      signal?: AbortSignal,
+    ) => {
+      const current = assertCurrent();
+      const task = this.activePackChatRequests.get(window);
+      const publish = task
+        ? (status: "running" | "idle" | "unavailable") =>
+            this.publishPackChatToolStatus(window, {
+              workspaceId: current.snapshot.workspaceId,
+              workspaceKind: "components",
+              taskId: task.review.reviewId,
+              status,
+            })
+        : undefined;
+      const result = await this.options.workspaceAgent!.operateWorkspace(
+        current.snapshot,
+        operation,
+        signal ?? new AbortController().signal,
+        publish,
+      );
+      const after = assertCurrent();
+      if (JSON.stringify(current.binding) !== JSON.stringify(after.binding)) {
+        throw new Error("The Pack workspace changed while its MXC operation was running.");
+      }
+      if (operation.kind !== "write") return { result, workspace: after.workspace };
+      const output = validatePackCandidateOutput({
+        ...after.snapshot.candidate!.output,
+        files: result.files,
+      }, candidateSelection(after.snapshot));
+      after.workspace.service.replaceCandidate(output, after.binding);
+      const chat = this.currentPackChatWorkspace(window);
+      if (chat?.kind === "component" && chat.workspace === after.workspace) {
+        this.refreshActivePackChatBinding(window, chat);
+      }
+      return { result, workspace: after.workspace };
+    };
+    const tool = (
+      name: string,
+      description: string,
+      properties: Record<string, unknown>,
+      required: string[],
+      handler: (args: unknown, signal?: AbortSignal) => Promise<string>,
+    ): Tool => ({
+      name,
+      description,
+      parameters: {
+        type: "object",
+        properties,
+        required,
+        additionalProperties: false,
+      },
+      defer: "never",
+      skipPermission: true,
+      handler: async (args, invocation) => {
+        try {
+          return await handler(args, invocation.signal);
+        } catch (error) {
+          return {
+            textResultForLlm: error instanceof Error ? error.message : String(error),
+            resultType: "failure",
+          };
+        }
+      },
+    });
+    return [
+      tool(
+        "pack_workspace_list",
+        "List files in the current Pack task workspace.",
+        {},
+        [],
+        async (_raw, signal) => {
+          const { result } = await execute({ kind: "list" }, signal);
+          return JSON.stringify({
+            files: result.files.map((file) => ({
+              path: file.path,
+              role: file.role,
+              byteCount: Buffer.byteLength(file.content, "utf8"),
+            })),
+          });
+        },
+      ),
+      tool(
+        "pack_workspace_read",
+        "Read one relative file from the current Pack task workspace.",
+        { path: { type: "string" } },
+        ["path"],
+        async (raw, signal) => {
+          const input = z.strictObject({ path: z.string() }).parse(raw);
+          const { result } = await execute({ kind: "read", path: input.path }, signal);
+          if (result.result.kind !== "read") throw new Error("The Pack workspace read did not return a file.");
+          return JSON.stringify({
+            path: result.result.path,
+            content: result.result.content,
+          });
+        },
+      ),
+      tool(
+        "pack_workspace_write",
+        "Write one bounded relative file in the current Pack task workspace.",
+        {
+          path: { type: "string" },
+          role: {
+            type: "string",
+            enum: packAuthorableFileRoleSchemaV1.options,
+          },
+          content: { type: "string", maxLength: packLimitsV1.textBytes },
+        },
+        ["path", "content"],
+        async (raw, signal) => {
+          const input = z.strictObject({
+            path: z.string(),
+            role: packAuthorableFileRoleSchemaV1.optional(),
+            content: z.string().max(packLimitsV1.textBytes),
+          }).parse(raw);
+          const { snapshot } = assertCurrent();
+          const existing = snapshot.candidate!.output.files.find((file) => file.path === input.path);
+          const role = input.role ?? existing?.role;
+          if (!role) throw new Error("Set a role when the Pack workspace file is new.");
+          if (existing && role !== existing.role) {
+            throw new Error("The Pack workspace file role cannot change.");
+          }
+          const { result } = await execute({
+            kind: "write",
+            path: input.path,
+            role,
+            content: input.content,
+          }, signal);
+          return JSON.stringify({
+            path: input.path,
+            role,
+            revision: assertCurrent().snapshot.revision,
+            files: result.files.map((file) => file.path),
+          });
+        },
+      ),
+      tool(
+        "pack_build",
+        "Build the current Pack with the fixed isolated compiler.",
+        {},
+        [],
+        async (_raw, signal) => {
+          const { workspace, binding } = assertCurrent();
+          const task = this.activePackChatRequests.get(window);
+          const publish = task
+            ? (status: "running" | "idle" | "unavailable") =>
+                this.publishPackChatToolStatus(window, {
+                  workspaceId: binding.workspaceId,
+                  workspaceKind: "components",
+                  taskId: task.review.reviewId,
+                  status,
+                })
+            : undefined;
+          const snapshot = await workspace.service.build(binding, signal, publish);
+          const chat = this.currentPackChatWorkspace(window);
+          if (chat?.kind === "component" && chat.workspace === workspace) {
+            this.refreshActivePackChatBinding(window, chat);
+          }
+          return JSON.stringify({
+            status: snapshot.build?.status ?? "not-run",
+            buildHash: snapshot.build?.status === "succeeded"
+              ? snapshot.build.buildHash
+              : null,
+            diagnostics: snapshot.build?.diagnostics ?? [],
+          });
+        },
+      ),
+    ];
+  }
+
+  iconWorkspaceTools(window: ReferenceBrowserWindow): Tool[] {
+    const service = this.options.getIconCollections?.();
+    const snapshot = service?.currentSnapshot(window);
+    const owner = this.options.browserOwners.getBrowserBinding(window);
+    if (!service || !snapshot || !owner ||
+        owner.kind !== "pack-workspace" || owner.workspaceId !== snapshot.workspaceId) {
+      return [];
+    }
+    const expected = {
+      workspaceId: snapshot.workspaceId,
+      generation: owner.ownerGeneration,
+    };
+    const assertCurrent = () => {
+      const currentOwner = this.options.browserOwners.getBrowserBinding(window);
+      const current = service.currentSnapshot(window);
+      if (!currentOwner || currentOwner.kind !== "pack-workspace" ||
+          currentOwner.workspaceId !== expected.workspaceId ||
+          currentOwner.ownerGeneration !== expected.generation ||
+          !current || current.workspaceId !== expected.workspaceId) {
+        throw new Error("The icon Pack workspace owner changed.");
+      }
+      return { owner: currentOwner, snapshot: current };
+    };
+    const tool: Tool = {
+      name: "pack_build",
+      description: "Package the current reviewed icon collection with the fixed isolated builder.",
+      parameters: {
+        type: "object",
+        properties: {},
+        required: [],
+        additionalProperties: false,
+      },
+      defer: "never",
+      skipPermission: true,
+      handler: async (_args, invocation) => {
+        try {
+          const current = assertCurrent();
+          if (invocation.signal?.aborted) throw new Error("The icon Pack build was cancelled.");
+          const task = this.activePackChatRequests.get(window);
+          const publish = task
+            ? (status: "running" | "idle" | "unavailable") =>
+                this.publishPackChatToolStatus(window, {
+                  workspaceId: current.snapshot.workspaceId,
+                  workspaceKind: "icons",
+                  taskId: task.review.reviewId,
+                  status,
+                })
+            : undefined;
+          const result = await service.buildForAgent(
+            window,
+            iconWorkspaceBinding(current.snapshot),
+            invocation.signal,
+            publish,
+          );
+          return JSON.stringify({
+            status: result.candidate?.status ?? "draft",
+            packageContentHash: result.candidate?.packageContentHash ?? null,
+            diagnostics: result.candidate?.validation ?? result.findings,
+          });
+        } catch (error) {
+          return {
+            textResultForLlm: error instanceof Error ? error.message : String(error),
+            resultType: "failure",
+          };
+        }
+      },
+    };
+    return [tool];
   }
 
   canvasTools(window: ReferenceBrowserWindow): Tool[] {
@@ -2190,6 +2482,14 @@ export class PackCreatorWorkspaceService {
       canvasToolUpdated: false,
     };
     this.activePackChatRequests.set(window, active);
+    this.publishPackChatToolStatus(window, {
+      workspaceId: workspace.kind === "component"
+        ? workspace.workspace.service.currentSnapshot().workspaceId
+        : workspace.service.currentSnapshot(window)!.workspaceId,
+      workspaceKind: this.packChatKind(workspace),
+      taskId: pending.review.reviewId,
+      status: "idle",
+    });
     active.completion = this.admitPackChat(window, workspace, pending, active);
     return active.completion;
   }
@@ -2910,6 +3210,28 @@ export class PackCreatorWorkspaceService {
     this.pendingPackChatReviews.delete(window);
   }
 
+  private publishPackChatToolStatus(
+    window: ReferenceBrowserWindow,
+    value: Omit<PackChatToolStatusV1, "schemaVersion">,
+  ): void {
+    const active = this.activePackChatRequests.get(window);
+    const current = this.currentPackChatWorkspace(window);
+    if (!active || active.review.reviewId !== value.taskId ||
+        active.review.binding.workspaceId !== value.workspaceId ||
+        this.packChatKind(active.workspace) !== value.workspaceKind ||
+        !current || !this.samePackChatWorkspace(current, active.workspace)) return;
+    const status = packChatToolStatusSchemaV1.parse({ schemaVersion: 1, ...value });
+    this.packChatToolStatuses.set(window, status);
+    this.options.onPackChatToolStatus?.(window, structuredClone(status));
+  }
+
+  private clearPackChatToolStatus(window: ReferenceBrowserWindow): void {
+    const status = this.packChatToolStatuses.get(window);
+    if (!status) return;
+    this.packChatToolStatuses.delete(window);
+    this.options.onPackChatToolStatus?.(window, { ...status, status: "idle" });
+  }
+
   private clearPreparedPackChat(pending: PendingPackChatReview): void {
     for (const item of pending.evidence.values()) {
       item.bytes.fill(0);
@@ -3370,6 +3692,7 @@ export class PackCreatorWorkspaceService {
     const owner = this.options.browserOwners.getBinding(window);
     if (owner?.workspaceId === binding.workspaceId &&
         owner.revision === binding.expectedWorkspaceRevision) {
+      this.clearPackChatToolStatus(window);
       this.options.browserOwners.clear(window);
     }
   }
@@ -3393,6 +3716,7 @@ export class PackCreatorWorkspaceService {
     const workspace = this.openWorkspaces.get(window);
     if (expectedOwner && owner !== workspace?.owner) return false;
     this.activePackChatRequests.get(window)?.controller.abort();
+    this.clearPackChatToolStatus(window);
     this.clearPendingPackChatReview(window);
     this.pendingOpens.get(window)?.unsubscribe();
     this.pendingOpens.delete(window);
@@ -3423,6 +3747,7 @@ export class PackCreatorWorkspaceService {
     evidenceStore: PackCreatorEvidenceStore,
     publishInitial = true,
   ): PackWorkspaceSnapshotV1 {
+    this.clearPackChatToolStatus(window);
     if (this.workspacesById.has(snapshot.workspaceId)) {
       throw new Error("The Pack workspace is already open.");
     }

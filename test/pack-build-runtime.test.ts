@@ -156,15 +156,27 @@ async function packageRuntime(base: string) {
   await mkdir(path.join(root, "node_modules", "@esbuild"), { recursive: true });
   await cp(path.join(process.cwd(), "node_modules", "@esbuild", "win32-x64"),
     path.join(root, "node_modules", "@esbuild", "win32-x64"), { recursive: true });
+  await mkdir(path.join(root, "node_modules", "@resvg"), { recursive: true });
+  for (const name of ["resvg-js", "resvg-js-win32-x64-msvc"]) {
+    await cp(path.join(process.cwd(), "node_modules", "@resvg", name),
+      path.join(root, "node_modules", "@resvg", name), { recursive: true });
+  }
   await cp(path.join(process.cwd(), "src", "main", "pack-build-worker-package.json"), path.join(main, "package.json"));
   const worker = await esbuild.build({
     entryPoints: ["src/main/pack-build-worker-entry.ts"], bundle: true, platform: "node", format: "cjs",
-    target: "node20.19", external: ["esbuild"], write: false,
+    target: "node20.19", external: ["esbuild", "@resvg/resvg-js"], write: false,
   });
   await writeFile(path.join(main, "pack-build-worker.js"), worker.outputFiles[0]!.contents);
   const runtimePaths = await buildPackRuntime(process.cwd(), path.join(root, "dist"));
+  const resvgPaths = [
+    "node_modules/@resvg/resvg-js/package.json",
+    "node_modules/@resvg/resvg-js/index.js",
+    "node_modules/@resvg/resvg-js/js-binding.js",
+    "node_modules/@resvg/resvg-js-win32-x64-msvc/package.json",
+    "node_modules/@resvg/resvg-js-win32-x64-msvc/resvgjs.win32-x64-msvc.node",
+  ];
   const artifactPaths = ["dist/main/pack-build-worker.js", "dist/main/package.json",
-    "node_modules/@esbuild/win32-x64/esbuild.exe", ...runtimePaths];
+    "node_modules/@esbuild/win32-x64/esbuild.exe", ...resvgPaths, ...runtimePaths];
   const artifacts = await Promise.all(artifactPaths.map(async (name) => {
     const bytes = await readFile(path.join(root, ...name.split("/")));
     return { path: name, byteLength: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };

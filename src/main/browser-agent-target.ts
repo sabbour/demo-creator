@@ -9,6 +9,7 @@ export interface AgentBrowserTargetLifecycle {
   returnControl(): Promise<void>;
   state(): Promise<ReferenceBrowserStateV3>;
   restoreManual(expectedControlEpoch: number): Promise<unknown>;
+  cancel(): Promise<unknown>;
   target(): BrowserAgentTarget | null;
 }
 
@@ -18,10 +19,19 @@ export async function completeAgentBrowserTargetOpen(
   lifecycle: AgentBrowserTargetLifecycle,
 ): Promise<BrowserAgentTarget> {
   if (!isCurrent()) throw new Error("The browser open request is no longer current.");
-  await lifecycle.navigate(address);
-  await lifecycle.wait(isCurrent);
-  if (!isCurrent()) throw new Error("The browser open request is no longer current.");
-  await lifecycle.returnControl();
+  try {
+    await lifecycle.navigate(address);
+    await lifecycle.wait(isCurrent);
+    if (!isCurrent()) throw new Error("The browser open request is no longer current.");
+    await lifecycle.returnControl();
+  } catch (error) {
+    try {
+      await lifecycle.cancel();
+    } catch {
+      // Cleanup remains recoverable through the browser's pending-cleanup state.
+    }
+    throw error;
+  }
   if (!isCurrent()) {
     const state = await lifecycle.state();
     if (state.kind === "ready" && state.controlState === "app") {
@@ -34,6 +44,13 @@ export async function completeAgentBrowserTargetOpen(
     throw new Error("The browser open request is no longer current.");
   }
   const target = lifecycle.target();
-  if (!target) throw new Error("The opened browser has no agent-control target.");
+  if (!target) {
+    try {
+      await lifecycle.cancel();
+    } catch {
+      // Cleanup remains recoverable through the browser's pending-cleanup state.
+    }
+    throw new Error("The opened browser has no agent-control target.");
+  }
   return target;
 }

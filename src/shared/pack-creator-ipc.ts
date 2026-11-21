@@ -21,6 +21,8 @@ export const packCreatorIpcChannels = {
   acceptanceData: "pack-creator:acceptance-data",
   acceptLibrary: "pack-creator:accept-library",
   cancelBuild: "pack-creator:cancel-build",
+  chatToolStatus: "pack-creator:chat-tool-status",
+  chatToolStatusChanged: "pack-creator:chat-tool-status-changed",
   chatLoad: "pack-creator:chat-load",
   chatSaveDraft: "pack-creator:chat-save-draft",
   chatPrepare: "pack-creator:chat-prepare",

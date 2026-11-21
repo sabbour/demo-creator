@@ -5,6 +5,13 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { ModelInfo, SessionConfig } from "@github/copilot-sdk";
 import type { DraftClient, DraftSession } from "../src/main/copilot.js";
 import { PackChatActivity } from "../src/renderer/pack-chat-activity.js";
+import { PackChatToolStatusIndicator } from "../src/renderer/pack-chat-tool-status.js";
+import {
+  packChatToolStatusAccessibleText,
+  packChatToolStatusTooltip,
+  selectPackChatToolStatus,
+  type PackChatToolStatusV1,
+} from "../src/shared/pack-chat-tool-status.js";
 import {
   applyPackChatActivityEvent,
   createPackChatActivityState,
@@ -461,6 +468,34 @@ test("PackChatActivity renders a polite status live region and accessible collap
   assert.match(html, /aria-controls="/u);
   assert.match(html, /Inspecting shared page/u);
   assert.doesNotMatch(html, /— 0 of/u);
+});
+
+test("Pack Chat tool status has accessible idle, running, and unavailable text", () => {
+  for (const status of ["idle", "running", "unavailable"] as const) {
+    const html = renderToStaticMarkup(
+      React.createElement(PackChatToolStatusIndicator, { status }),
+    );
+    assert.match(html, /role="status"/u);
+    assert.match(html, /aria-live="polite"/u);
+    assert.ok(html.includes(packChatToolStatusAccessibleText(status)));
+    assert.ok(html.includes(packChatToolStatusTooltip(status)));
+  }
+  assert.match(packChatToolStatusTooltip("running"), /Chat, browser, and canvas remain on the host/u);
+});
+
+test("Pack Chat tool status ignores stale workspace and task updates", () => {
+  const status: PackChatToolStatusV1 = {
+    schemaVersion: 1,
+    workspaceId: "pack-current",
+    workspaceKind: "components",
+    taskId: "task-current",
+    status: "running",
+  };
+  assert.equal(selectPackChatToolStatus(status, "pack-current", "task-current"), "running");
+  assert.equal(selectPackChatToolStatus(status, "pack-other", "task-current"), "idle");
+  assert.equal(selectPackChatToolStatus(status, "pack-current", "task-other"), "idle");
+  assert.equal(selectPackChatToolStatus(status, null, "task-current"), "idle");
+  assert.equal(selectPackChatToolStatus(null, "pack-current", "task-current"), "idle");
 });
 
 test.after(() => mock.restoreAll());

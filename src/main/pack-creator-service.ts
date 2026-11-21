@@ -73,6 +73,7 @@ import {
   type PackStoreExpectedV1,
 } from "./pack-store.js";
 import type { PackBuildService } from "./pack-build-service.js";
+import type { PackChatToolWorkerStatusListenerV1 } from "./pack-build-worker.js";
 import type { PackLibraryStore } from "./pack-library-store.js";
 import type { ResourceBlob } from "../shared/resources.js";
 import {
@@ -1015,7 +1016,11 @@ export class PackCreatorService {
     return this.currentSnapshot();
   }
 
-  async build(binding: PackWorkspaceBindingV1): Promise<PackWorkspaceSnapshotV1> {
+  async build(
+    binding: PackWorkspaceBindingV1,
+    externalSignal?: AbortSignal,
+    onToolStatus?: PackChatToolWorkerStatusListenerV1,
+  ): Promise<PackWorkspaceSnapshotV1> {
     this.assertNoOperation("Wait for the current Pack operation before building.");
     if (!same(binding, this.currentBinding())) {
       throw new PackCreatorError("stale-identity", "The Pack candidate changed. Reload before building.");
@@ -1039,11 +1044,15 @@ export class PackCreatorService {
       candidateHash: candidate.contentHash,
     };
     this.activeBuild = active;
+    const cancelExternal = () => active.controller.abort();
+    externalSignal?.addEventListener("abort", cancelExternal, { once: true });
+    if (externalSignal?.aborted) active.controller.abort();
     try {
       const outcome = await this.dependencies.builder.build(
         this.currentSnapshot(),
         draftPackage,
         active.controller.signal,
+        onToolStatus,
       );
       if (!this.isCurrentBuild(active) &&
           (this.activeBuild !== active || !active.controller.signal.aborted || outcome.result.status !== "cancelled" ||
@@ -1063,6 +1072,7 @@ export class PackCreatorService {
       });
       return this.currentSnapshot();
     } finally {
+      externalSignal?.removeEventListener("abort", cancelExternal);
       if (this.activeBuild === active) this.activeBuild = undefined;
     }
   }

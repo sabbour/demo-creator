@@ -3,8 +3,15 @@ export const browserAgentChannels = {
   selectTab: "browser-agent:select-tab",
   selectViewport: "browser-agent:select-viewport",
   state: "browser-agent:state",
-  stateChanged: "browser-agent:state-changed"
+  stateChanged: "browser-agent:state-changed",
+  originApprovalRequested: "browser-agent:origin-approval-requested",
+  resolveOriginApproval: "browser-agent:resolve-origin-approval"
 } as const;
+
+export interface BrowserOriginApprovalRequest {
+  requestId: string;
+  origin: string;
+}
 
 export interface BrowserAgentState {
   browserId: string | null;
@@ -33,4 +40,6 @@ export interface BrowserAgentApi {
   selectViewport(presetId: string): Promise<BrowserAgentState>;
   state(): Promise<BrowserAgentState>;
   onStateChanged(listener: (state: BrowserAgentState) => void): () => void;
+  onOriginApprovalRequested(listener: (request: BrowserOriginApprovalRequest) => void): () => void;
+  resolveOriginApproval(requestId: string, approved: boolean): Promise<void>;
 }
