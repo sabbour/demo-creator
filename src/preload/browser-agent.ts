@@ -27,6 +27,11 @@ export function createBrowserAgentApi(
       ipcRenderer.on(browserAgentChannels.originApprovalRequested, handler);
       return () => ipcRenderer.removeListener(browserAgentChannels.originApprovalRequested, handler);
     },
+    onOriginApprovalCancelled: (listener: (requestId: string) => void) => {
+      const handler = (_event: IpcRendererEvent, requestId: string) => listener(requestId);
+      ipcRenderer.on(browserAgentChannels.originApprovalCancelled, handler);
+      return () => ipcRenderer.removeListener(browserAgentChannels.originApprovalCancelled, handler);
+    },
     resolveOriginApproval: (requestId: string, approved: boolean) =>
       ipcRenderer.invoke(browserAgentChannels.resolveOriginApproval, requestId, approved) as Promise<void>
   });

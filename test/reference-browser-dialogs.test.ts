@@ -128,6 +128,8 @@ test("browser-origin approval dialog has no automatic close timer", async () => 
   assert.doesNotMatch(approvalCallback, /setTimeout|autoCloseTimer/);
   assert.match(approvalCallback, /deny\.addEventListener\("click", \(\) => finish\(false\)\)/);
   assert.match(approvalCallback, /allow\.addEventListener\("click", \(\) => finish\(true\)\)/);
+  assert.match(approvalCallback, /pendingBrowserOriginApprovals\.set/);
+  assert.match(source, /onOriginApprovalCancelled/);
 });
 
 test("the author can stop sharing while the browser is loading", async () => {

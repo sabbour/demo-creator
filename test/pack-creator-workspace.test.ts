@@ -30,7 +30,7 @@ import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js
 import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { packBriefHash } from "../src/main/pack-creator-tools.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
-import { PackCreatorWorkspaceService } from "../src/main/pack-creator-workspace.js";
+import { PackCreatorWorkspaceService, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
 import { registerPackCreatorIpc } from "../src/main/pack-creator-ipc.js";
 import { PackIconCollectionStore } from "../src/main/pack-icon-collection-store.js";
 import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collection-workspace.js";
@@ -66,6 +66,7 @@ function createHarness(
   getIconCollections?: () => PackIconCollectionWorkspaceService | null,
   generatePackIntakeResponse?: NonNullable<PackCreatorModel["generatePackIntakeResponse"]>,
   iconWorkspaceOwnerDirectory?: string | ((workspaceId: string) => string),
+  workspaceAgent?: PackCreatorWorkspaceOptions["workspaceAgent"],
 ) {
   const sent: PackWorkspaceSnapshotV1[] = [];
   const ownerChanges: Array<string | null> = [];
@@ -146,6 +147,7 @@ function createHarness(
     browserOwners,
     workspaceOwnerDirectory,
     ...(iconWorkspaceOwnerDirectory ? { iconWorkspaceOwnerDirectory } : {}),
+    ...(workspaceAgent ? { workspaceAgent } : {}),
     ...(captureBrowser ? { captureBrowser } : {}),
     ...(decodeImage ? { decodeImage } : {}),
     ...(getIconCollections ? { getIconCollections } : {}),
@@ -4657,6 +4659,209 @@ test("real BrowserAgentControl 1,466-icon page integrates through Pack Chat, ext
 
   await control.stop();
   harness.destroy();
+});
+
+test("iconWorkspaceTools exposes bounded workspace file tools and persists task files per workspace", async () => {
+  const dir = await makeTestDirectory();
+  try {
+    const store = new PackIconCollectionStore(path.join(dir.path, "icon-workspaces"));
+    const library = new PackLibraryStore(path.join(dir.path, "library"));
+    const writes: string[] = [];
+    let iconService!: PackIconCollectionWorkspaceService;
+    const harness = createHarness(
+      async () => null,
+      true,
+      undefined,
+      dir.path,
+      undefined,
+      undefined,
+      undefined,
+      () => iconService,
+      undefined,
+      dir.path,
+      {
+        async operateWorkspace() {
+          throw new Error("Component workspace operation was not expected.");
+        },
+        async operateIconWorkspace(snapshot, files, operation) {
+          if (operation.kind === "list") {
+            return {
+              schemaVersion: 1,
+              operation: "list",
+              files: [...files],
+              result: { kind: "list", paths: files.map((f) => f.path) },
+            };
+          }
+          if (operation.kind === "read") {
+            const found = files.find((f) => f.path === operation.path);
+            if (!found) throw new Error("The Pack workspace file does not exist.");
+            return {
+              schemaVersion: 1,
+              operation: "read",
+              files: [...files],
+              result: { kind: "read", path: found.path, content: found.content },
+            };
+          }
+          writes.push(`${snapshot.workspaceId}:${operation.path}`);
+          const next = [
+            ...files.filter((f) => f.path !== operation.path),
+            { path: operation.path, role: operation.role, content: operation.content },
+          ];
+          return {
+            schemaVersion: 1,
+            operation: "write",
+            files: next,
+            result: { kind: "write", path: operation.path },
+          };
+        },
+        async runIconWorkspace(_snapshot, files, entrypoint) {
+          return {
+            schemaVersion: 1,
+            entrypoint,
+            exitCode: 0,
+            stdout: "ok",
+            stderr: "",
+            outputs: [{ path: "out/result.json", content: `{"files":${files.length}}` }],
+          };
+        },
+      },
+    );
+    iconService = new PackIconCollectionWorkspaceService({
+      store,
+      library,
+      chooseSourceFiles: async () => [],
+      decodeImage: () => ({ width: 24, height: 24 }),
+      onSnapshot: () => {},
+    });
+
+    const created = await iconService.create(harness.window, {
+      schemaVersion: 2,
+      productName: "Task File Icons",
+      version: "1.0.0",
+      intendedContents: "Icons with task-specific workspace files.",
+      references: [],
+    });
+    harness.browserOwners.bindWorkspace(harness.window, created.workspaceId, created.revision, dir.path);
+
+    const tools = harness.service.iconWorkspaceTools(harness.window);
+    assert.deepEqual(tools.map((t) => t.name), [
+      "pack_workspace_list",
+      "pack_workspace_read",
+      "pack_workspace_write",
+      "pack_workspace_run",
+      "pack_build",
+    ]);
+
+    const invoke = async (name: string, args: unknown) => {
+      const tool = tools.find((t) => t.name === name)!;
+      const res = await tool.handler!(args, {
+        sessionId: "test-session",
+        toolCallId: `call-${name}`,
+        toolName: name,
+        arguments: args,
+      });
+      if (typeof res === "string") return JSON.parse(res);
+      return res;
+    };
+
+    const empty = await invoke("pack_workspace_list", {});
+    assert.deepEqual(empty, { files: [] });
+
+    const wrote = await invoke("pack_workspace_write", {
+      path: "tasks/notes.json",
+      role: "tokens",
+      content: '{"strategy":"scroll"}',
+    });
+    assert.equal(wrote.path, "tasks/notes.json");
+    assert.deepEqual(wrote.files, ["tasks/notes.json"]);
+    assert.equal(writes.length, 1);
+
+    const read = await invoke("pack_workspace_read", { path: "tasks/notes.json" });
+    assert.deepEqual(read, {
+      path: "tasks/notes.json",
+      content: '{"strategy":"scroll"}',
+    });
+
+    const badPath = await invoke("pack_workspace_write", {
+      path: "../escape.txt",
+      role: "source",
+      content: "bad",
+    });
+    assert.equal(badPath.resultType, "failure");
+    assert.match(badPath.textResultForLlm, /Unsafe Pack path/);
+
+    const outWrite = await invoke("pack_workspace_write", {
+      path: "out/evil.mjs",
+      role: "source",
+      content: "bad",
+    });
+    assert.equal(outWrite.resultType, "failure");
+
+    await invoke("pack_workspace_write", {
+      path: "tasks/run.mjs",
+      role: "source",
+      content: "console.log('ok');",
+    });
+    const ran = await invoke("pack_workspace_run", { entrypoint: "tasks/run.mjs" });
+    assert.equal(ran.exitCode, 0);
+    assert.deepEqual(ran.outputs, [{ path: "out/result.json", content: '{"files":2}' }]);
+
+    const badRun = await invoke("pack_workspace_run", { entrypoint: "out/evil.mjs" });
+    assert.equal(badRun.resultType, "failure");
+
+    // Revision updates in the same workspace preserve task files.
+    const updated = await iconService.updateBrief(harness.window, {
+      binding: {
+        workspaceId: created.workspaceId,
+        expectedWorkspaceRevision: created.revision,
+        requestId: null,
+        candidateId: null,
+        expectedCandidateRevision: null,
+        candidateHash: null,
+        browserEpoch: null,
+      },
+      version: "1.0.1",
+      intendedContents: "Updated icon collection",
+      references: [],
+      sourceLabel: "Updated source",
+    });
+    harness.browserOwners.bindWorkspace(harness.window, updated.workspaceId, updated.revision, dir.path);
+    const sameWorkspaceList = await invoke("pack_workspace_list", {});
+    assert.equal(sameWorkspaceList.files.length, 2);
+    assert.ok(sameWorkspaceList.files.some((f: { path: string }) => f.path === "tasks/notes.json"));
+
+    // Closing/retiring the workspace clears task files so a later workspace cannot see them.
+    await iconService.close(harness.window);
+    harness.browserOwners.clear(harness.window);
+
+    const nextWorkspace = await iconService.create(harness.window, {
+      schemaVersion: 2,
+      productName: "Second Icon Pack",
+      version: "1.0.0",
+      intendedContents: "Fresh icon workspace.",
+      references: [],
+    });
+    harness.browserOwners.bindWorkspace(harness.window, nextWorkspace.workspaceId, nextWorkspace.revision, dir.path);
+
+    const nextTools = harness.service.iconWorkspaceTools(harness.window);
+    const invokeNext = async (name: string, args: unknown) => {
+      const tool = nextTools.find((t) => t.name === name)!;
+      const res = await tool.handler!(args, {
+        sessionId: "test-session",
+        toolCallId: `call-next-${name}`,
+        toolName: name,
+        arguments: args,
+      });
+      if (typeof res === "string") return JSON.parse(res);
+      return res;
+    };
+    const nextList = await invokeNext("pack_workspace_list", {});
+    assert.deepEqual(nextList, { files: [] });
+    const nextRead = await invokeNext("pack_workspace_read", { path: "tasks/notes.json" });
+    assert.equal(nextRead.resultType, "failure");
+  } finally {
+    await dir.cleanup();
+  }
 });
 
 test("Pack intake and workspace Pack Chat emit scoped activity events before Send resolves and keep final replies intact", async () => {

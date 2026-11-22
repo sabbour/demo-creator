@@ -10,6 +10,7 @@ import {
   registerBrowserAgentIpc,
 } from "../src/main/browser-agent-ipc.js";
 import { browserAgentChannels } from "../src/shared/browser-agent.js";
+import { packLimitsIconCollectionV2 } from "../src/shared/packs.js";
 
 const browserId = "e6312725-7228-4a2d-bcb9-8485808d8432";
 const secondBrowserId = "920d4ba9-8db9-4af4-89cb-273c65be6597";
@@ -903,6 +904,41 @@ test("discoverIconInventory targets the icon grid, excludes page chrome, preserv
   await control.stop();
 });
 
+test("discoverIconInventory reports progress for completed real item batches", async () => {
+  const iconLocator = {
+    count: async () => 1,
+    evaluateAll: async () => [{
+      stableId: "icon-1",
+      anonymousSvgContent: null,
+      name: "First icon",
+      selector: "main svg",
+      kind: "svg",
+    }],
+  };
+  const nextLocator = {
+    first: () => ({ count: async () => 0 }),
+  };
+  const page = {
+    url: () => "https://icons.test/library",
+    isClosed: () => false,
+    locator: (selector: string) => selector === "img, svg" ? iconLocator : nextLocator,
+  } as unknown as Page;
+  const browser = makeBrowser([page]);
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+  });
+  await control.share(browserId, true);
+  const updates: Array<[number, number]> = [];
+  const inventory = await control.discoverIconInventory(browserId, {
+    onProgress: (completed, total) => updates.push([completed, total]),
+  });
+  assert.equal(inventory.totalCount, 1);
+  assert.deepEqual(updates, [[1, packLimitsIconCollectionV2.assets]]);
+  await control.stop();
+});
+
 test("discoverIconInventory visits every category and replays category state for acquisition", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
@@ -1433,13 +1469,13 @@ test("BrowserOriginApprovalManager keeps approvals pending until explicit resolu
 
 test("BrowserOriginApprovalManager denies pending approval on abort and close", async () => {
   const manager = new BrowserOriginApprovalManager();
-  const sent: Array<{ channel: string; payload: { requestId: string; origin: string } }> = [];
+  const sent: Array<{ channel: string; payload: unknown }> = [];
   const emitter = new EventEmitter();
   const fakeWindow = Object.assign(emitter, {
     isDestroyed: () => false,
     webContents: {
       isDestroyed: () => false,
-      send: (channel: string, payload: { requestId: string; origin: string }) => {
+      send: (channel: string, payload: unknown) => {
         sent.push({ channel, payload });
       },
     },
@@ -1447,12 +1483,22 @@ test("BrowserOriginApprovalManager denies pending approval on abort and close", 
 
   const controller = new AbortController();
   const aborted = manager.requestApproval(fakeWindow, "https://abort.test", controller.signal);
+  const abortedId = (sent[0]!.payload as { requestId: string }).requestId;
   controller.abort();
   assert.equal(await aborted, false);
+  assert.deepEqual(sent[1], {
+    channel: browserAgentChannels.originApprovalCancelled,
+    payload: abortedId,
+  });
 
   const closed = manager.requestApproval(fakeWindow, "https://close.test");
+  const closedId = (sent[2]!.payload as { requestId: string }).requestId;
   fakeWindow.emit("closed");
   assert.equal(await closed, false);
+  assert.deepEqual(sent[3], {
+    channel: browserAgentChannels.originApprovalCancelled,
+    payload: closedId,
+  });
 });
 
 test("Pack agent origin approval: self-navigation between calls prompts before snapshot returns content", async () => {

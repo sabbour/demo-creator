@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { Tool } from "@github/copilot-sdk";
+import type { Tool, ToolInvocation } from "@github/copilot-sdk";
 import type { Browser, ElementHandle, Page } from "playwright-core";
 import {
   browserViewportPresets,
@@ -35,6 +35,7 @@ export interface BrowserAgentControlOptions {
     owner: BrowserOwnerToken;
     signal?: AbortSignal | undefined;
   }): Promise<boolean>;
+  onToolProgress?(toolCallId: string, completed: number, total: number): void;
 }
 
 export interface BrowserOwnerToken {
@@ -469,6 +470,7 @@ export class BrowserAgentControl {
       expectedTotal?: number;
       scrollToLoad?: boolean;
       categorySelector?: string;
+      onProgress?: (completed: number, total: number) => void;
     },
   ): Promise<PackBrowserIconInventoryDiscoveryV2> {
     const generation = this.generation;
@@ -499,6 +501,10 @@ export class BrowserAgentControl {
       ? await page.locator(categorySelector).count()
       : 1;
     if (!categoryCount) throw new Error("The category selector did not match any category controls.");
+    const totalMilestones = options?.expectedTotal ?? packLimitsIconCollectionV2.assets;
+    const reportProgress = () => {
+      options?.onProgress?.(Math.min(items.length, totalMilestones), totalMilestones);
+    };
 
     for (let categoryIndex = 0; categoryIndex < categoryCount; categoryIndex++) {
       const visitedAddresses = new Set<string>();
@@ -671,6 +677,7 @@ export class BrowserAgentControl {
               categoryIndex,
             });
           }
+          reportProgress();
         }
         offset = totalOnPage;
         if (!options?.scrollToLoad) break;
@@ -1487,7 +1494,7 @@ export class BrowserAgentControl {
             type: "string",
             description: "Optional CSS selector for library category controls. Each category is inspected for a full-library discovery.",
           },
-        }, async (_page, args) => {
+        }, async (_page, args, invocation) => {
           const inventory = await this.discoverIconInventory(this.browserId!, {
             ...(typeof args.tabId === "string" ? { tabId: args.tabId } : {}),
             ...(args.containerSelector !== undefined ? { containerSelector: args.containerSelector as string } : {}),
@@ -1495,6 +1502,8 @@ export class BrowserAgentControl {
             ...(args.scrollToLoad !== undefined ? { scrollToLoad: args.scrollToLoad as boolean } : {}),
             ...(args.nextPageSelector !== undefined ? { nextPageSelector: args.nextPageSelector as string } : {}),
             ...(args.categorySelector !== undefined ? { categorySelector: args.categorySelector as string } : {}),
+            onProgress: (completed, total) =>
+              this.options.onToolProgress?.(invocation.toolCallId, completed, total),
           });
           return JSON.stringify({
             pageUrl: inventory.pageUrl,
@@ -1574,7 +1583,7 @@ export class BrowserAgentControl {
     name: string,
     description: string,
     properties: Record<string, unknown>,
-    run: (page: Page, args: Record<string, unknown>) => Promise<string>,
+    run: (page: Page, args: Record<string, unknown>, invocation: ToolInvocation) => Promise<string>,
     generation = this.generation,
     browserId = this.browserId,
     assertOwner?: () => void,
@@ -1591,49 +1600,54 @@ export class BrowserAgentControl {
         additionalProperties: false
       },
       skipPermission: true,
-      handler: async (rawArgs) => {
+      handler: async (rawArgs, invocation) => {
+        const releaseRequestAbort = this.stopBrowserWhenRequestEnds();
         const activeBrowserId = assertOwner ? this.browserId : browserId ?? this.browserId;
         const activeGeneration = assertOwner ? this.generation : browserId ? generation : this.generation;
-        if (!activeBrowserId) {
-          return { textResultForLlm: "The author is not sharing a browser page.", resultType: "failure" };
-        }
-
-        let args: Record<string, unknown>;
         try {
-          assertOwner?.();
-          args = this.validateArguments(rawArgs, properties, requiredKeys);
-          const { page } = this.currentPage(
-            activeGeneration,
-            activeBrowserId,
-            name === "browser_switch_tab" || name === "browser_close_tab"
-              ? undefined
-              : typeof args.tabId === "string" ? args.tabId : undefined,
-          );
-          if (name !== "browser_navigate" && name !== "browser_close_tab" &&
-              name !== "browser_switch_tab") {
-            const neededOrigin = this.unapprovedOriginFor(page.url(), expectedOwner);
-            if (neededOrigin) {
-              await this.requireOriginApproval(neededOrigin, expectedOwner!);
-              assertOwner?.();
-            }
+          if (!activeBrowserId) {
+            return { textResultForLlm: "The author is not sharing a browser page.", resultType: "failure" };
           }
-          const actionId = this.setAgentAction(name);
-          let result: string;
+
+          let args: Record<string, unknown>;
           try {
-            result = await run(page, args);
-          } finally {
-            this.clearAgentAction(actionId);
+            assertOwner?.();
+            args = this.validateArguments(rawArgs, properties, requiredKeys);
+            const { page } = this.currentPage(
+              activeGeneration,
+              activeBrowserId,
+              name === "browser_switch_tab" || name === "browser_close_tab"
+                ? undefined
+                : typeof args.tabId === "string" ? args.tabId : undefined,
+            );
+            if (name !== "browser_navigate" && name !== "browser_close_tab" &&
+                name !== "browser_switch_tab") {
+              const neededOrigin = this.unapprovedOriginFor(page.url(), expectedOwner);
+              if (neededOrigin) {
+                await this.requireOriginApproval(neededOrigin, expectedOwner!);
+                assertOwner?.();
+              }
+            }
+            const actionId = this.setAgentAction(name);
+            let result: string;
+            try {
+              result = await run(page, args, invocation);
+            } finally {
+              this.clearAgentAction(actionId);
+            }
+            assertOwner?.();
+            if (name === "browser_switch_tab" || name === "browser_close_tab") {
+              this.assertCurrentShare(this.generation, this.browserId!);
+            } else {
+              this.assertCurrentShare(activeGeneration, activeBrowserId);
+            }
+            return result;
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            return { textResultForLlm: `The browser action failed: ${message}`, resultType: "failure" };
           }
-          assertOwner?.();
-          if (name === "browser_switch_tab" || name === "browser_close_tab") {
-            this.assertCurrentShare(this.generation, this.browserId!);
-          } else {
-            this.assertCurrentShare(activeGeneration, activeBrowserId);
-          }
-          return result;
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          return { textResultForLlm: `The browser action failed: ${message}`, resultType: "failure" };
+        } finally {
+          releaseRequestAbort();
         }
       }
     };
@@ -1658,20 +1672,25 @@ export class BrowserAgentControl {
       },
       skipPermission: true,
       handler: async (rawArgs) => {
+        const releaseRequestAbort = this.stopBrowserWhenRequestEnds();
         try {
-          const args = this.validateArguments(rawArgs, properties, requiredKeys);
-          assertOwner();
-          const actionId = this.setAgentAction(name);
           try {
-            const result = await run(args);
+            const args = this.validateArguments(rawArgs, properties, requiredKeys);
             assertOwner();
-            return result;
-          } finally {
-            this.clearAgentAction(actionId);
+            const actionId = this.setAgentAction(name);
+            try {
+              const result = await run(args);
+              assertOwner();
+              return result;
+            } finally {
+              this.clearAgentAction(actionId);
+            }
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            return { textResultForLlm: `The browser action failed: ${message}`, resultType: "failure" };
           }
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          return { textResultForLlm: `The browser action failed: ${message}`, resultType: "failure" };
+        } finally {
+          releaseRequestAbort();
         }
       }
     };
@@ -1707,6 +1726,17 @@ export class BrowserAgentControl {
   private clearAgentAction(id: number): void {
     this.activeActions.delete(id);
     this.refreshAction();
+  }
+
+  private stopBrowserWhenRequestEnds(): () => void {
+    const signal = this.options.getRequestSignal?.();
+    if (!signal) return () => {};
+    const stop = () => {
+      void this.stop("The browser request ended.");
+    };
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+    return () => signal.removeEventListener("abort", stop);
   }
 
   private validateArguments(

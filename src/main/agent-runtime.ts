@@ -86,7 +86,7 @@ const AGENT_TASK_DEFINITIONS: Record<AgentTaskName, AgentTaskDefinition> = {
     taskFile: "pack-icons-chat.md",
     baseSkills: ["pack-canvas-protocol", "pack-icon-target"],
     browserSkill: "pack-shared-browser",
-    allowedBrowserTools: [...packIconBrowserTools, "pack_build"],
+    allowedBrowserTools: [...packIconBrowserTools, ...packWorkspaceTools, "pack_workspace_run"],
   },
   "pack-candidate": {
     agent: "pack",

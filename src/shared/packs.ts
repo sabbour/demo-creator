@@ -205,6 +205,7 @@ export const packSourceFileSchemaV1 = z.strictObject({
   path: packPathSchema, role: packAuthorableFileRoleSchemaV1,
   content: z.string().max(packLimitsV1.textBytes),
 });
+export type PackSourceFileV1 = z.infer<typeof packSourceFileSchemaV1>;
 export const packCandidateOutputSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   identity: packIdentitySchemaV1, compatibility: packCompatibilitySchemaV1,

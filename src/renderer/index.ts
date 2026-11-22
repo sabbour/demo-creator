@@ -1160,6 +1160,7 @@ void window.demoCreator.browserAgent.state().then(receiveBrowserAgentState).catc
   console.error("Could not read browser agent state:", error);
 });
 
+const pendingBrowserOriginApprovals = new Map<string, () => void>();
 window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
   const dialog = document.createElement("dialog");
   dialog.className = "dialog";
@@ -1200,15 +1201,23 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
   const finish = (approved: boolean) => {
     if (resolved) return;
     resolved = true;
+    pendingBrowserOriginApprovals.delete(request.requestId);
     host.close();
     host.remove();
     void window.demoCreator.browserAgent.resolveOriginApproval(request.requestId, approved);
   };
+  pendingBrowserOriginApprovals.set(request.requestId, () => finish(false));
   deny.addEventListener("click", () => finish(false));
   allow.addEventListener("click", () => finish(true));
   m1dDialogs.guard(host, () => finish(false));
   host.addEventListener("close", () => finish(false));
   host.showModal();
+});
+
+window.demoCreator.browserAgent.onOriginApprovalCancelled((requestId) => {
+  const cancel = pendingBrowserOriginApprovals.get(requestId);
+  pendingBrowserOriginApprovals.delete(requestId);
+  cancel?.();
 });
 
 window.demoCreator.referenceBrowser.onStateChangedV3(receiveM1dReferenceBrowserState);
@@ -5696,11 +5705,7 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
         message.requestId === review.reviewId && message.role === "user")) {
         admitted = true;
         packIntakeState = current;
-        if (!preserveDraft) {
-          chatMessageInput.value = "";
-          composerValueBeforeInput = "";
-          resizeChatComposer();
-        }
+        if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
         renderChatPanel();
         break;
       }
@@ -5715,14 +5720,10 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
         if (finalState.messages.some((message) =>
           message.requestId === review.reviewId && message.role === "user")) {
           admitted = true;
+          if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
         }
         break;
       }
-    }
-    if (admitted && !preserveDraft) {
-      chatMessageInput.value = "";
-      composerValueBeforeInput = "";
-      resizeChatComposer();
     }
     const settled = completed
       ? { state: completed, error: null as unknown }
@@ -5747,16 +5748,7 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
     } else if (state.kind !== "icons" && packIntakeContinuation?.intakeId === state.intakeId) {
       packIntakeContinuation = null;
     }
-    chatMessageInput.value = state.draft;
-    composerValueBeforeInput = state.draft;
-    resizeChatComposer();
-    if (!preserveDraft) chatMentions.splice(0);
   } catch (error) {
-    if (!admitted) {
-      chatMessageInput.value = draft;
-      composerValueBeforeInput = draft;
-      resizeChatComposer();
-    }
     packChatNotice = error instanceof Error ? error.message : "Pack Chat could not send this message.";
     activityOutcome = "error";
   } finally {
@@ -5819,6 +5811,14 @@ async function answerPackIntakeQuestion(request: PackIntakeAnswerRequestV1): Pro
   }
 }
 
+function clearAcceptedPackComposerDraft(submittedDraft: string, preserveDraft: boolean): boolean {
+  if (preserveDraft || chatMessageInput.value !== submittedDraft) return false;
+  chatMessageInput.value = "";
+  composerValueBeforeInput = "";
+  resizeChatComposer();
+  return true;
+}
+
 async function sendReviewedPackChat(
   preserveDraft = false,
   validatedBrowser?: Extract<ChatMention, { kind: "browser" }>,
@@ -5866,11 +5866,7 @@ async function sendReviewedPackChat(
         message.requestId === review.reviewId && message.role === "user")) {
         admitted = true;
         replacePackChatState(current);
-        if (!preserveDraft) {
-          chatMessageInput.value = "";
-          composerValueBeforeInput = "";
-          resizeChatComposer();
-        }
+        if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
         renderChatPanel();
         break;
       }
@@ -5885,14 +5881,10 @@ async function sendReviewedPackChat(
         if (finalState.messages.some((message) =>
           message.requestId === review.reviewId && message.role === "user")) {
           admitted = true;
+          if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
         }
         break;
       }
-    }
-    if (admitted && !preserveDraft) {
-      chatMessageInput.value = "";
-      composerValueBeforeInput = "";
-      resizeChatComposer();
     }
     const settled = completed
       ? { state: completed, error: null as unknown }
@@ -5901,16 +5893,7 @@ async function sendReviewedPackChat(
     const state = settled.state!;
     replacePackChatState(state);
     activityOutcome = packChatActivityOutcome(review.reviewId, state.messages);
-    chatMessageInput.value = state.draft;
-    composerValueBeforeInput = state.draft;
-    resizeChatComposer();
-    if (!preserveDraft) chatMentions.splice(0);
   } catch (error) {
-    if (!admitted) {
-      chatMessageInput.value = draft;
-      composerValueBeforeInput = draft;
-      resizeChatComposer();
-    }
     packChatNotice = error instanceof Error ? error.message : "Pack Chat could not send this message.";
     activityOutcome = "error";
   } finally {
@@ -12642,14 +12625,14 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
   });
   toolbar.append(viewportSelect);
   const actionStatusRow = document.createElement("div");
-  actionStatusRow.className = "browser-agent-action-row";
-  actionStatusRow.hidden = !m1dBrowserAgentState.action;
+  actionStatusRow.className = "browser-agent-context-row";
   if (m1dBrowserAgentState.action) {
     const activity = document.createElement("div");
     activity.className = "browser-agent-action-indicator";
     activity.setAttribute("role", "status");
     activity.setAttribute("aria-live", "polite");
     activity.textContent = m1dBrowserAgentState.action.label;
+    activity.title = m1dBrowserAgentState.action.label;
     actionStatusRow.append(activity);
   }
   panel.append(toolbar, actionStatusRow);
@@ -12686,8 +12669,9 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
       });
       tabs.append(item);
     }
-    panel.append(tabs);
+    actionStatusRow.append(tabs);
   }
+  actionStatusRow.hidden = actionStatusRow.childElementCount === 0;
 
   const viewport = document.createElement("div");
   viewport.id = "m1d-reference-browser-viewport";
@@ -12767,6 +12751,8 @@ function createM1dReferenceBrowserPanel(): HTMLElement {
         : project ? "Enter a URL above to open a website." : "Open or create a Project first.");
   const statusRow = document.createElement("div");
   statusRow.className = "reference-browser-status-row";
+  statusRow.hidden = !status.textContent &&
+    !m1dBrowserCleanup.size && !m1dBrowserCleanupRestoreError;
   statusRow.append(status);
   if (m1dBrowserCleanup.size || m1dBrowserCleanupRestoreError) {
     const retry = button("Retry browser cleanup", retryM1dBrowserCleanup, {
@@ -13161,8 +13147,16 @@ function updateM1dReferenceBrowserPanel(): void {
   } else {
     cancelSnapshot?.remove();
   }
+  const state = m1dReferenceBrowserState;
+  const packShareEligible = !packScreen || Boolean(packOwner) || Boolean(packIntakeState);
+  const agentControlsBrowser = state?.kind === "ready" && state.active &&
+    state.visible && !state.overlayHidden && packShareEligible &&
+    m1dBrowserAgentState.sharing &&
+    m1dBrowserAgentState.error === null &&
+    m1dBrowserAgentState.browserId === state.browserId;
+  document.querySelector<HTMLElement>("#m1d-reference-browser-viewport")
+    ?.classList.toggle("is-agent-controlled", Boolean(agentControlsBrowser));
   if (status) {
-    const state = m1dReferenceBrowserState;
     const statusText = m1dBrowserNotice || (state?.kind === "stopped"
       ? "The reference browser stopped."
       : !state
@@ -13173,15 +13167,17 @@ function updateM1dReferenceBrowserPanel(): void {
       : statusText;
     status.textContent = visibleStatus;
     status.hidden = !visibleStatus;
+    if (status.parentElement instanceof HTMLElement) {
+      status.parentElement.hidden = !visibleStatus &&
+        !m1dBrowserCleanup.size && !m1dBrowserCleanupRestoreError;
+    }
   }
   const address = document.querySelector<HTMLInputElement>("#m1d-reference-browser-address");
   if (address) address.disabled = m1dBrowserOperationPending;
   const go = document.querySelector<HTMLButtonElement>("#m1d-reference-browser-go");
   if (go) go.disabled = m1dBrowserOperationPending;
-  const state = m1dReferenceBrowserState;
   if (!state) return;
   const available = state.kind === "ready" && state.visible && !state.overlayHidden;
-  const packShareEligible = !packScreen || Boolean(packOwner) || Boolean(packIntakeState);
   const sharedHere = m1dBrowserAgentState.sharing &&
     m1dBrowserAgentState.browserId === state.browserId;
   for (const [id, disabled] of [

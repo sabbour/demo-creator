@@ -409,6 +409,193 @@ test("the packaged Pack build worker builds synthetic input inside MXC", {
   console.log(JSON.stringify(report));
 });
 
+test("the packaged Pack icon runner isolates task-authored code inside MXC and cleans its process tree", {
+  skip: process.env.MXC_NATIVE_TEST_APPROVED !== "1" || process.platform !== "win32",
+}, async () => {
+  const packagePaths = await nativePackagePaths();
+  const ownedRoot = join(process.cwd(), `.mxc-packaged-icon-runner-${randomUUID()}`);
+  const hostOnlyDir = join(ownedRoot, "host-only");
+  const canaryPath = join(hostOnlyDir, "canary.txt");
+  const scratchRoot = join(ownedRoot, "worker-scratch");
+  const scratchPaths: string[] = [];
+  const serverSockets = new Set<import("node:net").Socket>();
+  let listenerConnections = 0;
+  let server: import("node:net").Server | undefined;
+  let scratchRemoved = false;
+  let workerExited = false;
+  let ownedRootCreated = false;
+  let policy: MxcRequestedPolicyV1 | undefined;
+  let worker: MxcPackBuildWorkerService | undefined;
+  let primaryError: unknown;
+  const cleanupErrors: unknown[] = [];
+  let report: Record<string, unknown> | undefined;
+  const previousCanaryEnv = process.env.DEMO_CREATOR_NATIVE_CANARY_SECRET;
+
+  try {
+    process.env.DEMO_CREATOR_NATIVE_CANARY_SECRET = "host-native-secret";
+    await mkdir(ownedRoot, { recursive: false });
+    ownedRootCreated = true;
+    await mkdir(hostOnlyDir, { recursive: false });
+    await mkdir(scratchRoot, { recursive: false });
+    await writeFile(canaryPath, "owned host-only icon runner canary", { flag: "wx" });
+    server = await new Promise<import("node:net").Server>((resolve, reject) => {
+      const listener = createServer((socket) => {
+        listenerConnections += 1;
+        serverSockets.add(socket);
+        socket.once("close", () => serverSockets.delete(socket));
+      });
+      listener.once("error", reject);
+      listener.listen(0, "127.0.0.1", () => resolve(listener));
+    });
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+
+    const backend = new MxcSdkPackPreviewBackend({
+      getRuntimePaths: () => ({ ...packagePaths, tempDirectory: scratchRoot }),
+      runtimeAcceptance: "accepted",
+      makeScratchDirectory: async (parent) => {
+        const { mkdtemp } = await import("node:fs/promises");
+        const directory = await mkdtemp(join(parent, "icon-runner-"));
+        scratchPaths.push(directory);
+        return directory;
+      },
+      removeScratchDirectory: async (directory) => {
+        await rm(directory, { recursive: true, force: true });
+        scratchRemoved = !await pathExists(directory);
+      },
+    });
+    const observedBackend: MxcReviewedBackendPortV1 = {
+      ensureReady: () => backend.ensureReady(),
+      launchHelper: (input) => backend.launchHelper(input),
+      inspectRequestedPolicy: async (proc, signal) => {
+        policy = await backend.inspectRequestedPolicy(proc, signal);
+        return policy;
+      },
+      terminateTreeAndWait: async (proc) => {
+        workerExited = await backend.terminateTreeAndWait(proc);
+        return workerExited;
+      },
+    };
+    worker = new MxcPackBuildWorkerService(
+      new MxcPackPreviewIsolation(observedBackend),
+      "accepted",
+      async () => {
+        const { verifyPackBuildWorkerArtifacts } = await import("../src/main/pack-build-worker-artifacts.js");
+        await verifyPackBuildWorkerArtifacts(packagePaths.appRuntimeDirectory);
+      },
+    );
+
+    const script = [
+      "import { readFileSync, writeFileSync } from 'node:fs';",
+      "import { createConnection } from 'node:net';",
+      "import { spawn } from 'node:child_process';",
+      `const canaryPath = ${JSON.stringify(canaryPath)};`,
+      `const port = ${address.port};`,
+      "let fileAccess = 'allowed';",
+      "try { readFileSync(canaryPath); } catch (err) { fileAccess = err?.code || 'unknown'; }",
+      "const loopback = await new Promise((resolve) => {",
+      "  const socket = createConnection({ host: '127.0.0.1', port });",
+      "  socket.setTimeout(2500, () => { socket.destroy(); resolve('timeout'); });",
+      "  socket.once('connect', () => { socket.destroy(); resolve('connected'); });",
+      "  socket.once('error', (err) => resolve(err?.code || 'unknown'));",
+      "});",
+      "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true });",
+      "child.unref();",
+      "writeFileSync('out/probe.json', JSON.stringify({",
+      "  fileAccess,",
+      "  loopback,",
+      "  hasCanaryEnv: 'DEMO_CREATOR_NATIVE_CANARY_SECRET' in process.env,",
+      "  hasAppPackage: 'DEMO_CREATOR_APP_PACKAGE_PATH' in process.env,",
+      "  childPid: child.pid ?? null,",
+      "}));",
+    ].join("\n");
+
+    const snapshot = {
+      schemaVersion: 2 as const,
+      kind: "icon-collection" as const,
+      workspaceId: "icon-native-workspace",
+      revision: 1,
+      brief: {
+        schemaVersion: 2 as const,
+        contentType: "icon-collection" as const,
+        product: { productId: "icon-native-pack", name: "Native Test Icons" },
+        version: "1.0.0",
+        intendedContents: "Synthetic native isolation probe",
+        sourceIds: [],
+      },
+      sources: [],
+      references: [],
+      assets: [],
+      candidate: null,
+      creationTask: null,
+      findings: [],
+    };
+    const outcome = await worker.runIconWorkspace(
+      snapshot,
+      [{ path: "tasks/native-probe.mjs", role: "source", content: script }],
+      "tasks/native-probe.mjs",
+      new AbortController().signal,
+    );
+    assert.equal(workerExited, true);
+    assert.equal(scratchRemoved, true);
+    assert.equal(policy?.request.timeoutMs, 0);
+    assert.equal(outcome.exitCode, 0);
+    assert.equal(outcome.outputs.length, 1);
+    assert.equal(outcome.outputs[0]?.path, "out/probe.json");
+    const parsed = JSON.parse(outcome.outputs[0]!.content) as {
+      fileAccess: string;
+      loopback: string;
+      hasCanaryEnv: boolean;
+      hasAppPackage: boolean;
+      childPid: number | null;
+    };
+    assert.ok(deniedCodes.has(parsed.fileAccess), `expected host canary denial, got ${parsed.fileAccess}`);
+    assert.ok(deniedCodes.has(parsed.loopback), `expected loopback denial, got ${parsed.loopback}`);
+    assert.equal(listenerConnections, 0);
+    assert.equal(parsed.hasCanaryEnv, false);
+    assert.equal(parsed.hasAppPackage, false);
+    assert.ok(parsed.childPid && parsed.childPid > 0);
+    assert.equal(await waitForPidExit(parsed.childPid), true);
+    await worker.ensureReady();
+    report = {
+      entryIdentity: policy?.entryIdentity,
+      timeoutMs: policy?.request.timeoutMs,
+      fileAccess: parsed.fileAccess,
+      loopback: parsed.loopback,
+      childExited: true,
+      scratchRemoved,
+      workerExited,
+    };
+  } catch (error) {
+    primaryError = error;
+  } finally {
+    if (previousCanaryEnv === undefined) delete process.env.DEMO_CREATOR_NATIVE_CANARY_SECRET;
+    else process.env.DEMO_CREATOR_NATIVE_CANARY_SECRET = previousCanaryEnv;
+    for (const socket of serverSockets) socket.destroy();
+    if (server?.listening) {
+      await new Promise<void>((resolve, reject) =>
+        server!.close((error) => error ? reject(error) : resolve()),
+      ).catch((error) => cleanupErrors.push(error));
+    }
+    try { await worker?.ensureReady(); } catch (error) { cleanupErrors.push(error); }
+    if (ownedRootCreated && cleanupErrors.length === 0) {
+      try {
+        await rm(ownedRoot, { recursive: true, force: true });
+        if (await pathExists(ownedRoot)) cleanupErrors.push(new Error("The owned icon runner directory remains."));
+      } catch (error) { cleanupErrors.push(error); }
+    }
+  }
+  const failure = combineNativeTestFailures(
+    "The packaged MXC icon runner test failed.",
+    primaryError,
+    cleanupErrors,
+    `Owned directory: ${ownedRoot}`,
+  );
+  if (failure) throw failure;
+  assert.ok(report);
+  console.log(JSON.stringify(report));
+});
+
 test("the packaged Pack preview renders inside the app-owned WebContentsView", {
   skip: process.env.MXC_NATIVE_TEST_APPROVED !== "1" || process.platform !== "win32",
   timeout: 90_000,

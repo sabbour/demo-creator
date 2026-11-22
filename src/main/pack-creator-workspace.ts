@@ -54,6 +54,7 @@ import {
   packAuthorableFileRoleSchemaV1,
   packIdSchema,
   packLimitsV1,
+  packPathSchema,
   packCandidateOutputJsonSchemaV1,
   packRuntimeProfileV1,
   packVersionFieldError,
@@ -61,6 +62,7 @@ import {
   packTextSchema,
   normalizePackVersion,
   type PackLibraryRecordV1,
+  type PackSourceFileV1,
 } from "../shared/packs.js";
 import {
   packBrowserCapturePreviewSchemaV1,
@@ -359,7 +361,8 @@ export interface PackCreatorWorkspaceOptions {
   captureBrowser?(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCapture>;
   decodeImage?(bytes: Uint8Array): { width: number; height: number } | null;
   builder?: Pick<PackBuildService, "build">;
-  workspaceAgent?: Pick<MxcPackBuildWorkerService, "operateWorkspace">;
+  workspaceAgent?: Pick<MxcPackBuildWorkerService, "operateWorkspace"> &
+    Partial<Pick<MxcPackBuildWorkerService, "operateIconWorkspace" | "runIconWorkspace">>;
   acceptanceChecks?: Partial<PackAcceptanceCheckRunnersV1>;
   library?: Pick<PackLibraryStore, "accept" | "listRecords" | "load">;
   previewHost?: Pick<PackPreviewHost, "open" | "closeBinding">;
@@ -369,6 +372,7 @@ export interface PackCreatorWorkspaceOptions {
     window: ReferenceBrowserWindow,
     status: PackChatToolStatusV1,
   ): void;
+  onToolProgress?(toolCallId: string, completed: number, total: number): void;
   onIntakeSnapshot?(window: ReferenceBrowserWindow, state: PackIntakeStateV1): void;
 }
 
@@ -401,8 +405,22 @@ export class PackCreatorWorkspaceService {
     ReferenceBrowserWindow,
     PackChatToolStatusV1
   >();
+  private readonly iconWorkspaceTaskFiles = new WeakMap<
+    ReferenceBrowserWindow,
+    { key: string; files: PackSourceFileV1[] }
+  >();
 
-  constructor(private readonly options: PackCreatorWorkspaceOptions) {}
+  constructor(private readonly options: PackCreatorWorkspaceOptions) {
+    this.options.browserOwners.onChanged((changedWindow) => {
+      const entry = this.iconWorkspaceTaskFiles.get(changedWindow);
+      if (!entry) return;
+      const owner = this.options.browserOwners.getBrowserBinding(changedWindow);
+      if (!owner || owner.kind !== "pack-workspace" ||
+          `${owner.workspaceId}:${owner.ownerGeneration}` !== entry.key) {
+        this.iconWorkspaceTaskFiles.delete(changedWindow);
+      }
+    });
+  }
 
   startPackIntake(
     window: ReferenceBrowserWindow,
@@ -1303,7 +1321,78 @@ export class PackCreatorWorkspaceService {
       }
       return { owner: currentOwner, snapshot: current };
     };
-    const tool: Tool = {
+    const taskFilesKey = `${expected.workspaceId}:${expected.generation}`;
+    const currentTaskFiles = () => {
+      const entry = this.iconWorkspaceTaskFiles.get(window);
+      return entry?.key === taskFilesKey ? entry.files : [];
+    };
+    const executeWorkspace = async (
+      operation: PackWorkspaceOperationV1,
+      signal?: AbortSignal,
+    ) => {
+      const operate = this.options.workspaceAgent?.operateIconWorkspace;
+      if (!operate) throw new Error("The isolated icon Pack workspace is unavailable.");
+      const current = assertCurrent();
+      const baseline = structuredClone(currentTaskFiles());
+      const task = this.activePackChatRequests.get(window);
+      const publish = task
+        ? (status: "running" | "idle" | "unavailable") =>
+            this.publishPackChatToolStatus(window, {
+              workspaceId: current.snapshot.workspaceId,
+              workspaceKind: "icons",
+              taskId: task.review.reviewId,
+              status,
+            })
+        : undefined;
+      const result = await operate.call(
+        this.options.workspaceAgent,
+        current.snapshot,
+        baseline,
+        operation,
+        signal ?? new AbortController().signal,
+        publish,
+      );
+      const after = assertCurrent();
+      if (after.snapshot.revision !== current.snapshot.revision) {
+        throw new Error("The icon Pack workspace changed while its MXC operation was running.");
+      }
+      if (operation.kind === "write") {
+        this.iconWorkspaceTaskFiles.set(window, {
+          key: taskFilesKey,
+          files: structuredClone(result.files),
+        });
+      }
+      return { result, snapshot: after.snapshot };
+    };
+    const makeTool = (
+      name: string,
+      description: string,
+      properties: Record<string, unknown>,
+      required: string[],
+      handler: (args: unknown, signal?: AbortSignal, toolCallId?: string) => Promise<string>,
+    ): Tool => ({
+      name,
+      description,
+      parameters: {
+        type: "object",
+        properties,
+        required,
+        additionalProperties: false,
+      },
+      defer: "never",
+      skipPermission: true,
+      handler: async (args, invocation) => {
+        try {
+          return await handler(args, invocation.signal, invocation.toolCallId);
+        } catch (error) {
+          return {
+            textResultForLlm: error instanceof Error ? error.message : String(error),
+            resultType: "failure",
+          };
+        }
+      },
+    });
+    const buildTool: Tool = {
       name: "pack_build",
       description: "Package the current reviewed icon collection with the fixed isolated builder.",
       parameters: {
@@ -1347,7 +1436,136 @@ export class PackCreatorWorkspaceService {
         }
       },
     };
-    return [tool];
+    if (!this.options.workspaceAgent?.operateIconWorkspace) {
+      return [buildTool];
+    }
+    const runTools: Tool[] = this.options.workspaceAgent.runIconWorkspace
+      ? [
+          makeTool(
+            "pack_workspace_run",
+            "Run a task-authored .js, .mjs, or .cjs entrypoint inside the isolated MXC scratch workspace and return bounded outputs from out/. Long-running scripts can report progress milestones by writing newline-delimited JSON {\"completed\":N,\"total\":M} (1 <= N <= M <= 2048, constant M, increasing N) to fd Number(process.env.PACK_TASK_PROGRESS_FD).",
+            { entrypoint: { type: "string" } },
+            ["entrypoint"],
+            async (raw, signal, toolCallId) => {
+              const input = z.strictObject({ entrypoint: packPathSchema }).parse(raw);
+              if (input.entrypoint === "out" || input.entrypoint.startsWith("out/") ||
+                  !/\.(?:mjs|cjs|js)$/u.test(input.entrypoint)) {
+                throw new Error("Pack workspace runner requires a relative .js, .mjs, or .cjs entrypoint outside out/.");
+              }
+              const run = this.options.workspaceAgent?.runIconWorkspace;
+              if (!run) throw new Error("The isolated icon Pack workspace runner is unavailable.");
+              const current = assertCurrent();
+              const baseline = structuredClone(currentTaskFiles());
+              const task = this.activePackChatRequests.get(window);
+              const publish = task
+                ? (status: "running" | "idle" | "unavailable") =>
+                    this.publishPackChatToolStatus(window, {
+                      workspaceId: current.snapshot.workspaceId,
+                      workspaceKind: "icons",
+                      taskId: task.review.reviewId,
+                      status,
+                    })
+                : undefined;
+              const onProgress = toolCallId && this.options.onToolProgress
+                ? (completed: number, total: number) =>
+                    this.options.onToolProgress?.(toolCallId, completed, total)
+                : undefined;
+              const result = await run.call(
+                this.options.workspaceAgent,
+                current.snapshot,
+                baseline,
+                input.entrypoint,
+                signal ?? new AbortController().signal,
+                publish,
+                onProgress,
+              );
+              const after = assertCurrent();
+              if (after.snapshot.revision !== current.snapshot.revision) {
+                throw new Error("The icon Pack workspace changed while its MXC runner was active.");
+              }
+              return JSON.stringify(result);
+            },
+          ),
+        ]
+      : [];
+    return [
+      makeTool(
+        "pack_workspace_list",
+        "List task files in the current icon Pack task workspace.",
+        {},
+        [],
+        async (_raw, signal) => {
+          const { result } = await executeWorkspace({ kind: "list" }, signal);
+          return JSON.stringify({
+            files: result.files.map((file) => ({
+              path: file.path,
+              role: file.role,
+              byteCount: Buffer.byteLength(file.content, "utf8"),
+            })),
+          });
+        },
+      ),
+      makeTool(
+        "pack_workspace_read",
+        "Read one relative task file from the current icon Pack task workspace.",
+        { path: { type: "string" } },
+        ["path"],
+        async (raw, signal) => {
+          const input = z.strictObject({ path: packPathSchema }).parse(raw);
+          const { result } = await executeWorkspace({ kind: "read", path: input.path }, signal);
+          if (result.result.kind !== "read") throw new Error("The icon Pack workspace read did not return a file.");
+          return JSON.stringify({
+            path: result.result.path,
+            content: result.result.content,
+          });
+        },
+      ),
+      makeTool(
+        "pack_workspace_write",
+        "Write one bounded relative task file in the current icon Pack task workspace.",
+        {
+          path: { type: "string" },
+          role: {
+            type: "string",
+            enum: packAuthorableFileRoleSchemaV1.options,
+          },
+          content: { type: "string", maxLength: packLimitsV1.textBytes },
+        },
+        ["path", "content"],
+        async (raw, signal) => {
+          const input = z.strictObject({
+            path: packPathSchema,
+            role: packAuthorableFileRoleSchemaV1.optional(),
+            content: z.string().max(packLimitsV1.textBytes),
+          }).parse(raw);
+          if (input.path === "out" || input.path.startsWith("out/")) {
+            throw new Error("Task files cannot be written inside the out/ output directory.");
+          }
+          assertCurrent();
+          const files = currentTaskFiles();
+          const existing = files.find((file) => file.path === input.path);
+          const role = input.role ?? existing?.role;
+          if (!role) throw new Error("Set a role when the Pack workspace file is new.");
+          if (existing && role !== existing.role) {
+            throw new Error("The Pack workspace file role cannot change.");
+          }
+          const { result, snapshot: afterSnapshot } = await executeWorkspace({
+            kind: "write",
+            path: input.path,
+            role,
+            content: input.content,
+          }, signal);
+          return JSON.stringify({
+            path: input.path,
+            role,
+            revision: afterSnapshot.revision,
+            files: result.files.map((file) => file.path),
+          });
+        },
+      ),
+      ...runTools,
+      buildTool,
+    ];
   }
 
   canvasTools(window: ReferenceBrowserWindow): Tool[] {

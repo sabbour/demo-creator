@@ -16,7 +16,7 @@ const names = ["updatePackWorkspace", "openPackReference", "closePackWorkspace",
   "runPackOperation", "renderPackReferencePanel", "renderPackChatLiveCard",
   "iconWorkspaceBinding", "queuePackChatDraftSave", "flushPackChatDraft", "savePackIntakeForReturn",
   "preparePackChatMessage", "preparePackIntakeMessage", "sendReviewedPackChat",
-  "sendReviewedPackIntake", "finishPackChatActivity", "packChatActivityOutcome",
+  "sendReviewedPackIntake", "clearAcceptedPackComposerDraft", "finishPackChatActivity", "packChatActivityOutcome",
   "renderPackChatChangeSet", "renderPackChatA2UISurface", "handleWindowCloseRequest"];
 const declarations = names.map((name) => {
   const declaration = parsed.statements.find((item) =>
@@ -1875,6 +1875,87 @@ test("Pack Chat keeps the draft when Send admission fails", async () => {
   assert.equal(context.chatMessageInput.value, review.message);
   assert.equal(context.packChatNotice, "Pack Chat could not send this message.");
   assert.equal(context.packChatReview, null);
+});
+
+test("Pack Chat clears the admitted message without waiting for the response or replacing a newer draft", async () => {
+  for (const newerDraft of ["", "New draft typed while Pack is running."]) {
+    const snapshot = { workspaceId: "workspace", revision: 1 };
+    let releaseResponse!: () => void;
+    const response = new Promise<{
+      workspaceId: string;
+      draft: string;
+      messages: Array<{ role: string; requestId: string }>;
+    }>((resolve) => {
+      releaseResponse = () => resolve({
+        workspaceId: snapshot.workspaceId,
+        draft: newerDraft,
+        messages: [
+          { role: "user", requestId: "review-admitted" },
+          { role: "assistant", requestId: "review-admitted" },
+        ],
+      });
+    });
+    const admittedState = {
+      workspaceId: snapshot.workspaceId,
+      draft: newerDraft,
+      messages: [{ role: "user", requestId: "review-admitted" }],
+    };
+    const context = {
+      window: {
+        setTimeout: (callback: () => void) => { callback(); return 1; },
+        demoCreator: {
+          preparePackChat: async () => ({
+            reviewId: "review-admitted",
+            binding: { workspaceId: snapshot.workspaceId, expectedWorkspaceRevision: snapshot.revision },
+            message: "Submitted message",
+            modelId: "model-live",
+          }),
+          loadPackChat: async () => admittedState,
+          sendPackChat: () => response,
+        },
+      },
+      packChatWorkspaceSnapshot: snapshot,
+      packChatState: { workspaceId: snapshot.workspaceId, draft: "Submitted message" },
+      packChatBusy: false,
+      copilotReady: true,
+      selectedModelId: "model-live",
+      localVoiceController: null,
+      packChatDraftSaveTimer: null,
+      packChatReview: null,
+      packChatRequestActive: false,
+      packChatRequestId: null,
+      packChatRequestBinding: null,
+      packChatNotice: "",
+      chatMessageInput: { value: "Submitted message" },
+      chatMentions: [{ kind: "browser" }],
+      composerValueBeforeInput: "Submitted message",
+      resizeChatComposer: () => {},
+      packChatWorkspaceBinding: () => ({
+        workspaceId: snapshot.workspaceId,
+        expectedWorkspaceRevision: snapshot.revision,
+      }),
+      replacePackChatState: () => {},
+      renderChatPanel: () => {},
+      disposePackCreator: { flushCanvasEdits: async () => true },
+      getPackBrowserMessageError: () => null,
+      packMessageBrowserContext: () => "",
+      startPackChatActivityTracking: () => {},
+      stopPackChatActivityTracking: () => {},
+      finishPackChatActivity: () => {},
+      packChatActivityOutcome: () => "complete",
+    };
+    const send = runInNewContext(`${code}; ({ preparePackChatMessage })`, context)
+      .preparePackChatMessage as () => Promise<void>;
+    const sending = send();
+    while (!context.packChatRequestActive) await new Promise((resolve) => setImmediate(resolve));
+    if (newerDraft) context.chatMessageInput.value = newerDraft;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(context.chatMessageInput.value, newerDraft);
+    assert.equal(context.chatMentions.length, newerDraft ? 1 : 0);
+    releaseResponse();
+    await sending;
+    assert.equal(context.chatMessageInput.value, newerDraft);
+  }
 });
 
 test("a stale owner during opening closes the browser rather than showing it", async () => {

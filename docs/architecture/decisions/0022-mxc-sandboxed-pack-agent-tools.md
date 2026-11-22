@@ -24,6 +24,14 @@ the Windows process boundary for workspace tools.
 | Adopt Agentweaver as-is | Its host execution fallback, host file tools protected only by path checks, broad Windows read access for `PATH` and user-profile programs, and per-command network grants exceed the access Pack tools need. Reject this option. |
 | Keep workspace tools unavailable | Removes this command surface but leaves the agent unable to package icons or build templates with local tools. Reject this option because it does not meet the authoring goal. |
 
+For task-authored code, compare these options within the chosen architecture:
+
+| Option | Trade-off |
+| --- | --- |
+| Keep only fixed operations | Limits what can run but cannot handle task-specific processing that the fixed tools do not provide. |
+| Run task-authored code inside the per-call MXC worker | Supports task-specific processing while keeping the host execution boundary. Requires bounded output checks and confirmed process-tree termination. |
+| Run task-authored code on the host | Avoids sandbox startup but exposes host resources to untrusted code. Reject this option, including as a fallback. |
+
 ## Decision
 
 Run each Pack workspace or icon packaging call in a fresh offline MXC process.
@@ -37,14 +45,19 @@ built-in tools, Model Context Protocol (MCP) tools, and configuration discovery
 disabled. The user approves browser access per exact origin and Pack session.
 Approval does not grant network access to workspace tools.
 
-The host stages candidate files for component list, read, write, and build
-operations. For icon Packs, the host supplies staged icon and license data to
-the fixed `pack_build` operation. The host buffers the worker response and
-waits for process-tree termination before decoding and validating it. The host
-applies validated results through the Pack workflow. The agent cannot write
-to the Pack store. The [specification](../../specs/sandboxed-pack-agent-tools.md)
-defines the policy, extraction and cleanup contracts, Pack Chat indicator, and
-planned acceptance checks.
+Run task-authored code only in the per-call MXC worker, using a runner the
+host selects. The host never executes that code. Keep the worker offline
+and deny access to host credentials and host paths outside the existing
+allowlist. Pack preview keeps its separate isolation boundary.
+
+The host stages workspace inputs, including icon and license data for icon
+Packs. It buffers the bounded worker response and waits for the whole
+process tree to stop before validating and extracting outputs. It accepts
+only bounded files from the designated output area. The agent cannot write
+to the Pack store. The host presents validated candidates for user review
+without accepting them. The [specification](../../specs/sandboxed-pack-agent-tools.md)
+defines the policy, extraction and cleanup contracts, and planned acceptance
+checks.
 
 ## Consequences
 

@@ -1286,6 +1286,263 @@ test("Pack target-tab open survives a same-workspace revision change", async (t)
   assert.equal((await h.controller.stateV3(h.window, opened.browserId)).kind, "ready");
 });
 
+test("Pack target-tab open retries agent handoff when a redirect starts during capture", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+  });
+  let captureCount = 0;
+  const originalCaptureLocal = h.host.captureLocal.bind(h.host);
+  h.host.captureLocal = async () => {
+    captureCount += 1;
+    if (captureCount === 1) {
+      h.host.navigationPending = true;
+      h.host.navigationGeneration += 1;
+      setTimeout(() => {
+        h.host.navigationPending = false;
+        h.host.navigationCompleted?.();
+      }, 20);
+    }
+    return originalCaptureLocal();
+  };
+  const target = await completeAgentBrowserTargetOpen(
+    "https://target.test/",
+    () => true,
+    {
+      navigate: (address) =>
+        h.controller.navigateReference(h.window, opened.browserId, address),
+      wait: (isCurrent) =>
+        h.controller.waitForAgentHandoff(h.window, opened.browserId, 500, isCurrent),
+      returnControl: () =>
+        h.controller.returnControlForAgent(h.window, opened.browserId, 500),
+      state: () => h.controller.stateV3(h.window, opened.browserId),
+      restoreManual: (expectedControlEpoch) =>
+        h.controller.takeOver(h.window, opened.browserId, expectedControlEpoch),
+      cancel: () => h.controller.close(h.window, opened.browserId),
+      target: () => h.controller.agentControlTarget(h.window, opened.browserId),
+    },
+  );
+  assert.equal(captureCount, 2);
+  assert.equal(target.browserId, opened.browserId);
+  assert.equal(h.host.closed, false);
+  const state = await h.controller.stateV3(h.window, opened.browserId);
+  assert.equal(state.kind, "ready");
+  assert.equal(state.controlState, "app");
+});
+
+test("Pack target-tab open rejects and closes when a redirect does not settle before the deadline", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+  });
+  const originalCaptureLocal = h.host.captureLocal.bind(h.host);
+  h.host.captureLocal = async () => {
+    h.host.navigationPending = true;
+    h.host.navigationGeneration += 1;
+    return originalCaptureLocal();
+  };
+  await assert.rejects(
+    completeAgentBrowserTargetOpen(
+      "https://target.test/",
+      () => true,
+      {
+        navigate: (address) =>
+          h.controller.navigateReference(h.window, opened.browserId, address),
+        wait: (isCurrent) =>
+          h.controller.waitForAgentHandoff(h.window, opened.browserId, 40, isCurrent),
+        returnControl: () =>
+          h.controller.returnControlForAgent(h.window, opened.browserId, 40),
+        state: () => h.controller.stateV3(h.window, opened.browserId),
+        restoreManual: (expectedControlEpoch) =>
+          h.controller.takeOver(h.window, opened.browserId, expectedControlEpoch),
+        cancel: () => h.controller.close(h.window, opened.browserId),
+        target: () => h.controller.agentControlTarget(h.window, opened.browserId),
+      },
+    ),
+    /could not return control to the app before sharing|did not become visible and ready/iu,
+  );
+  assert.equal(h.host.closed, true);
+});
+
+test("direct returnControlForAgent closes cleanly when gate restore fails or throws after a redirect", async (t) => {
+  for (const mode of ["false-return", "readback-false", "throws"] as const) {
+    const h = await makePackBrowserHarness(t, undefined, false, 43210);
+    const opened = await h.controller.openOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    assert.equal(opened.kind, "ready");
+    if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+    await h.controller.layout(h.window, opened.browserId, {
+      x: 0, y: 0, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+    });
+    const originalCaptureLocal = h.host.captureLocal.bind(h.host);
+    h.host.captureLocal = async () => {
+      h.host.navigationPending = true;
+      h.host.navigationGeneration += 1;
+      return originalCaptureLocal();
+    };
+    const originalSetManualInput = h.host.setManualInput.bind(h.host);
+    h.host.setManualInput = (enabled: boolean) => {
+      if (!enabled) return originalSetManualInput(false);
+      if (mode === "false-return") return false;
+      if (mode === "throws") throw new Error("Input gate restore failed.");
+      originalSetManualInput(true);
+      h.host.manualInputEnabled = false;
+      return true;
+    };
+    await assert.rejects(
+      h.controller.returnControlForAgent(h.window, opened.browserId, 200),
+      /could not return control to the app before sharing/iu,
+    );
+    assert.equal(h.host.closed, true);
+    await assert.rejects(
+      h.controller.stateV3(h.window, opened.browserId),
+      /not available/iu,
+    );
+  }
+});
+
+test("direct returnControlForAgent timeout or cancellation keeps a usable browser or closes an unusable one", async (t) => {
+  // Timeout with loaded page keeps manual control and input enabled.
+  {
+    const h = await makePackBrowserHarness(t, undefined, false, 43210);
+    const opened = await h.controller.openOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    assert.equal(opened.kind, "ready");
+    if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+    await h.controller.layout(h.window, opened.browserId, {
+      x: 0, y: 0, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+    });
+    const originalCaptureLocal = h.host.captureLocal.bind(h.host);
+    h.host.captureLocal = async () => {
+      h.host.navigationPending = true;
+      h.host.navigationGeneration += 1;
+      return originalCaptureLocal();
+    };
+    await assert.rejects(
+      h.controller.returnControlForAgent(h.window, opened.browserId, 40),
+      /could not return control to the app before sharing|did not become visible and ready/iu,
+    );
+    assert.equal(h.host.closed, false);
+    assert.equal(h.host.manualInputEnabled, true);
+    assert.equal((await h.controller.stateV3(h.window, opened.browserId)).controlState, "manual");
+  }
+
+  // Timeout while unloaded closes the browser instead of stranding it with input disabled.
+  {
+    const h = await makePackBrowserHarness(t, undefined, false, 43210);
+    const opened = await h.controller.openOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    assert.equal(opened.kind, "ready");
+    if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+    await h.controller.layout(h.window, opened.browserId, {
+      x: 0, y: 0, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+    });
+    const originalCaptureLocal = h.host.captureLocal.bind(h.host);
+    h.host.captureLocal = async () => {
+      h.host.loaded = false;
+      h.host.navigationPending = true;
+      h.host.navigationGeneration += 1;
+      return originalCaptureLocal();
+    };
+    await assert.rejects(
+      h.controller.returnControlForAgent(h.window, opened.browserId, 40),
+      /could not return control to the app before sharing|did not become visible and ready/iu,
+    );
+    assert.equal(h.host.closed, true);
+  }
+
+  // Cancellation during retry wait preserves a usable manual browser.
+  {
+    const h = await makePackBrowserHarness(t, undefined, false, 43210);
+    const opened = await h.controller.openOwned(h.window, {
+      kind: "pack",
+      expectedRevision: h.binding.revision,
+      expectedOwnerGeneration: h.binding.ownerGeneration,
+    });
+    assert.equal(opened.kind, "ready");
+    if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+    await h.controller.layout(h.window, opened.browserId, {
+      x: 0, y: 0, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+    });
+    let current = true;
+    const originalCaptureLocal = h.host.captureLocal.bind(h.host);
+    h.host.captureLocal = async () => {
+      h.host.navigationPending = true;
+      h.host.navigationGeneration += 1;
+      current = false;
+      return originalCaptureLocal();
+    };
+    await assert.rejects(
+      h.controller.returnControlForAgent(h.window, opened.browserId, 500, () => current),
+      /no longer current/iu,
+    );
+    assert.equal(h.host.closed, false);
+    assert.equal(h.host.manualInputEnabled, true);
+    assert.equal((await h.controller.stateV3(h.window, opened.browserId)).controlState, "manual");
+  }
+});
+
+test("returnControlForAgent shares one deadline across retries including a slow final attempt", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const opened = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(opened.kind, "ready");
+  if (opened.kind !== "ready") throw new Error("The Pack browser did not open.");
+  await h.controller.layout(h.window, opened.browserId, {
+    x: 0, y: 0, width: 80, height: 50, sequence: 1, overlayEpoch: 0,
+  });
+  let captureCount = 0;
+  const originalCaptureLocal = h.host.captureLocal.bind(h.host);
+  h.host.captureLocal = async () => {
+    captureCount += 1;
+    if (captureCount === 1) {
+      h.host.navigationPending = true;
+      h.host.navigationGeneration += 1;
+      setTimeout(() => {
+        h.host.navigationPending = false;
+        h.host.navigationCompleted?.();
+      }, 15);
+      return originalCaptureLocal();
+    }
+    return new Promise<Uint8Array>(() => undefined);
+  };
+  const startedAt = performance.now();
+  await assert.rejects(
+    h.controller.returnControlForAgent(h.window, opened.browserId, 90),
+    /could not return control to the app before sharing/iu,
+  );
+  const elapsed = performance.now() - startedAt;
+  assert.equal(captureCount, 2);
+  assert.ok(elapsed < 1_000, `Expected shared deadline to abort slow final attempt, took ${elapsed}ms`);
+  assert.equal(h.host.closed, true);
+});
+
 test("Pack preview resources cannot use the reference Browser Canvas path", async (t) => {
   const h = await makePackBrowserHarness(t, async () => "pack-preview://scope/index.html");
   await assert.rejects(

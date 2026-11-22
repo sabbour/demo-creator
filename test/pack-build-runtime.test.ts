@@ -169,10 +169,8 @@ async function packageRuntime(base: string) {
   await writeFile(path.join(main, "pack-build-worker.js"), worker.outputFiles[0]!.contents);
   const runtimePaths = await buildPackRuntime(process.cwd(), path.join(root, "dist"));
   const resvgPaths = [
-    "node_modules/@resvg/resvg-js/package.json",
     "node_modules/@resvg/resvg-js/index.js",
     "node_modules/@resvg/resvg-js/js-binding.js",
-    "node_modules/@resvg/resvg-js-win32-x64-msvc/package.json",
     "node_modules/@resvg/resvg-js-win32-x64-msvc/resvgjs.win32-x64-msvc.node",
   ];
   const artifactPaths = ["dist/main/pack-build-worker.js", "dist/main/package.json",

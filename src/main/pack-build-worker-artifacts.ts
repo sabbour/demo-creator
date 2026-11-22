@@ -9,16 +9,12 @@ const fixedPaths = [
   "dist/main/pack-build-worker.js",
   "dist/main/package.json",
   "node_modules/@esbuild/win32-x64/esbuild.exe",
-  "node_modules/@resvg/resvg-js/package.json",
   "node_modules/@resvg/resvg-js/index.js",
   "node_modules/@resvg/resvg-js/js-binding.js",
-  "node_modules/@resvg/resvg-js-win32-x64-msvc/package.json",
   "node_modules/@resvg/resvg-js-win32-x64-msvc/resvgjs.win32-x64-msvc.node",
 ];
 const artifactSchema = z.strictObject({
   path: z.string().refine((value) => fixedPaths.includes(value) ||
-    value.startsWith("node_modules/@resvg/resvg-js/") ||
-    value.startsWith("node_modules/@resvg/resvg-js-win32-x64-msvc/") ||
     (value.startsWith(runtimePrefix) &&
       (runtimeEntries.includes(value.slice(runtimePrefix.length)) ||
         /^chunk-[A-Z0-9]+\.js$/.test(value.slice(runtimePrefix.length))))),
@@ -64,6 +60,19 @@ export async function verifyPackBuildWorkerArtifacts(root: string): Promise<void
   const compiler = JSON.parse(await readFile(join(root, "node_modules", "esbuild", "package.json"), "utf8"));
   if (compiler.version !== manifest.compilerVersion || compiler.version !== "0.28.2") {
     throw new Error("The Pack compiler version does not match the worker manifest.");
+  }
+  const resvgPkg = JSON.parse(await readFile(join(root, "node_modules", "@resvg", "resvg-js", "package.json"), "utf8"));
+  if (resvgPkg.name !== "@resvg/resvg-js" || resvgPkg.version !== "2.6.2" || resvgPkg.main !== "index.js") {
+    throw new Error("The Pack SVG renderer package metadata is invalid.");
+  }
+  const resvgNativePkg = JSON.parse(await readFile(
+    join(root, "node_modules", "@resvg", "resvg-js-win32-x64-msvc", "package.json"),
+    "utf8",
+  ));
+  if (resvgNativePkg.name !== "@resvg/resvg-js-win32-x64-msvc" ||
+      resvgNativePkg.version !== "2.6.2" ||
+      resvgNativePkg.main !== "resvgjs.win32-x64-msvc.node") {
+    throw new Error("The Pack SVG native renderer package metadata is invalid.");
   }
   for (const artifact of manifest.artifacts.filter((item) => !item.path.startsWith(runtimePrefix))) {
     const bytes = await readFile(join(root, ...artifact.path.split("/")));

@@ -718,6 +718,67 @@ test("cross-mode cleanup retries an MXC process that failed before a lease was r
   assert.equal(await lease.terminateAndWait(), true);
 });
 
+test("progress-managed MXC worker launch uses timeoutMs 0 instead of 30s build deadline", async () => {
+  const workerPaths = {
+    ...runtimePaths,
+    buildWorkerScriptPath: "C:\\app\\resources\\app.asar.unpacked\\dist\\main\\pack-build-worker.js",
+    appPackagePath: "C:\\app\\resources\\app.asar\\package.json",
+  };
+  const command = createPackBuildWorkerCommandV1(workerPaths);
+  const progressRequest = createMxcPackPreviewRequestV1(command, workerPaths, scratchDirectory, true, 0);
+  assert.equal(progressRequest.timeoutMs, 0);
+
+  let spawnedTimeoutMs: number | undefined;
+  const fakeProcess = {
+    id: 72,
+    standardInput: new PassThrough(),
+    standardOutput: new PassThrough(),
+    warnings: [],
+    kill() {},
+    async wait() { return { exitCode: 0, timedOut: false }; },
+    dispose() {},
+  };
+  const backend = new MxcSdkPackPreviewBackend({
+    getRuntimePaths: () => workerPaths,
+    runtimeAcceptance: "accepted",
+    platform: "win32",
+    nodeVersion: "26.13.0",
+    makeScratchDirectory: async () => scratchDirectory,
+    removeScratchDirectory: async () => undefined,
+    loadSdk: async () => ({
+      getPlatformSupport: () => ({ isSupported: true }),
+      probe: () => probe,
+      async spawn(request) {
+        spawnedTimeoutMs = request.timeoutMs;
+        return fakeProcess as never;
+      },
+    }),
+  });
+  const isolation = new MxcPackPreviewIsolation({
+    launchHelper: (input) => backend.launchHelper(input),
+    inspectRequestedPolicy: (proc, signal) => backend.inspectRequestedPolicy(proc, signal),
+    terminateTreeAndWait: (proc) => backend.terminateTreeAndWait(proc),
+  });
+  const lease = await isolation.launch({
+    binding,
+    generation: 1,
+    signal: new AbortController().signal,
+    timeoutMs: 0,
+  });
+  assert.equal(spawnedTimeoutMs, 0);
+  assert.equal(await lease.terminateAndWait(), true);
+
+  await assert.rejects(
+    isolation.launch({
+      binding,
+      generation: 2,
+      signal: new AbortController().signal,
+      timeoutMs: 60_000 as unknown as 0,
+    }),
+    errorWithCode("tree-not-owned"),
+  );
+});
+
 test("cross-mode cleanup retains scratch when the capability check cannot remove it", async () => {
   let cleanupConfirmed = false;
   let cleanupAttempts = 0;

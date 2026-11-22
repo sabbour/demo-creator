@@ -5,6 +5,7 @@ export const browserAgentChannels = {
   state: "browser-agent:state",
   stateChanged: "browser-agent:state-changed",
   originApprovalRequested: "browser-agent:origin-approval-requested",
+  originApprovalCancelled: "browser-agent:origin-approval-cancelled",
   resolveOriginApproval: "browser-agent:resolve-origin-approval"
 } as const;
 
@@ -41,5 +42,6 @@ export interface BrowserAgentApi {
   state(): Promise<BrowserAgentState>;
   onStateChanged(listener: (state: BrowserAgentState) => void): () => void;
   onOriginApprovalRequested(listener: (request: BrowserOriginApprovalRequest) => void): () => void;
+  onOriginApprovalCancelled(listener: (requestId: string) => void): () => void;
   resolveOriginApproval(requestId: string, approved: boolean): Promise<void>;
 }

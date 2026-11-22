@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { packHashSchema, packIdSchema } from "./packs.js";
+import { packHashSchema, packIdSchema, packLimitsIconCollectionV2 } from "./packs.js";
 
 export const packBuildWorkerProtocolLimitsV1 = Object.freeze({
   frameBytes: 1024 * 1024,
@@ -38,6 +38,12 @@ const transferHeaderSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     schemaVersion: z.literal(1), binding: packBuildWorkerBindingSchemaV1,
     kind: z.literal("transfer-end"), direction: z.enum(["request", "result"]),
+  }),
+  z.strictObject({
+    schemaVersion: z.literal(1), binding: packBuildWorkerBindingSchemaV1,
+    kind: z.literal("progress"),
+    completed: z.number().int().min(1).max(packLimitsIconCollectionV2.assets),
+    total: z.number().int().min(1).max(packLimitsIconCollectionV2.assets),
   }),
   z.strictObject({
     schemaVersion: z.literal(1), binding: packBuildWorkerBindingSchemaV1,

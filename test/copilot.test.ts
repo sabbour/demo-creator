@@ -50,6 +50,8 @@ import { canonicalJson, sha256 } from "../src/main/reference-page.js";
 import { CopilotDiagnostics, reportDiagnosticLoggingFailure } from "../src/main/copilot-diagnostics.js";
 import { PackCreatorService } from "../src/main/pack-creator-service.js";
 import { BrowserAgentControl } from "../src/main/browser-agent-control.js";
+import type { BrowserAgentState } from "../src/shared/browser-agent.js";
+import type { PackChatActivityUpdate } from "../src/shared/pack-chat-activity.js";
 import { evidenceBytes, makeBinding, makeReview, makeWorkspace } from "./pack-creator-fixtures.js";
 
 const generatedStory = {
@@ -173,6 +175,7 @@ class FakeClient implements DraftClient {
   }
   sendGate: Promise<void> | undefined;
   sendStarted: (() => void) | undefined;
+  sendTimeout: number | undefined;
   toolDispatch: { name: string; arguments: unknown } | undefined;
   toolResults: unknown[] = [];
 
@@ -291,7 +294,8 @@ class FakeClient implements DraftClient {
         this.activeAccountCalls += 1;
         return this.activeAccounts.shift() ?? this.activeAccount;
       },
-      sendAndWait: async (prompt, schema) => {
+      sendAndWait: async (prompt, schema, timeout) => {
+        this.sendTimeout = timeout;
         this.sendCount += 1;
         this.prompt = prompt;
         this.schema = schema;
@@ -320,6 +324,9 @@ class FakeClient implements DraftClient {
         }
         if (schema === packChatResponseSchemaV1) {
           return this.chatResponse ?? { message: "Pack Chat response.", changeSet: null };
+        }
+        if (schema === packIconChatResponseSchemaV2) {
+          return this.chatResponse ?? { message: "Icon Pack Chat response.", changeSet: null, a2uiMessages: [] };
         }
         if (schema === packIntakeResponseSchemaV1) {
           return this.chatResponse ?? {
@@ -2839,6 +2846,474 @@ test("Pack Chat receives browser tools only after the author shares a page", asy
       "pack-website-target",
     ]);
   } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat browser requests reset the 120-second idle deadline on increasing tool progress", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const sendStarted = deferred();
+  const sendGate = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = sendGate.promise;
+  fake.chatResponse = {
+    message: "Reviewed.",
+    scope: { productName: "Target", surfaces: [] },
+    a2uiMessages: [],
+  };
+  let emitActivity!: (update: PackChatActivityUpdate) => void;
+  const createSession = fake.createSession.bind(fake);
+  fake.createSession = async (config) => {
+    const session = await createSession(config);
+    session.onPackActivity = (listener) => {
+      emitActivity = listener;
+      return () => {};
+    };
+    return session;
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  const browserTool: Tool = {
+    name: "browser_snapshot",
+    description: "Read the shared browser page.",
+    parameters: { type: "object", properties: {}, required: [] },
+    handler: async () => "Page snapshot",
+  };
+  copilot.setBrowserToolsProvider(() => [browserTool]);
+  try {
+    await copilot.check();
+    let settled = false;
+    const request = copilot.generatePackIntakeResponse(
+      JSON.stringify({ message: "Inspect the page." }),
+      "model-live",
+      new AbortController().signal,
+      undefined,
+      () => {},
+    );
+    void request.then(() => { settled = true; }, () => { settled = true; });
+    await sendStarted.promise;
+    t.mock.timers.tick(100_000);
+    emitActivity({
+      type: "tool-progress",
+      toolCallId: "progress-call",
+      completed: 1,
+      total: 2,
+    });
+    t.mock.timers.tick(100_001);
+    await Promise.resolve();
+    assert.equal(settled, false);
+
+    sendGate.resolve();
+    await request;
+    assert.equal(fake.abortCount, 0);
+  } finally {
+    sendGate.resolve();
+    t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat message deltas reset the idle deadline and no-delta time expires it", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const sendStarted = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = new Promise<void>(() => {});
+  fake.chatResponse = {
+    message: "Reviewed.",
+    scope: { productName: "Target", surfaces: [] },
+    a2uiMessages: [],
+  };
+  let emitDelta!: (delta: string) => void;
+  const createSession = fake.createSession.bind(fake);
+  fake.createSession = async (config) => {
+    const session = await createSession(config);
+    session.onMessageDelta = (listener) => {
+      emitDelta = listener;
+      return () => {};
+    };
+    return session;
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  try {
+    await copilot.check();
+    const deltas: string[] = [];
+    const request = copilot.generatePackIntakeResponse(
+      JSON.stringify({ message: "Inspect the page." }),
+      "model-live",
+      new AbortController().signal,
+      undefined,
+      () => {},
+      (delta) => deltas.push(delta),
+    );
+    let settled = false;
+    void request.then(() => { settled = true; }, () => { settled = true; });
+    await sendStarted.promise;
+    t.mock.timers.tick(100_000);
+    emitDelta('{"message":"Fresh model output');
+    t.mock.timers.tick(100_000);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    assert.equal(deltas.join(""), "Fresh model output");
+    t.mock.timers.tick(20_001);
+    await assert.rejects(request, /Copilot took too long to respond/);
+  } finally {
+    t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat browser tool-start status does not extend the idle deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const sendStarted = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = new Promise<void>(() => {});
+  let emitActivity!: (update: PackChatActivityUpdate) => void;
+  const createSession = fake.createSession.bind(fake);
+  fake.createSession = async (config) => {
+    const session = await createSession(config);
+    session.onPackActivity = (listener) => {
+      emitActivity = listener;
+      return () => {};
+    };
+    return session;
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  copilot.setBrowserToolsProvider(() => [{
+    name: "browser_snapshot",
+    description: "Read the shared browser page.",
+    parameters: { type: "object", properties: {}, required: [] },
+    handler: async () => "Page snapshot",
+  }]);
+  try {
+    await copilot.check();
+    const request = copilot.generatePackIntakeResponse(
+      JSON.stringify({ message: "Inspect the page." }),
+      "model-live",
+      new AbortController().signal,
+      undefined,
+      () => {},
+    );
+    await sendStarted.promise;
+    t.mock.timers.tick(100_000);
+    emitActivity({
+      type: "tool-start",
+      toolCallId: "status-only",
+      label: "Inspecting shared page",
+    });
+    t.mock.timers.tick(20_001);
+    await assert.rejects(request, /Copilot took too long to respond/);
+  } finally {
+    t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack candidate keeps its fixed total timeout even with browser tools available", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const sendStarted = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = new Promise<void>(() => {});
+  const copilot = new CopilotService(directory.path, () => fake, undefined, undefined, 100);
+  copilot.setBrowserToolsProvider(() => [{
+    name: "browser_snapshot",
+    description: "Read the shared browser page.",
+    parameters: { type: "object", properties: {}, required: [] },
+    handler: async () => "Page snapshot",
+  }]);
+  try {
+    await copilot.check();
+    const request = copilot.generatePackCandidate(
+      "brief",
+      "model-live",
+      [],
+      new AbortController().signal,
+    );
+    await sendStarted.promise;
+    t.mock.timers.tick(80);
+    copilot.reportBrowserToolProgress("candidate-progress", 1, 2);
+    t.mock.timers.tick(21);
+    await assert.rejects(request, /Copilot took too long to respond/);
+    assert.equal(fake.sendTimeout, 100);
+  } finally {
+    t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat sends a long SDK timeout so the app idle deadline controls expiry", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const copilot = new CopilotService(directory.path, () => fake, undefined, undefined, 120_000);
+  fake.chatResponse = {
+    message: "Reviewed.",
+    scope: { productName: "Target", surfaces: [] },
+    a2uiMessages: [],
+  };
+  try {
+    await copilot.check();
+    await copilot.generatePackIntakeResponse(
+      JSON.stringify({ message: "Inspect the page." }),
+      "model-live",
+      new AbortController().signal,
+    );
+    assert.equal(fake.sendTimeout, 2_147_483_647);
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack icon chat keeps the idle deadline alive without a shared browser", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const sendStarted = deferred();
+  const sendGate = deferred();
+  fake.sendStarted = sendStarted.resolve;
+  fake.sendGate = sendGate.promise;
+  fake.chatResponse = {
+    message: "Still building.",
+    changeSet: null,
+    a2uiMessages: [],
+  };
+  let emitActivity!: (update: PackChatActivityUpdate) => void;
+  const createSession = fake.createSession.bind(fake);
+  fake.createSession = async (config) => {
+    const session = await createSession(config);
+    session.onPackActivity = (listener) => {
+      emitActivity = listener;
+      return () => {};
+    };
+    return session;
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  copilot.setBrowserToolsProvider(() => []);
+  try {
+    await copilot.check();
+    let settled = false;
+    const request = copilot.generateIconPackChatResponse(
+      JSON.stringify({ message: "Build the icon workspace." }),
+      "model-live",
+      new AbortController().signal,
+      undefined,
+      () => {},
+    );
+    void request.then(() => { settled = true; }, () => { settled = true; });
+    await sendStarted.promise;
+    t.mock.timers.tick(100_000);
+    emitActivity({
+      type: "tool-progress",
+      toolCallId: "workspace-run",
+      completed: 1,
+      total: 3,
+    });
+    t.mock.timers.tick(100_000);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    sendGate.resolve();
+    await request;
+    assert.equal(fake.abortCount, 0);
+  } finally {
+    sendGate.resolve();
+    t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat browser idle timeout aborts request and browser discovery", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const discoveryStarted = deferred();
+  const rejectDiscovery = deferred();
+  fake.toolDispatch = {
+    name: "browser_snapshot",
+    arguments: {},
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  const states: BrowserAgentState[] = [];
+  let requestSignal: AbortSignal | undefined;
+  const page = {
+    url: () => "https://target.test/icons",
+    isClosed: () => false,
+    setViewportSize: async () => {},
+    title: async () => "Target icons",
+    locator: () => ({
+      ariaSnapshot: async () => {
+        discoveryStarted.resolve();
+        await rejectDiscovery.promise;
+        throw new Error("The browser request ended.");
+      },
+    }),
+  } as unknown as Page;
+  const browser = Object.assign(new EventEmitter(), {
+    contexts: () => [{ pages: () => [page] }],
+    close: async () => {
+      rejectDiscovery.resolve();
+    },
+  }) as unknown as Browser;
+  const owner = { kind: "pack" as const, id: "pack-timeout", generation: 9 };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId: "target-browser", port: 43210 }),
+    getOwnerToken: () => owner,
+    getRequestSignal: () => (requestSignal ??= copilot.currentRequestSignal()),
+    onStateChanged: (state) => states.push(state),
+    connect: async () => browser,
+    onToolProgress: (toolCallId, completed, total) =>
+      copilot.reportBrowserToolProgress(toolCallId, completed, total),
+  });
+  copilot.setBrowserToolsProvider(() => control.packTools(owner));
+  try {
+    await control.share("target-browser", true);
+    await copilot.check();
+    const request = copilot.generatePackIntakeResponse(
+      JSON.stringify({ message: "Discover the icon library." }),
+      "model-live",
+      new AbortController().signal,
+    );
+    await discoveryStarted.promise;
+    t.mock.timers.tick(100_000);
+    copilot.reportBrowserToolProgress("fake-tool-call", 1, 2);
+    t.mock.timers.tick(100_000);
+    let settled = false;
+    void request.then(() => { settled = true; }, () => { settled = true; });
+    await Promise.resolve();
+    assert.equal(settled, false);
+    t.mock.timers.tick(20_001);
+    await assert.rejects(request, /Copilot took too long to respond/);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(requestSignal?.aborted, true);
+    assert.equal(fake.abortCount, 1);
+    assert.equal(control.state().sharing, false);
+    assert.equal(control.state().browserId, null);
+    assert.equal(control.state().action, null);
+    assert.equal(states.at(-1)?.action, null);
+  } finally {
+    rejectDiscovery.resolve();
+    t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat origin approval remains pending past 60 seconds and can complete", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const approvalStarted = deferred();
+  const approval = deferred<boolean>();
+  fake.toolDispatch = {
+    name: "browser_open_tab",
+    arguments: { url: "https://target.test/" },
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  const owner = { kind: "pack" as const, id: "pack-approval", generation: 12 };
+  const page = {
+    url: () => "https://target.test/",
+    isClosed: () => false,
+    setViewportSize: async () => {},
+  } as unknown as Page;
+  const browser = Object.assign(new EventEmitter(), {
+    contexts: () => [{ pages: () => [page] }],
+    close: async () => {},
+  }) as unknown as Browser;
+  let approved = false;
+  const control = new BrowserAgentControl({
+    getTarget: () => approved ? { browserId: "approval-browser", port: 43210 } : null,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    getRequestSignal: () => copilot.currentRequestSignal(),
+    connect: async () => browser,
+    requestOriginApproval: async () => {
+      approvalStarted.resolve();
+      return approval.promise;
+    },
+    openTarget: async () => {
+      approved = true;
+      return { browserId: "approval-browser", port: 43210 };
+    },
+  });
+  copilot.setBrowserToolsProvider(() => control.packTools(owner));
+  try {
+    await copilot.check();
+    const request = copilot.generatePackIntakeResponse(
+      JSON.stringify({ message: "Open the target." }),
+      "model-live",
+      new AbortController().signal,
+    );
+    await approvalStarted.promise;
+    t.mock.timers.tick(60_001);
+    approval.resolve(true);
+    await request;
+    assert.equal(approved, true);
+    assert.equal(fake.abortCount, 0);
+  } finally {
+    approval.resolve(false);
+    t.mock.timers.reset();
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack Chat origin approval is cancelled at the 120-second idle deadline", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = await makeTestDirectory();
+  const fake = new FakeClient();
+  const approvalStarted = deferred();
+  fake.toolDispatch = {
+    name: "browser_open_tab",
+    arguments: { url: "https://target.test/" },
+  };
+  const copilot = new CopilotService(directory.path, () => fake);
+  const owner = { kind: "pack" as const, id: "pack-approval-timeout", generation: 13 };
+  const approvalController = new AbortController();
+  const control = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    getRequestSignal: () => copilot.currentRequestSignal(),
+    requestOriginApproval: async ({ signal }) => {
+      approvalStarted.resolve();
+      signal?.addEventListener("abort", () => approvalController.abort(), { once: true });
+      return new Promise<boolean>((resolve) => {
+        approvalController.signal.addEventListener(
+          "abort",
+          () => resolve(false),
+          { once: true },
+        );
+      });
+    },
+    openTarget: async () => assert.fail("Approval must not open the target."),
+  });
+  copilot.setBrowserToolsProvider(() => control.packTools(owner));
+  try {
+    await copilot.check();
+    const request = copilot.generatePackIntakeResponse(
+      JSON.stringify({ message: "Open the target." }),
+      "model-live",
+      new AbortController().signal,
+    );
+    await approvalStarted.promise;
+    t.mock.timers.tick(120_001);
+    await assert.rejects(request, /Copilot took too long to respond/);
+    assert.equal(approvalController.signal.aborted, true);
+    assert.equal(fake.abortCount, 1);
+  } finally {
+    approvalController.abort();
+    t.mock.timers.reset();
     await copilot.stop();
     await directory.cleanup();
   }

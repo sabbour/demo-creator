@@ -1,15 +1,18 @@
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { constants, lstat, mkdir, open, opendir, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
   packBuildResultSchemaV1,
   packAuthorableFileRoleSchemaV1,
+  packLimitsIconCollectionV2,
   packLimitsV1,
   packPathSchema,
   packSourceFileSchemaV1,
   type PackBuildResultV1,
+  type PackSourceFileV1,
 } from "../shared/packs.js";
 import type { PackWorkspaceSnapshotV1 } from "../shared/pack-creator.js";
 import {
@@ -83,11 +86,42 @@ interface SerializedIconBuildRequest {
   assets: PackIconStoredAssetV2[];
 }
 
+interface SerializedIconWorkspaceRequest {
+  kind: "icon-workspace";
+  binding: PackBuildWorkerBindingV1;
+  snapshot: PackIconCollectionWorkspaceSnapshotV2;
+  files: PackSourceFileV1[];
+  operation: PackWorkspaceOperationV1;
+}
+
+interface SerializedIconRunRequest {
+  kind: "icon-run";
+  binding: PackBuildWorkerBindingV1;
+  snapshot: PackIconCollectionWorkspaceSnapshotV2;
+  files: PackSourceFileV1[];
+  entrypoint: string;
+}
+
+const maxIconRunLogBytes = 64 * 1024;
+const packIconRunOutputFileSchemaV1 = z.strictObject({
+  path: packPathSchema,
+  content: z.string().max(packLimitsV1.textBytes),
+});
+const packIconRunResultSchemaV1 = z.strictObject({
+  schemaVersion: z.literal(1),
+  entrypoint: packPathSchema,
+  exitCode: z.number().int().nullable(),
+  stdout: z.string().max(maxIconRunLogBytes),
+  stderr: z.string().max(maxIconRunLogBytes),
+  outputs: z.array(packIconRunOutputFileSchemaV1).max(packLimitsV1.sourceFiles),
+});
+export type PackIconRunResultV1 = z.infer<typeof packIconRunResultSchemaV1>;
+
 const packWorkspaceFileSchemaV1 = packSourceFileSchemaV1;
 const packWorkspaceResultSchemaV1 = z.strictObject({
   schemaVersion: z.literal(1),
   operation: z.enum(["list", "read", "write"]),
-  files: z.array(packWorkspaceFileSchemaV1).min(1).max(packLimitsV1.sourceFiles),
+  files: z.array(packWorkspaceFileSchemaV1).min(0).max(packLimitsV1.sourceFiles),
   result: z.union([
     z.strictObject({ kind: z.literal("list"), paths: z.array(packPathSchema) }),
     z.strictObject({
@@ -336,6 +370,253 @@ export class MxcPackBuildWorkerService implements BuildPort {
     }
   }
 
+  async operateIconWorkspace(
+    snapshotValue: PackIconCollectionWorkspaceSnapshotV2,
+    filesValue: readonly PackSourceFileV1[],
+    operationValue: PackWorkspaceOperationV1,
+    signal: AbortSignal,
+    onStatus?: PackChatToolWorkerStatusListenerV1,
+  ): Promise<PackWorkspaceOperationResultV1> {
+    if (this.runtimeAcceptance !== "accepted") {
+      onStatus?.("unavailable");
+      throw new PackPreviewIsolationUnavailableError(
+        "runtime-acceptance-pending",
+        "The isolated icon Pack workspace worker remains disabled until its acceptance gate is approved.",
+      );
+    }
+    let reservation: object;
+    try {
+      reservation = this.reserve();
+    } catch (error) {
+      onStatus?.("unavailable");
+      throw error;
+    }
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) controller.abort();
+    let lease: PackPreviewProcessLeaseV1 | undefined;
+    let requestBytes: Uint8Array | undefined;
+    let responseBytes: Uint8Array | undefined;
+    let snapshot: PackIconCollectionWorkspaceSnapshotV2 | undefined;
+    let files: PackSourceFileV1[] | undefined;
+    let binding: PackBuildWorkerBindingV1 | undefined;
+    let operation: PackWorkspaceOperationV1 | undefined;
+    let error: unknown;
+    let failed = false;
+    try {
+      await this.ensureOrphanClean();
+      if (controller.signal.aborted) {
+        throw new PackPreviewIsolationUnavailableError("cancelled", "The icon Pack workspace operation was cancelled.");
+      }
+      await this.verifyArtifacts();
+      snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse(snapshotValue);
+      operation = packWorkspaceOperationSchemaV1.parse(operationValue);
+      files = validateWorkspaceInventory(filesValue, 0);
+      const generation = ++this.generation;
+      binding = createIconWorkspaceBinding(snapshot, files, generation);
+      lease = await this.isolation.launch({
+        binding: {
+          workspaceId: binding.workspaceId,
+          workspaceRevision: binding.workspaceRevision,
+          requestId: binding.requestId,
+          candidateId: binding.candidateId,
+          candidateRevision: binding.candidateRevision,
+          candidateHash: binding.candidateHash,
+          buildHash: "0".repeat(64),
+          epoch: binding.previewEpoch,
+        },
+        generation,
+        signal: controller.signal,
+      });
+      onStatus?.("running");
+      if (controller.signal.aborted) {
+        throw new PackPreviewIsolationUnavailableError("cancelled", "The icon Pack workspace operation was cancelled.");
+      }
+      const request: SerializedIconWorkspaceRequest = {
+        kind: "icon-workspace",
+        binding,
+        snapshot,
+        files,
+        operation,
+      };
+      requestBytes = serialize(request);
+      for (const frame of packBuildWorkerTransferFramesV1(binding, "request", requestBytes)) {
+        await lease.pipe.write(frame, controller.signal);
+      }
+      responseBytes = await readTransfer(lease, binding, controller.signal);
+    } catch (caught) {
+      error = caught;
+      failed = true;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+      requestBytes?.fill(0);
+      if (lease) {
+        try { await lease.pipe.close(); } catch { /* The owning lease still terminates the process tree. */ }
+        let terminated = false;
+        try { terminated = await lease.terminateAndWait(); } catch { /* Retain the lease for cleanup retry. */ }
+        if (!terminated) {
+          this.orphan = lease;
+          error = new PackPreviewIsolationUnavailableError(
+            "cleanup-unconfirmed",
+            `The icon Pack workspace worker tree did not stop.${failed ? ` Operation failure: ${error instanceof Error ? error.message : String(error)}` : ""}`,
+            failed ? { cause: error } : undefined,
+          );
+          failed = true;
+        } else if (this.orphan === lease) {
+          this.orphan = undefined;
+        }
+        onStatus?.(terminated ? "idle" : "unavailable");
+      } else if (failed && !lease) {
+        onStatus?.("unavailable");
+      }
+      this.release(reservation);
+    }
+    if (failed) {
+      responseBytes?.fill(0);
+      throw error;
+    }
+    if (!responseBytes || !snapshot || !files || !binding || !operation) {
+      responseBytes?.fill(0);
+      throw new Error("The icon Pack workspace worker returned no result.");
+    }
+    try {
+      return validateWorkspaceOutcome(
+        deserialize(responseBytes),
+        files,
+        operation,
+        0,
+      );
+    } finally {
+      responseBytes.fill(0);
+    }
+  }
+
+  async runIconWorkspace(
+    snapshotValue: PackIconCollectionWorkspaceSnapshotV2,
+    filesValue: readonly PackSourceFileV1[],
+    entrypointValue: string,
+    signal: AbortSignal,
+    onStatus?: PackChatToolWorkerStatusListenerV1,
+    onProgress?: (completed: number, total: number) => void,
+  ): Promise<PackIconRunResultV1> {
+    if (this.runtimeAcceptance !== "accepted") {
+      onStatus?.("unavailable");
+      throw new PackPreviewIsolationUnavailableError(
+        "runtime-acceptance-pending",
+        "The isolated icon Pack workspace runner remains disabled until its acceptance gate is approved.",
+      );
+    }
+    let reservation: object;
+    try {
+      reservation = this.reserve();
+    } catch (error) {
+      onStatus?.("unavailable");
+      throw error;
+    }
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) controller.abort();
+    let lease: PackPreviewProcessLeaseV1 | undefined;
+    let requestBytes: Uint8Array | undefined;
+    let responseBytes: Uint8Array | undefined;
+    let snapshot: PackIconCollectionWorkspaceSnapshotV2 | undefined;
+    let files: PackSourceFileV1[] | undefined;
+    let entrypoint: string | undefined;
+    let binding: PackBuildWorkerBindingV1 | undefined;
+    let error: unknown;
+    let failed = false;
+    try {
+      await this.ensureOrphanClean();
+      if (controller.signal.aborted) {
+        throw new PackPreviewIsolationUnavailableError("cancelled", "The icon Pack workspace run was cancelled.");
+      }
+      await this.verifyArtifacts();
+      snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse(snapshotValue);
+      entrypoint = parseRunnableTaskEntrypoint(entrypointValue);
+      files = validateWorkspaceInventory(filesValue, 1);
+      if (!files.some((file) => file.path === entrypoint)) {
+        throw new Error("The Pack workspace entrypoint does not exist.");
+      }
+      if (files.some((file) => file.path === "out" || file.path.startsWith("out/"))) {
+        throw new Error("Pack workspace input files cannot reside in the output directory.");
+      }
+      const generation = ++this.generation;
+      binding = createIconRunBinding(snapshot, files, entrypoint, generation);
+      lease = await this.isolation.launch({
+        binding: {
+          workspaceId: binding.workspaceId,
+          workspaceRevision: binding.workspaceRevision,
+          requestId: binding.requestId,
+          candidateId: binding.candidateId,
+          candidateRevision: binding.candidateRevision,
+          candidateHash: binding.candidateHash,
+          buildHash: "0".repeat(64),
+          epoch: binding.previewEpoch,
+        },
+        generation,
+        signal: controller.signal,
+        timeoutMs: 0,
+      });
+      onStatus?.("running");
+      if (controller.signal.aborted) {
+        throw new PackPreviewIsolationUnavailableError("cancelled", "The icon Pack workspace run was cancelled.");
+      }
+      const request: SerializedIconRunRequest = {
+        kind: "icon-run",
+        binding,
+        snapshot,
+        files,
+        entrypoint,
+      };
+      requestBytes = serialize(request);
+      for (const frame of packBuildWorkerTransferFramesV1(binding, "request", requestBytes)) {
+        await lease.pipe.write(frame, controller.signal);
+      }
+      responseBytes = await readTransfer(lease, binding, controller.signal, onProgress);
+    } catch (caught) {
+      error = caught;
+      failed = true;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+      requestBytes?.fill(0);
+      if (lease) {
+        try { await lease.pipe.close(); } catch { /* The owning lease still terminates the process tree. */ }
+        let terminated = false;
+        try { terminated = await lease.terminateAndWait(); } catch { /* Retain the lease for cleanup retry. */ }
+        if (!terminated) {
+          this.orphan = lease;
+          error = new PackPreviewIsolationUnavailableError(
+            "cleanup-unconfirmed",
+            `The icon Pack workspace runner tree did not stop.${failed ? ` Run failure: ${error instanceof Error ? error.message : String(error)}` : ""}`,
+            failed ? { cause: error } : undefined,
+          );
+          failed = true;
+        } else if (this.orphan === lease) {
+          this.orphan = undefined;
+        }
+        onStatus?.(terminated ? "idle" : "unavailable");
+      } else if (failed && !lease) {
+        onStatus?.("unavailable");
+      }
+      this.release(reservation);
+    }
+    if (failed) {
+      responseBytes?.fill(0);
+      throw error;
+    }
+    if (!responseBytes || !snapshot || !files || !entrypoint || !binding) {
+      responseBytes?.fill(0);
+      throw new Error("The icon Pack workspace runner returned no result.");
+    }
+    try {
+      return validateIconRunOutcome(deserialize(responseBytes), entrypoint);
+    } finally {
+      responseBytes.fill(0);
+    }
+  }
+
   async buildIconCollection(
     snapshot: PackIconCollectionWorkspaceSnapshotV2,
     assets: PackIconStoredAssetV2[],
@@ -528,13 +809,35 @@ export async function runPackBuildWorker(
         }
         decoder.finish();
         const request = deserialize(requestBytes!) as
-          SerializedBuildRequest | SerializedWorkspaceRequest | SerializedIconBuildRequest;
+          | SerializedBuildRequest
+          | SerializedWorkspaceRequest
+          | SerializedIconBuildRequest
+          | SerializedIconWorkspaceRequest
+          | SerializedIconRunRequest;
         validateRequest(request, binding);
+        let progressWrites = Promise.resolve();
+        const emitProgress = (completed: number, total: number) => {
+          const frame = encodePackBuildWorkerFrameV1({
+            schemaVersion: 1,
+            binding: binding!,
+            kind: "progress",
+            completed,
+            total,
+          });
+          progressWrites = progressWrites
+            .then(() => pipe.write(frame, signal))
+            .catch(() => {});
+        };
         const output = request.kind === "build"
           ? await builder.build(request.snapshot, request.draftPackage, signal)
           : request.kind === "workspace"
             ? await runWorkspaceOperation(workspaceDirectory, request.snapshot, request.operation)
-            : buildPackIconCollectionDraftPackage(request.snapshot, request.assets);
+            : request.kind === "icon-workspace"
+              ? await runWorkspaceOperationFiles(workspaceDirectory, request.files, request.operation, 0)
+              : request.kind === "icon-run"
+                ? await runIconEntrypoint(workspaceDirectory, request.files, request.entrypoint, signal, emitProgress)
+                : buildPackIconCollectionDraftPackage(request.snapshot, request.assets);
+        await progressWrites;
         const resultBytes = serialize(output);
         try {
           for (const responseFrame of packBuildWorkerTransferFramesV1(binding, "result", resultBytes)) {
@@ -569,12 +872,16 @@ async function readTransfer(
   lease: PackPreviewProcessLeaseV1,
   expectedBinding: PackBuildWorkerBindingV1,
   signal: AbortSignal,
+  onProgress?: (completed: number, total: number) => void,
 ): Promise<Uint8Array> {
   const decoder = new PackBuildWorkerDecoderV1();
   let bytes: Uint8Array | undefined;
   let expectedHash = "";
   let offset = 0;
   let complete = false;
+  let lastCompleted = 0;
+  let declaredTotal: number | undefined;
+  let progressEvents = 0;
   while (!signal.aborted) {
     const chunk = await lease.pipe.read(signal);
     if (chunk === null) {
@@ -590,6 +897,20 @@ async function readTransfer(
         throw new Error("The Pack build worker returned a stale binding.");
       }
       if (header.kind === "failure") throw new Error(header.reason);
+      if (header.kind === "progress") {
+        if (!onProgress || bytes || header.completed < 1 || header.completed > header.total ||
+            header.total > packLimitsIconCollectionV2.assets ||
+            progressEvents >= packLimitsIconCollectionV2.assets ||
+            (declaredTotal !== undefined && header.total !== declaredTotal) ||
+            header.completed <= lastCompleted) {
+          throw new Error("The Pack build worker progress frame is invalid.");
+        }
+        declaredTotal ??= header.total;
+        lastCompleted = header.completed;
+        progressEvents += 1;
+        onProgress(header.completed, header.total);
+        continue;
+      }
       if (!bytes) {
         if (header.kind !== "transfer-start" || header.direction !== "result") {
           throw new Error("The Pack build worker result start frame is invalid.");
@@ -616,7 +937,12 @@ async function readTransfer(
 }
 
 function validateRequest(
-  request: SerializedBuildRequest | SerializedWorkspaceRequest | SerializedIconBuildRequest,
+  request:
+    | SerializedBuildRequest
+    | SerializedWorkspaceRequest
+    | SerializedIconBuildRequest
+    | SerializedIconWorkspaceRequest
+    | SerializedIconRunRequest,
   binding: PackBuildWorkerBindingV1,
 ): void {
   if (!request || request.kind === undefined) {
@@ -633,6 +959,32 @@ function validateRequest(
       createIconBuildBinding(request.snapshot, request.assets, binding.generation, binding.requestId),
     )) {
       throw new Error("The icon Pack worker request binding is invalid.");
+    }
+    return;
+  }
+  if (request.kind === "icon-workspace") {
+    packIconCollectionWorkspaceSnapshotSchemaV2.parse(request.snapshot);
+    packWorkspaceOperationSchemaV1.parse(request.operation);
+    const files = validateWorkspaceInventory(request.files, 0);
+    if (JSON.stringify(binding) !== JSON.stringify(
+      createIconWorkspaceBinding(request.snapshot, files, binding.generation, binding.requestId),
+    )) {
+      throw new Error("The icon Pack workspace worker request binding is invalid.");
+    }
+    return;
+  }
+  if (request.kind === "icon-run") {
+    packIconCollectionWorkspaceSnapshotSchemaV2.parse(request.snapshot);
+    const entrypoint = parseRunnableTaskEntrypoint(request.entrypoint);
+    const files = validateWorkspaceInventory(request.files, 1);
+    if (!files.some((file) => file.path === entrypoint) ||
+        files.some((file) => file.path === "out" || file.path.startsWith("out/"))) {
+      throw new Error("The icon Pack workspace runner entrypoint is invalid.");
+    }
+    if (JSON.stringify(binding) !== JSON.stringify(
+      createIconRunBinding(request.snapshot, files, entrypoint, binding.generation, binding.requestId),
+    )) {
+      throw new Error("The icon Pack workspace runner request binding is invalid.");
     }
     return;
   }
@@ -663,7 +1015,16 @@ async function runWorkspaceOperation(
   snapshot: PackWorkspaceSnapshotV1,
   operation: PackWorkspaceOperationV1,
 ): Promise<PackWorkspaceOperationResultV1> {
-  const files = validateWorkspaceInventory(snapshot.candidate!.output.files);
+  return runWorkspaceOperationFiles(workspaceDirectory, snapshot.candidate!.output.files, operation, 1);
+}
+
+async function runWorkspaceOperationFiles(
+  workspaceDirectory: string,
+  filesValue: readonly PackSourceFileV1[],
+  operation: PackWorkspaceOperationV1,
+  minFiles: number,
+): Promise<PackWorkspaceOperationResultV1> {
+  const files = validateWorkspaceInventory(filesValue, minFiles);
   const root = resolve(workspaceDirectory);
   for (const file of files) {
     const target = workspacePath(root, file.path);
@@ -704,7 +1065,7 @@ async function runWorkspaceOperation(
       content: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
     });
   }
-  const nextInventory = validateWorkspaceInventory(nextFiles);
+  const nextInventory = validateWorkspaceInventory(nextFiles, minFiles);
   if (operation.kind === "list") {
     return {
       schemaVersion: 1,
@@ -729,6 +1090,82 @@ async function runWorkspaceOperation(
     files: nextInventory,
     result: { kind: "write", path: operation.path },
   };
+}
+
+async function readBoundedRunnerOutputFile(target: string, maxAllowedBytes: number): Promise<Uint8Array> {
+  const handle = await open(target, constants.O_RDONLY);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.nlink !== 1) {
+      throw new Error("The icon Pack workspace runner output contains a linked or non-file entry.");
+    }
+    if (info.size > maxAllowedBytes) {
+      throw new Error("The icon Pack workspace runner output exceeds its byte limit.");
+    }
+    const chunkSize = Math.min(64 * 1024, maxAllowedBytes + 1);
+    const buffer = Buffer.allocUnsafe(chunkSize);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (true) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(chunkSize, maxAllowedBytes - total + 1), null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxAllowedBytes) {
+        throw new Error("The icon Pack workspace runner output exceeds its byte limit.");
+      }
+      chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function listRunnerOutputFiles(root: string): Promise<string[]> {
+  const maxDepth = 16;
+  const maxPathLength = 240;
+  const maxEntries = packLimitsV1.files;
+  const files: string[] = [];
+  let entries = 0;
+  const rootInfo = await lstat(root);
+  if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) {
+    throw new Error("The icon Pack workspace runner output directory is invalid.");
+  }
+  const visit = async (directory: string, depth: number) => {
+    if (depth > maxDepth) {
+      throw new Error("The icon Pack workspace runner output exceeds its directory depth limit.");
+    }
+    const dir = await opendir(directory);
+    for await (const entry of dir) {
+      entries += 1;
+      if (entries > maxEntries) {
+        throw new Error("The icon Pack workspace runner output exceeds its directory entry limit.");
+      }
+      const target = resolve(directory, entry.name);
+      if (!isWithin(root, target)) throw new Error("The Pack workspace path escaped its root.");
+      if (entry.isSymbolicLink()) throw new Error("The Pack workspace contains a link.");
+      const relPath = relative(root, target).split(sep).join("/");
+      if (`out/${relPath}`.length > maxPathLength) {
+        throw new Error("The icon Pack workspace runner output exceeds its path length limit.");
+      }
+      if (entry.isDirectory()) {
+        const dirInfo = await lstat(target);
+        if (!dirInfo.isDirectory() || dirInfo.isSymbolicLink()) {
+          throw new Error("The Pack workspace contains a link.");
+        }
+        await visit(target, depth + 1);
+      } else if (entry.isFile()) {
+        if (files.length >= packLimitsV1.sourceFiles) {
+          throw new Error("The icon Pack workspace runner output exceeds its file count limit.");
+        }
+        files.push(relPath);
+      } else {
+        throw new Error("The Pack workspace contains an unsupported entry.");
+      }
+    }
+  };
+  await visit(root, 0);
+  return files.sort((left, right) => left.localeCompare(right));
 }
 
 async function listWorkspaceFiles(root: string): Promise<string[]> {
@@ -758,6 +1195,223 @@ function isWithin(root: string, target: string): boolean {
   const relativePath = relative(root, target);
   return relativePath !== "" && relativePath !== ".." &&
     !relativePath.startsWith(`..${sep}`);
+}
+
+function parseRunnableTaskEntrypoint(pathValue: string): string {
+  const parsed = packPathSchema.parse(pathValue);
+  if (parsed === "out" || parsed.startsWith("out/") || !/\.(?:mjs|cjs|js)$/u.test(parsed)) {
+    throw new Error("Pack workspace runner requires a relative .js, .mjs, or .cjs entrypoint outside out/.");
+  }
+  return parsed;
+}
+
+function createIconRunBinding(
+  snapshot: PackIconCollectionWorkspaceSnapshotV2,
+  files: readonly PackSourceFileV1[],
+  entrypoint: string,
+  generation: number,
+  requestId = `icon-run-${randomUUID()}`,
+): PackBuildWorkerBindingV1 {
+  const candidateHash = hashJson([snapshot.workspaceId, snapshot.revision, files, entrypoint]);
+  return packBuildWorkerBindingSchemaV1.parse({
+    requestId,
+    generation,
+    workspaceId: snapshot.workspaceId,
+    workspaceRevision: snapshot.revision,
+    candidateId: `icon-run-${candidateHash.slice(0, 48)}`,
+    candidateRevision: snapshot.revision,
+    candidateHash,
+    runtimeManifestHash: "0".repeat(64),
+    previewEpoch: snapshot.revision,
+  });
+}
+
+const packIconRunProgressSchemaV1 = z.strictObject({
+  completed: z.number().int().min(1).max(packLimitsIconCollectionV2.assets),
+  total: z.number().int().min(1).max(packLimitsIconCollectionV2.assets),
+}).refine((value) => value.completed <= value.total);
+
+async function runIconEntrypoint(
+  workspaceDirectory: string,
+  filesValue: readonly PackSourceFileV1[],
+  entrypointValue: string,
+  signal: AbortSignal,
+  onProgress?: (completed: number, total: number) => void,
+): Promise<PackIconRunResultV1> {
+  const entrypoint = parseRunnableTaskEntrypoint(entrypointValue);
+  const files = validateWorkspaceInventory(filesValue, 1);
+  if (!files.some((file) => file.path === entrypoint) ||
+      files.some((file) => file.path === "out" || file.path.startsWith("out/"))) {
+    throw new Error("The Pack workspace entrypoint is invalid.");
+  }
+  const root = resolve(workspaceDirectory);
+  for (const file of files) {
+    const target = workspacePath(root, file.path);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, file.content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+  }
+  const outDir = resolve(root, "out");
+  await mkdir(outDir, { recursive: true });
+  const entrypointTarget = workspacePath(root, entrypoint);
+  const env: NodeJS.ProcessEnv = {
+    ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    TEMP: root,
+    TMP: root,
+    USERPROFILE: root,
+    APPDATA: root,
+    LOCALAPPDATA: root,
+    ELECTRON_RUN_AS_NODE: "1",
+    PACK_TASK_OUTPUT_DIR: "out",
+    PACK_TASK_PROGRESS_FD: "3",
+  };
+  const { exitCode, stdout, stderr } = await new Promise<{
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+  }>((resolveRun, rejectRun) => {
+    const child = spawn(
+      process.execPath,
+      ["--preserve-symlinks", "--preserve-symlinks-main", entrypointTarget],
+      { cwd: root, shell: false, windowsHide: true, env, stdio: ["ignore", "pipe", "pipe", "pipe"] },
+    );
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const appendChunk = (chunks: Buffer[], current: number, chunk: Buffer): number => {
+      if (current >= maxIconRunLogBytes) return current;
+      const slice = chunk.subarray(0, maxIconRunLogBytes - current);
+      chunks.push(slice);
+      return current + slice.byteLength;
+    };
+    child.stdout?.on("data", (chunk: Buffer) => { stdoutBytes = appendChunk(stdoutChunks, stdoutBytes, chunk); });
+    child.stderr?.on("data", (chunk: Buffer) => { stderrBytes = appendChunk(stderrChunks, stderrBytes, chunk); });
+    const progressStream = child.stdio[3];
+    let progressBuffer = "";
+    let discardUntilNewline = false;
+    let progressEvents = 0;
+    let lastCompleted = 0;
+    let declaredTotal: number | undefined;
+    let progressClosed = !progressStream;
+    let childExited = false;
+    let exitResult: number | null = null;
+    const maybeResolve = () => {
+      if (!childExited || !progressClosed) return;
+      signal.removeEventListener("abort", onAbort);
+      if (signal.aborted) {
+        rejectRun(new PackPreviewIsolationUnavailableError("cancelled", "The icon Pack workspace run was cancelled."));
+        return;
+      }
+      resolveRun({
+        exitCode: exitResult,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+      });
+    };
+    const handleProgressLine = (line: string) => {
+      if (progressEvents >= packLimitsIconCollectionV2.assets || line.length > 1024) return;
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      try {
+        const parsed = packIconRunProgressSchemaV1.parse(JSON.parse(trimmed));
+        if (declaredTotal !== undefined && parsed.total !== declaredTotal) return;
+        if (parsed.completed > lastCompleted) {
+          declaredTotal ??= parsed.total;
+          lastCompleted = parsed.completed;
+          progressEvents += 1;
+          onProgress?.(parsed.completed, parsed.total);
+        }
+      } catch {
+        // Ignore malformed or non-monotonic progress lines.
+      }
+    };
+    if (progressStream && "on" in progressStream) {
+      progressStream.on("data", (chunk: Buffer) => {
+        if (progressEvents >= packLimitsIconCollectionV2.assets) return;
+        progressBuffer += chunk.toString("utf8");
+        let start = 0;
+        let newline = progressBuffer.indexOf("\n", start);
+        while (newline >= 0) {
+          if (discardUntilNewline) {
+            discardUntilNewline = false;
+          } else {
+            handleProgressLine(progressBuffer.slice(start, newline));
+          }
+          start = newline + 1;
+          newline = progressBuffer.indexOf("\n", start);
+        }
+        progressBuffer = progressBuffer.slice(start);
+        if (progressBuffer.length > 1024) {
+          progressBuffer = "";
+          discardUntilNewline = true;
+        }
+      });
+      progressStream.once("close", () => {
+        if (!discardUntilNewline && progressBuffer) handleProgressLine(progressBuffer);
+        progressBuffer = "";
+        progressClosed = true;
+        maybeResolve();
+      });
+    }
+    const onAbort = () => { child.kill(); };
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) child.kill();
+    child.once("error", (err) => {
+      signal.removeEventListener("abort", onAbort);
+      rejectRun(err);
+    });
+    child.once("close", (code) => {
+      childExited = true;
+      exitResult = code;
+      maybeResolve();
+    });
+  });
+
+  const outPaths = await listRunnerOutputFiles(outDir);
+  const outputs: Array<{ path: string; content: string }> = [];
+  let totalOutputBytes = 0;
+  for (const relPath of outPaths) {
+    const target = workspacePath(outDir, relPath);
+    const linkInfo = await lstat(target);
+    if (!linkInfo.isFile() || linkInfo.isSymbolicLink() || linkInfo.nlink !== 1) {
+      throw new Error("The icon Pack workspace runner output contains a linked or non-file entry.");
+    }
+    const maxAllowed = Math.min(packLimitsV1.textBytes, packLimitsV1.sourceBytes - totalOutputBytes);
+    const bytes = await readBoundedRunnerOutputFile(target, maxAllowed);
+    totalOutputBytes += bytes.byteLength;
+    outputs.push({
+      path: packPathSchema.parse(`out/${relPath}`),
+      content: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+    });
+  }
+  return {
+    schemaVersion: 1,
+    entrypoint,
+    exitCode,
+    stdout,
+    stderr,
+    outputs,
+  };
+}
+
+function validateIconRunOutcome(value: unknown, entrypoint: string): PackIconRunResultV1 {
+  const result = packIconRunResultSchemaV1.parse(value);
+  if (result.entrypoint !== entrypoint || !parseRunnableTaskEntrypoint(result.entrypoint)) {
+    throw new Error("The icon Pack workspace runner returned a different entrypoint.");
+  }
+  const paths = new Set<string>();
+  let totalBytes = 0;
+  for (const output of result.outputs) {
+    if (!output.path.startsWith("out/") || paths.has(output.path)) {
+      throw new Error("The icon Pack workspace runner returned an invalid output path.");
+    }
+    paths.add(output.path);
+    totalBytes += Buffer.byteLength(output.content, "utf8");
+    if (totalBytes > packLimitsV1.sourceBytes) {
+      throw new Error("The icon Pack workspace runner output exceeds its total byte limit.");
+    }
+  }
+  return result;
 }
 
 function validateOutcome(
@@ -835,6 +1489,26 @@ function createWorkspaceBinding(
     candidateRevision: candidate.revision,
     candidateHash: candidate.contentHash,
     runtimeManifestHash: workspaceRuntimeManifestHash(snapshot),
+    previewEpoch: snapshot.revision,
+  });
+}
+
+function createIconWorkspaceBinding(
+  snapshot: PackIconCollectionWorkspaceSnapshotV2,
+  files: readonly PackSourceFileV1[],
+  generation: number,
+  requestId = `icon-workspace-${randomUUID()}`,
+): PackBuildWorkerBindingV1 {
+  const candidateHash = hashJson([snapshot.workspaceId, snapshot.revision, files]);
+  return packBuildWorkerBindingSchemaV1.parse({
+    requestId,
+    generation,
+    workspaceId: snapshot.workspaceId,
+    workspaceRevision: snapshot.revision,
+    candidateId: `icon-workspace-${candidateHash.slice(0, 48)}`,
+    candidateRevision: snapshot.revision,
+    candidateHash,
+    runtimeManifestHash: "0".repeat(64),
     previewEpoch: snapshot.revision,
   });
 }
@@ -969,8 +1643,9 @@ function workspaceRuntimeManifestHash(snapshot: PackWorkspaceSnapshotV1): string
 
 function validateWorkspaceInventory(
   filesValue: unknown,
+  minFiles = 1,
 ): Array<z.infer<typeof packWorkspaceFileSchemaV1>> {
-  const files = z.array(packWorkspaceFileSchemaV1).min(1).max(packLimitsV1.sourceFiles).parse(filesValue);
+  const files = z.array(packWorkspaceFileSchemaV1).min(minFiles).max(packLimitsV1.sourceFiles).parse(filesValue);
   const paths = new Set<string>();
   let totalBytes = 0;
   for (const file of files) {
@@ -988,10 +1663,11 @@ function validateWorkspaceOutcome(
   value: unknown,
   baselineValue: unknown,
   operation: PackWorkspaceOperationV1,
+  minFiles = 1,
 ): PackWorkspaceOperationResultV1 {
-  const baseline = validateWorkspaceInventory(baselineValue);
+  const baseline = validateWorkspaceInventory(baselineValue, minFiles);
   const result = packWorkspaceResultSchemaV1.parse(value);
-  const files = validateWorkspaceInventory(result.files);
+  const files = validateWorkspaceInventory(result.files, minFiles);
   if (result.operation !== operation.kind || result.result.kind !== operation.kind) {
     throw new Error("The Pack workspace worker returned a different operation.");
   }

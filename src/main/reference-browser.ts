@@ -561,14 +561,63 @@ export class ReferenceBrowserController {
   }
 
   /** Returns a manually controlled owned project browser to app control before sharing. */
-  async returnControlForAgent(window: ReferenceBrowserWindow, browserId: string): Promise<void> {
-    const session = this.requireSession(window, browserId);
-    if (session.controlState === "agent") return;
-    if (session.controlState !== "manual" ||
-        (!session.projectOwnerBinding && !session.packOwnerBinding)) return;
-    const state = await this.giveControlBack(window, browserId, session.controlEpoch);
-    if (state.controlState !== "agent") {
-      throw new Error("The browser could not return control to the app before sharing.");
+  async returnControlForAgent(
+    window: ReferenceBrowserWindow,
+    browserId: string,
+    timeoutMs = operationDeadlineMs,
+    isCurrent: () => boolean = () => true,
+  ): Promise<void> {
+    const deadline = performance.now() + timeoutMs;
+    const ensureUsableOrClose = async (session: BrowserSession): Promise<void> => {
+      if (session.closed || !this.isCurrent(session)) return;
+      const host = session.host;
+      const nativeState = host?.state();
+      const usable = session.controlState === "manual" &&
+        Boolean(nativeState?.ready && !nativeState.processFailed && nativeState.loaded &&
+          nativeState.inputGateReady &&
+          (!session.visible || session.overlayLatchHeld || session.overlayHidden ||
+            session.overlayTransition || nativeState.manualInputEnabled));
+      if (!usable) {
+        await this.closeSession(session, "operation-failed");
+      }
+    };
+    while (true) {
+      if (!isCurrent()) {
+        const session = this.sessions.get(browserId);
+        if (session && session.window === window && !session.closed) {
+          await ensureUsableOrClose(session);
+        }
+        throw new Error("The browser open request is no longer current.");
+      }
+      const session = this.requireSession(window, browserId);
+      if (session.controlState === "agent") return;
+      if (session.controlState !== "manual" ||
+          (!session.projectOwnerBinding && !session.packOwnerBinding)) return;
+      try {
+        const state = session.projectReference || session.referenceFreePage
+          ? await this.returnProject(session, session.controlEpoch, true, deadline)
+          : await this.giveControlBack(window, browserId, session.controlEpoch);
+        if (state.controlState === "agent") return;
+        throw new Error("The browser could not return control to the app before sharing.");
+      } catch (error) {
+        if (!(error instanceof NavigationChangedDuringHandoffError)) {
+          if (!session.closed && session.window === window) {
+            await ensureUsableOrClose(session);
+          }
+          throw error;
+        }
+        const remainingMs = deadline - performance.now();
+        if (remainingMs <= 0) {
+          await this.closeSession(session, "operation-failed");
+          throw new Error("The browser could not return control to the app before sharing.");
+        }
+        try {
+          await this.waitForAgentHandoff(window, browserId, remainingMs, isCurrent);
+        } catch (waitError) {
+          await ensureUsableOrClose(session);
+          throw waitError;
+        }
+      }
     }
   }
 
@@ -2875,7 +2924,9 @@ export class ReferenceBrowserController {
 
   private async returnProject(
     session: BrowserSession,
-    expectedControlEpoch: number
+    expectedControlEpoch: number,
+    retryOnNavigation = false,
+    deadline = performance.now() + operationDeadlineMs,
   ): Promise<ReferenceBrowserState> {
     this.assertCurrent(session);
     if (!Number.isSafeInteger(expectedControlEpoch) ||
@@ -2887,7 +2938,6 @@ export class ReferenceBrowserController {
         session.projectReference?.activePageReadRequestId) {
       throw new Error("The browser handoff request is stale or unavailable.");
     }
-    const deadline = performance.now() + operationDeadlineMs;
     const generation = session.generation;
     const overlayEpoch = session.overlayEpoch;
     const epoch = ++session.controlEpoch;
@@ -2897,6 +2947,12 @@ export class ReferenceBrowserController {
     let active = true;
     try {
       const host = requireHost(session);
+      const initialNative = host.state();
+      if (retryOnNavigation && initialNative.ready && !initialNative.processFailed &&
+          (!initialNative.popupStatus || initialNative.popupStatus === "none") &&
+          (!initialNative.loaded || initialNative.navigationPending)) {
+        throw new NavigationChangedDuringHandoffError();
+      }
       if (!host.releaseFocus() || !host.setManualInput(false) ||
           !host.state().inputGateReady || host.state().manualInputEnabled) {
         throw new Error("The native browser input gate could not be closed.");
@@ -2905,9 +2961,13 @@ export class ReferenceBrowserController {
       await handoffWait(deadline, () => this.assertProjectBindingCurrent(session));
       this.assertTransitionCurrent(session, generation, epoch, "returning", overlayEpoch);
       const before = host.state();
-      if (!before.ready || !before.loaded || before.processFailed || before.navigationPending ||
+      if (!before.ready || before.processFailed ||
           (before.popupStatus && before.popupStatus !== "none") ||
           !Number.isSafeInteger(before.navigationGeneration) || before.navigationGeneration! < 1) {
+        throw new Error("The current page is unavailable.");
+      }
+      if (!before.loaded || before.navigationPending) {
+        if (retryOnNavigation) throw new NavigationChangedDuringHandoffError();
         throw new Error("The current page is unavailable.");
       }
       capture = await handoffWait(deadline, () => {
@@ -2927,10 +2987,14 @@ export class ReferenceBrowserController {
       await handoffWait(deadline, () => this.assertProjectBindingCurrent(session));
       this.assertTransitionCurrent(session, generation, epoch, "returning", overlayEpoch);
       const after = host.state();
-      if (!after.ready || !after.loaded || after.processFailed || after.navigationPending ||
+      if (!after.ready || after.processFailed ||
           (after.popupStatus && after.popupStatus !== "none") ||
-          after.navigationGeneration !== before.navigationGeneration ||
           !after.inputGateReady || after.manualInputEnabled) {
+        throw new Error("The current page changed during handoff.");
+      }
+      if (!after.loaded || after.navigationPending ||
+          after.navigationGeneration !== before.navigationGeneration) {
+        if (retryOnNavigation) throw new NavigationChangedDuringHandoffError();
         throw new Error("The current page changed during handoff.");
       }
       if (performance.now() >= deadline) throw new DeadlineError("The browser handoff timed out.");
@@ -2940,6 +3004,38 @@ export class ReferenceBrowserController {
     } catch (error) {
       active = false;
       if (error instanceof OverlayTransitionSupersededError) return this.toState(session);
+      if (error instanceof NavigationChangedDuringHandoffError) {
+        if (this.isCurrent(session) && session.controlEpoch === epoch &&
+            session.controlState === "returning") {
+          const host = session.host;
+          const nativeState = host?.state();
+          if (!host || !nativeState?.ready || nativeState.processFailed) {
+            await this.closeSession(session, "operation-failed");
+            return this.terminalState(session);
+          }
+          if (session.visible && !session.overlayLatchHeld &&
+              !session.overlayHidden && !session.overlayTransition &&
+              nativeState.loaded && !nativeState.manualInputEnabled) {
+            let restored = false;
+            try {
+              if (host.setManualInput(true)) {
+                const afterRestore = host.state();
+                restored = afterRestore.ready && !afterRestore.processFailed &&
+                  afterRestore.inputGateReady && afterRestore.manualInputEnabled;
+              }
+            } catch {
+              restored = false;
+            }
+            if (!restored) {
+              await this.closeSession(session, "operation-failed");
+              return this.terminalState(session);
+            }
+          }
+          session.controlState = "manual";
+          this.emitState(session);
+        }
+        throw error;
+      }
       await this.closeSession(session, "operation-failed");
       return this.terminalState(session);
     } finally {
@@ -4309,3 +4405,4 @@ class FixtureDriverUnavailableError extends Error {}
 
 class OverlayTransitionSupersededError extends Error {}
 class CaptureCancelledError extends Error {}
+class NavigationChangedDuringHandoffError extends Error {}

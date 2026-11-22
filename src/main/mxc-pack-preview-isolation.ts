@@ -58,6 +58,7 @@ export interface PackPreviewIsolationRequestV1 {
   binding: PackPreviewBindingV1;
   generation: number;
   signal: AbortSignal;
+  timeoutMs?: 0;
 }
 
 export interface PackPreviewIsolationPortV1 {
@@ -88,7 +89,7 @@ export interface MxcRequestedPolicyV1 {
 export interface MxcReviewedBackendPortV1 {
   ensureReady?(): Promise<void>;
   checkCapability?(): Promise<{ state: "supported" | "unsupported" | "failed"; reason: string }>;
-  launchHelper(input: { signal: AbortSignal }): Promise<MxcOwnedHelperProcessPortV1>;
+  launchHelper(input: { signal: AbortSignal; timeoutMs?: 0 }): Promise<MxcOwnedHelperProcessPortV1>;
   inspectRequestedPolicy(
     process: MxcOwnedHelperProcessPortV1,
     signal: AbortSignal,
@@ -125,6 +126,7 @@ export function createMxcPackPreviewRequestV1(
   paths: MxcPackPreviewRuntimePathsV1,
   scratchDirectory: string,
   nodeMode = false,
+  timeoutMsOverride?: 0,
 ): ContainerRequest {
   const runtimePaths = paths.appRuntimePaths.map((path) => resolve(path));
   const executablePath = resolve(paths.executablePath);
@@ -169,7 +171,9 @@ export function createMxcPackPreviewRequestV1(
       ingress: { default: "deny", hostLoopback: "deny" },
     },
     ui: { disable: false, clipboard: "none", allowInputInjection: false },
-    timeoutMs: nodeMode ? packLimitsV1.buildDeadlineMs : packLimitsV1.previewDeadlineMs,
+    timeoutMs: timeoutMsOverride === 0
+      ? 0
+      : nodeMode ? packLimitsV1.buildDeadlineMs : packLimitsV1.previewDeadlineMs,
     workingDirectory: scratchPath,
     environment,
     inheritDefaultEnvironment: false,
@@ -237,7 +241,7 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
     }
   }
 
-  async launchHelper(input: { signal: AbortSignal }): Promise<MxcOwnedHelperProcessPortV1> {
+  async launchHelper(input: { signal: AbortSignal; timeoutMs?: 0 }): Promise<MxcOwnedHelperProcessPortV1> {
     if (this.options.runtimeAcceptance !== "accepted") {
       throw new PackPreviewIsolationUnavailableError(
         "runtime-acceptance-pending",
@@ -280,7 +284,7 @@ export class MxcSdkPackPreviewBackend implements MxcReviewedBackendPortV1 {
         throw new PackPreviewIsolationUnavailableError("filesystem-not-confined", "MXC created scratch space outside its owned temporary directory.");
       }
       const command = createPackBuildWorkerCommandV1(paths);
-      const request = createMxcPackPreviewRequestV1(command, paths, scratchDirectory, true);
+      const request = createMxcPackPreviewRequestV1(command, paths, scratchDirectory, true, input.timeoutMs);
       const sdk = await this.loadSdk();
       if (input.signal.aborted) throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
       if (!sdk.getPlatformSupport().isSupported) {
@@ -630,8 +634,12 @@ export class MxcPackPreviewIsolation implements PackPreviewIsolationPortV1 {
       if (request.signal.aborted) {
         throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
       }
+      if (request.timeoutMs !== undefined && request.timeoutMs !== 0) {
+        throw new PackPreviewIsolationUnavailableError("tree-not-owned", "The MXC process lifetime does not match its operation deadline.");
+      }
       process = await this.backend.launchHelper({
         signal: request.signal,
+        ...(request.timeoutMs === 0 ? { timeoutMs: 0 as const } : {}),
       });
       if (this.usedProcessHandles.has(process)) {
         process = undefined;
@@ -643,7 +651,7 @@ export class MxcPackPreviewIsolation implements PackPreviewIsolationPortV1 {
       this.usedProcessHandles.add(process);
       if (request.signal.aborted) throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
       const policy = await this.backend.inspectRequestedPolicy(process, request.signal);
-      this.requireRequestedPolicy(policy, process);
+      this.requireRequestedPolicy(policy, process, request.timeoutMs);
       if (request.signal.aborted) throw new PackPreviewIsolationUnavailableError("cancelled", "The Pack preview launch was cancelled.");
       this.activeProcess = process;
       const identity = randomUUID();
@@ -724,6 +732,7 @@ export class MxcPackPreviewIsolation implements PackPreviewIsolationPortV1 {
   private requireRequestedPolicy(
     policy: MxcRequestedPolicyV1,
     process: MxcOwnedHelperProcessPortV1,
+    timeoutMsOverride?: 0,
   ): void {
     if (!policy || policy.platform !== "win32" ||
         policy.basis !== "sdk-request-and-platform-probe" ||
@@ -776,9 +785,11 @@ export class MxcPackPreviewIsolation implements PackPreviewIsolationPortV1 {
         policy.request.ui.allowInputInjection !== false) {
       throw new PackPreviewIsolationUnavailableError("unsupported-capability", "The MXC request does not keep clipboard and input access denied.");
     }
-    const expectedDeadline = policy.entryIdentity === packBuildWorkerIdentityV1
-      ? packLimitsV1.buildDeadlineMs
-      : packLimitsV1.previewDeadlineMs;
+    const expectedDeadline = timeoutMsOverride === 0 && policy.entryIdentity === packBuildWorkerIdentityV1
+      ? 0
+      : policy.entryIdentity === packBuildWorkerIdentityV1
+        ? packLimitsV1.buildDeadlineMs
+        : packLimitsV1.previewDeadlineMs;
     if (policy.request.timeoutMs !== expectedDeadline) {
       throw new PackPreviewIsolationUnavailableError("tree-not-owned", "The MXC process lifetime does not match its operation deadline.");
     }

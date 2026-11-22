@@ -22,6 +22,8 @@ import { verifyPackBuildWorkerArtifacts } from "../src/main/pack-build-worker-ar
 import { packBuildWorkerEsbuildPath } from "../src/main/pack-build-worker-runtime.js";
 import type { PackDraftPackageV1, PackStore } from "../src/main/pack-store.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
+import type { PackIconCollectionWorkspaceSnapshotV2 } from "../src/shared/pack-icon-collection.js";
+import { packLimitsV1 } from "../src/shared/packs.js";
 import {
   makeBinding,
   makeCandidate,
@@ -57,10 +59,8 @@ test("worker artifact verification accepts package metadata normalized by electr
   const compilerPath = "node_modules/@esbuild/win32-x64/esbuild.exe";
   const boundaryPath = "dist/main/package.json";
   const resvgPaths = [
-    "node_modules/@resvg/resvg-js/package.json",
     "node_modules/@resvg/resvg-js/index.js",
     "node_modules/@resvg/resvg-js/js-binding.js",
-    "node_modules/@resvg/resvg-js-win32-x64-msvc/package.json",
     "node_modules/@resvg/resvg-js-win32-x64-msvc/resvgjs.win32-x64-msvc.node",
   ];
   const worker = Buffer.from("synthetic worker entry");
@@ -83,6 +83,10 @@ test("worker artifact verification accepts package metadata normalized by electr
       await mkdir(path.dirname(path.join(root, ...resvgPath.split("/"))), { recursive: true });
       await writeFile(path.join(root, ...resvgPath.split("/")), worker);
     }
+    await writeFile(path.join(root, "node_modules", "@resvg", "resvg-js", "package.json"),
+      JSON.stringify({ name: "@resvg/resvg-js", version: "2.6.2", main: "index.js", scripts: { install: "install.sh" } }));
+    await writeFile(path.join(root, "node_modules", "@resvg", "resvg-js-win32-x64-msvc", "package.json"),
+      JSON.stringify({ name: "@resvg/resvg-js-win32-x64-msvc", version: "2.6.2", main: "resvgjs.win32-x64-msvc.node", readme: "ignored" }));
     for (const name of runtimeNames) {
       await writeFile(path.join(root, "dist", "main", "pack-runtime", name), worker);
     }
@@ -108,7 +112,16 @@ test("worker artifact verification accepts package metadata normalized by electr
     await writeFile(path.join(root, ...boundaryPath.split("/")), boundary);
     await writeFile(path.join(root, "node_modules", "esbuild", "package.json"),
       JSON.stringify({ version: "0.28.2" }));
+    await writeFile(path.join(root, "node_modules", "@resvg", "resvg-js", "package.json"),
+      JSON.stringify({ name: "@resvg/resvg-js", version: "2.6.2", main: "index.js" }));
+    await writeFile(path.join(root, "node_modules", "@resvg", "resvg-js-win32-x64-msvc", "package.json"),
+      JSON.stringify({ name: "@resvg/resvg-js-win32-x64-msvc", version: "2.6.2", main: "resvgjs.win32-x64-msvc.node" }));
     await verifyPackBuildWorkerArtifacts(root);
+    await writeFile(path.join(root, "node_modules", "@resvg", "resvg-js", "package.json"),
+      JSON.stringify({ name: "@resvg/resvg-js", version: "2.6.1", main: "index.js" }));
+    await assert.rejects(verifyPackBuildWorkerArtifacts(root), /SVG renderer package metadata/);
+    await writeFile(path.join(root, "node_modules", "@resvg", "resvg-js", "package.json"),
+      JSON.stringify({ name: "@resvg/resvg-js", version: "2.6.2", main: "index.js" }));
     await writeFile(path.join(root, ...compilerPath.split("/")), Buffer.from("changed compiler"));
     await assert.rejects(verifyPackBuildWorkerArtifacts(root), /failed integrity validation/);
   } finally {
@@ -576,6 +589,700 @@ test("worker builds restored Buffer-backed Pack files and confirms worker cleanu
   canStop = true;
   await failingService.ensureReady();
 });
+
+test("icon workspace operations list, write, and read bounded task files per MXC call", async () => {
+  const snapshot = createIconSnapshot();
+  const roots: string[] = [];
+  let terminated = 0;
+  const service = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const root = path.join(process.cwd(), `.mxc-icon-workspace-${randomUUID()}`);
+      roots.push(root);
+      await mkdir(root, { recursive: true });
+      const { main, worker } = createPipePair();
+      const task = runPackBuildWorker(worker, {
+        async build() {
+          throw new Error("Icon workspace operations must not run component build.");
+        },
+      }, request.signal, root);
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-mxc-icon-workspace",
+        pipe: main,
+        async terminateAndWait() {
+          await task;
+          terminated += 1;
+          await rm(root, { recursive: true, force: true });
+          return true;
+        },
+      };
+    },
+  }, "accepted");
+  try {
+    const emptyList = await service.operateIconWorkspace(
+      snapshot,
+      [],
+      { kind: "list" },
+      new AbortController().signal,
+    );
+    assert.deepEqual(emptyList.files, []);
+    assert.deepEqual(emptyList.result, { kind: "list", paths: [] });
+
+    const written = await service.operateIconWorkspace(
+      snapshot,
+      emptyList.files,
+      {
+        kind: "write",
+        path: "tasks/extract-icons.mjs",
+        role: "source",
+        content: "export const categorySelector = '[data-category]';\n",
+      },
+      new AbortController().signal,
+    );
+    assert.equal(written.files.length, 1);
+    assert.equal(written.files[0]?.path, "tasks/extract-icons.mjs");
+
+    const listed = await service.operateIconWorkspace(
+      snapshot,
+      written.files,
+      { kind: "list" },
+      new AbortController().signal,
+    );
+    assert.deepEqual(listed.result, {
+      kind: "list",
+      paths: ["tasks/extract-icons.mjs"],
+    });
+
+    const read = await service.operateIconWorkspace(
+      snapshot,
+      listed.files,
+      { kind: "read", path: "tasks/extract-icons.mjs" },
+      new AbortController().signal,
+    );
+    assert.deepEqual(read.result, {
+      kind: "read",
+      path: "tasks/extract-icons.mjs",
+      content: "export const categorySelector = '[data-category]';\n",
+    });
+
+    assert.equal(terminated, 4);
+    for (const root of roots) assert.equal(await pathExists(root), false);
+  } finally {
+    for (const root of roots) await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("icon workspace tools reject invalid, oversized, and out-of-area paths fail-closed", async () => {
+  const snapshot = createIconSnapshot();
+  let launched = 0;
+  const service = new MxcPackBuildWorkerService({
+    async launch() {
+      launched += 1;
+      throw new Error("Unsafe icon workspace paths must not launch MXC.");
+    },
+  }, "accepted");
+
+  for (const pathValue of ["C:\\host.txt", "/host.txt", "../host.txt", "tasks/../../host.txt"]) {
+    await assert.rejects(
+      service.operateIconWorkspace(
+        snapshot,
+        [],
+        { kind: "write", path: pathValue, role: "source", content: "x" },
+        new AbortController().signal,
+      ),
+      /Unsafe Pack path/,
+    );
+  }
+
+  await assert.rejects(
+    service.operateIconWorkspace(
+      snapshot,
+      [],
+      {
+        kind: "write",
+        path: "tasks/too-big.txt",
+        role: "source",
+        content: "a".repeat(packLimitsV1.textBytes + 1),
+      },
+      new AbortController().signal,
+    ),
+  );
+  assert.equal(launched, 0);
+
+  let terminated = 0;
+  const unexpectedOutputService = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const { main, worker } = createPipePair();
+      const task = (async () => {
+        const decoder = new PackBuildWorkerDecoderV1();
+        let ended = false;
+        while (!ended) {
+          const chunk = await worker.read(request.signal);
+          if (!chunk) throw new Error("The request pipe closed.");
+          for (const frame of decoder.push(chunk)) ended = frame.header.kind === "transfer-end";
+        }
+        decoder.finish();
+        const binding = decoder.getBinding()!;
+        const response = serializeForTest({
+          schemaVersion: 1,
+          operation: "write",
+          files: [
+            { path: "tasks/requested.txt", role: "source", content: "ok" },
+            { path: "../outside.txt", role: "source", content: "bad" },
+          ],
+          result: { kind: "write", path: "tasks/requested.txt" },
+        });
+        for (const frame of packBuildWorkerTransferFramesV1(binding, "result", response)) {
+          await worker.write(frame, request.signal);
+        }
+        await worker.close();
+      })();
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-invalid-icon-workspace",
+        pipe: main,
+        async terminateAndWait() {
+          terminated += 1;
+          await task;
+          return true;
+        },
+      };
+    },
+  }, "accepted");
+
+  await assert.rejects(
+    unexpectedOutputService.operateIconWorkspace(
+      snapshot,
+      [],
+      { kind: "write", path: "tasks/requested.txt", role: "source", content: "ok" },
+      new AbortController().signal,
+    ),
+    /Unsafe Pack path/,
+  );
+  assert.equal(terminated, 1);
+});
+
+test("icon workspace runner executes in per-call scratch directory with minimal env and extracts only out/ after cleanup", async () => {
+  const snapshot = createIconSnapshot();
+  const roots: string[] = [];
+  const launchedTimeouts: Array<number | undefined> = [];
+  let terminated = 0;
+  const previousSecret = process.env.DEMO_CREATOR_TEST_HOST_SECRET;
+  process.env.DEMO_CREATOR_TEST_HOST_SECRET = "host-secret-canary";
+  const service = new MxcPackBuildWorkerService({
+    async launch(request) {
+      launchedTimeouts.push(request.timeoutMs);
+      const root = path.join(process.cwd(), `.mxc-icon-run-${randomUUID()}`);
+      roots.push(root);
+      await mkdir(root, { recursive: true });
+      const { main, worker } = createPipePair();
+      const task = runPackBuildWorker(worker, {
+        async build() {
+          throw new Error("Icon workspace runner must not run component build.");
+        },
+      }, request.signal, root);
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-mxc-icon-runner",
+        pipe: main,
+        async terminateAndWait() {
+          await task;
+          terminated += 1;
+          await rm(root, { recursive: true, force: true });
+          return true;
+        },
+      };
+    },
+  }, "accepted");
+  try {
+    const files = [
+      {
+        path: "tasks/data.json",
+        role: "tokens" as const,
+        content: '{"count":2}',
+      },
+      {
+        path: "tasks/run.mjs",
+        role: "source" as const,
+        content: [
+          "import { readFileSync, writeFileSync } from 'node:fs';",
+          "const data = JSON.parse(readFileSync('tasks/data.json', 'utf8'));",
+          "writeFileSync('scratch-ignored.txt', 'must-not-extract');",
+          "writeFileSync('out/summary.json', JSON.stringify({",
+          "  cwd: process.cwd(),",
+          "  hasHostSecret: 'DEMO_CREATOR_TEST_HOST_SECRET' in process.env,",
+          "  hasAppPackage: 'DEMO_CREATOR_APP_PACKAGE_PATH' in process.env,",
+          "  count: data.count,",
+          "}));",
+          "console.log('runner-ok');",
+        ].join("\n"),
+      },
+    ];
+    const result = await service.runIconWorkspace(
+      snapshot,
+      files,
+      "tasks/run.mjs",
+      new AbortController().signal,
+    );
+    assert.equal(result.exitCode, 0);
+    assert.match(result.stdout, /runner-ok/);
+    assert.equal(result.outputs.length, 1);
+    assert.equal(result.outputs[0]?.path, "out/summary.json");
+    const parsed = JSON.parse(result.outputs[0]!.content);
+    assert.equal(parsed.cwd, roots[0]);
+    assert.notEqual(parsed.cwd, process.cwd());
+    assert.equal(parsed.hasHostSecret, false);
+    assert.equal(parsed.hasAppPackage, false);
+    assert.equal(parsed.count, 2);
+    assert.deepEqual(launchedTimeouts, [0]);
+    assert.equal(terminated, 1);
+    assert.equal(await pathExists(roots[0]!), false);
+  } finally {
+    if (previousSecret === undefined) delete process.env.DEMO_CREATOR_TEST_HOST_SECRET;
+    else process.env.DEMO_CREATOR_TEST_HOST_SECRET = previousSecret;
+    for (const root of roots) await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("icon workspace runner fails closed on unsafe entrypoints, cancellation cleanup failure, and invalid outputs", async () => {
+  const snapshot = createIconSnapshot();
+  let launched = 0;
+  const noLaunchService = new MxcPackBuildWorkerService({
+    async launch() {
+      launched += 1;
+      throw new Error("Unsafe runner entrypoints must not launch MXC.");
+    },
+  }, "accepted");
+
+  const validFiles = [{ path: "tasks/run.mjs", role: "source" as const, content: "console.log(1);" }];
+  for (const entrypoint of ["../escape.mjs", "out/evil.mjs", "tasks/data.txt", "tasks/missing.mjs"]) {
+    await assert.rejects(
+      noLaunchService.runIconWorkspace(snapshot, validFiles, entrypoint, new AbortController().signal),
+    );
+  }
+  assert.equal(launched, 0);
+
+  // Cancellation + unconfirmed cleanup blocks reuse until process tree stops.
+  let canStop = false;
+  const controller = new AbortController();
+  const cancelRoot = path.join(process.cwd(), `.mxc-icon-cancel-${randomUUID()}`);
+  await mkdir(cancelRoot, { recursive: true });
+  const cancelService = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const { main, worker } = createPipePair();
+      const workerTask = runPackBuildWorker(worker, {
+        async build() { throw new Error("not used"); },
+      }, request.signal, cancelRoot).catch(() => undefined);
+      setTimeout(() => controller.abort(), 20);
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-cancel-runner",
+        pipe: main,
+        async terminateAndWait() {
+          if (!canStop) return false;
+          await workerTask;
+          await rm(cancelRoot, { recursive: true, force: true });
+          return true;
+        },
+      };
+    },
+  }, "accepted");
+  try {
+    await assert.rejects(
+      cancelService.runIconWorkspace(
+        snapshot,
+        [{ path: "tasks/wait.mjs", role: "source", content: "setTimeout(() => {}, 5000);" }],
+        "tasks/wait.mjs",
+        controller.signal,
+      ),
+      (error: unknown) => error instanceof Error && "code" in error && error.code === "cleanup-unconfirmed",
+    );
+    await assert.rejects(cancelService.ensureReady(), /previous Pack build worker/);
+    canStop = true;
+    await cancelService.ensureReady();
+    assert.equal(await pathExists(cancelRoot), false);
+  } finally {
+    await rm(cancelRoot, { recursive: true, force: true });
+  }
+
+  // Output validation rejects paths outside out/.
+  let badOutTerminated = 0;
+  const badOutService = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const { main, worker } = createPipePair();
+      const task = (async () => {
+        const decoder = new PackBuildWorkerDecoderV1();
+        let ended = false;
+        while (!ended) {
+          const chunk = await worker.read(request.signal);
+          if (!chunk) throw new Error("The request pipe closed.");
+          for (const frame of decoder.push(chunk)) ended = frame.header.kind === "transfer-end";
+        }
+        decoder.finish();
+        const binding = decoder.getBinding()!;
+        const response = serializeForTest({
+          schemaVersion: 1,
+          entrypoint: "tasks/run.mjs",
+          exitCode: 0,
+          stdout: "",
+          stderr: "",
+          outputs: [{ path: "tasks/outside-out.json", content: "{}" }],
+        });
+        for (const frame of packBuildWorkerTransferFramesV1(binding, "result", response)) {
+          await worker.write(frame, request.signal);
+        }
+        await worker.close();
+      })();
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-bad-out-runner",
+        pipe: main,
+        async terminateAndWait() {
+          badOutTerminated += 1;
+          await task;
+          return true;
+        },
+      };
+    },
+  }, "accepted");
+  await assert.rejects(
+    badOutService.runIconWorkspace(snapshot, validFiles, "tasks/run.mjs", new AbortController().signal),
+    /invalid output path/,
+  );
+  assert.equal(badOutTerminated, 1);
+});
+
+test("icon workspace runner rejects deep trees, overlong output paths, and hard-linked output files", async () => {
+  const snapshot = createIconSnapshot();
+  const roots: string[] = [];
+  const workerErrors: unknown[] = [];
+  const service = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const root = path.join(process.cwd(), `.mxc-icon-bounds-${randomUUID()}`);
+      roots.push(root);
+      await mkdir(root, { recursive: true });
+      const { main, worker } = createPipePair();
+      const task = runPackBuildWorker(worker, {
+        async build() { throw new Error("not used"); },
+      }, request.signal, root).catch((error) => {
+        workerErrors.push(error);
+      });
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-mxc-icon-bounds",
+        pipe: main,
+        async terminateAndWait() {
+          await task;
+          await rm(root, { recursive: true, force: true });
+          return true;
+        },
+      };
+    },
+  }, "accepted");
+
+  try {
+    // 1. Deep directory tree (>16 levels) fails incrementally during traversal.
+    await assert.rejects(
+      service.runIconWorkspace(
+        snapshot,
+        [{
+          path: "tasks/deep.mjs",
+          role: "source",
+          content: [
+            "import { mkdirSync, writeFileSync } from 'node:fs';",
+            "const dir = 'out/' + Array.from({ length: 18 }, (_, i) => `d${i}`).join('/');",
+            "mkdirSync(dir, { recursive: true });",
+            "writeFileSync(`${dir}/file.txt`, 'x');",
+          ].join("\n"),
+        }],
+        "tasks/deep.mjs",
+        new AbortController().signal,
+      ),
+    );
+
+    // 2. Overlong output path (>240 chars) fails incrementally during traversal.
+    await assert.rejects(
+      service.runIconWorkspace(
+        snapshot,
+        [{
+          path: "tasks/longpath.mjs",
+          role: "source",
+          content: [
+            "import { writeFileSync } from 'node:fs';",
+            "writeFileSync('out/' + 'a'.repeat(237), 'x');",
+          ].join("\n"),
+        }],
+        "tasks/longpath.mjs",
+        new AbortController().signal,
+      ),
+    );
+
+    // 3. Hard-linked file inside out/ (nlink !== 1) is rejected during output extraction.
+    await assert.rejects(
+      service.runIconWorkspace(
+        snapshot,
+        [
+          { path: "tasks/secret.txt", role: "tokens", content: "staged-input" },
+          {
+            path: "tasks/hardlink.mjs",
+            role: "source",
+            content: [
+              "import { linkSync } from 'node:fs';",
+              "linkSync('tasks/secret.txt', 'out/linked.txt');",
+            ].join("\n"),
+          },
+        ],
+        "tasks/hardlink.mjs",
+        new AbortController().signal,
+      ),
+    );
+
+    // 4. Sparse oversized file inside out/ is rejected via handle.stat() and bounded handle read.
+    await assert.rejects(
+      service.runIconWorkspace(
+        snapshot,
+        [{
+          path: "tasks/sparse.mjs",
+          role: "source",
+          content: [
+            "import { closeSync, ftruncateSync, openSync } from 'node:fs';",
+            "const fd = openSync('out/sparse.txt', 'w');",
+            `ftruncateSync(fd, ${packLimitsV1.textBytes + 1});`,
+            "closeSync(fd);",
+          ].join("\n"),
+        }],
+        "tasks/sparse.mjs",
+        new AbortController().signal,
+      ),
+    );
+
+    // 5. Large number of empty directories under out/ is rejected by total entry cap.
+    await assert.rejects(
+      service.runIconWorkspace(
+        snapshot,
+        [{
+          path: "tasks/empty-dirs.mjs",
+          role: "source",
+          content: [
+            "import { mkdirSync } from 'node:fs';",
+            `for (let i = 0; i <= ${packLimitsV1.files}; i += 1) mkdirSync(\`out/d\${i}\`);`,
+          ].join("\n"),
+        }],
+        "tasks/empty-dirs.mjs",
+        new AbortController().signal,
+      ),
+    );
+
+    // 6. Replacing out/ with a junction or creating a nested junction inside out/ is rejected.
+    await assert.rejects(
+      service.runIconWorkspace(
+        snapshot,
+        [
+          { path: "tasks/secret.txt", role: "tokens", content: "staged-input" },
+          {
+            path: "tasks/root-junction.mjs",
+            role: "source",
+            content: [
+              "import { rmSync, symlinkSync } from 'node:fs';",
+              "rmSync('out', { recursive: true, force: true });",
+              "symlinkSync('tasks', 'out', 'junction');",
+            ].join("\n"),
+          },
+        ],
+        "tasks/root-junction.mjs",
+        new AbortController().signal,
+      ),
+      /Pack build worker failed/,
+    );
+    assert.match(String(workerErrors.at(-1)), /output directory is invalid/);
+    await assert.rejects(
+      service.runIconWorkspace(
+        snapshot,
+        [
+          { path: "tasks/secret.txt", role: "tokens", content: "staged-input" },
+          {
+            path: "tasks/nested-junction.mjs",
+            role: "source",
+            content: [
+              "import { symlinkSync } from 'node:fs';",
+              "symlinkSync('tasks', 'out/linked-dir', 'junction');",
+            ].join("\n"),
+          },
+        ],
+        "tasks/nested-junction.mjs",
+        new AbortController().signal,
+      ),
+      /Pack build worker failed/,
+    );
+    assert.match(String(workerErrors.at(-1)), /workspace contains a link/);
+  } finally {
+    for (const root of roots) await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("icon workspace runner forwards only increasing declared progress milestones and ignores stdout", async () => {
+  const snapshot = createIconSnapshot();
+  const roots: string[] = [];
+  const progressEvents: Array<[number, number]> = [];
+  const service = new MxcPackBuildWorkerService({
+    async launch(request) {
+      const root = path.join(process.cwd(), `.mxc-icon-progress-${randomUUID()}`);
+      roots.push(root);
+      await mkdir(root, { recursive: true });
+      const { main, worker } = createPipePair();
+      const task = runPackBuildWorker(worker, {
+        async build() { throw new Error("not used"); },
+      }, request.signal, root);
+      return {
+        binding: request.binding,
+        generation: request.generation,
+        identity: "synthetic-mxc-icon-progress",
+        pipe: main,
+        async terminateAndWait() {
+          await task;
+          await rm(root, { recursive: true, force: true });
+          return true;
+        },
+      };
+    },
+  }, "accepted");
+
+  try {
+    const result = await service.runIconWorkspace(
+      snapshot,
+      [{
+        path: "tasks/progress.mjs",
+        role: "source",
+        content: [
+          "import { writeFileSync, writeSync } from 'node:fs';",
+          "const fd = Number(process.env.PACK_TASK_PROGRESS_FD);",
+          "console.log('{\"completed\":99,\"total\":100}');",
+          "writeSync(fd, 'not-json\\n');",
+          "writeSync(fd, JSON.stringify({ completed: 0, total: 3 }) + '\\n');",
+          "writeSync(fd, JSON.stringify({ completed: 1, total: 2049 }) + '\\n');",
+          "writeSync(fd, JSON.stringify({ completed: 1, total: 3 }) + '\\n');",
+          "writeSync(fd, JSON.stringify({ completed: 1, total: 3 }) + '\\n');",
+          "writeSync(fd, JSON.stringify({ completed: 2, total: 4 }) + '\\n');",
+          "writeSync(fd, JSON.stringify({ completed: 5, total: 3 }) + '\\n');",
+          "writeSync(fd, JSON.stringify({ completed: 3, total: 3 }) + '\\n');",
+          "writeFileSync('out/done.json', '{\"ok\":true}');",
+        ].join("\n"),
+      }],
+      "tasks/progress.mjs",
+      new AbortController().signal,
+      undefined,
+      (completed, total) => progressEvents.push([completed, total]),
+    );
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(progressEvents, [[1, 3], [3, 3]]);
+    assert.deepEqual(result.outputs, [{ path: "out/done.json", content: '{"ok":true}' }]);
+
+    // Host relay rejects changing total in progress frames from a compromised worker.
+    const badProgressService = new MxcPackBuildWorkerService({
+      async launch(request) {
+        const { main, worker } = createPipePair();
+        const task = (async () => {
+          const decoder = new PackBuildWorkerDecoderV1();
+          let ended = false;
+          while (!ended) {
+            const chunk = await worker.read(request.signal);
+            if (!chunk) throw new Error("The request pipe closed.");
+            for (const frame of decoder.push(chunk)) ended = frame.header.kind === "transfer-end";
+          }
+          decoder.finish();
+          const binding = decoder.getBinding()!;
+          await worker.write(encodePackBuildWorkerFrameV1({
+            schemaVersion: 1, binding, kind: "progress", completed: 1, total: 3,
+          }), request.signal);
+          await worker.write(encodePackBuildWorkerFrameV1({
+            schemaVersion: 1, binding, kind: "progress", completed: 2, total: 5,
+          }), request.signal);
+          await worker.close();
+        })();
+        return {
+          binding: request.binding,
+          generation: request.generation,
+          identity: "synthetic-bad-progress",
+          pipe: main,
+          async terminateAndWait() {
+            await task;
+            return true;
+          },
+        };
+      },
+    }, "accepted");
+    const relayed: Array<[number, number]> = [];
+    await assert.rejects(
+      badProgressService.runIconWorkspace(
+        snapshot,
+        [{ path: "tasks/progress.mjs", role: "source", content: "console.log(1);" }],
+        "tasks/progress.mjs",
+        new AbortController().signal,
+        undefined,
+        (completed, total) => relayed.push([completed, total]),
+      ),
+      /progress frame is invalid/,
+    );
+    assert.deepEqual(relayed, [[1, 3]]);
+
+    // >4KB valid progress burst in one write forwards all milestones including the final one.
+    const burstEvents: Array<[number, number]> = [];
+    const burstResult = await service.runIconWorkspace(
+      snapshot,
+      [{
+        path: "tasks/burst-progress.mjs",
+        role: "source",
+        content: [
+          "import { writeFileSync, writeSync } from 'node:fs';",
+          "const fd = Number(process.env.PACK_TASK_PROGRESS_FD);",
+          "const total = 200;",
+          "const lines = Array.from({ length: total }, (_, i) => JSON.stringify({ completed: i + 1, total })).join('\\n') + '\\n';",
+          "if (Buffer.byteLength(lines) <= 4096) throw new Error('Expected >4KB burst');",
+          "writeSync(fd, lines);",
+          "writeFileSync('out/burst.json', '{\"ok\":true}');",
+        ].join("\n"),
+      }],
+      "tasks/burst-progress.mjs",
+      new AbortController().signal,
+      undefined,
+      (completed, total) => burstEvents.push([completed, total]),
+    );
+    assert.equal(burstResult.exitCode, 0);
+    assert.equal(burstEvents.length, 200);
+    assert.deepEqual(burstEvents.at(-1), [200, 200]);
+  } finally {
+    for (const root of roots) await rm(root, { recursive: true, force: true });
+  }
+});
+
+function createIconSnapshot(): PackIconCollectionWorkspaceSnapshotV2 {
+  return {
+    schemaVersion: 2,
+    kind: "icon-collection",
+    workspaceId: "icon-workspace-main",
+    revision: 1,
+    brief: {
+      schemaVersion: 2,
+      contentType: "icon-collection",
+      product: { productId: "icon-pack-sample", name: "Sample Icons" },
+      version: "1.0.0",
+      intendedContents: "Sample icon collection",
+      sourceIds: [],
+    },
+    sources: [],
+    references: [],
+    assets: [],
+    candidate: null,
+    creationTask: null,
+    findings: [],
+  };
+}
 
 async function createCandidateSnapshot(): Promise<PackWorkspaceSnapshotV1> {
   const initial = makeWorkspace();

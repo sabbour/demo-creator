@@ -49,13 +49,25 @@ per-Pack-session approval as the browser boundary:
   port. Recheck when navigation or a redirect changes the origin. Do not expose
   the new page or act on it under the old approval.
 - For an unapproved origin, the [approval manager](../../src/main/browser-agent-ipc.ts)
-  shows the exact origin in an approval dialog. The dialog has no timeout.
-  It stays open until the user approves or denies access, the owning request
-  is canceled, or the owning window closes. Denial, cancellation, or window
-  closure stops the requested operation. A new Pack session starts without
-  the previous session's approvals.
+  shows the exact origin in the app's native approval dialog. The dialog has
+  no timeout. It stays open until the user approves or denies access, the
+  owning request is canceled, or the owning window closes. Denial,
+  cancellation, or window closure stops the requested operation. A new Pack
+  session starts without the previous session's approvals.
+- Only the native dialog grants browser-origin approval. The Pack agent
+  waits for the dialog's result and never asks for or accepts approval in Chat.
+  Chat replies and buttons send messages; they do not grant browser access.
+  After denial, the agent reports the blocker without retrying or asking to
+  retry. It waits for a fresh user request, which still goes through the
+  browser-origin approval check.
 - Approval authorizes existing browser operations for that origin. It grants no
   workspace network access, host command execution, or new canvas authority.
+
+### Browser sharing indicator
+
+Show a subtle glow on the Browser surface only while it is shared with the
+Pack agent and the agent can control it. An open, unshared Browser does not
+glow. Remove the glow when sharing ends or the Browser closes.
 
 ### Pack Chat tool flow
 
@@ -66,13 +78,31 @@ The worker service rejects a new call while another call is active.
 | Pack Chat | MXC tools | Inputs and results |
 | --- | --- | --- |
 | Component | `pack_workspace_list`, `pack_workspace_read`, `pack_workspace_write`, `pack_build` | List returns file paths, roles, and sizes. Read and write each take one Pack-relative path. Write accepts bounded text and requires a role for a new file. Build takes no arguments and runs the fixed component compiler. |
-| Icon | `pack_build` | Build takes no arguments. The worker packages the selected icons from host-staged icon and license data. The host presents the resulting candidate for review. Icon Pack Chat has no workspace list, read, or write tools. |
+| Icon | `pack_workspace_list`, `pack_workspace_read`, `pack_workspace_write`, `pack_workspace_run`, `pack_build` | Use the same bounded file operations as Component Pack Chat for task-specific files. Run takes one `entrypoint`: a workspace-relative path to a `.js`, `.mjs`, or `.cjs` file outside `out/`. Each run uses a fresh MXC worker and returns bounded outputs from `out/`. Build takes no arguments. The worker packages the selected icons using host-staged icon and license data and validated task files. The host presents the resulting candidate for review. |
 
 The host keeps the component candidate between calls. Each list, read, or
 write call stages that candidate's bounded file inventory in fresh scratch
 space through the anonymous worker pipe. After validation, a write updates
-the host-owned candidate for the next call. The worker accepts no shell
-commands or arbitrary programs.
+the host-owned candidate for the next call.
+
+Icon Pack Chat creates or updates task-specific files at runtime. For each
+call, the host stages the task's validated file inventory in a fresh MXC
+scratch directory. The worker writes only inside that directory. The host
+keeps validated file changes for later calls in the same task, not the
+scratch directory. Production source does not contain IconCloud-specific
+logic. Use the same file tools and validation for every icon source.
+
+### Pack Chat idle timeout
+
+Start a 120-second inactivity timer when a Pack Chat request starts. Reset
+the timer when the request makes real progress, such as new model output or
+a tool reporting that it finished a step. Keep the request running while
+progress continues. A busy status without progress does not reset the timer.
+
+After 120 seconds without progress, stop the Pack Chat request and cancel
+its browser work. Dismiss any browser approval dialog that belongs to the
+canceled request and clear the status that shows its browser work as active.
+The approval dialog has no timer of its own.
 
 ## Contracts and boundaries
 
@@ -82,6 +112,12 @@ Define the Pack tool handlers in Electron main's Pack workspace registration
 code. Electron main owns task binding and workspace state. The agent supplies a
 bounded operation, not a launch policy, environment, host destination, or a
 request for expanded access.
+
+Run task-authored code only inside the fresh MXC worker for that call. The host
+selects the runner under the policy below and never accepts shell commands or
+an executable selected by the agent. The host stages code as data and never
+executes it, even if the worker cannot start or the run fails.
+Pack preview keeps its separate isolation boundary.
 
 Use the existing per-call
 [`MxcSdkPackPreviewBackend`](../../src/main/mxc-pack-preview-isolation.ts) and
@@ -100,9 +136,18 @@ fails, reject the call before starting the worker.
 
 The host receives a bounded response through the anonymous worker pipe. It
 buffers the response, closes the pipe, and waits for the MXC lease to confirm
-process-tree termination and scratch directory removal. Then it decodes and
-validates the response. For component workspace writes, it rejects unexpected
-paths, roles, files, or sizes before applying file changes to the candidate.
+process-tree termination and scratch directory removal. Then it decodes the
+response, validates the outputs, and extracts only valid files. For component
+workspace writes, it rejects unexpected paths, roles, files, or sizes before
+applying file changes to the candidate.
+For icon workspace writes, the host uses the same bounded validation and
+extraction path. It rejects results with invalid paths or roles, unexpected
+files, files outside the designated output area, or files that exceed the
+size limits. It applies only validated changes to the task's file inventory.
+Apply the same checks to outputs from `pack_workspace_run`. Extract only
+files reported in the bounded response from `out/`, within the file count and
+size limits. Reject linked files and paths that leave `out/`. The host
+does not execute submitted code or extracted files.
 
 For component Packs, use
 [`validatePackPackageBytes`](../../src/shared/pack-validation.ts). For icon
@@ -111,8 +156,8 @@ each selected original icon to its source hash. Treat output as data: the
 extractor does not execute generated code. Recheck task ownership before
 publishing and copy only the validated bytes into the Pack store through the
 host's Pack workflow. Invalid, oversized, failed, or stale results leave the
-Pack store unchanged. Import does not accept a draft or grant permission to
-preview it outside isolation.
+Pack store unchanged. Present a validated candidate for user review. Import does
+not accept a draft or grant permission to preview it outside isolation.
 
 ### Pack Chat indicator
 
@@ -153,14 +198,18 @@ Windows tests cover OS enforcement.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Component Pack Chat can create and build a template offline. | List, read, and write files, then build the component candidate. Verify each call uses a fresh sandbox process and the build uses the validated file changes. | Planned |
-| Icon Pack Chat can package staged icons offline. | Stage test icons and license data on the host. Run `pack_build` and verify that a fresh sandbox process produces a candidate for review. Confirm that icon chat exposes no workspace file tools. | Planned |
+| Icon Pack Chat can write task files and package staged icons offline. | Stage test icons and license data on the host. Use the bounded tools to write, list, and read a task file across fresh workers. Verify that the host rejects invalid paths, oversized files, and files outside the designated output area without applying changes. Run `pack_build` and verify that a fresh worker uses the validated files to produce a candidate for user review without accepting the Pack. | Planned |
 | The installed Windows app includes the worker artifacts for both paths. | Install the production package and run the component and icon workflows through their worker artifact and policy gates. | Planned |
 | Workspace commands and child processes cannot write outside the workspace or access host credentials. | In the packaged app, check that workspace writes succeed and writes to synthetic files outside it fail and leave the files unchanged. Verify host environment and profile canaries are absent, tool binaries are read-only, and clipboard and input injection are denied. | Planned |
 | The sandbox has no network access. | In the packaged app, check outbound connections, inbound reachability, and host loopback against controlled endpoints. Verify that no connection succeeds. | Planned |
 | Workspace execution fails closed. | Simulate missing MXC, an unsupported tier, a failed probe, and a launch error. Verify a clear tool error, no host execution, and no store write. Confirm the unsupported-tier behavior on a representative Windows configuration. | Planned |
+| Task-authored code runs only in the per-call MXC worker. | Run synthetic code that produces a bounded file and starts a child process. Verify that the code runs in the worker and that the host waits for the child to stop before validating and extracting the file. Use synthetic probes to check that the code cannot reach the network, disallowed host paths, or host credentials. Reject oversized or out-of-area output. Verify no host execution on success or failure and no Pack acceptance without user review. | Planned |
 | Only validated output reaches the Pack store. | Accept a valid package after process-tree exit. Reject invalid, oversized, out-of-area, linked, failed, canceled, and stale output. Verify the store is unchanged on rejection and the host does not execute output. | Planned |
 | Per-call cleanup stops the whole process tree and removes the scratch directory. | Complete and cancel calls with test child processes. Verify all processes stop before deletion. Simulate termination and deletion failures; check that cleanup can retry without import or reuse. | Planned |
 | Browser approval preserves SSO and gates the exact origin for each Pack session. | On an approved test site, verify Windows SSO and allow a read or action after approval. Wait more than 60 seconds without answering and verify that the dialog stays open. Verify that approval, denial, cancellation of the owning request, and closure of the owning window each dismiss the dialog. Verify that the tool neither returns page data nor acts before approval, after denial, cancellation, or closure, or on a new origin until the user approves it. Verify that a new session prompts again. | Planned |
+| Only the native dialog grants browser-origin approval. | Deny access and verify that Chat reports the blocker without an approval or retry question, a retry button, or another browser attempt. Verify that a Chat reply cannot grant access and that a fresh request for the denied origin still requires native approval. | Planned |
+| Pack Chat stays active while work progresses and stops when idle. | Use a fixture with a controlled clock. Send model output and tool progress less than 120 seconds apart. Verify that each resets the timer and the request runs for more than 120 seconds in total. Stop progress but leave the busy status on. Verify that the request stops 120 seconds after the last progress. Exercise the timeout with active browser work and with a pending browser approval. Verify that the browser work stops, the dialog closes if open, and the browser status no longer shows the request as active. | Planned |
+| The Browser glow shows that the Browser is shared with and controllable by the Pack agent. | Open the Browser without sharing and verify there is no glow. Share it and verify a subtle glow appears when the agent can control it. Verify there is no glow if the Browser is shared but the agent cannot control it. Verify the glow disappears when sharing ends and when the Browser closes while shared. | Planned |
 | The Pack Chat indicator reports workspace isolation, not build or preview. | Exercise idle, active, unavailable, and task-switch states. Run build and preview alone and verify they do not activate the Pack workspace indicator. Check its accessible text. | Planned |
 
 ## Rollout and compatibility

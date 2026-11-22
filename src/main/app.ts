@@ -699,6 +699,8 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
       window.webContents.send(packCreatorIpcChannels.chatToolStatusChanged, status);
     }
   },
+  onToolProgress: (toolCallId, completed, total) =>
+    copilot.reportBrowserToolProgress(toolCallId, completed, total),
   onIntakeSnapshot: (window, state) => {
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
       window.webContents.send(packCreatorIpcChannels.intakeChanged, state);
@@ -1354,6 +1356,8 @@ function createWindow(): void {
       referenceBrowser.viewportChanged(window as ReferenceBrowserWindow, browserId),
     requestOriginApproval: ({ origin, signal }) =>
       browserOriginApprovals.requestApproval(window, origin, signal),
+    onToolProgress: (toolCallId, completed, total) =>
+      copilot.reportBrowserToolProgress(toolCallId, completed, total),
     openTarget: async (address, expectedOwner, isCurrent) => {
       if (!isAllowedPublicReferenceUrl(address)) {
         throw new Error("Use a public HTTP or HTTPS website address.");
@@ -1411,7 +1415,7 @@ function createWindow(): void {
           current,
         ),
         returnControl: () =>
-          referenceBrowser.returnControlForAgent(referenceWindow, opened.browserId),
+          referenceBrowser.returnControlForAgent(referenceWindow, opened.browserId, undefined, isCurrent),
         state: () => referenceBrowser.stateV3(referenceWindow, opened.browserId),
         restoreManual: (expectedControlEpoch) =>
           referenceBrowser.takeOver(

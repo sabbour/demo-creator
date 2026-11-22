@@ -63,6 +63,7 @@ test("browser success status is hidden while loading and failure feedback remain
     m1dReferenceBrowserState: {
       kind: "ready",
       browserId: "browser",
+      active: true,
       visible: true,
       overlayHidden: false,
       controlState: "app",
@@ -92,6 +93,89 @@ test("browser success status is hidden while loading and failure feedback remain
   update();
   assert.equal(status.hidden, false);
   assert.equal(status.textContent, "Opening the page…");
+});
+
+test("shared browser glows only while the agent controls that browser", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const styles = await readFile("src/renderer/styles.css", "utf8");
+  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((item) =>
+    ts.isFunctionDeclaration(item) && item.name?.text === "updateM1dReferenceBrowserPanel");
+  assert.ok(declaration);
+  let glow = false;
+  const viewport = {
+    classList: {
+      toggle: (name: string, force: boolean) => {
+        assert.equal(name, "is-agent-controlled");
+        glow = force;
+        return force;
+      },
+    },
+  };
+  const context = {
+    document: {
+      querySelector: (selector: string) =>
+        selector === "#m1d-reference-browser-viewport" ? viewport : null,
+    },
+    m1dPageAcquisitionRequest: null,
+    m1dCancelledPageRequestId: null,
+    m1dReferenceBrowserState: {
+      kind: "ready",
+      browserId: "browser",
+      active: true,
+      visible: true,
+      overlayHidden: false,
+      controlState: "app",
+      popupGeneration: "",
+      navigationStatus: "loaded",
+    },
+    m1dBrowserNotice: "",
+    m1dBrowserAgentState: {
+      sharing: true,
+      browserId: "browser",
+      error: null as string | null,
+    },
+    m1dBrowserOperationPending: false,
+    packScreen: false,
+    packOwner: null,
+    packIntakeState: null,
+    updateFluentButton: () => {},
+  };
+  const code = ts.transpileModule(declaration.getText(), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+  }).outputText;
+  const update = runInNewContext(`${code}; updateM1dReferenceBrowserPanel`, context) as () => void;
+
+  update();
+  assert.equal(glow, true);
+
+  context.m1dBrowserAgentState.sharing = false;
+  update();
+  assert.equal(glow, false);
+
+  context.m1dBrowserAgentState.sharing = true;
+  context.m1dBrowserAgentState.error = "The agent lost control of the browser.";
+  update();
+  assert.equal(glow, false);
+
+  context.m1dBrowserAgentState.error = null;
+  context.m1dBrowserAgentState.sharing = true;
+  context.m1dBrowserAgentState.browserId = "other-browser";
+  update();
+  assert.equal(glow, false);
+
+  context.m1dBrowserAgentState.browserId = "browser";
+  context.m1dReferenceBrowserState.kind = "stopped";
+  update();
+  assert.equal(glow, false);
+
+  context.m1dReferenceBrowserState.kind = "ready";
+  context.m1dReferenceBrowserState.active = true;
+  context.m1dReferenceBrowserState.visible = false;
+  update();
+  assert.equal(glow, false);
+
+  assert.match(styles, /\.reference-browser-viewport\.is-agent-controlled\s*\{[^}]*box-shadow:[^}]*var\(--colorBrandStroke1\)[^}]*var\(--colorBrandBackground\)/s);
 });
 
 test("cleanup retry is inside the browser status area", async () => {

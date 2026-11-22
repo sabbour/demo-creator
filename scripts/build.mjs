@@ -168,10 +168,9 @@ if (process.platform === "win32") {
     "dist/main/package.json",
     "node_modules/@esbuild/win32-x64/esbuild.exe",
     ...runtimeArtifacts,
-    ...(await listFiles(resolve(root, "node_modules", "@resvg", "resvg-js")))
-      .map((path) => relative(root, path).split(sep).join("/")),
-    ...(await listFiles(resolve(root, "node_modules", "@resvg", "resvg-js-win32-x64-msvc")))
-      .map((path) => relative(root, path).split(sep).join("/")),
+    "node_modules/@resvg/resvg-js/index.js",
+    "node_modules/@resvg/resvg-js/js-binding.js",
+    "node_modules/@resvg/resvg-js-win32-x64-msvc/resvgjs.win32-x64-msvc.node",
   ];
   const compilerVersion = JSON.parse(await readFile(resolve(root, "node_modules", "esbuild", "package.json"), "utf8")).version;
   await writeFile(resolve(output, "main", "pack-build-worker.manifest.json"), JSON.stringify({

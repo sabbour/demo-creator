@@ -19,7 +19,7 @@ export interface BrowserAgentIpcOptions {
 export class BrowserOriginApprovalManager {
   private readonly pending = new Map<string, {
     window: BrowserWindow;
-    finish: (approved: boolean) => void;
+    finish: (approved: boolean, notifyRenderer?: boolean) => void;
   }>();
 
   requestApproval(
@@ -33,12 +33,16 @@ export class BrowserOriginApprovalManager {
     const requestId = randomUUID();
     return new Promise<boolean>((resolve) => {
       let settled = false;
-      const finish = (approved: boolean) => {
+      const finish = (approved: boolean, notifyRenderer = true) => {
         if (settled) return;
         settled = true;
         signal?.removeEventListener("abort", onAbort);
         window.removeListener("closed", onClosed);
         this.pending.delete(requestId);
+        if (notifyRenderer && !approved && !window.isDestroyed() &&
+            !window.webContents.isDestroyed()) {
+          window.webContents.send(browserAgentChannels.originApprovalCancelled, requestId);
+        }
         resolve(approved);
       };
       const onAbort = () => finish(false);
@@ -60,7 +64,7 @@ export class BrowserOriginApprovalManager {
   resolve(window: BrowserWindow, requestId: string, approved: boolean): void {
     const entry = this.pending.get(requestId);
     if (!entry || entry.window !== window) return;
-    entry.finish(approved);
+    entry.finish(approved, false);
   }
 }
 

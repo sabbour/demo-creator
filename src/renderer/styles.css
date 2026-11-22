@@ -634,11 +634,11 @@ summary:focus-visible {
 
 .canvas-tabs {
   display: flex;
-  min-height: 42px;
+  min-height: 36px;
   align-items: stretch;
   gap: var(--size40);
   overflow: auto hidden;
-  padding: var(--size40) var(--size120) 0;
+  padding: var(--size20) var(--size80) 0;
   border-bottom: 1px solid var(--line);
   background: var(--colorNeutralBackground2);
 }
@@ -649,7 +649,7 @@ summary:focus-visible {
 
 .canvas-tab {
   min-width: 0;
-  padding: var(--size80) var(--size120);
+  padding: var(--size60) var(--size100);
   border: 0;
   border-bottom: 2px solid transparent;
   border-radius: var(--borderRadiusSmall) var(--borderRadiusSmall) 0 0;
@@ -669,7 +669,7 @@ summary:focus-visible {
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-  text-overflow: clip;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -2936,6 +2936,14 @@ summary:focus-visible {
   background: var(--colorNeutralBackground1);
 }
 
+.reference-browser-toolbar > .reference-browser-viewport-select {
+  flex: 0 1 180px;
+}
+
+.reference-browser-toolbar > .reference-browser-controls {
+  flex: 0 0 auto;
+}
+
 .reference-browser-history {
   flex: 0 0 auto;
   gap: var(--size40);
@@ -3040,10 +3048,16 @@ summary:focus-visible {
   background: var(--colorNeutralBackground1);
 }
 
+.browser-agent-tab:focus-visible,
+.canvas-tab:focus-visible {
+  outline: 2px solid var(--colorStrokeFocus2);
+  outline-offset: -2px;
+}
+
 .reference-browser-viewport-select {
-  width: 180px;
+  width: clamp(112px, 18vw, 180px);
   max-width: 180px;
-  min-width: 180px;
+  min-width: 112px;
   height: 32px;
   border: 1px solid var(--colorNeutralStroke1);
   border-radius: var(--borderRadiusMedium);
@@ -3051,29 +3065,51 @@ summary:focus-visible {
   background: var(--colorNeutralBackground1);
 }
 
-.browser-agent-action-row {
+.browser-agent-context-row {
   display: flex;
-  min-height: 32px;
+  min-height: 34px;
   flex: 0 0 auto;
   align-items: center;
-  padding: 0 var(--size120);
+  gap: var(--size40);
+  overflow: hidden;
+  padding: 0 var(--size80);
   border-bottom: 1px solid var(--colorNeutralStroke2);
   background: var(--colorNeutralBackground2);
 }
 
-.browser-agent-action-row[hidden] {
+.browser-agent-context-row[hidden],
+.reference-browser-status-row[hidden] {
   display: none !important;
 }
 
 .browser-agent-action-indicator {
+  min-width: 0;
+  max-width: min(42%, 280px);
+  flex: 0 1 auto;
   padding: 4px 10px;
+  overflow: hidden;
   border-radius: 999px;
   color: #fff;
   background: #005fb8;
-  box-shadow: 0 0 0 3px rgb(0 120 212 / 28%), 0 6px 18px rgb(0 0 0 / 24%);
+  box-shadow: 0 3px 10px rgb(0 0 0 / 18%);
   font-size: var(--fontSizeCaption);
   font-weight: 600;
   pointer-events: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-agent-context-row .browser-agent-tabs {
+  min-width: 0;
+  min-height: 30px;
+  flex: 1 1 auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.browser-agent-tabs:only-child {
+  flex-basis: 100%;
 }
 
 
@@ -3088,7 +3124,7 @@ summary:focus-visible {
 
 .reference-browser-status-row {
   display: flex;
-  min-height: 32px;
+  min-height: 30px;
   flex: 0 0 auto;
   align-items: center;
   gap: var(--size80);
@@ -3153,6 +3189,12 @@ summary:focus-visible {
   flex: 1 1 0;
   overflow: hidden;
   background: var(--colorNeutralBackground1);
+}
+
+.reference-browser-viewport.is-agent-controlled {
+  box-shadow:
+    0 0 0 1px var(--colorBrandStroke1),
+    0 0 8px color-mix(in srgb, var(--colorBrandBackground) 32%, transparent);
 }
 
 .reference-browser-viewport > .empty-state {
@@ -6016,6 +6058,44 @@ svg.empty-state-icon {
   border-radius: 999px;
   color: var(--colorBrandForeground1);
   background: var(--colorBrandBackground2);
+}
+
+@media (max-width: 880px) {
+  .reference-browser-toolbar {
+    gap: var(--size40);
+    padding-inline: var(--size80);
+  }
+
+  .reference-browser-history {
+    gap: 0;
+  }
+
+  .reference-browser-toolbar .icon-button {
+    width: 28px;
+    min-width: 28px;
+    height: 30px;
+    min-height: 30px;
+  }
+
+  .reference-browser-toolbar > .reference-browser-viewport-select {
+    width: 112px;
+    min-width: 112px;
+    max-width: 112px;
+  }
+
+  .reference-browser-address {
+    gap: var(--size40);
+    padding-inline: var(--size80);
+  }
+
+  .reference-browser-address .reference-browser-address-go.button-primary {
+    min-width: 34px;
+    padding-inline: var(--size60);
+  }
+
+  .browser-agent-action-indicator {
+    max-width: 38%;
+  }
 }
 
 .reference-browser-overflow {
