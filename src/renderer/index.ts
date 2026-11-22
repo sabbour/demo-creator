@@ -5690,6 +5690,8 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
   renderChatPanel();
   packChatBusy = false;
   try {
+    if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
+    renderChatPanel();
     const sending = window.demoCreator.sendPackIntake({
       intakeId: review.intakeId,
       reviewId: review.reviewId,
@@ -5705,7 +5707,6 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
         message.requestId === review.reviewId && message.role === "user")) {
         admitted = true;
         packIntakeState = current;
-        if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
         renderChatPanel();
         break;
       }
@@ -5720,7 +5721,6 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
         if (finalState.messages.some((message) =>
           message.requestId === review.reviewId && message.role === "user")) {
           admitted = true;
-          if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
         }
         break;
       }
@@ -5749,6 +5749,11 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
       packIntakeContinuation = null;
     }
   } catch (error) {
+    if (!admitted && !preserveDraft && chatMessageInput.value === "") {
+      chatMessageInput.value = draft;
+      composerValueBeforeInput = draft;
+      resizeChatComposer();
+    }
     packChatNotice = error instanceof Error ? error.message : "Pack Chat could not send this message.";
     activityOutcome = "error";
   } finally {
@@ -5851,6 +5856,8 @@ async function sendReviewedPackChat(
   renderChatPanel();
   packChatBusy = false;
   try {
+    if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
+    renderChatPanel();
     const sending = window.demoCreator.sendPackChat({
       binding: review.binding,
       reviewId: review.reviewId,
@@ -5866,7 +5873,6 @@ async function sendReviewedPackChat(
         message.requestId === review.reviewId && message.role === "user")) {
         admitted = true;
         replacePackChatState(current);
-        if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
         renderChatPanel();
         break;
       }
@@ -5881,7 +5887,6 @@ async function sendReviewedPackChat(
         if (finalState.messages.some((message) =>
           message.requestId === review.reviewId && message.role === "user")) {
           admitted = true;
-          if (clearAcceptedPackComposerDraft(draft, preserveDraft)) chatMentions.splice(0);
         }
         break;
       }
@@ -5894,6 +5899,11 @@ async function sendReviewedPackChat(
     replacePackChatState(state);
     activityOutcome = packChatActivityOutcome(review.reviewId, state.messages);
   } catch (error) {
+    if (!admitted && !preserveDraft && chatMessageInput.value === "") {
+      chatMessageInput.value = draft;
+      composerValueBeforeInput = draft;
+      resizeChatComposer();
+    }
     packChatNotice = error instanceof Error ? error.message : "Pack Chat could not send this message.";
     activityOutcome = "error";
   } finally {
@@ -13167,7 +13177,7 @@ function updateM1dReferenceBrowserPanel(): void {
       : statusText;
     status.textContent = visibleStatus;
     status.hidden = !visibleStatus;
-    if (status.parentElement instanceof HTMLElement) {
+    if (status.parentElement) {
       status.parentElement.hidden = !visibleStatus &&
         !m1dBrowserCleanup.size && !m1dBrowserCleanupRestoreError;
     }

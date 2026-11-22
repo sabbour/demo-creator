@@ -612,6 +612,7 @@ export class PackCreatorWorkspaceService {
     const sending = packIntakeStateSchemaV1.parse({
       ...state,
       revision: state.revision + 1,
+      draft: pending.preserveDraft ? state.draft : "",
       messages: [...state.messages, userMessage].slice(-200),
     });
     this.setPackIntake(window, sending);
@@ -2733,6 +2734,7 @@ export class PackCreatorWorkspaceService {
       }
       await this.mutatePackChat(window, review.binding.workspaceId, (current) => ({
         ...current,
+        draft: pending.preserveDraft ? current.draft : "",
         changeSets: current.changeSets.map((changeSet) =>
           changeSet.status === "proposed"
             ? { ...changeSet, status: "stale" as const }

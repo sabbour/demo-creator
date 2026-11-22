@@ -89,17 +89,20 @@ export interface PackBrowserIconInventoryAssetV2 extends PackBrowserIconAssetV1 
   stableId: string;
 }
 
+interface StoredDiscoveredIcon extends PackBrowserIconInventoryItemV2 {
+  internalPageAddress: string;
+  categorySelector: string | null;
+  categoryIndex: number;
+  usesSvgContentIdentity: boolean;
+}
+
 interface StoredDiscoveredInventory {
   generation: number;
   browserId: string;
   rootOrigin: string;
   startUrl: string;
   inventoryHash: string;
-  itemsByStableId: Map<string, PackBrowserIconInventoryItemV2 & {
-    internalPageAddress: string;
-    categorySelector: string | null;
-    categoryIndex: number;
-  }>;
+  itemsByStableId: Map<string, StoredDiscoveredIcon>;
 }
 
 const maxSnapshotLength = 20_000;
@@ -492,11 +495,7 @@ export class BrowserAgentControl {
       : "img, svg";
 
     const items: PackBrowserIconInventoryItemV2[] = [];
-    const itemsByStableId = new Map<string, PackBrowserIconInventoryItemV2 & {
-      internalPageAddress: string;
-      categorySelector: string | null;
-      categoryIndex: number;
-    }>();
+    const itemsByStableId = new Map<string, StoredDiscoveredIcon>();
     const categoryCount = categorySelector
       ? await page.locator(categorySelector).count()
       : 1;
@@ -508,6 +507,7 @@ export class BrowserAgentControl {
 
     for (let categoryIndex = 0; categoryIndex < categoryCount; categoryIndex++) {
       const visitedAddresses = new Set<string>();
+      const categoryIds = new Set<string>();
       if (categorySelector) {
         await page.locator(categorySelector).nth(categoryIndex).click({ timeout: actionTimeoutMs });
         await page.waitForTimeout(100);
@@ -534,7 +534,7 @@ export class BrowserAgentControl {
           const batch = await page.locator(iconLocatorSelector).evaluateAll((elements, range) => {
             const out: Array<{
               stableId: string;
-              anonymousSvgContent: string | null;
+              identitySvgContent: string | null;
               name: string;
               selector: string;
               kind: "image" | "svg";
@@ -622,19 +622,18 @@ export class BrowserAgentControl {
                 tile?.id?.trim() ||
                 (image ? (image.currentSrc || image.src) : "")
               ).slice(0, 256);
-              const stableId = explicitId || explicitName;
-              let anonymousSvgContent: string | null = null;
-              if (!stableId && element.namespaceURI === "http://www.w3.org/2000/svg" &&
+              let identitySvgContent: string | null = null;
+              if (!explicitId && element.namespaceURI === "http://www.w3.org/2000/svg" &&
                   element.tagName.toLowerCase() === "svg") {
                 const raw = element.outerHTML;
-                if (raw.length > range.maxAnonymousSvgChars) {
-                  throw new Error(`Unnamed SVG "${name}" exceeds the discovery size limit.`);
+                if (raw.length > range.maxIdentitySvgChars) {
+                  throw new Error(`SVG "${name}" has no source ID and exceeds the discovery size limit.`);
                 }
-                anonymousSvgContent = raw;
+                identitySvgContent = raw;
               }
               out.push({
-                stableId,
-                anonymousSvgContent,
+                stableId: explicitId,
+                identitySvgContent,
                 name,
                 selector,
                 kind: image ? "image" : "svg",
@@ -645,22 +644,28 @@ export class BrowserAgentControl {
             offset,
             limit: packLimitsIconCollectionV2.discoveryPageSize,
             hasCustomContainer,
-            maxAnonymousSvgChars: 256 * 1024,
+            maxIdentitySvgChars: 256 * 1024,
           });
 
           for (const entry of batch) {
-            const resolvedStableId = entry.stableId || (entry.anonymousSvgContent !== null
-              ? `svg-${createHash("sha256").update(entry.anonymousSvgContent).digest("hex")}`
+            const { identitySvgContent } = entry;
+            const usesSvgContentIdentity = typeof identitySvgContent === "string";
+            const resolvedStableId = entry.stableId || (usesSvgContentIdentity
+              ? `svg-${createHash("sha256").update(identitySvgContent).digest("hex")}`
               : "");
             if (!resolvedStableId) {
-              throw new Error(`Icon "${entry.name}" has no stable identity.`);
+              throw new Error(`Icon "${entry.name}" has no stable identity. Look for a source icon ID or asset URL.`);
             }
+            // Overlap between categories is expected, but repeats within one scan are ambiguous.
+            const existing = itemsByStableId.get(resolvedStableId);
+            if (categoryIds.has(resolvedStableId) || (existing &&
+                (existing.usesSvgContentIdentity !== usesSvgContentIdentity || existing.kind !== entry.kind))) {
+              throw new Error(`Duplicate icon identity for "${entry.name}". Inspect the source for distinct icon IDs or asset URLs.`);
+            }
+            categoryIds.add(resolvedStableId);
+            if (existing) continue;
             if (items.length >= packLimitsIconCollectionV2.assets) {
               throw new Error(`The shared page exceeds the ${packLimitsIconCollectionV2.assets}-icon collection limit.`);
-            }
-            if (itemsByStableId.has(resolvedStableId)) {
-              if (categorySelector) continue;
-              throw new Error(`Duplicate icon identity "${resolvedStableId}" found on the shared page.`);
             }
             const item: PackBrowserIconInventoryItemV2 = {
               stableId: resolvedStableId,
@@ -675,6 +680,7 @@ export class BrowserAgentControl {
               internalPageAddress: current.address,
               categorySelector,
               categoryIndex,
+              usesSvgContentIdentity,
             });
           }
           reportProgress();
@@ -750,7 +756,8 @@ export class BrowserAgentControl {
       );
     }
     const inventoryHash = createHash("sha256")
-      .update(JSON.stringify(items.map((item) => [item.stableId, item.name, item.selector, item.pageUrl])))
+      .update(JSON.stringify(Array.from(itemsByStableId.values(), (item) =>
+        [item.stableId, item.name, item.selector, item.pageUrl, item.usesSvgContentIdentity])))
       .digest("hex");
     this.discoveredInventory = {
       generation,
@@ -786,11 +793,7 @@ export class BrowserAgentControl {
     if (request.expectedCount < 1 || request.expectedCount > packLimitsIconCollectionV2.assets) {
       throw new Error("The approved icon count does not match the inventory.");
     }
-    const resolvedItems: Array<PackBrowserIconInventoryItemV2 & {
-      internalPageAddress: string;
-      categorySelector: string | null;
-      categoryIndex: number;
-    }> = [];
+    const resolvedItems: StoredDiscoveredIcon[] = [];
     if (request.items) {
       if (request.items.length !== request.expectedCount) {
         throw new Error("The approved icon count does not match the inventory.");
@@ -906,9 +909,10 @@ export class BrowserAgentControl {
               tile?.id?.trim() ||
               (image ? (image.currentSrc || image.src) : "")
             ).slice(0, 256);
-            const actualStableId = explicitId || explicitName;
+            const actualStableId = explicitId;
             const actualName = explicitName || entry.name;
-            if (actualStableId && (actualStableId !== entry.stableId || actualName !== entry.name)) {
+            if (Boolean(actualStableId) === entry.usesSvgContentIdentity ||
+                (actualStableId && (actualStableId !== entry.stableId || actualName !== entry.name))) {
               return {
                 error: `Icon identity changed from "${entry.name}" (${entry.stableId}) to "${actualName}" (${actualStableId}).`,
               } as const;
@@ -919,7 +923,6 @@ export class BrowserAgentControl {
                 kind: "svg" as const,
                 content: element.outerHTML,
                 sourceUrl: null,
-                anonymous: !actualStableId,
                 actualName,
               };
             }
@@ -931,7 +934,12 @@ export class BrowserAgentControl {
             }
             return { error: "Element is not an image or SVG icon." } as const;
           });
-        }, batch.map((item) => ({ selector: item.selector, stableId: item.stableId, name: item.name })));
+        }, batch.map((item) => ({
+          selector: item.selector,
+          stableId: item.stableId,
+          name: item.name,
+          usesSvgContentIdentity: item.usesSvgContentIdentity,
+        })));
 
         const imageFetchTasks: Array<{
           index: number;
@@ -947,7 +955,7 @@ export class BrowserAgentControl {
             throw new Error(`The approved icon "${item.name}" failed extraction: ${entry.error}`);
           }
           if (entry.kind === "svg") {
-            if (entry.anonymous) {
+            if (item.usesSvgContentIdentity) {
               const actualStableId = `svg-${createHash("sha256").update(entry.content).digest("hex")}`;
               if (actualStableId !== item.stableId || entry.actualName !== item.name) {
                 throw new Error(

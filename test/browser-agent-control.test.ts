@@ -909,7 +909,7 @@ test("discoverIconInventory reports progress for completed real item batches", a
     count: async () => 1,
     evaluateAll: async () => [{
       stableId: "icon-1",
-      anonymousSvgContent: null,
+      identitySvgContent: null,
       name: "First icon",
       selector: "main svg",
       kind: "svg",
@@ -984,6 +984,86 @@ test("discoverIconInventory visits every category and replays category state for
     expectedCount: inventory.totalCount,
   });
   assert.deepEqual(assets.map((asset) => asset.stableId), ["vm", "blob"]);
+  await control.stop();
+});
+
+test("discovery preserves same-named SVGs, rejects ambiguous repeats, and counts category overlap once", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main>
+        <nav>
+          <button data-category="first">First</button>
+          <button data-category="second">Second</button>
+          <button id="all">All</button>
+        </nav>
+        <div id="grid"></div>
+      </main>
+      <script>
+        const tile = (shape) => '<button aria-label="Shared name"><svg width="24" height="24">' + shape + '</svg></button>';
+        const a = tile('<circle cx="8" cy="8" r="6"/>');
+        const b = tile('<rect width="16" height="16"/>');
+        const grid = document.querySelector("#grid");
+        const showAll = () => { grid.innerHTML = a + b; };
+        document.querySelector('[data-category="first"]').onclick = () => { grid.innerHTML = a; };
+        document.querySelector('[data-category="second"]').onclick = () => { grid.innerHTML = b + a; };
+        document.querySelector("#all").onclick = showAll;
+        showAll();
+      </script>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const { control } = makeControl({ onConnect: async () => makeBrowser([page]).browser });
+  await control.share(browserId, true);
+  const options = { containerSelector: "#grid", expectedTotal: 2 };
+  const flat = await control.discoverIconInventory(browserId, options);
+  assert.deepEqual(flat.items.map((item) => item.name), ["Shared name", "Shared name"]);
+  const ids = flat.items.map((item) => item.stableId);
+  assert.equal(new Set(ids).size, 2);
+
+  const categories = { ...options, categorySelector: "[data-category]" };
+  await assert.rejects(
+    control.discoverIconInventory(browserId, { ...categories, expectedTotal: 3 }),
+    /Discovered 2 icons, which does not match the expected 3-icon library/u,
+  );
+  const full = await control.discoverIconInventory(browserId, categories);
+  assert.deepEqual(full.items.map((item) => item.stableId), ids);
+  const assets = await control.acquireIconInventory(browserId, {
+    pageUrl: full.pageUrl,
+    inventoryHash: full.inventoryHash,
+    expectedCount: full.totalCount,
+  });
+  assert.deepEqual(assets.map((asset) => asset.stableId), ids);
+  assert.match(Buffer.from(assets[0]!.bytes).toString(), /<circle/u);
+  assert.match(Buffer.from(assets[1]!.bytes).toString(), /<rect/u);
+
+  await page.locator("#all").click();
+  const beforeChange = await control.discoverIconInventory(browserId, options);
+  await page.locator("#grid rect").evaluate((element) => element.setAttribute("width", "15"));
+  const request = {
+    pageUrl: beforeChange.pageUrl,
+    inventoryHash: beforeChange.inventoryHash,
+    expectedCount: beforeChange.totalCount,
+  };
+  await assert.rejects(control.acquireIconInventory(browserId, request), /Icon identity changed/u);
+  await page.locator("#grid button").nth(1).evaluate(
+    (element, id) => element.setAttribute("data-icon-id", id), ids[1]!,
+  );
+  await assert.rejects(control.acquireIconInventory(browserId, request), /Icon identity changed/u);
+
+  await page.locator('[data-category="first"]').evaluate((element) => {
+    element.addEventListener("click", () => {
+      const grid = document.querySelector("#grid")!;
+      grid.append(grid.firstElementChild!.cloneNode(true));
+    });
+  });
+  await assert.rejects(
+    control.discoverIconInventory(browserId, categories),
+    /Duplicate icon identity/u,
+  );
   await control.stop();
 });
 

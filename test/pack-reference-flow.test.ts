@@ -1877,6 +1877,99 @@ test("Pack Chat keeps the draft when Send admission fails", async () => {
   assert.equal(context.packChatReview, null);
 });
 
+test("Pack intake clears the composer before its pending response and restores only failed admission", async () => {
+  const review = {
+    reviewId: "review-intake-pending",
+    intakeId: "intake-pending",
+    revision: 1,
+    message: "Build a Pack from the shared Canvas.",
+    modelId: "model-live",
+  };
+  const submitted = review.message;
+  const context = {
+    window: {
+      setTimeout: (callback: () => void) => { callback(); return 1; },
+      demoCreator: {
+        sendPackIntake: () => new Promise((resolve) => {
+          Object.assign(context, { resolveIntake: resolve });
+        }),
+        getPackIntake: () => new Promise((resolve) => {
+          Object.assign(context, { resolveAdmission: resolve });
+        }),
+      },
+    },
+    packIntakeReview: review,
+    packIntakeState: { intakeId: review.intakeId, revision: 1, draft: submitted, messages: [] },
+    packChatWorkspaceSnapshot: null,
+    packChatBusy: false,
+    packIntakeRequestActive: false,
+    packIntakeRequestId: null,
+    packChatNotice: "",
+    localVoiceController: null,
+    chatMessageInput: { value: submitted },
+    chatMentions: [],
+    composerValueBeforeInput: submitted,
+    resizeChatComposer: () => {},
+    renderChatPanel: () => {},
+    getPackBrowserMessageError: () => null,
+    startPackChatActivityTracking: () => {},
+    stopPackChatActivityTracking: () => {},
+    disposePackCreator: { refresh: () => {} },
+  };
+  const send = runInNewContext(`${code}; sendReviewedPackIntake`, context) as
+    (preserveDraft?: boolean) => Promise<void>;
+  const sending = send();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(context.chatMessageInput.value, "");
+  assert.equal(context.packIntakeRequestActive, true);
+
+  context.chatMessageInput.value = "A newer draft.";
+  const activeState = {
+    ...context.packIntakeState,
+    revision: 2,
+    draft: "",
+    messages: [{ role: "user", requestId: review.reviewId }],
+  };
+  (context as unknown as { resolveAdmission(value: unknown): void }).resolveAdmission(activeState);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(context.chatMessageInput.value, "A newer draft.");
+  (context as unknown as { resolveIntake(value: unknown): void }).resolveIntake({
+    ...activeState,
+    revision: 3,
+    messages: [
+      ...activeState.messages,
+      { role: "assistant", requestId: review.reviewId, status: "complete" },
+    ],
+  });
+  await sending;
+  assert.equal(context.chatMessageInput.value, "A newer draft.");
+
+  const failureContext = {
+    ...context,
+    window: {
+      setTimeout: (callback: () => void) => { callback(); return 1; },
+      demoCreator: {
+        sendPackIntake: async () => { throw new Error("Admission failed."); },
+        getPackIntake: async () => ({
+          ...context.packIntakeState,
+          messages: [],
+        }),
+      },
+    },
+    packIntakeReview: review,
+    packChatBusy: false,
+    packIntakeRequestActive: false,
+    chatMessageInput: { value: submitted },
+    composerValueBeforeInput: submitted,
+  };
+  const failedSend = runInNewContext(`${code}; sendReviewedPackIntake`, failureContext) as
+    (preserveDraft?: boolean) => Promise<void>;
+  await failedSend();
+  assert.equal(failureContext.chatMessageInput.value, submitted);
+  assert.match(failureContext.packChatNotice, /could not send/u);
+});
+
 test("Pack Chat clears the admitted message without waiting for the response or replacing a newer draft", async () => {
   for (const newerDraft of ["", "New draft typed while Pack is running."]) {
     const snapshot = { workspaceId: "workspace", revision: 1 };
@@ -1951,7 +2044,7 @@ test("Pack Chat clears the admitted message without waiting for the response or 
     if (newerDraft) context.chatMessageInput.value = newerDraft;
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(context.chatMessageInput.value, newerDraft);
-    assert.equal(context.chatMentions.length, newerDraft ? 1 : 0);
+    assert.equal(context.chatMentions.length, 0);
     releaseResponse();
     await sending;
     assert.equal(context.chatMessageInput.value, newerDraft);

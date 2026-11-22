@@ -30,13 +30,14 @@ test("browser address fills the toolbar and risk details stay in the access dial
   assert.match(styles, /\.reference-browser-address\s*\{[^}]*min-width:\s*0;[^}]*flex:\s*1 1 0;[^}]*border-radius:[^}]*background:/s);
   assert.match(styles, /\.reference-browser-address \.reference-browser-address-go\.button-primary\s*\{[^}]*min-height:\s*28px;[^}]*background:\s*var\(--colorNeutralBackground1\)/s);
   assert.match(styles, /\.reference-browser-address \.reference-browser-address-go\.button-primary:hover:not\(:disabled\)/);
-  assert.match(styles, /\.reference-browser-viewport-select\s*\{[^}]*min-width:\s*180px/s);
+  assert.match(styles, /\.reference-browser-viewport-select\s*\{[^}]*min-width:\s*112px[^}]*height:\s*32px/s);
   assert.match(styles, /\.browser-agent-tabs\s*\{[^}]*min-height:\s*36px;[^}]*overflow-x:\s*auto/s);
   assert.match(styles, /\.browser-agent-tab\s*\{[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap/s);
-  assert.match(styles, /\.browser-agent-action-row\s*\{[^}]*flex:\s*0 0 auto;[^}]*align-items:\s*center/s);
+  assert.match(styles, /\.browser-agent-context-row\s*\{[^}]*flex:\s*0 0 auto;[^}]*align-items:\s*center[^}]*overflow:\s*hidden/s);
   assert.doesNotMatch(styles, /\.browser-agent-action-indicator\s*\{[^}]*position:\s*absolute/s);
-  assert.match(renderer, /panel\.append\(toolbar, actionStatusRow\)/);
-  assert.ok(renderer.indexOf("panel.append(toolbar, actionStatusRow)") <
+  assert.match(renderer, /actionStatusRow\.append\(tabs\)/);
+  assert.match(renderer, /actionStatusRow\.hidden = actionStatusRow\.childElementCount === 0/);
+  assert.ok(renderer.indexOf("actionStatusRow.append(tabs)") <
     renderer.indexOf('viewport.id = "m1d-reference-browser-viewport"'));
   assert.match(styles, /\.reference-browser-address:focus-within\s*\{[^}]*outline:\s*2px solid var\(--colorFocusRing\)/s);
   assert.match(styles, /\.reference-browser-address input:focus-visible\s*\{[^}]*outline:\s*0/s);

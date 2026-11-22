@@ -4941,6 +4941,11 @@ test("Pack intake and workspace Pack Chat emit scoped activity events before Sen
     reviewId: review.reviewId,
   });
   await intakeModelStarted.promise;
+  const admittedIntake = harness.service.currentPackIntake(harness.window);
+  assert.equal(admittedIntake?.draft, "");
+  assert.equal(admittedIntake?.messages.at(-1)?.role, "user");
+  assert.equal(admittedIntake?.messages.at(-1)?.requestId, review.reviewId);
+  assert.equal(admittedIntake?.messages.at(-1)?.status, "sending");
 
   // Early activity arrives before sendPackIntake resolves.
   emitIntakeActivity?.({ type: "intent", intent: "Inspecting the shared icon page" });
