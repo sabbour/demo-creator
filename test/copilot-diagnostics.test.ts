@@ -5,7 +5,12 @@ import { link, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { CopilotDiagnostics, copilotDiagnostic, reportDiagnosticLoggingFailure } from "../src/main/copilot-diagnostics.js";
+import {
+  CopilotDiagnostics,
+  browserOriginApprovalDiagnostic,
+  copilotDiagnostic,
+  reportDiagnosticLoggingFailure
+} from "../src/main/copilot-diagnostics.js";
 import { makeTestDirectory } from "./helpers.js";
 
 test("diagnostic warning falls back to a fixed error box without showing dialog errors", async () => {
@@ -107,6 +112,41 @@ test("invalid fields, accessors and hostile objects cannot inject diagnostic tex
   }, randomUUID(), "send");
   assert.equal(format.runtimeReason, "request-format");
   assert.doesNotMatch(JSON.stringify(format), /grammar|private-id/u);
+});
+
+test("browser origin approval diagnostics record only outcome and sanitized origin", async () => {
+  const diagnostic = browserOriginApprovalDiagnostic(
+    "https://alice:secret@portal.azure.test/path?token=abc123#frag",
+    "ui-unavailable",
+  );
+  assert.equal(diagnostic.event, "browser-origin-approval");
+  assert.equal(diagnostic.outcome, "ui-unavailable");
+  assert.equal(diagnostic.origin, undefined);
+
+  const valid = browserOriginApprovalDiagnostic(
+    "https://iconcloud.design/icons?search=storage#grid",
+    "ui-unavailable",
+  );
+  assert.equal(valid.event, "browser-origin-approval");
+  assert.equal(valid.outcome, "ui-unavailable");
+  assert.equal(valid.origin, "https://iconcloud.design");
+
+  const directory = await makeTestDirectory();
+  try {
+    const logger = new CopilotDiagnostics(directory.path);
+    await logger.recordBrowserOriginApproval(
+      "https://iconcloud.design/icons?token=secret",
+      "request-ended",
+    );
+    const content = await readFile(path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8");
+    const parsed = JSON.parse(content.trim()) as Record<string, unknown>;
+    assert.equal(parsed.event, "browser-origin-approval");
+    assert.equal(parsed.outcome, "request-ended");
+    assert.equal(parsed.origin, "https://iconcloud.design");
+    assert.doesNotMatch(content, /token|secret|icons/i);
+  } finally {
+    await directory.cleanup();
+  }
 });
 
 test("a hard-linked diagnostic file is rejected without changing its target", async () => {

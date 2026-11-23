@@ -1353,7 +1353,7 @@ function createWindow(): void {
       projectVersion: project.version,
     };
   };
-  const browserAgentControl = new BrowserAgentControl({
+  const browserAgentControl: BrowserAgentControl = new BrowserAgentControl({
     getTarget: () => referenceBrowser.ownedControlTarget(window as ReferenceBrowserWindow),
     getTargetUrl: (browserId) =>
       referenceBrowser.ownedControlTargetAddress(window as ReferenceBrowserWindow, browserId),
@@ -1372,7 +1372,7 @@ function createWindow(): void {
     },
     onToolProgress: (toolCallId, completed, total) =>
       copilot.reportBrowserToolProgress(toolCallId, completed, total),
-    openTarget: async (address, expectedOwner, isCurrent) => {
+    openTarget: async (address, expectedOwner, isCurrent): Promise<import("./browser-agent-control.js").BrowserAgentTarget> => {
       if (!isAllowedPublicReferenceUrl(address)) {
         throw new Error("Use a public HTTP or HTTPS website address.");
       }

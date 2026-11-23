@@ -1163,6 +1163,8 @@ export function fluentDialogFromElement(
   const dialogId = original.id;
   const className = original.className;
   const labelledBy = original.getAttribute("aria-labelledby") ?? undefined;
+  const describedBy = original.getAttribute("aria-describedby") ?? undefined;
+  const initialFocusContainer = original.hasAttribute("data-initial-focus-container");
   const settingsHeader = dialogId === "settings-dialog"
     ? original.querySelector<HTMLElement>(".settings-header")
     : null;
@@ -1222,9 +1224,14 @@ export function fluentDialogFromElement(
           open = true;
           setPortalVisibility(true);
           mounted.render();
-          surface?.querySelector<HTMLElement>(
-            'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"]):not([data-tabster-dummy])'
-          )?.focus();
+          const initialFocusTarget =
+            surface?.querySelector<HTMLElement>("[autofocus]:not([disabled])") ??
+            (initialFocusContainer
+              ? surface
+              : surface?.querySelector<HTMLElement>(
+                  'button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"]):not([data-tabster-dummy])'
+                ));
+          initialFocusTarget?.focus();
         }
       },
       close: {
@@ -1275,6 +1282,8 @@ export function fluentDialogFromElement(
             id: dialogId,
             className,
             "aria-labelledby": labelledBy,
+            "aria-describedby": describedBy,
+            ...(initialFocusContainer ? { tabIndex: -1 } : {}),
             ref: bindSurface
           },
           settingsCloseButton,

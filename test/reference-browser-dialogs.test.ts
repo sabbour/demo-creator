@@ -214,3 +214,160 @@ test("an opening waits unless its stopped browser is safe and only cleanup remai
     await waiting;
   }
 });
+
+test("origin approval dialog reports ui-unavailable on show failure and does not autofocus Deny", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const callbackStart = source.indexOf("window.demoCreator.browserAgent.onOriginApprovalRequested");
+  const callbackEnd = source.indexOf(
+    "window.demoCreator.referenceBrowser.onStateChangedV3",
+    callbackStart,
+  );
+  assert.ok(callbackStart >= 0 && callbackEnd > callbackStart);
+  const approvalCallback = source.slice(callbackStart, callbackEnd);
+  assert.doesNotMatch(approvalCallback, /deny\.autofocus\s*=\s*true/);
+  assert.match(approvalCallback, /data-initial-focus-container/);
+  assert.match(approvalCallback, /m1dDialogs\.guard\(host, \(\) => finish\(false, "ui-unavailable"\)\)/);
+
+  const fluent = await readFile("src/renderer/fluent.ts", "utf8");
+  assert.match(fluent, /data-initial-focus-container/);
+  assert.match(fluent, /"aria-describedby": describedBy/);
+});
+
+test("m1dDialogs.hide resyncs stale or null renderer state via activeState and fails closed when unshowable", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const start = source.indexOf("const m1dDialogs = new ReferenceBrowserDialogs<");
+  const end = source.indexOf("\nfor (const dialog of [", start);
+  assert.ok(start >= 0 && end > start);
+  const code = ts.transpileModule(source.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText;
+
+  let options!: {
+    hide(): Promise<{ browserId: string; ownerGeneration: number; overlayEpoch: number } | null>;
+  };
+  class CaptureOptions {
+    constructor(value: typeof options) { options = value; }
+  }
+  const active = {
+    kind: "ready" as const,
+    protocolVersion: 3 as const,
+    browserId: "active-browser",
+    ownerGeneration: 2,
+    navigationGeneration: 1,
+    pageRevision: 1,
+    visible: true,
+    overlayHidden: false,
+    overlayEpoch: 1,
+  };
+  let canShowSafe = false;
+  const context = {
+    ReferenceBrowserDialogs: CaptureOptions,
+    m1dBrowserOpening: null,
+    m1dReferenceBrowserState: null as typeof active | null,
+    window: {
+      demoCreator: {
+        referenceBrowser: {
+          pendingCleanup: async () => [],
+          canShowOverlay: async (id: string | null) =>
+            canShowSafe || id === active.browserId,
+          activeState: async () => active,
+          hideForOverlay: async (browserId: string, expectedEpoch: number) => ({
+            ...active,
+            browserId,
+            visible: false,
+            overlayHidden: true,
+            overlayEpoch: expectedEpoch + 1,
+          }),
+        },
+      },
+    },
+  };
+  runInNewContext(code, context);
+  const held = await options.hide();
+  assert.deepEqual(
+    held ? { browserId: held.browserId, ownerGeneration: held.ownerGeneration, overlayEpoch: held.overlayEpoch } : null,
+    {
+      browserId: "active-browser",
+      ownerGeneration: 2,
+      overlayEpoch: 2,
+    },
+  );
+  assert.equal(context.m1dReferenceBrowserState?.overlayHidden, true);
+
+  // If canShowOverlay remains false even after resync, hide() rejects instead of falsely succeeding.
+  context.m1dReferenceBrowserState = null;
+  context.window.demoCreator.referenceBrowser.canShowOverlay = async () => false;
+  canShowSafe = false;
+  await assert.rejects(() => options.hide(), /could not be hidden/u);
+});
+
+test("m1dDialogs.release restores a non-V3 active browser held via activeState resync without V3 layout", async () => {
+  const source = await readFile("src/renderer/index.ts", "utf8");
+  const start = source.indexOf("const m1dDialogs = new ReferenceBrowserDialogs<");
+  const end = source.indexOf("\nfor (const dialog of [", start);
+  assert.ok(start >= 0 && end > start);
+  const code = ts.transpileModule(source.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText;
+
+  let options!: {
+    hide(): Promise<{ browserId: string; ownerGeneration: number; overlayEpoch: number } | null>;
+    release(held: { browserId: string; ownerGeneration: number; overlayEpoch: number }): Promise<void>;
+  };
+  class CaptureOptions {
+    constructor(value: typeof options) { options = value; }
+  }
+  const v2Active = {
+    kind: "ready" as const,
+    protocolVersion: 2 as const,
+    browserId: "fixture-browser",
+    ownerGeneration: 4,
+    navigationGeneration: 1,
+    visible: true,
+    overlayHidden: false,
+    overlayEpoch: 0,
+  };
+  const calls: string[] = [];
+  let layoutCalls = 0;
+  const context = {
+    ReferenceBrowserDialogs: CaptureOptions,
+    m1dBrowserOpening: null,
+    m1dReferenceBrowserState: null,
+    layoutM1dReferenceBrowser: async () => { layoutCalls += 1; },
+    window: {
+      demoCreator: {
+        referenceBrowser: {
+          pendingCleanup: async () => [],
+          canShowOverlay: async (id: string | null) => id === v2Active.browserId,
+          activeState: async () => v2Active,
+          hideForOverlay: async (browserId: string, expectedEpoch: number) => {
+            calls.push(`hide:${browserId}:${expectedEpoch}`);
+            return {
+              ...v2Active,
+              browserId,
+              visible: false,
+              overlayHidden: true,
+              overlayEpoch: expectedEpoch + 1,
+            };
+          },
+          releaseOverlay: async (browserId: string, expectedEpoch: number) => {
+            calls.push(`release:${browserId}:${expectedEpoch}`);
+            return {
+              ...v2Active,
+              browserId,
+              visible: false,
+              overlayHidden: false,
+              overlayEpoch: expectedEpoch + 1,
+            };
+          },
+        },
+      },
+    },
+  };
+  runInNewContext(code, context);
+  const held = await options.hide();
+  assert.ok(held);
+  await options.release(held);
+  assert.deepEqual(calls, ["hide:fixture-browser:0", "release:fixture-browser:1"]);
+  assert.equal(layoutCalls, 0);
+});

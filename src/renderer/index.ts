@@ -1084,39 +1084,99 @@ const m1dDialogs = new ReferenceBrowserDialogs<{
     }
   },
   hide: async () => {
-    const state = m1dReferenceBrowserState;
-    if (!await window.demoCreator.referenceBrowser.canShowOverlay(
-      state?.kind === "ready" && !state.overlayHidden ? state.browserId : null
-    )) {
-      throw new Error("The browser could not be hidden for the dialog.");
-    }
-    if (!state || state.kind !== "ready" || state.overlayHidden) {
-      return null;
-    }
-    const hidden = await window.demoCreator.referenceBrowser.hideForOverlay(
-      state.browserId, state.overlayEpoch
-    );
-    const current = m1dReferenceBrowserState;
-    if (hidden.kind !== "ready" || !hidden.overlayHidden ||
-        hidden.browserId !== state.browserId || hidden.ownerGeneration !== state.ownerGeneration ||
-        hidden.overlayEpoch <= state.overlayEpoch || !current || current.kind !== "ready" ||
-        current.browserId !== state.browserId || current.ownerGeneration !== state.ownerGeneration ||
-        current.overlayEpoch > hidden.overlayEpoch) {
-      throw new Error("The browser could not be hidden for the dialog.");
-    }
-    m1dReferenceBrowserState = {
-      ...current, visible: false, overlayHidden: true, overlayEpoch: hidden.overlayEpoch
+    const tryHide = async (state: ReferenceBrowserStateV3 | null): Promise<{
+      browserId: string;
+      ownerGeneration: number;
+      overlayEpoch: number;
+    } | null> => {
+      if (!await window.demoCreator.referenceBrowser.canShowOverlay(
+        state?.kind === "ready" && !state.overlayHidden ? state.browserId : null
+      )) {
+        throw new Error("The browser could not be hidden for the dialog.");
+      }
+      if (!state || state.kind !== "ready" || state.overlayHidden) {
+        return null;
+      }
+      const hidden = await window.demoCreator.referenceBrowser.hideForOverlay(
+        state.browserId, state.overlayEpoch
+      );
+      const current = m1dReferenceBrowserState;
+      if (hidden.kind !== "ready" || !hidden.overlayHidden ||
+          hidden.browserId !== state.browserId || hidden.ownerGeneration !== state.ownerGeneration ||
+          hidden.overlayEpoch <= state.overlayEpoch || !current || current.kind !== "ready" ||
+          current.browserId !== state.browserId || current.ownerGeneration !== state.ownerGeneration ||
+          current.overlayEpoch > hidden.overlayEpoch) {
+        throw new Error("The browser could not be hidden for the dialog.");
+      }
+      m1dReferenceBrowserState = {
+        ...current, visible: false, overlayHidden: true, overlayEpoch: hidden.overlayEpoch
+      };
+      return {
+        browserId: state.browserId,
+        ownerGeneration: state.ownerGeneration,
+        overlayEpoch: hidden.overlayEpoch
+      };
     };
-    return {
-      browserId: state.browserId,
-      ownerGeneration: state.ownerGeneration,
-      overlayEpoch: hidden.overlayEpoch
-    };
+    try {
+      return await tryHide(m1dReferenceBrowserState);
+    } catch (error) {
+      const synced = await window.demoCreator.referenceBrowser.activeState?.();
+      if (synced === undefined) throw error;
+      if (!synced || synced.kind !== "ready") {
+        if (synced === null && m1dReferenceBrowserState?.kind === "ready") {
+          m1dReferenceBrowserState = null;
+          if (await window.demoCreator.referenceBrowser.canShowOverlay(null)) {
+            return null;
+          }
+        }
+        throw error;
+      }
+      if ("protocolVersion" in synced && synced.protocolVersion === 3) {
+        m1dReferenceBrowserState = synced;
+        return await tryHide(synced);
+      }
+      if (!await window.demoCreator.referenceBrowser.canShowOverlay(
+        !synced.overlayHidden ? synced.browserId : null
+      )) {
+        throw error;
+      }
+      if (synced.overlayHidden) return null;
+      const hidden = await window.demoCreator.referenceBrowser.hideForOverlay(
+        synced.browserId, synced.overlayEpoch
+      );
+      if (hidden.kind !== "ready" || !hidden.overlayHidden ||
+          hidden.browserId !== synced.browserId ||
+          hidden.ownerGeneration !== synced.ownerGeneration ||
+          hidden.overlayEpoch <= synced.overlayEpoch) {
+        throw error;
+      }
+      return {
+        browserId: synced.browserId,
+        ownerGeneration: synced.ownerGeneration,
+        overlayEpoch: hidden.overlayEpoch
+      };
+    }
   },
   release: async (held) => {
-    const state = m1dReferenceBrowserState;
-    if (!state || state.kind !== "ready" || state.browserId !== held.browserId ||
-        state.ownerGeneration !== held.ownerGeneration) return;
+    const matchesHeld = (candidate: {
+      kind: string;
+      browserId: string;
+      ownerGeneration: number;
+    } | null | undefined): boolean => Boolean(
+      candidate && candidate.kind === "ready" &&
+      candidate.browserId === held.browserId &&
+      candidate.ownerGeneration === held.ownerGeneration
+    );
+    let syncedFallback = false;
+    if (!matchesHeld(m1dReferenceBrowserState)) {
+      const synced = await window.demoCreator.referenceBrowser.activeState?.();
+      if (!matchesHeld(synced)) return;
+      if (synced && "protocolVersion" in synced && synced.protocolVersion === 3) {
+        m1dReferenceBrowserState = synced;
+      } else {
+        syncedFallback = true;
+      }
+    }
     const released = await window.demoCreator.referenceBrowser.releaseOverlay(
       held.browserId, held.overlayEpoch
     );
@@ -1126,8 +1186,10 @@ const m1dDialogs = new ReferenceBrowserDialogs<{
         released.overlayEpoch <= held.overlayEpoch) {
       throw new Error("The browser could not be restored after the dialog.");
     }
-    if (!current || current.kind !== "ready" || current.browserId !== held.browserId ||
-        current.ownerGeneration !== held.ownerGeneration || current.overlayEpoch > released.overlayEpoch) return;
+    if (syncedFallback || !current || current.kind !== "ready" ||
+        current.browserId !== held.browserId ||
+        current.ownerGeneration !== held.ownerGeneration ||
+        current.overlayEpoch > released.overlayEpoch) return;
     m1dReferenceBrowserState = {
       ...current, overlayHidden: false, overlayEpoch: released.overlayEpoch
     };
@@ -1168,6 +1230,7 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
   const descriptionId = `browser-origin-approval-desc-${request.requestId}`;
   dialog.setAttribute("aria-labelledby", titleId);
   dialog.setAttribute("aria-describedby", descriptionId);
+  dialog.setAttribute("data-initial-focus-container", "");
 
   const heading = document.createElement("div");
   heading.className = "dialog-heading";
@@ -1186,7 +1249,6 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
   const deny = document.createElement("button");
   deny.className = "button button-quiet";
   deny.type = "button";
-  deny.autofocus = true;
   deny.textContent = "Deny";
   const allow = document.createElement("button");
   allow.className = "button button-primary";
@@ -1196,20 +1258,40 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
 
   dialog.append(heading, actions);
   document.body.append(dialog);
-  const host = fluentDialogFromElement(dialog);
+  let host: ReturnType<typeof fluentDialogFromElement>;
+  try {
+    host = fluentDialogFromElement(dialog);
+  } catch {
+    dialog.remove();
+    void window.demoCreator.browserAgent.resolveOriginApproval(request.requestId, {
+      approved: false,
+      reason: "ui-unavailable",
+    });
+    return;
+  }
   let resolved = false;
-  const finish = (approved: boolean) => {
+  const finish = (approved: boolean, reason: "denied" | "ui-unavailable" = "denied") => {
     if (resolved) return;
     resolved = true;
     pendingBrowserOriginApprovals.delete(request.requestId);
     host.close();
     host.remove();
-    void window.demoCreator.browserAgent.resolveOriginApproval(request.requestId, approved);
+    void window.demoCreator.browserAgent.resolveOriginApproval(
+      request.requestId,
+      approved ? true : { approved: false, reason },
+    );
   };
-  pendingBrowserOriginApprovals.set(request.requestId, () => finish(false));
+  const cancelWithoutResolve = () => {
+    if (resolved) return;
+    resolved = true;
+    pendingBrowserOriginApprovals.delete(request.requestId);
+    host.close();
+    host.remove();
+  };
+  pendingBrowserOriginApprovals.set(request.requestId, cancelWithoutResolve);
   deny.addEventListener("click", () => finish(false));
   allow.addEventListener("click", () => finish(true));
-  m1dDialogs.guard(host, () => finish(false));
+  m1dDialogs.guard(host, () => finish(false, "ui-unavailable"));
   host.addEventListener("close", () => finish(false));
   host.showModal();
 });
@@ -1231,7 +1313,18 @@ window.demoCreator.onPackIntakeChanged((state) => {
 
 function receiveM1dReferenceBrowserState(state: ReferenceBrowserStateV3): void {
   const previous = m1dReferenceBrowserState;
-  if (state.kind === "ready" && state.active === false) return;
+  if (state.kind === "ready" && state.active === false) {
+    if (previous && previous.browserId === state.browserId &&
+        state.ownerGeneration === previous.ownerGeneration &&
+        state.navigationGeneration >= previous.navigationGeneration &&
+        state.pageRevision >= previous.pageRevision &&
+        state.controlEpoch >= previous.controlEpoch &&
+        state.overlayEpoch >= previous.overlayEpoch) {
+      m1dReferenceBrowserState = state;
+      updateM1dReferenceBrowserPanel();
+    }
+    return;
+  }
   const switchedActiveBrowser = state.kind === "ready" &&
     (!previous || state.browserId !== previous.browserId);
   if (switchedActiveBrowser &&
@@ -1243,6 +1336,10 @@ function receiveM1dReferenceBrowserState(state: ReferenceBrowserStateV3): void {
     m1dBrowserPaneOpen = true;
     m1dBrowserTabActive = true;
     m1dAddressValue = state.address ?? "";
+    if (typeof m1dBrowserAgentState !== "undefined" &&
+        m1dBrowserAgentState.error && !m1dBrowserAgentState.sharing) {
+      m1dBrowserAgentState = { ...m1dBrowserAgentState, error: null };
+    }
     m1dBrowserCleanup.activate(state.browserId);
     if (!m1dInitializedViewports.has(state.browserId) &&
         !m1dBrowserAgentState.viewport) {

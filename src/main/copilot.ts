@@ -100,7 +100,7 @@ export const resourceMetadataSchema = z.object({
     referenceId: z.string().min(1), title: z.string().trim().min(1), notes: z.string().trim().min(1)
   }).strict()).min(1)
 }).strict();
-const packChatSdkTimeoutMs = 2_147_483_647;
+const unboundedSdkTimeoutMs = 2_147_483_647;
 
 export const draftInstructions = [
   "You create an M1 story plan from the project description in the user message.",
@@ -1965,7 +1965,6 @@ export class CopilotService {
     let unsubscribe: (() => void) | undefined;
     let unsubscribeActivity: (() => void) | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
-    let resetDeadline: (() => void) | undefined;
     let requestPackActivity: ((update: PackChatActivityUpdate) => void) | undefined;
     let acceptingDeltas = true;
     const logging = { pending: false };
@@ -1982,7 +1981,11 @@ export class CopilotService {
     const packChatTask = taskName === "pack-intake" ||
       taskName === "pack-components-chat" ||
       taskName === "pack-icons-chat";
-    const usesBrowserIdleDeadline = packChatTask;
+    const chatRequest = instructions === descriptionChatInstructions ||
+      taskName === "demo-welcome-setup" ||
+      taskName === "demo-story-single" ||
+      taskName === "demo-story-batch" ||
+      packChatTask;
     try {
       const interrupted = new Promise<never>((_resolve, reject) => {
         this.rejectActiveRequest = () => {
@@ -1991,22 +1994,19 @@ export class CopilotService {
             ? new DiagnosticLoggingError("The Copilot request was stopped.", "pending")
             : new Error("The Copilot request was stopped."));
         };
-        const expire = () => {
-          acceptingDeltas = false;
-          canvasRegistration?.invalidate();
-          reject(logging.pending
-            ? new DiagnosticLoggingError("Copilot took too long to respond. Try again.", "pending")
-            : new Error("Copilot took too long to respond. Try again."));
-          requestController.abort();
-          void Promise.resolve().then(() => session?.abort?.()).catch((error: unknown) =>
-            console.error("Copilot timeout abort failed:", { requestId: runId, error })
-          );
-        };
-        resetDeadline = () => {
-          if (deadline) clearTimeout(deadline);
-          deadline = setTimeout(expire, this.requestTimeoutMs);
-        };
-        resetDeadline();
+        if (!chatRequest) {
+          deadline = setTimeout(() => {
+            acceptingDeltas = false;
+            canvasRegistration?.invalidate();
+            reject(logging.pending
+              ? new DiagnosticLoggingError("Copilot took too long to respond. Try again.", "pending")
+              : new Error("Copilot took too long to respond. Try again."));
+            requestController.abort();
+            void Promise.resolve().then(() => session?.abort?.()).catch((error: unknown) =>
+              console.error("Copilot timeout abort failed:", { requestId: runId, error })
+            );
+          }, this.requestTimeoutMs);
+        }
       });
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
@@ -2024,7 +2024,6 @@ export class CopilotService {
       if (this.abortRequested) throw new Error("The Copilot request was stopped.");
       const emittedSkills = new Set<string>();
       const pendingSkillUpdates: PackChatActivityUpdate[] = [];
-      const toolProgressById = new Map<string, number>();
       let activitySubscribed = false;
       let selectedAgentFromEvent: string | null | undefined;
       let agentMismatchError: Error | undefined;
@@ -2044,20 +2043,9 @@ export class CopilotService {
           onPackActivity?.(safeUpdate);
           return;
         }
-        if (usesBrowserIdleDeadline &&
-            update.type === "tool-progress") {
-          const previous = toolProgressById.get(update.toolCallId) ?? -1;
-          if (update.completed > previous) {
-            toolProgressById.set(update.toolCallId, update.completed);
-            resetDeadline?.();
-          }
-        } else if (usesBrowserIdleDeadline && update.type === "tool-complete") {
-          toolProgressById.delete(update.toolCallId);
-          resetDeadline?.();
-        }
         onPackActivity?.(update);
       };
-      if (usesBrowserIdleDeadline) {
+      if (packChatTask) {
         requestPackActivity = emitActivityUpdate;
         this.activePackActivity = emitActivityUpdate;
       }
@@ -2139,7 +2127,6 @@ export class CopilotService {
           if (!acceptingDeltas || this.abortRequested) return;
           const delta = stream.push(chunk);
           if (delta) {
-            if (usesBrowserIdleDeadline) resetDeadline?.();
             onMessageDelta(delta);
           }
         });
@@ -2173,11 +2160,11 @@ export class CopilotService {
       const result = await Promise.race([interrupted, attachments.length
         ? this.sdkRequest(runId, "send", logging, () => session!.sendWithAttachments!(
             sendPrompt, schema, attachments,
-            usesBrowserIdleDeadline ? packChatSdkTimeoutMs : this.requestTimeoutMs,
+            chatRequest ? unboundedSdkTimeoutMs : this.requestTimeoutMs,
           ))
         : this.sdkRequest(runId, "send", logging, () => session!.sendAndWait(
             sendPrompt, schema,
-            usesBrowserIdleDeadline ? packChatSdkTimeoutMs : this.requestTimeoutMs,
+            chatRequest ? unboundedSdkTimeoutMs : this.requestTimeoutMs,
           ))]);
       const normalized = normalize(result);
       if (canvasRegistration && this.canvasOwner?.registration === canvasRegistration) {

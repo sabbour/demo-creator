@@ -27,6 +27,7 @@ import {
   type VisiblePageRead
 } from "./reference-page.js";
 import type {
+  ReferenceBrowserApiState,
   ReferenceBrowserCapture,
   ReferenceBrowserCloseResult,
   ReferenceBrowserSourceId,
@@ -2532,8 +2533,7 @@ export class ReferenceBrowserController {
       return this.terminalState(session);
     }
     for (const other of this.sessions.values()) {
-      if (other !== session && other.window === window && !other.closed &&
-          (other.visible || other.host?.state().visible)) {
+      if (other !== session && other.window === window && !other.closed && other.visible) {
         other.host?.setVisible(false);
         other.host?.releaseFocus();
         if (other.host?.state().manualInputEnabled) other.host.setManualInput(false);
@@ -2749,8 +2749,7 @@ export class ReferenceBrowserController {
     return [...this.sessions.values()].every((session) =>
       session.window !== window || session.browserId === browserId ||
       (session.overlayHidden && !session.overlayTransition) ||
-      (activeId !== session.browserId && !session.visible && !session.overlayTransition &&
-        !session.host?.state().visible)
+      (activeId !== session.browserId && !session.visible && !session.overlayTransition)
     ) && [...this.pendingProfileCleanup.values()].every((session) =>
       session.window !== window || !session.host ||
       session.hostCloseAcknowledged

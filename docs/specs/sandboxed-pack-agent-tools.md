@@ -56,7 +56,7 @@ per-Pack-session approval as the browser boundary:
   session starts without the previous session's approvals.
 - Only the native dialog grants browser-origin approval. The Pack agent
   waits for the dialog's result and never asks for or accepts approval in Chat.
-  Chat replies and buttons send messages; they do not grant browser access.
+  A Pack Chat choice approves a Pack operation, not browser-origin access.
   After denial, the agent reports the blocker without retrying or asking to
   retry. It waits for a fresh user request, which still goes through the
   browser-origin approval check.
@@ -92,19 +92,123 @@ keeps validated file changes for later calls in the same task, not the
 scratch directory. Production source does not contain IconCloud-specific
 logic. Use the same file tools and validation for every icon source.
 
-### Pack Chat idle timeout
+### Pack Chat request lifetime
 
-Start a 120-second inactivity timer when a Pack Chat request starts. Reset
-the timer when the request makes real progress, such as new model output or
-a tool reporting that it finished a step. Keep the request running while
-progress continues. A busy status without progress does not reset the timer.
+Pack Chat requests have no automatic request or inactivity timer. A request
+stays active until it completes, fails, or is canceled. Cancel the request
+when the user clicks **Stop**, the task or session is replaced, or the window
+closes.
 
-After 120 seconds without progress, stop the Pack Chat request and cancel
-its browser work. Dismiss any browser approval dialog that belongs to the
-canceled request and clear the status that shows its browser work as active.
-The approval dialog has no timer of its own.
+When a request is canceled, stop its browser work, dismiss any open browser
+approval dialog it owns, and clear the status that shows its browser work as
+active.
+
+### Mode-aware tool guidance
+
+**Product direction:** Accepted. **Implementation and acceptance:** Planned.
+
+Main tells the agent which Pack Chat mode owns the request. Tool descriptions,
+discovery results, and the `pack-icon-target` skill use the same rules:
+
+| Mode | Tell the agent to do this |
+| --- | --- |
+| Pack setup (`pack-intake`) | Inspect the source and fill the intake scope. When the scope supports workspace creation, return an acquisition proposal in the intake response. The host renders the combined create-and-download choice in [PACK-45](./product-packs.md#pack-45--inline-pack-choices-and-icon-setup-handoff). Ask a structured scope question when required fields are missing. Workspace build, preview, and rights actions start after the handoff. |
+| Icon Pack workspace (`pack-icons-chat`) | Use a workspace acquisition change set. For a full inventory use `acquire-browser-inventory` with `pageUrl`, `inventoryHash`, `sourceLabel`, and `expectedCount` equal to the unique count found. For named icons use `acquire-browser-assets` with the exact selectors and tab IDs. Return retry, download, and skip choices for partial results. Once the host reports what it acquired, continue the requested draft work. |
+| Component Pack workspace (`pack-components-chat`) | Use the component response and workspace tools. Use the same structured choice for scope and the separate `capture-rights` review. |
+
+Use the same inventory and bounded-asset payloads in setup and the icon
+workspace. The tool reports facts (source, counts, coverage, and cache
+identity); it never tells the agent to wait for an unspecified confirmation.
+The agent returns a structured choice or change and names the next action.
+When blocked, state the actual reason and next action in plain language.
+Reserve the native approval dialog for browser origins. A download card
+is not a second browser-origin prompt.
+
+### Icon grid readiness and replay
+
+**Product direction:** Accepted. **Implementation and acceptance:** Planned.
+
+Use one grid readiness check in `BrowserAgentControl.discoverIconInventory` and
+`BrowserAgentControl.acquireIconInventory` (called by the host's
+`acquireBrowserInventory` adapter in `src/main/app.ts`). Replace fixed
+post-click waits. Use the same logic on every site. Before the first tile
+read, apply the observation and settling rules in steps 1 and 3 to the
+initial grid without clicking a control.
+
+1. Before changing category or page, capture the address, intended control
+   identity, and a fingerprint of the current grid. A fingerprint represents
+   the ordered eligible tiles, using available source IDs, image sources or SVG
+   content, and names. Count alone does not identify a grid. Observe mutations
+   in the grid or its parent before the click so a replaced grid is detected.
+   Ignore page chrome and unrelated mutations. Use the current grid selector
+   and existing tile eligibility rules in both paths.
+2. Click under the existing browser-origin and owner guards. Wait for an
+   address change, activation of the intended category or page control, or a
+   different tile fingerprint. Use standard control signals such as
+   `aria-selected`, `aria-current`, `aria-pressed`, or native selected state.
+   A URL or active-control change alone leaves the old tiles stale.
+   Wait for a changed fingerprint or evidence that the new grid rendered,
+   such as replacement of the grid or tile nodes after activation. When the
+   exact target is already active and its grid matches the expected state,
+   settle it without clicking. A newly rendered category with identical
+   icons is valid. Deduplicate it after readiness.
+3. Honor observable loading state such as `aria-busy`. A stable, explicitly
+   empty target is distinct from a blank loading grid. Require 250 ms without
+   relevant grid mutations or fingerprint changes before reading tiles or
+   resolving selectors. Use the existing browser
+   action timeout for each attempt and respect the acquisition deadline.
+   Recheck share, owner, origin, and cancellation during the wait and before
+   reading. On a stale result, retry the exact target once. For a relative
+   **Next** control, restore the known predecessor before another click, or
+   keep waiting for the activated page; never advance past the target to
+   retry it. Release observers when the operation settles or stops.
+4. Cache the approved source tab, start address, grid selector, category
+   control identity, page steps, and settled grid fingerprints with the
+   inventory. Use category and page identity plus the settled fingerprint for
+   cycle detection and acquisition grouping. For same-URL pagination, replay
+   the known category start and recorded next steps in order. Check each
+   step's readiness and match the cached target before resolving its
+   selectors. A reused URL is not a cycle. When acquisition needs icons
+   revealed by scrolling, replay loading under the existing scroll bounds.
+   After scrolling, settle the grid again before resolving selectors.
+   Discovery records the settled tile fingerprint at that checkpoint;
+   acquisition captures it again and requires a match. Match selectors,
+   supported source identity, and content evidence before the host imports
+   originals. A path that cannot be reproduced is a blocked
+   acquisition, not permission to substitute a nearby grid.
+
+After a failed retry, identify the unresolved category or page in discovery
+results. Report the unique count, the source total and gap when known, and
+coverage separately. Mark the result partial even when its count matches the
+source total. When no grid resolves, report the failure without offering a
+download. A readiness or identity failure during acquisition stops the import;
+keep the last saved draft and offer a fresh decision after rediscovery.
 
 ## Contracts and boundaries
+
+### Inventory ownership at workspace creation
+
+Use `adoptIntake` in `src/main/pack-creator-owner.ts` for the explicit
+handoff. Pass the source binding from `src/main/pack-creator-workspace.ts`
+through `src/main/app.ts` to `src/main/browser-agent-control.ts`. Before
+clearing intake, move both matching caches to the workspace owner:
+inventories for `acquire-browser-inventory` and listed
+`browser_icon_candidates` for `acquire-browser-assets`. Match the same
+window, intake and revision, shared browser and tab, share generation,
+source origin and page. Match the inventory hash and expected count for
+inventories, and the exact listed selectors for named candidates. Preserve
+the matched tab and its sharing for this handoff. Recheck the existing
+origin approval for that tab under the adopted owner generation. A new
+origin or unrelated session needs its own approval. The cache holds
+discovery evidence, not downloaded originals.
+On a mismatch or revoked share, mark the migrated proposal stale with the
+reason. Keep the transcript and scope.
+
+`src/main/browser-agent-control.ts` owns the readiness check, replay
+metadata, and coverage result. `src/main/app.ts` passes the exact cache
+identity and cancellation through the adapter. Update
+`resources/agent-runtime/skills/pack-icon-target/SKILL.md` with the mode
+table, the partial-inventory choices, and the exact approval payload.
 
 ### Process launch and policy
 
@@ -208,7 +312,9 @@ Windows tests cover OS enforcement.
 | Per-call cleanup stops the whole process tree and removes the scratch directory. | Complete and cancel calls with test child processes. Verify all processes stop before deletion. Simulate termination and deletion failures; check that cleanup can retry without import or reuse. | Planned |
 | Browser approval preserves SSO and gates the exact origin for each Pack session. | On an approved test site, verify Windows SSO and allow a read or action after approval. Wait more than 60 seconds without answering and verify that the dialog stays open. Verify that approval, denial, cancellation of the owning request, and closure of the owning window each dismiss the dialog. Verify that the tool neither returns page data nor acts before approval, after denial, cancellation, or closure, or on a new origin until the user approves it. Verify that a new session prompts again. | Planned |
 | Only the native dialog grants browser-origin approval. | Deny access and verify that Chat reports the blocker without an approval or retry question, a retry button, or another browser attempt. Verify that a Chat reply cannot grant access and that a fresh request for the denied origin still requires native approval. | Planned |
-| Pack Chat stays active while work progresses and stops when idle. | Use a fixture with a controlled clock. Send model output and tool progress less than 120 seconds apart. Verify that each resets the timer and the request runs for more than 120 seconds in total. Stop progress but leave the busy status on. Verify that the request stops 120 seconds after the last progress. Exercise the timeout with active browser work and with a pending browser approval. Verify that the browser work stops, the dialog closes if open, and the browser status no longer shows the request as active. | Planned |
+| Discovery and acquisition wait for the intended grid. | In `test/browser-agent-control.test.ts`, switch a controlled page across delayed categories and same-URL pages with equal tile counts, immediate control activation, and a grid that updates in stages after 100 ms. Include an already active category and a new grid with identical icons. Compare exact discovered and acquired identities. Assert bounded retry without skipping a page, partial coverage on a stuck grid, and cancellation or origin change before extraction. | Planned |
+| Tool guidance matches the current mode. | In `test/agent-runtime.test.ts` and `test/pack-creator-workspace.test.ts`, exercise each Pack mode with controlled tool results. Assert that the response contract supports the named choice and change in the current mode, partial coverage stays explicit, and browser-origin approval remains separate. | Planned |
+| Pack Chat stays active without progress and stops its browser work on cancellation. | Run separate cases with active browser work and with a pending browser-origin approval. With a controlled clock, advance past 120 seconds without model output or tool progress. The request stays active in both cases, and the pending dialog stays open. Repeat each case for **Stop**, task replacement, session replacement, and window close. Browser work stops, any open approval dialog owned by the request closes, and the request's active browser status clears. | Planned |
 | The Browser glow shows that the Browser is shared with and controllable by the Pack agent. | Open the Browser without sharing and verify there is no glow. Share it and verify a subtle glow appears when the agent can control it. Verify there is no glow if the Browser is shared but the agent cannot control it. Verify the glow disappears when sharing ends and when the Browser closes while shared. | Planned |
 | The Pack Chat indicator reports workspace isolation, not build or preview. | Exercise idle, active, unavailable, and task-switch states. Run build and preview alone and verify they do not activate the Pack workspace indicator. Check its accessible text. | Planned |
 

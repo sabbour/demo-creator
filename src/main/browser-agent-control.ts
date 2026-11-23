@@ -2096,7 +2096,9 @@ export class BrowserAgentControl {
         typeof page.route !== "function" || typeof page.unroute !== "function") {
       return fn();
     }
-    let blockedNavigation: { origin: string; reason: BrowserOriginApprovalFailureReason } | null = null;
+    const navigationBlock: {
+      blocked: { origin: string; reason: BrowserOriginApprovalFailureReason } | null;
+    } = { blocked: null };
     const handler = async (route: Parameters<Parameters<Page["route"]>[1]>[0]) => {
       const req = route.request();
       let isMainFrameNav = false;
@@ -2118,26 +2120,26 @@ export class BrowserAgentControl {
       if (outcome.approved) {
         await route.fallback().catch(() => undefined);
       } else {
-        blockedNavigation = { origin, reason: outcome.reason };
+        navigationBlock.blocked = { origin, reason: outcome.reason };
         await route.abort("aborted").catch(() => undefined);
       }
     };
     await page.route("**/*", handler);
     try {
       const result = await fn();
-      if (blockedNavigation) {
+      if (navigationBlock.blocked) {
         if (page.url().startsWith("chrome-error://") && typeof page.goBack === "function") {
           await page.goBack().catch(() => undefined);
         }
-        throw originApprovalError(blockedNavigation.origin, blockedNavigation.reason);
+        throw originApprovalError(navigationBlock.blocked.origin, navigationBlock.blocked.reason);
       }
       return result;
     } catch (error) {
-      if (blockedNavigation) {
+      if (navigationBlock.blocked) {
         if (page.url().startsWith("chrome-error://") && typeof page.goBack === "function") {
           await page.goBack().catch(() => undefined);
         }
-        throw originApprovalError(blockedNavigation.origin, blockedNavigation.reason);
+        throw originApprovalError(navigationBlock.blocked.origin, navigationBlock.blocked.reason);
       }
       throw error;
     } finally {

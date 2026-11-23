@@ -28,6 +28,9 @@ denied origin and what it blocked in `message`. Do not retry automatically or
 offer a retry question or button. Wait for a fresh user request before trying
 again. The new request still goes through the native approval check.
 
+If the browser access prompt fails to open or the request ends before approval,
+report that failure directly. Do not claim the author denied access.
+
 Keep download, acquisition, and other protected changes behind their own
 approval steps. Do not report success before those steps complete. Report
 sign-in blockers directly in `message`.

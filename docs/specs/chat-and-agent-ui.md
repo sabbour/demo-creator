@@ -300,7 +300,13 @@ The app already uses one panel with separate Pack, Welcome, and project chat
 paths. Pack shows live activity; project chat streams reply text.
 
 - **CHAT-74 — Share the Chat control.** Use the same transcript, composer,
-  Send/Stop controls, and activity display on every chat surface.
+  Send/Stop button, and activity display on every chat surface.
+  While a request runs in Story Chat, Welcome Chat, Pack setup (`pack-intake`),
+  or a Pack workspace (`pack-workspace`), switch the composer's Send button
+  (`#chat-send`) to a square Stop icon with `aria-label="Stop response"`.
+  In Story Chat and both Pack Chat modes, keep Stop in the composer. Do not
+  show a second **Stop response** button in a “Pack Chat is responding” card
+  or banner above the composer.
   Each path keeps its own task context, draft, history, tools, disclosure,
   A2UI and Canvas bindings, and host-approved actions.
 - **CHAT-75 — Use the workspace's agent.** Pack intake and component or icon
@@ -373,6 +379,15 @@ current rules. Reject events from an old request, task revision, or
 conversation. The next turn follows the existing Send and approval rules.
 See [ADR 0008](../architecture/decisions/0008-chat-with-a2ui-surfaces-and-canvases.md#shared-chat-control-and-activity--proposed)
 for the implementation plan.
+
+### Chat request lifetime
+
+Pack Chat, Demo Chat, Welcome Setup Chat, and Description Chat requests have
+no automatic request or inactivity timer. Each request stays active until it
+completes, fails, or is canceled. Cancel the request when the user clicks
+**Stop**, the project changes, the task or owner is replaced, or the window
+closes. See [Pack Chat request lifetime](sandboxed-pack-agent-tools.md#pack-chat-request-lifetime)
+for browser cleanup on cancellation.
 
 ### M1b foundation and later capabilities
 
@@ -861,7 +876,7 @@ below changes these three boundaries through the existing
   [PERM-9](./scoped-permissions.md#intended-behavior-and-requirements).
   Sending a refinement does not accept either proposal.
 
-  On a question, a no-change result, Stop, timeout, or invalid/failed
+  On a question, a no-change result, cancellation, or an invalid or failed
   response, keep the former proposal pending at its original source
   revision. Show the new result separately and require fresh approval before
   Apply; prior approval controls stay inactive. A source change leaves the
@@ -1015,12 +1030,12 @@ below changes these three boundaries through the existing
   `start`, `delta`, `complete`, `error`, and `cancelled`. The renderer
   subscribes through `onChatStream()` and removes the listener when it no
   longer needs events. **Stop** uses the existing `cancelChatRequest` path.
-  A request has a 120-second deadline. Suppress late events after completion,
-  cancellation, failure, or a stale project change.
+  Follow the [Chat request lifetime](#chat-request-lifetime). Suppress late
+  events after completion, cancellation, failure, or a stale project change.
 
-  From dispatch until completion, error, or Stop, show a visible pending-response
-  indicator, including before the first text delta. On error or Stop, end the
-  indicator and label any remaining partial response incomplete, not completed.
+  Show a pending-response indicator from dispatch until the request ends,
+  including before the first text delta. On failure or cancellation, clear the
+  indicator and label any remaining partial response incomplete.
   Clear transient stream state before another request so earlier partial text
   cannot appear as its response.
 
@@ -1123,8 +1138,9 @@ project-owned state.
   Typing, loading history, choosing a model, and displaying saved projects
   start no model request. A deliberate Send starts exactly one isolated
   project-setup request. Preserve the existing Enter, newline, IME,
-  duplicate-gesture, Stop, timeout, and no-automatic-retry rules. Show pending
-  feedback until completion, failure, or Stop. This bounded setup response
+  duplicate-gesture, and no-automatic-retry rules. Follow the
+  [Chat request lifetime](#chat-request-lifetime), including **Stop**. Show
+  pending feedback until the request ends. This bounded setup response
   need not stream; display its assistant text only after full response
   validation.
 
@@ -2408,9 +2424,10 @@ unavailable; it must not grant an unbound fallback.
   creating its replacement or dispatching the new request. CHAT-61 retains
   a pending proposal in app state during refinement; it does not retain
   that proposal's SDK owner. A failed preflight does not retire the owner.
-  Retire on Stop, timeout, request failure, project switch, or close. Mark
-  the owner invalid and advance an app-owned epoch before attempting abort,
-  disconnect, or cleanup; cleanup failure cannot restore its authority.
+  Retire the owner on request cancellation or failure, on project switch,
+  or when the window closes. Mark the owner invalid and advance an app-owned
+  epoch before attempting abort, disconnect, or cleanup. Cleanup failure
+  cannot restore the owner's authority.
 
   Mounted panels belong to the app, not to the connection. Preserve their
   instance IDs, unsaved buffers, selection, and scroll when retiring an owner.
@@ -3133,7 +3150,8 @@ Extend those boundaries for chat rather than changing the M1 generation input.
   has no payload; `delta` has a `delta` string; `complete` has the final
   `message`; `error` has an error `message`; `cancelled` has no payload.
   Expose `onChatStream()` with an unsubscribe function. **Stop** uses the
-  existing `cancelChatRequest` operation. Stop the request at 120 seconds.
+  existing `cancelChatRequest` operation. Follow the
+  [Chat request lifetime](#chat-request-lifetime).
   Suppress duplicate and late events after completion, cancellation, failure,
   or a stale project/version binding. Stream status and text never authorize
   Apply, activate an unvalidated surface, or write project data.
@@ -3937,6 +3955,7 @@ Failure and recovery checks remain Planned.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Every Chat surface uses the shared control and its workspace's agent (CHAT-74/75). | Open Home, a Demo project and edition, Pack intake, and component and icon Pack workspaces. Assert the agent label is readable and non-interactive. Change the model and assert the agent stays the same. Inspect the next Send for the workspace's task, history, tools, and disclosure. Navigation does not send, create, or approve anything. | Planned |
+| The composer provides Stop during a request (CHAT-74). | Start a request in Story Chat, Welcome Chat, Pack setup, and a Pack workspace. Assert `#chat-send` switches to a square Stop icon with `aria-label="Stop response"`. In Story Chat and both Pack Chat modes, assert the composer has the sole visible Stop button. | Planned |
 | Both agents show real activity alongside live text (CHAT-76). | Exercise both agents, including Demo Welcome and single- and multi-edition turns. Assert ordered text, safe tool labels and progress, one final response, a neutral state without progress data, and meaningful screen reader announcements without token-by-token chatter. | Planned |
 | Workspace navigation preserves request ownership and authority (CHAT-74/75/76). | Navigate during a turn. Assert that a blocked exit leaves the original reply and Stop in place, and an allowed exit follows the existing cancellation and cleanup rules. Inject late, duplicate, wrong-agent, wrong-context, and stale-revision events. Assert that no text or activity moves to the destination and no stale action applies. Check that each path retains its existing draft, history, review, and permission behavior. | Planned |
 | Agent assembly keeps profile, system instructions, and request data separate (CHAT-77). | Inspect SDK configuration and outbound requests for Pack intake, component and icon Packs, Welcome, and project and edition Chat. Assert the selected agent, separate role and system instructions, task template and schema, and exact disclosed context. Seed the other owner and local configuration with identifiable values; assert none enter the request. Repeat description-only M1 drafting and assert it still sends only its approved inputs and has no tools or skills. | Planned |
@@ -3983,7 +4002,7 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Story history follows the saved session and Welcome bounds (CHAT-60). | Use main/store and recording-SDK fixtures with sent user/assistant turns plus blank, pending, failed, interrupted, and not-sent entries. Test 40/41 turns, exactly 48,000 and over-limit UTF-16 code units, an oversized newest turn, and whole-turn oldest-first output. Assert the current message occurs once, Request details match exact input, and only bounded role/text fields leave the saved current session. Apply/Discard/reopen must preserve delivery eligibility. | Planned |
 | Edition and batch sessions do not share context implicitly (CHAT-59/60). | Give editions A and B distinct sessions and an A+B batch its own session. Reverse batch target order, add References to a single target, switch targets and canvas focus, then reset A and reopen. Assert exact-set selection, no A/B/batch/Welcome/Pack history transfer, no old-A turns after reset, and no prior attachments or candidate bodies in history. Current saved stories remain authoritative. | Planned |
 | Pending proposals support safe follow-up messages (CHAT-61). | With single, batch, and question-answer fixtures, keep a proposal pending and Send a refinement. Assert enabled composer/Send, full disclosed proposal context from main, one active request, and a diff against saved source. A valid changed result atomically supersedes the old proposal; stale controls stay inert and the replacement needs fresh inline acceptance even with Remember. Wrong target scope or stale source sends nothing until resolved. | Planned |
-| Refinement failures preserve a reviewable proposal (CHAT-61). | Fail preflight and assert unchanged approval. After dispatch, deliver a question, no-change result, invalid response, Stop, timeout, or SDK failure. Assert the prior candidate remains at its original revision, old approval is inactive, and a fresh approval/source check is needed before Apply. Deliver duplicate/late results and attempt Apply/Discard during the request; assert no second candidate or saved-source mutation. | Planned |
+| An unsuccessful refinement preserves a reviewable proposal (CHAT-61). | Fail preflight; approval stays unchanged. After dispatch, return a question, no-change result, invalid response, or SDK failure, or cancel the request. The prior candidate stays at its original revision. Its old approval stays inactive, and Apply requires fresh approval and a source check. Try Apply and Discard during the request, then deliver duplicate and late results. No second candidate appears and saved source stays unchanged. | Planned |
 | Streaming keeps message nodes and focus stable (CHAT-62). | In renderer fixtures, retain references to earlier message nodes, controls, the streaming article, focused control, selection, and scroll position across many deltas, final validation, error, and Stop. Assert only the active response body changes, final text uses the same article without duplication, controls stay mounted, focus/selection remain, and a scrolled-up reader is not moved to the end. | Planned |
 | Streaming announces status once, not tokens or the transcript (CHAT-62). | Use accessibility fixtures and a screen reader with a synthetic stream. Assert a busy, non-live transcript, an external stable polite status region, one dispatch announcement, and one validated completion or stopped/error announcement. Repeated deltas/terminal events and idle restoration must not replay text. Verify deliberate reading of complete/incomplete responses and unchanged keyboard focus. | Planned |
 | Version-2 metadata preserves legacy text without inventing scope (CHAT-59/60). | Load valid version-1 and version-2 records, fail migration, hit the 200-message retention bound, and restart during reset or a request. Assert inactive unscoped legacy text, empty new scoped sessions, archived-first pruning, interrupted pending outcomes, unchanged source/canvas metadata, no restored candidate body or authority, and explicit metadata-only retry. | Planned |
@@ -4008,7 +4027,7 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Native accounting-session behavior supports the read (CHAT-56). | In an authorized isolated native SDK check, create a no-turn accounting session, read its credential-free active account, request quota with its selected ID, and disconnect it. Inspect `session-state\<id>`, its operation lock, `session-state\.session-operation-locks`, `session-state`, and the session's `accounting\config\<sessionId>` root. Verify permitted cleanup, including removal of an empty config root after session creation fails, without stopping a working client or requiring `deleteSession` success. | Planned |
 | The quota control preserves readiness and accessible Chat controls (CHAT-56). | Renderer fixtures: checking, ready quota, unlimited, stale, missing binding, failure, and timeout. Verify labelled Fluent control/popover, keyboard activation, Escape, focus return, readable non-color status, narrow layout, unchanged readiness/Settings, and usable Send/Stop and editing when quota is unavailable. | Planned |
 | Welcome Chat works without an active project, regardless of saved-project count (CHAT-55/73). | Renderer fixtures with zero and two saved entries. Assert correct disclosure, no edition requirement, and no project-file reads. With connected Copilot, exercise the usable setup composer and explicit Create; while disconnected, assert the connection-required message, blocked setup advancement, preserved draft, reachable connection/check actions, and usable existing-project opening/local work. | Planned |
-| Only deliberate Send dispatches one setup request (CHAT-55). | Fake SDK: exercise typing, startup, settings, button/Enter, repeat, IME, Stop, and timeout. Assert the exact `{message}` input for the first request, `{history, message}` with only earlier sent Welcome turns for a follow-up, selected model/settings, one call, and no tools, edition chat history, or other-project data. A creation request returns a complete model-generated form even with missing details. | Planned |
+| Only deliberate Send dispatches one setup request (CHAT-55). | With a fake SDK, exercise typing, startup, settings, button/Enter, repeat, and IME. Assert the exact `{message}` input for the first request, `{history, message}` with only earlier sent Welcome turns for a follow-up, selected model/settings, one call, and no tools, edition chat history, or other-project data. Hold a setup response past 120 seconds; the request stays active until a result arrives or the request is canceled. Exercise **Stop**. A creation request returns a complete model-generated form even with missing details. | Planned |
 | Welcome A2UI validates the whole bounded form (CHAT-55). | Inspect fixed model instructions for the exact valid message template and validate it against the pinned schemas and Welcome profile. Supply blank, partial, and populated field values with only the two `dataModel` values changed. Assert exact field labels, paths, local action, displayed values, and `sendDataModel: false`. For a creation request, reject an empty `a2uiMessages` array with an app-owned error and retained draft, not a plain-text success or native-form fallback; a complete form with blank values remains valid. Other replies can use an empty array. Reject malformed JSON, unknown fields/actions/paths, extra or duplicate controls, wrong labels, cycles, deleted surfaces, stale context, and each size/tree limit before display. Verify the Story and question profiles still reject Welcome fields and bindings. | Planned |
 | Project setup reuses the trusted creation flow (CHAT-55). | Renderer and IPC fixtures: edit the validated form, activate **Create project**, choose a parent, and inspect the saved layout, Default edition, ownership, active snapshot, and catalog entry. Defer or fail the latest field save; assert no stale submission or picker, and retain visible edits on failure. Assert no project write before author activation and folder choice, no second model call, and no adoption of existing contents. | Planned |
 | Saved setup resumes only after an explicit action (CHAT-55). | Restore valid forms with both fields blank, one field, and edited values; restore version-1 records with no form and a saved partial proposal or attempt. Assert inactive controls, preserved values, no model call or folder pick, and the legacy Continue/Review flow without a synthetic model form. Continue revalidates the saved definition, overlays edited values, binds a fresh intent, and focuses **Project name**. Reject corrupt or stale forms; **Back** returns focus to the opener. Verify that the strict version-1 reader's IPC update path preserves an unreadable new-form record. | Planned |
@@ -4021,12 +4040,12 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Welcome persistence restores data, not authority (CHAT-55). | Save/reload Welcome metadata, corrupt it, and interrupt a request. Assert bounded inert history and form data, retained partial fields, inactive controls, no SDK bootstrap, no project adoption, and no automatic resend. Fail metadata saving before Send and during close; assert zero dispatch, retained text, and the pending-metadata close guard. | Planned |
 | Send is one deliberate action with exact, disclosed context (CHAT-40). | Fake SDK: Enter and Send each dispatch once with exact no-resource `{message, story}`, displayed instructions/schema/model/effort, and no ambient data. Opening Request details never gates Send. For selected resources, compare prompt and attachment bytes/digests with the disclosed snapshot. For the bounded page flow, local capture and text redaction precede normal Send; the PNG is sent as captured unless the author explicitly makes a manual redaction edit. No separate page approval is required. M1 Generate draft stays description-only. | Planned |
 | M1 Generate draft posts its disclosure and runs without a confirmation dialog (CHAT-35, PERM-9). | In Electron with a fake SDK, click **Generate draft** and verify one visible chat message with a separate `project description only` disclosure line, one request, and no modal. Check the request includes only `project.description`; exercise matching and missing grants and confirm the candidate follows PERM-9, validation, and save guards. | Planned |
-| Description-only draft streams only its bounded Markdown field (CHAT-35, 40). | With a deferred fake SDK response, click **Generate draft**. Confirm that the request remains description-only and that only matching root `message` deltas appear as Markdown. Invalid or canceled results show no candidate; no Story or A2UI data appears in the stream. Verify that the separate legacy Story-only generation API remains unchanged. | Planned |
+| Description-only draft streams only its bounded Markdown field (CHAT-35, 40). | With a deferred fake SDK response, click **Generate draft**. Hold the response past 120 seconds; the request stays active. The request sends only the description, and only matching root `message` deltas appear as Markdown. Invalid or canceled results show no candidate. No Story or A2UI data appears in the stream. The separate legacy Story-only generation API keeps its existing contract. | Planned |
 | Interactive streaming shows only bounded Markdown and never previews unvalidated output (CHAT-40). | Exercise single-edition, multi-edition, and one-target Reference/resource requests with deferred final responses; assert incremental `message` deltas appear before final completion. Feed valid, split, malformed, oversized, truncated, and reordered root-message deltas plus tool, subagent, and reasoning events. Confirm only the matching root `message` field appears as Markdown; no raw JSON, Story, or A2UI data appears. Confirm no candidate becomes active before the final response schema and Story validation pass. Validate A2UI messages separately: suppress invalid surfaces without rejecting a valid Story. Verify the 16,000-character message limit and exact single-edition and batch response shapes. | Planned |
 | Current requests show pending feedback and retain completed replies (CHAT-33, 39–40, 54, 60). | With a deferred fake SDK in Electron, send each supported request shape. Before any delta, assert a visible pending indicator. Complete, error, and Stop; assert the indicator ends, any remaining partial text is labelled incomplete, late events are ignored, and the next request has no earlier partial text. Complete a batch, reopen, and verify the sent user message and full validated assistant Markdown remain visible, including a response at the message length limit, not only a fixed summary. A later explicit Send selects restored text only through CHAT-60's current-session rules. | Planned |
 | Current-request activity reports only observed safe facts (CHAT-40). | Supply app facts and public SDK events bound to one explicit Send; verify distinct provenance and request scope. With no safe SDK events, show only known app facts. With tools unconfigured, show no tool activity. Do not invent model progress. Verify that hidden reasoning, raw tool arguments/results, prompts, reference content, paths, and sensitive diagnostics do not appear. Confirm no Activity canvas, retained session, tool framework, or agent runtime is enabled. | Planned |
 | URL references are read before normal Send (CHAT-40, PIPE-RESOURCE-15). | Use a fake WebView2 reader and fake model. Confirm a selected read shows **Reading Azure portal page…** or a public-page status, emits no model call, and can be canceled. Verify local text redaction, preview and normal Send of the PNG as captured unless the author explicitly makes a manual redaction edit, timestamped cache reuse, stale refresh, and no automatic capture when the model suggests another reference. No separate page approval is required. | Planned |
-| Stream events remain bound to one request and stop safely (CHAT-40). | Test event sequence starting at 1, project/version/edition binding, unsubscribe, Stop, the 120-second deadline, stale project changes, duplicate terminal events, and late deltas after every terminal state. Confirm no late candidate, surface, or source write. | Planned |
+| Stream events remain bound to one request and stop safely (CHAT-40). | Advance a controlled clock past 120 seconds with no model output or tool progress. The request stays active and accepts matching deltas when output resumes. Exercise completion, failure, **Stop** through `cancelChatRequest`, project changes, task or owner replacement, and window close. Exercise event sequence starting at 1, project/version/edition binding, and unsubscribe. Send duplicate terminal events and late deltas after each terminal state. No late candidate, surface, or source write occurs. | Planned |
 | Markdown links require a safe explicit action (CHAT-40). | Render Markdown with HTTP(S), credential-bearing, non-HTTP(S), malformed, and plain-text URLs. Confirm only an explicit click on a valid HTTP(S) URL without credentials invokes the trusted external-link action. | Planned |
 | Composer keyboard and request failures preserve work (CHAT-40). | Test IME active/end events, key code 229, repeated Enter, Ctrl+Enter/Shift+Enter, popup Enter, empty input, dirty-save Cancel/Save, changed model/revision/resource bytes, missing readiness, duplicate send, and retry. Assert no unintended send, no silent save, and preserved text. | Planned |
 | Stop cannot produce late changes (CHAT-40). | Hold a fake SDK request, Stop, release a response/action after abort succeeds or fails, then reopen. Assert no candidate, write, action, or automatic resend; cleanup is attempted and errors shown. | Planned |
@@ -4076,7 +4095,7 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Each explicit Send has a fresh one-turn owner and stable app panels (CHAT-50, 60–61). | Fake SDK: complete two deliberate Sends, both after resolving a candidate and while refining a pending candidate. Assert different SDK session/request IDs, exactly one structured send per owner, old-owner retirement before replacement, explicit eligible-panel rebinding, and stable instance/buffer/selection/scroll. Include only CHAT-60/61's disclosed history/proposal fields and no canvas-state input. Reject old-owner callbacks and out-of-scope panel bindings. Failed preflight leaves the current owner intact. M1 Generate draft stays isolated. | Planned |
 | Native canvas registration and one editor action use the real installed surface (CHAT-15–21, 33, 50). | Installed-SDK transport fixture: exercise declarations, list/listOpen/open/close/action.invoke, same-instance focus, permitted multiple instances, and one editor open/select round trip. Assert separate provider/type/instance/owner/request/domain identities, raw JSON results without a `{result}` wrapper, and zero `send`/`sendAndWait` calls for user actions or local edits after the response. A synthetic transport result alone is not native-runtime acceptance. | Planned |
 | Canvas callbacks cannot claim authority or overwrite stale work (CHAT-50). | Pass malformed/oversized inputs, unknown fields/actions, forged user/approval claims, foreign provider/session/project/edition/item IDs, deleted targets, stale saved versions, and changed local draft revisions. Recheck after deferred asynchronous work. Assert no navigation/write/success for rejected input, no Apply/Discard/Undo through SDK callbacks, no unsent content in model-visible results, and no changed dirty buffers. | Planned |
-| Cancellation and rebinding reject late canvas work (CHAT-50). | Hold creation, open, action, and result validation across Stop, timeout, failure, project switch, close, and owner replacement. Include failed abort/disconnect/cleanup. Release callbacks from the old registration epoch; assert no late candidate, state change, success, rebind, or resend. Local panels remain usable without an owner. | Planned |
+| Cancellation and rebinding reject late canvas work (CHAT-50). | Hold creation, open, action, and result validation across **Stop**, request failure, project switch, window close, and owner replacement. Include failed abort/disconnect/cleanup. Stall canvas-owner retirement past its deadline; the old owner stays invalid and no replacement request starts. Release callbacks from the old registration epoch; no late candidate, state change, success, rebind, or resend occurs. Local panels remain usable without an owner. | Planned |
 | Canvas-only native tool filtering is proven before enablement (CHAT-50). | Native-runtime fixture: with renderer opt-in and registered types, record the exact permitted canvas tools and prove unrelated built-in/custom/MCP tools are unavailable. Exercise allowlist/exclusion precedence and negative permission cases without a real project or undisclosed context. Do not retain blanket exclusions that also disable the required tools. | Planned; first validation prerequisite, not proven by declarations or the synthetic transport probe |
 | Reconnect and cold resume cannot replay work (CHAT-33, 50). | Native-runtime fixture before cold-resume enablement: re-register declarations/provider for a completed owner, resume with `continuePendingWork: false`, reconcile `openCanvases` and live instances, and preserve local buffers. Test missing/deleted/stale targets, failed recovery, interrupted/uncertain requests, tool/permission work, duplicate delivery, and retired epochs. Assert denial of resumed permissions/external tools, no second Send, replayed request/action/mutation/approval, persisted transient URL, or duplicate panel. | Planned; cold resume is unverified |
 | Activity distinguishes SDK facts from app facts (CHAT-24–26, 50). | Fixture `onEvent` during session creation, before create resolves, plus root/tool/subagent events, app preparation/candidate/save outcomes, and transport loss. Verify early binding, deduplication, separate source/timestamps, correct owner/request/epoch and edition scope, one shared run across panels, and collapsed details with visible error/input state. App stream start/complete must never become invented SDK events. | Planned |

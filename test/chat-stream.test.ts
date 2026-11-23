@@ -68,6 +68,7 @@ class StreamingClient implements DraftClient {
   lateActivityListener: ((update: PackChatActivityUpdate) => void) | undefined;
   config: SessionConfig | undefined;
   prompts: string[] = [];
+  sendTimeout: number | undefined;
   aborts = 0;
   unsubscribed = 0;
   disconnected = 0;
@@ -98,8 +99,9 @@ class StreamingClient implements DraftClient {
         this.activityListener = this.lateActivityListener = listener;
         return () => { this.activityListener = undefined; };
       },
-      sendAndWait: async (prompt, schema) => {
+      sendAndWait: async (prompt, schema, timeout) => {
         this.prompts.push(prompt);
+        this.sendTimeout = timeout;
         this.started.resolve();
         return schema.parse(await this.result.promise);
       },
@@ -293,19 +295,31 @@ test("mid-stream SDK errors and final validation errors never publish a candidat
   }
 });
 
-test("stream timeout aborts, unsubscribes and returns a plain terminal error", async () => {
+test("stream has no automatic timeout and Stop cancels cleanly", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const context = await setup(1_000);
   try {
     const sending = context.chat.sendMessage("Simplify.", "edition-1", "gpt-6.1-sol");
-    const rejected = assert.rejects(sending, /took too long/);
+    let settled = false;
+    const rejected = assert.rejects(sending, /stopped/);
+    void sending.then(() => { settled = true; }, () => { settled = true; });
     await context.client.started.promise;
+    t.mock.timers.tick(120_001);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    assert.equal(context.client.sendTimeout, 2_147_483_647);
+    await context.chat.cancelCurrentRequest();
     await rejected;
-    assert.deepEqual(context.events.map((event) => event.type), ["start", "error"]);
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "cancelled"]);
     assert.equal(context.client.aborts, 1);
     assert.equal(context.client.unsubscribed, 1);
     context.client.lateListener?.('{"message":"late"}');
     assert.equal(context.events.length, 2);
-  } finally { await context.copilot.stop(); await context.directory.cleanup(); }
+  } finally {
+    t.mock.timers.reset();
+    await context.copilot.stop();
+    await context.directory.cleanup();
+  }
 });
 
 test("batch chat streams the model reply before publishing a validated whole-batch candidate", async () => {
@@ -477,7 +491,8 @@ test("batch chat accepts a no-change reply without changing the saved project", 
   } finally { await context.copilot.stop(); await context.directory.cleanup(); }
 });
 
-test("the deadline includes session creation and disconnects a late-created session without sending", async () => {
+test("Chat session creation remains pending past the old deadline and Stop cleans up the late session", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const context = await setup(1_000);
   context.client.holdCreation = true;
   try {
@@ -489,13 +504,24 @@ test("the deadline includes session creation and disconnects a late-created sess
         (error) => { throw error; }
       )
     ]);
-    await assert.rejects(sending, /took too long/);
+    let settled = false;
+    void sending.then(() => { settled = true; }, () => { settled = true; });
+    t.mock.timers.tick(120_001);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    await context.chat.cancelCurrentRequest();
+    await assert.rejects(sending, /stopped/);
     context.client.releaseCreation.resolve();
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(context.client.prompts, []);
     assert.equal(context.client.disconnected, 1);
-    assert.deepEqual(context.events.map((event) => event.type), ["start", "error"]);
-  } finally { await context.copilot.stop(); await context.directory.cleanup(); }
+    assert.deepEqual(context.events.map((event) => event.type), ["start", "cancelled"]);
+  } finally {
+    context.client.releaseCreation.resolve();
+    t.mock.timers.reset();
+    await context.copilot.stop();
+    await context.directory.cleanup();
+  }
 });
 
 test("description-only draft streams its real reply in one call without sending existing story or resources", async () => {

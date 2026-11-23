@@ -1,1 +1,32 @@
-[]
+[
+  {
+    "id": "41fb71eb-8cda-481b-b315-4d9f12491cc4",
+    "class": "DECISION",
+    "loadGuidance": "ALWAYS",
+    "title": "User directive - 2026-11-23T01:24:52.244-08:00",
+    "path": ".squad\\decisions\\inbox\\ahmed-sabbour-via-copilot-user-directive-2026-11-23t01-24-52-244-08-00-41fb71eb.md",
+    "status": "active",
+    "createdAt": "2026-11-23T09:42:08.051Z",
+    "updatedAt": "2026-11-23T09:42:08.051Z"
+  },
+  {
+    "id": "b0a9aed7-3c8d-491b-804c-719d4cb68392",
+    "class": "DECISION",
+    "loadGuidance": "ALWAYS",
+    "title": "User directive - 2026-11-23T02:04:47.867-08:00",
+    "path": ".squad\\decisions\\inbox\\sabbour-via-copilot-user-directive-2026-11-23t02-04-47-867-08-00-b0a9aed7.md",
+    "status": "active",
+    "createdAt": "2026-11-23T10:15:47.895Z",
+    "updatedAt": "2026-11-23T10:15:47.895Z"
+  },
+  {
+    "id": "c71198f9-559d-49e8-bc8d-550f2b33e213",
+    "class": "DECISION",
+    "loadGuidance": "ALWAYS",
+    "title": "Single Stop button in Chat composer - 2026-11-23T02:48:47.289-08:00",
+    "path": ".squad\\decisions\\inbox\\ahmed-sabbour-via-copilot-single-stop-button-in-chat-composer-2026-11-23t02-48-47-289-08-0-c71198f9.md",
+    "status": "active",
+    "createdAt": "2026-11-23T10:50:43.461Z",
+    "updatedAt": "2026-11-23T10:50:43.461Z"
+  }
+]

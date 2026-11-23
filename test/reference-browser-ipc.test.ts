@@ -318,7 +318,7 @@ test("preload exposes only typed operations through its factory", async () => {
   const api = createReferenceBrowserApi(ipcRenderer);
 
   assert.deepEqual(Object.keys(api).sort(), [
-    "beginPageReview", "canShowOverlay", "cancel", "cancelPageRead", "captureLocal", "close", "closePopup",
+    "activeState", "beginPageReview", "canShowOverlay", "cancel", "cancelPageRead", "captureLocal", "close", "closePopup",
     "completeSiteConnect", "connectSite", "disconnectSite",
     "focus", "giveControlBack", "goBack", "goForward", "hideForOverlay", "layout", "navigateReference",
     "onPageEvidenceStateChanged", "onStateChanged", "onStateChangedV3", "onTabOut",

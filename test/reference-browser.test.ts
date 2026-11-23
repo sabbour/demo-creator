@@ -5400,6 +5400,35 @@ test("unavailable runtime paths do not create a profile or start a browser", asy
   assert.deepEqual(removedProfiles, []);
 });
 
+test("multi-tab owned browser permits overlay hide for the active tab and exposes activeState and target URL", async (t) => {
+  const h = await makePackBrowserHarness(t, undefined, false, 43210);
+  const first = await h.controller.openOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(first.kind, "ready");
+  if (first.kind !== "ready") throw new Error("The first tab did not open.");
+  await h.controller.navigateReference(h.window, first.browserId, "https://first.test/page");
+
+  const second = await h.controller.openAdditionalOwned(h.window, {
+    kind: "pack",
+    expectedRevision: h.binding.revision,
+    expectedOwnerGeneration: h.binding.ownerGeneration,
+  });
+  assert.equal(second.kind, "ready");
+  if (second.kind !== "ready") throw new Error("The second tab did not open.");
+  await h.controller.navigateReference(h.window, second.browserId, "https://iconcloud.design/icons");
+
+  assert.equal(h.controller.ownedControlTargetAddress(h.window), "https://iconcloud.design/icons");
+  assert.equal((h.controller.activeState(h.window) as { browserId: string } | null)?.browserId, second.browserId);
+  assert.equal(h.controller.canShowOverlay(h.window, null), false);
+  assert.equal(h.controller.canShowOverlay(h.window, second.browserId), true);
+  const hidden = await h.controller.hideForOverlay(h.window, second.browserId, second.overlayEpoch);
+  assert.equal(hidden.overlayHidden, true);
+  assert.equal(h.controller.canShowOverlay(h.window, null), true);
+});
+
 test("native browsing accepts author websites and provides fixed page-read methods", async () => {
   const source = await readFile("native/webview2-host/src/addon.cc", "utf8");
   const topNavigation = source.match(/add_NavigationStarting\([\s\S]*?hasNavigationToken_/);

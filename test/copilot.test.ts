@@ -363,7 +363,8 @@ class FakeAttachmentClient extends FakeClient {
   override async createSession(config: SessionConfig): Promise<DraftSession> {
     const session = await super.createSession(config);
     const sendWithAttachments: NonNullable<DraftSession["sendWithAttachments"]> =
-      async (prompt, schema, attachments) => {
+      async (prompt, schema, attachments, timeout) => {
+        this.sendTimeout = timeout;
         this.sendCount += 1;
         this.prompt = prompt;
         this.schema = schema;
@@ -1199,7 +1200,7 @@ test("single-edition Send keeps the native SDK canvas for editor actions without
   }
 });
 
-test("request deadline covers retirement of the previous SDK canvas owner", async (t) => {
+test("canvas owner retirement keeps its deadline for a later Chat request", async (t) => {
   const directory = await makeTestDirectory();
   const projectDirectory = path.join(directory.path, "project");
   await mkdir(projectDirectory);
@@ -1240,7 +1241,7 @@ test("request deadline covers retirement of the previous SDK canvas owner", asyn
       watchdog
     ]), "started", "The request completed before retirement started.");
     t.mock.timers.tick(50);
-    await assert.rejects(Promise.race([second, watchdog]), /Copilot took too long to respond/);
+    await assert.rejects(Promise.race([second, watchdog]), /SDK canvas owner retirement timed out/);
     assert.equal(fake.createdSessions, 1);
     assert.equal(fake.sendCount, 1);
     assert.equal(fake.disconnectCount, 1);
@@ -1360,7 +1361,8 @@ test("Stop releases a Send blocked on SDK canvas discovery and rejects late call
   }
 });
 
-test("timeout releases a Send blocked on SDK canvas discovery and rejects late callbacks", async () => {
+test("Stop releases a Send blocked on SDK canvas discovery and rejects late callbacks", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const directory = await makeTestDirectory();
   const projectDirectory = path.join(directory.path, "project");
   await mkdir(projectDirectory);
@@ -1402,7 +1404,13 @@ test("timeout releases a Send blocked on SDK canvas discovery and rejects late c
       }
     };
 
-    await assert.rejects(sending, /Copilot took too long to respond/);
+    t.mock.timers.tick(120_001);
+    let settled = false;
+    void sending.then(() => { settled = true; }, () => { settled = true; });
+    await Promise.resolve();
+    assert.equal(settled, false);
+    await chat.cancelCurrentRequest();
+    await assert.rejects(sending, /stopped/);
     await abortActionFinished;
     assert.equal(abortCallbackWasStale, true);
     await assert.rejects(async () => {
@@ -1419,6 +1427,7 @@ test("timeout releases a Send blocked on SDK canvas discovery and rejects late c
     assert.equal(fake.sendCount, 0);
     assert.deepEqual(store.getSavedProject(), project);
   } finally {
+    t.mock.timers.reset();
     await service.stop();
     await directory.cleanup();
   }
@@ -2851,7 +2860,7 @@ test("Pack Chat receives browser tools only after the author shares a page", asy
   }
 });
 
-test("Pack Chat browser requests reset the 120-second idle deadline on increasing tool progress", async (t) => {
+test("Pack Chat browser progress remains active past the old idle deadline", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
@@ -2916,13 +2925,14 @@ test("Pack Chat browser requests reset the 120-second idle deadline on increasin
   }
 });
 
-test("Pack Chat message deltas reset the idle deadline and no-delta time expires it", async (t) => {
+test("Pack Chat message deltas continue without an automatic deadline", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
   const sendStarted = deferred();
+  const sendGate = deferred();
   fake.sendStarted = sendStarted.resolve;
-  fake.sendGate = new Promise<void>(() => {});
+  fake.sendGate = sendGate.promise;
   fake.chatResponse = {
     message: "Reviewed.",
     scope: { productName: "Target", surfaces: [] },
@@ -2960,21 +2970,27 @@ test("Pack Chat message deltas reset the idle deadline and no-delta time expires
     assert.equal(settled, false);
     assert.equal(deltas.join(""), "Fresh model output");
     t.mock.timers.tick(20_001);
-    await assert.rejects(request, /Copilot took too long to respond/);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    sendGate.resolve();
+    await request;
+    assert.equal(fake.abortCount, 0);
   } finally {
+    sendGate.resolve();
     t.mock.timers.reset();
     await copilot.stop();
     await directory.cleanup();
   }
 });
 
-test("Pack Chat browser tool-start status does not extend the idle deadline", async (t) => {
+test("Pack Chat browser tool-start status does not expire the request", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
   const sendStarted = deferred();
+  const sendGate = deferred();
   fake.sendStarted = sendStarted.resolve;
-  fake.sendGate = new Promise<void>(() => {});
+  fake.sendGate = sendGate.promise;
   let emitActivity!: (update: PackChatActivityUpdate) => void;
   const createSession = fake.createSession.bind(fake);
   fake.createSession = async (config) => {
@@ -3009,8 +3025,15 @@ test("Pack Chat browser tool-start status does not extend the idle deadline", as
       label: "Inspecting shared page",
     });
     t.mock.timers.tick(20_001);
-    await assert.rejects(request, /Copilot took too long to respond/);
+    let settled = false;
+    void request.then(() => { settled = true; }, () => { settled = true; });
+    await Promise.resolve();
+    assert.equal(settled, false);
+    sendGate.resolve();
+    await request;
+    assert.equal(fake.abortCount, 0);
   } finally {
+    sendGate.resolve();
     t.mock.timers.reset();
     await copilot.stop();
     await directory.cleanup();
@@ -3052,7 +3075,7 @@ test("Pack candidate keeps its fixed total timeout even with browser tools avail
   }
 });
 
-test("Pack Chat sends a long SDK timeout so the app idle deadline controls expiry", async () => {
+test("Pack Chat sends the maximum SDK timeout", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
   const copilot = new CopilotService(directory.path, () => fake, undefined, undefined, 120_000);
@@ -3075,7 +3098,43 @@ test("Pack Chat sends a long SDK timeout so the app idle deadline controls expir
   }
 });
 
-test("Pack icon chat keeps the idle deadline alive without a shared browser", async (t) => {
+test("Demo Chat paths send the maximum SDK timeout", async () => {
+  const directory = await makeTestDirectory();
+  const fake = new FakeAttachmentClient();
+  const copilot = new CopilotService(directory.path, () => fake);
+  try {
+    await copilot.check();
+    fake.chatResponse = { message: "What should the demo show?", a2uiMessages: [] };
+    await copilot.generateWelcomeProject("Create a demo.", "model-live");
+    assert.equal(fake.sendTimeout, 2_147_483_647);
+    fake.chatResponse = { message: "Updated.", story: generatedStory, a2uiMessages: [] };
+    await copilot.generateDescriptionChat("Describe the demo.", "model-live");
+    assert.equal(fake.sendTimeout, 2_147_483_647);
+    await copilot.generateChat(JSON.stringify({
+      message: "Update the story.",
+      story,
+    }), "model-live");
+    assert.equal(fake.sendTimeout, 2_147_483_647);
+    fake.chatResponse = {
+      message: "Updated.",
+      editions: [{ editionId: "edition-1", story: generatedStory }],
+    };
+    await copilot.generateChatBatch(JSON.stringify({
+      message: "Update the edition.",
+      editions: [{ editionId: "edition-1", story }],
+      references: [{
+        referenceId: "reference-1",
+        representation: { type: "url", url: "https://example.test/guide" },
+      }],
+    }), "model-live");
+    assert.equal(fake.sendTimeout, 2_147_483_647);
+  } finally {
+    await copilot.stop();
+    await directory.cleanup();
+  }
+});
+
+test("Pack icon chat remains active without a shared browser", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
@@ -3133,7 +3192,7 @@ test("Pack icon chat keeps the idle deadline alive without a shared browser", as
   }
 });
 
-test("Pack Chat browser idle timeout aborts request and browser discovery", async (t) => {
+test("Pack Chat Stop aborts request and browser discovery past the old deadline", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
@@ -3193,7 +3252,10 @@ test("Pack Chat browser idle timeout aborts request and browser discovery", asyn
     await Promise.resolve();
     assert.equal(settled, false);
     t.mock.timers.tick(20_001);
-    await assert.rejects(request, /Copilot took too long to respond/);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    await copilot.abortCurrentRequest();
+    await assert.rejects(request, /stopped/);
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(requestSignal?.aborted, true);
     assert.equal(fake.abortCount, 1);
@@ -3268,7 +3330,7 @@ test("Pack Chat origin approval remains pending past 60 seconds and can complete
   }
 });
 
-test("Pack Chat origin approval is cancelled at the 120-second idle deadline", async (t) => {
+test("Pack Chat origin approval is cancelled by request abort after the old deadline", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
@@ -3278,6 +3340,7 @@ test("Pack Chat origin approval is cancelled at the 120-second idle deadline", a
     arguments: { url: "https://target.test/" },
   };
   const copilot = new CopilotService(directory.path, () => fake);
+  const requestController = new AbortController();
   const owner = { kind: "pack" as const, id: "pack-approval-timeout", generation: 13 };
   const approvalController = new AbortController();
   const control = new BrowserAgentControl({
@@ -3304,11 +3367,16 @@ test("Pack Chat origin approval is cancelled at the 120-second idle deadline", a
     const request = copilot.generatePackIntakeResponse(
       JSON.stringify({ message: "Open the target." }),
       "model-live",
-      new AbortController().signal,
+      requestController.signal,
     );
     await approvalStarted.promise;
     t.mock.timers.tick(120_001);
-    await assert.rejects(request, /Copilot took too long to respond/);
+    let settled = false;
+    void request.then(() => { settled = true; }, () => { settled = true; });
+    await Promise.resolve();
+    assert.equal(settled, false);
+    requestController.abort();
+    await assert.rejects(request, /stopped/);
     assert.equal(approvalController.signal.aborted, true);
     assert.equal(fake.abortCount, 1);
   } finally {

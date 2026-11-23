@@ -1558,17 +1558,18 @@ test("BrowserOriginApprovalManager keeps approvals pending until explicit resolu
   await Promise.resolve();
   assert.equal(settled, false);
   manager.resolve(fakeWindow, sent[0]!.payload.requestId, true);
-  assert.equal(await pending, true);
+  assert.deepEqual(await pending, { approved: true });
 });
 
-test("BrowserOriginApprovalManager denies pending approval on abort and close", async () => {
+test("BrowserOriginApprovalManager reports distinct failure reasons for abort, unavailable UI, and denial", async () => {
   const manager = new BrowserOriginApprovalManager();
   const sent: Array<{ channel: string; payload: unknown }> = [];
   const emitter = new EventEmitter();
+  let destroyed = false;
   const fakeWindow = Object.assign(emitter, {
-    isDestroyed: () => false,
+    isDestroyed: () => destroyed,
     webContents: {
-      isDestroyed: () => false,
+      isDestroyed: () => destroyed,
       send: (channel: string, payload: unknown) => {
         sent.push({ channel, payload });
       },
@@ -1579,7 +1580,7 @@ test("BrowserOriginApprovalManager denies pending approval on abort and close", 
   const aborted = manager.requestApproval(fakeWindow, "https://abort.test", controller.signal);
   const abortedId = (sent[0]!.payload as { requestId: string }).requestId;
   controller.abort();
-  assert.equal(await aborted, false);
+  assert.deepEqual(await aborted, { approved: false, reason: "request-ended" });
   assert.deepEqual(sent[1], {
     channel: browserAgentChannels.originApprovalCancelled,
     payload: abortedId,
@@ -1588,11 +1589,27 @@ test("BrowserOriginApprovalManager denies pending approval on abort and close", 
   const closed = manager.requestApproval(fakeWindow, "https://close.test");
   const closedId = (sent[2]!.payload as { requestId: string }).requestId;
   fakeWindow.emit("closed");
-  assert.equal(await closed, false);
+  assert.deepEqual(await closed, { approved: false, reason: "ui-unavailable" });
   assert.deepEqual(sent[3], {
     channel: browserAgentChannels.originApprovalCancelled,
     payload: closedId,
   });
+
+  const uiFailed = manager.requestApproval(fakeWindow, "https://ui-fail.test");
+  const uiFailedId = (sent[4]!.payload as { requestId: string }).requestId;
+  manager.resolve(fakeWindow, uiFailedId, { approved: false, reason: "ui-unavailable" });
+  assert.deepEqual(await uiFailed, { approved: false, reason: "ui-unavailable" });
+
+  const denied = manager.requestApproval(fakeWindow, "https://denied.test");
+  const deniedId = (sent[5]!.payload as { requestId: string }).requestId;
+  manager.resolve(fakeWindow, deniedId, false);
+  assert.deepEqual(await denied, { approved: false, reason: "denied" });
+
+  destroyed = true;
+  assert.deepEqual(
+    await manager.requestApproval(fakeWindow, "https://destroyed.test"),
+    { approved: false, reason: "ui-unavailable" },
+  );
 });
 
 test("Pack agent origin approval: self-navigation between calls prompts before snapshot returns content", async () => {
@@ -1667,5 +1684,180 @@ test("Pack agent origin approval: browser_open_tab prompts when load redirects t
   assert.match(result.textResultForLlm ?? "", /The user did not approve access to https:\/\/redirected-sso\.test/u);
   assert.doesNotMatch(result.textResultForLlm ?? "", /tab-|code|secret/u);
   assert.deepEqual(prompts, ["https://requested.test", "https://redirected-sso.test"]);
+  await control.stop();
+});
+
+test("Pack agent origin approval: ui-unavailable, request-ended, and owner-changed do not report user denial", async () => {
+  const page = makePage("https://start.test/");
+  const browser = makeBrowser([page.page]);
+  let owner = { kind: "pack" as const, id: "workspace-reasons", generation: 51 };
+  let requestSignal: AbortController | undefined;
+  let approvalBehavior: () => Promise<boolean | { approved: false; reason: "denied" | "ui-unavailable" }> =
+    async () => ({ approved: false, reason: "ui-unavailable" });
+  const loggedOutcomes: Array<{ origin: string; outcome: string }> = [];
+
+  const control = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    getRequestSignal: () => requestSignal?.signal,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    openTarget: async () => ({ browserId, port: 43210 }),
+    requestOriginApproval: async () => approvalBehavior(),
+    onOriginApprovalOutcome: (entry) => {
+      loggedOutcomes.push(entry);
+    },
+  });
+
+  const openTab = () => {
+    const tool = control.packTools(owner).find((item) => item.name === "browser_open_tab")!;
+    return (tool.handler as (value: unknown) => Promise<unknown>)({
+      url: "https://iconcloud.design/icons?token=secret",
+    }) as Promise<{ resultType?: string; textResultForLlm?: string }>;
+  };
+
+  // 1. ui-unavailable
+  const uiFailed = await openTab();
+  assert.equal(uiFailed.resultType, "failure");
+  assert.match(uiFailed.textResultForLlm ?? "", /prompt for https:\/\/iconcloud\.design could not be shown/u);
+  assert.doesNotMatch(uiFailed.textResultForLlm ?? "", /did not approve|denied/iu);
+
+  // 2. thrown error from UI layer maps to ui-unavailable, not user denial
+  approvalBehavior = async () => { throw new Error("dialog crashed"); };
+  const threw = await openTab();
+  assert.equal(threw.resultType, "failure");
+  assert.match(threw.textResultForLlm ?? "", /prompt for https:\/\/iconcloud\.design could not be shown/u);
+  assert.doesNotMatch(threw.textResultForLlm ?? "", /did not approve|denied/iu);
+
+  // 3. request-ended (signal aborted during approval)
+  requestSignal = new AbortController();
+  approvalBehavior = async () => {
+    requestSignal!.abort();
+    return false;
+  };
+  const ended = await openTab();
+  assert.equal(ended.resultType, "failure");
+  assert.match(ended.textResultForLlm ?? "", /request ended before access to https:\/\/iconcloud\.design was approved/u);
+  assert.doesNotMatch(ended.textResultForLlm ?? "", /did not approve|denied/iu);
+
+  // 4. owner-changed during approval
+  requestSignal = new AbortController();
+  approvalBehavior = async () => {
+    owner = { kind: "pack" as const, id: "workspace-reasons-2", generation: 52 };
+    return true;
+  };
+  const ownerChanged = await openTab();
+  assert.equal(ownerChanged.resultType, "failure");
+  assert.match(ownerChanged.textResultForLlm ?? "", /workspace owner changed before access to https:\/\/iconcloud\.design was approved/u);
+  assert.doesNotMatch(ownerChanged.textResultForLlm ?? "", /did not approve|denied/iu);
+
+  // 5. real user denial
+  requestSignal = new AbortController();
+  approvalBehavior = async () => false;
+  const denied = await openTab();
+  assert.equal(denied.resultType, "failure");
+  assert.match(denied.textResultForLlm ?? "", /The user did not approve access to https:\/\/iconcloud\.design/u);
+
+  assert.deepEqual(loggedOutcomes, [
+    { origin: "https://iconcloud.design", outcome: "ui-unavailable" },
+    { origin: "https://iconcloud.design", outcome: "ui-unavailable" },
+    { origin: "https://iconcloud.design", outcome: "request-ended" },
+    { origin: "https://iconcloud.design", outcome: "owner-changed" },
+    { origin: "https://iconcloud.design", outcome: "denied" },
+  ]);
+  await control.stop();
+});
+
+test("stopBrowserWhenRequestEnds ignores unshared requests and clearError clears stale banners", async () => {
+  const page = makePage("https://start.test/");
+  const browser = makeBrowser([page.page]);
+  const owner = { kind: "pack" as const, id: "workspace-banner", generation: 55 };
+  let target: { browserId: string; port: number } | null = null;
+  let signalController = new AbortController();
+
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    getOwnerToken: () => owner,
+    getRequestSignal: () => signalController.signal,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    requestOriginApproval: async () => {
+      signalController.abort();
+      return false;
+    },
+  });
+
+  const openTab = control.packTools(owner).find((item) => item.name === "browser_open_tab")!;
+  await (openTab.handler as (value: unknown) => Promise<unknown>)({ url: "https://target.test/" });
+  assert.equal(control.state().error, null);
+
+  // When a shared browser IS active and the request aborts, error is set and then cleared on clearError / share.
+  signalController = new AbortController();
+  target = { browserId, port: 43210 };
+  await control.share(browserId, true);
+  await control.stop("The browser request ended.");
+  assert.equal(control.state().error, "The browser request ended.");
+  control.clearError();
+  assert.equal(control.state().error, null);
+  await control.stop();
+});
+
+test("Pack agent reuses an already-open author-owned tab origin without prompting while still guarding other origins", async () => {
+  const page = makePage("https://iconcloud.design/icons");
+  const browser = makeBrowser([page.page]);
+  const owner = { kind: "pack" as const, id: "workspace-reuse", generation: 60 };
+  const prompts: string[] = [];
+  let target: { browserId: string; port: number; reused?: boolean } = {
+    browserId,
+    port: 43210,
+  };
+  let openCalls = 0;
+
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    getTargetUrl: () => page.address,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    openTarget: async () => {
+      openCalls += 1;
+      target = { browserId, port: 43210, reused: true };
+      return target;
+    },
+    requestOriginApproval: async ({ origin }) => {
+      prompts.push(origin);
+      return false;
+    },
+  });
+
+  const invoke = (name: string, args: unknown) => {
+    const tool = control.packTools(owner).find((item) => item.name === name)!;
+    return (tool.handler as (value: unknown) => Promise<unknown>)(args);
+  };
+
+  const opened = await invoke("browser_open_tab", {
+    url: "https://iconcloud.design",
+  }) as string;
+  assert.match(opened, /"address":"https:\/\/iconcloud\.design"/u);
+  assert.equal(openCalls, 1);
+  assert.deepEqual(prompts, []);
+
+  // The reused author-owned tab cannot be closed by the agent.
+  const listed = JSON.parse(await invoke("browser_list_tabs", {}) as string) as {
+    activeTabId: string;
+  };
+  const closeResult = await invoke("browser_close_tab", {
+    tabId: listed.activeTabId,
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(closeResult.resultType, "failure");
+  assert.match(closeResult.textResultForLlm ?? "", /Only a tab opened by the Pack agent can be closed/u);
+
+  // Navigating to a different unapproved origin still prompts and blocks on deny.
+  const deniedOther = await invoke("browser_navigate", {
+    url: "https://other.test/login",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(deniedOther.resultType, "failure");
+  assert.match(deniedOther.textResultForLlm ?? "", /The user did not approve access to https:\/\/other\.test/u);
+  assert.deepEqual(prompts, ["https://other.test"]);
   await control.stop();
 });
