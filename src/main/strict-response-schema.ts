@@ -11,18 +11,18 @@ export interface StrictResponseSchema {
 // Model providers reject these keywords in strict structured output. The app schema still enforces them after decode.
 const removedKeywords = new Set([
   "$defs", "definitions", "maxItems", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
-  "propertyNames",
+  "propertyNames", "pattern", "format", "minLength", "maxLength",
 ]);
 const jsonTextDescription = "JSON text. Demo Creator parses this text as JSON and validates the result.";
-// Anthropic compiles a strict schema into a grammar and rejects large grammars. Property names, enums, constants,
-// and patterns become grammar; descriptions do not. On claude-opus-5.5, 4490 characters passed and 5495 failed.
-const grammarBudget = 4500;
+// Providers compile response schemas and strict tool parameters into one grammar and reject large grammars.
+// Keep the response schema budget below 3500 because strict tool parameter schemas share the same limit.
+const grammarBudget = 3500;
 
 function isRecord(value: unknown): value is JsonSchema {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function grammarSize(node: unknown): number {
+export function grammarSize(node: unknown): number {
   return JSON.stringify(node, (key, value: unknown) =>
     key === "description" && typeof value === "string" ? undefined : value).length;
 }
@@ -160,7 +160,11 @@ class StrictSchemaConverter {
       return subtree ? this.decode(subtree, parsed) : parsed;
     }
     if (Array.isArray(node.anyOf)) {
-      const branch = node.anyOf.find((candidate) => isRecord(candidate) && this.matches(candidate, value));
+      let branch = node.anyOf.find((candidate) => isRecord(candidate) && this.matches(candidate, value));
+      if (!branch) {
+        const collapsed = node.anyOf.find((candidate) => isRecord(candidate) && this.jsonText.has(candidate));
+        if (isRecord(collapsed) && typeof value === "string") branch = collapsed;
+      }
       return isRecord(branch) ? this.decode(branch, value) : value;
     }
     if (node.type === "array" && Array.isArray(value) && isRecord(node.items)) {
@@ -174,7 +178,16 @@ class StrictSchemaConverter {
       for (const [key, item] of Object.entries(value)) {
         const property = Object.hasOwn(properties, key) ? properties[key] : undefined;
         if (item === null && omitted?.has(key)) continue;
-        decoded[key] = isRecord(property) ? this.decode(property, item) : item;
+        let encoded = item;
+        if (typeof item === "string" && isRecord(property) &&
+            (property.type === "object" || property.type === "array" ||
+             (Array.isArray(property.anyOf) && property.anyOf.some((branch) =>
+               isRecord(branch) && (branch.type === "object" || branch.type === "array"))))) {
+          try { encoded = JSON.parse(item) as unknown; } catch {
+            encoded = item;
+          }
+        }
+        decoded[key] = isRecord(property) ? this.decode(property, encoded) : encoded;
       }
       return decoded;
     }
@@ -182,7 +195,7 @@ class StrictSchemaConverter {
   }
 
   private matches(node: JsonSchema, value: unknown): boolean {
-    if (this.jsonText.has(node)) return typeof value === "string";
+    if (this.jsonText.has(node)) return value !== null;
     if (Array.isArray(node.anyOf)) return node.anyOf.some((branch) => isRecord(branch) && this.matches(branch, value));
     if ("const" in node) return Object.is(node.const, value);
     if (Array.isArray(node.enum)) return node.enum.includes(value);

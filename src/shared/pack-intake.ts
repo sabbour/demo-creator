@@ -4,6 +4,11 @@ import {
   type A2UIChatComponent,
 } from "./a2ui.js";
 import { packIdSchema } from "./packs.js";
+import {
+  packChoiceCardSchemaV1,
+  packChoiceSpecSchemaV1,
+  packIconAcquisitionChangeSchemaV2,
+} from "./pack-chat.js";
 
 export const packIntakeScopeSchemaV1 = z.strictObject({
   productName: z.string().max(120),
@@ -40,6 +45,7 @@ const packIntakeMessageSchemaV1 = z.strictObject({
   createdAt: z.iso.datetime({ offset: true }),
   a2uiSurface: packIntakeA2UISurfaceSchemaV1.optional(),
   a2uiUnavailable: z.boolean().optional(),
+  choice: packChoiceCardSchemaV1.optional(),
 });
 export type PackIntakeMessageV1 = z.infer<typeof packIntakeMessageSchemaV1>;
 
@@ -51,6 +57,19 @@ export const packIntakeStateSchemaV1 = z.strictObject({
   draft: z.string().max(16_384),
   scope: packIntakeScopeSchemaV1,
   messages: z.array(packIntakeMessageSchemaV1).max(200),
+  changeSets: z.array(z.strictObject({
+    changeSetId: packIdSchema,
+    requestId: packIdSchema,
+    owner: z.strictObject({
+      kind: z.literal("pack-intake"),
+      intakeId: packIdSchema,
+      revision: z.number().int().nonnegative(),
+    }),
+    summary: z.string().trim().min(1).max(2048),
+    change: packIconAcquisitionChangeSchemaV2,
+    changeHash: z.string().regex(/^[a-f0-9]{64}$/u),
+    status: z.enum(["proposed", "accepted", "rejected", "stale"]),
+  })).max(50).optional(),
 });
 export type PackIntakeStateV1 = z.infer<typeof packIntakeStateSchemaV1>;
 
@@ -65,6 +84,11 @@ export const packIntakeResponseSchemaV1 = z.strictObject({
     version: z.string().trim().min(1).max(128).nullable().optional(),
     intendedContents: z.string().trim().min(1).max(4096).nullable().optional(),
   }),
+  changeSet: z.strictObject({
+    summary: z.string().trim().min(1).max(2048),
+    change: packIconAcquisitionChangeSchemaV2,
+  }).nullable().optional(),
+  choice: packChoiceSpecSchemaV1.nullable().optional(),
   a2uiMessages: z.array(z.string().max(64 * 1024)).max(32),
 });
 export type PackIntakeResponseV1 = z.infer<typeof packIntakeResponseSchemaV1>;
@@ -89,6 +113,7 @@ export const packIntakeReviewSchemaV1 = z.strictObject({
   prompt: z.string().min(1).max(128 * 1024),
 });
 export type PackIntakeReviewV1 = z.infer<typeof packIntakeReviewSchemaV1>;
+
 
 export const packIntakeSendRequestSchemaV1 = z.strictObject({
   intakeId: packIdSchema,

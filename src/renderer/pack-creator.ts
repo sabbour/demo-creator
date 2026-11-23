@@ -347,6 +347,7 @@ function disclosureEvidenceCanBeReviewed(item: PackSendDisclosureV1["evidence"][
 export type PackCreatorDisposer = (() => void) & {
   refresh(): void;
   openIntake(): void;
+  openWorkspace(snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2): void;
   flushCanvasEdits(): Promise<boolean>;
 };
 
@@ -406,7 +407,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let iconDrafts: PackIconCollectionDraftListItemV2[] = [];
   let iconDraftsLoading = false;
   let iconDraftsError = "";
-  let iconPreview: { assetId: string; dataUrl: string } | null = null;
+  let iconPreview: { assetId: string; variant: "original" | "packaged"; dataUrl: string } | null = null;
   let acceptedIconPackDetails: NonNullable<Awaited<ReturnType<DesktopApi["loadAcceptedPackIconCollection"]>>> | null = null;
   const previewSettingsControl = createPackPreviewSettingsControl(options.api);
   let previewLayoutTarget: HTMLElement | null = null;
@@ -1382,6 +1383,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function installIconSnapshot(snapshot: PackIconCollectionWorkspaceSnapshotV2): void {
+    const previousPackageHash = iconSnapshot?.candidate?.packageContentHash ?? null;
     if (iconSnapshot && iconSnapshot.workspaceId !== snapshot.workspaceId) return;
     if (iconSnapshot && snapshot.revision < iconSnapshot.revision) return;
     if (iconSnapshot && (
@@ -1401,12 +1403,35 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     createOpen = false;
     selectedKind = null;
     iconMode = true;
-    if (!snapshot.assets.some((asset) => asset.assetId === iconPreview?.assetId)) iconPreview = null;
+    if (!snapshot.assets.some((asset) => asset.assetId === iconPreview?.assetId) ||
+        (iconPreview?.variant === "packaged" &&
+          snapshot.candidate?.packageContentHash !== previousPackageHash)) {
+      iconPreview = null;
+    }
     options.onWorkspaceChange?.(snapshot);
+    const packageContentHash = snapshot.candidate?.packageContentHash ?? null;
+    const packagedCandidate = Boolean(packageContentHash) &&
+      packageContentHash !== previousPackageHash;
+    const packagedAsset = packagedCandidate
+      ? snapshot.assets.find((asset) => asset.selected && asset.safety.status === "passing")
+      : null;
+    if (packagedAsset) {
+      window.setTimeout(() => {
+        if (iconSnapshot?.candidate?.packageContentHash === snapshot.candidate?.packageContentHash &&
+            !iconPreview && !busy) {
+          void previewIcon(packagedAsset.assetId, "packaged");
+        }
+      }, 0);
+    }
   }
 
   function receiveIconSnapshot(snapshot: PackIconCollectionWorkspaceSnapshotV2): void {
-    if (!mounted || iconSnapshot?.workspaceId !== snapshot.workspaceId) return;
+    if (!mounted) return;
+    if (iconSnapshot) {
+      if (iconSnapshot.workspaceId !== snapshot.workspaceId) return;
+    } else if (current || !options.getPackIntakeState?.()) {
+      return;
+    }
     installIconSnapshot(snapshot);
     render();
   }
@@ -2118,6 +2143,17 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   async function previewIcon(assetId: string, variant: "original" | "packaged"): Promise<void> {
     if (!iconSnapshot || busy) return;
+    const asset = iconSnapshot.assets.find((item) => item.assetId === assetId);
+    if (!asset || !asset.selected || asset.safety.status !== "passing") {
+      setNotice("Select a safe icon before opening its preview.", true);
+      render();
+      return;
+    }
+    if (variant === "packaged" && !iconSnapshot.candidate?.packageContentHash) {
+      setNotice("Build the icon Pack before opening a packaged preview.", true);
+      render();
+      return;
+    }
     const token = iconOperation();
     busy = "Preparing the inert icon preview…";
     setNotice("");
@@ -2129,6 +2165,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       if (!iconOperationIsCurrent(token)) return;
       iconPreview = {
         assetId,
+        variant,
         dataUrl: `data:${result.mime};base64,${bytesToBase64(result.bytes)}`,
       };
       setNotice("Inert preview ready.");
@@ -2146,7 +2183,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const snapshot = iconSnapshot;
     const candidate = snapshot?.candidate;
     const packageContentHash = candidate?.packageContentHash;
-    if (!snapshot || !candidate || !packageContentHash || busy) return;
+    if (!snapshot || !candidate || candidate.status !== "validated-candidate" ||
+        !packageContentHash || busy) return;
     const token = iconOperation();
     busy = "Accepting this exact icon Pack version…";
     setNotice("");
@@ -3106,10 +3144,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         actions.append(actionButton("Preview original", () => {
           void previewIcon(asset.assetId, "original");
         }, { disabled: Boolean(busy) || asset.safety.status !== "passing" }));
-        if (snapshot.candidate) {
+        if (snapshot.candidate?.packageContentHash) {
           actions.append(actionButton("Preview packaged icon", () => {
             void previewIcon(asset.assetId, "packaged");
-          }, { disabled: Boolean(busy) || !asset.selected }));
+          }, { disabled: Boolean(busy) || !asset.selected || asset.safety.status !== "passing" }));
         }
         row.append(actions);
         list.append(row);
@@ -3139,7 +3177,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         image.src = iconPreview.dataUrl;
         image.alt = `Inert preview of ${asset.name}`;
         image.loading = "lazy";
-        preview.append(image, node("figcaption", `${asset.name} · inert preview`));
+        preview.append(image, node("figcaption",
+          `${asset.name} · ${iconPreview.variant === "packaged" ? "packaged" : "original"} preview`));
         sourcePanel.append(preview);
       }
     }
@@ -5146,6 +5185,16 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     createOpen = true;
     selectedKind = intake.kind;
     iconMode = intake.kind === "icons";
+    render();
+  };
+  dispose.openWorkspace = (snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2) => {
+    generation += 1;
+    iconGeneration += 1;
+    if (snapshot.schemaVersion === 2) {
+      if (iconSnapshot !== snapshot) installIconSnapshot(snapshot);
+    } else {
+      if (current !== snapshot) initializeOperationWorkspace(snapshot, "saved", generation);
+    }
     render();
   };
   dispose.flushCanvasEdits = flushCanvasEdits;

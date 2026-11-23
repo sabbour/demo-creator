@@ -86,6 +86,7 @@ export interface PackIconCollectionWorkspaceOptions {
   acquireBrowserAssets?(
     window: ReferenceBrowserWindow,
     requests: PackBrowserIconAssetRequestV1[],
+    options?: { signal?: AbortSignal },
   ): Promise<PackBrowserIconAssetV1[]>;
   discoverBrowserInventory?(
     window: ReferenceBrowserWindow,
@@ -715,13 +716,16 @@ export class PackIconCollectionWorkspaceService {
   async addBrowserAssets(
     window: ReferenceBrowserWindow,
     requestValue: unknown,
+    options?: { signal?: AbortSignal },
   ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
     const request = packIconCollectionBrowserAssetRequestSchemaV2.parse(requestValue);
     const workspace = this.requireWorkspace(window, request.binding);
     if (!this.options.acquireBrowserAssets) {
       throw new Error("Approved shared-browser asset acquisition is unavailable.");
     }
-    const acquired = await this.options.acquireBrowserAssets(window, request.assets);
+    const acquired = await this.options.acquireBrowserAssets(window, request.assets, {
+      ...(options?.signal ? { signal: options.signal } : {}),
+    });
     this.assertCurrent(window, workspace, request.binding);
     if (!acquired.length) throw new Error("The approved page selection did not provide icon files.");
     if (acquired.length !== request.assets.length ||
@@ -1225,7 +1229,10 @@ export class PackIconCollectionWorkspaceService {
     let mime: PackIconPreviewHandleV2["mime"] = asset.mime;
     const packagedPath = workspace.draftPackage?.manifest.assets
       .find((entry) => entry.assetId === asset.assetId)?.filePath;
-    if (request.variant === "packaged" && packagedPath) {
+    if (request.variant === "packaged") {
+      if (!workspace.draftPackage || !packagedPath) {
+        throw new Error("Build the icon collection before opening its packaged preview.");
+      }
       const packaged = workspace.draftPackage!.files.find((file) => file.path === packagedPath);
       if (!packaged) throw new Error("The packaged icon is missing.");
       bytes = packaged.bytes;

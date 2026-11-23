@@ -127,6 +127,7 @@ const api: DesktopApi = {
   updatePackChatFromCanvas: (request) => ipcRenderer.invoke(packChannels.chatCanvasEdit, request),
   acceptPackChatChangeSet: (request) => ipcRenderer.invoke(packChannels.chatAcceptChangeSet, request),
   rejectPackChatChangeSet: (request) => ipcRenderer.invoke(packChannels.chatRejectChangeSet, request),
+  resolvePackChoice: (request) => ipcRenderer.invoke(packChannels.resolveChoice, request),
   startPackIntake: (intakeId, kind = "components") =>
     ipcRenderer.invoke(packChannels.intakeStart, intakeId, kind),
   openPackIntake: (intakeId) => ipcRenderer.invoke(packChannels.intakeOpen, intakeId),

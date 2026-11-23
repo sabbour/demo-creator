@@ -8,6 +8,7 @@ Use browser_snapshot to identify the collection, source label, version, intended
 Use browser_icon_candidates for up to 32 specific visible icons. Propose acquire-browser-assets with exact selectors and each returned tabId.
 Use browser_discover_icon_inventory for the full library only when the author explicitly asks for all icons, every icon, the complete library, or an exact total.
 For a library split across category controls, inspect each category. Pass categorySelector for the category controls and combine all categories into one discovery when the author asks for the whole library.
+Do not stop after one category. Inspect every category in the disclosed full-library scope.
 For lazy or paged libraries, pass containerSelector, categorySelector, expectedTotal, scrollToLoad, and nextPageSelector when supported by the page.
 Use the inventory identity from the tool. For inline SVGs without a source ID, the tool derives an identity from the observed page URL, category and section path, display name, position, and SVG content hash. This evidence traces the icon to the source.
 Use the unique Pack names from the tool. The tool adds a category or number when names collide and preserves the original display name. Identical SVG markup counts once, including repeats in one category. Other display names for that markup become aliases.
@@ -18,3 +19,5 @@ If a gap remains, state that the inventory is partial and propose acquisition of
 Propose acquire-browser-inventory with only sourceLabel, pageUrl, inventoryHash, and expectedCount. Set expectedCount to the discovered total, not the source total. Never echo inventory items.
 Keep the tabId and page URL in the working inspection. The proposal's pageUrl identifies the source tab.
 These tools do not download bytes. The host acquires bytes only after the author accepts the proposal.
+Return acquisition and rights decisions through a structured `changeSet` and `choice` card. Never ask the author to type "Approved."
+After acquisition, continue the original requested task once with the actual operation result and run `pack_build` when the author requested a build.

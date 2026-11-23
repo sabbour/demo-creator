@@ -11,7 +11,11 @@ import { BrowserAgentControl } from "../src/main/browser-agent-control.js";
 import { strictResponseSchema } from "../src/main/strict-response-schema.js";
 import { makeTestDirectory } from "./helpers.js";
 import type { PackWorkspaceSnapshotV1 } from "../src/shared/pack-creator.js";
-import { createPackChatState, type PackChatResponseV1 } from "../src/shared/pack-chat.js";
+import {
+  createPackChatState,
+  type PackChatResponseV1,
+  type PackChatStateV1,
+} from "../src/shared/pack-chat.js";
 import {
   packIconCollectionWorkspaceSnapshotSchemaV2,
   type PackIconCollectionWorkspaceSnapshotV2,
@@ -86,6 +90,7 @@ function createHarness(
       const owner = browserOwners.getCurrentOwner(window);
       ownerChanges.push(owner?.kind === "pack-workspace" ? owner.workspaceId : null);
     }
+
   });
   const store = {
     loadPackIntake: async (intakeId: string) => {
@@ -97,6 +102,23 @@ function createHarness(
       const current = intakes.get(state.intakeId);
       if ((current?.revision ?? null) !== expectedRevision) {
         throw new Error("The saved Pack intake changed. Reload it before saving.");
+      }
+
+      function pendingChoiceOwner(
+        state: PackChatStateV1 | unknown,
+        changeSetId: string,
+      ): {
+        choiceId: string;
+        optionId: string;
+        owner: NonNullable<PackChatStateV1["messages"][number]["choice"]>["owner"];
+      } {
+        const chat = state as PackChatStateV1;
+        const choice = chat.messages.find((message) => message.choice?.changeSetId === changeSetId)?.choice;
+        assert.ok(choice, "Expected a pending Pack choice card.");
+        assert.equal(choice.status, "pending");
+        const option = choice.options.find((item) => item.effect === "approve-change");
+        assert.ok(option, "Expected an approval option.");
+        return { choiceId: choice.choiceId, optionId: option.optionId, owner: choice.owner };
       }
       intakes.set(state.intakeId, structuredClone(state));
       return structuredClone(state);
@@ -167,6 +189,23 @@ function createHarness(
     setCopilotReady(value: boolean) { copilotReady = value; },
     destroy() { destroyed = true; },
   };
+}
+
+function pendingChoiceOwner(
+  state: PackChatStateV1 | unknown,
+  changeSetId: string,
+): {
+  choiceId: string;
+  optionId: string;
+  owner: NonNullable<PackChatStateV1["messages"][number]["choice"]>["owner"];
+} {
+  const choice = (state as PackChatStateV1).messages
+    .find((message) => message.choice?.changeSetId === changeSetId)?.choice;
+  assert.ok(choice, "Expected a pending Pack choice card.");
+  assert.equal(choice.status, "pending");
+  const option = choice.options.find((item) => item.effect === "approve-change");
+  assert.ok(option, "Expected an approval option.");
+  return { choiceId: choice.choiceId, optionId: option.optionId, owner: choice.owner };
 }
 
 test("workspace routes rights review and candidate validation to the main service", async () => {
@@ -1428,10 +1467,14 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
   }) as { changeSets: Array<{ changeSetId: string; status: string }> };
   assert.ok(calls[2]?.config.tools?.some((tool) => tool.name === "browser_icon_candidates"));
   assert.equal(JSON.parse(String(toolResults[1])).candidates[0].selector, "svg[data-approved-icon]");
-  const acceptedAcquisition = await invoke(packCreatorIpcChannels.chatAcceptChangeSet, {
-    binding: workspaceBinding(),
-    changeSetId: acquireProposed.changeSets[0]!.changeSetId,
-  }) as { changeSets: Array<{ status: string }> };
+  const acceptedAcquisitionResult = await invoke(
+    packCreatorIpcChannels.resolveChoice,
+    pendingChoiceOwner(
+      await invoke(packCreatorIpcChannels.chatLoad, workspaceBinding()),
+      acquireProposed.changeSets[0]!.changeSetId,
+    ),
+  ) as { kind: "pack-workspace"; chat: { changeSets: Array<{ status: string }> } };
+  const acceptedAcquisition = acceptedAcquisitionResult.chat;
   assert.equal(acceptedAcquisition.changeSets[0]?.status, "accepted");
   await assert.rejects(invoke(packCreatorIpcChannels.chatAcceptChangeSet, {
     binding: workspaceBinding(),
@@ -1470,10 +1513,13 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
     binding: workspaceBinding(),
     reviewId: rightsReview.reviewId,
   }) as { changeSets: Array<{ changeSetId: string; status: string }> };
-  await invoke(packCreatorIpcChannels.chatAcceptChangeSet, {
-    binding: workspaceBinding(),
-    changeSetId: rightsProposed.changeSets.at(-1)!.changeSetId,
-  });
+  await invoke(
+    packCreatorIpcChannels.resolveChoice,
+    pendingChoiceOwner(
+      await invoke(packCreatorIpcChannels.chatLoad, workspaceBinding()),
+      rightsProposed.changeSets.at(-1)!.changeSetId,
+    ),
+  );
   snapshot = iconService.currentSnapshot(harness.window)!;
   assert.equal(snapshot.assets[0]?.receipt.review, "pending");
   assert.equal(snapshot.assets[0]?.receipt.rights.status, "unresolved");
@@ -2355,10 +2401,14 @@ test("icon Pack Chat uses its typed IPC flow and accepts only reviewed selection
     }]);
     const proposedRightsChange = proposedRights.changeSets.at(-1)!;
     assert.equal(proposedRightsChange.status, "proposed");
-    const acceptedRights = await invoke(packCreatorIpcChannels.chatAcceptChangeSet, {
-      binding: nextBinding,
-      changeSetId: proposedRightsChange.changeSetId,
-    }) as { changeSets: Array<{ status: string }> };
+    const acceptedRightsResult = await invoke(
+      packCreatorIpcChannels.resolveChoice,
+      pendingChoiceOwner(
+        await invoke(packCreatorIpcChannels.chatLoad, nextBinding),
+        proposedRightsChange.changeSetId,
+      ),
+    ) as { kind: "pack-workspace"; chat: { changeSets: Array<{ status: string }> } };
+    const acceptedRights = acceptedRightsResult.chat;
     assert.equal(acceptedRights.changeSets.at(-1)?.status, "accepted");
     assert.equal(rightsReviews, 0,
       "accepting proposed rights text must not record author confirmation");
@@ -2390,10 +2440,6 @@ test("icon Pack Chat uses its typed IPC flow and accepts only reviewed selection
     const currentPrompt = JSON.parse(dispatches[2]!.prompt) as Record<string, unknown>;
     assert.deepEqual(currentPrompt.canvasChanges, [
       {
-        summary: "Update the icon source label.",
-        change: { kind: "set-source-label", sourceLabel: "First-party icon set" },
-      },
-      {
         summary: "Record the search icon rights.",
         change: {
           kind: "review-rights",
@@ -2402,6 +2448,10 @@ test("icon Pack Chat uses its typed IPC flow and accepts only reviewed selection
           restrictions: ["Do not remove attribution."],
           attribution: "Public icon library.",
         },
+      },
+      {
+        summary: "Update the icon source label.",
+        change: { kind: "set-source-label", sourceLabel: "First-party icon set" },
       },
     ]);
     assert.equal(finished.draft, "");
@@ -4299,10 +4349,13 @@ test("browser icon acquisition requires Pack Chat proposal acceptance and reject
       binding: binding(),
       reviewId: unsharedReview.reviewId,
     }) as { changeSets: Array<{ changeSetId: string; status: string }> };
-    await assert.rejects(invoke(packCreatorIpcChannels.chatAcceptChangeSet, {
-      binding: binding(),
-      changeSetId: unsharedProposed.changeSets[0]!.changeSetId,
-    }), /Share an approved page/u);
+    await assert.rejects(invoke(
+      packCreatorIpcChannels.resolveChoice,
+      pendingChoiceOwner(
+        await invoke(packCreatorIpcChannels.chatLoad, binding()),
+        unsharedProposed.changeSets[0]!.changeSetId,
+      ),
+    ), /Share an approved page/u);
     assert.equal(acquiredCalls, 0);
     assert.equal(iconSnapshot.assets.length, 0);
 
@@ -4313,11 +4366,10 @@ test("browser icon acquisition requires Pack Chat proposal acceptance and reject
 
     shared = true;
     iconSnapshot.revision += 1;
-    const staleResult = await invoke(packCreatorIpcChannels.chatAcceptChangeSet, {
+    await assert.rejects(invoke(packCreatorIpcChannels.chatAcceptChangeSet, {
       binding: binding(),
       changeSetId: unsharedProposed.changeSets[0]!.changeSetId,
-    }) as { changeSets: Array<{ status: string }> };
-    assert.equal(staleResult.changeSets[0]?.status, "stale");
+    }), /no longer available/u);
     assert.equal(acquiredCalls, 0);
 
     const freshReview = await invoke(packCreatorIpcChannels.chatPrepare, {
@@ -4329,11 +4381,19 @@ test("browser icon acquisition requires Pack Chat proposal acceptance and reject
       binding: binding(),
       reviewId: freshReview.reviewId,
     }) as { changeSets: Array<{ changeSetId: string; status: string }> };
-    const accepted = await invoke(packCreatorIpcChannels.chatAcceptChangeSet, {
-      binding: binding(),
-      changeSetId: freshProposed.changeSets.at(-1)!.changeSetId,
-    }) as { changeSets: Array<{ status: string }> };
-    assert.equal(accepted.changeSets.at(-1)?.status, "accepted");
+    const acceptedResult = await invoke(
+      packCreatorIpcChannels.resolveChoice,
+      pendingChoiceOwner(
+        await invoke(packCreatorIpcChannels.chatLoad, binding()),
+        freshProposed.changeSets.at(-1)!.changeSetId,
+      ),
+    ) as {
+      kind: "pack-workspace";
+      chat: { changeSets: Array<{ changeSetId: string; status: string }> };
+    };
+    const accepted = acceptedResult.chat;
+    assert.equal(accepted.changeSets.find((item) =>
+      item.changeSetId === freshProposed.changeSets.at(-1)!.changeSetId)?.status, "accepted");
     assert.equal(acquiredCalls, 1);
     assert.equal(iconSnapshot.assets.length, 1);
 
@@ -4373,6 +4433,7 @@ test("Pack Chat proposes and accepts compact 1,466-icon acquire-browser-inventor
   const library = new PackLibraryStore(path.join(root.path, "user-data"));
   const store = new PackIconCollectionStore(path.join(root.path, "user-data"));
   let iconService!: PackIconCollectionWorkspaceService;
+  let modelCalls = 0;
   const harness = createHarness(
     async () => null,
     true,
@@ -4380,19 +4441,28 @@ test("Pack Chat proposes and accepts compact 1,466-icon acquire-browser-inventor
     realpathSync("."),
     undefined,
     undefined,
-    async () => ({
-      message: "Approve acquiring all 1,466 Azure icons from the shared page.",
-      changeSet: {
-        summary: "Acquire 1,466 Azure icons.",
-        change: {
-          kind: "acquire-browser-inventory" as const,
-          sourceLabel: "IconCloud Azure Icons",
-          pageUrl: "https://iconcloud.example/azure",
-          inventoryHash,
-          expectedCount: totalIcons,
+    async () => {
+      modelCalls += 1;
+      if (modelCalls > 1) return {
+        message: "The icons were downloaded and the requested draft task continued.",
+        changeSet: null,
+      };
+      return {
+        message: "Approve acquiring all 1,466 Azure icons from the shared page.",
+        changeSet: {
+          summary: "Acquire 1,466 Azure icons.",
+          change: {
+            kind: "acquire-browser-inventory" as const,
+            sourceLabel: "IconCloud Azure Icons",
+            pageUrl: "https://iconcloud.example/azure",
+            inventoryHash,
+            expectedCount: totalIcons,
+            sourceTotal: totalIcons + 12,
+            unresolved: ["Twelve icons remain in a loading category."],
+          },
         },
-      },
-    }),
+      };
+    },
     () => iconService,
   );
   iconService = new PackIconCollectionWorkspaceService({
@@ -4436,13 +4506,184 @@ test("Pack Chat proposes and accepts compact 1,466-icon acquire-browser-inventor
   const changeSet = proposed.changeSets[0]!;
   assert.equal(changeSet.status, "proposed");
   assert.ok(JSON.stringify(changeSet).length < 2048);
+  const choice = proposed.messages.find((message) => message.choice)?.choice;
+  assert.deepEqual(choice?.options.map((item) => item.optionId), [
+    "retry-discovery",
+    "approve-change",
+    "skip",
+  ]);
 
-  const accepted = await harness.service.acceptPackChatChangeSet(harness.window, {
-    binding,
-    changeSetId: changeSet.changeSetId,
-  });
+  const acceptedResult = await harness.service.resolvePackChoice(
+    harness.window,
+    pendingChoiceOwner(proposed, changeSet.changeSetId),
+  );
+  assert.equal(acceptedResult.kind, "pack-workspace");
+  if (acceptedResult.kind !== "pack-workspace") throw new Error("Expected workspace result.");
+  const accepted = acceptedResult.chat;
   assert.equal(accepted.changeSets[0]?.status, "accepted");
+  assert.equal(
+    accepted.messages.at(-1)?.text,
+    "The icons were downloaded and the requested draft task continued.",
+  );
+  assert.equal(acceptedResult.activeRequestId, null);
+  assert.equal(modelCalls, 2);
   assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, totalIcons);
+  harness.destroy();
+});
+
+test("failed migrated acquisition settles the workspace choice card stale", async (t) => {
+  const root = await makeTestDirectory();
+  t.after(() => root.cleanup());
+  const library = new PackLibraryStore(path.join(root.path, "user-data"));
+  const store = new PackIconCollectionStore(path.join(root.path, "user-data"));
+  let iconService!: PackIconCollectionWorkspaceService;
+  let harness!: ReturnType<typeof createHarness>;
+  const inventoryHash = "c".repeat(64);
+  iconService = new PackIconCollectionWorkspaceService({
+    store,
+    library,
+    chooseSourceFiles: async () => [],
+    acquireBrowserInventory: async () => {
+      throw new Error("The shared inventory disappeared.");
+    },
+    decodeImage: () => ({ width: 32, height: 32 }),
+    onSnapshot: (window, snapshot) => harness.service.handleIconCollectionSnapshot(window, snapshot),
+  });
+  harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    () => iconService,
+    async () => ({
+      message: "The full icon inventory is ready.",
+      kind: "icons",
+      scope: {
+        kind: "icons",
+        productName: "Failed migration icons",
+        surfaces: null,
+        references: ["https://example.test/icons"],
+        version: "1.0.0",
+        intendedContents: "The discovered icon collection.",
+      },
+      changeSet: {
+        summary: "Acquire one discovered icon.",
+        change: {
+          kind: "acquire-browser-inventory" as const,
+          sourceLabel: "Shared icon page",
+          pageUrl: "https://example.test/icons",
+          inventoryHash,
+          expectedCount: 1,
+        },
+      },
+      a2uiMessages: [],
+    }),
+    (workspaceId) => store.workspaceDirectory(workspaceId),
+  );
+  t.after(() => harness.destroy());
+
+  let intake = harness.service.startPackIntake(harness.window, "intake-failed-choice-handoff");
+  const review = await harness.service.preparePackIntake(harness.window, {
+    intakeId: intake.intakeId,
+    revision: intake.revision,
+    message: "Create and download the icon collection.",
+    modelId: "model-live",
+  });
+  intake = await harness.service.sendPackIntake(harness.window, {
+    intakeId: intake.intakeId,
+    reviewId: review.reviewId,
+  });
+  const choice = intake.messages.find((message) => message.choice)?.choice;
+  assert.ok(choice);
+  const approve = choice.options.find((option) => option.effect === "approve-change");
+  assert.ok(approve);
+  await assert.rejects(harness.service.resolvePackChoice(harness.window, {
+    choiceId: choice.choiceId,
+    optionId: approve.optionId,
+    owner: choice.owner,
+  }), /shared inventory disappeared/u);
+
+  const workspace = iconService.currentSnapshot(harness.window);
+  assert.ok(workspace);
+  const chat = harness.chatStates.get(workspace.workspaceId)!;
+  const migratedChoice = chat.messages.find((message) =>
+    message.choice?.choiceId === choice.choiceId)?.choice;
+  assert.equal(migratedChoice?.status, "stale");
+  assert.equal(chat.changeSets[0]?.status, "stale");
+});
+
+test("concurrent Pack choice resolution rejects the second reservation", async () => {
+  const iconSnapshot = { ...makeIconChatSnapshot(), assets: [] };
+  const gate = deferred<void>();
+  let iconService!: PackIconCollectionWorkspaceService;
+  let modelCalls = 0;
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    async () => {
+      modelCalls += 1;
+      return modelCalls === 1
+        ? {
+            message: "Download the selected icon.",
+            changeSet: {
+              summary: "Acquire the selected icon.",
+              change: {
+                kind: "acquire-browser-inventory" as const,
+                sourceLabel: "Shared icons",
+                pageUrl: "https://example.test/icons",
+                inventoryHash: "d".repeat(64),
+                expectedCount: 1,
+              },
+            },
+          }
+        : { message: "Acquisition continued.", changeSet: null };
+    },
+    () => iconService,
+  );
+  iconService = {
+    currentSnapshot: () => iconSnapshot,
+    addBrowserInventory: async () => {
+      await gate.promise;
+      iconSnapshot.revision += 1;
+      return iconSnapshot;
+    },
+  } as unknown as PackIconCollectionWorkspaceService;
+
+  const binding = {
+    workspaceId: iconSnapshot.workspaceId,
+    expectedWorkspaceRevision: iconSnapshot.revision,
+    requestId: null,
+    candidateId: null,
+    expectedCandidateRevision: null,
+    candidateHash: null,
+    browserEpoch: null,
+  };
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding,
+    message: "Download the icon.",
+    modelId: "model-live",
+  });
+  const proposed = await harness.service.sendPackChat(harness.window, {
+    binding,
+    reviewId: review.reviewId,
+  });
+  const request = pendingChoiceOwner(proposed, proposed.changeSets[0]!.changeSetId);
+  const first = harness.service.resolvePackChoice(harness.window, request);
+  await assert.rejects(
+    harness.service.resolvePackChoice(harness.window, request),
+    /already being resolved/u,
+  );
+  gate.resolve();
+  const result = await first;
+  assert.equal(result.kind, "pack-workspace");
+  if (result.kind === "pack-workspace") assert.equal(result.activeRequestId, null);
   harness.destroy();
 });
 
@@ -4600,10 +4841,10 @@ test("real BrowserAgentControl 1,466-icon page integrates through Pack Chat, ext
     reviewId: staleReview.reviewId,
   });
   await assert.rejects(
-    harness.service.acceptPackChatChangeSet(harness.window, {
-      binding: makeBinding(),
-      changeSetId: staleProposed.changeSets.at(-1)!.changeSetId,
-    }),
+    harness.service.resolvePackChoice(
+      harness.window,
+      pendingChoiceOwner(staleProposed, staleProposed.changeSets.at(-1)!.changeSetId),
+    ),
     /stale or no longer matches/u,
   );
   assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, 0);
@@ -4621,10 +4862,10 @@ test("real BrowserAgentControl 1,466-icon page integrates through Pack Chat, ext
     reviewId: incompleteReview.reviewId,
   });
   await assert.rejects(
-    harness.service.acceptPackChatChangeSet(harness.window, {
-      binding: makeBinding(),
-      changeSetId: incompleteProposed.changeSets.at(-1)!.changeSetId,
-    }),
+    harness.service.resolvePackChoice(
+      harness.window,
+      pendingChoiceOwner(incompleteProposed, incompleteProposed.changeSets.at(-1)!.changeSetId),
+    ),
     /count does not match/u,
   );
   assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, 0);
@@ -4640,11 +4881,18 @@ test("real BrowserAgentControl 1,466-icon page integrates through Pack Chat, ext
     binding: makeBinding(),
     reviewId: validReview.reviewId,
   });
-  const accepted = await harness.service.acceptPackChatChangeSet(harness.window, {
-    binding: makeBinding(),
-    changeSetId: validProposed.changeSets.at(-1)!.changeSetId,
-  });
-  assert.equal(accepted.changeSets.at(-1)?.status, "accepted");
+  const acceptedResult = await harness.service.resolvePackChoice(
+    harness.window,
+    pendingChoiceOwner(validProposed, validProposed.changeSets.at(-1)!.changeSetId),
+  );
+  assert.equal(acceptedResult.kind, "pack-workspace");
+  if (acceptedResult.kind !== "pack-workspace") throw new Error("Expected workspace result.");
+  const accepted = acceptedResult.chat;
+  assert.equal(
+    accepted.changeSets.find((item) =>
+      item.changeSetId === validProposed.changeSets.at(-1)!.changeSetId)?.status,
+    "accepted",
+  );
   assert.equal(iconService.currentSnapshot(harness.window)?.assets.length, totalIcons);
 
   const saved = await store.load(created.workspaceId);

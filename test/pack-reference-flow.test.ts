@@ -41,6 +41,7 @@ function intakeSaveHarness(options: {
   let revision = initial.revision;
   let timerId = 0;
   const context = {
+    packChoiceResolutionInFlight: false,
     window: {
       setTimeout: (callback: () => void) => {
         const id = ++timerId;
@@ -486,15 +487,20 @@ test("unbound Pack Chat exposes an editable, sendable composer", () => {
     elements.set(id, item);
     return item;
   };
-  const sendUpdates: Array<{ disabled?: boolean; tooltip?: string }> = [];
+  const sendUpdates: Array<{
+    disabled?: boolean;
+    icon?: string;
+    ariaLabel?: string;
+    tooltip?: string;
+  }> = [];
   const input = Object.assign(new FakeElement(), {
     value: "Create an icon Pack from this page.",
     disabled: true,
   });
   const context = {
-    packIntakeState: null,
-    packChatWorkspaceSnapshot: null,
-    packChatState: null,
+    packIntakeState: null as { intakeId: string; revision: number; draft: string } | null,
+    packChatWorkspaceSnapshot: null as { workspaceId: string; revision: number } | null,
+    packChatState: null as { workspaceId: string; draft: string } | null,
     packLandingChatDraft: input.value,
     packIntakeRequestActive: false,
     packChatRequestActive: false,
@@ -521,12 +527,13 @@ test("unbound Pack Chat exposes an editable, sendable composer", () => {
     renderChatMentionPicker: () => {},
     renderMentionTokens: () => {},
     getMentionOptions: () => [],
-    updateFluentButton: (target: FakeElement, value: { disabled?: boolean; tooltip?: string }) => {
+    updateFluentButton: (target: FakeElement, value: typeof sendUpdates[number]) => {
       target.disabled = Boolean(value.disabled);
       if (target.id === "chat-send") sendUpdates.push(value);
     },
     mustGet: (selector: string) => element(selector.slice(1)),
     chatBusy: false,
+    packChoiceResolutionInFlight: false,
   };
   const render = runInNewContext(`${code}; renderPackChatControls`, context) as () => void;
 
@@ -536,6 +543,34 @@ test("unbound Pack Chat exposes an editable, sendable composer", () => {
   assert.equal(input.value, "Create an icon Pack from this page.");
   assert.equal(element("chat-send").disabled, false);
   assert.equal(sendUpdates.at(-1)?.tooltip, "Send this message");
+
+  context.packIntakeState = { intakeId: "intake", revision: 1, draft: input.value };
+  context.packIntakeRequestActive = true;
+  context.packChatBusy = false;
+  render();
+  assert.deepEqual(
+    {
+      disabled: element("chat-send").disabled,
+      icon: sendUpdates.at(-1)?.icon,
+      ariaLabel: sendUpdates.at(-1)?.ariaLabel,
+    },
+    { disabled: false, icon: "stop", ariaLabel: "Stop response" },
+  );
+
+  context.packIntakeState = null;
+  context.packIntakeRequestActive = false;
+  context.packChatWorkspaceSnapshot = { workspaceId: "workspace", revision: 1 };
+  context.packChatState = { workspaceId: "workspace", draft: input.value };
+  context.packChatRequestActive = true;
+  render();
+  assert.deepEqual(
+    {
+      disabled: element("chat-send").disabled,
+      icon: sendUpdates.at(-1)?.icon,
+      ariaLabel: sendUpdates.at(-1)?.ariaLabel,
+    },
+    { disabled: false, icon: "stop", ariaLabel: "Stop response" },
+  );
 });
 
 test("sending from Packs Chat starts one intake before the first real Send", async () => {
@@ -1597,13 +1632,7 @@ test("one shared-tab intake Send serializes context and retains the icon continu
 
   assert.equal(sends, 1);
   assert.equal(prepared, serializedMessage);
-  assert.deepEqual(JSON.parse(JSON.stringify(context.packIntakeContinuation)), {
-    intakeId: "intake-shared",
-    workspaceId: null,
-    message: serializedMessage,
-    modelId: "model-live",
-    browser,
-  });
+  assert.equal(context.packIntakeContinuation, null);
   assert.equal(context.chatMessageInput.value, "");
   assert.equal(context.chatMentions.length, 0);
   assert.equal(context.packChatActivityState?.status, "complete");
@@ -1642,11 +1671,11 @@ test("a stale or unshared browser mention blocks Pack Send", async () => {
   assert.match(context.packChatNotice, /closed or unshared/u);
 });
 
-test("the bound icon workspace continues the original shared-tab request once", async () => {
+test("the bound icon workspace retains the original shared-tab request", async () => {
   const source = readFileSync("src/renderer/index.ts", "utf8");
   const parsed = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
   const declaration = parsed.statements.find((item) =>
-    ts.isFunctionDeclaration(item) && item.name?.text === "continuePackIntakeInWorkspace");
+    ts.isFunctionDeclaration(item) && item.name?.text === "preparePackChatMessage");
   assert.ok(declaration);
   const javascript = ts.transpileModule(declaration.getText(), {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
@@ -1779,15 +1808,9 @@ test("the bound icon workspace continues the original shared-tab request once", 
     startPackChatActivityTracking: () => {},
     stopPackChatActivityTracking: () => {},
   };
-  const continueRequest = runInNewContext(
-    `${javascript}\n${code}; continuePackIntakeInWorkspace`,
-    context,
-  ) as
-    (value: typeof snapshot) => Promise<void>;
-
-  await continueRequest(snapshot);
-  await continueRequest(snapshot);
-
+  const prepare = runInNewContext(`${javascript}\n${code}; preparePackChatMessage`, context) as
+    (message: string, preserveDraft: boolean, modelId: string) => Promise<void>;
+  await prepare(original, true, "model-live");
   assert.equal(sends, 1);
   assert.deepEqual(JSON.parse(JSON.stringify(prepares)), [{
     binding,
@@ -1795,29 +1818,12 @@ test("the bound icon workspace continues the original shared-tab request once", 
     modelId: "model-live",
     preserveDraft: true,
   }]);
-  assert.equal(context.packIntakeContinuation, null);
   assert.equal(context.chatMessageInput.value, draft);
   assert.equal(
     (context.packChatState as { changeSets: Array<{ status: string }> }).changeSets[0]?.status,
     "proposed",
   );
 
-  context.packIntakeContinuation = {
-    intakeId: "intake-stale",
-    workspaceId: snapshot.workspaceId,
-    message: original,
-    modelId: "model-live",
-    browser,
-  };
-  context.sameValidPackBrowserMention = () => false;
-  await continueRequest(snapshot);
-  assert.equal(sends, 1);
-  assert.match(context.packChatNotice, /no longer current/u);
-  assert.notEqual(context.packIntakeContinuation, null);
-  context.sameValidPackBrowserMention = () => true;
-  await continueRequest(snapshot);
-  assert.equal(sends, 2);
-  assert.equal(context.packIntakeContinuation, null);
 });
 
 test("Pack Chat keeps the draft when Send admission fails", async () => {
@@ -2205,6 +2211,24 @@ test("idle Pack Chat does not repeat onboarding below the conversation", () => {
   h.actions.renderPackChatLiveCard();
   assert.equal(h.chatLiveCard.hidden, false);
   assert.match(h.chatLiveCard.textContent, /could not be saved/u);
+});
+
+test("active Pack Chat keeps status visible without a second Stop button", () => {
+  const h = harness();
+
+  h.context.packIntakeState = { intakeId: "intake", revision: 1, draft: "" };
+  h.context.packIntakeRequestActive = true;
+  h.actions.renderPackChatLiveCard();
+  assert.match(h.chatLiveCard.textContent, /Pack Chat is responding/u);
+  assert.equal(h.chatLiveCard.find("Stop response"), undefined);
+
+  h.context.packIntakeRequestActive = false;
+  h.context.packIntakeState = null;
+  h.context.packChatRequestActive = true;
+  h.context.packChatWorkspaceSnapshot = h.snapshot;
+  h.actions.renderPackChatLiveCard();
+  assert.match(h.chatLiveCard.textContent, /Pack Chat is responding/u);
+  assert.equal(h.chatLiveCard.find("Stop response"), undefined);
 });
 
 test("Pack terminal outcomes finalize missing completion events without hiding failed tools", () => {

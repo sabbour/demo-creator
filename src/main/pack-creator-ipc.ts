@@ -110,6 +110,8 @@ export function registerPackCreatorIpc(options: PackCreatorIpcOptions): () => vo
     options.workspaces.acceptPackChatChangeSet(window, args[0]));
   handle(packCreatorIpcChannels.chatRejectChangeSet, 1, (window, args) =>
     options.workspaces.rejectPackChatChangeSet(window, args[0]));
+  handle(packCreatorIpcChannels.resolveChoice, 1, (window, args) =>
+    options.workspaces.resolvePackChoice(window, args[0]));
   handle(packCreatorIpcChannels.intakeStart, 2, (window, args) =>
     options.workspaces.startPackIntake(window, args[0], args[1] as "components" | "icons"));
   handle(packCreatorIpcChannels.intakeOpen, 1, (window, args) =>

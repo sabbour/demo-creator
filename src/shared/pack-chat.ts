@@ -26,6 +26,85 @@ export const packChatReviewSchemaV1 = z.strictObject({
 });
 export type PackChatReviewV1 = z.infer<typeof packChatReviewSchemaV1>;
 
+export const packChoiceOptionSpecSchemaV1 = z.strictObject({
+  optionId: packIdSchema,
+  label: z.string().trim().min(1).max(160),
+  effect: z.enum(["answer", "approve-change", "retry-discovery", "skip"]),
+  detail: packTextSchema.nullable().optional(),
+  disclosure: packTextSchema.nullable().optional(),
+});
+export type PackChoiceOptionSpecV1 = z.infer<typeof packChoiceOptionSpecSchemaV1>;
+
+export const packChoiceSpecSchemaV1 = z.strictObject({
+  question: z.string().trim().min(1).max(1024),
+  options: z.array(packChoiceOptionSpecSchemaV1).min(2).max(6)
+    .refine((options) => new Set(options.map((option) => option.optionId)).size === options.length, {
+      message: "Choice option IDs must be unique.",
+      path: ["optionId"],
+    }),
+});
+export type PackChoiceSpecV1 = z.infer<typeof packChoiceSpecSchemaV1>;
+
+export const packChoiceOwnerSchemaV1 = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("pack-intake"),
+    intakeId: packIdSchema,
+    revision: z.number().int().nonnegative(),
+  }),
+  z.strictObject({
+    kind: z.literal("pack-workspace"),
+    binding: packWorkspaceBindingSchemaV1,
+  }),
+]);
+export type PackChoiceOwnerV1 = z.infer<typeof packChoiceOwnerSchemaV1>;
+
+export const resolvePackChoiceRequestSchemaV1 = z.strictObject({
+  choiceId: packIdSchema,
+  optionId: packIdSchema,
+  owner: packChoiceOwnerSchemaV1,
+});
+export type ResolvePackChoiceRequestV1 = z.infer<typeof resolvePackChoiceRequestSchemaV1>;
+
+export type ResolvePackChoiceResultV1 =
+  | {
+      kind: "pack-intake";
+      state: import("./pack-intake.js").PackIntakeStateV1;
+      activeRequestId?: string | null;
+    }
+  | {
+      kind: "pack-workspace";
+      snapshot: import("./pack-creator.js").PackWorkspaceSnapshotV1 |
+        import("./pack-icon-collection.js").PackIconCollectionWorkspaceSnapshotV2;
+      chat: PackChatStateV1;
+      activeRequestId?: string | null;
+    };
+
+export const packChoiceCardSchemaV1 = z.strictObject({
+  choiceId: packIdSchema,
+  requestId: packIdSchema,
+  question: z.string().trim().min(1).max(1024),
+  details: z.array(z.string().trim().min(1).max(2048)).max(32),
+  outboundDisclosure: z.string().trim().min(1).max(2048),
+  options: z.array(packChoiceOptionSpecSchemaV1.pick({
+    optionId: true,
+    label: true,
+    effect: true,
+  })).min(2).max(6),
+  changeSetId: packIdSchema.optional(),
+  selectedOptionId: packIdSchema.optional(),
+  staleReason: packTextSchema.optional(),
+  status: z.enum(["pending", "resolving", "resolved", "stale"]),
+  owner: packChoiceOwnerSchemaV1,
+  modelId: packIdSchema.optional(),
+  target: z.strictObject({
+    kind: z.literal("capture"),
+    evidenceId: packIdSchema.nullable(),
+    captureId: packIdSchema,
+    sha256: packHashSchema,
+  }).optional(),
+});
+export type PackChoiceCardV1 = z.infer<typeof packChoiceCardSchemaV1>;
+
 export const packChatResponseSchemaV1 = z.strictObject({
   message: z.string().min(1).max(16_384).refine((value) => value.trim().length > 0),
   changeSet: z.union([
@@ -50,9 +129,32 @@ export const packChatResponseSchemaV1 = z.strictObject({
       ]),
     }),
   ]).nullable(),
+  choice: packChoiceSpecSchemaV1.nullable().optional(),
   a2uiMessages: z.array(z.string().max(64 * 1024)).max(32).optional(),
 });
 export type PackChatResponseV1 = z.infer<typeof packChatResponseSchemaV1>;
+
+const packIconAcquisitionChangeSchemaV2 = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("acquire-browser-assets"),
+    sourceLabel: z.string().trim().min(1).max(2048),
+    assets: z.array(z.strictObject({
+      name: z.string().trim().min(1).max(120),
+      selector: z.string().trim().min(1).max(4000),
+      tabId: z.string().trim().min(1).max(128).optional(),
+    })).min(1).max(32),
+  }),
+  z.strictObject({
+    kind: z.literal("acquire-browser-inventory"),
+    sourceLabel: z.string().trim().min(1).max(2048),
+    pageUrl: z.string().url().max(2048),
+    inventoryHash: packHashSchema,
+    expectedCount: z.number().int().min(0).max(packLimitsIconCollectionV2.assets),
+    sourceTotal: z.number().int().nonnegative().max(packLimitsIconCollectionV2.assets).nullable().optional(),
+    unresolved: z.array(packTextSchema).max(64).nullable().optional(),
+  }),
+]);
+export { packIconAcquisitionChangeSchemaV2 };
 
 export const packIconChatChangeSchemaV2 = z.discriminatedUnion("kind", [
   z.strictObject({
@@ -84,22 +186,7 @@ export const packIconChatChangeSchemaV2 = z.discriminatedUnion("kind", [
     restrictions: z.array(packTextSchema).min(1).max(32),
     attribution: packTextSchema,
   }),
-  z.strictObject({
-    kind: z.literal("acquire-browser-assets"),
-    sourceLabel: z.string().trim().min(1).max(2048),
-    assets: z.array(z.strictObject({
-      name: z.string().trim().min(1).max(120),
-      selector: z.string().trim().min(1).max(4000),
-      tabId: z.string().trim().min(1).max(128).optional(),
-    })).min(1).max(32),
-  }),
-  z.strictObject({
-    kind: z.literal("acquire-browser-inventory"),
-    sourceLabel: z.string().trim().min(1).max(2048),
-    pageUrl: z.string().url().max(2048),
-    inventoryHash: packHashSchema,
-    expectedCount: z.number().int().min(1).max(packLimitsIconCollectionV2.assets),
-  }),
+  ...packIconAcquisitionChangeSchemaV2.options,
 ]);
 export type PackIconChatChangeV2 = z.infer<typeof packIconChatChangeSchemaV2>;
 
@@ -109,6 +196,7 @@ export const packIconChatResponseSchemaV2 = z.strictObject({
     summary: packTextSchema,
     change: packIconChatChangeSchemaV2,
   }).nullable(),
+  choice: packChoiceSpecSchemaV1.nullable().optional(),
   a2uiMessages: z.array(z.string().max(64 * 1024)).max(32).optional(),
 });
 export type PackIconChatResponseV2 = z.infer<typeof packIconChatResponseSchemaV2>;
@@ -129,6 +217,7 @@ export const packChatMessageSchemaV1 = z.strictObject({
     components: z.array(a2uiChatComponentSchema).min(1).max(64),
   }).optional(),
   a2uiUnavailable: z.boolean().optional(),
+  choice: packChoiceCardSchemaV1.optional(),
 });
 export type PackChatMessageV1 = z.infer<typeof packChatMessageSchemaV1>;
 

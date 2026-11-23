@@ -46,6 +46,7 @@ function harness() {
     updatePackChatFromCanvas: (...args: unknown[]) => { calls.push({ name: "updatePackChatFromCanvas", args }); return "canvas-updated"; },
     acceptPackChatChangeSet: (...args: unknown[]) => { calls.push({ name: "acceptPackChatChangeSet", args }); return "change-accepted"; },
     rejectPackChatChangeSet: (...args: unknown[]) => { calls.push({ name: "rejectPackChatChangeSet", args }); return "change-rejected"; },
+    resolvePackChoice: (...args: unknown[]) => { calls.push({ name: "resolvePackChoice", args }); return "choice-resolved"; },
     startPackIntake: (...args: unknown[]) => { calls.push({ name: "startPackIntake", args }); return "intake-started"; },
     releaseIconCollectionOwner: (...args: unknown[]) => { calls.push({ name: "releaseIconCollectionOwner", args }); },
   } as unknown as PackCreatorWorkspaceService;
@@ -85,7 +86,9 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
   const { handlers, calls, window, unregister, removed } = harness();
   assert.deepEqual([...handlers.keys()].sort(), [
     ...Object.values(packCreatorIpcChannels).filter((channel) =>
-      channel !== packCreatorIpcChannels.changed && channel !== packCreatorIpcChannels.intakeChanged),
+      channel !== packCreatorIpcChannels.changed &&
+      channel !== packCreatorIpcChannels.intakeChanged &&
+      channel !== packCreatorIpcChannels.chatToolStatusChanged),
     ...Object.values(packIconCollectionIpcChannels).filter((channel) => channel !== packIconCollectionIpcChannels.changed),
   ].sort());
   assert.equal(await handlers.get(packCreatorIpcChannels.create)!(
@@ -192,6 +195,10 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "trusted",
     { binding: { workspaceId: "workspace-1" }, changeSetId: "change-1" },
   ), "change-rejected");
+  assert.equal(await handlers.get(packCreatorIpcChannels.resolveChoice)!(
+    "trusted",
+    { choiceId: "choice-1", optionId: "approve-change", owner: { kind: "pack-workspace" } },
+  ), "choice-resolved");
   assert.equal(await handlers.get(packCreatorIpcChannels.intakeStart)!(
     "trusted",
     "intake-8b2a7e3e-85f0-45e4-bbf9-0f0d4f3c6c5a",
@@ -261,7 +268,7 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
     "sendDisclosure", "acceptanceData", "acceptLibrary", "cancelBuild",
     "loadPackChat", "savePackChatDraft", "preparePackChat", "sendPackChat", "stopPackChat",
     "updatePackChatFromCanvas",
-    "acceptPackChatChangeSet", "rejectPackChatChangeSet", "startPackIntake",
+    "acceptPackChatChangeSet", "rejectPackChatChangeSet", "resolvePackChoice", "startPackIntake",
     "iconCreate", "iconLoad", "iconCurrent", "iconList", "iconClose",
     "releaseIconCollectionOwner", "iconAddFiles",
     "iconSelectAssets", "iconReviewRights", "iconStartTask", "iconStopTask", "iconPreview",
@@ -280,7 +287,9 @@ test("registers trusted Pack IPC calls with exact channel arguments", async () =
   unregister();
   assert.deepEqual(removed.sort(), [
     ...Object.values(packCreatorIpcChannels).filter((channel) =>
-      channel !== packCreatorIpcChannels.changed && channel !== packCreatorIpcChannels.intakeChanged),
+      channel !== packCreatorIpcChannels.changed &&
+      channel !== packCreatorIpcChannels.intakeChanged &&
+      channel !== packCreatorIpcChannels.chatToolStatusChanged),
     ...Object.values(packIconCollectionIpcChannels).filter((channel) => channel !== packIconCollectionIpcChannels.changed),
   ].sort());
 });

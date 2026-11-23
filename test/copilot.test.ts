@@ -42,7 +42,12 @@ import {
 } from "../src/shared/validation.js";
 import { makeTestDirectory, sampleProject } from "./helpers.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
-import { copilotErrorMessage, copilotRequestFailedMessage, unsupportedModelMessage } from "../src/shared/copilot-errors.js";
+import {
+  copilotErrorMessage,
+  copilotRequestFailedMessage,
+  copilotRequestTooComplexMessage,
+  unsupportedModelMessage
+} from "../src/shared/copilot-errors.js";
 import { welcomeProjectSetupResponseSchema } from "../src/shared/welcome-chat.js";
 import { packChatResponseSchemaV1, packIconChatResponseSchemaV2 } from "../src/shared/pack-chat.js";
 import { packIntakeResponseSchemaV1 } from "../src/shared/pack-intake.js";
@@ -2536,6 +2541,10 @@ test("Auto-only inventory has no default, and SDK model failures expose only a p
     assert.equal(copilotErrorMessage(new Error(
       "Error invoking remote method 'chat:send-batch': Error: Choose an edition."
     )), "Choose an edition.");
+    assert.equal(copilotErrorMessage(Object.assign(
+      new Error("Execution failed: 400 The compiled grammar is too large. Request ID: private-id"),
+      { code: -32603 },
+    ), true), copilotRequestTooComplexMessage);
   } finally {
     await service.stop();
     await directory.cleanup();

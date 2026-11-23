@@ -706,18 +706,32 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
       window.webContents.send(packCreatorIpcChannels.intakeChanged, state);
     }
   },
+  adoptBrowserIntake: (window, input) => {
+    const control = getBrowserAgentControl(window as BrowserWindow) as ReturnType<typeof getBrowserAgentControl> & {
+      adoptIntake?(value: typeof input): { ok: true } | { ok: false; reason: string };
+    };
+    if (typeof control.adoptIntake !== "function") return { ok: true };
+    return control.adoptIntake(input);
+  },
 });
 packIconCollections = new PackIconCollectionWorkspaceService({
   packageBuilder: packBuilder,
   store: packIconCollectionStore,
   library: packLibrary,
-  acquireBrowserAssets: async (window, requests) => {
+  acquireBrowserAssets: async (window, requests, options) => {
     const control = getBrowserAgentControl(window as BrowserWindow);
     const state = control.state();
     if (!state.sharing || !state.browserId) {
       throw new Error("Share the page with Pack Chat before acquiring approved icons.");
     }
-    return control.acquireIconAssets(state.browserId, requests);
+    const acquire = control as typeof control & {
+      acquireIconAssets(
+        browserId: string,
+        requests: Parameters<typeof control.acquireIconAssets>[1],
+        options?: { signal?: AbortSignal },
+      ): Promise<Awaited<ReturnType<typeof control.acquireIconAssets>>>;
+    };
+    return acquire.acquireIconAssets(state.browserId, requests, options);
   },
   discoverBrowserInventory: async (window) => {
     const control = getBrowserAgentControl(window as BrowserWindow);

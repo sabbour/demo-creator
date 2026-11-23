@@ -443,6 +443,9 @@ function createMounted(options: {
   getPackIconCollection?: PackCreatorOptions["api"]["getPackIconCollection"];
   loadPackIconCollection?: PackCreatorOptions["api"]["loadPackIconCollection"];
   addPackIconFiles?: PackCreatorOptions["api"]["addPackIconFiles"];
+  previewPackIcon?: PackCreatorOptions["api"]["previewPackIcon"];
+  readPackIconPreview?: PackCreatorOptions["api"]["readPackIconPreview"];
+  acceptPackIconCollection?: PackCreatorOptions["api"]["acceptPackIconCollection"];
   reviewPackIconRights?: PackCreatorOptions["api"]["reviewPackIconRights"];
   getPackChatState?: PackCreatorOptions["getPackChatState"];
   onPackChatStateChange?: PackCreatorOptions["onPackChatStateChange"];
@@ -492,15 +495,15 @@ function createMounted(options: {
     stopPackIconCreationTask: async () => {
       throw new Error("No icon task is configured for this test.");
     },
-    previewPackIcon: async () => {
+    previewPackIcon: options.previewPackIcon ?? (async () => {
       throw new Error("No icon preview is configured for this test.");
-    },
-    readPackIconPreview: async () => {
+    }),
+    readPackIconPreview: options.readPackIconPreview ?? (async () => {
       throw new Error("No icon preview is configured for this test.");
-    },
-    acceptPackIconCollection: async () => {
+    }),
+    acceptPackIconCollection: options.acceptPackIconCollection ?? (async () => {
       throw new Error("No icon acceptance is configured for this test.");
-    },
+    }),
     loadAcceptedPackIconCollection: async () => null,
     onPackIconCollectionChanged: (listener) => {
       iconChangeListener = listener;
@@ -1279,6 +1282,116 @@ test("icon rights review uses accepted Chat details and keeps author approval ex
     attribution,
     allowPackAsset: true,
   });
+});
+
+test("built draft icons open packaged preview while library acceptance stays disabled", async (t) => {
+  const initial = makeIconSnapshot();
+  const assetId = "asset-packaged-preview-ui";
+  const sourceId = "source-packaged-preview-ui";
+  initial.brief.sourceIds = [sourceId];
+  initial.sources = [{
+    sourceId,
+    name: "Source repository",
+    locator: { kind: "opaque", value: "Source repository" },
+  }];
+  initial.assets = [{
+    assetId,
+    name: "navigation",
+    sourceId,
+    mime: "image/svg+xml",
+    selected: true,
+    rightsLicenseHash: null,
+    safety: { status: "passing", reason: null },
+    receipt: {
+      schemaVersion: 2,
+      evidenceId: "evidence-packaged-preview-ui",
+      sourceId,
+      assetId,
+      representation: "icon",
+      filePath: "icons/original/navigation.svg",
+      byteCount: 1,
+      sha256: "a".repeat(64),
+      locator: { kind: "opaque", value: "Source repository" },
+      recordedAt: "2026-11-23T11:22:28.325-08:00",
+      redaction: "not-required",
+      review: "pending",
+      rights: { status: "unresolved", reason: "Review source rights." },
+      supplyPurposes: ["local-review"],
+      provenance: { kind: "source-file", sourceRevisionHash: "a".repeat(64) },
+    },
+  }];
+  const previewRequests: Array<{ variant: string; assetId: string }> = [];
+  let accepted = 0;
+  const harness = createMounted({
+    getPackIconCollection: async () => initial,
+    previewPackIcon: async (request) => {
+      previewRequests.push({ variant: request.variant, assetId: request.assetId });
+      return {
+        handleId: "00000000-0000-4000-8000-000000000001",
+        mime: "image/png",
+        byteCount: 1,
+      };
+    },
+    readPackIconPreview: async () => ({
+      handleId: "00000000-0000-4000-8000-000000000001",
+      mime: "image/png",
+      bytes: Uint8Array.of(1),
+    }),
+    acceptPackIconCollection: async () => {
+      accepted++;
+      throw new Error("Draft acceptance should stay disabled.");
+    },
+  });
+  t.after(harness.dispose);
+  (rendererContext.window as { setTimeout?: (callback: () => void) => number }).setTimeout =
+    (callback) => {
+      callback();
+      return 0;
+    };
+  await flushPromises();
+  assert.equal(harness.root.descendants().some((element) =>
+    element.tagName === "button" && element.textContent === "Preview packaged icon"), false);
+
+  const built = {
+    ...initial,
+    revision: 1,
+    candidate: {
+      candidateId: "candidate-packaged-preview-ui",
+      revision: 1,
+      contentHash: "b".repeat(64),
+      packageContentHash: "c".repeat(64),
+      status: "draft" as const,
+      output: {
+        schemaVersion: 2 as const,
+        kind: "icon-collection" as const,
+        identity: {
+          packId: "icon-pack-preview",
+          version: "1.0.0",
+          name: "Icon Collection",
+          product: initial.brief.product,
+        },
+        components: [],
+        files: [],
+        selectedEvidenceIds: ["evidence-packaged-preview-ui"],
+        selectedAssetIds: [assetId],
+      },
+      validation: [],
+    },
+  } satisfies PackIconCollectionWorkspaceSnapshotV2;
+  harness.emitIcon(built);
+  await flushPromises();
+  await flushPromises();
+
+  assert.deepEqual(previewRequests, [{ variant: "packaged", assetId }]);
+  const previewButton = findButton(harness.root, "Preview packaged icon");
+  assert.equal(previewButton.disabled, false);
+  const acceptance = findButton(
+    harness.root,
+    "Accept this exact version into the Pack library",
+  );
+  assert.equal(acceptance.disabled, true);
+  acceptance.click();
+  assert.equal(accepted, 0);
 });
 
 test("icon file intake uses the accepted Chat source before opening the host picker", async (t) => {

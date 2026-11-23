@@ -271,6 +271,9 @@ export interface DesktopApi extends ProjectLifecycleApi, ProjectAutosaveApi, Voi
   rejectPackChatChangeSet(
     request: import("./pack-chat.js").PackChatChangeSetRequestV1,
   ): Promise<import("./pack-chat.js").PackChatStateV1>;
+  resolvePackChoice(
+    request: import("./pack-chat.js").ResolvePackChoiceRequestV1,
+  ): Promise<import("./pack-chat.js").ResolvePackChoiceResultV1>;
   startPackIntake(
     intakeId: string,
     kind?: import("./pack-intake.js").PackIntakeStateV1["kind"],

@@ -1305,6 +1305,54 @@ summary:focus-visible {
   margin-top: var(--size80);
 }
 
+.pack-chat-choice {
+  display: grid;
+  gap: var(--size80);
+  margin-top: var(--size120);
+  padding: var(--size120);
+  border: 1px solid var(--colorNeutralStroke1);
+  border-radius: var(--borderRadiusMedium);
+  background: var(--colorNeutralBackground1);
+}
+
+.pack-chat-choice h3 {
+  margin: 0;
+  font-size: var(--fontSizeBase300);
+}
+
+.pack-chat-choice-details {
+  display: grid;
+  gap: var(--size40);
+  margin: 0;
+  padding-left: var(--size200);
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBase200);
+}
+
+.pack-chat-choice-disclosure {
+  margin: 0;
+  padding: var(--size80);
+  border-radius: var(--borderRadiusSmall);
+  background: var(--colorNeutralBackground3);
+  color: var(--colorNeutralForeground2);
+  font-size: var(--fontSizeBase200);
+}
+
+.pack-chat-choice-status {
+  margin: 0;
+  font-size: var(--fontSizeBase200);
+  font-weight: var(--fontWeightSemibold);
+}
+
+.pack-chat-choice-resolved {
+  border-color: var(--colorPaletteGreenBorder1);
+}
+
+.pack-chat-choice-stale {
+  border-color: var(--colorNeutralStroke2);
+  background: var(--colorNeutralBackground2);
+}
+
 .a2ui-surface {
   display: grid;
   gap: var(--size80);

@@ -10,6 +10,10 @@ import {
 } from "../shared/browser-agent.js";
 import { packLimitsIconCollectionV2 } from "../shared/packs.js";
 import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
+import type {
+  PackIntakeBrowserOwnerBinding,
+  PackWorkspaceBrowserOwnerBinding,
+} from "./pack-creator-owner.js";
 
 export interface BrowserAgentTarget {
   browserId: string;
@@ -87,6 +91,14 @@ interface IconInventoryCategoryV2 {
   addedCount: number;
 }
 
+export interface IconInventoryUnresolvedTargetV2 {
+  kind: "category" | "page";
+  categoryIndex: number;
+  categoryPath: string[];
+  pageNumber: number;
+  reason: string;
+}
+
 export interface PackBrowserIconInventoryDiscoveryV2 {
   pageUrl: string;
   inventoryHash: string;
@@ -94,6 +106,16 @@ export interface PackBrowserIconInventoryDiscoveryV2 {
   expectedTotal: number | null;
   countGap: number | null;
   duplicateCount: number;
+  partial: boolean;
+  unresolvedTargets: IconInventoryUnresolvedTargetV2[];
+  unresolved: IconInventoryUnresolvedTargetV2[];
+  coverage: {
+    uniqueCount: number;
+    sourceTotal: number | null;
+    countGap: number | null;
+    unresolvedTargets: IconInventoryUnresolvedTargetV2[];
+    partial: boolean;
+  };
   categories: IconInventoryCategoryV2[];
   items: PackBrowserIconInventoryItemV2[];
 }
@@ -119,15 +141,49 @@ interface StoredDiscoveredIcon extends PackBrowserIconInventoryItemV2 {
   categorySelector: string | null;
   categoryIndex: number;
   sourceId: string;
+  targetIndex: number;
+}
+
+interface StoredIconGridTarget {
+  categoryIndex: number;
+  categoryPath: string[];
+  pageNumber: number;
+  internalPageAddress: string;
+  categoryIdentity: string | null;
+  pageControlIdentity: string | null;
+  fingerprint: string;
+  postScrollFingerprints: string[];
+  pageStartFingerprint?: string;
+}
+
+type IconGridObservation = {
+  supported: boolean;
+  fingerprint: string;
+  address: string;
+  controlIdentity: string | null;
+  observationId: string | null;
+  busy?: boolean;
+};
+
+interface StoredIconOwner {
+  id: string;
+  generation: number;
 }
 
 interface StoredDiscoveredInventory {
   generation: number;
   browserId: string;
+  tabId: string;
   rootOrigin: string;
   startUrl: string;
+  startAddress: string;
+  gridSelector: string | null;
+  categorySelector: string | null;
+  nextPageSelector: string;
+  targets: StoredIconGridTarget[];
   inventoryHash: string;
   itemsByStableId: Map<string, StoredDiscoveredIcon>;
+  owner: StoredIconOwner | null;
 }
 
 const maxSnapshotLength = 20_000;
@@ -164,6 +220,14 @@ export class BrowserAgentControl {
   private error: string | null = null;
   private iconCandidatePage: Page | null = null;
   private iconCandidates = new Map<string, ElementHandle<Element>>();
+  private iconCandidateMetadata: {
+    owner: StoredIconOwner | null;
+    browserId: string;
+    tabId: string;
+    pageUrl: string;
+    rootOrigin: string;
+    candidates: BrowserIconCandidateV1[];
+  } | null = null;
   private discoveredInventory: StoredDiscoveredInventory | null = null;
   private readonly tabIds = new WeakMap<Page, string>();
   private readonly agentOpenedTabs = new Set<Page>();
@@ -188,6 +252,7 @@ export class BrowserAgentControl {
       const page = this.browser.contexts().flatMap((context) => context.pages())
         .find((candidate) => !candidate.isClosed());
       const active = this.logicalTabs.get(this.activeTabId);
+      if (page) this.tabIds.set(page, this.activeTabId);
       if (page && active) active.address = page.url();
     }
     const visibleBrowserId = this.browserId ?? this.options.getTarget()?.browserId ?? null;
@@ -325,9 +390,14 @@ export class BrowserAgentControl {
     if (!agentOpened) {
       this.approveOrigin(current.address, this.options.getOwnerToken?.() ?? null);
     }
-    const existing = [...this.logicalTabs].find(([, tab]) =>
-      tab.browserId === target.browserId)?.[0];
-    this.activeTabId = existing ?? `tab-${this.nextTabNumber++}`;
+    const existing = [...this.logicalTabs].find(([id, tab]) =>
+      tab.browserId === target.browserId &&
+      this.tabId(current.page) === id)?.[0];
+    const pageTabId = this.tabId(current.page);
+    const nextLogicalTabId = existing ??
+      (this.logicalTabs.has(pageTabId) ? `tab-${this.nextTabNumber++}` : pageTabId);
+    this.tabIds.set(current.page, nextLogicalTabId);
+    this.activeTabId = nextLogicalTabId;
     this.logicalTabs.set(this.activeTabId, {
       address: current.address,
       agentOpened,
@@ -413,6 +483,7 @@ export class BrowserAgentControl {
   async acquireIconAssets(
     browserId: string,
     requests: readonly PackBrowserIconAssetRequestV1[],
+    options?: { signal?: AbortSignal },
   ): Promise<PackBrowserIconAssetV1[]> {
     if (!requests.length || requests.length > 32) {
       throw new Error("Select between one and thirty-two page icons.");
@@ -420,6 +491,7 @@ export class BrowserAgentControl {
     const generation = this.generation;
     const results: PackBrowserIconAssetV1[] = [];
     for (const request of requests) {
+      throwIfAborted(options?.signal, "Icon acquisition was cancelled.");
       const { page, address } = this.currentPage(generation, browserId, request.tabId);
       const pageUrl = new URL(address);
       const selector = requireText(request.selector, "selector");
@@ -450,6 +522,7 @@ export class BrowserAgentControl {
         },
         selector,
       );
+      throwIfAborted(options?.signal, "Icon acquisition was cancelled.");
       this.assertCurrentShare(generation, browserId);
       let mime: PackBrowserIconAssetV1["mime"];
       let bytes: Uint8Array;
@@ -464,7 +537,12 @@ export class BrowserAgentControl {
             source.username || source.password) {
           throw new Error(`The approved icon "${request.name}" has an unsupported source.`);
         }
-        const response = await page.request.get(sourceUrl, { timeout: actionTimeoutMs * 3, maxRedirects: 5 });
+        const response = await abortable(
+          page.request.get(sourceUrl, { timeout: actionTimeoutMs * 3, maxRedirects: 5 }),
+          options?.signal,
+          "Icon acquisition was cancelled.",
+        );
+        throwIfAborted(options?.signal, "Icon acquisition was cancelled.");
         if (!response.ok()) throw new Error(`The approved icon "${request.name}" could not be read.`);
         const header = response.headers()["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
         if (header !== "image/png" && header !== "image/jpeg" &&
@@ -472,13 +550,18 @@ export class BrowserAgentControl {
           throw new Error(`The approved icon "${request.name}" has an unsupported file type.`);
         }
         mime = header;
-        const body = new Uint8Array(await response.body());
+        const body = new Uint8Array(await abortable(
+          response.body(),
+          options?.signal,
+          "Icon acquisition was cancelled.",
+        ));
         if (!body.byteLength || body.byteLength > 32 * 1024 * 1024) {
           throw new Error(`The approved icon "${request.name}" exceeds the 32 MiB limit.`);
         }
         bytes = body;
       }
-      const afterRead = this.currentPage(generation, browserId);
+      throwIfAborted(options?.signal, "Icon acquisition was cancelled.");
+      const afterRead = this.currentPage(generation, browserId, request.tabId);
       if (afterRead.address !== address) throw new Error("The shared page changed during approved asset acquisition.");
       results.push({
         name: request.name,
@@ -512,7 +595,8 @@ export class BrowserAgentControl {
     },
   ): Promise<PackBrowserIconInventoryDiscoveryV2> {
     const generation = this.generation;
-    const { page, address } = this.currentPage(generation, browserId);
+    const { page, address } = this.currentPage(generation, browserId, options?.tabId);
+    const tabId = options?.tabId ?? this.tabId(page);
     const rootUrl = new URL(address);
     const rootOrigin = rootUrl.origin;
     const startUrl = new URL(rootUrl.origin);
@@ -528,6 +612,9 @@ export class BrowserAgentControl {
     const iconLocatorSelector = hasCustomContainer
       ? `${options!.containerSelector!.trim()} img, ${options!.containerSelector!.trim()} svg`
       : "img, svg";
+    const gridSelector = hasCustomContainer ? options!.containerSelector!.trim() : null;
+    const replayTargets: StoredIconGridTarget[] = [];
+    const unresolvedTargets: IconInventoryUnresolvedTargetV2[] = [];
 
     const items: PackBrowserIconInventoryItemV2[] = [];
     const itemsByStableId = new Map<string, StoredDiscoveredIcon>();
@@ -542,24 +629,58 @@ export class BrowserAgentControl {
     const reportProgress = () => {
       options?.onProgress?.(Math.min(items.length, totalMilestones), totalMilestones);
     };
+    await this.waitForSettledIconGrid({
+      page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
+      generation, browserId, tabId,
+    });
 
     for (let categoryIndex = 0; categoryIndex < categoryCount; categoryIndex++) {
       const visitedAddresses = new Set<string>();
       const categoryIds = new Set<string>();
       const categoryPath: string[] = [];
       if (categorySelector) {
-        const category = page.locator(categorySelector).nth(categoryIndex);
-        categoryPath.push(await category.evaluate((el, index) =>
-          (el.getAttribute("aria-label") || el.textContent || "")
-            .replace(/\s+/gu, " ").trim().slice(0, 120) || `Category ${index + 1}`, categoryIndex));
-        await category.click({ timeout: actionTimeoutMs });
-        await page.waitForTimeout(100);
+        try {
+          const category = page.locator(categorySelector).nth(categoryIndex);
+          categoryPath.push(await category.evaluate((el, index) =>
+            (el.getAttribute("aria-label") || el.textContent || "")
+              .replace(/\s+/gu, " ").trim().slice(0, 120) || `Category ${index + 1}`, categoryIndex));
+          const beforeCategory = await this.iconGridSnapshot(
+            page, iconLocatorSelector, categorySelector,
+          );
+          const categoryActive = await category.evaluate((element) =>
+            element.getAttribute("aria-selected") === "true" ||
+            element.getAttribute("aria-current") === "true" ||
+            element.getAttribute("aria-current") === "page" ||
+            element.getAttribute("aria-pressed") === "true" ||
+            (element instanceof HTMLOptionElement && element.selected) ||
+            (element instanceof HTMLInputElement &&
+              ["checkbox", "radio"].includes(element.type) && element.checked));
+          await this.waitForSettledIconGrid({
+            page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
+            generation, browserId, tabId,
+            ...(categoryActive
+              ? {}
+              : {
+                  previousFingerprint: beforeCategory.fingerprint,
+                  click: () => category.click({ timeout: actionTimeoutMs }),
+                }),
+          });
+        } catch (error) {
+          unresolvedTargets.push({
+            kind: "category",
+            categoryIndex,
+            categoryPath,
+            pageNumber: 1,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+          continue;
+        }
       }
       const summary = { categoryPath, observedCount: 0, uniqueCount: 0, addedCount: 0 };
       categories.push(summary);
       for (let pageNumber = 0; pageNumber < maxPages; pageNumber++) {
       this.assertCurrentShare(generation, browserId);
-      const current = this.currentPage(generation, browserId);
+      const current = this.currentPage(generation, browserId, tabId);
       const currentUrl = new URL(current.address);
       if (currentUrl.origin !== rootOrigin) {
         throw new Error("The shared browser navigated outside the permitted origin during icon discovery.");
@@ -567,8 +688,30 @@ export class BrowserAgentControl {
       const pageUrl = new URL(currentUrl.origin);
       pageUrl.pathname = currentUrl.pathname;
       const sanitizedPageUrl = pageUrl.href;
-      visitedAddresses.add(current.address);
 
+      const settledTarget = await this.waitForSettledIconGrid({
+        page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
+        generation, browserId, tabId,
+      });
+      const targetIndex = replayTargets.length;
+      replayTargets.push({
+        categoryIndex,
+        categoryPath,
+        pageNumber: pageNumber + 1,
+        internalPageAddress: current.address,
+        categoryIdentity: categoryPath[0] ?? null,
+        pageControlIdentity: settledTarget.controlIdentity,
+        fingerprint: settledTarget.fingerprint,
+        postScrollFingerprints: [],
+        ...(pageNumber === 0 ? { pageStartFingerprint: settledTarget.fingerprint } : {}),
+      });
+      visitedAddresses.add(settledTargetKey(
+        categoryIndex,
+        settledTarget.address,
+        settledTarget.controlIdentity,
+        settledTarget.observationId,
+        settledTarget.fingerprint,
+      ));
       let offset = 0;
       const maxScrollRounds = 256;
       const scrollDeadline = Date.now() + 60_000;
@@ -764,6 +907,7 @@ export class BrowserAgentControl {
               categorySelector,
               categoryIndex,
               sourceId: entry.stableId,
+              targetIndex,
             };
             itemsByStableId.set(resolvedStableId, stored);
             itemsByContent.set(contentKey, stored);
@@ -796,6 +940,10 @@ export class BrowserAgentControl {
         } catch {
           throw new Error("Scrolling the shared page failed during icon discovery.");
         }
+        const postScroll = await this.waitForSettledIconGrid({
+          page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
+          generation, browserId, tabId,
+        });
         let afterScrollCount = await page.locator(iconLocatorSelector).count();
         const settleWindowMs = options?.expectedTotal !== undefined ? 5_000 : 800;
         const settleDeadline = Math.min(scrollDeadline, Date.now() + settleWindowMs);
@@ -805,6 +953,16 @@ export class BrowserAgentControl {
           afterScrollCount = await page.locator(iconLocatorSelector).count();
         }
         if (afterScrollCount <= totalOnPage) break;
+        const settledAfterScroll = postScroll.fingerprint ===
+          (await this.iconGridSnapshot(page, iconLocatorSelector, categorySelector)).fingerprint
+          ? postScroll
+          : await this.waitForSettledIconGrid({
+              page, iconSelector: iconLocatorSelector, controlSelector: categorySelector,
+              generation, browserId, tabId,
+            });
+        replayTargets[targetIndex]!.postScrollFingerprints.push(
+          settledAfterScroll.fingerprint,
+        );
       }
 
       const nextButton = page.locator(nextSelector).first();
@@ -818,42 +976,101 @@ export class BrowserAgentControl {
       if (pageNumber + 1 >= maxPages) {
         throw new Error(`The shared page exceeds the ${maxPages}-page discovery limit.`);
       }
-      await nextButton.click({ timeout: actionTimeoutMs });
-      const afterNext = this.currentPage(generation, browserId);
+      const beforeNext = await this.iconGridSnapshot(page, iconLocatorSelector, nextSelector);
+      let nextError: unknown;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const ready = await this.waitForSettledIconGrid({
+            page, iconSelector: iconLocatorSelector, controlSelector: nextSelector,
+            generation, browserId, tabId, previousFingerprint: beforeNext.fingerprint,
+            ...(attempt === 0
+              ? { click: () => nextButton.click({ timeout: actionTimeoutMs }) }
+              : {}),
+          });
+          const pageIdentity = settledTargetKey(
+            categoryIndex,
+            ready.address,
+            ready.controlIdentity,
+            ready.observationId,
+            ready.fingerprint,
+          );
+              if (visitedAddresses.has(pageIdentity)) {
+                throw new Error(
+                  ready.address === beforeNext.address
+                    ? "Same-URL JavaScript pagination cannot be replayed safely."
+                    : "The icon pagination path returned to a previously settled target.",
+                );
+          }
+          visitedAddresses.add(pageIdentity);
+          nextError = undefined;
+          break;
+        } catch (error) {
+          nextError = error;
+        }
+      }
+      if (nextError) {
+        unresolvedTargets.push({
+          kind: "page",
+          categoryIndex,
+          categoryPath,
+          pageNumber: pageNumber + 2,
+          reason: nextError instanceof Error ? nextError.message : String(nextError),
+        });
+        break;
+      }
+      const afterNext = this.currentPage(generation, browserId, tabId);
       if (new URL(afterNext.address).origin !== rootOrigin) {
         throw new Error("Pagination navigated outside the permitted origin.");
-      }
-      if (afterNext.address === current.address) {
-        throw new Error("Same-URL JavaScript pagination cannot be replayed safely for icon acquisition.");
-      }
-      if (visitedAddresses.has(afterNext.address)) {
-        break;
       }
       }
       summary.uniqueCount = categoryIds.size;
     }
 
-    if (!items.length) {
-      throw new Error("The shared page did not expose any icon elements.");
-    }
     const inventoryHash = createHash("sha256")
       .update(JSON.stringify([...itemsByStableId.values()]))
       .digest("hex");
+    if (!items.length && !unresolvedTargets.length) {
+      throw new Error("The shared page did not expose any icon elements.");
+    }
     this.discoveredInventory = {
       generation,
       browserId,
+      tabId,
       rootOrigin,
       startUrl: startUrl.href,
+      startAddress: address,
+      gridSelector,
+      categorySelector,
+      nextPageSelector: nextSelector,
+      targets: replayTargets,
       inventoryHash,
       itemsByStableId,
+      owner: (() => {
+        const owner = this.options.getOwnerToken?.();
+        return owner ? { id: owner.id, generation: owner.generation } : null;
+      })(),
     };
+    const countGap = options?.expectedTotal === undefined
+      ? null
+      : options.expectedTotal - items.length;
+    const partial = unresolvedTargets.length > 0 || (countGap !== null && countGap !== 0);
     return {
       pageUrl: startUrl.href,
       inventoryHash,
       totalCount: items.length,
       expectedTotal: options?.expectedTotal ?? null,
-      countGap: options?.expectedTotal === undefined ? null : options.expectedTotal - items.length,
+      countGap,
       duplicateCount: categories.reduce((sum, category) => sum + category.observedCount, 0) - items.length,
+      partial,
+      unresolvedTargets,
+      unresolved: unresolvedTargets,
+      coverage: {
+        uniqueCount: items.length,
+        sourceTotal: options?.expectedTotal ?? null,
+        countGap,
+        unresolvedTargets,
+        partial,
+      },
       categories,
       items,
     };
@@ -864,7 +1081,7 @@ export class BrowserAgentControl {
     request: PackBrowserIconInventoryRequestV2,
     options?: {
       permittedOrigins?: readonly string[];
-      signal?: AbortSignal;
+      signal?: AbortSignal | undefined;
       onProgress?: (acquired: number, total: number) => void;
     },
   ): Promise<PackBrowserIconInventoryAssetV2[]> {
@@ -873,6 +1090,13 @@ export class BrowserAgentControl {
     if (!stored || stored.generation !== generation || stored.browserId !== browserId ||
         stored.inventoryHash !== request.inventoryHash || stored.startUrl !== request.pageUrl) {
       throw new Error("The approved icon inventory is stale or no longer matches the shared page.");
+    }
+    if (!this.tabExists(stored.tabId, stored.browserId)) {
+      throw new Error("The approved icon inventory tab is no longer open.");
+    }
+    const storedTab = this.currentPage(generation, stored.browserId, stored.tabId);
+    if (new URL(storedTab.address).origin !== stored.rootOrigin) {
+      throw new Error("The approved icon inventory tab left the permitted origin.");
     }
     if (request.expectedCount < 1 || request.expectedCount > packLimitsIconCollectionV2.assets) {
       throw new Error("The approved icon count does not match the inventory.");
@@ -910,45 +1134,159 @@ export class BrowserAgentControl {
     const results: PackBrowserIconInventoryAssetV2[] = [];
     let totalBytes = 0;
 
-    // Group by internalPageAddress so multi-page sites are traversed at most once per page.
-    const byPage = new Map<string, Array<typeof resolvedItems[number]>>();
+    const byTarget = new Map<number, Array<typeof resolvedItems[number]>>();
     for (const discovered of resolvedItems) {
-      const groupKey = `${discovered.internalPageAddress}\0${discovered.categorySelector ?? ""}\0${discovered.categoryIndex}`;
-      const list = byPage.get(groupKey) ?? [];
+      const list = byTarget.get(discovered.targetIndex) ?? [];
       list.push(discovered);
-      byPage.set(groupKey, list);
+      byTarget.set(discovered.targetIndex, list);
     }
 
-    for (const pageItems of byPage.values()) {
-      const pageAddress = pageItems[0]!.internalPageAddress;
+    for (const targetIndex of [...byTarget.keys()].sort((left, right) => left - right)) {
+      const pageItems = byTarget.get(targetIndex)!;
+      const target = stored.targets[targetIndex];
+      if (!target) throw new Error("The icon discovery path is no longer available.");
       if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
       if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
       this.assertCurrentShare(generation, browserId);
-      const current = this.currentPage(generation, browserId);
+      const current = this.currentPage(generation, browserId, stored.tabId);
       if (new URL(current.address).origin !== stored.rootOrigin) {
         throw new Error("The shared page left the permitted origin.");
       }
-      if (current.address !== pageAddress) {
-        if (!isAllowedPublicReferenceUrl(pageAddress) ||
-            !permittedOrigins.has(new URL(pageAddress).origin)) {
+      if (current.address !== stored.startAddress) {
+        const replayStart = stored.startAddress;
+        if (!isAllowedPublicReferenceUrl(replayStart) ||
+            !permittedOrigins.has(new URL(replayStart).origin)) {
           throw new Error("The target page is outside the permitted origins.");
         }
-        await current.page.goto(pageAddress, { timeout: actionTimeoutMs * 3 });
-        const afterNav = this.currentPage(generation, browserId);
+        await abortable(
+          current.page.goto(replayStart, { timeout: actionTimeoutMs * 3 }),
+          options?.signal,
+          "Icon acquisition was cancelled.",
+        );
+        const afterNav = this.currentPage(generation, browserId, stored.tabId);
         if (new URL(afterNav.address).origin !== stored.rootOrigin) {
           throw new Error("Navigation redirected outside the permitted origin.");
         }
       }
 
-      const { page } = this.currentPage(generation, browserId);
+      const { page } = this.currentPage(generation, browserId, stored.tabId);
       const [categoryItem] = pageItems;
+      const firstPageTarget = stored.targets.find((candidate) =>
+        candidate.categoryIndex === target.categoryIndex && candidate.pageNumber === 1);
+      if (!firstPageTarget) throw new Error("The icon category path is no longer available.");
       if (categoryItem?.categorySelector) {
         const category = page.locator(categoryItem.categorySelector).nth(categoryItem.categoryIndex);
         if (await category.count() !== 1) {
           throw new Error("The icon category is no longer available.");
         }
-        await category.click({ timeout: actionTimeoutMs });
-        await page.waitForTimeout(100);
+        const beforeCategory = await this.iconGridSnapshot(
+          page,
+          stored.gridSelector
+            ? `${stored.gridSelector} img, ${stored.gridSelector} svg`
+            : "img, svg",
+          categoryItem.categorySelector,
+        );
+        const categoryReady = await this.waitForSettledIconGrid({
+          page,
+          iconSelector: stored.gridSelector
+            ? `${stored.gridSelector} img, ${stored.gridSelector} svg`
+            : "img, svg",
+          controlSelector: categoryItem.categorySelector,
+          generation, browserId, tabId: stored.tabId,
+          deadline, signal: options?.signal,
+          expectedFingerprint: firstPageTarget.pageStartFingerprint ?? firstPageTarget.fingerprint,
+          previousFingerprint: beforeCategory.fingerprint,
+          click: () => category.click({ timeout: actionTimeoutMs }),
+        });
+        if (categoryReady.fingerprint !==
+            (firstPageTarget.pageStartFingerprint ?? firstPageTarget.fingerprint)) {
+          throw new Error("The icon category could not be reproduced from the discovered path.");
+        }
+      }
+      for (let pageNumber = 2; pageNumber <= target.pageNumber; pageNumber++) {
+        const stepTarget = stored.targets.find((candidate) =>
+          candidate.categoryIndex === target.categoryIndex &&
+          candidate.pageNumber === pageNumber);
+        if (!stepTarget) throw new Error("The icon page path is no longer available.");
+        const next = page.locator(stored.nextPageSelector).first();
+        if (await next.count() !== 1) {
+          throw new Error("The icon page control is no longer available.");
+        }
+        const beforeNext = await this.iconGridSnapshot(
+          page,
+          stored.gridSelector
+            ? `${stored.gridSelector} img, ${stored.gridSelector} svg`
+            : "img, svg",
+          stored.nextPageSelector,
+        );
+        const pageReady = await this.waitForSettledIconGrid({
+          page,
+          iconSelector: stored.gridSelector
+            ? `${stored.gridSelector} img, ${stored.gridSelector} svg`
+            : "img, svg",
+          controlSelector: stored.nextPageSelector,
+          generation, browserId, tabId: stored.tabId,
+          deadline, signal: options?.signal,
+          expectedFingerprint: stepTarget.fingerprint,
+          previousFingerprint: beforeNext.fingerprint,
+          click: () => next.click({ timeout: actionTimeoutMs }),
+        });
+        if (pageReady.fingerprint !== stepTarget.fingerprint) {
+          throw new Error("The icon page could not be reproduced from the discovered path.");
+        }
+      }
+      const reproduced = await this.waitForSettledIconGrid({
+        page,
+        iconSelector: stored.gridSelector
+          ? `${stored.gridSelector} img, ${stored.gridSelector} svg`
+          : "img, svg",
+        controlSelector: categoryItem?.categorySelector ?? stored.categorySelector,
+        generation, browserId, tabId: stored.tabId,
+        deadline, signal: options?.signal,
+        ...(target.postScrollFingerprints.length
+          ? {}
+          : { expectedFingerprint: target.fingerprint }),
+      });
+      let firstScrollStep = 0;
+      if (target.postScrollFingerprints.length) {
+        const finalFingerprint = target.postScrollFingerprints.at(-1)!;
+        if (reproduced.fingerprint === finalFingerprint) {
+          firstScrollStep = target.postScrollFingerprints.length;
+        } else if (reproduced.fingerprint === target.fingerprint) {
+          firstScrollStep = 0;
+        } else {
+          const partialIndex = target.postScrollFingerprints.indexOf(reproduced.fingerprint);
+          if (partialIndex < 0) {
+            throw new Error("The approved icon failed extraction: Icon identity changed.");
+          }
+          firstScrollStep = partialIndex + 1;
+        }
+      } else if (reproduced.fingerprint !== target.fingerprint) {
+        throw new Error("The icon grid could not be reproduced from the discovered path.");
+      }
+      for (let scroll = firstScrollStep; scroll < target.postScrollFingerprints.length; scroll++) {
+        await page.evaluate((selector) => {
+          const root = selector ? document.querySelector(selector) : document.querySelector("main, [role=main]");
+          let current = root;
+          while (current && current !== document.documentElement) {
+            if (current.scrollHeight > current.clientHeight) current.scrollTop = current.scrollHeight;
+            current = current.parentElement;
+          }
+          window.scrollTo(0, document.body.scrollHeight);
+        }, stored.gridSelector);
+        const checkpoint = await this.waitForSettledIconGrid({
+          page,
+          iconSelector: stored.gridSelector
+            ? `${stored.gridSelector} img, ${stored.gridSelector} svg`
+            : "img, svg",
+          controlSelector: stored.categorySelector,
+          generation, browserId, tabId: stored.tabId,
+          deadline, signal: options?.signal,
+          expectedFingerprint: target.postScrollFingerprints[scroll]!,
+        });
+        if (checkpoint.fingerprint !== target.postScrollFingerprints[scroll]) {
+          throw new Error("The post-scroll icon grid does not match the discovered inventory.");
+        }
       }
       for (let offset = 0; offset < pageItems.length; offset += packLimitsIconCollectionV2.acquisitionBatchSize) {
         if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
@@ -1059,7 +1397,7 @@ export class BrowserAgentControl {
               bytes,
             };
           } else {
-            const resolvedUrl = new URL(entry.sourceUrl, pageAddress).href;
+            const resolvedUrl = new URL(entry.sourceUrl, page.url()).href;
             if (!isAllowedPublicReferenceUrl(resolvedUrl) ||
                 !permittedOrigins.has(new URL(resolvedUrl).origin)) {
               throw new Error(`The approved icon "${item.name}" points outside the permitted origins.`);
@@ -1075,12 +1413,16 @@ export class BrowserAgentControl {
           this.assertCurrentShare(generation, browserId);
           const slice = imageFetchTasks.slice(f, f + packLimitsIconCollectionV2.acquisitionConcurrency);
           await Promise.all(slice.map(async (task) => {
-            const { mime, bytes, finalUrl } = await this.fetchPermittedIconBytes(
+            const { mime, bytes, finalUrl } = await abortable(
+              this.fetchPermittedIconBytes(
               page,
               task.sourceUrl,
               permittedOrigins,
               packLimitsIconCollectionV2.aggregateBytes - totalBytes,
               task.item.name,
+              ),
+              options?.signal,
+              "Icon acquisition was cancelled.",
             );
             totalBytes += bytes.byteLength;
             if (totalBytes > packLimitsIconCollectionV2.aggregateBytes) {
@@ -1111,6 +1453,155 @@ export class BrowserAgentControl {
       throw new Error("The acquired icon count did not match the approved inventory.");
     }
     return results;
+  }
+
+  adoptIntake(input: {
+    source: PackIntakeBrowserOwnerBinding;
+    target: PackWorkspaceBrowserOwnerBinding;
+    expectedInventory?: {
+      pageUrl: string;
+      inventoryHash: string;
+      expectedCount: number;
+    };
+    expectedAssetSelectors?: ReadonlyArray<{
+      selector: string;
+      tabId?: string;
+    }>;
+  }): { ok: true } | { ok: false; reason: string } {
+    if (!this.state().sharing || !this.state().browserId) {
+      this.clearAdoptableCaches();
+      return { ok: false, reason: "The shared browser is no longer available." };
+    }
+    if (input.source.window !== input.target.window) {
+      this.clearAdoptableCaches();
+      return { ok: false, reason: "The intake and workspace use different browser windows." };
+    }
+    if (input.source.ownerGeneration !== input.target.ownerGeneration) {
+      this.clearAdoptableCaches();
+      return { ok: false, reason: "The browser owner generation changed during workspace creation." };
+    }
+    const owner = this.options.getOwnerToken?.() ?? null;
+    if (!owner || owner.kind !== "pack" ||
+        owner.id !== input.target.workspaceId ||
+        owner.generation !== input.target.ownerGeneration) {
+      this.clearAdoptableCaches();
+      return { ok: false, reason: "The workspace does not own the current browser share." };
+    }
+    const sourceOwner: BrowserOwnerToken = {
+      kind: "pack",
+      id: input.source.intakeId,
+      generation: input.source.ownerGeneration,
+    };
+    const sourceApprovals =
+      this.approvedOriginsBySession.get(this.sessionKey(sourceOwner)) ?? new Set<string>();
+
+    const inventory = this.discoveredInventory;
+    if (input.expectedInventory && !inventory) {
+      return { ok: false, reason: "The discovered icon inventory is no longer cached." };
+    }
+    if (inventory) {
+      let currentInventoryTab = false;
+      try {
+        currentInventoryTab = this.tabExists(inventory.tabId, inventory.browserId);
+        if (currentInventoryTab) {
+          currentInventoryTab = new URL(this.currentPage(
+            this.generation, inventory.browserId, inventory.tabId,
+          ).address).origin === inventory.rootOrigin;
+        }
+      } catch {
+        currentInventoryTab = false;
+      }
+      if (inventory.owner?.id !== input.source.intakeId ||
+          inventory.owner.generation !== input.source.ownerGeneration ||
+          !currentInventoryTab ||
+          !this.connections.has(inventory.browserId) ||
+          (!sourceApprovals.has(inventory.rootOrigin) &&
+            this.unapprovedOriginFor(inventory.rootOrigin, owner) !== null) ||
+          (input.expectedInventory &&
+            (inventory.startUrl !== input.expectedInventory.pageUrl ||
+              inventory.inventoryHash !== input.expectedInventory.inventoryHash ||
+              inventory.itemsByStableId.size !== input.expectedInventory.expectedCount))) {
+        this.discoveredInventory = null;
+        return { ok: false, reason: "The discovered icon inventory does not match the intake cache." };
+      }
+    }
+
+    const candidateMetadata = this.iconCandidateMetadata;
+    if (input.expectedAssetSelectors && !candidateMetadata) {
+      return { ok: false, reason: "The listed icon candidates are no longer cached." };
+    }
+    if (candidateMetadata) {
+      let currentCandidateTab = false;
+      try {
+        currentCandidateTab = this.tabExists(candidateMetadata.tabId, candidateMetadata.browserId);
+        if (currentCandidateTab) {
+          currentCandidateTab = new URL(this.currentPage(
+            this.generation, candidateMetadata.browserId, candidateMetadata.tabId,
+          ).address).origin === candidateMetadata.rootOrigin;
+        }
+      } catch {
+        currentCandidateTab = false;
+      }
+      if (candidateMetadata.owner?.id !== input.source.intakeId ||
+          candidateMetadata.owner.generation !== input.source.ownerGeneration ||
+          !currentCandidateTab ||
+          !this.connections.has(candidateMetadata.browserId) ||
+          (!sourceApprovals.has(candidateMetadata.rootOrigin) &&
+            this.unapprovedOriginFor(candidateMetadata.rootOrigin, owner) !== null)) {
+        void this.clearIconCandidates();
+        return { ok: false, reason: "The listed icon candidates do not match the intake cache." };
+      }
+    }
+    if (input.expectedAssetSelectors) {
+      const actual = candidateMetadata!.candidates;
+      if (actual.length !== input.expectedAssetSelectors.length ||
+          actual.some((candidate, index) => {
+            const expected = input.expectedAssetSelectors![index];
+            if (!expected) return true;
+            return candidate.selector !== expected.selector ||
+              (expected.tabId !== undefined && candidate.tabId !== expected.tabId);
+          })) {
+        void this.clearIconCandidates();
+        return { ok: false, reason: "The listed icon selectors do not match the intake cache." };
+      }
+    }
+    if (inventory) {
+      inventory.owner = { id: input.target.workspaceId, generation: input.target.ownerGeneration };
+    }
+    if (candidateMetadata) {
+      candidateMetadata.owner = {
+        id: input.target.workspaceId,
+        generation: input.target.ownerGeneration,
+      };
+    }
+    const targetApprovals = this.approvedSetForSession(owner);
+    if (inventory) targetApprovals.add(inventory.rootOrigin);
+    if (candidateMetadata) targetApprovals.add(candidateMetadata.rootOrigin);
+    return { ok: true };
+  }
+
+  private tabExists(tabId: string, browserId: string): boolean {
+    const logical = this.logicalTabs.get(tabId);
+    if (!logical || logical.browserId !== browserId) return false;
+    const browser = this.connections.get(browserId);
+    if (!browser) return false;
+    return browser.contexts().flatMap((context) => context.pages())
+      .some((page) => !page.isClosed() && this.tabId(page) === tabId);
+  }
+
+  private clearAdoptableCaches(): void {
+    this.discoveredInventory = null;
+    void this.clearIconCandidates();
+  }
+
+  private gridContext(
+    containerSelector: string | undefined,
+  ): { gridSelector: string | null; iconSelector: string } {
+    const gridSelector = containerSelector?.trim() || null;
+    return {
+      gridSelector,
+      iconSelector: gridSelector ? `${gridSelector} img, ${gridSelector} svg` : "img, svg",
+    };
   }
 
   private async fetchPermittedIconBytes(
@@ -1169,6 +1660,274 @@ export class BrowserAgentControl {
     throw new Error(`The approved icon "${name}" exceeded allowed redirects.`);
   }
 
+  private async iconGridSnapshot(
+    page: Page,
+    iconSelector: string,
+    controlSelector: string | null,
+  ): Promise<IconGridObservation> {
+    const observed = await page.locator(iconSelector).evaluateAll((elements, control) => {
+      const hasMain = !control.includesContainer &&
+        Boolean(document.querySelector('main, [role="main"]'));
+      const tiles: string[] = [];
+      for (const element of elements) {
+        if (!control.includesContainer) {
+          if (element.closest('nav, aside, header, footer, [role="navigation"], [role="banner"], [role="contentinfo"]')) continue;
+          if (hasMain && !element.closest('main, [role="main"]')) continue;
+        }
+        const style = globalThis.getComputedStyle(element);
+        const bounds = element.getBoundingClientRect();
+        if (style.display === "none" || style.visibility === "hidden" ||
+            bounds.width <= 0 || bounds.height <= 0) continue;
+        const tile = element.closest(
+          'button, a, [role="button"], [role="gridcell"], [role="listitem"], figure',
+        );
+        const image = element instanceof HTMLImageElement ? element : null;
+        const sourceId = element.getAttribute("data-icon-id")?.trim() ||
+          element.getAttribute("data-id")?.trim() ||
+          element.id?.trim() ||
+          tile?.getAttribute("data-icon-id")?.trim() ||
+          tile?.getAttribute("data-id")?.trim() ||
+          tile?.id?.trim() ||
+          "";
+        const source = image ? image.currentSrc || image.src :
+          element.namespaceURI === "http://www.w3.org/2000/svg"
+            ? element.outerHTML : "";
+        const name = element.getAttribute("data-icon-name")?.trim() ||
+          image?.alt?.trim() ||
+          element.getAttribute("aria-label")?.trim() ||
+          tile?.getAttribute("aria-label")?.trim() ||
+          tile?.textContent?.replace(/\s+/gu, " ").trim() ||
+          "";
+        tiles.push(JSON.stringify([sourceId, source, name]));
+      }
+      const grid = (control.gridSelector
+        ? document.querySelector(control.gridSelector)
+        : null) ?? elements[0]?.closest(
+          '[role="grid"], [role="list"], [aria-busy], main, [role="main"]',
+        ) ?? document.querySelector('main, [role="main"]');
+      const controls = control.controlSelector
+        ? Array.from(document.querySelectorAll(control.controlSelector))
+        : [];
+      const active = controls.find((element) =>
+        element.getAttribute("aria-selected") === "true" ||
+        element.getAttribute("aria-current") === "page" ||
+        element.getAttribute("aria-current") === "true" ||
+        element.getAttribute("aria-pressed") === "true" ||
+        (element instanceof HTMLOptionElement && element.selected) ||
+        (element instanceof HTMLInputElement &&
+          ["checkbox", "radio"].includes(element.type) && element.checked));
+      return {
+        supported: Boolean(grid),
+        fingerprint: tiles.length ? tiles.join("\n") : "[]",
+        address: location.href,
+        controlIdentity: active?.getAttribute("data-icon-control-id") ??
+          active?.getAttribute("aria-label") ??
+          active?.textContent?.replace(/\s+/gu, " ").trim() ??
+          null,
+        observationId: grid
+          ? `${grid.tagName}:${grid.getAttribute("id") ?? ""}:${grid.getAttribute("data-page") ?? ""}`
+          : null,
+        busy: grid?.getAttribute("aria-busy") === "true",
+      };
+    }, {
+      includesContainer: iconSelector !== "img, svg",
+      controlSelector,
+      gridSelector: iconSelector.includes(",")
+        ? iconSelector.split(",")[0]!.replace(/\s+(img|svg)$/u, "")
+        : null,
+    }) as IconGridObservation | undefined;
+    if (observed && typeof observed.fingerprint === "string") return observed;
+    const fallback = await page.locator(iconSelector).evaluateAll((elements) =>
+      JSON.stringify(elements.map((element) => element.outerHTML)));
+    return {
+      supported: true,
+      fingerprint: fallback,
+      address: page.url(),
+      controlIdentity: null,
+      observationId: null,
+    };
+  }
+
+  private async waitForSettledIconGrid(input: {
+    page: Page;
+    iconSelector: string;
+    controlSelector: string | null;
+    generation: number;
+    browserId: string;
+    tabId: string;
+    deadline?: number;
+    signal?: AbortSignal | undefined;
+    expectedFingerprint?: string | undefined;
+    previousFingerprint?: string;
+    click?: () => Promise<void>;
+  }): Promise<IconGridObservation> {
+    const deadline = Math.min(
+      input.deadline ?? Date.now() + actionTimeoutMs,
+      Date.now() + actionTimeoutMs,
+    );
+    const before = await this.iconGridSnapshot(
+      input.page, input.iconSelector, input.controlSelector,
+    );
+    if (!before.supported) throw new Error("The shared page did not expose an icon grid.");
+    let observer = "";
+    try {
+      if (typeof input.page.evaluate === "function") {
+        const observerKey = `__dcGridObserver${Date.now()}_${Math.random()}`;
+        await input.page.evaluate(({ key, selector }) => {
+          const state = { mutations: 0, replacements: 0 };
+          const grid = selector ? document.querySelector(selector) : null;
+          const root = grid ?? document.querySelector(
+            'main, [role="main"], [role="grid"], [role="list"]',
+          ) ?? document.body;
+          const initialGrid = grid;
+          const observer = new MutationObserver((records) => {
+            const currentGrid = selector ? document.querySelector(selector) : null;
+            if (initialGrid && currentGrid && initialGrid !== currentGrid) {
+              state.replacements++;
+            }
+            if (records.some((record) => record.target === root || root.contains(record.target))) {
+              state.mutations++;
+            }
+          });
+          observer.observe(root.parentElement ?? root, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            characterData: true,
+          });
+          (globalThis as unknown as Record<string, unknown>)[key] = { observer, state };
+        }, {
+          key: observerKey,
+          selector: input.iconSelector.includes(",")
+            ? input.iconSelector.split(",")[0]!.replace(/\s+(img|svg)$/u, "")
+            : null,
+        });
+        observer = observerKey;
+      }
+    } catch {
+      if (observer) await this.disconnectGridObserver(input.page, observer);
+      observer = "";
+    }
+    const initialMutationCount = observer ? await input.page.evaluate((key) =>
+      ((globalThis as unknown as Record<string, {
+        state: { mutations: number };
+      }>)[key]?.state.mutations ?? 0), observer) : 0;
+    const initialReplacementCount = observer ? await input.page.evaluate((key) =>
+      ((globalThis as unknown as Record<string, {
+        state: { replacements: number };
+      }>)[key]?.state.replacements ?? 0), observer) : 0;
+    if (input.click && input.expectedFingerprint !== before.fingerprint) {
+      await input.click();
+    }
+    if (typeof input.page.evaluate !== "function") {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const current = await this.iconGridSnapshot(
+        input.page, input.iconSelector, input.controlSelector,
+      );
+      if (input.expectedFingerprint !== undefined &&
+          current.fingerprint !== input.expectedFingerprint) {
+        throw new Error("The approved icon failed extraction: Icon identity changed.");
+      }
+      return current;
+    }
+    if (!observer) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const current = await this.iconGridSnapshot(
+        input.page, input.iconSelector, input.controlSelector,
+      );
+      if (input.previousFingerprint !== undefined &&
+          current.fingerprint === input.previousFingerprint) {
+        throw new Error("The icon grid did not render the requested target.");
+      }
+      if (input.expectedFingerprint !== undefined &&
+          current.fingerprint !== input.expectedFingerprint) {
+        throw new Error("The approved icon failed extraction: Icon identity changed.");
+      }
+      return current;
+    }
+
+    let last = before;
+    let quietSince = Date.now();
+    let relevantMutationObserved = false;
+    let lastMutationCount = initialMutationCount;
+    let lastReplacementCount = initialReplacementCount;
+    try {
+      while (Date.now() <= deadline) {
+        throwIfAborted(input.signal, "Icon acquisition was cancelled.");
+        this.assertCurrentShare(input.generation, input.browserId);
+        this.currentPage(input.generation, input.browserId, input.tabId);
+        const current = await this.iconGridSnapshot(
+          input.page, input.iconSelector, input.controlSelector,
+        );
+        const mutationCount = observer ? await input.page.evaluate((key) =>
+          ((globalThis as unknown as Record<string, {
+            state: { mutations: number };
+          }>)[key]?.state.mutations ?? 0), observer) : 0;
+        const replacementCount = observer ? await input.page.evaluate((key) =>
+          ((globalThis as unknown as Record<string, {
+            state: { replacements: number };
+          }>)[key]?.state.replacements ?? 0), observer) : 0;
+        const changed = current.fingerprint !== last.fingerprint ||
+          current.observationId !== last.observationId ||
+          mutationCount !== lastMutationCount ||
+          replacementCount !== lastReplacementCount;
+        const gridMutated = mutationCount !== lastMutationCount ||
+          replacementCount !== lastReplacementCount;
+        relevantMutationObserved ||= gridMutated;
+        if (changed) quietSince = Date.now();
+        last = current;
+        lastMutationCount = mutationCount;
+        lastReplacementCount = replacementCount;
+        const activated = input.expectedFingerprint !== undefined &&
+          input.expectedFingerprint === before.fingerprint ||
+          input.previousFingerprint === undefined ||
+          current.fingerprint !== input.previousFingerprint ||
+          current.observationId !== before.observationId ||
+          replacementCount > 0 ||
+          relevantMutationObserved;
+        if (!observer && activated && !current.busy) {
+          if (Date.now() - quietSince < 250) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            continue;
+          }
+          if (input.expectedFingerprint !== undefined &&
+              current.fingerprint !== input.expectedFingerprint) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+            continue;
+          }
+          return current;
+        }
+        if (!current.busy && activated &&
+            Date.now() - quietSince >= 250) {
+          if (input.expectedFingerprint === undefined ||
+              current.fingerprint === input.expectedFingerprint) {
+            return current;
+          }
+          if (!input.click) {
+            throw new Error("The approved icon failed extraction: Icon identity changed.");
+          }
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    } finally {
+      await this.disconnectGridObserver(input.page, observer);
+    }
+    throw new Error(input.expectedFingerprint
+      ? "The approved icon failed extraction: Icon identity changed."
+      : "The icon grid did not become ready before the browser action timed out.");
+  }
+
+  private async disconnectGridObserver(page: Page, key: string): Promise<void> {
+    if (!key || typeof page.evaluate !== "function") return;
+    await page.evaluate((observerKey) => {
+      const record = (globalThis as unknown as Record<string, {
+        observer: MutationObserver;
+      }>)[observerKey];
+      record?.observer.disconnect();
+      delete (globalThis as unknown as Record<string, unknown>)[observerKey];
+    }, key).catch(() => undefined);
+  }
+
   private async disconnect(reason: string | null): Promise<void> {
     const browser = this.browser;
     this.browser = null;
@@ -1190,8 +1949,9 @@ export class BrowserAgentControl {
     const handles = [...this.iconCandidates.values()];
     this.iconCandidates.clear();
     this.iconCandidatePage = null;
+    this.iconCandidateMetadata = null;
     await Promise.all(handles.map(async (handle) => {
-      try { await handle.dispose(); } catch { /* The page or browser may already be closed. */ }
+      try { await handle.dispose(); } catch { /* The page or browser is closed. */ }
     }));
   }
 
@@ -1536,6 +2296,8 @@ export class BrowserAgentControl {
             const elements = await icons.elementHandles() as ElementHandle<Element>[];
             await this.clearIconCandidates();
             this.iconCandidatePage = page;
+            const address = page.url();
+            const owner = this.options.getOwnerToken?.() ?? null;
             const candidates: BrowserIconCandidateV1[] = [];
             for (const candidate of inspected) {
               const handle = elements[candidate.elementIndex];
@@ -1549,6 +2311,14 @@ export class BrowserAgentControl {
               } catch {
                 stillMatches = false;
               }
+              this.iconCandidateMetadata = {
+                owner: owner ? { id: owner.id, generation: owner.generation } : null,
+                browserId: this.browserId!,
+                tabId: this.tabId(page),
+                pageUrl: address,
+                rootOrigin: new URL(address).origin,
+                candidates,
+              };
               if (!stillMatches) continue;
               this.iconCandidates.set(candidate.selector, handle);
               candidates.push({
@@ -1899,19 +2669,24 @@ export class BrowserAgentControl {
   ): { page: Page; address: string } {
     const pages = this.pages(generation, browserId);
     if (!pages.length) throw new Error("The shared browser has no page.");
-    const logical = requestedTabId
-      ? this.logicalTabs.get(requestedTabId)
-      : this.activeTabId ? this.logicalTabs.get(this.activeTabId) : undefined;
-    if (requestedTabId && logical && requestedTabId !== this.activeTabId) {
-      throw new Error("Switch to the requested browser tab first.");
+    const effectiveTabId = requestedTabId ?? this.activeTabId ?? undefined;
+    const logical = effectiveTabId ? this.logicalTabs.get(effectiveTabId) : undefined;
+    if (requestedTabId && !logical) {
+      throw new Error("The requested browser tab is not attached to this browser.");
+    }
+    if (requestedTabId && logical?.browserId !== browserId) {
+      throw new Error("The requested browser tab is not attached to this browser.");
     }
     const page = logical
-      ? pages[0]!
+      ? pages.find((candidate) => this.tabId(candidate) === effectiveTabId) ??
+          (requestedTabId ? undefined : pages[0])
       : requestedTabId
         ? pages.find((candidate) => this.tabId(candidate) === requestedTabId)
         : pages.find((candidate) => this.tabId(candidate) === this.activeTabId) ?? pages[0]!;
     if (!page) throw new Error("The requested browser tab is no longer open.");
     if (!logical) this.activeTabId = this.tabId(page);
+    if (requestedTabId && logical && page) this.tabIds.set(page, requestedTabId);
+    if (!requestedTabId && logical && page) this.tabIds.set(page, this.activeTabId!);
     const address = page.url();
     const url = new URL(address);
     if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) {
@@ -2146,7 +2921,7 @@ export class BrowserAgentControl {
       try {
         await page.unroute("**/*", handler);
       } catch {
-        // The page or browser may already be closed.
+        // The page or browser is closed.
       }
     }
   }
@@ -2214,4 +2989,42 @@ function safeOrigin(address: string): string | null {
   } catch {
     return null;
   }
+}
+
+function throwIfAborted(signal: AbortSignal | undefined, message: string): void {
+  if (signal?.aborted) throw new Error(message);
+}
+
+function settledTargetKey(
+  categoryIndex: number,
+  address: string,
+  controlIdentity: string | null,
+  observationId: string | null,
+  fingerprint: string,
+): string {
+  return JSON.stringify([categoryIndex, address, controlIdentity, observationId, fingerprint]);
+}
+
+async function abortable<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  message: string,
+): Promise<T> {
+  throwIfAborted(signal, message);
+  if (!signal) return promise;
+  return await new Promise<T>((resolve, reject) => {
+    const cancel = () => reject(new Error(message));
+    signal.addEventListener("abort", cancel, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", cancel);
+        if (signal.aborted) return;
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", cancel);
+        reject(error);
+      },
+    );
+  });
 }

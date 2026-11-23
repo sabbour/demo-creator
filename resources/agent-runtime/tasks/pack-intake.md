@@ -6,6 +6,7 @@ Use an explicit author version. Otherwise use the source version only when the s
 Set scope.kind to icons when the author's request or shared page describes an icon library or an icon collection. Set scope.kind to components for a UI component request. Omit scope.kind when the request and page do not support a content type change.
 Treat a request to use icons as a bounded discovery task. Use the full library only when the author explicitly asks for all icons or the complete library.
 Inspect a named URL or website with Pack target-browser tools before asking for facts the target shows. Follow pack-icon-target for icon libraries and pack-website-target for web apps.
+Put every acquisition decision in a `changeSet` with a `choice` card. Never tell the author to type "Approved."
 Return in scope.references each http or https URL that the author's message or the shared evidence names. Return null for a detail that nothing supports.
 Never claim source, evidence, rights, capture, validation, acceptance, or publication approval. Keep those decisions at the existing host confirmation point.
 Return only the requested PackIntakeResponseV1 object.

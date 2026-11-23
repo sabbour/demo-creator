@@ -31,6 +31,7 @@ export const packCreatorIpcChannels = {
   chatCanvasEdit: "pack-creator:chat-canvas-edit",
   chatAcceptChangeSet: "pack-creator:chat-accept-change-set",
   chatRejectChangeSet: "pack-creator:chat-reject-change-set",
+  resolveChoice: "pack-creator:resolve-choice",
   intakeStart: "pack-creator:intake-start",
   intakeOpen: "pack-creator:intake-open",
   intakeCurrent: "pack-creator:intake-current",

@@ -5,6 +5,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { BrowserOriginApprovalFailureReason } from "../shared/browser-agent.js";
 import { copilotRuntimeReason } from "../shared/copilot-errors.js";
+import { sanitizePackChatActivityText } from "../shared/pack-chat-activity.js";
+import { sanitizePageText } from "./reference-page.js";
 
 const execFileAsync = promisify(execFile);
 const maximumBytes = 1_048_576;
@@ -57,12 +59,61 @@ function status(value: unknown): number | undefined {
     ? value : undefined;
 }
 
+function errorMessages(error: unknown, depth = 0, seen = new Set<unknown>()): string[] {
+  if (depth > 3) return [];
+  if (typeof error === "string") return [error];
+  if (((typeof error !== "object" || error === null) && typeof error !== "function") ||
+      seen.has(error)) {
+    return [];
+  }
+  seen.add(error);
+  const direct = ownValue(error, "message");
+  const messages = typeof direct === "string" ? [direct] : [];
+  for (const key of ["cause", "error", "data", "response"]) {
+    const child = ownValue(error, key);
+    if (typeof child === "string") {
+      messages.push(child);
+    } else if (child !== undefined) {
+      messages.push(...errorMessages(child, depth + 1, seen));
+    }
+  }
+  return messages;
+}
+
+export function sanitizeCopilotUpstreamMessage(error: unknown): string | undefined {
+  const raw = errorMessages(error).join("\n").slice(0, 16_384);
+  if (!raw) return undefined;
+  let sanitized = raw
+    .replace(/^(?:Prompt|Content|Input)\b(?:\s*[:=])?\s+[^\r\n]*$/gimu, "[redacted-content]")
+    .replace(/\b(?:private (?:prompt|message|narrative|cookie|url)|prompt secret)\b[^\r\n]*/giu, "[redacted-content]")
+    .replace(/\b(?:file|https?):\/\/[^\s"'<>]+/giu, "[redacted-url]")
+    .replace(/\b[A-Za-z]:\\[^\s"'<>]+/gu, "[redacted-path]")
+    .replace(/\\\\[^\s"'<>]+/gu, "[redacted-path]")
+    .replace(/(?<![A-Za-z0-9])\/(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/gu, "[redacted-path]");
+  try {
+    sanitized = sanitizePageText(sanitized);
+  } catch {
+    sanitized = sanitized.slice(0, 4096);
+  }
+  return sanitizePackChatActivityText(sanitized, 300);
+}
+
+export function extractCopilotUpstreamRequestId(error: unknown): string | undefined {
+  const text = errorMessages(error).join("\n");
+  const labeled = /\bRequest ID\s*:\s*([A-Za-z0-9][A-Za-z0-9._:-]{0,127})/iu.exec(text)?.[1];
+  if (labeled) return labeled.replace(/:$/u, "");
+  const correlation = /(?:^|[\s([])([A-F0-9]{4}:[A-F0-9:-]{7,127}[A-F0-9])(?=$|[\s)\]])/iu.exec(text)?.[1];
+  return correlation?.toUpperCase();
+}
+
 export function copilotDiagnostic(error: unknown, requestId: string, operation: "create-session" | "send") {
   const code = ownValue(error, "code");
   const response = ownValue(error, "response");
   const httpStatus = status(ownValue(error, "status")) ?? status(ownValue(error, "statusCode")) ??
     status(ownValue(response, "status"));
   const runtime = copilotRuntimeReason(error);
+  const upstreamMessage = sanitizeCopilotUpstreamMessage(error);
+  const upstreamRequestId = extractCopilotUpstreamRequestId(error);
   return {
     timestamp: new Date().toISOString(),
     event: "copilot-request-failed",
@@ -75,6 +126,8 @@ export function copilotDiagnostic(error: unknown, requestId: string, operation: 
       ? { rpcCode: code }
       : runtime ? { rpcCode: runtime.code } : {}),
     ...(runtime ? { runtimeReason: runtime.category } : {}),
+    ...(upstreamMessage ? { upstreamMessage } : {}),
+    ...(upstreamRequestId ? { upstreamRequestId } : {}),
   };
 }
 

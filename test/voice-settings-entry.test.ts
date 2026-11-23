@@ -576,11 +576,34 @@ test("active voice input blocks Chat send and clear while preserving Stop", asyn
   welcomeContext.welcomeRequestActive = true;
   renderSend();
   assert.equal(sendButton.disabled, false);
-  assert.equal(sendButton.ariaLabel, "Stop setup request");
+  assert.equal(sendButton.ariaLabel, "Stop response");
+  assert.equal(sendButton.icon, "stop");
   welcomeContext.welcomeRequestActive = false;
   controller.sendBlocked = false;
   renderSend();
   assert.equal(sendButton.disabled, false);
+
+  const storyUpdate = render.body.statements.find((statement) =>
+    ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) &&
+    statement.expression.expression.getText(file) === "updateFluentButton" &&
+    statement.getText(file).includes("chatRequestActive")
+  );
+  assert.ok(storyUpdate);
+  const storyContext = {
+    chatRequestActive: true,
+    canSend: false,
+    getSendDisabledReason: () => "",
+    updateFluentButton: (_button: unknown, options: Record<string, unknown>) => { sendButton = options; }
+  };
+  runInNewContext(ts.transpileModule(
+    `function renderStorySend() { const sendButton = {}; ${storyUpdate.getText(file)} }
+     globalThis.renderStorySend = renderStorySend;`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }
+  ).outputText, storyContext);
+  (storyContext as typeof storyContext & { renderStorySend(): void }).renderStorySend();
+  assert.equal(sendButton.disabled, false);
+  assert.equal(sendButton.icon, "stop");
+  assert.equal(sendButton.ariaLabel, "Stop response");
 
   const reviewedPage = file.statements.find((statement) =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === "sendM1dReviewedPage"

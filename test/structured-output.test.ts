@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import test from "node:test";
+import type { Tool } from "@github/copilot-sdk";
 import { generatedChatBatchResponseSchema, resourceMetadataSchema } from "../src/main/copilot.js";
 import { generatedChatResponseSchema, generatedStorySchema, normalizeGeneratedChatResponse } from "../src/shared/validation.js";
 import { a2uiCatalogId } from "../src/shared/a2ui.js";
 import { welcomeProjectSetupResponseSchema } from "../src/shared/welcome-chat.js";
 import { z } from "zod";
-import { strictResponseSchema } from "../src/main/strict-response-schema.js";
+import { grammarSize, strictResponseSchema } from "../src/main/strict-response-schema.js";
+import { BrowserAgentControl } from "../src/main/browser-agent-control.js";
+import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
+import { PackCreatorWorkspaceService } from "../src/main/pack-creator-workspace.js";
+import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
 import { packCandidateOutputSchemaV1 } from "../src/shared/packs.js";
 import { packChatResponseSchemaV1, packIconChatResponseSchemaV2 } from "../src/shared/pack-chat.js";
 import { packIntakeResponseSchemaV1 } from "../src/shared/pack-intake.js";
@@ -68,7 +74,9 @@ test("every SDK response schema has typed nodes and closed objects with all prop
 });
 
 function rejectedKeywordFindings(schema: unknown, name: string): string[] {
-  const rejected = ["maxItems", "minimum", "maximum", "oneOf", "$ref", "propertyNames"];
+  const rejected = [
+    "maxItems", "minimum", "maximum", "oneOf", "$ref", "propertyNames",
+  ];
   const findings: string[] = [];
   const walk = (node: unknown, location: string): void => {
     if (!node || typeof node !== "object") return;
@@ -118,15 +126,14 @@ test("JSON-string A2UI transport is decoded and strictly checked without losing 
 });
 
 test("strict Pack wire schemas meet provider rules and decode back to app values", () => {
-  const grammarSize = (node: unknown) => JSON.stringify(node, (key, value: unknown) =>
-    key === "description" && typeof value === "string" ? undefined : value).length;
   for (const [name, schema] of Object.entries({
     packCandidateOutputSchemaV1, packChatResponseSchemaV1, packIconChatResponseSchemaV2, packIntakeResponseSchemaV1
   })) {
     const wire = strictResponseSchema(schema).toJSONSchema();
     assertStrictSchema(wire, name);
     assert.deepEqual(rejectedKeywordFindings(wire, name), []);
-    assert.ok(grammarSize(wire) <= 4500, `${name} grammar is ${grammarSize(wire)} characters`);
+    assert.deepEqual(grammarConstraintFindings(wire, name), []);
+    assert.ok(grammarSize(wire) <= 3500, `${name} grammar is ${grammarSize(wire)} characters`);
   }
 
   const large = z.object(Object.fromEntries(Array.from({ length: 150 }, (_, index) =>
@@ -140,10 +147,24 @@ test("strict Pack wire schemas meet provider rules and decode back to app values
     ]),
     large,
   });
+
+  function grammarConstraintFindings(schema: unknown, name: string): string[] {
+    const rejected = ["pattern", "format", "minLength", "maxLength"];
+    const findings: string[] = [];
+    const walk = (node: unknown, location: string): void => {
+      if (!node || typeof node !== "object") return;
+      for (const [key, value] of Object.entries(node)) {
+        if (!location.endsWith(".properties") && rejected.includes(key)) findings.push(`${location}.${key}`);
+        walk(value, `${location}.${key}`);
+      }
+    };
+    walk(schema, name);
+    return findings;
+  }
   const strict = strictResponseSchema(app);
   const wire = strict.toJSONSchema();
   assertStrictSchema(wire);
-  assert.ok(grammarSize(wire) <= 4500);
+  assert.ok(grammarSize(wire) <= 3500);
   const properties = wire.properties as Record<string, JsonSchema>;
   assert.equal(properties.large!.type, "string");
   assert.match(String(properties.large!.description), /descriptive_property_name_149/u);
@@ -163,5 +184,127 @@ test("strict Pack wire schemas meet provider rules and decode back to app values
   assert.equal(decoded.large.descriptive_property_name_148, "value 148");
   assert.throws(() => strict.parse({
     title: "Title", note: null, kind: { type: "a", count: 4 }, large: JSON.stringify(largeValue),
+  }));
+});
+
+function toolGrammarSize(tools: readonly Tool[]): number {
+  return tools.reduce((total, tool) => total + grammarSize(tool.parameters), 0);
+}
+
+function packRequestTools(): { intake: Tool[]; icons: Tool[] } {
+  const window = Object.assign(new EventEmitter(), {
+    isDestroyed: () => false,
+    webContents: Object.assign(new EventEmitter(), { isDestroyed: () => false }),
+  }) as unknown as ReferenceBrowserWindow;
+  const owners = new PackCreatorBrowserOwnerRegistry();
+  owners.bindIntake(window, "intake-grammar", 0);
+  const owner = { kind: "pack" as const, id: "intake-grammar", generation: 1 };
+  const browser = new BrowserAgentControl({
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+  });
+  const iconSnapshot = {
+    schemaVersion: 2,
+    kind: "icon-collection",
+    workspaceId: "icon-grammar",
+    revision: 0,
+  };
+  const workspace = new PackCreatorWorkspaceService({
+    store: {} as never,
+    model: {} as never,
+    isCopilotReady: () => true,
+    createEvidenceStore: () => ({}) as never,
+    browserOwners: owners,
+    workspaceOwnerDirectory: "Q:\\Git\\demo-creator",
+    workspaceAgent: {
+      operateWorkspace: async () => { throw new Error("Not used."); },
+      operateIconWorkspace: async () => { throw new Error("Not used."); },
+      runIconWorkspace: async () => { throw new Error("Not used."); },
+    } as never,
+    getIconCollections: () => ({
+      currentSnapshot: (candidate: unknown) => candidate === window ? iconSnapshot : null,
+    }) as never,
+    onSnapshot: () => {},
+  });
+  const intake = [...browser.packTools(owner), ...workspace.canvasTools(window)];
+  owners.clear(window);
+  owners.bindWorkspace(window, "icon-grammar", 0);
+  const icons = [
+    ...browser.packTools(owner),
+    ...workspace.canvasTools(window),
+    ...workspace.iconWorkspaceTools(window),
+  ];
+  return { intake, icons };
+}
+
+test("Pack response and attached strict tool grammars stay below the combined request ceiling", () => {
+  const tools = packRequestTools();
+  assert.equal(tools.intake.length, 17);
+  assert.equal(tools.icons.length, 22);
+  for (const [name, schema, attached] of [
+    ["pack-intake", packIntakeResponseSchemaV1, tools.intake],
+    ["pack-icons-chat", packIconChatResponseSchemaV2, tools.icons],
+  ] as const) {
+    const combined = grammarSize(strictResponseSchema(schema).toJSONSchema()) + toolGrammarSize(attached);
+    assert.ok(combined <= 6500, `${name} combined grammar is ${combined} characters`);
+  }
+});
+
+test("strict intake decode preserves full validation and round-trips icon acquisition and choice", () => {
+  const strict = strictResponseSchema(packIntakeResponseSchemaV1);
+  const valid = {
+    message: "Review the discovered icon inventory.",
+    kind: "icons",
+    scope: {
+      kind: "icons",
+      productName: "Azure icons",
+      surfaces: ["Reference browser"],
+      references: ["https://iconcloud.design/browse/azure-icons"],
+      version: "1.0.0",
+      intendedContents: "All Azure icons",
+    },
+    changeSet: {
+      summary: "Acquire the discovered icon inventory.",
+      change: {
+        kind: "acquire-browser-inventory",
+        sourceLabel: "IconCloud Azure icons",
+        pageUrl: "https://iconcloud.design/browse/azure-icons",
+        inventoryHash: "a".repeat(64),
+        expectedCount: 1466,
+        sourceTotal: 1466,
+        unresolved: [],
+      },
+    },
+    choice: {
+      question: "Use this inventory?",
+      options: [
+        { optionId: "option-approve", label: "Use inventory", effect: "approve-change", detail: null, disclosure: null },
+        { optionId: "option-retry", label: "Retry discovery", effect: "retry-discovery", detail: null, disclosure: null },
+      ],
+    },
+    a2uiMessages: [],
+  };
+  assert.deepEqual(strict.parse(valid), valid);
+  assert.throws(() => strict.parse({
+    ...valid,
+    changeSet: {
+      ...valid.changeSet,
+      change: { ...valid.changeSet.change, pageUrl: "not a url" },
+    },
+  }));
+  assert.throws(() => strict.parse({
+    ...valid,
+    changeSet: {
+      ...valid.changeSet,
+      change: { ...valid.changeSet.change, inventoryHash: "abc" },
+    },
+  }));
+  assert.throws(() => strict.parse({
+    ...valid,
+    choice: {
+      ...valid.choice,
+      options: [{ ...valid.choice.options[0], optionId: "1bad" }, valid.choice.options[1]],
+    },
   }));
 });

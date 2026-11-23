@@ -2,7 +2,9 @@ export const unsupportedModelMessage = "Copilot cannot use the selected model. C
 export const copilotRequestFailedMessage = "Copilot could not complete the request. Try again or choose another model.";
 export const copilotRuntimeFailedMessage = "The Copilot runtime could not complete this request. Retry the request.";
 export const copilotRequestFormatMessage = "Copilot rejected the response format that Demo Creator sent. Retrying or choosing another model does not fix this problem. Report it to the Demo Creator team.";
-const requestFormatPattern = /Invalid schema for response_format|output_config\.format|compiled grammar is too large/iu;
+export const copilotRequestTooComplexMessage = "Copilot could not compile this request because its response fields and tools are too complex.";
+const requestFormatPattern = /Invalid schema for response_format|output_config\.format/iu;
+const requestTooComplexPattern = /compiled grammar is too large/iu;
 
 function ownValue(value: unknown, key: string): unknown {
   if ((typeof value !== "object" || value === null) && typeof value !== "function") return undefined;
@@ -44,12 +46,15 @@ function errorText(error: unknown): string {
 
 export function copilotRuntimeReason(error: unknown): {
   code: -32603;
-  category: "request-format" | "timeout" | "disconnected" | "rate-limited" | "unavailable" | "internal" | "unknown";
+  category: "request-format" | "request-too-complex" | "timeout" | "disconnected" | "rate-limited" | "unavailable" | "internal" | "unknown";
   message: string;
 } | null {
   const text = errorText(error);
   const nestedCodes = valuesFromError(error, "code");
   if (!nestedCodes.includes(-32603) && !/-32603|JSON-RPC.*internal/iu.test(text)) return null;
+  if (requestTooComplexPattern.test(text)) {
+    return { code: -32603, category: "request-too-complex", message: copilotRequestTooComplexMessage };
+  }
   if (requestFormatPattern.test(text)) {
     return { code: -32603, category: "request-format", message: copilotRequestFormatMessage };
   }
@@ -76,6 +81,7 @@ export function copilotErrorMessage(error: unknown, sdkError = false): string {
   message = message.replace(/^Error invoking remote method '[^']+':\s*/i, "").replace(/^Error:\s*/i, "");
   const runtime = copilotRuntimeReason(error);
   if (runtime) return runtime.message;
+  if (requestTooComplexPattern.test(errorText(error))) return copilotRequestTooComplexMessage;
   if (requestFormatPattern.test(errorText(error))) return copilotRequestFormatMessage;
   if (/unsupported model|model is not supported|model.{0,30}not supported/i.test(message)) {
     return unsupportedModelMessage;

@@ -9,6 +9,7 @@ import {
   CopilotDiagnostics,
   browserOriginApprovalDiagnostic,
   copilotDiagnostic,
+  extractCopilotUpstreamRequestId,
   reportDiagnosticLoggingFailure
 } from "../src/main/copilot-diagnostics.js";
 import { makeTestDirectory } from "./helpers.js";
@@ -45,7 +46,9 @@ test("SDK diagnostics allow only validated structured fields, never message or h
     const file = path.join(directory.path, "diagnostics", "copilot.jsonl");
     const content = await readFile(file, "utf8");
     const record = JSON.parse(content);
-    assert.deepEqual(Object.keys(record).sort(), ["code", "event", "httpStatus", "operation", "requestId", "timestamp"]);
+    assert.deepEqual(Object.keys(record).sort(), [
+      "code", "event", "httpStatus", "operation", "requestId", "timestamp", "upstreamMessage"
+    ]);
     assert.equal(record.code, "ECONNRESET");
     assert.equal(record.httpStatus, 503);
     assert.equal(record.requestId, requestId);
@@ -110,8 +113,35 @@ test("invalid fields, accessors and hostile objects cannot inject diagnostic tex
     code: -32603,
     message: "Execution failed: 400 The compiled grammar is too large. Request ID: private-id",
   }, randomUUID(), "send");
-  assert.equal(format.runtimeReason, "request-format");
-  assert.doesNotMatch(JSON.stringify(format), /grammar|private-id/u);
+  assert.equal(format.runtimeReason, "request-too-complex");
+  assert.equal(format.upstreamRequestId, "private-id");
+  assert.match(format.upstreamMessage!, /compiled grammar is too large/u);
+  assert.equal(extractCopilotUpstreamRequestId({
+    cause: { message: "Execution failed [A1B2:ABCDEF1234567890]" },
+  }), "A1B2:ABCDEF1234567890");
+  assert.equal(extractCopilotUpstreamRequestId({
+    cause: { message: "Execution failed (F720:2E8C6A:5CD0F:62AA4:6B04ADBB)" },
+  }), "F720:2E8C6A:5CD0F:62AA4:6B04ADBB");
+});
+
+test("Copilot diagnostics redact upstream secrets and paths while preserving the failure reason", () => {
+  const diagnostic = copilotDiagnostic({
+    code: -32603,
+    message: [
+      "Execution failed: 400 The compiled grammar is too large.",
+      "Request ID: req-upstream-123",
+      "Authorization: Bearer SENTINEL_BEARER",
+      "token=SENTINEL_TOKEN",
+      "C:\\Users\\author\\private\\config.json",
+      "https://alice:password@example.test/private?token=query-secret",
+    ].join(" "),
+  }, randomUUID(), "send");
+  assert.equal(diagnostic.runtimeReason, "request-too-complex");
+  assert.equal(diagnostic.upstreamRequestId, "req-upstream-123");
+  assert.match(diagnostic.upstreamMessage!, /compiled grammar is too large/u);
+  assert.doesNotMatch(diagnostic.upstreamMessage!,
+    /SENTINEL|password|alice|Users|private|query-secret|example\.test/u);
+  assert.ok(diagnostic.upstreamMessage!.length <= 300);
 });
 
 test("browser origin approval diagnostics record only outcome and sanitized origin", async () => {

@@ -365,6 +365,17 @@ test("a source-label-only brief edit keeps the validated candidate package usabl
   assert.equal(accepted.contentHash, updated.candidate?.packageContentHash);
 });
 
+test("packaged preview requires packaged bytes", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const { reviewed, assetId } = await createReviewedDraft(context.service);
+  await assert.rejects(context.service.preview(window, {
+    binding: binding(reviewed),
+    assetId,
+    variant: "packaged",
+  }), /Build the icon collection/u);
+});
+
 test("icon brief edits keep references used by saved icon files", async (t) => {
   const context = await setup();
   t.after(() => rm(context.root, { recursive: true, force: true }));
