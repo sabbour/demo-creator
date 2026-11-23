@@ -10,6 +10,7 @@ export const referenceBrowserChannels = {
   retryCleanup: "reference-browser:retry-cleanup",
   state: "reference-browser:state",
   stateV3: "reference-browser:state-v3",
+  activeState: "reference-browser:active-state",
   projectOwner: "reference-browser:project-owner",
   packOwner: "reference-browser:pack-owner",
   navigateReference: "reference-browser:navigate-reference",
@@ -459,6 +460,7 @@ export interface ReferenceBrowserApi {
   retryCleanup(browserId: string): Promise<ReferenceBrowserCloseResult>;
   state(browserId: string): Promise<ReferenceBrowserState>;
   stateV3(browserId: string): Promise<ReferenceBrowserStateV3>;
+  activeState(): Promise<ReferenceBrowserApiState | null>;
   takeOver(browserId: string, expectedControlEpoch: number): Promise<ReferenceBrowserApiState>;
   giveControlBack(browserId: string, expectedControlEpoch: number): Promise<ReferenceBrowserApiState>;
   hideForOverlay(browserId: string, expectedOverlayEpoch: number): Promise<ReferenceBrowserApiState>;

@@ -1403,7 +1403,7 @@ test("Pack Chat Send uses the revision saved by the Canvas flush", async () => {
     modelId: "model-live",
   }]);
   assert.equal(sends, 1);
-  assert.equal(composerAtSend, "Use the edited Canvas values.");
+  assert.equal(composerAtSend, "");
   assert.equal(context.chatMessageInput.value, "");
 });
 

@@ -106,6 +106,8 @@ export function createReferenceBrowserApi(
       ipcRenderer.invoke(referenceBrowserChannels.state, browserId) as Promise<ReferenceBrowserState>,
     stateV3: (browserId: string) =>
       ipcRenderer.invoke(referenceBrowserChannels.stateV3, browserId) as Promise<ReferenceBrowserStateV3>,
+    activeState: () =>
+      ipcRenderer.invoke(referenceBrowserChannels.activeState) as Promise<import("../shared/reference-browser.js").ReferenceBrowserApiState | null>,
     takeOver: (browserId: string, expectedControlEpoch: number) =>
       ipcRenderer.invoke(
         referenceBrowserChannels.takeOver,

@@ -814,8 +814,13 @@ registerReferenceBrowserIpc({
   ipcMain,
   controller: referenceBrowser,
   requireTrustedWindow: requireTrustedAppWindow,
+  onBrowserOpened: (window) => {
+    browserAgentControls.get(window.id)?.clearError();
+  },
   onUserNavigated: (window, url) => {
-    browserAgentControls.get(window.id)?.approveOrigin(url);
+    const control = browserAgentControls.get(window.id);
+    control?.clearError();
+    control?.approveOrigin(url);
   }
 });
 registerBrowserAgentIpc({
@@ -827,8 +832,8 @@ registerBrowserAgentIpc({
   },
   prepareShare: (window, browserId) =>
     referenceBrowser.returnControlForAgent(window as ReferenceBrowserWindow, browserId),
-  resolveOriginApproval: (window, requestId, approved) => {
-    browserOriginApprovals.resolve(window, requestId, approved);
+  resolveOriginApproval: (window, requestId, resolution) => {
+    browserOriginApprovals.resolve(window, requestId, resolution);
   }
 });
 referenceBrowser.onStateChangedV3((window, state) => {
@@ -1350,12 +1355,21 @@ function createWindow(): void {
   };
   const browserAgentControl = new BrowserAgentControl({
     getTarget: () => referenceBrowser.ownedControlTarget(window as ReferenceBrowserWindow),
+    getTargetUrl: (browserId) =>
+      referenceBrowser.ownedControlTargetAddress(window as ReferenceBrowserWindow, browserId),
     getOwnerToken: browserOwnerToken,
     getRequestSignal: () => copilot.currentRequestSignal(),
     onViewportChanged: (browserId) =>
       referenceBrowser.viewportChanged(window as ReferenceBrowserWindow, browserId),
     requestOriginApproval: ({ origin, signal }) =>
       browserOriginApprovals.requestApproval(window, origin, signal),
+    onOriginApprovalOutcome: ({ origin, outcome }) => {
+      if (outcome !== "approved" && outcome !== "denied") {
+        void copilot.recordBrowserOriginApproval(origin, outcome).catch((error: unknown) => {
+          console.error("Browser origin approval diagnostic logging failed:", error);
+        });
+      }
+    },
     onToolProgress: (toolCallId, completed, total) =>
       copilot.reportBrowserToolProgress(toolCallId, completed, total),
     openTarget: async (address, expectedOwner, isCurrent) => {
@@ -1363,6 +1377,82 @@ function createWindow(): void {
         throw new Error("Use a public HTTP or HTTPS website address.");
       }
       const referenceWindow = window as ReferenceBrowserWindow;
+      if (expectedOwner.kind === "pack") {
+        const owner = packOwners.getBrowserBinding(referenceWindow);
+        if (!owner || owner.ownerGeneration !== expectedOwner.generation ||
+            (owner.kind === "pack-intake" ? owner.intakeId : owner.workspaceId) !== expectedOwner.id) {
+          throw new Error("The Pack browser owner changed.");
+        }
+      } else {
+        const resolution = await projectReferenceOwners.resolve(referenceWindow);
+        if (resolution.kind !== "ready" ||
+            resolution.binding.projectId !== expectedOwner.id ||
+            resolution.binding.projectVersion !== expectedOwner.projectVersion) {
+          throw new Error("The project browser owner changed.");
+        }
+      }
+      const existingTarget = !browserAgentControl.state().sharing
+        ? referenceBrowser.ownedControlTarget(referenceWindow)
+        : null;
+      const existingAddress = existingTarget
+        ? referenceBrowser.ownedControlTargetAddress(referenceWindow, existingTarget.browserId)
+        : null;
+      const requestedUrl = new URL(address);
+      const existingUrl = (() => {
+        if (!existingAddress) return null;
+        try { return new URL(existingAddress); } catch { return null; }
+      })();
+      if (existingTarget &&
+          (existingAddress === "about:blank" ||
+            (existingUrl && existingUrl.origin === requestedUrl.origin))) {
+        const reusedId = existingTarget.browserId;
+        const alreadyAtTarget = Boolean(
+          existingUrl &&
+          existingUrl.origin === requestedUrl.origin &&
+          (existingUrl.href === requestedUrl.href ||
+            (requestedUrl.pathname === "/" && !requestedUrl.search && !requestedUrl.hash)),
+        );
+        const restoreExistingManual = async () => {
+          const state = await referenceBrowser.stateV3(referenceWindow, reusedId);
+          if (state.kind === "ready" && state.controlState === "app") {
+            await referenceBrowser.takeOver(
+              referenceWindow,
+              reusedId,
+              state.controlEpoch,
+            );
+          }
+        };
+        return completeAgentBrowserTargetOpen(address, isCurrent, {
+          navigate: alreadyAtTarget
+            ? async () => {}
+            : (value) => referenceBrowser.navigateReference(referenceWindow, reusedId, value),
+          wait: (current) => referenceBrowser.waitForAgentHandoff(
+            referenceWindow,
+            reusedId,
+            undefined,
+            current,
+          ),
+          returnControl: () =>
+            referenceBrowser.returnControlForAgent(referenceWindow, reusedId, undefined, isCurrent),
+          state: () => referenceBrowser.stateV3(referenceWindow, reusedId),
+          restoreManual: (expectedControlEpoch) =>
+            referenceBrowser.takeOver(
+              referenceWindow,
+              reusedId,
+              expectedControlEpoch,
+            ),
+          cancel: restoreExistingManual,
+          target: () => {
+            const target = referenceBrowser.agentControlTarget(referenceWindow, reusedId);
+            if (!target) return null;
+            return {
+              ...target,
+              reused: true,
+              cancel: restoreExistingManual,
+            };
+          },
+        });
+      }
       let opened;
       if (expectedOwner.kind === "pack") {
         const owner = packOwners.getBrowserBinding(referenceWindow);

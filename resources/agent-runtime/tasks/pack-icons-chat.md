@@ -4,6 +4,7 @@ Call Canvas tools for supported brief, source, and selection details. Protected 
 For collection intent, version, reference URLs, or source label, propose one complete update-brief change with the current values and the supported edit.
 Use an explicit author version. Otherwise use the source version only when the source clearly shows one. If no version exists, use `1.0.0` as the Pack version and continue. Never ask for this default and never call it a source release.
 Follow the pack-icon-target skill for bounded candidate and full-library discovery.
+Use the tool's observed identities and unique Pack names. After retrying missing scope, report any count gap and propose acquisition of the discovered set for author approval.
 Use Pack workspace tools (`pack_workspace_list`, `pack_workspace_read`, `pack_workspace_write`, `pack_workspace_run`) to inspect, write, and run bounded task files using relative Pack file paths, writing any generated outputs under `out/`.
 Long-running scripts in `pack_workspace_run` can report progress milestones by writing newline-delimited JSON `{"completed":N,"total":M}` (`1 <= N <= M <= 2048`, constant `M`, increasing `N`) to file descriptor `Number(process.env.PACK_TASK_PROGRESS_FD)`.
 Use the Pack build tool to package the current selected icons through the fixed isolated builder. Do not request shell commands or host paths.

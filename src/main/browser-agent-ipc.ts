@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { BrowserWindow, IpcMain, IpcMainInvokeEvent } from "electron";
 import { z } from "zod";
-import { browserAgentChannels } from "../shared/browser-agent.js";
+import {
+  browserAgentChannels,
+  type BrowserOriginApprovalResolution,
+  type BrowserOriginApprovalResult,
+} from "../shared/browser-agent.js";
 import { BrowserAgentControl } from "./browser-agent-control.js";
 
 type Handler = (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown;
@@ -13,40 +17,58 @@ export interface BrowserAgentIpcOptions {
   cancelChatWork(window: BrowserWindow): Promise<void>;
   /** Returns the browser from manual control to app control before a new share. */
   prepareShare?(window: BrowserWindow, browserId: string): Promise<void>;
-  resolveOriginApproval?(window: BrowserWindow, requestId: string, approved: boolean): void;
+  resolveOriginApproval?(
+    window: BrowserWindow,
+    requestId: string,
+    resolution: BrowserOriginApprovalResolution,
+  ): void;
+}
+
+function normalizeResolution(
+  resolution: BrowserOriginApprovalResolution,
+): { approved: true } | { approved: false; reason: "denied" | "ui-unavailable" } {
+  if (typeof resolution === "boolean") {
+    return resolution ? { approved: true } : { approved: false, reason: "denied" };
+  }
+  return resolution.approved
+    ? { approved: true }
+    : { approved: false, reason: resolution.reason };
 }
 
 export class BrowserOriginApprovalManager {
   private readonly pending = new Map<string, {
     window: BrowserWindow;
-    finish: (approved: boolean, notifyRenderer?: boolean) => void;
+    finish: (result: BrowserOriginApprovalResult, notifyRenderer?: boolean) => void;
   }>();
 
   requestApproval(
     window: BrowserWindow,
     origin: string,
     signal?: AbortSignal,
-  ): Promise<boolean> {
-    if (signal?.aborted || window.isDestroyed() || window.webContents.isDestroyed()) {
-      return Promise.resolve(false);
+  ): Promise<BrowserOriginApprovalResult> {
+    if (signal?.aborted) {
+      return Promise.resolve({ approved: false, reason: "request-ended" });
+    }
+    if (window.isDestroyed() || window.webContents.isDestroyed()) {
+      return Promise.resolve({ approved: false, reason: "ui-unavailable" });
     }
     const requestId = randomUUID();
-    return new Promise<boolean>((resolve) => {
+    return new Promise<BrowserOriginApprovalResult>((resolve) => {
       let settled = false;
-      const finish = (approved: boolean, notifyRenderer = true) => {
+      const finish = (result: BrowserOriginApprovalResult, notifyRenderer = true) => {
         if (settled) return;
         settled = true;
         signal?.removeEventListener("abort", onAbort);
         window.removeListener("closed", onClosed);
         this.pending.delete(requestId);
-        if (notifyRenderer && !approved && !window.isDestroyed() &&
+        if (notifyRenderer && !result.approved && !window.isDestroyed() &&
             !window.webContents.isDestroyed()) {
           window.webContents.send(browserAgentChannels.originApprovalCancelled, requestId);
         }
-        resolve(approved);
+        resolve(result);
       };
-      const onAbort = () => finish(false);
-      const onClosed = () => finish(false);
+      const onAbort = () => finish({ approved: false, reason: "request-ended" });
+      const onClosed = () => finish({ approved: false, reason: "ui-unavailable" });
       this.pending.set(requestId, { window, finish });
       signal?.addEventListener("abort", onAbort, { once: true });
       window.once("closed", onClosed);
@@ -56,19 +78,33 @@ export class BrowserOriginApprovalManager {
           origin,
         });
       } catch {
-        finish(false);
+        finish({ approved: false, reason: "ui-unavailable" });
       }
     });
   }
 
-  resolve(window: BrowserWindow, requestId: string, approved: boolean): void {
+  resolve(
+    window: BrowserWindow,
+    requestId: string,
+    resolution: BrowserOriginApprovalResolution,
+  ): void {
     const entry = this.pending.get(requestId);
     if (!entry || entry.window !== window) return;
-    entry.finish(approved, false);
+    entry.finish(normalizeResolution(resolution), false);
   }
 }
 
 const browserIdSchema = z.string().uuid();
+const browserOriginApprovalResolutionSchema = z.union([
+  z.boolean(),
+  z.discriminatedUnion("approved", [
+    z.object({ approved: z.literal(true) }).strict(),
+    z.object({
+      approved: z.literal(false),
+      reason: z.enum(["denied", "ui-unavailable"]),
+    }).strict(),
+  ]),
+]);
 
 export function registerBrowserAgentIpc(options: BrowserAgentIpcOptions): () => void {
   const handle = (channel: string, count: number, operation: (window: BrowserWindow, args: unknown[]) => unknown) => {
@@ -117,8 +153,8 @@ export function registerBrowserAgentIpc(options: BrowserAgentIpcOptions): () => 
   });
   handle(browserAgentChannels.resolveOriginApproval, 2, (window, args) => {
     const requestId = browserIdSchema.parse(args[0]);
-    const approved = z.boolean().parse(args[1]);
-    options.resolveOriginApproval?.(window, requestId, approved);
+    const resolution = browserOriginApprovalResolutionSchema.parse(args[1]);
+    options.resolveOriginApproval?.(window, requestId, resolution);
   });
 
   return () => {

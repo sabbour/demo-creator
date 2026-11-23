@@ -4,6 +4,8 @@ import type { Browser, ElementHandle, Page } from "playwright-core";
 import {
   browserViewportPresets,
   type BrowserAgentState,
+  type BrowserOriginApprovalFailureReason,
+  type BrowserOriginApprovalResult,
   type BrowserViewportPreset,
 } from "../shared/browser-agent.js";
 import { packLimitsIconCollectionV2 } from "../shared/packs.js";
@@ -12,12 +14,14 @@ import { isAllowedPublicReferenceUrl } from "../shared/reference-browser.js";
 export interface BrowserAgentTarget {
   browserId: string;
   port: number;
+  reused?: boolean;
   cancel?(): Promise<void>;
 }
 
 export interface BrowserAgentControlOptions {
   /** Returns the open browser in this window that the agent can control, if any. */
   getTarget(): BrowserAgentTarget | null;
+  getTargetUrl?(browserId: string): string | null;
   onStateChanged(state: BrowserAgentState): void;
   connect?(endpoint: string): Promise<Browser>;
   openTarget?(
@@ -34,7 +38,11 @@ export interface BrowserAgentControlOptions {
     origin: string;
     owner: BrowserOwnerToken;
     signal?: AbortSignal | undefined;
-  }): Promise<boolean>;
+  }): Promise<boolean | BrowserOriginApprovalResult>;
+  onOriginApprovalOutcome?(entry: {
+    origin: string;
+    outcome: "approved" | BrowserOriginApprovalFailureReason;
+  }): void | Promise<void>;
   onToolProgress?(toolCallId: string, completed: number, total: number): void;
 }
 
@@ -61,15 +69,32 @@ export interface PackBrowserIconAssetV1 extends PackBrowserIconAssetRequestV1 {
 export interface PackBrowserIconInventoryItemV2 {
   stableId: string;
   name: string;
+  displayName: string;
+  aliases: string[];
   selector: string;
   kind: "image" | "svg";
   pageUrl: string;
+  categoryPath: string[];
+  pageNumber: number;
+  ordinal: number;
+  contentHash: string | null;
+}
+
+interface IconInventoryCategoryV2 {
+  categoryPath: string[];
+  observedCount: number;
+  uniqueCount: number;
+  addedCount: number;
 }
 
 export interface PackBrowserIconInventoryDiscoveryV2 {
   pageUrl: string;
   inventoryHash: string;
   totalCount: number;
+  expectedTotal: number | null;
+  countGap: number | null;
+  duplicateCount: number;
+  categories: IconInventoryCategoryV2[];
   items: PackBrowserIconInventoryItemV2[];
 }
 
@@ -93,7 +118,7 @@ interface StoredDiscoveredIcon extends PackBrowserIconInventoryItemV2 {
   internalPageAddress: string;
   categorySelector: string | null;
   categoryIndex: number;
-  usesSvgContentIdentity: boolean;
+  sourceId: string;
 }
 
 interface StoredDiscoveredInventory {
@@ -151,7 +176,7 @@ export class BrowserAgentControl {
   }>();
   private readonly viewports = new Map<string, BrowserViewportPreset>();
   private readonly approvedOriginsBySession = new Map<string, Set<string>>();
-  private readonly pendingOriginApprovals = new Map<string, Promise<boolean>>();
+  private readonly pendingOriginApprovals = new Map<string, Promise<BrowserOriginApprovalResult>>();
   private action: { label: string; sequence: number } | null = null;
   private actionSequence = 0;
   private readonly activeActions = new Map<number, string>();
@@ -197,6 +222,7 @@ export class BrowserAgentControl {
       throw new Error("Open a website in the browser before you share it with the agent.");
     }
     if (this.browser && this.browserId === browserId) return this.state();
+    this.error = null;
     const generation = ++this.generation;
     await this.disconnect(null);
     if (generation !== this.generation) {
@@ -257,6 +283,12 @@ export class BrowserAgentControl {
     await this.disconnect(reason);
   }
 
+  clearError(): void {
+    if (this.error === null) return;
+    this.error = null;
+    this.emit();
+  }
+
   approveOrigin(
     urlOrOrigin: string,
     owner: BrowserOwnerToken | null = this.options.getOwnerToken?.() ?? null,
@@ -290,6 +322,9 @@ export class BrowserAgentControl {
     this.browserId = target.browserId;
     this.error = null;
     const current = this.currentPage(this.generation, target.browserId);
+    if (!agentOpened) {
+      this.approveOrigin(current.address, this.options.getOwnerToken?.() ?? null);
+    }
     const existing = [...this.logicalTabs].find(([, tab]) =>
       tab.browserId === target.browserId)?.[0];
     this.activeTabId = existing ?? `tab-${this.nextTabNumber++}`;
@@ -496,6 +531,9 @@ export class BrowserAgentControl {
 
     const items: PackBrowserIconInventoryItemV2[] = [];
     const itemsByStableId = new Map<string, StoredDiscoveredIcon>();
+    const itemsByContent = new Map<string, StoredDiscoveredIcon>();
+    const usedNames = new Set<string>();
+    const categories: IconInventoryCategoryV2[] = [];
     const categoryCount = categorySelector
       ? await page.locator(categorySelector).count()
       : 1;
@@ -508,10 +546,17 @@ export class BrowserAgentControl {
     for (let categoryIndex = 0; categoryIndex < categoryCount; categoryIndex++) {
       const visitedAddresses = new Set<string>();
       const categoryIds = new Set<string>();
+      const categoryPath: string[] = [];
       if (categorySelector) {
-        await page.locator(categorySelector).nth(categoryIndex).click({ timeout: actionTimeoutMs });
+        const category = page.locator(categorySelector).nth(categoryIndex);
+        categoryPath.push(await category.evaluate((el, index) =>
+          (el.getAttribute("aria-label") || el.textContent || "")
+            .replace(/\s+/gu, " ").trim().slice(0, 120) || `Category ${index + 1}`, categoryIndex));
+        await category.click({ timeout: actionTimeoutMs });
         await page.waitForTimeout(100);
       }
+      const summary = { categoryPath, observedCount: 0, uniqueCount: 0, addedCount: 0 };
+      categories.push(summary);
       for (let pageNumber = 0; pageNumber < maxPages; pageNumber++) {
       this.assertCurrentShare(generation, browserId);
       const current = this.currentPage(generation, browserId);
@@ -534,10 +579,12 @@ export class BrowserAgentControl {
           const batch = await page.locator(iconLocatorSelector).evaluateAll((elements, range) => {
             const out: Array<{
               stableId: string;
-              identitySvgContent: string | null;
+              svgContent: string | null;
               name: string;
               selector: string;
               kind: "image" | "svg";
+              sectionPath: string[];
+              ordinal: number;
             }> = [];
             const hasMain = !range.hasCustomContainer &&
               Boolean(document.querySelector('main, [role="main"]'));
@@ -622,21 +669,33 @@ export class BrowserAgentControl {
                 tile?.id?.trim() ||
                 (image ? (image.currentSrc || image.src) : "")
               ).slice(0, 256);
-              let identitySvgContent: string | null = null;
-              if (!explicitId && element.namespaceURI === "http://www.w3.org/2000/svg" &&
+              let svgContent: string | null = null;
+              if (element.namespaceURI === "http://www.w3.org/2000/svg" &&
                   element.tagName.toLowerCase() === "svg") {
                 const raw = element.outerHTML;
                 if (raw.length > range.maxIdentitySvgChars) {
-                  throw new Error(`SVG "${name}" has no source ID and exceeds the discovery size limit.`);
+                  throw new Error(`SVG "${name}" exceeds the discovery size limit.`);
                 }
-                identitySvgContent = raw;
+                svgContent = raw;
+              }
+              const sectionPath: string[] = [];
+              for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+                if (!parent.matches('section, [role="region"]')) continue;
+                const labelledBy = parent.getAttribute("aria-labelledby");
+                const label = (parent.getAttribute("aria-label") ||
+                  (labelledBy && document.getElementById(labelledBy)?.textContent) ||
+                  parent.querySelector(":scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > h5, :scope > h6")?.textContent ||
+                  parent.id).replace(/\s+/gu, " ").trim();
+                if (label) sectionPath.unshift(label.slice(0, 120));
               }
               out.push({
                 stableId: explicitId,
-                identitySvgContent,
+                svgContent,
                 name,
                 selector,
                 kind: image ? "image" : "svg",
+                sectionPath,
+                ordinal: index + 1,
               });
             }
             return out;
@@ -648,46 +707,72 @@ export class BrowserAgentControl {
           });
 
           for (const entry of batch) {
-            const { identitySvgContent } = entry;
-            const usesSvgContentIdentity = typeof identitySvgContent === "string";
-            const resolvedStableId = entry.stableId || (usesSvgContentIdentity
-              ? `svg-${createHash("sha256").update(identitySvgContent).digest("hex")}`
-              : "");
-            if (!resolvedStableId) {
+            const contentHash = typeof entry.svgContent === "string"
+              ? createHash("sha256").update(entry.svgContent).digest("hex") : null;
+            if (!entry.stableId && !contentHash) {
               throw new Error(`Icon "${entry.name}" has no stable identity. Look for a source icon ID or asset URL.`);
             }
-            // Overlap between categories is expected, but repeats within one scan are ambiguous.
-            const existing = itemsByStableId.get(resolvedStableId);
-            if (categoryIds.has(resolvedStableId) || (existing &&
-                (existing.usesSvgContentIdentity !== usesSvgContentIdentity || existing.kind !== entry.kind))) {
-              throw new Error(`Duplicate icon identity for "${entry.name}". Inspect the source for distinct icon IDs or asset URLs.`);
+            summary.observedCount++;
+            const contentKey = contentHash ? `svg:${contentHash}` : `source:${entry.kind}:${entry.stableId}`;
+            categoryIds.add(contentKey);
+            const existing = itemsByContent.get(contentKey);
+            if (existing) {
+              if (entry.name !== existing.displayName && !existing.aliases.includes(entry.name)) {
+                existing.aliases.push(entry.name);
+              }
+              continue;
             }
-            categoryIds.add(resolvedStableId);
-            if (existing) continue;
             if (items.length >= packLimitsIconCollectionV2.assets) {
               throw new Error(`The shared page exceeds the ${packLimitsIconCollectionV2.assets}-icon collection limit.`);
             }
+            const itemPath = [...categoryPath, ...(entry.sectionPath ?? [])];
+            const position = entry.ordinal ?? offset + summary.observedCount;
+            const resolvedStableId = entry.stableId && !itemsByStableId.has(entry.stableId)
+              ? entry.stableId
+              : `observed-${createHash("sha256").update(JSON.stringify([
+                sanitizedPageUrl, pageNumber + 1, categoryIndex, itemPath, entry.name, position, contentHash,
+              ])).digest("hex")}`;
+            let name = entry.name;
+            const categoryName = itemPath.at(-1);
+            if (usedNames.has(name.toLowerCase()) && categoryName) {
+              const ending = ` (${categoryName.slice(0, 56)})`;
+              name = `${name.slice(0, 120 - ending.length)}${ending}`;
+            }
+            const base = name;
+            for (let suffix = 2; usedNames.has(name.toLowerCase()); suffix++) {
+              const ending = `-${suffix}`;
+              name = `${base.slice(0, 120 - ending.length)}${ending}`;
+            }
+            usedNames.add(name.toLowerCase());
             const item: PackBrowserIconInventoryItemV2 = {
               stableId: resolvedStableId,
-              name: entry.name,
+              name,
+              displayName: entry.name,
+              aliases: [],
               selector: entry.selector,
               kind: entry.kind,
               pageUrl: sanitizedPageUrl,
+              categoryPath: itemPath,
+              pageNumber: pageNumber + 1,
+              ordinal: position,
+              contentHash,
             };
             items.push(item);
-            itemsByStableId.set(resolvedStableId, {
+            const stored = {
               ...item,
               internalPageAddress: current.address,
               categorySelector,
               categoryIndex,
-              usesSvgContentIdentity,
-            });
+              sourceId: entry.stableId,
+            };
+            itemsByStableId.set(resolvedStableId, stored);
+            itemsByContent.set(contentKey, stored);
+            summary.addedCount++;
           }
           reportProgress();
         }
         offset = totalOnPage;
         if (!options?.scrollToLoad) break;
-        if (options?.expectedTotal !== undefined && items.length >= options.expectedTotal) break;
         try {
           await page.evaluate((selector) => {
             const targets: Element[] = [];
@@ -745,19 +830,14 @@ export class BrowserAgentControl {
         break;
       }
       }
+      summary.uniqueCount = categoryIds.size;
     }
 
     if (!items.length) {
       throw new Error("The shared page did not expose any icon elements.");
     }
-    if (options?.expectedTotal !== undefined && items.length !== options.expectedTotal) {
-      throw new Error(
-        `Discovered ${items.length} icons, which does not match the expected ${options.expectedTotal}-icon library.`,
-      );
-    }
     const inventoryHash = createHash("sha256")
-      .update(JSON.stringify(Array.from(itemsByStableId.values(), (item) =>
-        [item.stableId, item.name, item.selector, item.pageUrl, item.usesSvgContentIdentity])))
+      .update(JSON.stringify([...itemsByStableId.values()]))
       .digest("hex");
     this.discoveredInventory = {
       generation,
@@ -771,6 +851,10 @@ export class BrowserAgentControl {
       pageUrl: startUrl.href,
       inventoryHash,
       totalCount: items.length,
+      expectedTotal: options?.expectedTotal ?? null,
+      countGap: options?.expectedTotal === undefined ? null : options.expectedTotal - items.length,
+      duplicateCount: categories.reduce((sum, category) => sum + category.observedCount, 0) - items.length,
+      categories,
       items,
     };
   }
@@ -909,12 +993,10 @@ export class BrowserAgentControl {
               tile?.id?.trim() ||
               (image ? (image.currentSrc || image.src) : "")
             ).slice(0, 256);
-            const actualStableId = explicitId;
-            const actualName = explicitName || entry.name;
-            if (Boolean(actualStableId) === entry.usesSvgContentIdentity ||
-                (actualStableId && (actualStableId !== entry.stableId || actualName !== entry.name))) {
+            const actualName = explicitName || entry.displayName;
+            if (explicitId !== entry.sourceId || actualName !== entry.displayName) {
               return {
-                error: `Icon identity changed from "${entry.name}" (${entry.stableId}) to "${actualName}" (${actualStableId}).`,
+                error: `Icon identity changed from "${entry.displayName}" to "${actualName}".`,
               } as const;
             }
             if (element.namespaceURI === "http://www.w3.org/2000/svg" &&
@@ -923,11 +1005,10 @@ export class BrowserAgentControl {
                 kind: "svg" as const,
                 content: element.outerHTML,
                 sourceUrl: null,
-                actualName,
               };
             }
-            if (!actualStableId) {
-              return { error: `Icon "${entry.name}" lost its identity.` } as const;
+            if (!explicitId) {
+              return { error: `Icon "${entry.displayName}" lost its identity.` } as const;
             }
             if (image) {
               return { kind: "image" as const, content: null, sourceUrl: image.currentSrc || image.src };
@@ -936,9 +1017,8 @@ export class BrowserAgentControl {
           });
         }, batch.map((item) => ({
           selector: item.selector,
-          stableId: item.stableId,
-          name: item.name,
-          usesSvgContentIdentity: item.usesSvgContentIdentity,
+          sourceId: item.sourceId,
+          displayName: item.displayName,
         })));
 
         const imageFetchTasks: Array<{
@@ -954,14 +1034,12 @@ export class BrowserAgentControl {
           if ("error" in entry) {
             throw new Error(`The approved icon "${item.name}" failed extraction: ${entry.error}`);
           }
+          if (entry.kind !== item.kind) {
+            throw new Error(`The approved icon "${item.name}" failed extraction: Icon identity changed because the element type changed.`);
+          }
           if (entry.kind === "svg") {
-            if (item.usesSvgContentIdentity) {
-              const actualStableId = `svg-${createHash("sha256").update(entry.content).digest("hex")}`;
-              if (actualStableId !== item.stableId || entry.actualName !== item.name) {
-                throw new Error(
-                  `The approved icon "${item.name}" failed extraction: Icon identity changed from "${item.name}" (${item.stableId}) to "${entry.actualName}" (${actualStableId}).`,
-                );
-              }
+            if (item.contentHash && createHash("sha256").update(entry.content).digest("hex") !== item.contentHash) {
+              throw new Error(`The approved icon "${item.name}" failed extraction: Icon identity changed because the SVG content changed.`);
             }
             const bytes = new TextEncoder().encode(entry.content);
             if (!bytes.byteLength || bytes.byteLength > packLimitsIconCollectionV2.fileBytes) {
@@ -1217,6 +1295,16 @@ export class BrowserAgentControl {
             throw new Error("Use a public HTTP or HTTPS website address.");
           }
           assertOwner();
+          const requestedOrigin = safeOrigin(address);
+          if (!this.browser && requestedOrigin && expectedOwner?.kind === "pack") {
+            const existingTarget = this.options.getTarget();
+            const existingAddress = existingTarget
+              ? this.options.getTargetUrl?.(existingTarget.browserId)
+              : null;
+            if (existingAddress && safeOrigin(existingAddress) === requestedOrigin) {
+              this.approveOrigin(existingAddress, expectedOwner);
+            }
+          }
           const neededOrigin = this.unapprovedOriginFor(address, expectedOwner);
           if (neededOrigin) {
             await this.requireOriginApproval(neededOrigin, expectedOwner!);
@@ -1249,7 +1337,7 @@ export class BrowserAgentControl {
             assertOwner();
             await this.attachTarget(
               openedTarget,
-              true,
+              !openedTarget.reused,
               () => !requestSignal?.aborted,
             );
             assertRequestCurrent();
@@ -1285,7 +1373,7 @@ export class BrowserAgentControl {
           assertOwner();
           await this.attachTarget(
             openedTarget,
-            true,
+            !openedTarget.reused,
             () => !requestSignal?.aborted,
           );
           assertRequestCurrent();
@@ -1479,7 +1567,7 @@ export class BrowserAgentControl {
             return JSON.stringify({ candidates, note: "Selectors identify a possible acquisition proposal. No bytes were downloaded." });
         }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_discover_icon_inventory",
-        "Discover all visible IMG and SVG icons across the shared page, scrollable container, or pagination links without downloading icon bytes. Pass containerSelector to target the icon grid, scrollToLoad: true for lazy-loaded grids, and expectedTotal when the page shows a total icon count so partial inventories fail closed. Caches the full inventory in the host and returns pageUrl, inventoryHash, totalCount, and sampleNames for an author-approved acquire-browser-inventory change.",
+        "Discover visible IMG and SVG icons across categories, scrolling, and pagination without downloading assets. The host records source evidence, assigns unique Pack names, and reports duplicate counts and count gaps. Use the returned inventory for an author-approved acquire-browser-inventory change.",
         {
           tabId,
           containerSelector: {
@@ -1488,7 +1576,7 @@ export class BrowserAgentControl {
           },
           expectedTotal: {
             type: "integer",
-            description: "Optional visible total icon count shown on the page, used to reject partial discovery.",
+            description: "Total icon count shown on the source. The count gap is this total minus the unique icons found.",
           },
           scrollToLoad: {
             type: "boolean",
@@ -1517,8 +1605,12 @@ export class BrowserAgentControl {
             pageUrl: inventory.pageUrl,
             inventoryHash: inventory.inventoryHash,
             totalCount: inventory.totalCount,
+            expectedTotal: inventory.expectedTotal,
+            countGap: inventory.countGap,
+            duplicateCount: inventory.duplicateCount,
+            categories: inventory.categories,
             sampleNames: inventory.items.slice(0, 12).map((item) => item.name),
-            note: "Full inventory cached in the host without downloading icon bytes. Propose acquire-browser-inventory with pageUrl, inventoryHash, expectedCount: totalCount, and sourceLabel to let the author approve acquisition.",
+            note: "The host cached the discovered inventory. After retrying any missing scope, propose acquire-browser-inventory with pageUrl, inventoryHash, expectedCount: totalCount, and sourceLabel for author approval.",
           });
         }, this.generation, this.browserId!, ownerGuard, [], expectedOwner),
       this.tool("browser_click", "Click one element on the shared browser page.",
@@ -1740,6 +1832,7 @@ export class BrowserAgentControl {
     const signal = this.options.getRequestSignal?.();
     if (!signal) return () => {};
     const stop = () => {
+      if (!this.browser && !this.connections.size) return;
       void this.stop("The browser request ended.");
     };
     if (signal.aborted) stop();
@@ -1892,9 +1985,9 @@ export class BrowserAgentControl {
     origin: string,
     expectedOwner: BrowserOwnerToken,
   ): Promise<void> {
-    const approved = await this.requestAndRememberOriginApproval(origin, expectedOwner);
-    if (!approved) {
-      throw new Error(`The user did not approve access to ${origin}`);
+    const outcome = await this.requestAndRememberOriginApproval(origin, expectedOwner);
+    if (!outcome.approved) {
+      throw originApprovalError(origin, outcome.reason);
     }
   }
 
@@ -1911,26 +2004,79 @@ export class BrowserAgentControl {
   private async requestAndRememberOriginApproval(
     origin: string,
     owner: BrowserOwnerToken,
-  ): Promise<boolean> {
+  ): Promise<BrowserOriginApprovalResult> {
     const key = `${this.sessionKey(owner)}\0${origin}`;
     const existing = this.pendingOriginApprovals.get(key);
     if (existing) return existing;
-    const promise = (async () => {
+    const isSignalAborted = () => Boolean(this.options.getRequestSignal?.()?.aborted);
+    const isOwnerChanged = () => Boolean(
+      this.options.getOwnerToken &&
+      !sameBrowserOwner(owner, this.options.getOwnerToken() ?? null),
+    );
+    const reportOutcome = (result: BrowserOriginApprovalResult): BrowserOriginApprovalResult => {
+      const sanitizedOrigin = safeOrigin(origin);
+      if (sanitizedOrigin) {
+        void Promise.resolve(this.options.onOriginApprovalOutcome?.({
+          origin: sanitizedOrigin,
+          outcome: result.approved ? "approved" : result.reason,
+        })).catch(() => undefined);
+      }
+      return result;
+    };
+    const promise = (async (): Promise<BrowserOriginApprovalResult> => {
+      if (isSignalAborted()) {
+        return reportOutcome({ approved: false, reason: "request-ended" });
+      }
+      if (isOwnerChanged()) {
+        return reportOutcome({ approved: false, reason: "owner-changed" });
+      }
       try {
-        const approved = await this.options.requestOriginApproval!({
+        const raw = await this.options.requestOriginApproval!({
           origin,
           owner,
           signal: this.options.getRequestSignal?.(),
         });
-        if (!approved) return false;
-        if (this.options.getOwnerToken &&
-            !sameBrowserOwner(owner, this.options.getOwnerToken() ?? null)) {
-          return false;
+        if (typeof raw === "boolean") {
+          if (isSignalAborted()) {
+            return reportOutcome({ approved: false, reason: "request-ended" });
+          }
+          if (isOwnerChanged()) {
+            return reportOutcome({ approved: false, reason: "owner-changed" });
+          }
+          if (!raw) {
+            return reportOutcome({ approved: false, reason: "denied" });
+          }
+        } else {
+          if (!raw.approved) {
+            if (raw.reason === "ui-unavailable" || raw.reason === "request-ended" ||
+                raw.reason === "owner-changed") {
+              return reportOutcome({ approved: false, reason: raw.reason });
+            }
+            if (isSignalAborted()) {
+              return reportOutcome({ approved: false, reason: "request-ended" });
+            }
+            if (isOwnerChanged()) {
+              return reportOutcome({ approved: false, reason: "owner-changed" });
+            }
+            return reportOutcome({ approved: false, reason: "denied" });
+          }
+          if (isSignalAborted()) {
+            return reportOutcome({ approved: false, reason: "request-ended" });
+          }
+          if (isOwnerChanged()) {
+            return reportOutcome({ approved: false, reason: "owner-changed" });
+          }
         }
         this.approvedSetForSession(owner).add(origin);
-        return true;
+        return reportOutcome({ approved: true });
       } catch {
-        return false;
+        if (isSignalAborted()) {
+          return reportOutcome({ approved: false, reason: "request-ended" });
+        }
+        if (isOwnerChanged()) {
+          return reportOutcome({ approved: false, reason: "owner-changed" });
+        }
+        return reportOutcome({ approved: false, reason: "ui-unavailable" });
       }
     })();
     this.pendingOriginApprovals.set(key, promise);
@@ -1950,7 +2096,7 @@ export class BrowserAgentControl {
         typeof page.route !== "function" || typeof page.unroute !== "function") {
       return fn();
     }
-    let deniedOrigin: string | null = null;
+    let blockedNavigation: { origin: string; reason: BrowserOriginApprovalFailureReason } | null = null;
     const handler = async (route: Parameters<Parameters<Page["route"]>[1]>[0]) => {
       const req = route.request();
       let isMainFrameNav = false;
@@ -1968,30 +2114,30 @@ export class BrowserAgentControl {
         await route.fallback().catch(() => undefined);
         return;
       }
-      const approved = await this.requestAndRememberOriginApproval(origin, expectedOwner);
-      if (approved) {
+      const outcome = await this.requestAndRememberOriginApproval(origin, expectedOwner);
+      if (outcome.approved) {
         await route.fallback().catch(() => undefined);
       } else {
-        deniedOrigin = origin;
+        blockedNavigation = { origin, reason: outcome.reason };
         await route.abort("aborted").catch(() => undefined);
       }
     };
     await page.route("**/*", handler);
     try {
       const result = await fn();
-      if (deniedOrigin) {
+      if (blockedNavigation) {
         if (page.url().startsWith("chrome-error://") && typeof page.goBack === "function") {
           await page.goBack().catch(() => undefined);
         }
-        throw new Error(`The user did not approve access to ${deniedOrigin}`);
+        throw originApprovalError(blockedNavigation.origin, blockedNavigation.reason);
       }
       return result;
     } catch (error) {
-      if (deniedOrigin) {
+      if (blockedNavigation) {
         if (page.url().startsWith("chrome-error://") && typeof page.goBack === "function") {
           await page.goBack().catch(() => undefined);
         }
-        throw new Error(`The user did not approve access to ${deniedOrigin}`);
+        throw originApprovalError(blockedNavigation.origin, blockedNavigation.reason);
       }
       throw error;
     } finally {
@@ -2001,6 +2147,22 @@ export class BrowserAgentControl {
         // The page or browser may already be closed.
       }
     }
+  }
+}
+
+function originApprovalError(
+  origin: string,
+  reason: BrowserOriginApprovalFailureReason,
+): Error {
+  switch (reason) {
+    case "denied":
+      return new Error(`The user did not approve access to ${origin}`);
+    case "ui-unavailable":
+      return new Error(`The browser access prompt for ${origin} could not be shown.`);
+    case "request-ended":
+      return new Error(`The browser request ended before access to ${origin} was approved.`);
+    case "owner-changed":
+      return new Error(`The browser workspace owner changed before access to ${origin} was approved.`);
   }
 }
 

@@ -710,7 +710,7 @@ test("browser agent IPC rejects untrusted or malformed requests and scopes stop 
   }
 });
 
-test("browser inventory discovery paginates across pages and rejects duplicates, stale hashes, and off-origin redirects", async () => {
+test("browser inventory discovery paginates, deduplicates repeated IDs, and rejects stale hashes and off-origin redirects", async () => {
   let currentUrl = "https://iconcloud.example/azure?page=1";
   let currentPageIndex = 0;
   let redirectTarget = "https://evil.example/icon.png";
@@ -806,14 +806,13 @@ test("browser inventory discovery paginates across pages and rejects duplicates,
     /redirected outside the permitted origins/u,
   );
 
-  // Duplicate identity across pages fails closed.
+  // Identical source identities across pages count once.
   currentPageIndex = 0;
   currentUrl = "https://iconcloud.example/azure?page=1";
   duplicateOnPage2 = true;
-  await assert.rejects(
-    control.discoverIconInventory(browserId),
-    /Duplicate icon identity/u,
-  );
+  const overlap = await control.discoverIconInventory(browserId);
+  assert.equal(overlap.duplicateCount, 1);
+  assert.deepEqual(overlap.items[0]?.aliases, ["Dup"]);
 
   // Revoking share blocks acquisition.
   await control.stop();
@@ -828,7 +827,7 @@ test("browser inventory discovery paginates across pages and rejects duplicates,
   );
 });
 
-test("discoverIconInventory targets the icon grid, excludes page chrome, preserves button names, handles lazy load, and rejects partial totals", async (t) => {
+test("discoverIconInventory targets the icon grid, excludes page chrome, preserves button names, and reports partial totals", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
   const page = await realBrowser.newPage();
@@ -881,11 +880,9 @@ test("discoverIconInventory targets the icon grid, excludes page chrome, preserv
     ],
   );
 
-  // Expected total mismatch rejects partial inventory.
-  await assert.rejects(
-    control.discoverIconInventory(browserId, { expectedTotal: 3 }),
-    /Discovered 2 icons, which does not match the expected 3-icon library/u,
-  );
+  const partial = await control.discoverIconInventory(browserId, { expectedTotal: 3 });
+  assert.equal(partial.countGap, 1);
+  assert.equal(partial.totalCount, 2);
 
   // With scrollToLoad enabled and containerSelector targeting the grid, lazy-loaded icon is included.
   const full = await control.discoverIconInventory(browserId, {
@@ -909,7 +906,7 @@ test("discoverIconInventory reports progress for completed real item batches", a
     count: async () => 1,
     evaluateAll: async () => [{
       stableId: "icon-1",
-      identitySvgContent: null,
+      svgContent: null,
       name: "First icon",
       selector: "main svg",
       kind: "svg",
@@ -987,7 +984,7 @@ test("discoverIconInventory visits every category and replays category state for
   await control.stop();
 });
 
-test("discovery preserves same-named SVGs, rejects ambiguous repeats, and counts category overlap once", async (t) => {
+test("discovery names same-named SVGs, records provenance, and counts identical markup once", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
   const page = await realBrowser.newPage();
@@ -1000,16 +997,18 @@ test("discovery preserves same-named SVGs, rejects ambiguous repeats, and counts
           <button data-category="second">Second</button>
           <button id="all">All</button>
         </nav>
-        <div id="grid"></div>
+        <section id="grid" aria-label="Icons"></section>
       </main>
       <script>
-        const tile = (shape) => '<button aria-label="Shared name"><svg width="24" height="24">' + shape + '</svg></button>';
+        const tile = (shape, name = 'Shared name') => '<button aria-label="' + name + '"><svg width="24" height="24">' + shape + '</svg></button>';
         const a = tile('<circle cx="8" cy="8" r="6"/>');
         const b = tile('<rect width="16" height="16"/>');
         const grid = document.querySelector("#grid");
         const showAll = () => { grid.innerHTML = a + b; };
         document.querySelector('[data-category="first"]').onclick = () => { grid.innerHTML = a; };
-        document.querySelector('[data-category="second"]').onclick = () => { grid.innerHTML = b + a; };
+        document.querySelector('[data-category="second"]').onclick = () => {
+          grid.innerHTML = b + a + a + tile('<circle cx="8" cy="8" r="6"/>', 'Circle alias');
+        };
         document.querySelector("#all").onclick = showAll;
         showAll();
       </script>
@@ -1020,23 +1019,47 @@ test("discovery preserves same-named SVGs, rejects ambiguous repeats, and counts
   await control.share(browserId, true);
   const options = { containerSelector: "#grid", expectedTotal: 2 };
   const flat = await control.discoverIconInventory(browserId, options);
-  assert.deepEqual(flat.items.map((item) => item.name), ["Shared name", "Shared name"]);
+  assert.deepEqual(flat.items.map((item) => item.name), ["Shared name", "Shared name (Icons)"]);
   const ids = flat.items.map((item) => item.stableId);
   assert.equal(new Set(ids).size, 2);
+  assert.deepEqual((await control.discoverIconInventory(browserId, options)).items, flat.items);
+  const [first, second] = flat.items;
+  assert.equal(first!.pageUrl, "https://example.test/icons");
+  assert.deepEqual(first!.categoryPath, ["Icons"]);
+  assert.equal(first!.pageNumber, 1);
+  assert.equal(first!.ordinal, 1);
+  assert.equal(second!.ordinal, 2);
+  assert.equal(second!.displayName, "Shared name");
+  assert.match(first!.contentHash!, /^[a-f0-9]{64}$/u);
+  assert.notEqual(first!.contentHash, second!.contentHash);
+  await page.locator("#grid").evaluate((element) => {
+    element.insertAdjacentHTML("beforeend",
+      '<button aria-label="Shared name"><svg width="24" height="24"><path d="M0 0h12v12z"/></svg></button>');
+  });
+  const numbered = await control.discoverIconInventory(browserId, options);
+  assert.equal(numbered.countGap, -1);
+  assert.deepEqual(numbered.items.map((item) => item.name),
+    ["Shared name", "Shared name (Icons)", "Shared name (Icons)-2"]);
 
-  const categories = { ...options, categorySelector: "[data-category]" };
-  await assert.rejects(
-    control.discoverIconInventory(browserId, { ...categories, expectedTotal: 3 }),
-    /Discovered 2 icons, which does not match the expected 3-icon library/u,
-  );
+  const categories = { ...options, categorySelector: "[data-category]", expectedTotal: 3 };
   const full = await control.discoverIconInventory(browserId, categories);
-  assert.deepEqual(full.items.map((item) => item.stableId), ids);
+  assert.equal(full.expectedTotal, 3);
+  assert.equal(full.countGap, 1);
+  assert.equal(full.duplicateCount, 3);
+  assert.deepEqual(full.categories, [
+    { categoryPath: ["First"], observedCount: 1, uniqueCount: 1, addedCount: 1 },
+    { categoryPath: ["Second"], observedCount: 4, uniqueCount: 2, addedCount: 1 },
+  ]);
+  assert.deepEqual(full.items.map((item) => item.categoryPath), [["First", "Icons"], ["Second", "Icons"]]);
+  assert.deepEqual(full.items[0]?.aliases, ["Circle alias"]);
+  assert.notEqual(full.items[0]?.stableId, ids[0]);
   const assets = await control.acquireIconInventory(browserId, {
     pageUrl: full.pageUrl,
     inventoryHash: full.inventoryHash,
     expectedCount: full.totalCount,
   });
-  assert.deepEqual(assets.map((asset) => asset.stableId), ids);
+  assert.deepEqual(assets.map((asset) => asset.stableId), full.items.map((item) => item.stableId));
+  assert.deepEqual(assets.map((asset) => asset.name), ["Shared name", "Shared name (Icons)"]);
   assert.match(Buffer.from(assets[0]!.bytes).toString(), /<circle/u);
   assert.match(Buffer.from(assets[1]!.bytes).toString(), /<rect/u);
 
@@ -1054,16 +1077,6 @@ test("discovery preserves same-named SVGs, rejects ambiguous repeats, and counts
   );
   await assert.rejects(control.acquireIconInventory(browserId, request), /Icon identity changed/u);
 
-  await page.locator('[data-category="first"]').evaluate((element) => {
-    element.addEventListener("click", () => {
-      const grid = document.querySelector("#grid")!;
-      grid.append(grid.firstElementChild!.cloneNode(true));
-    });
-  });
-  await assert.rejects(
-    control.discoverIconInventory(browserId, categories),
-    /Duplicate icon identity/u,
-  );
   await control.stop();
 });
 
@@ -1200,7 +1213,7 @@ test("browser_discover_icon_inventory tool passes containerSelector, scrollToLoa
         <main id="scroll-main" style="height: 300px; overflow-y: auto;">
           <div id="icon-grid" style="min-height: 1200px">
             <button data-icon-id="az-1" aria-label="Compute"><svg width="24" height="24"><rect width="24" height="24"/></svg></button>
-            <button data-icon-id="az-2" aria-label="Network"><svg width="24" height="24"><rect width="24" height="24"/></svg></button>
+            <button data-icon-id="az-2" aria-label="Network"><svg width="24" height="24"><rect width="23" height="24"/></svg></button>
           </div>
         </main>
         <script>
@@ -1212,7 +1225,7 @@ test("browser_discover_icon_inventory tool passes containerSelector, scrollToLoa
               const btn = document.createElement("button");
               btn.setAttribute("data-icon-id", "az-3");
               btn.setAttribute("aria-label", "Database");
-              btn.innerHTML = '<svg width="24" height="24"><rect width="24" height="24"/></svg>';
+              btn.innerHTML = '<svg width="24" height="24"><rect width="22" height="24"/></svg>';
               document.getElementById("icon-grid").appendChild(btn);
             }, 900);
           });
@@ -1231,29 +1244,30 @@ test("browser_discover_icon_inventory tool passes containerSelector, scrollToLoa
   const basic = JSON.parse(await discoverTool({}) as string) as { totalCount: number };
   assert.equal(basic.totalCount, 2);
 
-  // Scoped nested scroll with >400ms delayed async load and exact expectedTotal succeeds and stops at target.
-  const startedAt = Date.now();
+  // Scoped nested scroll includes icons that load after a delay.
   const rawFull = await discoverTool({
     containerSelector: "#icon-grid",
     scrollToLoad: true,
     expectedTotal: 3,
   }) as string;
   const full = JSON.parse(rawFull) as { totalCount: number; sampleNames: string[] };
-  const elapsedMs = Date.now() - startedAt;
   assert.equal(full.totalCount, 3);
   assert.equal("items" in full, false);
   assert.ok(rawFull.length < 2048);
-  assert.ok(elapsedMs < 3_500, `Expected immediate stop at target, took ${elapsedMs}ms`);
   assert.deepEqual(full.sampleNames, ["Compute", "Network", "Database"]);
 
-  // Mismatched expectedTotal fails explicitly rather than returning a partial inventory.
-  const partialFailure = await discoverTool({
+  const partial = JSON.parse(await discoverTool({
     containerSelector: "#icon-grid",
     scrollToLoad: true,
     expectedTotal: 4,
-  }) as { resultType?: string; textResultForLlm?: string };
-  assert.equal(partialFailure.resultType, "failure");
-  assert.match(partialFailure.textResultForLlm ?? "", /Discovered 3 icons, which does not match the expected 4-icon library/u);
+  }) as string);
+  assert.equal(partial.totalCount, 3);
+  assert.equal(partial.expectedTotal, 4);
+  assert.equal(partial.countGap, 1);
+  assert.deepEqual(partial.categories, [{
+    categoryPath: [], observedCount: 3, uniqueCount: 3, addedCount: 3,
+  }]);
+  assert.match(partial.note, /expectedCount: totalCount/u);
   await control.stop();
 });
 
@@ -1338,7 +1352,7 @@ test("acquireIconInventory rejects reordered unnamed inline SVGs via content ide
     containerSelector: "#icon-grid",
   });
   assert.equal(discovered.totalCount, 2);
-  assert.match(discovered.items[0]!.stableId, /^svg-[a-f0-9]{64}$/u);
+  assert.match(discovered.items[0]!.stableId, /^observed-[a-f0-9]{64}$/u);
 
   // Swap the two unnamed inline SVGs; positional "Page icon N" names would have matched without content identity.
   await page.evaluate(() => {

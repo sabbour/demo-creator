@@ -35,6 +35,21 @@ export const browserViewportPresets = [
 
 export type BrowserViewportPreset = typeof browserViewportPresets[number];
 
+export type BrowserOriginApprovalFailureReason =
+  | "denied"
+  | "ui-unavailable"
+  | "request-ended"
+  | "owner-changed";
+
+export type BrowserOriginApprovalResult =
+  | { approved: true }
+  | { approved: false; reason: BrowserOriginApprovalFailureReason };
+
+export type BrowserOriginApprovalResolution =
+  | boolean
+  | { approved: true }
+  | { approved: false; reason: "denied" | "ui-unavailable" };
+
 export interface BrowserAgentApi {
   share(browserId: string, enabled: boolean): Promise<BrowserAgentState>;
   selectTab(tabId: string): Promise<BrowserAgentState>;
@@ -43,5 +58,5 @@ export interface BrowserAgentApi {
   onStateChanged(listener: (state: BrowserAgentState) => void): () => void;
   onOriginApprovalRequested(listener: (request: BrowserOriginApprovalRequest) => void): () => void;
   onOriginApprovalCancelled(listener: (requestId: string) => void): () => void;
-  resolveOriginApproval(requestId: string, approved: boolean): Promise<void>;
+  resolveOriginApproval(requestId: string, resolution: BrowserOriginApprovalResolution): Promise<void>;
 }

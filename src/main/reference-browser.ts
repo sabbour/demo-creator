@@ -560,6 +560,20 @@ export class ReferenceBrowserController {
     return { browserId: session.browserId, port: session.agentControlPort };
   }
 
+  ownedControlTargetAddress(
+    window: ReferenceBrowserWindow,
+    selectedBrowserId = this.windows.get(window.id),
+  ): string | null {
+    const session = selectedBrowserId ? this.sessions.get(selectedBrowserId) : undefined;
+    if (!session || session.closed || !session.agentControlPort ||
+        !session.host || !session.host.state().loaded ||
+        !this.isCurrent(session) ||
+        this.bindingFailureReason(session)) {
+      return null;
+    }
+    return session.host.currentUri?.() ?? null;
+  }
+
   /** Returns a manually controlled owned project browser to app control before sharing. */
   async returnControlForAgent(
     window: ReferenceBrowserWindow,
@@ -1160,7 +1174,12 @@ export class ReferenceBrowserController {
         return this.toStateV3(active);
       }
       if (allowAdditional && sameBinding && this.isCurrent(active)) {
-        active.host && active.host.setVisible(false);
+        if (active.host) {
+          active.host.setVisible(false);
+          active.host.releaseFocus();
+          if (active.host.state().manualInputEnabled) active.host.setManualInput(false);
+        }
+        active.visible = false;
       } else {
         const closed = await this.closeSession(active, "context-changed");
         if (closed.kind === "cleanup-pending") {
@@ -1241,10 +1260,19 @@ export class ReferenceBrowserController {
     const active = activeId ? this.sessions.get(activeId) : undefined;
     if (active && active !== target) {
       active.host?.setVisible(false);
+      active.host?.releaseFocus();
+      if (active.host?.state().manualInputEnabled) active.host.setManualInput(false);
+      active.visible = false;
       this.emitState(active);
     }
     this.windows.set(window.id, target.browserId);
-    target.host?.setVisible(true);
+    if (!target.overlayHidden && !target.overlayLatchHeld) {
+      target.host?.setVisible(true);
+      target.visible = true;
+      if (target.controlState === "manual" && target.host && !target.host.state().manualInputEnabled) {
+        target.host.setManualInput(true);
+      }
+    }
     this.emitState(target);
     return this.toStateV3(target);
   }
@@ -2375,7 +2403,8 @@ export class ReferenceBrowserController {
         return;
       }
     }
-    let shouldShow = bounds.width > 0 && bounds.height > 0 && host.state().loaded &&
+    let shouldShow = this.windows.get(session.window.id) === session.browserId &&
+      bounds.width > 0 && bounds.height > 0 && host.state().loaded &&
       !session.overlayLatchHeld && !session.overlayHidden;
     const isUnloaded = () => {
       const state = host.state();
@@ -2501,6 +2530,16 @@ export class ReferenceBrowserController {
     if (!hidden || !focusReleased) {
       await this.closeSession(session, "operation-failed");
       return this.terminalState(session);
+    }
+    for (const other of this.sessions.values()) {
+      if (other !== session && other.window === window && !other.closed &&
+          (other.visible || other.host?.state().visible)) {
+        other.host?.setVisible(false);
+        other.host?.releaseFocus();
+        if (other.host?.state().manualInputEnabled) other.host.setManualInput(false);
+        other.visible = false;
+        this.emitState(other);
+      }
     }
     this.assertTransitionCurrent(session, generation);
     session.visible = false;
@@ -2706,13 +2745,28 @@ export class ReferenceBrowserController {
   }
 
   canShowOverlay(window: ReferenceBrowserWindow, browserId: string | null): boolean {
+    const activeId = this.windows.get(window.id);
     return [...this.sessions.values()].every((session) =>
       session.window !== window || session.browserId === browserId ||
-      (session.overlayHidden && !session.overlayTransition)
+      (session.overlayHidden && !session.overlayTransition) ||
+      (activeId !== session.browserId && !session.visible && !session.overlayTransition &&
+        !session.host?.state().visible)
     ) && [...this.pendingProfileCleanup.values()].every((session) =>
       session.window !== window || !session.host ||
       session.hostCloseAcknowledged
     );
+  }
+
+  activeState(window: ReferenceBrowserWindow): ReferenceBrowserApiState | null {
+    const activeId = this.windows.get(window.id);
+    const active = activeId ? this.sessions.get(activeId) : undefined;
+    const session = active && active.window === window && !active.closed
+      ? active
+      : [...this.sessions.values()].find((item) => item.window === window && !item.closed);
+    if (!session || session.closed) return null;
+    return session.projectReference || session.referenceFreePage
+      ? this.toStateV3(session)
+      : this.toState(session);
   }
 
   async retryCleanup(window: ReferenceBrowserWindow, browserId: string): Promise<ReferenceBrowserCloseResult> {

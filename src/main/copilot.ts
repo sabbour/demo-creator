@@ -65,6 +65,7 @@ import {
   type AssembledAgentTaskRuntime
 } from "./agent-runtime.js";
 import { copilotErrorMessage, copilotRequestFailedMessage, unsupportedModelMessage } from "../shared/copilot-errors.js";
+import type { BrowserOriginApprovalFailureReason } from "../shared/browser-agent.js";
 import { CopilotDiagnostics, DiagnosticLoggingError, diagnosticLoggingNotices } from "./copilot-diagnostics.js";
 import { StructuredMessageStream } from "./structured-message-stream.js";
 import { strictResponseSchema } from "./strict-response-schema.js";
@@ -526,6 +527,13 @@ export class CopilotService {
 
   setBrowserToolsProvider(provider: (taskName?: AgentTaskName) => Tool[]): void {
     this.browserToolsProvider = provider;
+  }
+
+  recordBrowserOriginApproval(
+    origin: string,
+    outcome: "approved" | BrowserOriginApprovalFailureReason,
+  ): Promise<void> {
+    return this.diagnostics.recordBrowserOriginApproval(origin, outcome);
   }
 
   currentRequestSignal(): AbortSignal | undefined {

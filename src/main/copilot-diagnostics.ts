@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { chmod, lstat, mkdir, open } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import type { BrowserOriginApprovalFailureReason } from "../shared/browser-agent.js";
 import { copilotRuntimeReason } from "../shared/copilot-errors.js";
 
 const execFileAsync = promisify(execFile);
@@ -77,6 +78,37 @@ export function copilotDiagnostic(error: unknown, requestId: string, operation: 
   };
 }
 
+const allowedBrowserOriginOutcomes = new Set<string>([
+  "approved", "denied", "ui-unavailable", "request-ended", "owner-changed"
+]);
+
+function safeDiagnosticOrigin(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  try {
+    const parsed = new URL(value);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+        !parsed.hostname || parsed.username || parsed.password) {
+      return undefined;
+    }
+    return parsed.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+export function browserOriginApprovalDiagnostic(
+  origin: string,
+  outcome: "approved" | BrowserOriginApprovalFailureReason,
+) {
+  const safeOrigin = safeDiagnosticOrigin(origin);
+  return {
+    timestamp: new Date().toISOString(),
+    event: "browser-origin-approval" as const,
+    outcome: allowedBrowserOriginOutcomes.has(outcome) ? outcome : "ui-unavailable",
+    ...(safeOrigin ? { origin: safeOrigin } : {}),
+  };
+}
+
 async function restrictWindowsAccess(target: string, directory: boolean): Promise<void> {
   const powershell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32",
     "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -108,6 +140,16 @@ export class CopilotDiagnostics {
 
   record(error: unknown, requestId: string, operation: "create-session" | "send"): Promise<void> {
     const line = `${JSON.stringify(copilotDiagnostic(error, requestId, operation))}\n`;
+    const write = this.queue.then(() => this.write(line));
+    this.queue = write.catch(() => {});
+    return write;
+  }
+
+  recordBrowserOriginApproval(
+    origin: string,
+    outcome: "approved" | BrowserOriginApprovalFailureReason,
+  ): Promise<void> {
+    const line = `${JSON.stringify(browserOriginApprovalDiagnostic(origin, outcome))}\n`;
     const write = this.queue.then(() => this.write(line));
     this.queue = write.catch(() => {});
     return write;

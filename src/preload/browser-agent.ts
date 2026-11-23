@@ -3,7 +3,8 @@ import {
   browserAgentChannels,
   type BrowserAgentApi,
   type BrowserAgentState,
-  type BrowserOriginApprovalRequest
+  type BrowserOriginApprovalRequest,
+  type BrowserOriginApprovalResolution
 } from "../shared/browser-agent.js";
 
 export function createBrowserAgentApi(
@@ -32,7 +33,7 @@ export function createBrowserAgentApi(
       ipcRenderer.on(browserAgentChannels.originApprovalCancelled, handler);
       return () => ipcRenderer.removeListener(browserAgentChannels.originApprovalCancelled, handler);
     },
-    resolveOriginApproval: (requestId: string, approved: boolean) =>
-      ipcRenderer.invoke(browserAgentChannels.resolveOriginApproval, requestId, approved) as Promise<void>
+    resolveOriginApproval: (requestId: string, resolution: BrowserOriginApprovalResolution) =>
+      ipcRenderer.invoke(browserAgentChannels.resolveOriginApproval, requestId, resolution) as Promise<void>
   });
 }
