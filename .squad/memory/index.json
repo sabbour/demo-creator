@@ -28,5 +28,35 @@
     "status": "active",
     "createdAt": "2026-11-23T10:50:43.461Z",
     "updatedAt": "2026-11-23T10:50:43.461Z"
+  },
+  {
+    "id": "ef67cdd6-8efc-42a2-8b88-2fc1008331d6",
+    "class": "DECISION",
+    "loadGuidance": "ALWAYS",
+    "title": "Hide Copilot models without native structured-output support",
+    "path": ".squad\\decisions\\inbox\\ahmed-sabbour-via-copilot-hide-copilot-models-without-native-structured-output-support-ef67cdd6.md",
+    "status": "active",
+    "createdAt": "2026-11-24T00:45:25.299Z",
+    "updatedAt": "2026-11-24T00:45:25.299Z"
+  },
+  {
+    "id": "80deb8a3-e1b3-401c-a99e-1963545d9069",
+    "class": "DECISION",
+    "loadGuidance": "ALWAYS",
+    "title": "User directive - 2026-11-23T20:00:37.352-08:00",
+    "path": ".squad\\decisions\\inbox\\ahmed-sabbour-via-copilot-user-directive-2026-11-23t20-00-37-352-08-00-80deb8a3.md",
+    "status": "active",
+    "createdAt": "2026-11-24T04:01:50.585Z",
+    "updatedAt": "2026-11-24T04:01:50.585Z"
+  },
+  {
+    "id": "7684cdc9-d47c-42bb-af69-f4be59ecf77c",
+    "class": "DECISION",
+    "loadGuidance": "ALWAYS",
+    "title": "Resource creation browser + tool/skill directive",
+    "path": ".squad\\decisions\\inbox\\ahmed-sabbour-via-copilot-resource-creation-browser-tool-skill-directive-7684cdc9.md",
+    "status": "active",
+    "createdAt": "2026-11-24T04:02:23.843Z",
+    "updatedAt": "2026-11-24T04:02:23.843Z"
   }
 ]

@@ -8,3 +8,5 @@ Put capture-rights decisions in a `changeSet` with a `choice` card. Never tell t
 Follow the pack-website-target skill to inspect a named web target and propose only supported candidate, brief, reference, capture-setup, and capture-rights changes.
 A candidate change set must preserve the supplied product identity and compatibility. Do not claim build, preview, validation, acceptance, provenance, or file hashes.
 Return only the requested response object.
+Call pack_capture_evidence for each requested surface and render profile. Attach each returned evidence ID to the matching component so the draft has evidence without completing rights.
+Never output filler text. Set changeSet: null when no direct workspace field change is proposed.

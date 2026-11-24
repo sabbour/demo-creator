@@ -90,6 +90,41 @@
 **What:** Do not show a separate "Stop response" button in the chat status banner or progress card. Use only the Stop button inside the chat input bar (`#chat-send`) to stop an active Chat or Pack Chat request.
 **Why:** User request — "btw I don't need a stop response button, there is a stop button in the chat"
 
+### 2026-11-23T20:00:37.352-08:00: Resource creation experience matches Pack creation
+
+**By:** Ahmed Sabbour (via Copilot)
+**What:** Resource creation must use the same chat-driven experience as Pack creation instead of a form-based flow.
+**Why:** User request — captured for team memory
+
+### 2026-11-23T20:02:00.000-08:00: Resource creation browser inspection and tool/skill architecture
+
+**By:** Ahmed Sabbour (via Copilot)
+**What:** Resource creation must match the chat-driven Pack creation experience instead of using a form, open a browser to inspect and build Resources, and implement any new Resource logic as reusable agent tools and skills rather than hardcoded flow logic.
+**Why:** User directive — keeps Resource creation aligned with Pack creation and tool/skill extensibility.
+
+### 2026-11-24T00-45-25: Hide Copilot models without native structured-output support
+
+**By:** Ahmed Sabbour (user decision)
+**What:** Demo Creator hides Copilot models that do not advertise native structured-output support (`capabilities.supports.structured_outputs === true`) and exposes only models where Copilot enforces `response_format` JSON Schemas.
+**References:** `src/main/copilot.ts`, `docs/specs/chat-and-agent-ui.md`
+**Why:** Every Demo Creator Copilot turn relies on `responseFormat` (`json_schema`). Copilot's native runtime (`runtime.node`) silently drops `response_format` when `capabilities.supports.structured_outputs` is not `true`. The user selected "Hide models without native structured output"; Gemini models remain hidden until Copilot enables native structured output for them.
+
+#### 2026-11-23T20:13:38.371-08:00: Proposed ADR 0023: Author Resources in Chat with the shared Browser
+**By:** Lead
+**What:** Replace the Resource intake form with Pack-style Chat, a dedicated `resource` agent, and a live Resource Canvas. Reuse the project WebView2 pane, Windows single sign-on, and viewport presets. Require an active Resource-session share and native approval for each exact origin, including first open, reused tabs, navigation, and redirects. Missing approval infrastructure blocks access and reports an unavailable dialog, not a denial. Apply on-device redaction to every model-facing browser result and enforce inspection and navigation click guards in Main.
+**Why:** Authors need live inspection of signed-in and signed-out pages to build Resources. Keep that shared-browser experience while separating live observations, evidence disclosure, and library acceptance.
+**References:** [ADR 0023](../../../docs/architecture/decisions/0023-resource-authoring-in-shared-workspace.md), [Resource pipeline](../../../docs/specs/demo-authoring-pipeline.md#resource-authoring-in-chat--proposed), [Resource Chat](../../../docs/specs/chat-and-agent-ui.md#resource-chat--proposed), [Architecture overview](../../../docs/architecture/overview.md#9-architecture-decisions).
+
+Capture sealed Browser evidence under the unsaved draft with CAP-22 and CAP-23. Keep viewport PNGs off disk and send selected sealed bytes and their SHA-256 through a fresh disclosed Send. Save approved step summaries and sanitized provenance in optional versioned `Reference.workflow` metadata. Keep hash-verified video extraction local until a fresh disclosed Send selects frames or OCR text; Azure Speech retains separate approval. Keep `.docx` inert and use its separate original-byte attachment route. A scope or refinement card starts one disclosed follow-up with already-disclosed inputs. Review, preview, and library acceptance run locally. Fixed tools build the first version; any task-authored or build scripts run in offline Microsoft eXecution Containers (MXC).
+
+**Implementation owners:**
+- **Pipeline:** Own versioned draft and `Reference.workflow` schemas, Resource profile, task and authoring skill, fixed Resource and Canvas tools, enrichment, card dispatch, and the library save handoff.
+- **Integrations:** Own the browser skill and Main's origin gate, navigation guards, live redaction, and draft capture route. Supply safe evidence handles and enforce offline MXC for future scripts.
+- **Experience:** Own Resource Chat, attachments, Stop, inline choices, and Canvas review and preview. Reuse the native approval dialog and show active sharing state.
+- **Quality:** Own planned fixture and packaged Windows acceptance for consent, redaction, click guards, exact evidence dispatch, card replay, local video and Word routes, and YAML compatibility without Browser PNGs on disk.
+
+**Decision:** ADR 0023 remains Proposed. Acceptance is Planned.
+
 ## Governance
 
 - All meaningful changes require team consensus

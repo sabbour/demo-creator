@@ -36,7 +36,7 @@ function modelInfo(support: unknown, visionLimits?: unknown): ModelInfo {
     id: modelId,
     name: "Synthetic image model",
     capabilities: {
-      supports: { vision: support, reasoningEffort: false },
+      supports: { vision: support, reasoningEffort: false, structured_outputs: true },
       limits: {
         max_context_window_tokens: 10000,
         ...(visionLimits === undefined ? {} : { vision: visionLimits })

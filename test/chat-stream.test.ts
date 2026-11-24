@@ -78,8 +78,8 @@ class StreamingClient implements DraftClient {
   async listModels(): Promise<ModelInfo[]> {
     return [{
       id: "gpt-6.1-sol", name: "GPT-6.1 Sol",
-      capabilities: { supports: { vision: false, reasoningEffort: true },
-        limits: { max_context_window_tokens: 10000 } },
+      capabilities: { supports: { vision: false, reasoningEffort: true, structured_outputs: true },
+        limits: { max_context_window_tokens: 10000 } } as ModelInfo["capabilities"],
       supportedReasoningEfforts: ["medium"]
     }];
   }

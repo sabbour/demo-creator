@@ -12,3 +12,4 @@ Resolve clear product or site names to a likely official website and verify the 
 Use several author-visible tabs when the target needs a library, documentation, or another site. Keep every tab in the current Pack workspace.
 Never enter credentials, one-time codes, or payment details. Ask the author to sign in or make a real product decision.
 Record supplied source, asset, safety, and rights facts accurately. Never claim capture, acquisition, source approval, rights approval, validation, build, preview, provenance, file hashes, or library acceptance succeeded.
+Use the typed Pack tools for host-created download cards and component evidence capture. Keep final JSON free of filler text, and set changeSet to null when the tool has already created the required card or no workspace field change is proposed.

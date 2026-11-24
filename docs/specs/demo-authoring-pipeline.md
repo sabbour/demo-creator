@@ -313,6 +313,10 @@ remain unchanged. A generated description is not a new project description.
 The proposal adds the internal `document` reference kind for supported local
 documents. It does not introduce a parallel `Resource` model.
 
+The [Resource Chat amendment](#resource-authoring-in-chat--proposed) replaces
+the intake surface and submission flow described below. The existing format,
+storage, evidence, and outbound-content rules still apply.
+
 **Intake and authoring:**
 
 - **PIPE-RESOURCE-1 — One input:** Use one labelled **Add reference** input
@@ -1221,6 +1225,141 @@ documents. It does not introduce a parallel `Resource` model.
   and scope consent. These provider integrations are not part of anonymous
   metadata retrieval.
 
+##### Resource authoring in Chat — Proposed
+
+**Status:** Proposed on 2026-11-23. Acceptance is Planned.
+
+[ADR 0023](../architecture/decisions/0023-resource-authoring-in-shared-workspace.md)
+replaces the standalone input, drop target, and add-time submission sequence
+in PIPE-RESOURCE-1, -3, -7, and -8 with
+[Resource Chat](./chat-and-agent-ui.md#resource-chat--proposed). The
+author selects inputs, reviews a structured draft, and saves it to the
+existing project library.
+
+- **PIPE-RESOURCE-16 — Prepare selected inputs.** Main stages composer file,
+  image, and URL selections under the current Resource draft. Use the format,
+  transfer precedence, and per-item result rules in PIPE-RESOURCE-2, -3, and
+  -6. Return opaque input IDs; keep local paths in Main. Removing an
+  attachment releases its draft selection. Validate content before preview
+  or use. Preserve successful inputs when another item fails. Use anonymous
+  link metadata under PIPE-RESOURCE-13, separate from live page inspection.
+  Keep `.docx` inert during intake and local preview. Automatic metadata
+  enrichment uses file metadata. Explicit content selection sends original
+  `.docx` bytes through a supported native SDK and model route after
+  disclosing type, size, and digest. Keep `.docx` out of evidence extraction.
+  Use PIPE-RESOURCE-12 for local video evidence. Keep extracted frames and
+  optical character recognition (OCR) text in local review until the author
+  selects them and uses a fresh disclosed Send. Azure Speech keeps its
+  separate cloud approval.
+- **PIPE-RESOURCE-17 — Record evidence from the live Browser.** Open a named
+  HTTP or HTTPS target through `browser_open_tab` and follow the requested
+  steps using CHAT-80's guarded navigation. Before Send, disclose the
+  target, model, and permitted live observation fields.
+
+  **Live observation.** Require an active Resource-session share and native
+  approval for the exact current origin before reading, returning a title
+  or content, or acting on the page. Apply this gate to first open, tab
+  reuse, navigation, and redirects. An unavailable callback or dialog
+  blocks the operation and returns a distinct error from denial. Use the
+  same rules for signed-in and signed-out pages. `browser_snapshot` returns
+  the origin, sanitized title, and a visible accessibility tree of up to
+  20,000 characters after on-device text redaction. Omit hidden content and
+  form input, password, and credential values. Mask email addresses,
+  tenant and subscription IDs, access keys, tokens, and connection-string
+  secrets with `[REDACTED]`. Strip URL paths, queries, and fragments from
+  model-facing fields. Apply the same rules to titles, provenance, and
+  other page-derived fields in every Browser tool result, including
+  `browser_open_tab`, `browser_list_tabs`, `browser_switch_tab`, and
+  `browser_navigate`. A tab list omits page metadata for unapproved origins.
+  Required redaction failure returns an error without page text or title.
+  Re-observe after navigation or a visible state change before using a
+  page locator.
+
+  **Sealed evidence.** Extend `src/main/reference-browser.ts` with a
+  draft-owned local capture route keyed by
+  `(projectPath, draftId, tabId, navigationGeneration, pageRevision)`.
+  Main resolves the canonical project path and current tab binding.
+  Capture before save without adding a placeholder to `DemoProject.references`.
+  Reuse [CAP-22](./live-capture-browser.md#cap-22-request-scoped-local-authenticated-page-text-read)
+  and [CAP-23](./live-capture-browser.md#cap-23-select-a-fixed-snapshot-and-send-the-request)
+  for dual-observation acquisition, redaction, local review, and invalidation.
+  Return an opaque handle and safe provenance to the agent. Keep full
+  viewport text and PNGs in memory for author inspection and redaction.
+  A fresh disclosed Send freezes the exact selected bytes and their SHA-256
+  under the current Resource draft, request, and model destination. Keep
+  the original source and capture time after navigation. An owner,
+  authorization, or model destination change ends eligibility under CAP-23.
+
+  Record ordered steps and link observed or inferred claims to draft
+  evidence. Main supplies source origin, capture time, viewport, and
+  evidence identity from its Browser and capture state; model output
+  supplies step descriptions.
+- **PIPE-RESOURCE-18 — Assemble and save a Resource draft.** Main binds
+  each draft to the canonical open project path, project version, workspace,
+  conversation, and draft revision. `resource_build_draft` takes selected
+  input and evidence IDs, reference fields, and any ordered workflow steps.
+  It returns a validated candidate and a preview for the same revision.
+  Render the preview from typed fields and safe evidence previews. Keep
+  source and capture identity with the candidate. **Add to Resources**
+  accepts the exact current candidate into the working
+  `DemoProject.references` library. The normal project Save persists it.
+
+  Add optional `workflow` to the strict `referenceSchema` in
+  `src/shared/validation.ts`. The strict `workflow` object has
+  `schemaVersion: 1` and an ordered `steps` array of 1–64 entries. Each
+  strict step has a unique `id` using the existing ID schema, a nonblank
+  `title` of up to 160 characters, a nonblank `summary` of up to 2,000
+  characters, and `claimKind: "observed" | "inferred"`. A step supports
+  optional `sourceOrigin` (sanitized HTTP(S) origin without credentials,
+  path, query, or fragment), `capturedAt` (ISO UTC), and `viewport`
+  (`widthCss`, `heightCss`, and `dpr` from the capture viewport contract).
+  Main sanitizes approved text before save and supplies provenance from
+  its own records. Store those fields in the reference YAML, not capture
+  bytes or transient evidence handles.
+
+  CAP-22 browser viewport PNGs never go to disk, including `references/`.
+  Selected local files use the exclusive copy paths in PIPE-RESOURCE-5.
+  Preserve existing references without `workflow`, their IDs and edition
+  links, and the safe save and cleanup rules in PIPE-RESOURCE-5 and -7.
+  A stale candidate, conflict, canceled operation, or failed commit leaves
+  the saved library unchanged. Keep recoverable inputs with their original
+  owner. Reopen references without rebuilding or enriching them.
+- **PIPE-RESOURCE-19 — Keep enrichment scoped.** Show the project enrichment
+  policy, exact inputs, and selected model before Send. Preserve default ON
+  and saved OFF. An unreadable policy suspends automatic enrichment. With ON,
+  the Resource authoring turn generates titles and descriptions for its
+  new inputs from the permitted representations in PIPE-RESOURCE-8 and -11.
+  With OFF, build from author-supplied or local
+  metadata; present **Generate reference details** as an explicit one-time
+  action with its own disclosed Send. Use one bounded metadata batch per
+  authoring turn, without an extra model request in the background. Bind
+  results to the exact input IDs, digests, and current draft revision. Keep
+  author edits and successful imports on model failure or Stop. Offer a
+  fresh Send for retry and keep the failed inputs visible. Story Chat keeps
+  its separate selection and disclosure rules in PIPE-RESOURCE-9 and -11.
+- **PIPE-RESOURCE-20 — Run reusable tools under Main authority.** Main
+  registers the following custom tools for the Resource task. Restrict
+  arguments to the declared schemas and current owner, request, revision,
+  and permission. Treat page content, attachments, and model output as
+  untrusted data. Use skills for procedures and tools for effects; keep
+  task-specific extraction and assembly out of the renderer.
+
+| Proposed tool | Main input and result |
+| --- | --- |
+| `resource_inspect_input` | Takes selected input IDs. Returns format, availability, and permitted metadata; returns a named failure for each rejected input. |
+| `resource_extract_evidence` | Takes selected input IDs or an active tab ID, current navigation generation and page revision, and capture mode. Tab capture uses PIPE-RESOURCE-17's draft-owned route. Video extraction invokes the existing hash-verified local FFprobe and FFmpeg tools under PIPE-RESOURCE-12 and returns local review handles and technical metadata, not frames or OCR text. A fresh disclosed Send supplies the selected frames or OCR text. Azure Speech requires separate cloud approval. Reject `.docx` as an extraction input; use PIPE-RESOURCE-16's original-byte attachment route. |
+| `resource_enrich` | Takes title and description proposals keyed by disclosed input ID and digest. Validates and stages the metadata batch for the active revision. The current Resource Chat turn supplies the proposals. |
+| `resource_build_draft` | Takes the bound inputs, evidence IDs, and typed candidate fields in PIPE-RESOURCE-18. Returns a candidate revision, content hash, and preview state. |
+
+Reuse the Browser and Canvas tools named in CHAT-80. Keep those tools and
+fixed Resource adapters in Main. Enforce CHAT-80's inspection and navigation
+allowlist and click guards in Main.
+Apply [ADR 0022](../architecture/decisions/0022-mxc-sandboxed-pack-agent-tools.md)
+to any later task-authored or build scripts: use a fresh offline MXC worker
+per call, stage selected inputs, write into worker scratch space, validate
+bounded outputs before adoption, and stop the process tree on cancellation.
+Reject execution when MXC is unavailable.
+
 **Future M2 integration:**
 
 - **PIPE-RESOURCE-M2-1 — Reference packs:** Once M2 implements the accepted
@@ -1652,8 +1791,7 @@ change the current implementation until delivered.
 
 Generation requires a ready model connection; a missing or failed connection
 blocks generation only. The author can still edit, validate, save, and review
-the plan. Offer only selectable models from the live list; never offer the
-`Auto` model.
+the plan.
 
 #### M1 Copilot connection and context boundary
 
@@ -1664,9 +1802,10 @@ the plan. Offer only selectable models from the live list; never offer the
   provider. An unavailable sign-in blocks generation; it does not select
   another credential source.
 - **PIPE-M1-AI-2:** Start `CopilotClient`, check `getAuthStatus`, and obtain the
-  live model list with `listModels`. Let the author select an available model,
-  but never offer `Auto`. Create a fresh session with `createSession` for each
-  draft and use `sendAndWait` to obtain the candidate. Do not resume a session
+  live model list with `listModels`. Let the author choose from the
+  [filtered Copilot model list](./chat-and-agent-ui.md#copilot-model-filter--accepted).
+  Create a fresh session with `createSession` for each draft and use
+  `sendAndWait` to obtain the candidate. Do not resume a session
   with prior conversation history. If authentication, model listing, or the
   selected model fails, report the failure without silently choosing another
   model.
@@ -2835,6 +2974,17 @@ local Copilot responses. It checks project saves, reference editing and
 linking, cue and action edits, review state, candidate acceptance, and media
 cleanup. It sends no project data to Copilot. The package checks below are
 separate from this smoke and from live SDK checks.
+
+### Resource authoring acceptance (Planned)
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Resource Chat stages compatible inputs (PIPE-RESOURCE-16). | Paste a native file list with image and URL fallbacks, drop mixed valid and invalid files, choose files with Browse, and remove a chip. Expect one representation per transfer, named failures, no path-string reads, and no library or model effect before the relevant author action. Exercise original-byte `.docx`, unsupported native transport, and local video extraction with a changed decoder hash. | Planned |
+| Live Browser observations are redacted on every result path (PIPE-RESOURCE-17). | Put synthetic emails, IDs, keys, tokens, connection strings, form values, and URL paths, queries, and fragments in a signed-in fixture. Inspect snapshot, open, list, switch, and navigate outputs. Expect masks, origin-only URLs, omitted values, and a tree of at most 20,000 characters. Remove sharing or approval, or inject a redaction failure, and expect no page text or title. | Planned |
+| Sealed Browser evidence stays local until Send (PIPE-RESOURCE-17/20). | Capture two matching observations in an unsaved draft, inject a revision mismatch, and switch the project before another capture completes. Expect no placeholder reference or late result. Select and redact sealed text and a PNG in local review. Compare the selected bytes and SHA-256 with the payload from a fresh explicit Send. Expect zero new evidence bytes on card activation. | Planned |
+| Save persists workflow metadata, not Browser PNGs (PIPE-RESOURCE-18). | Build a two-step draft, accept it, then save and reopen. Inspect the YAML for version, step order, claim kinds, and sanitized origin, capture time, and viewport. Assert no Browser PNG on disk before or after save. Load a reference without `workflow`, preserve edition links, and reject invalid versions, oversized steps, and unknown fields. | Planned |
+| Video and Word use separate evidence routes (PIPE-RESOURCE-16/20). | Extract a local walkthrough with matching decoder hashes, then with changed hashes. Expect review handles and technical metadata from the first run and rejection of the second. Expect no frames or OCR text in the model payload before a fresh disclosed Send, and no Azure Speech dispatch before its separate approval. Reject `.docx` at extraction and compare the native attachment's exact disclosed bytes with the retained file. | Planned |
+| Enrichment and tools respect task boundaries (PIPE-RESOURCE-19/20). | Use a fake model with ON, saved OFF, explicit one-time enrichment, malformed output, and Stop. Expect exact disclosed inputs, one batch, and intact author edits and staged files. Replay a foreign or stale tool call. Expect rejection and no effect. | Planned |
 
 ### Demo-production acceptance (Planned)
 

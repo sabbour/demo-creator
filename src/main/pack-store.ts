@@ -906,6 +906,14 @@ export class PackStore {
     return path.join(this.workspaceRoot, key);
   }
 
+  inventoryDirectory(intakeOrWorkspaceId: string, kind: "intake" | "workspace"): string {
+    packIdSchema.parse(intakeOrWorkspaceId);
+    return path.join(
+      kind === "intake" ? this.intakeDirectory(intakeOrWorkspaceId) : this.workspaceDirectory(intakeOrWorkspaceId),
+      "inventory",
+    );
+  }
+
   private intakeDirectory(intakeId: string): string {
     packIdSchema.parse(intakeId);
     const key = this.sha256(new TextEncoder().encode(intakeId));

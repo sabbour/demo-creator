@@ -95,6 +95,23 @@ async function createReviewedDraft(service: PackIconCollectionWorkspaceService) 
   return { created, added, reviewed, assetId: asset.assetId };
 }
 
+test("icon workspace creation deduplicates normalized reference URLs", async () => {
+  const { root, service } = await setup();
+  try {
+    const created = await service.create(window, {
+      schemaVersion: 2,
+      productName: "Azure Icons",
+      version: "1.0.0",
+      intendedContents: "All Azure icons.",
+      references: ["https://iconcloud.design", "https://iconcloud.design/"],
+    });
+    assert.equal(created.references.length, 1);
+    assert.equal(created.references[0]?.url, "https://iconcloud.design/");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 async function waitForTask(
   service: PackIconCollectionWorkspaceService,
   taskId: string,

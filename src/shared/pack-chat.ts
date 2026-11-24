@@ -106,12 +106,13 @@ export const packChoiceCardSchemaV1 = z.strictObject({
 export type PackChoiceCardV1 = z.infer<typeof packChoiceCardSchemaV1>;
 
 export const packChatResponseSchemaV1 = z.strictObject({
-  message: z.string().min(1).max(16_384).refine((value) => value.trim().length > 0),
+  message: z.string().min(1).max(16_384).refine((value) => value.trim().length > 0)
+    .describe("Real user-facing text. Set changeSet to null when no workspace change is proposed. Never emit placeholder text."),
   changeSet: z.union([
-    z.strictObject({ summary: packTextSchema, candidate: packCandidateOutputSchemaV1 }),
-    z.strictObject({ summary: packTextSchema, brief: packBriefSchemaV1 }),
+    z.strictObject({ summary: packTextSchema.describe("A meaningful summary of the proposed workspace change."), candidate: packCandidateOutputSchemaV1 }),
+    z.strictObject({ summary: packTextSchema.describe("A meaningful summary of the proposed workspace change."), brief: packBriefSchemaV1 }),
     z.strictObject({
-      summary: packTextSchema,
+      summary: packTextSchema.describe("A meaningful summary of the proposed workspace change."),
       change: z.discriminatedUnion("kind", [
         z.strictObject({
           kind: z.literal("capture-setup"),
@@ -128,7 +129,7 @@ export const packChatResponseSchemaV1 = z.strictObject({
         }),
       ]),
     }),
-  ]).nullable(),
+  ]).nullable().describe("Set changeSet to null when no workspace change is proposed. Never emit placeholder text."),
   choice: packChoiceSpecSchemaV1.nullable().optional(),
   a2uiMessages: z.array(z.string().max(64 * 1024)).max(32).optional(),
 });
@@ -152,6 +153,7 @@ const packIconAcquisitionChangeSchemaV2 = z.discriminatedUnion("kind", [
     expectedCount: z.number().int().min(0).max(packLimitsIconCollectionV2.assets),
     sourceTotal: z.number().int().nonnegative().max(packLimitsIconCollectionV2.assets).nullable().optional(),
     unresolved: z.array(packTextSchema).max(64).nullable().optional(),
+    autoBuildAfterAcquire: z.boolean().optional(),
   }),
 ]);
 export { packIconAcquisitionChangeSchemaV2 };
@@ -191,11 +193,12 @@ export const packIconChatChangeSchemaV2 = z.discriminatedUnion("kind", [
 export type PackIconChatChangeV2 = z.infer<typeof packIconChatChangeSchemaV2>;
 
 export const packIconChatResponseSchemaV2 = z.strictObject({
-  message: z.string().min(1).max(16_384).refine((value) => value.trim().length > 0),
+  message: z.string().min(1).max(16_384).refine((value) => value.trim().length > 0)
+    .describe("Real user-facing text. Set changeSet to null when no workspace change is proposed. Never emit placeholder text."),
   changeSet: z.strictObject({
-    summary: packTextSchema,
+    summary: packTextSchema.describe("A meaningful summary of the proposed workspace change."),
     change: packIconChatChangeSchemaV2,
-  }).nullable(),
+  }).nullable().describe("Set changeSet to null when no workspace change is proposed. Never emit placeholder text."),
   choice: packChoiceSpecSchemaV1.nullable().optional(),
   a2uiMessages: z.array(z.string().max(64 * 1024)).max(32).optional(),
 });

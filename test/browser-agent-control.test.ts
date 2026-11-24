@@ -927,12 +927,36 @@ test("browser inventory discovery paginates, deduplicates repeated IDs, and reje
         }),
       };
     },
-    evaluate: async (_fn: unknown, entries: Array<{ selector: string }>) => entries.map(({ selector }) => {
-      if (selector === "#az-1" || selector === "#az-3") {
-        return { kind: "svg" as const, content: `<svg xmlns="http://www.w3.org/2000/svg" id="${selector.slice(1)}"></svg>`, sourceUrl: null };
+    evaluate: async (_fn: unknown, value: unknown) => {
+      if (value && typeof value === "object" && "key" in value && "selector" in value) {
+        throw new Error("Mutation observers are unavailable in this mock.");
       }
-      return { kind: "image" as const, content: null, sourceUrl: "https://iconcloud.example/icons/az-2.png" };
-    }),
+      const entries = Array.isArray(value)
+        ? value
+        : value && typeof value === "object" && "entries" in value
+          ? (value as { entries: unknown[] }).entries
+          : null;
+      return entries
+      ? entries.map((entry) => {
+          const { selector, stableId } = entry as { selector: string; stableId?: string };
+          if (selector === "#az-1" || selector === "#az-3") {
+            return {
+              ...(stableId ? { stableId } : {}),
+              kind: "svg" as const,
+              content: `<svg xmlns="http://www.w3.org/2000/svg" id="${selector.slice(1)}"></svg>`,
+              identityContent: `<svg xmlns="http://www.w3.org/2000/svg" id="${selector.slice(1)}"></svg>`,
+              sourceUrl: null,
+            };
+          }
+          return {
+            ...(stableId ? { stableId } : {}),
+            kind: "image" as const,
+            content: null,
+            sourceUrl: "https://iconcloud.example/icons/az-2.png",
+          };
+        })
+      : 0;
+    },
     goto: async (url: string) => {
       currentUrl = url;
       currentPageIndex = url.includes("page=2") ? 1 : 0;
@@ -989,8 +1013,10 @@ test("browser inventory discovery paginates, deduplicates repeated IDs, and reje
   currentUrl = "https://iconcloud.example/azure?page=1";
   duplicateOnPage2 = true;
   const overlap = await control.discoverIconInventory(browserId);
-  assert.equal(overlap.duplicateCount, 1);
-  assert.deepEqual(overlap.items[0]?.aliases, ["Dup"]);
+  assert.equal(overlap.unresolved.length, 0);
+  assert.equal(overlap.duplicateCount, 0);
+  assert.equal(overlap.totalCount, 3);
+  assert.equal(overlap.uniqueContentCount, 3);
 
   // Revoking share blocks acquisition.
   await control.stop();
@@ -1120,6 +1146,7 @@ test("discoverIconInventory reports progress for completed real item batches", a
     evaluateAll: async () => [{
       stableId: "icon-1",
       svgContent: null,
+      svgIdentityContent: null,
       name: "First icon",
       selector: "main svg",
       kind: "svg",
@@ -1149,7 +1176,7 @@ test("discoverIconInventory reports progress for completed real item batches", a
   await control.stop();
 });
 
-test("acquireIconInventory resumes from a settled infinite-scroll grid and rejects reordered tiles", async (t) => {
+test("acquireIconInventory resumes from an infinite-scroll grid and verifies each icon", async (t) => {
   const realBrowser = await chromium.launch({ headless: true });
   t.after(() => realBrowser.close());
   const page = await realBrowser.newPage();
@@ -1207,7 +1234,7 @@ test("acquireIconInventory resumes from a settled infinite-scroll grid and rejec
     discovered.items.map((item) => item.stableId));
 
   await page.locator("#tiles button").nth(0).evaluate((first) => {
-    first.parentElement!.appendChild(first);
+    first.querySelector("path")!.setAttribute("d", "M0 0h999v20z");
   });
   await assert.rejects(
     control.acquireIconInventory(browserId, request),
@@ -1261,6 +1288,387 @@ test("discoverIconInventory visits every category and replays category state for
     expectedCount: inventory.totalCount,
   });
   assert.deepEqual(assets.map((asset) => asset.stableId), ["vm", "blob"]);
+  await control.stop();
+});
+
+test("acquireIconInventory skips an already-selected scrolled category during replay", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main>
+        <nav>
+          <button id="first" data-category="first">First</button>
+          <button id="second" data-category="second" aria-selected="true">Second</button>
+        </nav>
+        <div id="grid" style="height:80px;overflow:auto"></div>
+      </main>
+      <script>
+        const grid = document.querySelector("#grid");
+        const render = (category) => {
+          for (const button of document.querySelectorAll("[data-category]")) {
+            button.setAttribute("aria-selected", String(button.dataset.category === category));
+          }
+          grid.innerHTML = category === "first"
+            ? '<button data-icon-id="first" aria-label="First"><svg width="24" height="24"><circle/></svg></button>'
+            : '<div style="height:160px"><button data-icon-id="second" aria-label="Second"><svg width="24" height="24"><rect/></svg></button></div>';
+        };
+        for (const button of document.querySelectorAll("[data-category]")) {
+          button.onclick = () => render(button.dataset.category);
+        }
+        render("first");
+        grid.addEventListener("scroll", () => {
+          if (!document.querySelector('[data-icon-id="second-more"]')) {
+            grid.insertAdjacentHTML("beforeend",
+              '<button data-icon-id="second-more" aria-label="Second more"><svg width="24" height="24"><path d="M0 0h8v8z"/></svg></button>');
+          }
+        });
+      </script>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const { control } = makeControl({
+    onConnect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+    categorySelector: "[data-category]",
+    scrollToLoad: true,
+  });
+  assert.deepEqual(discovered.items.map((item) => item.stableId), [
+    "first", "second", "second-more",
+  ]);
+  await page.evaluate(() => {
+    const grid = document.querySelector("#grid")!;
+    grid.scrollTop = grid.scrollHeight;
+  });
+  const acquired = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: discovered.totalCount,
+  });
+  assert.deepEqual(acquired.map((asset) => asset.stableId), [
+    "first", "second", "second-more",
+  ]);
+  await control.stop();
+});
+
+test("acquireIconInventory extracts virtualized scroll windows and duplicate aliases", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main id="grid" style="height:72px;overflow:auto"></main>
+      <script>
+        const grid = document.querySelector("#grid");
+        const icons = [
+          { id: "alpha", name: "Alpha", shape: '<circle cx="8" cy="8" r="6"/>' },
+          { id: "alpha-alias", name: "Alpha alias", shape: '<circle cx="8" cy="8" r="6"/>' },
+          { id: "beta", name: "Beta", shape: '<rect width="16" height="16"/>' },
+        ];
+        const render = () => {
+          const offset = grid.scrollTop > 0 ? 1 : 0;
+          grid.innerHTML = icons.slice(offset, offset + 2).map((icon) =>
+              '<button style="display:block;height:50px" data-icon-id="' + icon.id + '" aria-label="' + icon.name + '">' +
+              '<svg width="24" height="24">' + icon.shape + '</svg></button>'
+            ).join("") +
+            '<div style="height:100px"></div>';
+        };
+        grid.addEventListener("scroll", render);
+        render();
+      </script>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const { control } = makeControl({
+    onConnect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+    scrollToLoad: true,
+    expectedTotal: 2,
+  });
+  assert.equal(discovered.totalCount, 4);
+  assert.equal(discovered.uniqueContentCount, 2);
+  assert.equal(discovered.items.some((item) => item.name === "Alpha alias"), true);
+  const acquired = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: discovered.totalCount,
+  });
+  assert.equal(acquired.length, 4);
+  await control.stop();
+});
+
+test("acquireIconInventory scrolls a main container across more than four viewports", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  const icons = Array.from({ length: 10 }, (_, index) =>
+    `<button id="item-${index}" data-icon-id="item-${index}" aria-label="Item ${index}" style="display:block;height:50px">` +
+      `<svg width="24" height="24"><path d="M0 0h${index + 1}v${index + 2}z"/></svg>` +
+    "</button>").join("");
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `<main id="main" style="height:80px;overflow:auto">${icons}</main>`,
+  }));
+  await page.goto("https://example.test/icons");
+  const { control } = makeControl({
+    onConnect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  const discovered = await control.discoverIconInventory(browserId);
+  assert.equal(discovered.totalCount, 10);
+
+  await page.evaluate(() => {
+    const script = document.createElement("script");
+    script.textContent = `
+      {
+        const main = document.querySelector("main");
+        const definitions = Array.from({ length: 10 }, (_, index) => ({
+          id: "item-" + index,
+          name: "Item " + index,
+          path: "M0 0h" + (index + 1) + "v" + (index + 2) + "z",
+        }));
+        const render = () => {
+          const offset = Math.min(Math.floor(main.scrollTop / 50), definitions.length - 2);
+          const visible = definitions.slice(offset, offset + 2);
+          main.innerHTML =
+            '<div style="height:' + (offset * 50) + 'px"></div>' +
+            visible.map((item) =>
+              '<button id="' + item.id + '" data-icon-id="' + item.id + '" aria-label="' + item.name + '" style="display:block;height:50px">' +
+              '<svg width="24" height="24"><path d="' + item.path + '"/></svg></button>'
+            ).join("") +
+            '<div style="height:' + Math.max(0, (definitions.length - offset - 2) * 50) + 'px"></div>';
+        };
+        main.addEventListener("scroll", render);
+        main.scrollTop = 0;
+        render();
+      }
+    `;
+    document.body.appendChild(script);
+  });
+
+  const acquired = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: discovered.totalCount,
+  });
+  assert.deepEqual(
+    acquired.map((asset) => asset.stableId),
+    discovered.items.map((item) => item.stableId),
+  );
+  await control.stop();
+});
+
+test("acquireIconInventory preserves mounted href categories and waits for SPA routes", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  let documentLoads = 0;
+  await page.route("https://example.test/**", async (route) => {
+    if (route.request().resourceType() === "document") documentLoads++;
+    await route.fulfill({
+      contentType: "text/html",
+      body: `
+        <nav>
+          <a id="cat-0" href="/icons/cat-0" data-category>First</a>
+          <a id="cat-1" href="/icons/cat-1" data-category>Second</a>
+        </nav>
+        <main id="grid"></main>
+        <script>
+          globalThis.categoryClicks = 0;
+          const render = (index) => {
+            document.querySelector("#grid").innerHTML =
+              '<button data-icon-id="icon-' + index + '" aria-label="Icon ' + index + '">' +
+              '<svg width="24" height="24"><path d="M0 0h' + (index + 10) + 'v10z"/></svg></button>';
+          };
+          for (const [index, link] of Array.from(document.querySelectorAll("[data-category]")).entries()) {
+            link.addEventListener("click", (event) => {
+              event.preventDefault();
+              globalThis.categoryClicks++;
+              history.pushState({}, "", link.href);
+              setTimeout(() => render(index), 400);
+            });
+          }
+          render(0);
+        </script>
+      `,
+    });
+  });
+  await page.goto("https://example.test/icons/start");
+  const { control } = makeControl({
+    onConnect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+    categorySelector: "[data-category]",
+    expectedTotal: 2,
+  });
+  assert.deepEqual(discovered.items.map((item) => item.stableId), ["icon-0", "icon-1"]);
+  const clicksAfterDiscovery = await page.evaluate(() =>
+    (globalThis as unknown as { categoryClicks: number }).categoryClicks);
+
+  const second = discovered.items[1]!;
+  const acquiredSecond = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: 1,
+    items: [{
+      stableId: second.stableId,
+      name: second.name,
+      selector: second.selector,
+      pageUrl: second.pageUrl,
+    }],
+  });
+  assert.deepEqual(acquiredSecond.map((asset) => asset.stableId), ["icon-1"]);
+  assert.equal(await page.evaluate(() =>
+    (globalThis as unknown as { categoryClicks: number }).categoryClicks), clicksAfterDiscovery);
+
+  const acquired = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: discovered.totalCount,
+  });
+  assert.deepEqual(acquired.map((asset) => asset.stableId), ["icon-0", "icon-1"]);
+  assert.equal(documentLoads, 1);
+  assert.equal(await page.evaluate(() =>
+    (globalThis as unknown as { categoryClicks: number }).categoryClicks), clicksAfterDiscovery + 2);
+  await control.stop();
+});
+
+test("category replay waits for icons after an immediate heading mutation", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <nav>
+        <button data-category="first" aria-selected="true">First</button>
+        <button data-category="second">Second</button>
+      </nav>
+      <main>
+        <section id="grid">
+          <h1 id="heading">First</h1>
+          <div id="tiles"></div>
+        </section>
+      </main>
+      <script>
+        const render = (category) => {
+          document.querySelector("#tiles").innerHTML =
+            '<button data-icon-id="' + category + '" aria-label="' + category + '">' +
+            '<svg width="24" height="24">' +
+            (category === "first" ? '<circle/>' : '<rect/>') +
+            '</svg></button>';
+        };
+        for (const button of document.querySelectorAll("[data-category]")) {
+          button.onclick = () => {
+            for (const item of document.querySelectorAll("[data-category]")) {
+              item.setAttribute("aria-selected", String(item === button));
+            }
+            document.querySelector("#heading").textContent = button.textContent;
+            setTimeout(() => render(button.dataset.category), 400);
+          };
+        }
+        render("first");
+      </script>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const { control } = makeControl({
+    onConnect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+    categorySelector: "[data-category]",
+    expectedTotal: 2,
+  });
+  assert.deepEqual(
+    discovered.items.map((item) => item.stableId),
+    ["first", "second"],
+    JSON.stringify(discovered.unresolved),
+  );
+  const acquired = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: discovered.totalCount,
+  });
+  assert.deepEqual(acquired.map((asset) => asset.stableId), ["first", "second"]);
+  await control.stop();
+});
+
+test("acquireIconInventory resolves shifted named virtualized SVG tiles", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  const definitions = Array.from({ length: 6 }, (_, index) => ({
+    id: `icon-${index}`,
+    name: `Icon ${index}`,
+    width: index + 10,
+  }));
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    headers: {
+      "content-security-policy": "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
+    },
+    body: `<main id="grid" style="height:100px;overflow:auto">${
+      definitions.map((icon) =>
+        `<button style="display:block;height:50px" data-icon-id="${icon.id}" aria-label="${icon.name}">` +
+        `<svg width="24" height="24"><path d="M0 0h${icon.width}v10z"/></svg></button>`
+      ).join("")
+    }</main>
+    <script>
+      globalThis.virtualize = false;
+      const icons = ${JSON.stringify(definitions)};
+      const grid = document.querySelector("#grid");
+      const render = () => {
+        if (!globalThis.virtualize) return;
+        const start = Math.min(Math.floor(grid.scrollTop / 50), icons.length - 2);
+        grid.innerHTML =
+          '<div style="height:' + (start * 50) + 'px"></div>' +
+          icons.slice(start, start + 2).map((icon) =>
+            '<button style="display:block;height:50px" data-icon-id="' + icon.id + '" aria-label="' + icon.name + '">' +
+            '<svg width="24" height="24"><path d="M0 0h' + icon.width + 'v10z"/></svg></button>'
+          ).join("") +
+          '<div style="height:' + ((icons.length - start - 2) * 50) + 'px"></div>';
+      };
+      grid.addEventListener("scroll", render);
+    </script>`,
+  }));
+  await page.goto("https://example.test/icons");
+  const { control } = makeControl({
+    onConnect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+    scrollToLoad: true,
+    expectedTotal: definitions.length,
+  });
+  assert.equal(discovered.totalCount, definitions.length);
+  await page.evaluate(() => {
+    const state = globalThis as unknown as { virtualize: boolean };
+    state.virtualize = true;
+    document.querySelector("#grid")!.dispatchEvent(new Event("scroll"));
+  });
+  const acquired = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: discovered.totalCount,
+  });
+  assert.deepEqual(
+    acquired.map((asset) => asset.stableId),
+    definitions.map((item) => item.id),
+  );
   await control.stop();
 });
 
@@ -1373,29 +1781,29 @@ test("discovery names same-named SVGs, records provenance, and counts identical 
       '<button aria-label="Shared name"><svg width="24" height="24"><path d="M0 0h12v12z"/></svg></button>');
   });
   const numbered = await control.discoverIconInventory(browserId, options);
-  assert.equal(numbered.countGap, -1);
+  assert.equal(numbered.countGap, 0);
   assert.deepEqual(numbered.items.map((item) => item.name),
     ["Shared name", "Shared name (Icons)", "Shared name (Icons)-2"]);
 
   const categories = { ...options, categorySelector: "[data-category]", expectedTotal: 3 };
   const full = await control.discoverIconInventory(browserId, categories);
   assert.equal(full.expectedTotal, 3);
-  assert.equal(full.countGap, 1);
-  assert.equal(full.duplicateCount, 3);
+  assert.equal(full.countGap, 0);
+  assert.equal(full.duplicateCount, 0);
   assert.deepEqual(full.categories, [
-    { categoryPath: ["First"], observedCount: 1, uniqueCount: 1, addedCount: 1 },
-    { categoryPath: ["Second"], observedCount: 4, uniqueCount: 2, addedCount: 1 },
+    { categoryPath: [], observedCount: 3, uniqueCount: 3, addedCount: 3 },
   ]);
-  assert.deepEqual(full.items.map((item) => item.categoryPath), [["First", "Icons"], ["Second", "Icons"]]);
-  assert.deepEqual(full.items[0]?.aliases, ["Circle alias"]);
-  assert.notEqual(full.items[0]?.stableId, ids[0]);
+  assert.equal(full.items.length, 3);
+  assert.equal(full.items[0]?.stableId, ids[0]);
+  assert.equal(full.uniqueContentCount, 3);
+  assert.equal(full.partial, false);
   const assets = await control.acquireIconInventory(browserId, {
     pageUrl: full.pageUrl,
     inventoryHash: full.inventoryHash,
     expectedCount: full.totalCount,
   });
   assert.deepEqual(assets.map((asset) => asset.stableId), full.items.map((item) => item.stableId));
-  assert.deepEqual(assets.map((asset) => asset.name), ["Shared name", "Shared name (Icons)"]);
+  assert.equal(assets.length, 3);
   assert.match(Buffer.from(assets[0]!.bytes).toString(), /<circle/u);
   assert.match(Buffer.from(assets[1]!.bytes).toString(), /<rect/u);
 
@@ -1635,10 +2043,10 @@ test("acquireIconInventory rejects reordered page elements and discoverIconInven
     nextPageSelector: "#next-btn",
   });
   assert.equal(partial.partial, true);
-  assert.equal(partial.totalCount, 2);
+  assert.equal(partial.totalCount, 4);
   assert.equal(partial.unresolved.length, 1);
 
-  // Discover without pagination, then reorder the two buttons in the DOM before acquisition.
+  // Discover without pagination, then move one approved SVG to a non-matching DOM shape.
   const discovered = await control.discoverIconInventory(browserId, {
     containerSelector: "#icon-grid",
     nextPageSelector: "#does-not-exist",
@@ -1646,8 +2054,7 @@ test("acquireIconInventory rejects reordered page elements and discoverIconInven
   assert.equal(discovered.totalCount, 2);
 
   await page.evaluate(() => {
-    const grid = document.getElementById("icon-grid")!;
-    grid.appendChild(grid.firstElementChild!);
+    document.querySelector("#icon-grid path")!.setAttribute("d", "M20 20h5v5z");
   });
 
   await assert.rejects(

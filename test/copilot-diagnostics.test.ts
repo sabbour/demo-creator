@@ -42,18 +42,24 @@ test("SDK diagnostics allow only validated structured fields, never message or h
   });
   try {
     const logger = new CopilotDiagnostics(directory.path);
-    await logger.record(error, requestId, "send");
+    await logger.record(error, requestId, "send", {
+      taskName: "demo-story-single",
+      modelId: "model-live",
+    });
     const file = path.join(directory.path, "diagnostics", "copilot.jsonl");
     const content = await readFile(file, "utf8");
     const record = JSON.parse(content);
     assert.deepEqual(Object.keys(record).sort(), [
-      "code", "event", "httpStatus", "operation", "requestId", "timestamp", "upstreamMessage"
+      "code", "event", "httpStatus", "modelId", "operation", "requestId", "taskName",
+      "timestamp", "upstreamMessage"
     ]);
     assert.equal(record.code, "ECONNRESET");
     assert.equal(record.httpStatus, 503);
     assert.equal(record.requestId, requestId);
     assert.equal(record.operation, "send");
-    assert.doesNotMatch(content, /private|abc123|Bearer|Cookie|https:\/\/|alice|pass|model/i);
+    assert.equal(record.taskName, "demo-story-single");
+    assert.equal(record.modelId, "model-live");
+    assert.doesNotMatch(content, /private|abc123|Bearer|Cookie|https:\/\/|alice|pass|private-person/i);
     if (process.platform !== "win32") {
       assert.equal((await stat(file)).mode & 0o777, 0o600);
       assert.equal((await stat(path.dirname(file))).mode & 0o777, 0o700);
@@ -80,6 +86,8 @@ test("SDK diagnostics allow only validated structured fields, never message or h
     assert.equal(lines.length, 2);
     assert.equal(JSON.parse(lines[0]!).operation, "create-session");
     assert.equal(JSON.parse(lines[1]!).operation, "send");
+    assert.equal("taskName" in JSON.parse(lines[0]!), false);
+    assert.equal("modelId" in JSON.parse(lines[0]!), false);
   } finally {
     await directory.cleanup();
   }
@@ -122,6 +130,30 @@ test("invalid fields, accessors and hostile objects cannot inject diagnostic tex
   assert.equal(extractCopilotUpstreamRequestId({
     cause: { message: "Execution failed (F720:2E8C6A:5CD0F:62AA4:6B04ADBB)" },
   }), "F720:2E8C6A:5CD0F:62AA4:6B04ADBB");
+});
+
+test("Copilot diagnostics record bounded task and model identifiers and omit unsafe values", () => {
+  const diagnostic = copilotDiagnostic(
+    new Error("Service unavailable."),
+    randomUUID(),
+    "send",
+    { taskName: "  demo-story-single  ", modelId: "gpt-6.1-sol" },
+  );
+  assert.equal(diagnostic.taskName, "demo-story-single");
+  assert.equal(diagnostic.modelId, "gpt-6.1-sol");
+
+  const omitted = copilotDiagnostic(
+    new Error("Service unavailable."),
+    randomUUID(),
+    "send",
+    {
+      taskName: " C:\\Users\\author\\private\\task ",
+      modelId: `gpt-${"x".repeat(140)}`,
+    },
+  );
+  assert.equal("taskName" in omitted, false);
+  assert.equal("modelId" in omitted, false);
+  assert.doesNotMatch(JSON.stringify(omitted), /Users|private|xxxx/iu);
 });
 
 test("Copilot diagnostics redact upstream secrets and paths while preserving the failure reason", () => {

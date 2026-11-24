@@ -122,8 +122,9 @@ Requirement IDs use the prefix `SET`.
   it. The app reads a `gh` token only when it needs it and doesn't copy it to
   its own store.
 - **SET-6:** The wizard confirms that the account has a GitHub Copilot
-  entitlement and lists the Copilot models the account can use for
-  generation.
+  entitlement and shows the account's
+  [filtered Copilot model list](./chat-and-agent-ui.md#copilot-model-filter--accepted)
+  for generation.
 - **SET-7:** The wizard shows which account and host are in use. It supports
   several accounts, including GitHub Enterprise hosts, and the author chooses
   one per workspace. Per-project repository creation, publishing, and transfer

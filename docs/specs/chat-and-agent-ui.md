@@ -43,6 +43,9 @@ checking and the connection card below extend the existing startup check.
 Their acceptance criteria remain Planned; this amendment does not change
 CHAT-56's account-quota contract.
 
+**Status of the CHAT-36/44 model filter:** Accepted on
+`2026-11-23T13:53:31.359-08:00`. Acceptance is Planned.
+
 **Status of CHAT-58:** Accepted on 2026-11-11. The shared browser pane, familiar
 navigation controls, one **Add page to Chat** control, and a timestamped,
 inspectable, removable snapshot chip use the normal workspace and composer.
@@ -82,6 +85,10 @@ profiles, system instructions, task prompts, skills, and tools. Pack requests
 that name a URL or website open an author-visible Pack-owned browser target.
 Implementation is in the current worktree; proposal approval and full acceptance
 remain Planned.
+
+**Status of CHAT-78 through CHAT-81:** Proposed on 2026-11-23. Resource
+creation moves to the shared Chat, Canvas, and Browser workspace. Acceptance
+is Planned.
 
 **Live browser control:** The author requested this capability and chose
 Playwright over loopback CDP on 2026-11-11. The accepted sharing and approval
@@ -389,6 +396,123 @@ completes, fails, or is canceled. Cancel the request when the user clicks
 closes. See [Pack Chat request lifetime](sandboxed-pack-agent-tools.md#pack-chat-request-lifetime)
 for browser cleanup on cancellation.
 
+### Resource Chat — Proposed
+
+[ADR 0023](../architecture/decisions/0023-resource-authoring-in-shared-workspace.md)
+extends the shared workspace agent contract to Resource creation.
+[PIPE-RESOURCE-16 through PIPE-RESOURCE-20](./demo-authoring-pipeline.md#resource-authoring-in-chat--proposed)
+define the inputs, evidence, build, and save rules.
+
+- **CHAT-78 — Start creation in Resource Chat.** From the project's
+  **Add Resource** action, focus the shared composer and show the Resource
+  Canvas. Show **Resource agent** as the non-interactive agent label. Keep
+  the Resource draft and conversation separate from Demo Story Chat and
+  Pack Chat. Move Browse, copied files and images, and file and URL drops
+  to the composer as inspectable, removable chips. Preserve transfer
+  precedence and keep pasted prose editable. A pasted URL in the message
+  becomes a target when the author Sends; a dropped URL list becomes chips.
+  Attaching, opening the workspace, and editing the draft do not send or
+  save. Require a ready Copilot connection to start authoring. Use the
+  [structured-output model filter](#copilot-model-filter--accepted)
+  for the model picker and Send. Keep the draft available while the author
+  reconnects or chooses an eligible model.
+- **CHAT-79 — Keep one active turn and one Stop.** Show streaming text,
+  safe tool activity, and build progress using CHAT-74 and CHAT-76. Change
+  the composer's `#chat-send` to the square Stop button with
+  `aria-label="Stop response"`. Keep that button as the single Stop control.
+  The request lifetime rules above apply, including no request or inactivity
+  timer. Stop cancels owned work and dismisses a pending origin dialog.
+  A Canvas edit during a turn updates shared state, stops the old turn, and
+  waits for a fresh Send under CHAT-70 and CHAT-71. A successful tool update
+  advances the active turn's binding to the new draft revision. Drop late
+  replies, approvals, and progress for obsolete owners or revisions.
+- **CHAT-80 — Give the Resource task explicit tools and skills.** Main
+  maps the workspace to the `resource` profile in
+  `resources/agent-runtime/agents/resource.agent.md` and the
+  `resource-authoring` task in
+  `resources/agent-runtime/tasks/resource-authoring.md`. Register them in
+  `src/main/agent-runtime.ts` using CHAT-77's packaged assembly and
+  restrictions. Load the procedures in
+  `resources/agent-runtime/skills/resource-authoring/SKILL.md` for
+  selecting inputs, extracting evidence, enriching, building, and using
+  the Canvas. Load
+  `resources/agent-runtime/skills/resource-shared-browser/SKILL.md` for
+  target opening, origin checks, observation, and review. Register the
+  Resource tools from PIPE-RESOURCE-20 and the typed tools below. Keep
+  built-in and Model Context Protocol tools and configuration discovery
+  off. A missing required asset blocks Send and preserves the draft.
+
+  | Tool group | Exact tool names |
+  | --- | --- |
+  | Browser tabs and desktop viewports | `browser_open_tab`, `browser_list_tabs`, `browser_switch_tab`, `browser_close_tab`, `browser_list_viewports`, `browser_set_viewport` |
+  | Browser observation and navigation | `browser_snapshot`, `browser_navigate`, `browser_click`, `browser_scroll` |
+  | Resource Canvas | `canvas_list_capabilities`, `canvas_get_state`, `canvas_invoke_action` |
+
+  On Send with a web target, open or reuse the visible project Browser pane
+  through `browser_open_tab`. Ask one inline question when the request
+  identifies several plausible targets. With file inputs and no web target,
+  work in the Resource Canvas. Use the current project browser profile for
+  Windows single sign-on (SSO) and Pack's desktop viewport presets.
+  Extend the Pack origin gate in `src/main/browser-agent-control.ts` and
+  `src/main/browser-agent-ipc.ts` to Resource owners. Require the active
+  Resource-session share and native approval for the exact origin: scheme,
+  host, and port. First open, open-tab reuse, navigation, and cross-origin
+  redirects go through this gate before Main reads the destination, returns
+  its title or content, or acts there. A reused tab does not carry approval
+  into the Resource session. Pause agent navigation at an unapproved
+  destination. When the approval callback is missing or the
+  [native dialog](./sandboxed-pack-agent-tools.md#host-tools-and-browser-approval)
+  cannot open, block access and report **Browser approval unavailable**.
+  When the author declines, report denial and stop work on that origin.
+  Apply PIPE-RESOURCE-17's on-device redaction to all model-facing Browser
+  results, including results from signed-in pages.
+
+  Main enforces inspection and navigation in `browser_click`. Bind each
+  click to the active Resource session, current `navigationGeneration`, and
+  last disclosed snapshot revision for that tab. At dispatch, resolve the
+  target against that snapshot and the current page. Reject stale bindings,
+  unmatched or ambiguous targets, editable inputs, password or credential
+  controls, file inputs, and submit controls, including
+  `button[type="submit"]` and `input[type="submit"]`. Allow clicks on
+  controls that Main identifies as inspection or navigation. When Main
+  cannot establish that purpose, ask the author to use **Take over**.
+  The author handles sign-in, text entry, codes, payment details, and site
+  changes. The skill guides the workflow; Main enforces permissions.
+
+  Show the sharing glow and action indicator when agent control is active.
+  Stop sharing, Take over, tab closure, or owner change revokes the
+  affected control. Clear the glow when sharing ends.
+- **CHAT-81 — Reflect choices and previews in the Resource Canvas.** Reuse
+  the structured choice and approval pattern in
+  [PACK-45](./product-packs.md#pack-45--inline-pack-choices-and-icon-setup-handoff).
+  The Resource Canvas shows selected inputs, evidence, editable title and
+  description, candidate steps, and the current preview. Main publishes
+  the following actions from `canvas_list_capabilities`. Bind each action
+  to the current Canvas instance, owner, request, and revision.
+
+  | Proposed action | Input and effect |
+  | --- | --- |
+  | `resource_show_inputs` | Focus the current draft's input list. |
+  | `resource_review_evidence` | Open the local review for an evidence ID owned by the draft. |
+  | `resource_propose_fields` | Stage author-supplied title or description on the current draft and reflect it in Chat. Generated fields go through `resource_enrich`. |
+  | `resource_show_preview` | Open the preview for the current candidate ID and digest. |
+  | `resource_add_to_library` | Request an inline **Add to Resources** card for the current candidate ID and digest. The author activates the card to add the candidate to the working library. |
+
+  A scope or refinement question shows the answer and context it will send.
+  On author activation, the card submits `{ choiceId, optionId, draftRevision }`.
+  Main resolves the stored option and starts one disclosed follow-up turn
+  with the selected answer and the still-permitted inputs disclosed in the
+  originating turn. Newly staged or changed evidence needs a fresh Send.
+  **Add to Resources**, **Show preview**, and **Review evidence** execute
+  locally in Main or Canvas without a model turn. Library acceptance
+  follows PIPE-RESOURCE-18.
+
+  Main binds each card to the owner, originating request, stored operation,
+  option IDs, current draft revision, and payload digest. Reserve the
+  choice before starting async work. Reject replay, stale or foreign
+  choices, and missing authority. A card does not grant native origin
+  approval or authorize the first disclosure of evidence.
+
 ### M1b foundation and later capabilities
 
 M1b adds a chat panel and a persistent canvas host for the existing M1 project
@@ -508,9 +632,11 @@ Apply, clean-save requirements, exact payload binding, or SDK isolation.
   live model list, and selected model as
   [ADR 0010](../architecture/decisions/0010-m1-electron-and-copilot-sdk.md).
   Check stored-user sign-in and the live model list automatically at app
-  startup. Use the Copilot product icon on Copilot-specific surfaces instead
-  of a generic Fluent bot icon. Do not replace GitHub icons on
-  GitHub-specific surfaces. Do not persist readiness or model-list data.
+  startup. Use the [filtered model list](#copilot-model-filter--accepted)
+  to determine model readiness. Use the Copilot product icon on
+  Copilot-specific surfaces instead of a generic Fluent bot icon. Do not
+  replace GitHub icons on GitHub-specific surfaces. Do not persist readiness
+  or model-list data.
   Show a distinct checking state until the check completes. Show a circular
   green checkmark badge only when readiness is confirmed, and a yellow
   warning-triangle badge when there is an issue. Place the badge with a slight
@@ -1419,8 +1545,8 @@ Normal Send sends the disclosed request without a second approval.
   changes the project. Disable context/model/mode switches during a request;
   stop or finish it first. Do not copy Copilot app-only Fusion behavior.
 
-- **CHAT-44:** The model/settings popup has a search field and the current
-  policy-enabled models returned by the SDK model list. Search locally
+- **CHAT-44:** The model/settings popup has a search field and shows the
+  [filtered model list](#copilot-model-filter--accepted). Search locally
   by real name/ID; show selected, checking, empty, unavailable, and retry
   states. Never insert a fake model, fallback model, or invented capability.
   Expose the selected model, reasoning effort, and context-window capability
@@ -3239,6 +3365,25 @@ and Story validation stay unchanged. These app-owned metadata and payload
 extensions reuse the existing main/preload/renderer boundary and CHAT-50's
 one-turn SDK ownership.
 
+### Copilot model filter — Accepted
+
+Demo Creator sets `responseFormat.type` to `json_schema` for every Copilot
+model request. The JSON Schema defines the required fields and value types in
+the response. Copilot enforces that format for models that advertise native
+structured output. For other models, Copilot drops `response_format` and the
+response comes back as plain text or JSON that Copilot did not validate
+against the schema.
+
+When Main receives the signed-in account's model list from `listModels()`,
+keep models with `capabilities.supports.structured_outputs === true` that
+also pass the existing selection rules. Continue to hide policy-disabled
+models and `Auto`. A `false` or missing flag makes the model ineligible.
+Use the filtered list for readiness, model pickers, and request validation.
+Reject a request for a model outside that list before sending it.
+
+When the filtered list is empty, report that no selectable models are
+available. Keep Copilot unavailable for requests and offer **Retry**.
+
 ### Copilot readiness and connection card contract — Proposed
 
 This amendment changes Settings presentation and the existing check lifecycle,
@@ -3301,8 +3446,8 @@ Do not persist readiness, identity, or model inventory.
 The owned check must:
 
 1. Capture its check/client generation and verify stored-user authentication
-   before listing models. Normalize only reported selectable models and
-   capabilities, preserving the existing policy, no-Auto, selected-model, and
+   before listing models. Apply the [model filter](#copilot-model-filter--accepted)
+   before normalizing the model list. Preserve the selected-model and
    supported-effort rules.
 2. Before publishing a combined account/readiness result, recheck stored-user
    authentication after model discovery and compare the reported identity,
@@ -3950,6 +4095,15 @@ Failure and recovery checks remain Planned.
 
 ## Acceptance and validation
 
+### Resource Chat acceptance (Planned)
+
+| Criterion | How to verify | State or evidence |
+| --- | --- | --- |
+| Resource creation uses shared Chat controls and separate state (CHAT-78/79). | Open Add Resource from a project, select an allowed model, attach and remove inputs, and Send. Expect the Resource label, live activity, and one `#chat-send` Stop button. Edit the Canvas during a turn, then wait. Expect cancellation, preserved edits, and no request until a new Send. Switch to Demo and Pack and expect their original drafts, histories, and tools. | Planned |
+| Resource origin approval gates first open, reuse, and redirects (CHAT-80). | Open a target for the first time, reuse a tab with no Resource-session approval, and navigate across a redirect. Hold each native prompt open and expect no destination read, title, or action. Approve and expect access for the exact origin in that session. Repeat after a session change, with a missing callback, a dialog that fails to open, denial, and Stop. Expect distinct unavailable, denied, and canceled outcomes. | Planned |
+| Browser tools enforce inspection and navigation in Main (CHAT-80). | Assert the Resource profile, task, skills, and exact tool list with a fake SDK. Click a navigation link and reject stale, changed, ambiguous, and unmatched targets, editable fields, credential and file controls, and both submit selectors. Expect no rejected click to reach the page. In packaged Windows, exercise signed-in inspection, viewport presets, glow, Take over, and dialog focus and dismissal. | Planned |
+| Cards continue once or act locally (CHAT-81). | Activate a scope or refinement card and replay the payload. Expect one follow-up containing the selected answer and the original permitted inputs; stage new evidence and expect no new bytes in that turn. Send the new selection explicitly and compare the payload. Activate Review evidence, Show preview, and Add to Resources; expect local work and zero model turns. Submit stale and foreign choices and expect no effect. | Planned |
+
 ### Shared Chat and workspace agents — all checks Planned
 
 | Criterion | How to verify | State or evidence |
@@ -4009,6 +4163,7 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Browser capture uses the shared pane and composer where supported (CHAT-58/CAP-26). | Verify the pane stays beside active Project work and all five CAP-26 tasks. In a supported Chat context, verify history/address controls and one Add page to Chat action without Connect. Add, inspect, edit, remove, refresh and Send a timestamped chip; assert preserved message, exact selected bytes, no extra Send/approval or implicit live sharing, and correct native overlay acknowledgement. A later authorized live GUI check is separate from fixtures. | Planned |
 | The task-default model is clear and controllable before Send or Create. | With injected inventories, exercise both tiers, pending and unavailable resolution, manual override and return to task default, stale task context, and an account change. Check the displayed model matches the request, the draft survives, and no second approval or hidden model request occurs. | Planned |
 | Pack and Project use separate chat surfaces with shared controls and scoped Canvas authority. | Verify distinct conversations, session ownership, histories, prompts, and tools, without implicit cross-context transfer. Exercise the shared composer, messages, inline approvals, A2UI renderer, and Canvas actions in both surfaces. Fake SDK and protocol tests open the three Pack tabs from validated actions; reject foreign, stale and forged bindings, unavailable SDK, unauthorized Send or acceptance through A2UI, and all answer actions without explicit author activation. Confirm untrusted gallery code cannot invoke SDK canvas or host actions. | Planned |
+| Copilot readiness and model pickers use the same filtered list (CHAT-36/44 model filter). | Use a fake `listModels()` result with `structured_outputs` set to `true`, `false`, or absent. Include a policy-disabled model and `Auto` that both report `true`. Expect Ready and one eligible model in both the readiness result and picker search. Submit a filtered-out model ID and expect no model call. Remove the eligible model and expect an unavailable connection, an empty picker, and **Retry**. | Planned |
 | Copilot checks automatically without a manual-first row (CHAT-36/44 readiness amendment). | With a deferred fake SDK, exercise startup and Copilot Settings entry together. Assert one owned check, a visible labelled Fluent spinner and polite status while pending, no manual-first Check button, and Ready only after authentication, model validation, and identity recheck. Reopen, search, select, and render Settings repeatedly; assert no extra settled checks or automatic failure retry. Explicit Retry starts one new attempt. | Planned |
 | The connection card uses only reported account evidence (CHAT-36/44 readiness amendment). | Supply host/login together, independently absent, empty, malformed, and containing markup or credential-bearing URLs. Assert safe text, no invented host or account, and valid readiness despite missing optional identity. Reject signed-out and non-user auth before model listing. Assert distinct no-model, runtime-unavailable, failure, and timeout states; no success badge for authentication alone and no avatar, display name, plan, credits, percentage, or reset fields. | Planned |
 | Readiness remains bound to its observed authentication and client (CHAT-36/44 readiness amendment). | Change stored-user authentication or reported host/login between auth and model completion, lose an optional known identity, reset the client, sign out, and supersede the attempt. Assert a final stored-user/identity recheck or equivalent proven generation, rejection of mismatched results, removal of current-safe old identity, and no relabelling of the old client's model cache. Resolve or reject old work afterward; it cannot change the replacement snapshot. | Planned |

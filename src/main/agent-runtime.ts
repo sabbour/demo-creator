@@ -53,10 +53,13 @@ const packIconBrowserTools = [
   ...commonBrowserTools,
   "browser_icon_candidates",
   "browser_discover_icon_inventory",
+  "pack_inventory_status",
+  "pack_request_download",
 ] as const;
 
 const packComponentBrowserTools = [
   ...commonBrowserTools,
+  "pack_capture_evidence",
 ] as const;
 
 const packWorkspaceTools = [

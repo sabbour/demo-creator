@@ -34,7 +34,7 @@ import type { ReferenceBrowserCapture } from "../src/shared/reference-browser.js
 import { PackCreatorEvidenceStore } from "../src/main/pack-creator-evidence.js";
 import { packBriefHash } from "../src/main/pack-creator-tools.js";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
-import { PackCreatorWorkspaceService, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
+import { PackCreatorWorkspaceService, assertMeaningfulPackResponse, type PackCreatorWorkspaceOptions } from "../src/main/pack-creator-workspace.js";
 import { registerPackCreatorIpc } from "../src/main/pack-creator-ipc.js";
 import { PackIconCollectionStore } from "../src/main/pack-icon-collection-store.js";
 import { PackIconCollectionWorkspaceService } from "../src/main/pack-icon-collection-workspace.js";
@@ -229,6 +229,20 @@ test("workspace routes rights review and candidate validation to the main servic
     kind: "validate-candidate",
     binding,
   }), /Create and save a materialized Pack candidate before validation/i);
+});
+
+test("Pack response validation rejects filler and no-op icon changes", () => {
+  assert.throws(() => assertMeaningfulPackResponse({
+    message: "placeholder",
+    changeSet: null,
+  }), /placeholder/u);
+  assert.throws(() => assertMeaningfulPackResponse({
+    message: "The source is unchanged.",
+    changeSet: {
+      summary: "Keep the same source label.",
+      change: { kind: "set-source-label", sourceLabel: "IconCloud" },
+    },
+  }, { sourceLabel: " iconcloud " }), /does not change/u);
 });
 
 test("disconnected Copilot blocks new and continued Pack intake", async () => {
@@ -758,10 +772,10 @@ test("outcome-only Pack request runs one grouped A2UI journey to an accepted LLM
       id: "model-live",
       name: "Live model",
       capabilities: {
-        supports: { vision: false, reasoningEffort: false },
+        supports: { vision: false, reasoningEffort: false, structured_outputs: true },
         limits: { max_context_window_tokens: 10_000 },
       },
-    } as ModelInfo],
+    } as unknown as ModelInfo],
     createSession: async (config: SessionConfig): Promise<DraftSession> => ({
       getSelectedAgent: async () => config.agent ?? null,
       sendAndWait: async (prompt, schema) => {
@@ -1171,10 +1185,10 @@ test("New Pack shares approved browser context into a persisted real icon Pack d
       id: "model-live",
       name: "Live model",
       capabilities: {
-        supports: { vision: false, reasoningEffort: false },
+        supports: { vision: false, reasoningEffort: false, structured_outputs: true },
         limits: { max_context_window_tokens: 10_000 },
       },
-    } as ModelInfo],
+    } as unknown as ModelInfo],
     createSession: async (config: SessionConfig): Promise<DraftSession> => ({
       getSelectedAgent: async () => config.agent ?? null,
       sendAndWait: async (prompt, schema) => {

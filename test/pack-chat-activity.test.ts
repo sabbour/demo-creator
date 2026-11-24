@@ -87,7 +87,7 @@ moduleMock.module("@github/copilot-sdk", {
         return [{
           id: "model-live",
           name: "Model Live",
-          capabilities: { supports: { vision: false, reasoningEffort: false }, limits: { max_context_window_tokens: 10000 } },
+          capabilities: { supports: { vision: false, reasoningEffort: false, structured_outputs: true }, limits: { max_context_window_tokens: 10000 } } as ModelInfo["capabilities"],
         }];
       }
       async createSession(config: SessionConfig) {
@@ -293,7 +293,7 @@ test("CopilotService forwards safe SDK tool/intent events, ignores reasoning, an
       return [{
         id: "model-live",
         name: "Model Live",
-        capabilities: { supports: { vision: false, reasoningEffort: false }, limits: { max_context_window_tokens: 10000 } },
+        capabilities: { supports: { vision: false, reasoningEffort: false, structured_outputs: true }, limits: { max_context_window_tokens: 10000 } } as ModelInfo["capabilities"],
       }];
     },
     async createSession(config: SessionConfig): Promise<DraftSession> {

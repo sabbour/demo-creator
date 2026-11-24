@@ -65,6 +65,7 @@ import {
   packBriefHash,
   preparePackCreatorModelContext,
   type PackCreatorEvidenceReader,
+  type PackEvidenceContentV1,
   type PreparedPackEvidenceV1,
 } from "./pack-creator-tools.js";
 import {
@@ -690,6 +691,27 @@ export class PackCreatorService {
     return this.currentSnapshot();
   }
 
+  attachDraftEvidence(
+    receiptValue: PackEvidenceReceiptV1,
+    content: PackEvidenceContentV1,
+    binding: PackWorkspaceBindingV1,
+  ): PackWorkspaceSnapshotV1 {
+    const receipt = packEvidenceReceiptSchemaV1.parse(receiptValue);
+    if (!same(binding, this.currentBinding())) {
+      throw new PackCreatorError("stale-identity", "The Pack workspace changed before evidence attachment.");
+    }
+    this.evidenceMaterials.set(receipt.evidenceId, {
+      receipt,
+      bytes: new Uint8Array(content.bytes),
+      mimeType: content.mimeType,
+      ...(content.licenseBytes ? { licenseBytes: new Uint8Array(content.licenseBytes) } : {}),
+    });
+    return this.selectEvidence(
+      [...this.snapshot.selectedEvidence.filter((item) => item.evidenceId !== receipt.evidenceId), receipt],
+      binding,
+    );
+  }
+
   updateCreationTask(taskValue: PackCreationTaskV1): PackWorkspaceSnapshotV1 {
     const task = packCreationTaskSchemaV1.parse(taskValue);
     if (task.binding.workspaceId !== this.snapshot.workspaceId) {
@@ -983,10 +1005,32 @@ export class PackCreatorService {
     const availableAssets = [...this.evidenceMaterials.values()]
       .filter((item) => item.receipt.assetId !== null && item.receipt.supplyPurposes.includes("pack-asset"))
       .map((item) => item.receipt.assetId!);
-    const output = validatePackCandidateOutput(value, {
+    let output = validatePackCandidateOutput(value, {
       evidenceIds: availableEvidence,
       assetIds: availableAssets,
     });
+    const evidenceIdsBySurface = new Map<string, string[]>();
+    for (const prepared of this.evidenceMaterials.values()) {
+      const provenance = prepared.receipt.provenance;
+      if (!provenance || !("captureContext" in provenance) || !provenance.captureContext) continue;
+      const surfaceId = provenance.captureContext.surfaceId;
+      const ids = evidenceIdsBySurface.get(surfaceId) ?? [];
+      ids.push(prepared.receipt.evidenceId);
+      evidenceIdsBySurface.set(surfaceId, ids);
+    }
+    output = {
+      ...output,
+      components: output.components.map((component) => {
+        const evidenceIds = component.targets.flatMap((surfaceId) =>
+          evidenceIdsBySurface.get(surfaceId) ?? []);
+        return evidenceIds.length
+          ? { ...component, evidenceIds: [...new Set([...component.evidenceIds, ...evidenceIds])] }
+          : component;
+      }),
+      findings: output.findings.filter((item) => item.code !== "required-evidence" ||
+        (item.componentId !== null && !output.components.some((component) =>
+          component.componentId === item.componentId && component.evidenceIds.length > 0))),
+    };
     if (output.findings.some((item) => item.severity === "error")) {
       throw new PackCreatorError("model-failure", "A candidate with blocking findings cannot be saved.");
     }

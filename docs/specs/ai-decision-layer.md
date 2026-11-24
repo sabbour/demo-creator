@@ -86,11 +86,12 @@ remain Planned; the wider AI specification remains Proposed.
   is simple. The exact classification rules need review.
 - Classify locally from the task and selected-context metadata; do not read
   unselected resources, make a hidden model request to choose a model, or
-  transmit extra content. Select only from
-  the authenticated Copilot account's enabled model inventory. The model
-  must support the request's required inputs and outputs. Use a trustworthy
-  source for OpenAI identity, recency, capabilities, and tier membership; do
-  not infer them from list order, an unverified label, or a guessed model name.
+  transmit extra content. Select from the authenticated account's
+  [filtered Copilot model list](./chat-and-agent-ui.md#copilot-model-filter--accepted).
+  The model must support the request's required inputs and outputs. Use a
+  trustworthy source for OpenAI identity, recency, capabilities, and tier
+  membership. Do not infer them from list order, a display label alone, or
+  a guessed model name.
   The ongoing inventory investigation must establish what metadata is actually
   available. This proposal does not assert that any particular model is offered.
 - Show the resolved model, whether it is the task default or an author
@@ -125,8 +126,9 @@ remain Planned; the wider AI specification remains Proposed.
   requests use the current SDK-reported vision support and the existing
   format and limit checks; the native DOCX gate below uses the bounded
   app-verified contract. Neither establishes general document or image
-  comprehension. Required structured-output and Pack tool contracts need
-  their own applicable evidence; availability alone does not establish them.
+  comprehension. Native structured output requires the SDK flag in the
+  [Copilot model filter](./chat-and-agent-ui.md#copilot-model-filter--accepted).
+  Pack tools require their own capability evidence.
 - If required capability evidence is missing, malformed, does not cover the
   request, or establishes that a capability is unsupported, do not call the
   model compatible. Explain the specific missing or unsupported capability

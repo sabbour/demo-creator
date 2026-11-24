@@ -106,7 +106,24 @@ export function extractCopilotUpstreamRequestId(error: unknown): string | undefi
   return correlation?.toUpperCase();
 }
 
-export function copilotDiagnostic(error: unknown, requestId: string, operation: "create-session" | "send") {
+function sanitizeDiagnosticIdentifier(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = value.trim();
+  if (!cleaned || cleaned.length > 128 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(cleaned)) {
+    return undefined;
+  }
+  if (/(?:password|secret|token|authorization|cookie|api[-_]?key|bearer|basic)/iu.test(cleaned)) {
+    return undefined;
+  }
+  return cleaned;
+}
+
+export function copilotDiagnostic(
+  error: unknown,
+  requestId: string,
+  operation: "create-session" | "send",
+  metadata: { taskName?: string | undefined; modelId?: string | undefined } = {},
+) {
   const code = ownValue(error, "code");
   const response = ownValue(error, "response");
   const httpStatus = status(ownValue(error, "status")) ?? status(ownValue(error, "statusCode")) ??
@@ -114,6 +131,8 @@ export function copilotDiagnostic(error: unknown, requestId: string, operation: 
   const runtime = copilotRuntimeReason(error);
   const upstreamMessage = sanitizeCopilotUpstreamMessage(error);
   const upstreamRequestId = extractCopilotUpstreamRequestId(error);
+  const taskName = sanitizeDiagnosticIdentifier(metadata.taskName);
+  const modelId = sanitizeDiagnosticIdentifier(metadata.modelId);
   return {
     timestamp: new Date().toISOString(),
     event: "copilot-request-failed",
@@ -128,6 +147,8 @@ export function copilotDiagnostic(error: unknown, requestId: string, operation: 
     ...(runtime ? { runtimeReason: runtime.category } : {}),
     ...(upstreamMessage ? { upstreamMessage } : {}),
     ...(upstreamRequestId ? { upstreamRequestId } : {}),
+    ...(taskName ? { taskName } : {}),
+    ...(modelId ? { modelId } : {}),
   };
 }
 
@@ -191,8 +212,13 @@ export class CopilotDiagnostics {
     this.file = path.join(this.directory, "copilot.jsonl");
   }
 
-  record(error: unknown, requestId: string, operation: "create-session" | "send"): Promise<void> {
-    const line = `${JSON.stringify(copilotDiagnostic(error, requestId, operation))}\n`;
+  record(
+    error: unknown,
+    requestId: string,
+    operation: "create-session" | "send",
+    metadata: { taskName?: string | undefined; modelId?: string | undefined } = {},
+  ): Promise<void> {
+    const line = `${JSON.stringify(copilotDiagnostic(error, requestId, operation, metadata))}\n`;
     const write = this.queue.then(() => this.write(line));
     this.queue = write.catch(() => {});
     return write;

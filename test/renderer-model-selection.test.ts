@@ -271,6 +271,20 @@ test("an unavailable saved model falls back and a later check keeps the current 
   assert.equal(context.selectedModelId, "model-1");
 });
 
+test("a Copilot result with no models clears the stale selection", async () => {
+  const source = await readRendererSource();
+  const context = makeCheckContext(async () => ({
+    ready: false,
+    message: "No Copilot models with structured output are available for this account.",
+    models: []
+  }));
+  context.selectedModelId = "gemini-4-argon";
+  context.selectedReasoningEffort = "high";
+  await loadCopilotCheck(source, context)();
+  assert.equal(context.selectedModelId, "");
+  assert.equal(context.selectedReasoningEffort, "");
+});
+
 test("a choice made while a Copilot check is pending takes priority over saved settings", async () => {
   const source = await readRendererSource();
   let release!: (result: { ready: boolean; message: string; models: ModelChoice[] }) => void;

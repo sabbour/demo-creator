@@ -50,6 +50,7 @@ import type {
   PackBrowserIconInventoryAssetV2,
   PackBrowserIconInventoryDiscoveryV2,
   PackBrowserIconInventoryRequestV2,
+  PackBrowserIconInventorySummaryV2,
 } from "./browser-agent-control.js";
 import { PackIconCollectionStore, type PackIconStoredAssetV2 } from "./pack-icon-collection-store.js";
 import type { PackLibraryStore } from "./pack-library-store.js";
@@ -452,9 +453,12 @@ export class PackIconCollectionWorkspaceService {
     this.assertNoOpenWorkspace(window);
     const intake = packIconCollectionIntakeSchemaV2.parse(intakeValue);
     const productId = derivedId("product", intake.productName);
-    const sources = intake.references.map((address) => {
+    const normalizedReferences = [...new Set(intake.references.map((address) => {
       if (!isAllowedPublicReferenceUrl(address)) throw new Error("References must use allowed HTTP or HTTPS addresses.");
-      const url = new URL(address).href;
+      return new URL(address).href;
+    }))];
+    const sources = normalizedReferences.map((address) => {
+      const url = address;
       return { sourceId: `source-${randomUUID()}`, name: new URL(url).hostname, locator: { kind: "public-url" as const, value: url } };
     });
     const snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
@@ -525,6 +529,7 @@ export class PackIconCollectionWorkspaceService {
           !desiredReferences.includes(source.locator.value)) {
         throw new Error(`Keep the reference for ${source.name} while the Pack uses its icon files.`);
       }
+
     }
 
     const retainedSources: PackIconCollectionWorkspaceSnapshotV2["sources"] = [];
@@ -586,6 +591,21 @@ export class PackIconCollectionWorkspaceService {
       assets: workspace.assets,
       draftPackage: briefContentChanged ? null : workspace.draftPackage,
     });
+    return next;
+  }
+
+  async setDiscoveredInventory(
+    window: ReferenceBrowserWindow,
+    summary: PackBrowserIconInventorySummaryV2,
+  ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
+    const workspace = this.open.get(window);
+    if (!workspace) throw new Error("Open an icon Pack workspace before recording inventory.");
+    const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+      ...workspace.snapshot,
+      revision: workspace.snapshot.revision + 1,
+      discoveredInventory: structuredClone(summary),
+    });
+    await this.saveAndPublish(window, { ...workspace, snapshot: next });
     return next;
   }
 

@@ -387,6 +387,10 @@ export class PackIconCollectionStore {
     return path.join(this.root, hash(new TextEncoder().encode(workspaceId)));
   }
 
+  inventoryDirectory(workspaceId: string): string {
+    return path.join(this.workspaceDirectory(workspaceId), "inventory");
+  }
+
   private async ensureDirectory(directory: string): Promise<void> {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     if (!await this.isRegularDirectory(directory)) throw new Error("The icon Pack path is not a regular directory.");

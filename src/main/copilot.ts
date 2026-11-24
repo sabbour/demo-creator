@@ -946,7 +946,7 @@ export class CopilotService {
         return {
           state: "no-models",
           ready: false,
-          message: "No selectable Copilot models are available for this account. Auto is not supported.",
+          message: "No selectable Copilot models with structured output are available for this account. Auto is not supported.",
           models: [],
           ...(identity ? { account: identity } : {})
         };
@@ -2079,7 +2079,7 @@ export class CopilotService {
           } : {}),
           ...(sessionEventHandler ? { onEvent: sessionEventHandler } : {}),
           ...(onMessageDelta ? { streaming: true } : {}) }
-      ));
+      ), { taskName, modelId });
       void creating.then((created) => {
         if (!acceptingDeltas || this.abortRequested) {
           void created.disconnect().catch((error: unknown) => console.error("Late Copilot session cleanup failed:", { requestId: runId, error }));
@@ -2161,11 +2161,11 @@ export class CopilotService {
         ? this.sdkRequest(runId, "send", logging, () => session!.sendWithAttachments!(
             sendPrompt, schema, attachments,
             chatRequest ? unboundedSdkTimeoutMs : this.requestTimeoutMs,
-          ))
+          ), { taskName, modelId })
         : this.sdkRequest(runId, "send", logging, () => session!.sendAndWait(
             sendPrompt, schema,
             chatRequest ? unboundedSdkTimeoutMs : this.requestTimeoutMs,
-          ))]);
+          ), { taskName, modelId })]);
       const normalized = normalize(result);
       if (canvasRegistration && this.canvasOwner?.registration === canvasRegistration) {
         retainedCanvasOwner = true;
@@ -2242,7 +2242,11 @@ export class CopilotService {
   }
 
   private async sdkRequest<T>(
-    requestId: string, kind: "create-session" | "send", logging: { pending: boolean }, operation: () => Promise<T>
+    requestId: string,
+    kind: "create-session" | "send",
+    logging: { pending: boolean },
+    operation: () => Promise<T>,
+    metadata: { taskName?: string | undefined; modelId?: string | undefined } = {},
   ): Promise<T> {
     try {
       return await operation();
@@ -2251,7 +2255,7 @@ export class CopilotService {
       try { message = copilotErrorMessage(error, true); } catch { /* The SDK error is untrusted. */ }
       logging.pending = true;
       try {
-        await this.diagnostics.record(error, requestId, kind);
+        await this.diagnostics.record(error, requestId, kind, metadata);
       } catch {
         console.error(diagnosticLoggingNotices.failed);
         try { this.diagnosticLoggingFailureListener?.(); }
@@ -2727,7 +2731,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function toModelChoice(model: ModelInfo): ModelChoice | null {
-  if (typeof model.id !== "string" || !model.id || typeof model.name !== "string" || !model.name) {
+  if (!isRecord(model) ||
+      typeof model.id !== "string" || !model.id ||
+      typeof model.name !== "string" || !model.name) {
+    return null;
+  }
+  const capabilities = (model as unknown as Record<string, unknown>).capabilities;
+  if (!isRecord(capabilities) ||
+      !isRecord(capabilities.supports) ||
+      (capabilities.supports as Record<string, unknown>).structured_outputs !== true) {
     return null;
   }
   if (isRouterModel(model.id) || isRouterModel(model.name)) return null;
@@ -2738,11 +2750,13 @@ function toModelChoice(model: ModelInfo): ModelChoice | null {
         typeof effort === "string" && allowedEfforts.has(effort)
       )
     : [];
-  const rawContextWindow = model.capabilities?.limits?.max_context_window_tokens;
-  const maxContextWindowTokens = Number.isSafeInteger(rawContextWindow) && rawContextWindow > 0
+  const rawLimits = capabilities.limits;
+  const rawContextWindow = isRecord(rawLimits) ? rawLimits.max_context_window_tokens : undefined;
+  const maxContextWindowTokens = typeof rawContextWindow === "number" &&
+    Number.isSafeInteger(rawContextWindow) && rawContextWindow > 0
     ? rawContextWindow
     : undefined;
-  const supportsReasoningEffort = model.capabilities?.supports?.reasoningEffort === true;
+  const supportsReasoningEffort = capabilities.supports.reasoningEffort === true;
   const vision = modelImageCapabilities(model);
   const defaultReasoningEffort = supportsReasoningEffort &&
     typeof model.defaultReasoningEffort === "string" &&

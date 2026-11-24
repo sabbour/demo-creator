@@ -94,9 +94,9 @@ function modelInfo(
     id,
     name,
     capabilities: {
-      supports: { vision: false, reasoningEffort: false },
+      supports: { vision: false, reasoningEffort: false, structured_outputs: true },
       limits: { max_context_window_tokens: 10000 }
-    },
+    } as ModelInfo["capabilities"],
     ...(policyState ? { policy: { state: policyState, terms: "" } } : {})
   };
 }
@@ -1603,6 +1603,78 @@ test("model discovery excludes Auto/router entries and blocks them before SDK re
   }
 });
 
+test("model discovery includes only models with native structured output support", async () => {
+  const testDirectory = await makeTestDirectory();
+  const fake = new FakeClient();
+  fake.models = [
+    modelInfo("claude-sonnet", "Claude Sonnet"),
+    {
+      ...modelInfo("structured-false", "Structured false"),
+      capabilities: {
+        supports: {
+          vision: false,
+          reasoningEffort: false,
+          structured_outputs: false
+        },
+        limits: { max_context_window_tokens: 10000 }
+      }
+    } as unknown as ModelInfo,
+    {
+      ...modelInfo("structured-omitted", "Structured omitted"),
+      capabilities: {
+        supports: { vision: false, reasoningEffort: false },
+        limits: { max_context_window_tokens: 10000 }
+      }
+    },
+    {
+      id: "capabilities-omitted",
+      name: "Capabilities omitted"
+    } as ModelInfo
+  ];
+  const service = new CopilotService(testDirectory.path, () => fake);
+  try {
+    const status = await service.check();
+    assert.equal(status.ready, true);
+    assert.deepEqual(status.models.map(({ id }) => id), ["claude-sonnet"]);
+    assert.equal(service.isModelAvailable("structured-false"), false);
+    assert.equal(service.isModelAvailable("structured-omitted"), false);
+    assert.equal(service.isModelAvailable("capabilities-omitted"), false);
+  } finally {
+    await service.stop();
+    await testDirectory.cleanup();
+  }
+});
+
+test("model discovery reports no models when native structured output is unavailable", async () => {
+  const testDirectory = await makeTestDirectory();
+  const fake = new FakeClient();
+  fake.models = [
+    {
+      ...modelInfo("gemini-4-argon", "Gemini 4 Argon"),
+      capabilities: {
+        supports: { vision: true, reasoningEffort: true },
+        limits: { max_context_window_tokens: 10000 }
+      }
+    },
+    {
+      id: "missing-capabilities",
+      name: "Missing capabilities"
+    } as ModelInfo
+  ];
+  const service = new CopilotService(testDirectory.path, () => fake);
+  try {
+    const status = await service.check();
+    assert.deepEqual(status.models, []);
+    assert.equal(status.state, "no-models");
+    assert.equal(status.ready, false);
+    assert.equal(status.message, "No selectable Copilot models with structured output are available for this account. Auto is not supported.");
+    assert.equal(service.isModelAvailable("gemini-4-argon"), false);
+  } finally {
+    await service.stop();
+    await testDirectory.cleanup();
+  }
+});
+
 test("readiness checks coalesce and publish only the final stored account identity", async () => {
   const directory = await makeTestDirectory();
   const fake = new FakeClient();
@@ -2571,13 +2643,24 @@ test("SDK failures write safe diagnostics and report logging failures", async ()
         { code: -32603, data: { message: "The service timed out." } },
       ), true), "The Copilot runtime timed out. Retry the request.");
     });
-    await assert.rejects(() => service.generate("prompt secret", "model-live"), {
+    await assert.rejects(() => service.generateWelcomeProject("prompt secret", "model-live"), {
       message: copilotRequestFailedMessage
     });
     const log = await readFile(path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8");
-    assert.equal(JSON.parse(log).code, "ECONNRESET");
-    assert.equal(JSON.parse(log).httpStatus, 503);
+    const record = JSON.parse(log);
+    assert.equal(record.code, "ECONNRESET");
+    assert.equal(record.httpStatus, 503);
+    assert.equal(record.taskName, "demo-welcome-setup");
+    assert.equal(record.modelId, "model-live");
     assert.doesNotMatch(log, /prompt|secret|Authorization|Bearer|token/);
+    await assert.rejects(() => service.generate("Description.", "model-live"), {
+      message: copilotRequestFailedMessage
+    });
+    const sendWithoutTask = (await readFile(path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8"))
+      .trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(sendWithoutTask[1].operation, "send");
+    assert.equal("taskName" in sendWithoutTask[1], false);
+    assert.equal(sendWithoutTask[1].modelId, "model-live");
     fake.createSession = async () => {
       throw Object.assign(new Error("private cookie and URL"), { response: { status: 429 }, code: -32603 });
     };
@@ -2586,9 +2669,11 @@ test("SDK failures write safe diagnostics and report logging failures", async ()
     });
     const records = (await readFile(path.join(directory.path, "diagnostics", "copilot.jsonl"), "utf8"))
       .trim().split("\n").map(line => JSON.parse(line));
-    assert.equal(records[1].operation, "create-session");
-    assert.equal(records[1].httpStatus, 429);
-    assert.equal(records[1].rpcCode, -32603);
+    assert.equal(records[2].operation, "create-session");
+    assert.equal(records[2].httpStatus, 429);
+    assert.equal(records[2].rpcCode, -32603);
+    assert.equal("taskName" in records[2], false);
+    assert.equal(records[2].modelId, "model-live");
     assert.equal(copilotErrorMessage(new Error(
       `${copilotRequestFailedMessage} Local diagnostic logging failed.`
     )), `${copilotRequestFailedMessage} Local diagnostic logging failed.`);
@@ -3723,11 +3808,15 @@ test("deadline reports a pending diagnostic and a later write failure is safely 
   }));
   const record = CopilotDiagnostics.prototype.record;
   t.mock.method(CopilotDiagnostics.prototype, "record", async function (
-    this: CopilotDiagnostics, error: unknown, requestId: string, operation: "create-session" | "send"
+    this: CopilotDiagnostics,
+    error: unknown,
+    requestId: string,
+    operation: "create-session" | "send",
+    metadata?: { taskName?: string; modelId?: string },
   ) {
     started.resolve();
     await gate.promise;
-    return record.call(this, error, requestId, operation);
+    return record.call(this, error, requestId, operation, metadata);
   });
   const consoleError = t.mock.method(console, "error", () => {});
   try {

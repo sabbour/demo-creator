@@ -19,10 +19,10 @@ import { makeTestDirectory, sampleProject } from "./helpers.js";
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const visionModel: ModelInfo = {
   id: "gpt-6.1-sol", name: "Synthetic verified image model",
-  capabilities: { supports: { vision: true, reasoningEffort: false },
+  capabilities: { supports: { vision: true, reasoningEffort: false, structured_outputs: true },
     limits: { max_context_window_tokens: 10000,
       vision: { supported_media_types: ["image/png"], max_prompt_images: 2, max_prompt_image_size: 10000 } } }
-};
+} as unknown as ModelInfo;
 
 async function fixture() {
   const directory = await makeTestDirectory();
@@ -331,8 +331,8 @@ test("native DOCX chat sends exact opaque blobs only on the verified available m
   const f = await fixture();
   try {
     f.client.listModels = async () => [{ ...visionModel, capabilities: {
-      supports: { vision: false, reasoningEffort: false }, limits: { max_context_window_tokens: 10000 }
-    } }];
+      supports: { vision: false, reasoningEffort: false, structured_outputs: true }, limits: { max_context_window_tokens: 10000 }
+    } as ModelInfo["capabilities"] }];
     await f.copilot.check();
     const source = path.join(f.directory.path, "original.docx");
     const bytes = Buffer.from("opaque fixture bytes, never extracted");

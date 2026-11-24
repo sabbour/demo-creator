@@ -491,6 +491,8 @@ copilot.setBrowserToolsProvider((taskName) => {
       ? [
           ...(browserAgentControls.get(mainWindow.id)?.packTools(owner) ?? []),
           ...canvasTools,
+          ...packWorkspaces.acquisitionTools(referenceWindow),
+          ...packWorkspaces.componentEvidenceTools(referenceWindow),
           ...packWorkspaces.workspaceTools(referenceWindow),
           ...packWorkspaces.iconWorkspaceTools(referenceWindow),
         ]
@@ -675,6 +677,10 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
     return existsSync(directory) ? directory : app.getPath("userData");
   },
   captureBrowser: (window, browserId) => referenceBrowser.captureLocal(window, browserId),
+  getSharedBrowserId: (window) =>
+    getBrowserAgentControl(window as BrowserWindow).state().browserId,
+  getDiscoveredInventory: async (window, inventoryHash) =>
+    getBrowserAgentControl(window as BrowserWindow).storedInventorySummary(inventoryHash),
   decodeImage: (bytes) => {
     try {
       const image = nativeImage.createFromBuffer(Buffer.from(bytes));
@@ -1373,6 +1379,10 @@ function createWindow(): void {
       referenceBrowser.ownedControlTargetAddress(window as ReferenceBrowserWindow, browserId),
     getOwnerToken: browserOwnerToken,
     getRequestSignal: () => copilot.currentRequestSignal(),
+    inventoryDirectory: (owner) =>
+      owner.id.startsWith("icon-workspace-")
+        ? packIconCollectionStore.inventoryDirectory(owner.id)
+        : packStore.inventoryDirectory(owner.id, owner.id.startsWith("intake-") ? "intake" : "workspace"),
     onViewportChanged: (browserId) =>
       referenceBrowser.viewportChanged(window as ReferenceBrowserWindow, browserId),
     requestOriginApproval: ({ origin, signal }) =>

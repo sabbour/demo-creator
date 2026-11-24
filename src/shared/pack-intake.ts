@@ -74,7 +74,8 @@ export const packIntakeStateSchemaV1 = z.strictObject({
 export type PackIntakeStateV1 = z.infer<typeof packIntakeStateSchemaV1>;
 
 export const packIntakeResponseSchemaV1 = z.strictObject({
-  message: z.string().trim().min(1).max(16_384),
+  message: z.string().trim().min(1).max(16_384)
+    .describe("Real user-facing text. Set changeSet to null when no workspace change is proposed. Never emit placeholder text."),
   kind: z.enum(["components", "icons"]).optional(),
   scope: z.strictObject({
     kind: z.enum(["components", "icons"]).optional(),
@@ -85,9 +86,9 @@ export const packIntakeResponseSchemaV1 = z.strictObject({
     intendedContents: z.string().trim().min(1).max(4096).nullable().optional(),
   }),
   changeSet: z.strictObject({
-    summary: z.string().trim().min(1).max(2048),
+    summary: z.string().trim().min(1).max(2048).describe("A meaningful summary of the proposed workspace change."),
     change: packIconAcquisitionChangeSchemaV2,
-  }).nullable().optional(),
+  }).nullable().optional().describe("Set changeSet to null when no workspace change is proposed. Never emit placeholder text."),
   choice: packChoiceSpecSchemaV1.nullable().optional(),
   a2uiMessages: z.array(z.string().max(64 * 1024)).max(32),
 });

@@ -110,6 +110,17 @@ export const packIconCollectionWorkspaceSnapshotSchemaV2 = z.strictObject({
     total: z.number().int().positive(),
     sourceLabel: packTextSchema,
   }).nullable().optional(),
+  discoveredInventory: z.strictObject({
+    pageUrl: z.string().url(),
+    inventoryHash: packHashSchema,
+    totalCount: z.number().int().nonnegative(),
+    uniqueContentCount: z.number().int().nonnegative(),
+    expectedTotal: z.number().int().nonnegative().nullable(),
+    countGap: z.number().int().nonnegative().nullable(),
+    partial: z.boolean(),
+    unresolvedTargets: z.array(z.unknown()).max(4096),
+    discoveredAt: z.iso.datetime({ offset: true }),
+  }).nullable().optional(),
   findings: z.array(packIconWorkspaceFindingSchemaV2).max(packLimitsIconCollectionV2.diagnostics),
 });
 export type PackIconCollectionWorkspaceSnapshotV2 = z.infer<typeof packIconCollectionWorkspaceSnapshotSchemaV2>;

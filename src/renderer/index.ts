@@ -16740,6 +16740,9 @@ async function updateCopilotStatus(explicitRetry: boolean, preferenceLoaded: boo
       selectedModelId = selected.modelId;
       selectedReasoningEffort = selected.reasoningEffort;
       chatModelSelectionRestored ||= preferenceLoaded;
+    } else if (!modelChoices.some(model => model.id === selectedModelId)) {
+      selectedModelId = "";
+      selectedReasoningEffort = "";
     }
     copilotStatusMessage = result.message;
     copilotStatusIsError = !result.ready;

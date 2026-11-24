@@ -49,7 +49,7 @@ class InspectableClient implements DraftClient {
     return [{
       id: "model-live",
       name: "Live model",
-      capabilities: { supports: { vision: false, reasoningEffort: false }, limits: { max_context_window_tokens: 10_000 } },
+      capabilities: { supports: { vision: false, reasoningEffort: false, structured_outputs: true }, limits: { max_context_window_tokens: 10_000 } } as ModelInfo["capabilities"],
     }];
   }
   async createSession(config: SessionConfig): Promise<DraftSession> {
@@ -144,6 +144,9 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "browser_snapshot",
       "browser_icon_candidates",
       "browser_discover_icon_inventory",
+      "pack_inventory_status",
+      "pack_request_download",
+      "pack_capture_evidence",
       "browser_click",
       "browser_type",
       "browser_press",
@@ -202,7 +205,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack-icon-target",
       "pack-shared-browser",
     ]);
-    assert.equal(packIcons.tools.length, 22);
+    assert.equal(packIcons.tools.length, 24);
     assert.deepEqual(packIcons.tools.map((tool) => tool.name).slice(-5), [
       "pack_workspace_list",
       "pack_workspace_read",
@@ -244,6 +247,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "pack_workspace_write",
       "pack_build",
     ]);
+    assert.ok(packComponents.tools.some((tool) => tool.name === "pack_capture_evidence"));
   } finally {
     await dir.cleanup();
   }
