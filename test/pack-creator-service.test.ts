@@ -126,9 +126,17 @@ test("stale preview cleanup failures are reported without changing the new works
     const previousError = console.error;
     console.error = (message) => { reports.push(message); };
     try {
-      const updated = service.updateBrief(workspace.brief, makeBinding(workspace));
-      await Promise.resolve();
+      const updated = service.updateBrief({
+        ...workspace.brief,
+        request: `${workspace.brief.request} Updated scope.`,
+      }, makeBinding(workspace));
+      for (let attempt = 0; attempt < 20 && cleanupCalls === 0; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
       assert.equal(cleanupCalls, 1);
+      for (let attempt = 0; attempt < 20 && reports.length === 0; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
       assert.deepEqual(reports, ["Pack preview cleanup could not be confirmed."]);
       assert.equal(service.currentSnapshot().revision, updated.revision);
       assert.equal(service.currentSnapshot().preview.status, "not-run");

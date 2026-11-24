@@ -64,8 +64,8 @@ test("close flush waits for settings writes, including a write still loading", a
 });
 
 test("the app close lifecycle waits for the real settings store with or without a window", async () => {
-  const source = await readFile(path.join("src", "main", "index.ts"), "utf8");
-  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const source = await readFile(path.join("src", "main", "app.ts"), "utf8");
+  const file = ts.createSourceFile("app.ts", source, ts.ScriptTarget.Latest, true);
   const declaration = file.statements.find(statement =>
     ts.isFunctionDeclaration(statement) && statement.name?.text === "flushForClose");
   assert.ok(declaration);

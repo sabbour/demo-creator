@@ -125,6 +125,18 @@ Capture sealed Browser evidence under the unsaved draft with CAP-22 and CAP-23. 
 
 **Decision:** ADR 0023 remains Proposed. Acceptance is Planned.
 
+#### 2026-11-24T03:48:48.428-08:00: One website approval per site per Pack
+
+**By:** Ahmed Sabbour (user decision)
+**What:** Use one approval per external website per Pack ("One approval per site per Pack"). Approving a site once in Chat covers opening the site, loading its redirects and asset/CDN hosts, discovering icons or components, downloading Pack files, and reopening the Pack later. Do not show repeated browser-origin modals across setup, workspace transition, or draft reopen, and do not show a second download approval card for an already-approved Pack source.
+**References:** `docs/specs/product-packs.md`, `docs/specs/sandboxed-pack-agent-tools.md`, `src/main/browser-agent-control.ts`, `src/main/pack-creator-workspace.ts`
+**Why:** User selected "One approval per site per Pack (Recommended)" to eliminate repeated browser and download prompts while keeping one host-enforced permission check per site per Pack.
+
+#### 2026-11-24T11:07:23.692-08:00: User directive — Finish iconcloud.design Icon Pack end-to-end before Azure Portal
+**By:** Ahmed Sabbour (via Copilot)
+**What:** Do not run synthetic throwaway component pack scenarios (such as Contoso dashboard). First make sure generating an icon set Pack from `https://iconcloud.design` works completely end-to-end; move to the next scenario (`Azure Portal`) after `iconcloud.design` succeeds.
+**Why:** User request — captured for team memory
+
 ## Governance
 
 - All meaningful changes require team consensus

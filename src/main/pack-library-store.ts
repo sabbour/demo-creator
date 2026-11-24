@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, lstat, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, lstat, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
   packLimitsV1,
@@ -42,6 +42,13 @@ export interface PackLibraryFileSystem {
     isSymbolicLink(): boolean;
     size: number;
   }>;
+  stat?(path: string): Promise<{
+    isDirectory(): boolean;
+    isFile(): boolean;
+    isSymbolicLink(): boolean;
+    size: number;
+  }>;
+  realpath?(path: string): Promise<string>;
   readFile(path: string): Promise<Buffer>;
   writeFile(path: string, data: Uint8Array, options: { flag: "wx"; mode?: number }): Promise<void>;
   rename(oldPath: string, newPath: string): Promise<void>;
@@ -73,6 +80,8 @@ const nodeFileSystem: PackLibraryFileSystem = {
   mkdir: (directory, options) => mkdir(directory, options),
   readdir: async (directory) => readdir(directory, { withFileTypes: true }),
   lstat: (file) => lstat(file),
+  stat: (file) => stat(file),
+  realpath: (file) => realpath(file),
   readFile: (file) => readFile(file),
   writeFile: (file, bytes, options) => writeFile(file, bytes, options),
   rename: (from, to) => rename(from, to),
@@ -707,16 +716,45 @@ export class PackLibraryStore {
     }
   }
 
+  private async resolveLibraryRoot(createIfMissing: boolean): Promise<string> {
+    if (createIfMissing) {
+      await this.fileSystem.mkdir(this.root, { recursive: true, mode: 0o700 });
+    }
+    if (this.fileSystem.realpath && this.fileSystem.stat) {
+      const canonicalRoot = await this.fileSystem.realpath(this.root);
+      const info = await this.fileSystem.stat(canonicalRoot);
+      if (!info.isDirectory()) {
+        throw new Error("The Pack library path is not a regular directory.");
+      }
+      return canonicalRoot;
+    }
+    const info = await this.fileSystem.lstat(this.root);
+    if (info.isSymbolicLink() || !info.isDirectory()) {
+      throw new Error("The Pack library path is not a regular directory.");
+    }
+    return path.resolve(this.root);
+  }
+
   private async ensureDirectory(directory: string): Promise<void> {
     const absolute = path.resolve(directory);
-    const root = path.parse(absolute).root;
-    let current = root;
-    for (const segment of absolute.slice(root.length).split(path.sep).filter(Boolean)) {
+    const relative = path.relative(this.root, absolute);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) {
+      throw new Error("The Pack library path is outside the library root.");
+    }
+    const canonicalRoot = await this.resolveLibraryRoot(true);
+    let current = this.root;
+    for (const segment of relative.split(path.sep).filter(Boolean)) {
       current = path.join(current, segment);
       await this.fileSystem.mkdir(current, { recursive: true, mode: 0o700 });
       const info = await this.fileSystem.lstat(current);
       if (info.isSymbolicLink() || !info.isDirectory()) {
         throw new Error("The Pack library path is not a regular directory.");
+      }
+      if (this.fileSystem.realpath) {
+        const canonicalChild = await this.fileSystem.realpath(current);
+        if (!isWithinCanonicalRoot(canonicalRoot, canonicalChild)) {
+          throw new Error("The Pack library path is not a regular directory.");
+        }
       }
     }
   }
@@ -724,13 +762,23 @@ export class PackLibraryStore {
   private async isRegularDirectory(directory: string): Promise<boolean> {
     try {
       const absolute = path.resolve(directory);
-      const root = path.parse(absolute).root;
-      let current = root;
-      for (const segment of absolute.slice(root.length).split(path.sep).filter(Boolean)) {
+      const relative = path.relative(this.root, absolute);
+      if (relative.startsWith("..") || path.isAbsolute(relative)) {
+        throw new Error("The Pack library path is outside the library root.");
+      }
+      const canonicalRoot = await this.resolveLibraryRoot(false);
+      let current = this.root;
+      for (const segment of relative.split(path.sep).filter(Boolean)) {
         current = path.join(current, segment);
         const info = await this.fileSystem.lstat(current);
         if (info.isSymbolicLink() || !info.isDirectory()) {
           throw new Error("The Pack library path is not a regular directory.");
+        }
+        if (this.fileSystem.realpath) {
+          const canonicalChild = await this.fileSystem.realpath(current);
+          if (!isWithinCanonicalRoot(canonicalRoot, canonicalChild)) {
+            throw new Error("The Pack library path is not a regular directory.");
+          }
         }
       }
       return true;
@@ -747,10 +795,26 @@ export class PackLibraryStore {
       if (info.isSymbolicLink() || !info.isFile() || info.size > packLimitsV1.outputBytes) {
         throw new Error("A Pack library file is not a regular bounded file.");
       }
+      if (this.fileSystem.realpath && this.fileSystem.stat) {
+        const canonicalRoot = await this.fileSystem.realpath(this.root);
+        const canonicalFile = await this.fileSystem.realpath(file);
+        if (!isWithinCanonicalRoot(canonicalRoot, canonicalFile)) {
+          throw new Error("A Pack library file is not a regular bounded file.");
+        }
+      }
       return await this.fileSystem.readFile(file);
     } catch (error) {
       if (isMissing(error)) return null;
       throw error;
     }
   }
+}
+
+function isWithinCanonicalRoot(canonicalRoot: string, canonicalTarget: string): boolean {
+  const normalize = (value: string) =>
+    process.platform === "win32" ? value.toLowerCase() : value;
+  const root = normalize(path.resolve(canonicalRoot));
+  const target = normalize(path.resolve(canonicalTarget));
+  const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+  return target === root || target.startsWith(prefix);
 }

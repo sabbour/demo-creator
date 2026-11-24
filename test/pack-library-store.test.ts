@@ -979,3 +979,44 @@ test("component Pack acceptance rejects a latest icon collection version", async
     /component Pack cannot follow an accepted icon collection/i,
   );
 });
+
+test("PackLibraryStore succeeds when userData sits beneath a junction while rejecting symlinks inside the library", async (t) => {
+  const { executableDraft } = await makeExecutableFixture();
+  const base = path.join(process.cwd(), `.pack-library-junction-test-${randomUUID()}`);
+  const realParent = path.join(base, "real-root");
+  const junctionParent = path.join(base, "junction-root");
+  const userData = path.join(junctionParent, "userData");
+  await fs.mkdir(realParent, { recursive: true });
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+
+  await fs.symlink(realParent, junctionParent, process.platform === "win32" ? "junction" : "dir");
+  const library = new PackLibraryStore(userData);
+  const contentHash = computePackContentHash(
+    new TextEncoder().encode(executableDraft.manifestYaml),
+    executableDraft.manifest.files,
+    sha256,
+  );
+  const accepted = await library.accept(
+    executableDraft,
+    contentHash,
+    "local-author",
+    "2026-01-01T00:00:00.000Z",
+  );
+  assert.equal(accepted.packId, executableDraft.manifest.identity.packId);
+  const listed = await library.listRecords();
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]?.contentHash, contentHash);
+  const loaded = await library.load(accepted.packId, accepted.version);
+  assert.equal(loaded?.record.contentHash, contentHash);
+
+  // A symlink/junction placed *inside* the library root pointing outside is still rejected.
+  const outsideDir = path.join(base, "outside");
+  await fs.mkdir(outsideDir, { recursive: true });
+  const key = sha256(new TextEncoder().encode(JSON.stringify([accepted.packId, accepted.version])));
+  const escapingEntry = path.join(userData, "pack-library", "packages", key, "escape");
+  await fs.symlink(outsideDir, escapingEntry, process.platform === "win32" ? "junction" : "dir");
+  await assert.rejects(
+    library.load(accepted.packId, accepted.version),
+    /link or reparse|undeclared/i,
+  );
+});

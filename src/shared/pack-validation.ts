@@ -340,7 +340,7 @@ export function validatePackCandidateOutput(value: unknown, selection: PackCandi
     if (finding.path !== null) requireThat(candidate.files.some((f) => f.path === finding.path), "findings.path", "Unknown file.");
   }
   for (const component of candidate.components) {
-    if (component.evidenceIds.length === 0) requireThat(candidate.findings.some((f) =>
+    if (selection.evidenceIds.length > 0 && component.evidenceIds.length === 0) requireThat(candidate.findings.some((f) =>
       f.code === "required-evidence" && f.severity !== "info" && (f.componentId === null || f.componentId === component.componentId)),
     "components.evidenceIds", `Missing evidence finding for "${component.componentId}".`);
   }
@@ -739,6 +739,7 @@ export function packEvidenceGapsV1(
   manifest: Pick<PackManifestV1, "productBuild" | "components" | "references" | "compatibility">,
 ): string[] {
   const gaps: string[] = [];
+  if (manifest.references.length === 0) return gaps;
   const build = manifest.productBuild.status === "captured" ? manifest.productBuild.value : null;
   const productReceipts = manifest.references.filter((receipt) =>
     ["screenshot", "dom", "styles"].includes(receipt.representation) && receipt.renderProfile !== null);

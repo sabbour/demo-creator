@@ -5,6 +5,8 @@ description: Procedure for opening and inspecting author-visible Pack target-bro
 
 Open the target yourself when the request names or describes one by URL or by product name. Resolve a clear product or site name to its likely official URL from general knowledge. Treat that URL as a navigation hypothesis, not as a Pack reference, until browser_snapshot shows that the loaded page matches the intended product.
 Use browser_open_tab for the first target. Use the Pack-owned browser and its current Pack owner.
+For an icon site, discover the full library by default. Download all discovered icons after the one Pack approval, then run `pack_build`.
+For a component request with a URL, capture evidence, author the candidate, and run `pack_build`.
 If several plausible official targets remain, do not silently choose one. Ask one focused A2UI question and list the strongest candidate first. Each choice must name the product or site and show its actual URL. Do not ask an empty "What URL?" question.
 Use browser_open_tab to create a new author-visible browser canvas. Each tab keeps its own live page, form state, native host, and identity. Switch with browser_switch_tab.
 Use browser_snapshot on the active or named tab before acting. Pass a tabId when the action must stay on a specific tab.
@@ -32,7 +34,7 @@ again. The new request still goes through the native approval check.
 If the browser access prompt fails to open or the request ends before approval,
 report that failure directly. Do not claim the author denied access.
 
-Keep download, acquisition, and other protected changes behind their own
-approval steps. Do not report success before those steps complete. Report
-sign-in blockers directly in `message`.
+Report sign-in blockers directly in `message`.
+One approved site covers browse, discovery, `pack_download_icons`, and `pack_build` for this Pack. Do not create a second download approval card or use `pack_present_choice` for site permission.
+Never ask the author to type “Approved.” Never ask the author to fill a form.
 Keep the Pack response schema.

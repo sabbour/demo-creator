@@ -289,7 +289,7 @@ The following capability contracts apply this shared rule:
 | --- | --- | --- |
 | Welcome and project creation | CHAT-55 and CHAT-64 through CHAT-68 below | Replace the standalone setup-form placement with A2UI in Chat bound to a project-setup Canvas. Retain required name/description validation, explicit Create, folder selection, and guarded creation. |
 | Project, edition, and reference authoring | [Demo authoring pipeline](./demo-authoring-pipeline.md) and CHAT-34/54 | Use Canvas editors and contextual A2UI over the same typed operations, source revisions, and review boundaries. |
-| Pack creation, reference collection, and icon setup | [PACK-25 and PACK-37 through PACK-43](./product-packs.md#pack-creator-workflow-accepted) | Preserve Chat → A2UI → Pack Canvas for component and icon workflows, reference URLs, source details, and rights data. Keep explicit scope confirmation before generation and separate draft/library acceptance. |
+| Pack creation, reference collection, and icon setup | [PACK-37 through PACK-45](./product-packs.md#pack-37--gather-and-confirm-scope-in-pack-chat) | Use **New Pack** for both Pack types. Chat and the live Pack Canvas share scope, sources, and rights. Main creates the workspace from the minimum scope. Draft and library acceptance stay separate. |
 | Settings, connections, and prerequisites | [Setup and connections](./setup-and-connections-wizard.md) | Present progressive A2UI setup in Chat with a bound Settings/connection Canvas, rather than a static wizard or settings form. Preserve sign-in, secrets, cost disclosure, and resource approvals. |
 | Capture and evidence | [Live capture browser](./live-capture-browser.md) | Drive app-owned setup and review through Chat/A2UI and bound task state while retaining native browser controls, takeover, exact-byte selection, and Send boundaries. |
 | Validation, render, publish, and delivery | [Quality gates](./quality-gates.md) and [Render and delivery](./render-and-delivery.md) | Gather workflow inputs in Chat/A2UI, reflect edits and actual results in Canvas, and retain deterministic gates and explicit external-effect approvals. |
@@ -347,8 +347,9 @@ paths. Pack shows live activity; project chat streams reply text.
   and take control for sign-in. The agent never enters credentials, codes, or
   payment details. The Pack browser supports at most four tabs, opens only HTTP
   or HTTPS targets, and closes only tabs the agent opened. Source proposals
-  retain the inspected page URL. Host confirmation still controls capture,
-  acquisition, rights, validation, build, preview, and acceptance.
+  retain the inspected page URL. Main enforces site approval and runs
+  permitted capture, acquisition, build, and preview in the same task.
+  Authors decide source rights and library acceptance separately.
   Pack intake has canvas, icon-target, website-target, and target-browser
   skills. Icon Chat has canvas, icon-target, and target-browser skills.
   Component Chat has canvas, website-target, and target-browser skills.
@@ -453,16 +454,15 @@ define the inputs, evidence, build, and save rules.
   identifies several plausible targets. With file inputs and no web target,
   work in the Resource Canvas. Use the current project browser profile for
   Windows single sign-on (SSO) and Pack's desktop viewport presets.
-  Extend the Pack origin gate in `src/main/browser-agent-control.ts` and
-  `src/main/browser-agent-ipc.ts` to Resource owners. Require the active
+  Use the Resource origin gate in `src/main/browser-agent-control.ts` and
+  `src/main/browser-agent-ipc.ts`. Require the active
   Resource-session share and native approval for the exact origin: scheme,
   host, and port. First open, open-tab reuse, navigation, and cross-origin
   redirects go through this gate before Main reads the destination, returns
   its title or content, or acts there. A reused tab does not carry approval
   into the Resource session. Pause agent navigation at an unapproved
-  destination. When the approval callback is missing or the
-  [native dialog](./sandboxed-pack-agent-tools.md#host-tools-and-browser-approval)
-  cannot open, block access and report **Browser approval unavailable**.
+  destination. When the approval callback is missing or the native dialog
+  fails to open, block access and report **Browser approval unavailable**.
   When the author declines, report denial and stop work on that origin.
   Apply PIPE-RESOURCE-17's on-device redaction to all model-facing Browser
   results, including results from signed-in pages.
@@ -1502,6 +1502,38 @@ The optional Pack component/control context chip follows the binding and
 stale-target behavior in
 [Pack Creator](./product-packs.md#unified-pack-authoring-experience-accepted).
 Normal Send sends the disclosed request without a second approval.
+
+#### Pack choice and approval cards (Proposed)
+
+**Acceptance:** Planned. See [ADR 0024](../architecture/decisions/0024-agent-led-pack-creation-and-single-source-approval.md)
+in the [architecture overview](../architecture/overview.md#9-architecture-decisions)
+and [PACK-45](./product-packs.md#pack-45--inline-pack-choices-and-icon-setup-handoff).
+
+- Main stores the card under `(ownerId, choiceId)` with a content hash
+  that binds the displayed options and their exact payload. The stable
+  `ownerId` follows the Pack from setup to workspace and through reopen.
+  A click submits those IDs, the `optionId`, and the payload hash. Main
+  resolves the stored option, checks current authority, and reserves it
+  before starting work. `revision` and `expectedWorkspaceRevision` protect
+  state writes, not card identity.
+- Show cards beside their Pack Chat messages, including while Browser is
+  visible. A choice click submits immediately. When the choice sends a
+  model turn, show the answer and inputs on the card before activation.
+  Execute local choices and site approvals on the host. Remove
+  `outboundDisclosure` boilerplate from choice cards; keep the exact
+  request inputs at the action that sends them.
+- A card moves from `pending` to `resolving` to `resolved`. A failed or
+  superseded card becomes `stale`. Disable its old options, state the
+  reason, and offer a named action to refresh the choice or retry the
+  affected stage. Reissue a card with a new `choiceId` when the retry needs
+  a new decision. Ignore duplicate clicks and unrelated revision updates.
+  On reopen, restore the card history; mark interrupted decisions `stale`
+  when the owning operation is no longer active.
+- Under CHAT-70, pause affected active work when the author commits a
+  changed Canvas value. Compare the normalized committed value to the
+  previous value. Focus loss (`blur`) with the same value and agent
+  updates reflected into the Canvas leave the request running. Preserve
+  the author's changed value for a fresh Send.
 
 #### Unified composer
 
@@ -4123,6 +4155,8 @@ Failure and recovery checks remain Planned.
 | Criterion | How to verify | State or evidence |
 | --- | --- | --- |
 | Every app workflow uses Chat/A2UI and a bound Canvas, with no static data-entry forms (CHAT-69). | Inventory Welcome, project/edition/reference authoring, component and icon Pack creation/refinement, Settings/connections/prerequisites, capture/evidence, validation, render, publish, and delivery. Cover reference URLs before and after Pack creation, icon collection scope/source/rights, optional paths, and recovery. Reject static data-entry forms and required raw schema entry; retain host action and approval controls. Exercise keyboard and screen-reader input, narrow layouts, typed replies, and direct Canvas editing. | Planned |
+| Pack cards keep identity through unrelated state updates. | Resolve a card after a revision change. Submit a duplicate, wrong owner, or changed payload. Fail a resolution and offer a fresh retry from the stale card. Count one model dispatch for a model-facing choice click. | Planned |
+| Pack Canvas pauses affected work on a changed author value. | During an active request, blur an unchanged value, reflect an agent update, and commit a different author value. Keep the first two running. Pause affected work in the third case and preserve the edit for Send. | Planned |
 | Chat/A2UI and Canvas share one versioned task state, preserve conflicts, and send current permitted state to the agent before its next action (CHAT-70). | Edit through each view and inspect the other view and the next agent-visible state. Edit while planning, a tool call, or generation is pending; hold dependent dispatch, reject stale results, and preserve newer and conflicting values. Assert that editing or resolving a conflict never automatically replans, resends, or restarts generation. The author's explicit Send resumes with current permitted state after disclosure and preflight. Cover unsaved edits, owner switches, duplicate/out-of-order updates, failed synchronization, and stale A2UI. | Planned |
 | Missing or ambiguous input produces focused questions without inventing scope (CHAT-71). | Start incomplete and broad requests in each workflow. Answer through A2UI, typed Chat, and Canvas; assert confirmed answers are reused, optional inputs stay optional, suggestions remain distinct, and dependent work pauses without blocking conversation or losing a draft. | Planned |
 | Two-way binding preserves exact disclosure and host-held approval boundaries (CHAT-70/72). | Make Canvas edits outside an active request's disclosed payload; assert no automatic Send or hidden tool-result context and a paused next action with a fresh disclosed request path. Exercise changed approval inputs, denied permissions, normal-mode acceptance, credentials, capture, rights, validation, library acceptance, publish, and destructive decisions. Invalid or stale actions perform no protected effect. | Planned |
@@ -4239,7 +4273,7 @@ with no pending proposal. CHAT-60/61 define follow-up payload assertions.
 | Editor review retains the separate Changes view's functions (amended CHAT-49). | Use a candidate with added, changed, removed, moved, and moved-and-edited items. Verify grouped filtering, complete values, counts, Before/Proposed and Before/Saved labels, Next/Previous, and inline field/order decorations. Test no matches, collapsed parents, removed-item fallback, retained applied review, and no-change results. Follow Chat and batch review links, close the list, and close the edition; check opener focus and unchanged candidate/source. | Planned |
 | Consolidated review preserves whole-set authority and recovery (amended CHAT-49). | Assert explicit inline approval before normal-mode Apply, whole-batch controls only in Chat, guarded Undo, and a pending-proposal gate on Mark reviewed. Exercise duplicate gestures, dirty or local form buffers, stale revision, failed source save, failed metadata save, and expired Undo. Preserve the existing source-first order, atomic whole-set save, other editions, and exact stored component references. | Planned |
 | Question and no-change responses are honest and actionable across Project and Pack Chat (CHAT-57, 60–61). | For description-only generation, test the question variant without a Story, a replacement identical to the saved Story, and an empty replacement that removes every cue. Reject mixed, malformed, and incomplete variants; verify the saved Story is not sent. Show no review action for a question or no-op. For deletion with and without a matching grant, verify the actual pending diff is reviewable and no Apply occurs before explicit inline acceptance. Verify Remember does not accept a later change, denial causes no mutation, and stale revision, cancellation, and guarded Undo remain safe. Autopilot remains disabled until separately delivered; test that only its future explicit enablement can permit automatic Apply and does not imply review. With a pending Story candidate, send a disclosed CHAT-61 refinement and assert its replacement/retention rules. With an unaccepted Pack draft, send a refinement after the prior request ends and check owner, revision, and acceptance safeguards. Use **Use reply context**, edit the inserted text, and Send; compare the exact input with the visible message and CHAT-60/61's disclosed history/proposal fields. Change or remove the saved description, switch project or edition, exceed the composer limit, and test existing unsent text. Exercise the action for a Pack brief without evidence; switch Packs before and during delayed insertion, including switching back, and verify no stale content is inserted. Confirm context insertion causes no request or mutation, and no extra Send approval occurs. Check keyboard access and screen-reader status without moving focus. | Planned |
-| Question-only A2UI answers are explicit, scoped, and safe (CHAT-57). | Exercise Project draft, single and batch Chat, and Pack question variants with no Story, editions, or Pack candidate. Validate question/answer controls and reject mixed, malformed, oversized, empty, unsupported, or executable content; show no `0 cues · 0 changes` or review action. Activate a valid answer without a candidate and assert one disclosed request with a fresh owner, exact answer, no extra Send approval, and no implicit history or evidence. Reject forged, stale, switched-owner, changed-revision, stopped, superseded, reopened, and replayed controls; preserve the answer on preflight failure. Verify a resulting proposal still needs separate inline acceptance. | Planned |
+| Question-only A2UI answers are explicit, scoped, and safe (CHAT-57). | Exercise Project and Pack question variants before a candidate exists. Reject malformed content, stale or foreign controls, and replay. Dispatch one disclosed request for a valid answer without a second Send. For Pack cards, change an unrelated revision and resolve the same card. Keep acceptance for later proposed changes separate. | Planned |
 | Normal-mode changes require inline acceptance even with remembered permission (CHAT-37 / PERM-9). | Test single and batch changes with no grant and with a matching remembered grant; require a fresh inline acceptance for each change set. Check Remember scope, denial, stale and replayed approvals, cancellation, and guarded Undo. Verify Autopilot is disabled until delivered and that only its future explicit enablement can permit automatic Apply under the same permission and validation checks. | Planned |
 | No-change diagnostics contain only approved safe facts (CHAT-57). | After event schema and privacy approval, test question and unchanged results with synthetic prompt, answer, and secret canaries. Assert only the fixed event, validated request ID, timestamp, and fixed outcome are recorded; reject extra fields and malformed IDs. Confirm no request failure is claimed and no prompt, answer, model output, or secret reaches diagnostics. | Planned |
 | Navigation respects project and edition ownership (CHAT-53, amended CHAT-48/49). | Open project details and References, then open edition-owned Editor review regions and restore old metadata. Confirm no peer project/reference/edition-navigation canvas tabs, no transferred canvas identity, and preserved edits/selection/scroll. | Planned |

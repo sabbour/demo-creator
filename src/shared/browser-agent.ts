@@ -12,6 +12,8 @@ export const browserAgentChannels = {
 export interface BrowserOriginApprovalRequest {
   requestId: string;
   origin: string;
+  ownerKind?: "pack" | "resource" | "reference";
+  packScopeKey?: string;
 }
 
 export interface BrowserAgentState {

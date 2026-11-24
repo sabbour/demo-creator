@@ -439,12 +439,16 @@ test("slash command keyboard controls accept, navigate, and close suggestions", 
 
 test("submitting /clear clears the session instead of sending a model request", async () => {
   let clearCalls = 0;
+  let stopCalls = 0;
   const context: TestContext = {
     packScreen: false,
     localVoiceController: null,
     chatMessageInput: { value: "/clear" },
     clearCurrentChat: async () => { clearCalls += 1; },
-    chatRequestActive: true
+    stopChatRequest: async () => { stopCalls += 1; },
+    isHomeDestination: () => false,
+    welcomeRequestActive: false,
+    chatRequestActive: false
   };
   const api = loadFunctions(rendererSource, [
     "isClearChatCommand",
@@ -453,6 +457,12 @@ test("submitting /clear clears the session instead of sending a model request", 
 
   await api.sendCurrentChatRequest();
   assert.equal(clearCalls, 1);
+  assert.equal(stopCalls, 0);
+
+  context.chatRequestActive = true;
+  await api.sendCurrentChatRequest();
+  assert.equal(clearCalls, 1);
+  assert.equal(stopCalls, 1);
 });
 
 test("Welcome Stop keeps a late response stale and preserves the message as interrupted", async () => {

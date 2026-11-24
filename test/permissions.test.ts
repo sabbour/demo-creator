@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
-import { PermissionService } from "../src/main/permissions.js";
+import { PackSiteApprovalStore, PermissionService } from "../src/main/permissions.js";
 import type {
   PermissionCapability,
   PermissionChoice,
@@ -497,4 +497,47 @@ test("audit records are local, bounded, and contain sanitized operation data", a
   } finally {
     await data.cleanup();
   }
+});
+
+test("PackSiteApprovalStore works across ancestor junctions, rejects symlinked permissions directory, and tracks deniedOrigins", async (t) => {
+  const root = path.join(process.cwd(), `.pack-approvals-junction-${randomUUID()}`);
+  const realUserData = path.join(root, "real-userdata");
+  const aliasUserData = path.join(root, "alias-userdata");
+  await mkdir(realUserData, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  await symlink(realUserData, aliasUserData, linkType);
+
+  const store = PackSiteApprovalStore.forUserData(aliasUserData);
+  await store.approve("intake:intake-1", "https://iconcloud.design/icons", "origin");
+  await store.approve("intake:intake-1", "https://cdn.iconcloud.design/icon.png", "asset");
+  await store.deny("intake:intake-1", "https://evil.test/login");
+
+  const reloaded = PackSiteApprovalStore.forUserData(aliasUserData);
+  assert.deepEqual(await reloaded.get("intake:intake-1"), {
+    origins: ["https://iconcloud.design"],
+    assetOrigins: ["https://cdn.iconcloud.design"],
+    deniedOrigins: ["https://evil.test"],
+  });
+  assert.deepEqual(reloaded.readDocumentSync().approvals["intake:intake-1"]?.deniedOrigins, ["https://evil.test"]);
+
+  // Explicit approval clears a prior denial, and promote carries deniedOrigins.
+  await reloaded.deny("intake:intake-1", "https://blocked.test");
+  await reloaded.approve("intake:intake-1", "https://evil.test", "origin");
+  await reloaded.promote("intake:intake-1", "pack:ws-1");
+  assert.deepEqual(await reloaded.get("pack:ws-1"), {
+    origins: ["https://iconcloud.design", "https://evil.test"],
+    assetOrigins: ["https://cdn.iconcloud.design"],
+    deniedOrigins: ["https://blocked.test"],
+  });
+
+  // A leaf symlink/junction at the permissions folder itself is rejected.
+  const symlinkRoot = path.join(root, "symlink-leaf");
+  const outsidePermissions = path.join(root, "outside-permissions");
+  await mkdir(symlinkRoot, { recursive: true });
+  await mkdir(outsidePermissions, { recursive: true });
+  await symlink(outsidePermissions, path.join(symlinkRoot, "permissions"), linkType);
+  const badStore = PackSiteApprovalStore.forUserData(symlinkRoot);
+  await assert.rejects(badStore.approve("pack:ws-bad", "https://example.test", "origin"), /regular folder/i);
 });

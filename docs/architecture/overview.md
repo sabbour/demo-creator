@@ -33,7 +33,8 @@ wider system remains proposed, it tailors them for a target system:
 | --- | --- |
 | [Demo authoring pipeline](../specs/demo-authoring-pipeline.md) | M1 Demo schema and authoring; later pipeline stages, capture slot, and authoring interface |
 | [AI decision layer](../specs/ai-decision-layer.md) | Model roles, confidence-based autonomy, decision catalog, preference memory, and citations |
-| [Product packs](../specs/product-packs.md) | Pack contents, pack builder, drift watch, starter packs, and licensing |
+| [Product packs](../specs/product-packs.md) | Pack contents, agent-led authoring, build, drift watch, starter packs, and licensing |
+| [Sandboxed Pack agent tools](../specs/sandboxed-pack-agent-tools.md) | Host site approval, browser intake, and offline workspace tools |
 | [Live capture browser](../specs/live-capture-browser.md) | App-owned profile, captures, agent loop, and safety |
 | [Playback and stage mode](../specs/playback-and-stage-mode.md) | Narrated, record, and stage modes, and motion rules |
 | [Render and delivery](../specs/render-and-delivery.md) | Hosted site, safe deploy, films, OneDrive and SharePoint delivery, editions, and presenter assets |
@@ -418,6 +419,7 @@ store; the per-workspace settings file holds identifiers only. See
 | [ADR 0021](./decisions/0021-icon-only-pack-collections.md) | Represent icon-only Packs as asset collections, including [full-library intake from a shared page](../specs/product-packs.md#full-library-intake-from-a-shared-browser-page) | Accepted on 2026-11-19 for the local design (PACKFMT-15–18 and local PACK-43). PACKFMT-19 and Demo asset bindings remain Proposed. Implementation, tests, live acceptance, and deployment remain Planned. |
 | [ADR 0022](./decisions/0022-mxc-sandboxed-pack-agent-tools.md) | Run [Pack agent workspace and icon packaging tools](../specs/sandboxed-pack-agent-tools.md) in offline MXC processes | Accepted |
 | [ADR 0023](./decisions/0023-resource-authoring-in-shared-workspace.md) | Author project Resources with shared Chat, Canvas, and Browser tools | Proposed |
+| [ADR 0024](./decisions/0024-agent-led-pack-creation-and-single-source-approval.md) | Lead [Pack creation](../specs/product-packs.md#pack-37--gather-and-confirm-scope-in-pack-chat) from Chat, with [one approval per site per Pack](../specs/sandboxed-pack-agent-tools.md#host-tools-and-site-approval) and [stable cards](../specs/chat-and-agent-ui.md#pack-choice-and-approval-cards-proposed) | Proposed; acceptance Planned |
 
 ## 10. Quality Requirements
 

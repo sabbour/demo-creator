@@ -12,3 +12,9 @@
 ## Learnings
 
 <!-- Append new learnings below -->
+
+### 2026-11-24T03:48:48.428-08:00 — ADR 0024
+
+- Store site decisions under the stable Pack owner. Rebind live browser control on reopen without asking for the same site again.
+- Identify Pack cards by owner, choice ID, and payload hash. Use revisions for writes and give stale cards a recovery action.
+- Use one New Pack flow for icons and components. Keep source rights and exact-version library acceptance separate from draft preview.

@@ -5,24 +5,39 @@ import type { BrowserAgentTarget } from "./browser-agent-control.js";
 
 export interface AgentBrowserTargetLifecycle {
   navigate(address: string): Promise<unknown>;
-  wait(isCurrent: () => boolean): Promise<void>;
+  wait(
+    isCurrent: () => boolean,
+    onNavigationOrigin?: (landedAddress: string) => Promise<void>,
+  ): Promise<void>;
   returnControl(): Promise<void>;
   state(): Promise<ReferenceBrowserStateV3>;
   restoreManual(expectedControlEpoch: number): Promise<unknown>;
   cancel(): Promise<unknown>;
   target(): BrowserAgentTarget | null;
+  currentAddress?: () => string | null | Promise<string | null>;
+  onNavigationOrigin?: (landedAddress: string) => Promise<void>;
 }
 
 export async function completeAgentBrowserTargetOpen(
   address: string,
   isCurrent: () => boolean,
   lifecycle: AgentBrowserTargetLifecycle,
+  onNavigationOrigin?: (landedAddress: string) => Promise<void>,
 ): Promise<BrowserAgentTarget> {
+  const checkNavigationOrigin = onNavigationOrigin ?? lifecycle.onNavigationOrigin;
   if (!isCurrent()) throw new Error("The browser open request is no longer current.");
   try {
     await lifecycle.navigate(address);
-    await lifecycle.wait(isCurrent);
+    if (checkNavigationOrigin && lifecycle.currentAddress) {
+      const navigatedAddress = await lifecycle.currentAddress();
+      if (navigatedAddress) await checkNavigationOrigin(navigatedAddress);
+    }
+    await lifecycle.wait(isCurrent, checkNavigationOrigin);
     if (!isCurrent()) throw new Error("The browser open request is no longer current.");
+    if (checkNavigationOrigin && lifecycle.currentAddress) {
+      const settledAddress = await lifecycle.currentAddress();
+      if (settledAddress) await checkNavigationOrigin(settledAddress);
+    }
     await lifecycle.returnControl();
   } catch (error) {
     try {

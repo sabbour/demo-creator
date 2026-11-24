@@ -729,6 +729,10 @@ test("Pack Chat A2UI actions reject stale surfaces and ignore replayed choices",
     ],
   };
   h.actions.renderPackChatA2UISurface(surface);
+  const sentAnswers: string[] = [];
+  Object.assign(h.context, {
+    preparePackChatMessage: async (draft: string) => { sentAnswers.push(draft); },
+  });
   const action = h.a2uiOptions!;
   assert.equal(action.isActionCurrent!("answerQuestion", "answer"), true);
   action.onAction!("answerQuestion", "answer");
@@ -736,6 +740,7 @@ test("Pack Chat A2UI actions reject stale surfaces and ignore replayed choices",
   assert.equal(action.isActionCurrent!("answerQuestion", "answer"), false);
   action.onAction!("answerQuestion", "answer");
   assert.equal(h.context.chatMessageInput.value, "Use the overview surface");
+  assert.deepEqual(sentAnswers, ["Use the overview surface"]);
 
   h.context.usedPackChatA2UIActions.clear();
   h.context.packChatState.messages.push({
@@ -769,32 +774,34 @@ test("stale Pack approvals stay visible without active actions", () => {
   const stale = h.actions.renderPackChatChangeSet({
     changeSetId: "old-change",
     requestId: "old-request",
-    binding: { ...current, expectedWorkspaceRevision: current.expectedWorkspaceRevision - 1 },
+    binding: { ...current, workspaceId: "workspace-earlier" },
     summary: "Use the earlier source.",
     change: { kind: "set-source-label", sourceLabel: "Earlier source" },
     changeHash: "a".repeat(64),
+    contentHash: "a".repeat(64),
     status: "proposed",
   });
   assert.match(stale.textContent, /out of date/u);
   assert.equal(stale.find("Accept change"), undefined);
   assert.equal(stale.find("Reject change"), undefined);
+  assert.ok(stale.find("Retry in Chat"));
   assert.match(stale.className, /chat-proposal-summary-stale/u);
 
-  h.context.packChatState.messages = [
-    { role: "user", requestId: "old-request" },
-    { role: "user", requestId: "current-request" },
-  ];
-  const historical = h.actions.renderPackChatChangeSet({
-    changeSetId: "historical-change",
-    requestId: "old-request",
-    binding: current,
-    summary: "Use the earlier value.",
-    change: { kind: "set-source-label", sourceLabel: "Earlier value" },
-    changeHash: "c".repeat(64),
-    status: "proposed",
-  });
-  assert.equal(historical.find("Accept change"), undefined);
-  assert.match(historical.textContent, /out of date/u);
+  for (const contentHash of [undefined, "d".repeat(64)]) {
+    const unmatched = h.actions.renderPackChatChangeSet({
+      changeSetId: "unmatched-change",
+      requestId: "old-request",
+      binding: current,
+      summary: "Use the earlier value.",
+      change: { kind: "set-source-label", sourceLabel: "Earlier value" },
+      changeHash: "c".repeat(64),
+      ...(contentHash ? { contentHash } : {}),
+      status: "proposed",
+    });
+    assert.equal(unmatched.find("Accept change"), undefined);
+    assert.ok(unmatched.find("Retry in Chat"));
+    assert.match(unmatched.textContent, /out of date/u);
+  }
 
   const active = h.actions.renderPackChatChangeSet({
     changeSetId: "current-change",
@@ -803,10 +810,12 @@ test("stale Pack approvals stay visible without active actions", () => {
     summary: "Use the current source.",
     change: { kind: "set-source-label", sourceLabel: "Current source" },
     changeHash: "b".repeat(64),
+    contentHash: "b".repeat(64),
     status: "proposed",
   });
   assert.ok(active.find("Accept change"));
   assert.ok(active.find("Reject change"));
+  assert.equal(active.find("Retry in Chat"), undefined);
 });
 
 test("inventory proposals say discovered before the author approves", () => {
@@ -886,6 +895,7 @@ test("Pack Chat renders a request proposal once on the assistant response", () =
     emptyState: (_icon: string, title: string) => new FakeElement(title),
     renderPackChatA2UISurface: () => new FakeElement(),
     renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderInlineBrowserOriginApprovals: () => [],
     renderPackChatChangeSet: () => {
       cards += 1;
       return new FakeElement("proposal");
@@ -972,6 +982,7 @@ test("Pack Chat replaces a detached activity root after an asynchronous teardown
     emptyState: () => new FakeElement(),
     renderPackChatA2UISurface: () => new FakeElement(),
     renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderInlineBrowserOriginApprovals: () => [],
     renderPackChatChangeSet: () => new FakeElement(),
     button: () => new FakeElement(),
     run: (action: () => unknown) => action(),
@@ -1143,6 +1154,7 @@ test("Pack saved activity remounts after navigation without updating an unmounte
     emptyState: () => new FakeElement(),
     renderPackChatA2UISurface: () => new FakeElement(),
     renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderInlineBrowserOriginApprovals: () => [],
     renderPackChatChangeSet: () => new FakeElement(),
     button: () => new FakeElement(),
     run: (action: () => unknown) => action(),
@@ -1225,6 +1237,7 @@ test("Pack completion keeps the connected activity widget and focused state", ()
     emptyState: () => new FakeElement(),
     renderPackChatA2UISurface: () => new FakeElement(),
     renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderInlineBrowserOriginApprovals: () => [],
     renderPackChatChangeSet: () => new FakeElement(),
     button: () => new FakeElement(),
     run: (action: () => unknown) => action(),
@@ -1899,9 +1912,12 @@ test("Pack intake clears the composer before its pending response and restores o
         sendPackIntake: () => new Promise((resolve) => {
           Object.assign(context, { resolveIntake: resolve });
         }),
-        getPackIntake: () => new Promise((resolve) => {
-          Object.assign(context, { resolveAdmission: resolve });
-        }),
+        getPackIntake: () => {
+          if ("resolveAdmission" in context) return Promise.resolve(context.packIntakeState);
+          return new Promise((resolve) => {
+            Object.assign(context, { resolveAdmission: resolve });
+          });
+        },
       },
     },
     packIntakeReview: review,
@@ -2348,6 +2364,7 @@ test("failed Pack Chat message shows warning and retries its saved text", () => 
     emptyState: (_icon: string, title: string) => new FakeElement(title),
     renderPackChatA2UISurface: () => new FakeElement(),
     renderPackIntakeA2UISurface: () => new FakeElement(),
+    renderInlineBrowserOriginApprovals: () => [],
     renderPackChatChangeSet: () => new FakeElement(),
     button: (label: string, action: () => unknown) => new FakeElement(label, action),
     run: (action: () => unknown) => action(),

@@ -172,6 +172,7 @@ test("renderCanvasHost keeps Home and Pack content visible and switches to the a
     m1dReferenceBrowserState: null,
     m1dBrowserTabActive: false,
     m1dBrowserOperationPending: false,
+    m1dBrowserCleanupRestoreError: false,
     sdkCanvasAvailability: new Map(),
     canvasTabs,
     canvasWorkArea,

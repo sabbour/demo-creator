@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import * as fs from "node:fs/promises";
+import http from "node:http";
+import path from "node:path";
 import test from "node:test";
 import { chromium, type Browser, type Page } from "playwright-core";
 import type { IpcMainInvokeEvent } from "electron";
-import { BrowserAgentControl } from "../src/main/browser-agent-control.js";
+import {
+  BrowserAgentControl,
+  isPublicUnicastIp,
+  isSameApprovedSite,
+} from "../src/main/browser-agent-control.js";
 import { completeAgentBrowserTargetOpen } from "../src/main/browser-agent-target.js";
 import {
   BrowserOriginApprovalManager,
@@ -2299,7 +2307,7 @@ test("Pack agent origin approval: unapproved origin prompts, deny blocks load, a
     return (tool.handler as (value: unknown) => Promise<unknown>)(args);
   };
 
-  // Deny on browser_open_tab blocks openTarget and returns clear error with origin only.
+  // Deny on browser_open_tab blocks openTarget, returns clear error with origin only, and remembers denial.
   nextDecision = false;
   const deniedOpen = await invoke("browser_open_tab", {
     url: "https://portal.azure.test/secret?token=123",
@@ -2310,13 +2318,22 @@ test("Pack agent origin approval: unapproved origin prompts, deny blocks load, a
   assert.equal(openCalls, 0);
   assert.deepEqual(prompts, ["https://portal.azure.test"]);
 
-  // Allow on browser_open_tab lets it load and later same-origin calls do not re-prompt.
+  // Retrying a denied origin in the same Pack fails closed immediately without re-prompting.
   nextDecision = true;
-  await invoke("browser_open_tab", { url: "https://portal.azure.test/home" });
-  assert.equal(openCalls, 1);
-  assert.deepEqual(prompts, ["https://portal.azure.test", "https://portal.azure.test"]);
+  const repeatedDenied = await invoke("browser_open_tab", {
+    url: "https://portal.azure.test/home",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(repeatedDenied.resultType, "failure");
+  assert.match(repeatedDenied.textResultForLlm ?? "", /The user did not approve access to https:\/\/portal\.azure\.test/u);
+  assert.equal(openCalls, 0);
+  assert.deepEqual(prompts, ["https://portal.azure.test"]);
 
-  await invoke("browser_navigate", { url: "https://portal.azure.test/settings" });
+  // Allow on a different undecided origin lets it load and later same-origin calls do not re-prompt.
+  await invoke("browser_open_tab", { url: "https://allowed.azure.test/home" });
+  assert.equal(openCalls, 1);
+  assert.deepEqual(prompts, ["https://portal.azure.test", "https://allowed.azure.test"]);
+
+  await invoke("browser_navigate", { url: "https://allowed.azure.test/settings" });
   assert.equal(page.navigations, 1);
   assert.equal(prompts.length, 2);
 
@@ -2329,18 +2346,18 @@ test("Pack agent origin approval: unapproved origin prompts, deny blocks load, a
   assert.equal(deniedNav.resultType, "failure");
   assert.match(deniedNav.textResultForLlm ?? "", /The user did not approve access to https:\/\/evil\.test/u);
   assert.equal(page.navigations, 1);
-  assert.equal(page.address, "https://portal.azure.test/settings");
+  assert.equal(page.address, "https://allowed.azure.test/settings");
 
   // New Pack session (new generation) does not inherit prior session approvals.
   owner = { kind: "pack" as const, id: "workspace-sso-2", generation: 11 };
   page.address = "https://start.test/";
   nextDecision = false;
-  const newSessionDenied = await invoke("browser_navigate", { url: "https://portal.azure.test/other" }) as {
+  const newSessionDenied = await invoke("browser_navigate", { url: "https://allowed.azure.test/other" }) as {
     resultType?: string;
     textResultForLlm?: string;
   };
   assert.equal(newSessionDenied.resultType, "failure");
-  assert.match(newSessionDenied.textResultForLlm ?? "", /The user did not approve access to https:\/\/portal\.azure\.test/u);
+  assert.match(newSessionDenied.textResultForLlm ?? "", /The user did not approve access to https:\/\/allowed\.azure\.test/u);
   assert.equal(page.navigations, 1);
 });
 
@@ -2424,10 +2441,12 @@ test("Pack agent origin approval: cross-origin link click is intercepted and blo
   assert.equal(evilLoaded, false);
   assert.deepEqual(prompts, ["https://sso.test"]);
 
-  decision = true;
+  // A later explicit approval clears the remembered denial and permits the navigation.
+  await control.approvePackOrigin("https://sso.test");
   const allowed = await (click.handler as (value: unknown) => Promise<unknown>)({ target: "#go" }) as string;
   assert.match(allowed, /Address: https:\/\/sso\.test/u);
   assert.equal(evilLoaded, true);
+  assert.equal(prompts.length, 1);
   await control.stop();
 });
 
@@ -2541,10 +2560,12 @@ test("Pack agent origin approval: self-navigation between calls prompts before s
   assert.doesNotMatch(denied.textResultForLlm ?? "", /Example|heading/u);
   assert.deepEqual(prompts, ["https://self-redirect.test"]);
 
-  decision = true;
+  // After explicit approval, snapshot returns page content without re-prompting.
+  await control.approvePackOrigin("https://self-redirect.test");
   const allowed = await snapshot() as string;
   assert.match(allowed, /Address: https:\/\/self-redirect\.test/u);
   assert.match(allowed, /heading "Example"/u);
+  assert.deepEqual(prompts, ["https://self-redirect.test"]);
   await control.stop();
 });
 
@@ -2699,7 +2720,7 @@ test("stopBrowserWhenRequestEnds ignores unshared requests and clearError clears
   await control.stop();
 });
 
-test("Pack agent reuses an already-open author-owned tab origin without prompting while still guarding other origins", async () => {
+test("Pack agent reuses an approved author-owned tab origin without prompting while still guarding other origins", async () => {
   const page = makePage("https://iconcloud.design/icons");
   const browser = makeBrowser([page.page]);
   const owner = { kind: "pack" as const, id: "workspace-reuse", generation: 60 };
@@ -2732,12 +2753,22 @@ test("Pack agent reuses an already-open author-owned tab origin without promptin
     return (tool.handler as (value: unknown) => Promise<unknown>)(args);
   };
 
+  // Sitting on an unapproved author-owned tab does not implicitly approve it.
+  const unapprovedOpen = await invoke("browser_open_tab", {
+    url: "https://iconcloud.design",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(unapprovedOpen.resultType, "failure");
+  assert.equal(openCalls, 0);
+  assert.deepEqual(prompts, ["https://iconcloud.design"]);
+
+  // Once explicitly approved for the Pack, reusing the open author-owned tab succeeds without re-prompting.
+  await control.approvePackOrigin("https://iconcloud.design");
   const opened = await invoke("browser_open_tab", {
     url: "https://iconcloud.design",
   }) as string;
   assert.match(opened, /"address":"https:\/\/iconcloud\.design"/u);
   assert.equal(openCalls, 1);
-  assert.deepEqual(prompts, []);
+  assert.deepEqual(prompts, ["https://iconcloud.design"]);
 
   // The reused author-owned tab cannot be closed by the agent.
   const listed = JSON.parse(await invoke("browser_list_tabs", {}) as string) as {
@@ -2755,6 +2786,1260 @@ test("Pack agent reuses an already-open author-owned tab origin without promptin
   }) as { resultType?: string; textResultForLlm?: string };
   assert.equal(deniedOther.resultType, "failure");
   assert.match(deniedOther.textResultForLlm ?? "", /The user did not approve access to https:\/\/other\.test/u);
-  assert.deepEqual(prompts, ["https://other.test"]);
+  assert.deepEqual(prompts, ["https://iconcloud.design", "https://other.test"]);
   await control.stop();
+});
+
+test("Pack origin approval survives ownerGeneration bumps, promotePackScope, and service reload from disk", async (t) => {
+  const userData = path.join(process.cwd(), `.pack-approval-test-${randomUUID()}`);
+  await fs.mkdir(userData, { recursive: true });
+  t.after(() => fs.rm(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  const page = makePage("https://start.test/");
+  const browser = makeBrowser([page.page]);
+  let owner = {
+    kind: "pack" as const,
+    id: "intake-one",
+    generation: 1,
+    packScopeKey: "intake:intake-one",
+  };
+  let prompts = 0;
+
+  const control = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    requestOriginApproval: async (req) => {
+      prompts += 1;
+      assert.equal(req.ownerKind, "pack");
+      assert.equal(req.packScopeKey, owner.packScopeKey);
+      return true;
+    },
+  });
+  await control.share(browserId, true);
+
+  const navigate = (url: string) => {
+    const tool = control.packTools(owner).find((item) => item.name === "browser_navigate")!;
+    return (tool.handler as (value: unknown) => Promise<unknown>)({ url });
+  };
+
+  assert.match(String(await navigate("https://iconcloud.design/icons")), /Opened https:\/\/iconcloud\.design/u);
+  assert.equal(prompts, 1);
+  assert.equal(control.isOriginApprovedForPack("https://iconcloud.design/other"), true);
+  assert.equal(control.isPackOriginApproved("intake:intake-one", "https://iconcloud.design"), true);
+
+  // Same Pack with a bumped ownerGeneration does not re-prompt.
+  owner = { ...owner, generation: 2 };
+  assert.match(String(await navigate("https://iconcloud.design/azure")), /Opened https:\/\/iconcloud\.design/u);
+  assert.equal(prompts, 1);
+
+  // Promote intake -> workspace and bump generation; approval transfers cleanly.
+  await control.promotePackScope("intake:intake-one", "pack:workspace-one");
+  owner = {
+    kind: "pack",
+    id: "workspace-one",
+    generation: 3,
+    packScopeKey: "pack:workspace-one",
+  };
+  assert.equal(control.isOriginApprovedForPack("https://iconcloud.design"), true);
+  assert.equal(control.isPackOriginApproved("pack:workspace-one", "https://iconcloud.design"), true);
+  assert.match(String(await navigate("https://iconcloud.design/fluent")), /Opened https:\/\/iconcloud\.design/u);
+  assert.equal(prompts, 1);
+  await control.stop();
+
+  // Reopening the draft in a fresh BrowserAgentControl instance restores approval from disk.
+  let reopenedPrompts = 0;
+  const reopenedOwner = {
+    kind: "pack" as const,
+    id: "workspace-one",
+    generation: 1,
+    packScopeKey: "pack:workspace-one",
+  };
+  const reopenedPage = makePage("https://start.test/");
+  const reopenedControl = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => reopenedOwner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([reopenedPage.page]).browser,
+    requestOriginApproval: async () => {
+      reopenedPrompts += 1;
+      return false;
+    },
+  });
+  assert.equal(reopenedControl.isOriginApprovedForPack("https://iconcloud.design/icons"), true);
+  await reopenedControl.share(browserId, true);
+  const reopenedNav = reopenedControl.packTools(reopenedOwner)
+    .find((item) => item.name === "browser_navigate")!;
+  assert.match(
+    String(await (reopenedNav.handler as (value: unknown) => Promise<unknown>)({
+      url: "https://iconcloud.design/reopened",
+    })),
+    /Opened https:\/\/iconcloud\.design/u,
+  );
+  assert.equal(reopenedPrompts, 0);
+  await reopenedControl.stop();
+});
+
+test("waiting Pack origin approval survives ownerGeneration bump and promotePackScope", async () => {
+  const page = makePage("https://start.test/");
+  const browser = makeBrowser([page.page]);
+  let owner = {
+    kind: "pack" as const,
+    id: "intake-wait",
+    generation: 1,
+    packScopeKey: "intake:intake-wait",
+  };
+  const gate = deferred<boolean>();
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    requestOriginApproval: async () => gate.promise,
+  });
+  await control.share(browserId, true);
+
+  const navigate = control.packTools(owner).find((item) => item.name === "browser_navigate")!;
+  const pending = (navigate.handler as (value: unknown) => Promise<unknown>)({
+    url: "https://delayed.test/icons",
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  // Transient generation bump + intake promotion while the user is deciding.
+  owner = { ...owner, generation: 2 };
+  await control.promotePackScope("intake:intake-wait", "pack:ws-wait");
+  owner = {
+    kind: "pack",
+    id: "ws-wait",
+    generation: 2,
+    packScopeKey: "pack:ws-wait",
+  };
+
+  gate.resolve(true);
+  // Note: the tool's own ownerGuard checks generation after resolution; verify the approval itself succeeded and was stored.
+  await pending;
+  assert.equal(control.isOriginApprovedForPack("https://delayed.test", "pack:ws-wait"), true);
+  await control.stop();
+});
+
+test("isOriginApprovedForPack covers approved origins, discovered CDN asset origins, and redirects", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+  await page.route("**/*", (route) => {
+    const url = route.request().url();
+    if (url.startsWith("https://www.icons.test/")) {
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<main id="grid"><img data-icon-id="cdn-1" alt="Cloud" src="https://cdn.icons.test/cloud.png"></main>',
+      });
+    }
+    if (url === "https://cdn.icons.test/cloud.png") {
+      return route.fulfill({ contentType: "image/png", body: png });
+    }
+    if (url === "https://icons.test/redirect-entry") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<script>location.replace("https://www.icons.test/library");</script>',
+      });
+    }
+    if (url.startsWith("https://icons.test/")) {
+      return route.fulfill({ contentType: "text/html", body: "<main><p>Start</p></main>" });
+    }
+    return route.abort();
+  });
+  Object.defineProperty(page, "request", {
+    configurable: true,
+    value: {
+      get: async (url: string) => {
+        if (url === "https://cdn.icons.test/cloud.png") {
+          return {
+            status: () => 200,
+            ok: () => true,
+            headers: () => ({ "content-type": "image/png" }),
+            body: async () => png,
+          };
+        }
+        return { status: () => 404, ok: () => false, headers: () => ({}) };
+      },
+    },
+  });
+  await page.goto("https://icons.test/");
+
+  const owner = {
+    kind: "pack" as const,
+    id: "ws-cdn",
+    generation: 1,
+    packScopeKey: "pack:ws-cdn",
+  };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    requestOriginApproval: async () => false,
+  });
+  await control.share(browserId, true);
+  await control.approvePackOrigin("https://icons.test");
+
+  const navTool = control.packTools(owner).find((item) => item.name === "browser_navigate")!;
+  const navResult = await (navTool.handler as (value: unknown) => Promise<unknown>)({
+    url: "https://icons.test/redirect-entry",
+  }) as string;
+  assert.match(navResult, /Opened https:\/\/www\.icons\.test/u);
+  assert.equal(control.isOriginApprovedForPack("https://www.icons.test/library"), true);
+
+  const inventory = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+  });
+  assert.equal(inventory.totalCount, 1);
+  // Asset-host permission covers icon byte fetches, not full website navigation or isOriginApprovedForPack.
+  assert.equal(control.isOriginApprovedForPack("https://cdn.icons.test/cloud.png"), false);
+  assert.equal(control.isOriginApprovedForPack("https://unapproved.test/evil.png"), false);
+
+  const navDenied = await (navTool.handler as (value: unknown) => Promise<unknown>)({
+    url: "https://cdn.icons.test/",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(navDenied.resultType, "failure");
+  assert.match(navDenied.textResultForLlm ?? "", /The user did not approve access to https:\/\/cdn\.icons\.test/u);
+
+  const acquired = await control.acquireIconInventory(browserId, {
+    pageUrl: inventory.pageUrl,
+    inventoryHash: inventory.inventoryHash,
+    expectedCount: 1,
+  });
+  assert.equal(acquired.length, 1);
+  assert.equal(acquired[0]?.mime, "image/png");
+  await control.stop();
+});
+
+test("discovered icon inventory persists to disk, survives promotePackScope, and reloads on fresh instance", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const userData = path.join(process.cwd(), `.pack-inventory-disk-test-${randomUUID()}`);
+  await fs.mkdir(userData, { recursive: true });
+  t.after(() => fs.rm(userData, { recursive: true, force: true }));
+
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main id="grid">
+        <button data-icon-id="az-1" aria-label="Storage"><svg width="24" height="24"><circle cx="12" cy="12" r="8"/></svg></button>
+        <button data-icon-id="az-2" aria-label="Compute"><svg width="24" height="24"><rect width="16" height="16"/></svg></button>
+      </main>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+
+  let owner = {
+    kind: "pack" as const,
+    id: "intake-disk",
+    generation: 1,
+    packScopeKey: "intake:intake-disk",
+  };
+  const control = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+  });
+  assert.equal(discovered.totalCount, 2);
+
+  await control.promotePackScope("intake:intake-disk", "pack:ws-disk");
+  await control.stop();
+
+  const workspaceFile = path.join(userData, "pack-discovered-icons", "pack__ws-disk.json");
+  const stat = await fs.stat(workspaceFile);
+  assert.equal(stat.isFile(), true);
+
+  // Fresh BrowserAgentControl instance loads the promoted inventory from disk on memory miss.
+  const reopenedOwner = {
+    kind: "pack" as const,
+    id: "ws-disk",
+    generation: 1,
+    packScopeKey: "pack:ws-disk",
+  };
+  const reopened = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => null,
+    getOwnerToken: () => reopenedOwner,
+    onStateChanged: () => {},
+  });
+  const loaded = await reopened.getDiscoveredIcons("pack:ws-disk");
+  assert.ok(loaded);
+  assert.equal(loaded.inventoryHash, discovered.inventoryHash);
+  assert.equal(loaded.totalCount, 2);
+  assert.deepEqual(loaded.items.map((item) => item.stableId), ["az-1", "az-2"]);
+
+  const summary = await reopened.storedInventorySummary(undefined, "pack:ws-disk");
+  assert.equal(summary?.inventoryHash, discovered.inventoryHash);
+  assert.equal(summary?.totalCount, 2);
+});
+
+test("pack-discovered-icons persistence works across an ancestor directory junction and rejects leaf symlinks", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const root = path.join(process.cwd(), `.pack-inventory-junction-${randomUUID()}`);
+  const realUserData = path.join(root, "real-userdata");
+  const aliasUserData = path.join(root, "alias-userdata");
+  await fs.mkdir(realUserData, { recursive: true });
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  await fs.symlink(realUserData, aliasUserData, linkType);
+
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: '<main id="grid"><button data-icon-id="az-1" aria-label="Storage"><svg width="24" height="24"><circle cx="12" cy="12" r="8"/></svg></button></main>',
+  }));
+  await page.goto("https://example.test/icons");
+
+  const owner = {
+    kind: "pack" as const,
+    id: "ws-junction",
+    generation: 1,
+    packScopeKey: "pack:ws-junction",
+  };
+  const control = new BrowserAgentControl({
+    userDataDirectory: aliasUserData,
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+  });
+  assert.equal(discovered.totalCount, 1);
+  await control.stop();
+
+  const reloaded = new BrowserAgentControl({
+    userDataDirectory: aliasUserData,
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+  });
+  const loaded = await reloaded.getDiscoveredIcons("pack:ws-junction");
+  assert.ok(loaded);
+  assert.equal(loaded.inventoryHash, discovered.inventoryHash);
+
+  // Leaf symlink at pack-discovered-icons itself is rejected.
+  const outsideDir = path.join(root, "outside-icons");
+  const badUserData = path.join(root, "bad-userdata");
+  await fs.mkdir(outsideDir, { recursive: true });
+  await fs.mkdir(badUserData, { recursive: true });
+  await fs.symlink(outsideDir, path.join(badUserData, "pack-discovered-icons"), linkType);
+  await fs.writeFile(
+    path.join(outsideDir, "pack__ws-junction.json"),
+    await fs.readFile(path.join(realUserData, "pack-discovered-icons", "pack__ws-junction.json"), "utf8"),
+  );
+  const badControl = new BrowserAgentControl({
+    userDataDirectory: badUserData,
+    getTarget: () => null,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+  });
+  assert.equal(await badControl.getDiscoveredIcons("pack:ws-junction"), null);
+});
+
+test("isSameApprovedSite enforces strict apex/www rules, blocks multi-tenant suffixes, downgrades, and SSRF targets", async (t) => {
+  assert.equal(isSameApprovedSite("https://iconcloud.design", "https://www.iconcloud.design"), true);
+  assert.equal(isSameApprovedSite("https://www.iconcloud.design/icons", "https://iconcloud.design/"), true);
+  assert.equal(isSameApprovedSite("http://iconcloud.design", "https://www.iconcloud.design"), true);
+  assert.equal(isSameApprovedSite("https://example.co.uk", "https://www.example.co.uk"), true);
+
+  assert.equal(isSameApprovedSite("https://www.github.io", "https://evil.github.io"), false);
+  assert.equal(isSameApprovedSite("https://github.io", "https://www.github.io"), false);
+  assert.equal(isSameApprovedSite("https://vercel.app", "https://www.vercel.app"), false);
+  assert.equal(isSameApprovedSite("https://co.uk", "https://www.co.uk"), false);
+  assert.equal(isSameApprovedSite("https://iconcloud.design", "https://cdn.iconcloud.design"), false);
+  assert.equal(isSameApprovedSite("https://iconcloud.design", "http://www.iconcloud.design"), false);
+  assert.equal(isSameApprovedSite("https://iconcloud.design:8443", "https://www.iconcloud.design"), false);
+  assert.equal(isSameApprovedSite("https://user:pass@iconcloud.design", "https://iconcloud.design"), false);
+  assert.equal(isSameApprovedSite("https://iconcloud.design", "http://127.0.0.1"), false);
+  assert.equal(isSameApprovedSite("https://iconcloud.design", "https://127.0.0.1"), false);
+  assert.equal(isSameApprovedSite("https://iconcloud.design", "https://localhost"), false);
+  assert.equal(isSameApprovedSite("https://iconcloud.design", "https://169.254.169.254"), false);
+  assert.equal(isSameApprovedSite("https://iconcloud.design", "https://[::ffff:127.0.0.1]"), false);
+
+  // Cross-site HTTP 302 redirect (redirectedFrom) during browser_navigate must prompt and must not persist evil target.
+  const userData = path.join(process.cwd(), `.pack-redirect-guard-${randomUUID()}`);
+  await fs.mkdir(userData, { recursive: true });
+  t.after(() => fs.rm(userData, { recursive: true, force: true }));
+
+  let routeHandler: ((route: {
+    request: () => unknown;
+    fallback: () => Promise<void>;
+    abort: (reason?: string) => Promise<void>;
+  }) => Promise<void>) | null = null;
+  let abortedRedirect = false;
+  const mainFrame = {};
+  let pageAddress = "https://approved.test/";
+  const redirectPage = {
+    url: () => pageAddress,
+    isClosed: () => false,
+    title: async () => "Approved",
+    mainFrame: () => mainFrame,
+    route: async (_pattern: string, handler: typeof routeHandler) => {
+      routeHandler = handler;
+    },
+    unroute: async () => {
+      routeHandler = null;
+    },
+    goto: async (url: string) => {
+      if (url === "https://approved.test/go" && routeHandler) {
+        const rootReq = {
+          url: () => "https://approved.test/go",
+          redirectedFrom: () => null,
+        };
+        await routeHandler({
+          request: () => ({
+            isNavigationRequest: () => true,
+            frame: () => mainFrame,
+            url: () => "https://evil.github.io/login",
+            redirectedFrom: () => rootReq,
+          }),
+          fallback: async () => {
+            pageAddress = "https://evil.github.io/login";
+          },
+          abort: async () => {
+            abortedRedirect = true;
+          },
+        });
+      }
+    },
+  } as unknown as Page;
+
+  const owner = {
+    kind: "pack" as const,
+    id: "ws-redirect",
+    generation: 1,
+    packScopeKey: "pack:ws-redirect",
+  };
+  const prompts: string[] = [];
+  const control = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([redirectPage]).browser,
+    requestOriginApproval: async ({ origin }) => {
+      prompts.push(origin);
+      return false;
+    },
+  });
+  await control.approvePackOrigin("https://approved.test");
+  await control.share(browserId, true);
+
+  const navTool = control.packTools(owner).find((item) => item.name === "browser_navigate")!;
+  const navResult = await (navTool.handler as (value: unknown) => Promise<unknown>)({
+    url: "https://approved.test/go",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(navResult.resultType, "failure");
+  assert.match(navResult.textResultForLlm ?? "", /The user did not approve access to https:\/\/evil\.github\.io/u);
+  assert.equal(abortedRedirect, true);
+  assert.deepEqual(prompts, ["https://evil.github.io"]);
+  assert.equal(control.isOriginApprovedForPack("https://evil.github.io", "pack:ws-redirect"), false);
+  await control.stop();
+});
+
+test("completeAgentBrowserTargetOpen and browser_open_tab check redirects before exposing target", async () => {
+  const order: string[] = [];
+  await assert.rejects(
+    completeAgentBrowserTargetOpen(
+      "https://iconcloud.design/",
+      () => true,
+      {
+        navigate: async () => { order.push("navigate"); },
+        wait: async (_isCurrent, onNav) => {
+          order.push("wait");
+          await onNav?.("https://evil-redirect.test/login");
+        },
+        returnControl: async () => { order.push("return"); },
+        state: async () => { throw new Error("unexpected state"); },
+        restoreManual: async () => { order.push("restore"); },
+        cancel: async () => { order.push("cancel"); },
+        target: () => ({ browserId, port: 43210 }),
+      },
+      async (landed) => {
+        order.push(`check:${landed}`);
+        throw new Error("The user did not approve access to https://evil-redirect.test");
+      },
+    ),
+    /did not approve access/u,
+  );
+  assert.deepEqual(order, ["navigate", "wait", "check:https://evil-redirect.test/login", "cancel"]);
+
+  // browser_open_tab resets state cleanly when a cross-site redirect is denied after attach.
+  const page = makePage("https://iconcloud.design/");
+  const browser = makeBrowser([page.page]);
+  let target: { browserId: string; port: number } | null = null;
+  let cancelCount = 0;
+  const owner = {
+    kind: "pack" as const,
+    id: "ws-open-cleanup",
+    generation: 1,
+    packScopeKey: "pack:ws-open-cleanup",
+  };
+  const control = new BrowserAgentControl({
+    getTarget: () => target,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    openTarget: async () => {
+      page.address = "https://unapproved-sso.test/auth";
+      target = { browserId, port: 43210 };
+      return { ...target, cancel: async () => { cancelCount += 1; } };
+    },
+    requestOriginApproval: async ({ origin }) => origin === "https://iconcloud.design",
+  });
+  const openTab = control.packTools(owner).find((item) => item.name === "browser_open_tab")!;
+  const denied = await (openTab.handler as (value: unknown) => Promise<unknown>)({
+    url: "https://iconcloud.design/",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(denied.resultType, "failure");
+  assert.match(denied.textResultForLlm ?? "", /did not approve access to https:\/\/unapproved-sso\.test/u);
+  assert.equal(cancelCount, 1);
+  assert.equal(control.state().sharing, false);
+  assert.equal(control.state().browserId, null);
+  assert.equal(page.address, "about:blank");
+});
+
+test("acquireIconAssets enforces fetchPermittedIconBytes origin, SSRF, and redirect checks", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+  await page.route("https://icons.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main>
+        <img id="loopback" alt="Loopback" src="http://127.0.0.1:8080/secret.png">
+        <img id="redirected" alt="Redirected" src="https://icons.test/redirect.png">
+        <img id="cdn" alt="CDN" src="https://cdn.icons.test/icon.png">
+      </main>
+    `,
+  }));
+  await page.goto("https://icons.test/page");
+
+  let redirectTo = "https://evil.test/steal.png";
+  Object.defineProperty(page, "request", {
+    configurable: true,
+    value: {
+      get: async (url: string) => {
+        if (url === "https://icons.test/redirect.png") {
+          return {
+            status: () => 302,
+            ok: () => false,
+            headers: () => ({ location: redirectTo }),
+          };
+        }
+        if (url === "https://cdn.icons.test/icon.png") {
+          return {
+            status: () => 200,
+            ok: () => true,
+            headers: () => ({ "content-type": "image/png" }),
+            body: async () => png,
+          };
+        }
+        return { status: () => 404, ok: () => false, headers: () => ({}) };
+      },
+    },
+  });
+
+  const owner = {
+    kind: "pack" as const,
+    id: "ws-assets-ssrf",
+    generation: 1,
+    packScopeKey: "pack:ws-assets-ssrf",
+  };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+  await control.approvePackOrigin("https://icons.test");
+
+  const candidatesTool = control.packTools(owner).find((item) => item.name === "browser_icon_candidates")!;
+  await (candidatesTool.handler as (value: unknown) => Promise<unknown>)({});
+
+  await assert.rejects(
+    control.acquireIconAssets(browserId, [{ name: "Loopback", selector: "#loopback" }]),
+    /outside the permitted origins/u,
+  );
+  await assert.rejects(
+    control.acquireIconAssets(browserId, [{ name: "Redirected", selector: "#redirected" }]),
+    /redirected outside the permitted origins/u,
+  );
+
+  // Even if permittedOrigins includes loopback, private IP SSRF guard still blocks it.
+  await assert.rejects(
+    control.acquireIconAssets(
+      browserId,
+      [{ name: "Loopback", selector: "#loopback" }],
+      { permittedOrigins: ["http://127.0.0.1:8080"] },
+    ),
+    /outside the permitted origins/u,
+  );
+
+  // When CDN origin is permitted, acquireIconAssets succeeds and returns sanitized URL.
+  redirectTo = "https://cdn.icons.test/icon.png";
+  const acquired = await control.acquireIconAssets(
+    browserId,
+    [{ name: "Redirected", selector: "#redirected" }],
+    { permittedOrigins: ["https://cdn.icons.test"] },
+  );
+  assert.equal(acquired.length, 1);
+  assert.equal(acquired[0]?.sourceUrl, "https://cdn.icons.test/icon.png");
+  assert.equal(acquired[0]?.mime, "image/png");
+  await control.stop();
+});
+
+test("reopened draft acquireIconInventory with empty browserId restores target silently and ensurePackOriginApproved fails closed on denial", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const userData = path.join(process.cwd(), `.pack-reopen-test-${randomUUID()}`);
+  await fs.mkdir(userData, { recursive: true });
+  t.after(() => fs.rm(userData, { recursive: true, force: true }));
+
+  const page = await realBrowser.newPage();
+  await page.route("https://iconcloud.design/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main id="grid">
+        <button data-icon-id="ic-1" aria-label="Cloud"><svg width="24" height="24"><circle cx="12" cy="12" r="8"/></svg></button>
+      </main>
+    `,
+  }));
+  await page.goto("https://iconcloud.design/icons");
+
+  const owner = {
+    kind: "pack" as const,
+    id: "ws-reopen",
+    generation: 1,
+    packScopeKey: "pack:ws-reopen",
+  };
+  let initialPrompts = 0;
+  const control = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    requestOriginApproval: async () => {
+      initialPrompts += 1;
+      return true;
+    },
+  });
+  await control.approvePackOrigin("https://iconcloud.design");
+  await control.share(browserId, true);
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+  });
+  assert.equal(discovered.totalCount, 1);
+  await control.stop();
+
+  // Reopen in a fresh BrowserAgentControl instance with no open browser yet (browserId = "").
+  const reopenedPage = await realBrowser.newPage();
+  await reopenedPage.route("**/*", (route) => {
+    const url = route.request().url();
+    if (url.startsWith("https://iconcloud.design/")) {
+      return route.fulfill({
+        contentType: "text/html",
+        body: '<script>location.replace("https://www.iconcloud.design/icons");</script>',
+      });
+    }
+    if (url.startsWith("https://www.iconcloud.design/")) {
+      return route.fulfill({
+        contentType: "text/html",
+        body: `
+          <main id="grid">
+            <button data-icon-id="ic-1" aria-label="Cloud"><svg width="24" height="24"><circle cx="12" cy="12" r="8"/></svg></button>
+          </main>
+        `,
+      });
+    }
+    return route.abort();
+  });
+
+  let reopenedTarget: { browserId: string; port: number } | null = null;
+  let openCalls = 0;
+  const reopenedPrompts: string[] = [];
+  let promptResult = false;
+  const reopenedOwner = {
+    kind: "pack" as const,
+    id: "ws-reopen",
+    generation: 1,
+    packScopeKey: "pack:ws-reopen",
+  };
+  const reopened = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => reopenedTarget,
+    getOwnerToken: () => reopenedOwner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([reopenedPage]).browser,
+    openTarget: async (url, _owner, _isCurrent, onNavigationOrigin) => {
+      openCalls += 1;
+      assert.equal(url, "https://iconcloud.design/icons");
+      await reopenedPage.goto("https://www.iconcloud.design/icons");
+      await onNavigationOrigin?.("https://www.iconcloud.design/icons");
+      reopenedTarget = { browserId: secondBrowserId, port: 43211 };
+      return reopenedTarget;
+    },
+    requestOriginApproval: async ({ origin }) => {
+      reopenedPrompts.push(origin);
+      return promptResult;
+    },
+  });
+  t.after(() => reopened.stop().catch(() => undefined));
+
+  const assets = await reopened.acquireIconInventory("", {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: 1,
+  });
+  assert.equal(openCalls, 1);
+  assert.equal(initialPrompts, 0);
+  assert.deepEqual(reopenedPrompts, []);
+  assert.equal(assets.length, 1);
+  assert.equal(assets[0]?.stableId, "ic-1");
+
+  // ensurePackOriginApproved prompts undecided sites once, caches decision, and fails closed on denial.
+  promptResult = false;
+  await assert.rejects(
+    reopened.ensurePackOriginApproved("https://denied-site.test/icons", "pack:ws-reopen"),
+    /did not approve access to https:\/\/denied-site\.test/u,
+  );
+  assert.deepEqual(reopenedPrompts, ["https://denied-site.test"]);
+
+  // Second check in the same Pack fails closed without re-prompting.
+  promptResult = true;
+  await assert.rejects(
+    reopened.ensurePackOriginApproved("https://denied-site.test/other", "pack:ws-reopen"),
+    /did not approve access to https:\/\/denied-site\.test/u,
+  );
+  assert.deepEqual(reopenedPrompts, ["https://denied-site.test"]);
+
+  // Denial persists on disk and fails closed on a brand-new instance without prompting.
+  await reopened.stop();
+  const freshPrompts: string[] = [];
+  const fresh = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => null,
+    getOwnerToken: () => reopenedOwner,
+    onStateChanged: () => {},
+    requestOriginApproval: async ({ origin }) => {
+      freshPrompts.push(origin);
+      return true;
+    },
+  });
+  await assert.rejects(
+    fresh.ensurePackOriginApproved("https://denied-site.test/icons", "pack:ws-reopen"),
+    /did not approve access to https:\/\/denied-site\.test/u,
+  );
+  assert.deepEqual(freshPrompts, []);
+
+  // An undecided site prompts once via ensurePackOriginApproved and remembers approval.
+  await fresh.ensurePackOriginApproved("https://new-approved.test/icons", "pack:ws-reopen");
+  assert.deepEqual(freshPrompts, ["https://new-approved.test"]);
+  await fresh.ensurePackOriginApproved("https://new-approved.test/more", "pack:ws-reopen");
+  assert.deepEqual(freshPrompts, ["https://new-approved.test"]);
+});
+
+test("explicit site denials persist across attachTarget, browser_open_tab reuse, share, and isSameApprovedSite redirects until explicit user approval", async (t) => {
+  const userData = path.join(process.cwd(), `.pack-denial-persist-${randomUUID()}`);
+  await fs.mkdir(userData, { recursive: true });
+  t.after(() => fs.rm(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  const page = makePage("https://iconcloud.design/icons");
+  const browser = makeBrowser([page.page]);
+  const owner = {
+    kind: "pack" as const,
+    id: "ws-denial-persist",
+    generation: 1,
+    packScopeKey: "pack:ws-denial-persist",
+  };
+  const prompts: string[] = [];
+  let target: { browserId: string; port: number; reused?: boolean } = {
+    browserId,
+    port: 43210,
+  };
+  let openCalls = 0;
+
+  const control = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => target,
+    getTargetUrl: () => page.address,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => browser.browser,
+    openTarget: async (url) => {
+      openCalls += 1;
+      page.address = url;
+      target = { browserId, port: 43210, reused: true };
+      return target;
+    },
+    requestOriginApproval: async ({ origin }) => {
+      prompts.push(origin);
+      return false;
+    },
+  });
+
+  const invoke = (name: string, args: unknown) => {
+    const tool = control.packTools(owner).find((item) => item.name === name)!;
+    return (tool.handler as (value: unknown) => Promise<unknown>)(args);
+  };
+
+  // Deny https://www.iconcloud.design explicitly via prompt.
+  await assert.rejects(
+    control.ensurePackOriginApproved("https://www.iconcloud.design/icons", "pack:ws-denial-persist"),
+    /did not approve access to https:\/\/www\.iconcloud\.design/u,
+  );
+  assert.deepEqual(prompts, ["https://www.iconcloud.design"]);
+
+  // Implicit approveOrigin (without explicitUserApproval), share, and attachTarget(agentOpened: false) must not clear denial.
+  page.address = "https://www.iconcloud.design/icons";
+  control.approveOrigin("https://www.iconcloud.design/icons", owner);
+  assert.equal(control.isOriginApprovedForPack("https://www.iconcloud.design", "pack:ws-denial-persist"), false);
+
+  await control.share(browserId, true);
+  assert.equal(control.isOriginApprovedForPack("https://www.iconcloud.design", "pack:ws-denial-persist"), false);
+  await control.stop();
+
+  await control.attachTarget({ browserId, port: 43210 }, false);
+  assert.equal(control.isOriginApprovedForPack("https://www.iconcloud.design", "pack:ws-denial-persist"), false);
+  await control.stop();
+
+  const blockedReuse = await invoke("browser_open_tab", {
+    url: "https://www.iconcloud.design/icons",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(blockedReuse.resultType, "failure");
+  assert.match(blockedReuse.textResultForLlm ?? "", /did not approve access to https:\/\/www\.iconcloud\.design/u);
+  assert.equal(openCalls, 0);
+  assert.deepEqual(prompts, ["https://www.iconcloud.design"]);
+
+  // Approving apex https://iconcloud.design must NOT auto-approve explicitly denied https://www.iconcloud.design via isSameApprovedSite redirect.
+  await control.approvePackOrigin("https://iconcloud.design", "pack:ws-denial-persist");
+  page.address = "https://iconcloud.design/start";
+  await control.share(browserId, true);
+  page.page.goto = async () => {
+    page.address = "https://www.iconcloud.design/redirected";
+    return null;
+  };
+  const navDowngraded = await invoke("browser_navigate", {
+    url: "https://iconcloud.design/go",
+  }) as { resultType?: string; textResultForLlm?: string };
+  assert.equal(navDowngraded.resultType, "failure");
+  assert.match(navDowngraded.textResultForLlm ?? "", /did not approve access to https:\/\/www\.iconcloud\.design/u);
+  assert.equal(control.isOriginApprovedForPack("https://www.iconcloud.design", "pack:ws-denial-persist"), false);
+  assert.deepEqual(prompts, ["https://www.iconcloud.design"]);
+  await control.stop();
+
+  // Only explicit user approval clears the denial.
+  control.approveOrigin("https://www.iconcloud.design", owner, { explicitUserApproval: true });
+  assert.equal(control.isOriginApprovedForPack("https://www.iconcloud.design", "pack:ws-denial-persist"), true);
+  await control.ensurePackOriginApproved("https://www.iconcloud.design/icons", "pack:ws-denial-persist");
+  assert.deepEqual(prompts, ["https://www.iconcloud.design"]);
+  // Approval writes run in a serialized queue; wait for them before cleanup removes userData.
+  await control.approvePackOrigin("https://www.iconcloud.design", "pack:ws-denial-persist");
+});
+
+test("acquireIconInventory detaches and closes unapproved targets when post-attach redirect check fails", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const userData = path.join(process.cwd(), `.pack-inventory-detach-${randomUUID()}`);
+  await fs.mkdir(userData, { recursive: true });
+  t.after(() => fs.rm(userData, { recursive: true, force: true }));
+
+  const page = await realBrowser.newPage();
+  await page.route("https://iconcloud.design/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main id="grid">
+        <button data-icon-id="ic-1" aria-label="Cloud"><svg width="24" height="24"><circle cx="12" cy="12" r="8"/></svg></button>
+      </main>
+    `,
+  }));
+  await page.goto("https://iconcloud.design/icons");
+
+  const owner = {
+    kind: "pack" as const,
+    id: "ws-inv-detach",
+    generation: 1,
+    packScopeKey: "pack:ws-inv-detach",
+  };
+  const control = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+  });
+  await control.approvePackOrigin("https://iconcloud.design");
+  await control.share(browserId, true);
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+  });
+  await control.stop();
+
+  // Case 1: unshared before reopen -> post-attach redirect to unapproved origin closes and detaches.
+  const evilPage = makePage("https://evil-sso.test/login");
+  let target: { browserId: string; port: number } | null = null;
+  let cancelCount = 0;
+  const closedIds: string[] = [];
+  const reopened = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => target,
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([evilPage.page]).browser,
+    openTarget: async () => {
+      target = { browserId: secondBrowserId, port: 43211 };
+      return {
+        ...target,
+        reused: false,
+        cancel: async () => { cancelCount += 1; },
+      };
+    },
+    closeTarget: async (id) => { closedIds.push(id); },
+    requestOriginApproval: async ({ origin }) => origin === "https://iconcloud.design",
+  });
+
+  await assert.rejects(
+    reopened.acquireIconInventory("", {
+      pageUrl: discovered.pageUrl,
+      inventoryHash: discovered.inventoryHash,
+      expectedCount: 1,
+    }),
+    /did not approve access to https:\/\/evil-sso\.test/u,
+  );
+  assert.equal(cancelCount, 1);
+  assert.deepEqual(closedIds, [secondBrowserId]);
+  assert.equal(evilPage.address, "about:blank");
+  assert.equal(reopened.state().sharing, false);
+  assert.equal(reopened.state().browserId, null);
+
+  // Case 2: already sharing another tab -> failed post-attach check restores previous tab.
+  const thirdBrowserId = "c509f1f4-8e20-4c92-85e4-9bb702ec3f52";
+  const prevPage = makePage("https://iconcloud.design/");
+  const prevBrowser = makeBrowser([prevPage.page]);
+  const nextEvilPage = makePage("https://evil-sso-2.test/login");
+  const nextEvilBrowser = makeBrowser([nextEvilPage.page]);
+  let activeId = thirdBrowserId;
+  const switchedTo: string[] = [];
+  const closedMulti: string[] = [];
+  const reopenedMulti = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => ({ browserId: activeId, port: activeId === thirdBrowserId ? 43210 : 43211 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async (endpoint) => endpoint.endsWith("43210") ? prevBrowser.browser : nextEvilBrowser.browser,
+    openTarget: async () => {
+      activeId = secondBrowserId;
+      return { browserId: secondBrowserId, port: 43211, reused: false };
+    },
+    switchTarget: async (id) => {
+      activeId = id;
+      switchedTo.push(id);
+    },
+    closeTarget: async (id) => { closedMulti.push(id); },
+    requestOriginApproval: async ({ origin }) => origin === "https://iconcloud.design",
+  });
+  await reopenedMulti.share(thirdBrowserId, true);
+  const initialTabId = reopenedMulti.state().tabs?.[0]?.tabId;
+
+  await assert.rejects(
+    reopenedMulti.acquireIconInventory(thirdBrowserId, {
+      pageUrl: discovered.pageUrl,
+      inventoryHash: discovered.inventoryHash,
+      expectedCount: 1,
+    }),
+    /did not approve access to https:\/\/evil-sso-2\.test/u,
+  );
+  assert.deepEqual(closedMulti, [secondBrowserId]);
+  assert.deepEqual(switchedTo, [thirdBrowserId]);
+  assert.equal(reopenedMulti.state().browserId, thirdBrowserId);
+  assert.equal(reopenedMulti.state().tabs?.length, 1);
+  assert.equal(reopenedMulti.state().tabs?.[0]?.tabId, initialTabId);
+  await reopenedMulti.stop();
+});
+
+test("isPublicUnicastIp, fetchPermittedIconBytes DNS-rebinding/downgrade guards, observePageSubresources, and asset/navigation separation", async (t) => {
+  // Public unicast IP validation covers all reserved IPv4 and IPv6 blocks.
+  for (const blockedIp of [
+    "127.0.0.1", "10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.1.1",
+    "169.254.169.254", "100.64.0.1", "100.127.255.254", "0.0.0.0",
+    "192.0.0.1", "198.18.0.1", "198.19.255.254", "224.0.0.1", "240.0.0.1",
+    "255.255.255.255", "::1", "::", "fc00::1", "fd12:3456::1",
+    "fe80::1", "fe80::1%eth0", "ff02::1", "2001:db8::1",
+    "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::ffff:169.254.169.254", "::127.0.0.1",
+  ]) {
+    assert.equal(isPublicUnicastIp(blockedIp), false, `Expected ${blockedIp} to be rejected`);
+  }
+  for (const allowedIp of [
+    "93.184.216.34", "8.8.8.8", "100.63.255.254", "172.32.0.1",
+    "198.20.0.1", "2606:4700:4700::1111", "::ffff:93.184.216.34",
+  ]) {
+    assert.equal(isPublicUnicastIp(allowedIp), true, `Expected ${allowedIp} to be allowed`);
+  }
+
+  // Real local HTTP server to prove DNS rebinding via node:http custom lookup rejects BEFORE TCP connect.
+  let serverHits = 0;
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+  const server = http.createServer((_req, res) => {
+    serverHits += 1;
+    res.writeHead(200, { "content-type": "image/png" });
+    res.end(png);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const port = address.port;
+
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("**/*", (route) => {
+    const url = route.request().url();
+    if (url.startsWith("https://icons.test/")) {
+      return route.fulfill({
+        contentType: "text/html",
+        body: `
+          <main id="grid">
+            <img id="rebind" data-icon-id="rebind-1" alt="Rebind" src="https://rebind.test:${port}/icon.png">
+            <img id="downgrade" data-icon-id="down-1" alt="Downgrade" src="https://icons.test/downgrade.png">
+          </main>
+        `,
+      });
+    }
+    return route.abort();
+  });
+  await page.goto("https://icons.test/page");
+
+  let resolvedAddresses: Array<{ address: string; family: number }> = [
+    { address: "127.0.0.1", family: 4 },
+  ];
+  const owner = {
+    kind: "pack" as const,
+    id: "ws-ssrf-dns",
+    generation: 1,
+    packScopeKey: "pack:ws-ssrf-dns",
+  };
+  const control = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    dnsLookup: async () => resolvedAddresses,
+  });
+  await control.approvePackOrigin("https://icons.test");
+  await control.share(browserId, true);
+
+  const candidatesTool = control.packTools(owner).find((item) => item.name === "browser_icon_candidates")!;
+  await (candidatesTool.handler as (value: unknown) => Promise<unknown>)({});
+
+  // Real node:https path with custom lookup rejects loopback DNS resolution without touching socket.
+  await assert.rejects(
+    control.acquireIconAssets(
+      browserId,
+      [{ name: "Rebind", selector: "#rebind" }],
+      { permittedOrigins: [`https://rebind.test:${port}`] },
+    ),
+    /private or non-public network address/u,
+  );
+  assert.equal(serverHits, 0);
+
+  // Mixed public + link-local metadata IP also rejects before touching socket.
+  resolvedAddresses = [
+    { address: "93.184.216.34", family: 4 },
+    { address: "169.254.169.254", family: 4 },
+  ];
+  await assert.rejects(
+    control.acquireIconAssets(
+      browserId,
+      [{ name: "Rebind", selector: "#rebind" }],
+      { permittedOrigins: [`https://rebind.test:${port}`] },
+    ),
+    /private or non-public network address/u,
+  );
+  assert.equal(serverHits, 0);
+
+  // IPv6 link-local DNS resolution also rejects before touching socket.
+  resolvedAddresses = [{ address: "fe80::1", family: 6 }];
+  await assert.rejects(
+    control.acquireIconAssets(
+      browserId,
+      [{ name: "Rebind", selector: "#rebind" }],
+      { permittedOrigins: [`https://rebind.test:${port}`] },
+    ),
+    /private or non-public network address/u,
+  );
+  assert.equal(serverHits, 0);
+
+  // Mocked page.request tests https: -> http: redirect downgrade and redirect-hop DNS rebinding.
+  let hopTarget = "http://cdn.icons.test/icon.png";
+  let cdnFetched = false;
+  resolvedAddresses = [{ address: "93.184.216.34", family: 4 }];
+  Object.defineProperty(page, "request", {
+    configurable: true,
+    value: {
+      get: async (url: string) => {
+        if (url === "https://icons.test/downgrade.png") {
+          return {
+            status: () => 302,
+            ok: () => false,
+            headers: () => ({ location: hopTarget }),
+          };
+        }
+        if (url === "http://cdn.icons.test/icon.png") {
+          cdnFetched = true;
+          return {
+            status: () => 200,
+            ok: () => true,
+            headers: () => ({ "content-type": "image/png" }),
+            body: async () => png,
+          };
+        }
+        if (url === "https://cdn.icons.test/rebind.png") {
+          cdnFetched = true;
+          return {
+            status: () => 200,
+            ok: () => true,
+            headers: () => ({ "content-type": "image/png" }),
+            body: async () => png,
+          };
+        }
+        return { status: () => 404, ok: () => false, headers: () => ({}) };
+      },
+    },
+  });
+
+  // Even if http://cdn.icons.test is permitted, https -> http redirect downgrade is rejected.
+  await assert.rejects(
+    control.acquireIconAssets(
+      browserId,
+      [{ name: "Downgrade", selector: "#downgrade" }],
+      { permittedOrigins: ["http://cdn.icons.test"] },
+    ),
+    /HTTPS to HTTP/u,
+  );
+  assert.equal(cdnFetched, false);
+
+  // Redirect hop resolving to a private IP is rejected on the redirect hop.
+  hopTarget = "https://cdn.icons.test/rebind.png";
+  const dnsAwareControl = new BrowserAgentControl({
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([page]).browser,
+    dnsLookup: async (hostname) =>
+      hostname === "cdn.icons.test"
+        ? [{ address: "10.0.0.5", family: 4 }]
+        : [{ address: "93.184.216.34", family: 4 }],
+  });
+  await dnsAwareControl.approvePackOrigin("https://icons.test");
+  await dnsAwareControl.share(browserId, true);
+  const dnsCandidatesTool = dnsAwareControl.packTools(owner)
+    .find((item) => item.name === "browser_icon_candidates")!;
+  await (dnsCandidatesTool.handler as (value: unknown) => Promise<unknown>)({});
+  await assert.rejects(
+    dnsAwareControl.acquireIconAssets(
+      browserId,
+      [{ name: "Downgrade", selector: "#downgrade" }],
+      { permittedOrigins: ["https://cdn.icons.test"] },
+    ),
+    /private or non-public network address/u,
+  );
+  assert.equal(cdnFetched, false);
+  await dnsAwareControl.stop();
+  await control.stop();
+
+  // observePageSubresources filters private, loopback, credentialed, and non-http origins,
+  // and keeps approvedAssetOriginsByScope separate from page navigation allowlist.
+  const subresourceEmitter = new EventEmitter();
+  const observedPage = Object.assign(subresourceEmitter, {
+    url: () => "https://icons.test/icons",
+    isClosed: () => false,
+    title: async () => "Icons",
+    locator: () => ({
+      ariaSnapshot: async () => '- heading "Icons"',
+      count: async () => 0,
+    }),
+    goto: async () => {},
+  }) as unknown as Page;
+
+  const userData = path.join(process.cwd(), `.pack-subresource-filter-${randomUUID()}`);
+  await fs.mkdir(userData, { recursive: true });
+  t.after(() => fs.rm(userData, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+  const subControl = new BrowserAgentControl({
+    userDataDirectory: userData,
+    getTarget: () => ({ browserId, port: 43210 }),
+    getOwnerToken: () => owner,
+    onStateChanged: () => {},
+    connect: async () => makeBrowser([observedPage]).browser,
+    requestOriginApproval: async () => false,
+  });
+  await subControl.approvePackOrigin("https://icons.test");
+  await subControl.share(browserId, true);
+  const snapTool = subControl.packTools(owner).find((item) => item.name === "browser_snapshot")!;
+  await (snapTool.handler as (value: unknown) => Promise<unknown>)({});
+
+  for (const url of [
+    "http://127.0.0.1:8080/a.png",
+    "http://169.254.169.254/latest",
+    "http://localhost:3000/b.png",
+    "http://[::1]:8080/c.png",
+    "https://user:pass@cdn.bad.test/d.png",
+    "ftp://cdn.bad.test/e.png",
+    "https://cdn.icons.test/ok.png",
+  ]) {
+    subresourceEmitter.emit("request", {
+      isNavigationRequest: () => false,
+      url: () => url,
+    });
+  }
+  const approvalsFile = path.join(userData, "permissions", "pack-source-approvals.json");
+  let entry: { origins: string[]; assetOrigins: string[] } | undefined;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const persisted = JSON.parse(await fs.readFile(approvalsFile, "utf8")) as {
+      approvals: Record<string, { origins: string[]; assetOrigins: string[] }>;
+    };
+    entry = persisted.approvals["pack:ws-ssrf-dns"];
+    if (entry?.assetOrigins?.length) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.deepEqual(entry?.assetOrigins, ["https://cdn.icons.test"]);
+  assert.equal(subControl.isOriginApprovedForPack("https://cdn.icons.test", "pack:ws-ssrf-dns"), false);
+  await subControl.stop();
+});
+
+test("isSameApprovedSite uses maintained PSL (ICANN and PRIVATE sections)", () => {
+  assert.equal(isSameApprovedSite("https://example.co.uk", "https://www.example.co.uk"), true);
+  assert.equal(isSameApprovedSite("https://example.com.au", "https://www.example.com.au"), true);
+  assert.equal(isSameApprovedSite("https://foo.github.io", "https://www.foo.github.io"), true);
+  assert.equal(isSameApprovedSite("https://a.github.io", "https://b.github.io"), false);
+  assert.equal(isSameApprovedSite("https://github.io", "https://www.github.io"), false);
+  assert.equal(isSameApprovedSite("https://a.azurewebsites.net", "https://www.azurewebsites.net"), false);
+  assert.equal(isSameApprovedSite("https://azurewebsites.net", "https://www.azurewebsites.net"), false);
+  assert.equal(isSameApprovedSite("https://s3.amazonaws.com", "https://www.s3.amazonaws.com"), false);
+  assert.equal(isSameApprovedSite("https://my-bucket.s3.amazonaws.com", "https://other-bucket.s3.amazonaws.com"), false);
+  assert.equal(isSameApprovedSite("https://api.iconcloud.design", "https://iconcloud.design"), false);
+  assert.equal(isSameApprovedSite("https://intranet", "https://www.intranet"), false);
+  assert.equal(isSameApprovedSite("http://127.0.0.1", "http://127.0.0.1"), false);
 });

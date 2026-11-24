@@ -9,6 +9,7 @@ import type { ImageAnnotationMark, ImageAnnotationSnapshot, StagedImageAnnotatio
 import type { ImageAnnotationBinding } from "../src/shared/reference-preview.js";
 import { ImageMarkupWorkflow, reviewAndPersistImageMarkup } from "../src/renderer/image-markup-workflow.js";
 import { ReferenceBrowserDialogs } from "../src/renderer/reference-browser-dialogs.js";
+import { browserViewportPresets } from "../src/shared/browser-agent.js";
 
 const hash = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const projectVersion = hash(Buffer.from("project-version"));
@@ -654,6 +655,14 @@ class MockNode {
     this.append(...items);
   }
 
+  before(...items: unknown[]): void {
+    const parent = this.parentElement;
+    if (!parent) return;
+    const nodes = items.filter((item): item is MockNode => item instanceof MockNode);
+    for (const node of nodes) node.parentElement = parent;
+    parent.children.splice(parent.children.indexOf(this), 0, ...nodes);
+  }
+
   addEventListener(name: string, callback: (...args: unknown[]) => void): void {
     this.listeners.set(name, callback);
   }
@@ -1022,6 +1031,10 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
     selectedReasoningEffort: "",
     m1dBrowserAgentState: { browserId: null, sharing: false, error: null },
     m1dBrowserOperationPending: false,
+    browserViewportPresets,
+    m1dBrowserCleanup: { size: 0 },
+    m1dBrowserCleanupRestoreError: false,
+    m1dBrowserCleanupRestoring: false,
     packScreen: false,
     structuredClone,
     Error,
@@ -1082,7 +1095,8 @@ test("a failed browser capture refreshes the toolbar for retry and close", async
   for (const label of ["Read visible page", "Review", "Update redactions", "Cancel page request", "Send with reviewed page"]) {
     assert.equal(findNode(panel, item => item.tagName === "button" && item.textContent === label), undefined);
   }
-  assert.equal(findNode(panel, item => item.tagName === "select"), undefined);
+  assert.deepEqual(descendants(panel).filter(item => item.tagName === "select").map(item => item.id),
+    ["m1d-browser-viewport"]);
   control("More browser actions").click();
   assert.equal(panel.querySelector("#m1d-browser-overflow-menu")?.hidden, false);
   control("Visible text and viewport").click();

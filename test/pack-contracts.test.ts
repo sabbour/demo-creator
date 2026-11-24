@@ -132,6 +132,14 @@ export function createPackDraftFixtureV1() {
   return { manifest, fileBytes, candidate };
 }
 
+test("prompt-authored component candidates allow empty evidence when no references exist", () => {
+  const candidate = createPackCandidateFixtureV1();
+  candidate.components[0]!.evidenceIds = [];
+  candidate.selectedEvidenceIds = [];
+  candidate.findings = [];
+  assert.equal(validatePackCandidateOutput(candidate, selection).components[0]!.evidenceIds.length, 0);
+});
+
 function createPackIconCollectionCandidateV2() {
   return {
     schemaVersion: 2 as const,
@@ -438,7 +446,12 @@ test("file extensions, declared files, IDs, targets, selected receipts, and asse
   rejectedCandidate((c) => { c.components[0]!.controls[0]!.targetId = "arbitrary-selector"; }, /Unknown target/);
   rejectedCandidate((c) => { c.selectedEvidenceIds = ["invented-receipt"]; }, /selectedEvidenceIds.*Unknown link/);
   rejectedCandidate((c) => { c.components[0]!.assetIds = ["invented-icon"]; }, /assetIds.*Unknown link/);
-  rejectedCandidate((c) => { c.findings = []; }, /Missing evidence finding/);
+  const missingFinding = createPackCandidateFixtureV1();
+  missingFinding.findings = [];
+  assert.throws(() => validatePackCandidateOutput(
+    missingFinding,
+    { evidenceIds: ["evidence-required"], assetIds: [] },
+  ), /Missing evidence finding/);
   rejectedCandidate((c) => { c.findings[0]!.componentId = "missing"; }, /findings.componentId/);
   rejectedCandidate((c) => { c.components[0]!.dependencies.shells.push("custom-surface"); }, /itself/);
 });

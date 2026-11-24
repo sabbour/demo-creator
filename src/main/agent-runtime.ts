@@ -54,7 +54,7 @@ const packIconBrowserTools = [
   "browser_icon_candidates",
   "browser_discover_icon_inventory",
   "pack_inventory_status",
-  "pack_request_download",
+  "pack_download_icons",
 ] as const;
 
 const packComponentBrowserTools = [

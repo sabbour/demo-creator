@@ -63,7 +63,7 @@ await cp(resolve(root, "node_modules", "@open-policy-agent", "opa-wasm", "LICENS
 await cp(resolve(root, "node_modules", "foundry-local-sdk", "LICENSE"),
   resolve(output, "licenses", "foundry-local-sdk-LICENSE"));
 await cp(resolve(root, "third-party", "dictation"), resolve(output, "licenses", "dictation"), { recursive: true });
-for (const name of ["yauzl", "pend", "buffer-crc32"]) {
+for (const name of ["yauzl", "pend", "buffer-crc32", "tldts", "tldts-core"]) {
   await cp(resolve(root, "node_modules", name, "LICENSE"), resolve(output, "licenses", `${name}-LICENSE`));
 }
 

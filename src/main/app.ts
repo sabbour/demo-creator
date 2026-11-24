@@ -679,8 +679,25 @@ const packWorkspaces: PackCreatorWorkspaceService = new PackCreatorWorkspaceServ
   captureBrowser: (window, browserId) => referenceBrowser.captureLocal(window, browserId),
   getSharedBrowserId: (window) =>
     getBrowserAgentControl(window as BrowserWindow).state().browserId,
-  getDiscoveredInventory: async (window, inventoryHash) =>
-    getBrowserAgentControl(window as BrowserWindow).storedInventorySummary(inventoryHash),
+  getDiscoveredInventory: async (window, inventoryHash, packScopeKey) =>
+    getBrowserAgentControl(window as BrowserWindow).storedInventorySummary(inventoryHash, packScopeKey),
+  isOriginApprovedForPack: (window, targetUrl, packScopeKey) =>
+    getBrowserAgentControl(window as BrowserWindow).isOriginApprovedForPack(targetUrl, packScopeKey),
+  promotePackScope: async (window, fromScopeKey, toScopeKey) => {
+    await getBrowserAgentControl(window as BrowserWindow).promotePackScope(fromScopeKey, toScopeKey);
+  },
+  ensureOriginApprovedForPack: async (window, targetUrl, packScopeKey) => {
+    const control = getBrowserAgentControl(window as BrowserWindow) as ReturnType<typeof getBrowserAgentControl> & {
+      ensurePackOriginApproved?(url: string, scopeKey?: string): Promise<void>;
+    };
+    if (typeof control.ensurePackOriginApproved === "function") {
+      await control.ensurePackOriginApproved(targetUrl, packScopeKey);
+      return;
+    }
+    if (!control.isOriginApprovedForPack(targetUrl, packScopeKey)) {
+      throw new Error("Allow this site for the Pack before downloading icons.");
+    }
+  },
   decodeImage: (bytes) => {
     try {
       const image = nativeImage.createFromBuffer(Buffer.from(bytes));
@@ -724,6 +741,9 @@ packIconCollections = new PackIconCollectionWorkspaceService({
   packageBuilder: packBuilder,
   store: packIconCollectionStore,
   library: packLibrary,
+  getDiscoveredInventory: async (window, inventoryHash, packScopeKey) =>
+    getBrowserAgentControl(window as BrowserWindow)
+      .storedInventorySummary(inventoryHash, packScopeKey),
   acquireBrowserAssets: async (window, requests, options) => {
     const control = getBrowserAgentControl(window as BrowserWindow);
     const state = control.state();
@@ -750,10 +770,7 @@ packIconCollections = new PackIconCollectionWorkspaceService({
   acquireBrowserInventory: async (window, request, options) => {
     const control = getBrowserAgentControl(window as BrowserWindow);
     const state = control.state();
-    if (!state.sharing || !state.browserId) {
-      throw new Error("Share the page with Pack Chat before acquiring approved icons.");
-    }
-    return control.acquireIconInventory(state.browserId, request, options);
+    return control.acquireIconInventory(state.browserId ?? "", request, options);
   },
   chooseSourceFiles: async (window) => {
     const result = await dialog.showOpenDialog(window, {
@@ -1378,6 +1395,8 @@ function createWindow(): void {
     getTargetUrl: (browserId) =>
       referenceBrowser.ownedControlTargetAddress(window as ReferenceBrowserWindow, browserId),
     getOwnerToken: browserOwnerToken,
+    userDataDirectory: app.getPath("userData"),
+    permissionService: permissions,
     getRequestSignal: () => copilot.currentRequestSignal(),
     inventoryDirectory: (owner) =>
       owner.id.startsWith("icon-workspace-")
@@ -1385,8 +1404,14 @@ function createWindow(): void {
         : packStore.inventoryDirectory(owner.id, owner.id.startsWith("intake-") ? "intake" : "workspace"),
     onViewportChanged: (browserId) =>
       referenceBrowser.viewportChanged(window as ReferenceBrowserWindow, browserId),
-    requestOriginApproval: ({ origin, signal }) =>
-      browserOriginApprovals.requestApproval(window, origin, signal),
+    requestOriginApproval: ({ origin, ownerKind, packScopeKey, signal }) =>
+      browserOriginApprovals.requestApproval(
+        window,
+        origin,
+        signal,
+        ownerKind,
+        packScopeKey,
+      ),
     onOriginApprovalOutcome: ({ origin, outcome }) => {
       if (outcome !== "approved" && outcome !== "denied") {
         void copilot.recordBrowserOriginApproval(origin, outcome).catch((error: unknown) => {
@@ -1396,7 +1421,12 @@ function createWindow(): void {
     },
     onToolProgress: (toolCallId, completed, total) =>
       copilot.reportBrowserToolProgress(toolCallId, completed, total),
-    openTarget: async (address, expectedOwner, isCurrent): Promise<import("./browser-agent-control.js").BrowserAgentTarget> => {
+    openTarget: async (
+      address,
+      expectedOwner,
+      isCurrent,
+      onNavigationOrigin,
+    ): Promise<import("./browser-agent-control.js").BrowserAgentTarget> => {
       if (!isAllowedPublicReferenceUrl(address)) {
         throw new Error("Use a public HTTP or HTTPS website address.");
       }
@@ -1446,6 +1476,17 @@ function createWindow(): void {
             );
           }
         };
+        const restoreExistingTarget = async () => {
+          if (existingAddress && existingAddress !== "about:blank") {
+            const currentAddress = referenceBrowser.ownedControlTargetAddress(
+              referenceWindow, reusedId);
+            if (currentAddress !== existingAddress) {
+              await referenceBrowser.navigateReference(
+                referenceWindow, reusedId, existingAddress);
+            }
+          }
+          await restoreExistingManual();
+        };
         return completeAgentBrowserTargetOpen(address, isCurrent, {
           navigate: alreadyAtTarget
             ? async () => {}
@@ -1465,17 +1506,20 @@ function createWindow(): void {
               reusedId,
               expectedControlEpoch,
             ),
-          cancel: restoreExistingManual,
+          cancel: restoreExistingTarget,
+          currentAddress: () =>
+            referenceBrowser.ownedControlTargetAddress(referenceWindow, reusedId),
+          ...(onNavigationOrigin ? { onNavigationOrigin } : {}),
           target: () => {
             const target = referenceBrowser.agentControlTarget(referenceWindow, reusedId);
             if (!target) return null;
             return {
               ...target,
               reused: true,
-              cancel: restoreExistingManual,
+              cancel: restoreExistingTarget,
             };
           },
-        });
+        }, onNavigationOrigin);
       }
       let opened;
       if (expectedOwner.kind === "pack") {
@@ -1538,6 +1582,9 @@ function createWindow(): void {
             expectedControlEpoch,
           ),
         cancel: () => referenceBrowser.close(referenceWindow, opened.browserId),
+        currentAddress: () =>
+          referenceBrowser.ownedControlTargetAddress(referenceWindow, opened.browserId),
+        ...(onNavigationOrigin ? { onNavigationOrigin } : {}),
         target: () => {
           const target = referenceBrowser.agentControlTarget(referenceWindow, opened.browserId);
           if (!target) return null;
@@ -1555,7 +1602,7 @@ function createWindow(): void {
             },
           };
         },
-      });
+      }, onNavigationOrigin);
     },
     switchTarget: async (browserId, expectedOwner) => {
       const current = browserOwnerToken();

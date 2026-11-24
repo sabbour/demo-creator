@@ -602,6 +602,7 @@ export class PackCreatorService {
   private activePreview: ActivePreview | undefined;
   private savingReference = false;
   private persisted: PackStoreExpectedV1;
+  private workspaceSaved: boolean;
   private readonly sha256: PackSha256V1;
   private readonly snapshotListeners = new Set<(snapshot: PackWorkspaceSnapshotV1) => void>();
 
@@ -609,10 +610,12 @@ export class PackCreatorService {
     initialSnapshot: PackWorkspaceSnapshotV1,
     private readonly dependencies: PackCreatorServiceDependencies,
     initialDraftPackage: PackDraftPackageV1 | null = null,
+    initiallySaved = true,
   ) {
     this.sha256 = dependencies.sha256 ?? hash;
     this.snapshot = validatePackWorkspaceSnapshot(initialSnapshot, this.sha256);
     this.draftPackage = initialDraftPackage;
+    this.workspaceSaved = initiallySaved;
     this.persisted = {
       workspaceRevision: this.snapshot.revision,
       candidateId: this.snapshot.candidate?.candidateId ?? null,
@@ -778,6 +781,11 @@ export class PackCreatorService {
   }
 
   updateBrief(briefValue: PackBriefV1, binding: PackWorkspaceBindingV1): PackWorkspaceSnapshotV1 {
+    const brief = packBriefSchemaV1.parse(briefValue);
+    if (same(binding, this.currentBinding()) &&
+        JSON.stringify(brief) === JSON.stringify(this.snapshot.brief)) {
+      return this.currentSnapshot();
+    }
     this.assertNoOperation("Wait for the current Pack operation before editing the brief.");
     if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for the current Pack request before editing the brief.");
     if (!same(binding, this.currentBinding())) {
@@ -786,7 +794,6 @@ export class PackCreatorService {
     if (this.snapshot.candidate) {
       throw new PackCreatorError("stale-identity", "Create a new Pack workspace to change the brief after candidate generation.");
     }
-    const brief = packBriefSchemaV1.parse(briefValue);
     if (this.snapshot.selectedEvidence.some((receipt) => !brief.sourceIds.includes(receipt.sourceId))) {
       throw new PackCreatorError("stale-identity", "Remove evidence from sources outside the updated brief first.");
     }
@@ -833,6 +840,7 @@ export class PackCreatorService {
       }
       assertOwnerCurrent?.();
       await this.dependencies.store.saveDraft(savedSnapshot, savedPackage, expected, assertOwnerCurrent, evidence);
+      this.workspaceSaved = true;
     } finally {
       for (const item of evidence) {
         item.bytes.fill(0);
@@ -860,6 +868,19 @@ export class PackCreatorService {
     binding: PackWorkspaceBindingV1,
     assertOwnerCurrent?: () => void,
   ): Promise<PackSaveAcknowledgementV1> {
+    if (this.workspaceSaved && !this.snapshot.candidate &&
+        same(binding, this.currentBinding()) &&
+        this.persisted.workspaceRevision === this.snapshot.revision) {
+      assertOwnerCurrent?.();
+      return packSaveAcknowledgementSchemaV1.parse({
+        schemaVersion: 1,
+        workspaceId: this.snapshot.workspaceId,
+        workspaceRevision: this.snapshot.revision,
+        candidateId: null,
+        candidateRevision: null,
+        candidateHash: null,
+      });
+    }
     this.assertNoOperation("Wait for the current Pack operation before saving the brief.");
     if (this.activeRequest) throw new PackCreatorError("stale-identity", "Wait for Pack source generation before saving the brief.");
     if (!same(binding, this.currentBinding())) {
@@ -881,6 +902,7 @@ export class PackCreatorService {
       }
       assertOwnerCurrent?.();
       await this.dependencies.store.saveBrief(savedSnapshot, expected, assertOwnerCurrent, evidence);
+      this.workspaceSaved = true;
     } finally {
       for (const item of evidence) {
         item.bytes.fill(0);
@@ -947,6 +969,7 @@ export class PackCreatorService {
         assertOwnerCurrent,
         evidence,
       );
+      this.workspaceSaved = true;
       assertOwnerCurrent?.();
       this.persisted = {
         workspaceRevision: savedSnapshot.revision,

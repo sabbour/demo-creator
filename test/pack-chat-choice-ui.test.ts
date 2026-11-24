@@ -43,6 +43,7 @@ type ChoiceCard = {
   question: string;
   details: string[];
   outboundDisclosure: string;
+  contentHash?: string;
   options: Array<{
     optionId: string;
     label: string;
@@ -76,6 +77,7 @@ function pendingChoice(): ChoiceCard {
     question: "Download the 8 found icons?",
     details: ["Source: Public icon page", "8 found of 10 total", "2 pages unresolved"],
     outboundDisclosure: "The selected option and current Pack scope go to Pack Chat.",
+    contentHash: "a".repeat(64),
     options: [
       { optionId: "download", label: "Download 8 found icons", effect: "approve-change" },
       { optionId: "skip", label: "Skip download", effect: "skip" },
@@ -112,9 +114,13 @@ function choiceContext() {
         return element;
       },
       packChoiceResolutionInFlight: false,
+      failedPackChoiceIds: new Set<string>(),
       packChatBusy: false,
       packIntakeRequestActive: false,
       packChatRequestActive: false,
+      packChatWorkspaceSnapshot: null,
+      packChatState: null,
+      packIntakeState: null,
     },
   };
 }
@@ -137,8 +143,6 @@ test("pending, resolved, and stale choices show clear inline states", async () =
   assert.equal(pending.attributes.get("aria-labelledby"), "pack-choice-choice-1");
   assert.match(pending.children.map((child) => child.textContent).join(" "), /Download the 8 found icons/);
   assert.equal(pending.children.some((child) => child.className === "pack-chat-choice-details"), true);
-  assert.equal(pending.children.some((child) =>
-    child.className === "pack-chat-choice-disclosure"), true);
   assert.equal(buttons[0]?.disabled, false);
   assert.equal(buttons[1]?.disabled, false);
 
@@ -155,8 +159,10 @@ test("pending, resolved, and stale choices show clear inline states", async () =
 
   const stale = render({ ...pendingChoice(), status: "stale", staleReason: "The scope changed." });
   assert.match(stale.children.map((child) => child.textContent).join(" "), /The scope changed/);
+  assert.equal(buttons.at(-3)?.disabled, true);
   assert.equal(buttons.at(-2)?.disabled, true);
-  assert.equal(buttons.at(-1)?.disabled, true);
+  assert.equal(buttons.at(-1)?.textContent, "Retry in Chat");
+  assert.equal(buttons.at(-1)?.disabled, false);
 });
 
 test("choice clicks send the selected intake or workspace owner to resolvePackChoice", async () => {
@@ -216,6 +222,7 @@ test("choice clicks send the selected intake or workspace owner to resolvePackCh
   assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), {
     choiceId: "choice-1",
     optionId: "download",
+    contentHash: "a".repeat(64),
     owner: { kind: "pack-intake", intakeId: "intake-1", revision: 3 },
   });
 
@@ -228,6 +235,7 @@ test("choice clicks send the selected intake or workspace owner to resolvePackCh
   assert.deepEqual(JSON.parse(JSON.stringify(calls[1])), {
     choiceId: "choice-1",
     optionId: "skip",
+    contentHash: "a".repeat(64),
     owner: { kind: "pack-workspace", binding },
   });
   assert.equal(buttons.length, 0);
@@ -541,6 +549,7 @@ test("choice resolution errors refresh the settled workspace choice state", asyn
   let loads = 0;
   const context = {
     packChoiceResolutionInFlight: false,
+    failedPackChoiceIds: new Set<string>(),
     packChoiceActiveRequestId: null,
     packChoiceFocusId: null,
     packChatBusy: false,

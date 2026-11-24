@@ -103,6 +103,11 @@ export interface PackIconCollectionWorkspaceOptions {
   decodeImage(bytes: Uint8Array): { width: number; height: number } | null;
   packageBuilder?: Pick<MxcPackBuildWorkerService, "buildIconCollection">;
   onSnapshot(window: ReferenceBrowserWindow, snapshot: PackIconCollectionWorkspaceSnapshotV2): void;
+  getDiscoveredInventory?(
+    window: ReferenceBrowserWindow,
+    inventoryHash?: string,
+    packScopeKey?: string,
+  ): Promise<PackBrowserIconInventorySummaryV2 | null>;
 }
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
@@ -495,6 +500,16 @@ export class PackIconCollectionWorkspaceService {
     if (!loaded) return null;
     const workspace: OpenIconWorkspace = loaded;
     this.validateWorkspace(workspace);
+    const inventory = workspace.snapshot.discoveredInventory ??
+      await this.options.getDiscoveredInventory?.(
+        window, undefined, `pack:${workspace.snapshot.workspaceId}`);
+    if (inventory && !workspace.snapshot.discoveredInventory) {
+      workspace.snapshot = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+        ...workspace.snapshot,
+        discoveredInventory: inventory,
+      });
+      await this.options.store.save(workspace);
+    }
     this.attach(window, workspace);
     return workspace.snapshot;
   }
@@ -513,8 +528,6 @@ export class PackIconCollectionWorkspaceService {
   ): Promise<PackIconCollectionWorkspaceSnapshotV2> {
     const request = packIconCollectionBriefUpdateSchemaV2.parse(requestValue);
     const workspace = this.requireWorkspace(window, request.binding);
-    const task = this.tasks.get(window);
-    if (task) throw new Error("Wait for the current icon Pack task before editing the brief.");
     const desiredReferences = request.references.map((address) => new URL(address).href);
     for (const address of desiredReferences) {
       if (!isAllowedPublicReferenceUrl(address)) {
@@ -570,6 +583,19 @@ export class PackIconCollectionWorkspaceService {
       request.version !== workspace.snapshot.brief.version ||
       request.intendedContents.trim() !== workspace.snapshot.brief.intendedContents ||
       referenceScopeChanged;
+    const nextSourceLabel = request.sourceLabel.trim();
+    const noOp =
+      request.version === workspace.snapshot.brief.version &&
+      request.intendedContents.trim() === workspace.snapshot.brief.intendedContents &&
+      JSON.stringify(desiredReferences) === JSON.stringify(
+        workspace.snapshot.references.map((reference) => reference.url),
+      ) &&
+      (nextSourceLabel === (workspace.snapshot.brief.sourceLabel ?? "") ||
+        (!workspace.snapshot.brief.sourceLabel &&
+          nextSourceLabel === workspace.snapshot.brief.product.name));
+    if (noOp) return workspace.snapshot;
+    const task = this.tasks.get(window);
+    if (task) throw new Error("Wait for the current icon Pack task before editing the brief.");
     const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
       ...workspace.snapshot,
       revision: workspace.snapshot.revision + 1,
@@ -577,7 +603,7 @@ export class PackIconCollectionWorkspaceService {
         ...workspace.snapshot.brief,
         version: request.version,
         intendedContents: request.intendedContents.trim(),
-        sourceLabel: request.sourceLabel.trim(),
+        sourceLabel: nextSourceLabel,
         sourceIds,
       },
       sources: nextSources,

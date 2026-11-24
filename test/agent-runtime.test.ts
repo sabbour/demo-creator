@@ -145,7 +145,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
       "browser_icon_candidates",
       "browser_discover_icon_inventory",
       "pack_inventory_status",
-      "pack_request_download",
+      "pack_download_icons",
       "pack_capture_evidence",
       "browser_click",
       "browser_type",
@@ -223,7 +223,7 @@ test("ignores profile front matter configuration and scopes tools and skills per
     );
     assert.match(iconSkill, /categorySelector/u);
     assert.match(iconSkill, /Do not stop after one category/u);
-    assert.match(canvasSkill, /set the initial Pack version to `1\.0\.0`/u);
+    assert.match(canvasSkill, /set the initial Pack version to `0\.1\.0`/u);
     assert.match(canvasSkill, /do not present it as a source release/u);
 
     const packCandidate = assembleAgentTaskRuntime("pack-candidate", {

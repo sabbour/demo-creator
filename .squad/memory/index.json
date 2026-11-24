@@ -58,5 +58,25 @@
     "status": "active",
     "createdAt": "2026-11-24T04:02:23.843Z",
     "updatedAt": "2026-11-24T04:02:23.843Z"
+  },
+  {
+    "id": "497a1302-9af6-4151-a896-2138b176156a",
+    "class": "DECISION",
+    "loadGuidance": "ALWAYS",
+    "title": "One website approval per site per Pack",
+    "path": ".squad\\decisions\\inbox\\ahmed-sabbour-via-copilot-one-website-approval-per-site-per-pack-497a1302.md",
+    "status": "active",
+    "createdAt": "2026-11-24T16:36:17.522Z",
+    "updatedAt": "2026-11-24T16:36:17.522Z"
+  },
+  {
+    "id": "b8c78e9e-e175-4707-8bfa-22ac0b0961cd",
+    "class": "DECISION",
+    "loadGuidance": "ALWAYS",
+    "title": "User directive - 2026-11-24T11:07:23.692-08:00",
+    "path": ".squad\\decisions\\inbox\\ahmed-sabbour-via-copilot-user-directive-2026-11-24t11-07-23-692-08-00-b8c78e9e.md",
+    "status": "active",
+    "createdAt": "2026-11-24T19:09:03.980Z",
+    "updatedAt": "2026-11-24T19:09:03.980Z"
   }
 ]

@@ -12,3 +12,4 @@
 ## Learnings
 
 <!-- Append new learnings below -->
+2026-11-24T03:48:48.428-08:00 — Replaced Pack setup and review forms with a live Scope Canvas, inline rights cards, segmented controls, and one-click Chat actions. Kept source approval and stale-choice recovery in Chat so active Pack tool calls remain unblockable. UI tests cover the form-free flow, A2UI submission, approvals, and retry behavior.

@@ -41,6 +41,7 @@ test("Windows build rejects missing or wrong-version SDK inputs before native bu
     await mkdir(scripts, { recursive: true });
     await copyFile("scripts/build.mjs", path.join(scripts, "build.mjs"));
     await copyFile("scripts/webview2-sdk.mjs", path.join(scripts, "webview2-sdk.mjs"));
+    await copyFile("scripts/pack-build-runtime.mjs", path.join(scripts, "pack-build-runtime.mjs"));
     await mkdir(path.join(fixture.path, "dist"), { recursive: true });
     await writeFile(path.join(fixture.path, "dist", "sentinel.txt"), "keep");
     const rejects = (message: RegExp, env = process.env) => assert.throws(

@@ -45,6 +45,8 @@ export class BrowserOriginApprovalManager {
     window: BrowserWindow,
     origin: string,
     signal?: AbortSignal,
+    ownerKind?: "pack" | "resource" | "reference",
+    packScopeKey?: string,
   ): Promise<BrowserOriginApprovalResult> {
     if (signal?.aborted) {
       return Promise.resolve({ approved: false, reason: "request-ended" });
@@ -76,6 +78,8 @@ export class BrowserOriginApprovalManager {
         window.webContents.send(browserAgentChannels.originApprovalRequested, {
           requestId,
           origin,
+          ...(ownerKind ? { ownerKind } : {}),
+          ...(packScopeKey ? { packScopeKey } : {}),
         });
       } catch {
         finish({ approved: false, reason: "ui-unavailable" });

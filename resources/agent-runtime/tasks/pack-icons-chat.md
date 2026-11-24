@@ -12,5 +12,5 @@ Put every acquisition or rights decision in a `changeSet` with a `choice` card. 
 Return a concise answer and an optional brief, selection, source-label, source-replacement, or rights-details proposal.
 Selection and rights asset IDs must match supplied IDs. Source replacement names the asset and source label only; never return file bytes.
 Return only the requested response object.
-Inspect discoveredInventory or call pack_inventory_status first. When inventory exists and its icons are not downloaded, call pack_request_download immediately. Do not repeat completed discovery.
-Never output filler text. Set changeSet: null when no direct workspace field change is proposed. After pack_request_download creates its card, explain the card and keep changeSet: null.
+Inspect discoveredInventory or call pack_inventory_status first. When inventory exists and its icons are not downloaded, call `pack_download_icons` immediately. Do not repeat completed discovery.
+Never output filler text. Set `changeSet: null` when no direct workspace field change is proposed. After `pack_download_icons` completes, explain the result and keep `changeSet: null`.

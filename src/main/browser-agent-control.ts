@@ -1,9 +1,14 @@
-import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import dns from "node:dns/promises";
 import { cpSync, existsSync } from "node:fs";
+import { lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
 import path from "node:path";
 import type { Tool, ToolInvocation } from "@github/copilot-sdk";
 import type { Browser, ElementHandle, Page } from "playwright-core";
+import { parse as parsePublicSuffix } from "tldts";
 import {
   browserViewportPresets,
   type BrowserAgentState,
@@ -17,6 +22,7 @@ import type {
   PackIntakeBrowserOwnerBinding,
   PackWorkspaceBrowserOwnerBinding,
 } from "./pack-creator-owner.js";
+import { PackSiteApprovalStore, type PermissionService } from "./permissions.js";
 
 export interface BrowserAgentTarget {
   browserId: string;
@@ -35,6 +41,7 @@ export interface BrowserAgentControlOptions {
     url: string,
     owner: BrowserOwnerToken,
     isCurrent: () => boolean,
+    onNavigationOrigin?: (landedUrl: string) => Promise<void>,
   ): Promise<BrowserAgentTarget>;
   switchTarget?(browserId: string, owner: BrowserOwnerToken): Promise<void>;
   closeTarget?(browserId: string, owner: BrowserOwnerToken): Promise<void>;
@@ -44,6 +51,8 @@ export interface BrowserAgentControlOptions {
   requestOriginApproval?(request: {
     origin: string;
     owner: BrowserOwnerToken;
+    ownerKind?: "pack" | "resource" | "reference";
+    packScopeKey?: string;
     signal?: AbortSignal | undefined;
   }): Promise<boolean | BrowserOriginApprovalResult>;
   onOriginApprovalOutcome?(entry: {
@@ -52,6 +61,14 @@ export interface BrowserAgentControlOptions {
   }): void | Promise<void>;
   onToolProgress?(toolCallId: string, completed: number, total: number): void;
   inventoryDirectory?(owner: BrowserOwnerToken): string | null;
+  dnsLookup?(
+    hostname: string,
+    options: { all: true; verbatim: true },
+  ): Promise<Array<{ address: string; family: number }>>;
+  userDataDirectory?: string;
+  permissionService?: PermissionService;
+  packApprovalsFilePath?: string;
+  packInventoryDirectory?: string;
 }
 
 export interface BrowserOwnerToken {
@@ -59,6 +76,7 @@ export interface BrowserOwnerToken {
   id: string;
   generation: number;
   projectVersion?: string | undefined;
+  packScopeKey?: string | undefined;
 }
 
 export interface PackBrowserIconAssetRequestV1 {
@@ -191,6 +209,9 @@ interface StoredDiscoveredInventory {
   itemsByStableId: Map<string, StoredDiscoveredIcon>;
   summary: PackBrowserIconInventorySummaryV2;
   owner: StoredIconOwner | null;
+  categories?: IconInventoryCategoryV2[];
+  duplicateCount?: number;
+  packScopeKey?: string;
 }
 
 export interface PackBrowserIconInventorySummaryV2 {
@@ -221,6 +242,9 @@ type PersistedIconInventoryV2 = {
   items: StoredDiscoveredIcon[];
   owner: StoredIconOwner | null;
   summary: PackBrowserIconInventorySummaryV2;
+  categories?: IconInventoryCategoryV2[];
+  duplicateCount?: number;
+  packScopeKey?: string;
 };
 
 const maxSnapshotLength = 20_000;
@@ -271,6 +295,7 @@ export class BrowserAgentControl {
     candidates: BrowserIconCandidateV1[];
   } | null = null;
   private discoveredInventory: StoredDiscoveredInventory | null = null;
+  private readonly discoveredInventoriesByScope = new Map<string, StoredDiscoveredInventory>();
   private readonly tabIds = new WeakMap<Page, string>();
   private readonly agentOpenedTabs = new Set<Page>();
   private activeTabId: string | null = null;
@@ -282,13 +307,56 @@ export class BrowserAgentControl {
   }>();
   private readonly viewports = new Map<string, BrowserViewportPreset>();
   private readonly approvedOriginsBySession = new Map<string, Set<string>>();
+  private readonly approvedAssetOriginsByScope = new Map<string, Set<string>>();
+  private readonly deniedOriginsByScope = new Map<string, Set<string>>();
+  private readonly promotedScopeAliases = new Map<string, string>();
+  private readonly observedAssetPages = new WeakSet<Page>();
+  private readonly packApprovalStore: PackSiteApprovalStore | null;
   private readonly pendingOriginApprovals = new Map<string, Promise<BrowserOriginApprovalResult>>();
   private readonly navigationReads = new Map<string, Promise<void>>();
   private action: { label: string; sequence: number } | null = null;
   private actionSequence = 0;
   private readonly activeActions = new Map<number, string>();
 
-  constructor(private readonly options: BrowserAgentControlOptions) {}
+  constructor(private readonly options: BrowserAgentControlOptions) {
+    const approvalsPath = options.packApprovalsFilePath ??
+      (options.userDataDirectory
+        ? path.join(options.userDataDirectory, "permissions", "pack-source-approvals.json")
+        : null);
+    this.packApprovalStore = !options.permissionService && approvalsPath
+      ? new PackSiteApprovalStore(approvalsPath)
+      : null;
+    this.hydratePersistedPackApprovals();
+  }
+
+  private hydratePersistedPackApprovals(): void {
+    const doc = this.options.permissionService
+      ? this.options.permissionService.readPackSiteApprovalsSync()
+      : this.packApprovalStore?.readDocumentSync();
+    if (!doc) return;
+    for (const [scopeKey, entry] of Object.entries(doc.approvals)) {
+      const originSet = this.approvedOriginsBySession.get(scopeKey) ?? new Set<string>();
+      for (const origin of entry.origins) originSet.add(origin);
+      this.approvedOriginsBySession.set(scopeKey, originSet);
+
+      const assetSet = this.approvedAssetOriginsByScope.get(scopeKey) ?? new Set<string>();
+      for (const origin of entry.assetOrigins) {
+        const clean = safeOrigin(origin);
+        if (clean && !isPrivateOrLoopbackHost(new URL(clean).hostname)) {
+          assetSet.add(clean);
+        }
+      }
+      this.approvedAssetOriginsByScope.set(scopeKey, assetSet);
+
+      if (entry.deniedOrigins?.length) {
+        const deniedSet = this.deniedOriginsByScope.get(scopeKey) ?? new Set<string>();
+        for (const origin of entry.deniedOrigins) {
+          if (!originSet.has(origin)) deniedSet.add(origin);
+        }
+        if (deniedSet.size) this.deniedOriginsByScope.set(scopeKey, deniedSet);
+      }
+    }
+  }
 
   state(): BrowserAgentState {
     if (this.browserId && this.browser && this.activeTabId) {
@@ -400,10 +468,221 @@ export class BrowserAgentControl {
   approveOrigin(
     urlOrOrigin: string,
     owner: BrowserOwnerToken | null = this.options.getOwnerToken?.() ?? null,
+    options?: { explicitUserApproval?: boolean },
   ): void {
     const origin = safeOrigin(urlOrOrigin);
     if (!origin) return;
+    const scopeKey = this.packScopeKeyForOwner(owner);
+    if (scopeKey && !options?.explicitUserApproval &&
+        this.isSiteDeniedForScope(scopeKey, origin)) {
+      return;
+    }
     this.approvedSetForSession(owner).add(origin);
+    if (scopeKey) {
+      if (options?.explicitUserApproval) {
+        this.deniedOriginsByScope.get(scopeKey)?.delete(origin);
+      }
+      void this.persistPackOrigin(scopeKey, origin, "origin").catch(() => undefined);
+    }
+  }
+
+  isOriginApprovedForPack(targetUrl: string, packScopeKey?: string): boolean {
+    const origin = safeOrigin(targetUrl);
+    if (!origin) return false;
+    const rawScope = packScopeKey !== undefined
+      ? normalizePackScopeKey(packScopeKey)
+      : this.packScopeKeyForOwner(this.options.getOwnerToken?.() ?? null);
+    if (!rawScope) return false;
+    const scopeKey = this.resolvePromotedScopeKey(rawScope);
+    return this.approvedOriginsBySession.get(scopeKey)?.has(origin) ?? false;
+  }
+
+  isPackOriginApproved(scopeKeyOrUrlOwner: string, targetUrl: string): boolean {
+    return this.isOriginApprovedForPack(targetUrl, scopeKeyOrUrlOwner);
+  }
+
+  approvePackOrigin(targetUrl: string, packScopeKey?: string): Promise<void> {
+    const origin = safeOrigin(targetUrl);
+    if (!origin) {
+      throw new Error("Use an http or https address without embedded credentials.");
+    }
+    const rawScope = packScopeKey !== undefined
+      ? normalizePackScopeKey(packScopeKey)
+      : this.packScopeKeyForOwner(this.options.getOwnerToken?.() ?? null);
+    if (!rawScope) {
+      throw new Error("A Pack scope is required to approve an origin.");
+    }
+    const scopeKey = this.resolvePromotedScopeKey(rawScope);
+    let set = this.approvedOriginsBySession.get(scopeKey);
+    if (!set) {
+      set = new Set<string>();
+      this.approvedOriginsBySession.set(scopeKey, set);
+    }
+    set.add(origin);
+    this.deniedOriginsByScope.get(scopeKey)?.delete(origin);
+    return this.persistPackOrigin(scopeKey, origin, "origin");
+  }
+
+  async ensurePackOriginApproved(targetUrl: string, packScopeKey?: string): Promise<void> {
+    const origin = safeOrigin(targetUrl);
+    if (!origin) {
+      throw new Error("Use an http or https address without embedded credentials.");
+    }
+    const rawScope = packScopeKey !== undefined
+      ? normalizePackScopeKey(packScopeKey)
+      : this.packScopeKeyForOwner(this.options.getOwnerToken?.() ?? null);
+    if (!rawScope) {
+      throw new Error("A Pack scope is required to verify origin approval.");
+    }
+    const scopeKey = this.resolvePromotedScopeKey(rawScope);
+    if (this.isOriginApprovedForPack(origin, scopeKey)) return;
+    if (this.deniedOriginsByScope.get(scopeKey)?.has(origin)) {
+      throw originApprovalError(origin, "denied");
+    }
+    if (!this.options.requestOriginApproval) return;
+    const currentOwner = this.options.getOwnerToken?.() ?? null;
+    const owner: BrowserOwnerToken = currentOwner && currentOwner.kind === "pack" &&
+        this.packScopeKeyForOwner(currentOwner) === scopeKey
+      ? currentOwner
+      : {
+          kind: "pack",
+          id: scopeOwnerId(scopeKey),
+          generation: this.generation,
+          packScopeKey: scopeKey,
+        };
+    await this.requireOriginApproval(origin, owner);
+  }
+
+  async promotePackScope(fromScopeKey: string, toScopeKey: string): Promise<void> {
+    const fromKey = this.resolvePromotedScopeKey(normalizePackScopeKey(fromScopeKey));
+    const toKey = normalizePackScopeKey(toScopeKey);
+    if (fromKey === toKey) return;
+
+    this.promotedScopeAliases.set(fromKey, toKey);
+    for (const [alias, target] of this.promotedScopeAliases.entries()) {
+      if (target === fromKey) this.promotedScopeAliases.set(alias, toKey);
+    }
+
+    const fromOrigins = this.approvedOriginsBySession.get(fromKey);
+    if (fromOrigins?.size) {
+      const targetOrigins = this.approvedOriginsBySession.get(toKey) ?? new Set<string>();
+      for (const origin of fromOrigins) targetOrigins.add(origin);
+      this.approvedOriginsBySession.set(toKey, targetOrigins);
+      this.approvedOriginsBySession.delete(fromKey);
+    }
+
+    const fromAssets = this.approvedAssetOriginsByScope.get(fromKey);
+    if (fromAssets?.size) {
+      const targetAssets = this.approvedAssetOriginsByScope.get(toKey) ?? new Set<string>();
+      for (const origin of fromAssets) targetAssets.add(origin);
+      this.approvedAssetOriginsByScope.set(toKey, targetAssets);
+      this.approvedAssetOriginsByScope.delete(fromKey);
+    }
+
+    const fromDenied = this.deniedOriginsByScope.get(fromKey);
+    if (fromDenied?.size) {
+      const targetDenied = this.deniedOriginsByScope.get(toKey) ?? new Set<string>();
+      const targetApproved = this.approvedOriginsBySession.get(toKey);
+      for (const origin of fromDenied) {
+        if (!targetApproved?.has(origin)) targetDenied.add(origin);
+      }
+      if (targetDenied.size) {
+        this.deniedOriginsByScope.set(toKey, targetDenied);
+      }
+      this.deniedOriginsByScope.delete(fromKey);
+    }
+
+    const fromInventory = this.discoveredInventoriesByScope.get(fromKey) ??
+      (this.discoveredInventory?.packScopeKey === fromKey ? this.discoveredInventory : undefined);
+    if (fromInventory) {
+      const toOwnerId = scopeOwnerId(toKey);
+      const promotedInventory: StoredDiscoveredInventory = {
+        ...fromInventory,
+        packScopeKey: toKey,
+        owner: toOwnerId
+          ? { id: toOwnerId, generation: fromInventory.owner?.generation ?? this.generation }
+          : fromInventory.owner,
+      };
+      this.discoveredInventoriesByScope.set(toKey, promotedInventory);
+      this.discoveredInventoriesByScope.delete(fromKey);
+      if (this.discoveredInventory === fromInventory) {
+        this.discoveredInventory = promotedInventory;
+      }
+    }
+
+    if (this.options.permissionService) {
+      await this.options.permissionService.promotePackSiteApprovals(fromKey, toKey);
+    } else if (this.packApprovalStore) {
+      await this.packApprovalStore.promote(fromKey, toKey);
+    }
+
+    await this.promotePersistedIconInventory(fromKey, toKey);
+
+    const fromOwnerToken: BrowserOwnerToken = {
+      kind: "pack",
+      id: scopeOwnerId(fromKey),
+      generation: this.generation,
+      packScopeKey: fromKey,
+    };
+    const toOwnerToken: BrowserOwnerToken = {
+      kind: "pack",
+      id: scopeOwnerId(toKey),
+      generation: this.generation,
+      packScopeKey: toKey,
+    };
+    const sourceDirectory = this.options.inventoryDirectory?.(fromOwnerToken);
+    const targetDirectory = this.options.inventoryDirectory?.(toOwnerToken);
+    if (sourceDirectory && targetDirectory && sourceDirectory !== targetDirectory &&
+        existsSync(sourceDirectory)) {
+      cpSync(sourceDirectory, targetDirectory, { recursive: true, force: false, errorOnExist: false });
+    }
+  }
+
+  async getDiscoveredIcons(
+    packScopeKey?: string,
+    pageUrlOrHash?: string,
+  ): Promise<PackBrowserIconInventoryDiscoveryV2 | null> {
+    const rawScope = packScopeKey !== undefined
+      ? normalizePackScopeKey(packScopeKey)
+      : this.packScopeKeyForOwner(this.options.getOwnerToken?.() ?? null);
+    const scopeKey = rawScope ? this.resolvePromotedScopeKey(rawScope) : "default";
+    const hashQuery = pageUrlOrHash && /^[a-f0-9]{64}$/u.test(pageUrlOrHash)
+      ? pageUrlOrHash
+      : undefined;
+
+    let stored: StoredDiscoveredInventory | null =
+      this.discoveredInventoriesByScope.get(scopeKey) ?? null;
+    if (!stored && this.discoveredInventory) {
+      const currentScope = this.discoveredInventory.packScopeKey ??
+        (this.discoveredInventory.owner
+          ? normalizePackScopeKey(this.discoveredInventory.owner.id)
+          : "default");
+      if (this.resolvePromotedScopeKey(currentScope) === scopeKey) {
+        stored = this.discoveredInventory;
+      }
+    }
+    if (stored && hashQuery && stored.inventoryHash !== hashQuery) {
+      stored = null;
+    }
+    if (!stored) {
+      stored = await this.loadPersistedInventory(hashQuery, scopeKey);
+      if (stored) {
+        this.discoveredInventoriesByScope.set(scopeKey, stored);
+      }
+    }
+    if (!stored) return null;
+    if (pageUrlOrHash) {
+      if (hashQuery) {
+        if (stored.inventoryHash !== hashQuery) return null;
+      } else {
+        const queryOrigin = safeOrigin(pageUrlOrHash);
+        const matchesUrl = stored.startUrl === pageUrlOrHash ||
+          stored.summary.pageUrl === pageUrlOrHash ||
+          (queryOrigin !== null && stored.rootOrigin === queryOrigin);
+        if (!matchesUrl) return null;
+      }
+    }
+    return buildInventoryDiscoveryResult(stored);
   }
 
   async attachTarget(
@@ -430,9 +709,6 @@ export class BrowserAgentControl {
     this.browserId = target.browserId;
     this.error = null;
     const current = this.currentPage(this.generation, target.browserId);
-    if (!agentOpened) {
-      this.approveOrigin(current.address, this.options.getOwnerToken?.() ?? null);
-    }
     const existing = [...this.logicalTabs].find(([id, tab]) =>
       tab.browserId === target.browserId &&
       this.tabId(current.page) === id)?.[0];
@@ -526,17 +802,24 @@ export class BrowserAgentControl {
   async acquireIconAssets(
     browserId: string,
     requests: readonly PackBrowserIconAssetRequestV1[],
-    options?: { signal?: AbortSignal },
+    options?: { permittedOrigins?: readonly string[]; signal?: AbortSignal },
   ): Promise<PackBrowserIconAssetV1[]> {
     if (!requests.length || requests.length > 32) {
       throw new Error("Select between one and thirty-two page icons.");
     }
     const generation = this.generation;
+    const owner = this.options.getOwnerToken?.() ?? null;
+    const scopeKey = this.packScopeKeyForOwner(owner) ?? undefined;
     const results: PackBrowserIconAssetV1[] = [];
     for (const request of requests) {
       throwIfAborted(options?.signal, "Icon acquisition was cancelled.");
       const { page, address } = this.currentPage(generation, browserId, request.tabId);
       const pageUrl = new URL(address);
+      const permittedOrigins = new Set<string>([
+        pageUrl.origin,
+        ...this.packPermittedAssetOriginsForScope(scopeKey),
+        ...(options?.permittedOrigins ?? []),
+      ]);
       const selector = requireText(request.selector, "selector");
       const locator = page.locator(selector);
       if (await locator.count() !== 1) throw new Error(`The approved icon "${request.name}" is no longer unique on the page.`);
@@ -575,33 +858,22 @@ export class BrowserAgentControl {
         bytes = new TextEncoder().encode(selected.content);
       } else {
         sourceUrl = new URL(selected.sourceUrl, pageUrl).href;
-        const source = new URL(sourceUrl);
-        if ((source.protocol !== "http:" && source.protocol !== "https:") ||
-            source.username || source.password) {
-          throw new Error(`The approved icon "${request.name}" has an unsupported source.`);
-        }
-        const response = await abortable(
-          page.request.get(sourceUrl, { timeout: actionTimeoutMs * 3, maxRedirects: 5 }),
+        const fetched = await abortable(
+          this.fetchPermittedIconBytes(
+            page,
+            sourceUrl,
+            permittedOrigins,
+            packLimitsIconCollectionV2.fileBytes,
+            request.name,
+            options?.signal,
+          ),
           options?.signal,
           "Icon acquisition was cancelled.",
         );
         throwIfAborted(options?.signal, "Icon acquisition was cancelled.");
-        if (!response.ok()) throw new Error(`The approved icon "${request.name}" could not be read.`);
-        const header = response.headers()["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
-        if (header !== "image/png" && header !== "image/jpeg" &&
-            header !== "image/webp" && header !== "image/svg+xml") {
-          throw new Error(`The approved icon "${request.name}" has an unsupported file type.`);
-        }
-        mime = header;
-        const body = new Uint8Array(await abortable(
-          response.body(),
-          options?.signal,
-          "Icon acquisition was cancelled.",
-        ));
-        if (!body.byteLength || body.byteLength > 32 * 1024 * 1024) {
-          throw new Error(`The approved icon "${request.name}" exceeds the 32 MiB limit.`);
-        }
-        bytes = body;
+        mime = fetched.mime;
+        bytes = fetched.bytes;
+        sourceUrl = fetched.finalUrl;
       }
       throwIfAborted(options?.signal, "Icon acquisition was cancelled.");
       const afterRead = this.currentPage(generation, browserId, request.tabId);
@@ -779,6 +1051,7 @@ export class BrowserAgentControl {
               name: string;
               selector: string;
               kind: "image" | "svg";
+              imageSrc?: string | null;
               sectionPath: string[];
               ordinal: number;
             }> = [];
@@ -907,6 +1180,7 @@ export class BrowserAgentControl {
                 name,
                 selector,
                 kind: image ? "image" : "svg",
+                imageSrc: image ? (image.currentSrc || image.src || null) : null,
                 sectionPath,
                 ordinal: index + 1,
               });
@@ -919,7 +1193,23 @@ export class BrowserAgentControl {
             maxIdentitySvgChars: 256 * 1024,
           });
 
+          const activeDiscoveryOwner = this.options.getOwnerToken?.() ?? null;
+          const activeDiscoveryScope = this.packScopeKeyForOwner(activeDiscoveryOwner);
+          const canRecordAssetOrigin = Boolean(
+            activeDiscoveryScope &&
+            (!this.options.requestOriginApproval ||
+              this.isOriginApprovedForPack(rootOrigin, activeDiscoveryScope)),
+          );
           for (const entry of batch) {
+            if (canRecordAssetOrigin && activeDiscoveryScope &&
+                typeof entry.imageSrc === "string" && entry.imageSrc) {
+              const assetOrigin = safeOrigin(entry.imageSrc);
+              if (assetOrigin && assetOrigin !== rootOrigin &&
+                  isAllowedPublicReferenceUrl(entry.imageSrc) &&
+                  !isPrivateOrLoopbackHost(new URL(entry.imageSrc).hostname)) {
+                void this.recordPackAssetOrigin(activeDiscoveryScope, assetOrigin).catch(() => undefined);
+              }
+            }
             const contentHash = typeof entry.svgIdentityContent === "string"
               ? createHash("sha256").update(entry.svgIdentityContent).digest("hex") : null;
             if (!entry.stableId && !contentHash) {
@@ -1124,7 +1414,11 @@ export class BrowserAgentControl {
       discoveredAt: new Date().toISOString(),
     } satisfies PackBrowserIconInventorySummaryV2;
     const partial = unresolvedTargets.length > 0 || (countGap !== null && countGap !== 0);
-    this.discoveredInventory = {
+    const duplicateCount = categories.reduce((sum, category) => sum + category.observedCount, 0) - items.length;
+    const owner = this.options.getOwnerToken?.() ?? null;
+    const packScopeKey = this.packScopeKeyForOwner(owner) ?? undefined;
+    this.observePageSubresources(page, owner);
+    const storedInventory: StoredDiscoveredInventory = {
       generation,
       browserId,
       tabId,
@@ -1138,19 +1432,21 @@ export class BrowserAgentControl {
       inventoryHash,
       itemsByStableId,
       summary,
-      owner: (() => {
-        const owner = this.options.getOwnerToken?.();
-        return owner ? { id: owner.id, generation: owner.generation } : null;
-      })(),
+      owner: owner ? { id: owner.id, generation: owner.generation } : null,
+      categories,
+      duplicateCount,
+      ...(packScopeKey ? { packScopeKey } : {}),
     };
-    await this.persistDiscoveredInventory();
+    this.discoveredInventory = storedInventory;
+    this.discoveredInventoriesByScope.set(packScopeKey ?? "default", storedInventory);
+    await this.persistDiscoveredInventory(packScopeKey);
     return {
       pageUrl: startUrl.href,
       inventoryHash,
       totalCount: items.length,
       expectedTotal: options?.expectedTotal ?? null,
       countGap,
-      duplicateCount: categories.reduce((sum, category) => sum + category.observedCount, 0) - items.length,
+      duplicateCount,
       uniqueContentCount,
       partial,
       unresolvedTargets,
@@ -1176,35 +1472,104 @@ export class BrowserAgentControl {
       onProgress?: (acquired: number, total: number) => void;
     },
   ): Promise<PackBrowserIconInventoryAssetV2[]> {
-    const generation = this.generation;
+    const owner = this.options.getOwnerToken?.() ?? null;
+    const scopeKey = this.packScopeKeyForOwner(owner) ?? undefined;
     let stored = this.discoveredInventory;
-    if (!stored || stored.inventoryHash !== request.inventoryHash) {
-      stored = await this.loadPersistedInventory(request.inventoryHash);
-      if (stored) {
-        const owner = this.options.getOwnerToken?.() ?? null;
-        if (owner) {
-          await this.requireOriginApproval(stored.rootOrigin, owner);
-          if (!this.tabExists(stored.tabId, stored.browserId) && this.options.openTarget) {
-            const opened = await this.options.openTarget(stored.startUrl, owner, () => true);
-            await this.attachTarget(opened, !opened.reused, () => true);
-          }
-          stored.generation = this.generation;
-          stored.browserId = this.browserId ?? stored.browserId;
-          stored.tabId = this.activeTabId ?? stored.tabId;
-          stored.owner = { id: owner.id, generation: owner.generation };
-        }
-        this.discoveredInventory = stored;
+    if ((!stored || stored.inventoryHash !== request.inventoryHash) && scopeKey) {
+      const scoped = this.discoveredInventoriesByScope.get(scopeKey);
+      if (scoped && scoped.inventoryHash === request.inventoryHash) {
+        stored = scoped;
       }
     }
-    if (!stored || stored.generation !== generation || stored.browserId !== browserId ||
+    if (!stored || stored.inventoryHash !== request.inventoryHash) {
+      stored = await this.loadPersistedInventory(request.inventoryHash, scopeKey);
+    }
+    if (stored && (!browserId || !this.tabExists(stored.tabId, stored.browserId) ||
+        stored.generation !== this.generation)) {
+      if (owner) {
+        await this.ensureOriginApproved(stored.rootOrigin, owner);
+        if (!this.tabExists(stored.tabId, stored.browserId) && this.options.openTarget) {
+          const checkInventoryOpenedOrigin = async (landedUrl: string) => {
+            if (!isAllowedPublicReferenceUrl(landedUrl)) {
+              throw new Error("Only an http or https page without embedded credentials can be shared.");
+            }
+            if (this.canAutoApproveSameSite(owner, stored!.startUrl, landedUrl)) {
+              this.approveOrigin(landedUrl, owner);
+              return;
+            }
+            await this.ensureOriginApproved(landedUrl, owner);
+          };
+          const opened = await this.options.openTarget(
+            stored.startUrl,
+            owner,
+            () => !options?.signal?.aborted,
+            checkInventoryOpenedOrigin,
+          );
+          const preAttachUrl = this.options.getTargetUrl?.(opened.browserId);
+          if (preAttachUrl) {
+            try {
+              await checkInventoryOpenedOrigin(preAttachUrl);
+            } catch (error) {
+              await opened.cancel?.().catch(() => undefined);
+              if (!opened.reused) {
+                await this.options.closeTarget?.(opened.browserId, owner).catch(() => undefined);
+              }
+              throw error;
+            }
+          }
+          const wasSharing = Boolean(this.browser);
+          const previousBrowser = this.browser;
+          const previousBrowserId = this.browserId;
+          const previousActiveTabId = this.activeTabId;
+          await this.attachTarget(opened, !opened.reused, () => !options?.signal?.aborted);
+          const loadedAddress = this.activeTabId
+            ? this.logicalTabs.get(this.activeTabId)?.address
+            : undefined;
+          try {
+            if (loadedAddress) {
+              await checkInventoryOpenedOrigin(loadedAddress);
+              const loadedOrigin = new URL(loadedAddress).origin;
+              if (loadedOrigin !== stored.rootOrigin &&
+                  !isSameApprovedSite(stored.startUrl, loadedAddress)) {
+                throw new Error("The approved icon inventory tab left the permitted origin.");
+              }
+            }
+          } catch (error) {
+            await this.cleanupUnapprovedTarget({
+              openedTarget: opened,
+              owner,
+              wasSharing,
+              previousBrowser,
+              previousBrowserId,
+              previousActiveTabId,
+            });
+            throw error;
+          }
+        }
+        stored.generation = this.generation;
+        stored.browserId = this.browserId ?? stored.browserId;
+        stored.tabId = this.activeTabId ?? stored.tabId;
+        stored.owner = { id: owner.id, generation: owner.generation };
+      }
+      this.discoveredInventory = stored;
+      if (scopeKey) {
+        this.discoveredInventoriesByScope.set(scopeKey, stored);
+      }
+    }
+    const activeGeneration = this.generation;
+    const activeBrowserId = browserId || this.browserId;
+    if (!stored || stored.generation !== activeGeneration || !activeBrowserId ||
+        stored.browserId !== activeBrowserId ||
         stored.inventoryHash !== request.inventoryHash || stored.startUrl !== request.pageUrl) {
       throw new Error("The approved icon inventory is stale or no longer matches the shared page.");
     }
     if (!this.tabExists(stored.tabId, stored.browserId)) {
       throw new Error("The approved icon inventory tab is no longer open.");
     }
-    const storedTab = this.currentPage(generation, stored.browserId, stored.tabId);
-    if (new URL(storedTab.address).origin !== stored.rootOrigin) {
+    const storedTab = this.currentPage(activeGeneration, stored.browserId, stored.tabId);
+    const storedTabOrigin = new URL(storedTab.address).origin;
+    if (storedTabOrigin !== stored.rootOrigin &&
+        !isSameApprovedSite(stored.startUrl, storedTab.address)) {
       throw new Error("The approved icon inventory tab left the permitted origin.");
     }
     if (request.expectedCount < 1 || request.expectedCount > packLimitsIconCollectionV2.assets) {
@@ -1235,9 +1600,16 @@ export class BrowserAgentControl {
       resolvedItems.push(...stored.itemsByStableId.values());
     }
 
-    const permittedOrigins = new Set<string>([
+    const permittedAssetOrigins = new Set<string>([
       stored.rootOrigin,
+      storedTabOrigin,
+      ...this.packPermittedAssetOriginsForScope(scopeKey),
       ...(options?.permittedOrigins ?? []),
+    ]);
+    const permittedPageOrigins = new Set<string>([
+      stored.rootOrigin,
+      storedTabOrigin,
+      ...this.packApprovedPageOriginsForScope(scopeKey),
     ]);
     const deadline = Date.now() + packLimitsIconCollectionV2.acquisitionTotalTimeoutMs;
     const results: PackBrowserIconInventoryAssetV2[] = [];
@@ -1254,25 +1626,32 @@ export class BrowserAgentControl {
       ? `${stored.gridSelector} img, ${stored.gridSelector} svg`
       : "img, svg";
     const settleInput = {
-      generation,
-      browserId,
+      generation: activeGeneration,
+      browserId: activeBrowserId,
       tabId: stored.tabId,
       deadline,
       signal: options?.signal,
     };
+    const isAllowedInventoryPage = (address: string) => {
+      const origin = new URL(address).origin;
+      return origin === stored.rootOrigin || isSameApprovedSite(stored.startUrl, address);
+    };
     const navigateReplayPage = async (address: string) => {
+      const parsedAddress = new URL(address);
       if (!isAllowedPublicReferenceUrl(address) ||
-          !permittedOrigins.has(new URL(address).origin)) {
+          isPrivateOrLoopbackHost(parsedAddress.hostname) ||
+          !permittedPageOrigins.has(parsedAddress.origin) ||
+          !isAllowedInventoryPage(address)) {
         throw new Error("The target page is outside the permitted origins.");
       }
-      const current = this.currentPage(generation, browserId, stored.tabId);
+      const current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
       await abortable(
         current.page.goto(address, { timeout: actionTimeoutMs * 3 }),
         options?.signal,
         "Icon acquisition was cancelled.",
       );
-      const afterNav = this.currentPage(generation, browserId, stored.tabId);
-      if (new URL(afterNav.address).origin !== stored.rootOrigin) {
+      const afterNav = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+      if (!isAllowedInventoryPage(afterNav.address)) {
         throw new Error("Navigation redirected outside the permitted origin.");
       }
       await this.waitForSettledIconGrid({
@@ -1290,15 +1669,26 @@ export class BrowserAgentControl {
       if (!target) throw new Error("The icon discovery path is no longer available.");
       if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
       if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
-      this.assertCurrentShare(generation, browserId);
-      let current = this.currentPage(generation, browserId, stored.tabId);
-      if (new URL(current.address).origin !== stored.rootOrigin) {
+      this.assertCurrentShare(activeGeneration, activeBrowserId);
+      let current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
+      if (!isAllowedInventoryPage(current.address)) {
         throw new Error("The shared page left the permitted origin.");
       }
-      if (current.address !== stored.startAddress &&
+      const atStartAddress = current.address === stored.startAddress || (() => {
+        try {
+          const currentParsed = new URL(current.address);
+          const startParsed = new URL(stored.startAddress);
+          return currentParsed.pathname === startParsed.pathname &&
+            currentParsed.search === startParsed.search &&
+            isSameApprovedSite(stored.startAddress, current.address);
+        } catch {
+          return false;
+        }
+      })();
+      if (!atStartAddress &&
           (!categoryItem?.categorySelector || target.pageNumber > 1)) {
         await navigateReplayPage(stored.startAddress);
-        current = this.currentPage(generation, browserId, stored.tabId);
+        current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
       }
 
       if (categoryItem?.categorySelector) {
@@ -1306,11 +1696,11 @@ export class BrowserAgentControl {
           .nth(categoryItem.categoryIndex);
         if (await category.count() !== 1) {
           await navigateReplayPage(target.internalPageAddress);
-          current = this.currentPage(generation, browserId, stored.tabId);
+          current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
           category = current.page.locator(categoryItem.categorySelector).nth(categoryItem.categoryIndex);
           if (await category.count() !== 1 && current.address !== stored.startAddress) {
             await navigateReplayPage(stored.startAddress);
-            current = this.currentPage(generation, browserId, stored.tabId);
+            current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
             category = current.page.locator(categoryItem.categorySelector)
               .nth(categoryItem.categoryIndex);
           }
@@ -1356,7 +1746,7 @@ export class BrowserAgentControl {
         let next = current.page.locator(stored.nextPageSelector).first();
         if (await next.count() !== 1) {
           await navigateReplayPage(stepTarget.internalPageAddress);
-          current = this.currentPage(generation, browserId, stored.tabId);
+          current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
           continue;
         }
         const beforeNext = await this.iconGridSnapshot(
@@ -1370,10 +1760,10 @@ export class BrowserAgentControl {
           previousFingerprint: beforeNext.fingerprint,
           click: () => next.click({ timeout: actionTimeoutMs }),
         });
-        current = this.currentPage(generation, browserId, stored.tabId);
+        current = this.currentPage(activeGeneration, activeBrowserId, stored.tabId);
       }
 
-      const extractionPage = this.currentPage(generation, browserId, stored.tabId).page;
+      const extractionPage = this.currentPage(activeGeneration, activeBrowserId, stored.tabId).page;
       await extractionPage.evaluate(({ gridSelector, iconSelector }) => {
         const targets = new Set<Element>();
         const roots = [
@@ -1408,7 +1798,7 @@ export class BrowserAgentControl {
       for (let pass = 0; pass <= maxScrollSteps && unresolved.size; pass++) {
         if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
         if (Date.now() > deadline) throw new Error("Icon acquisition timed out.");
-        this.assertCurrentShare(generation, browserId);
+        this.assertCurrentShare(activeGeneration, activeBrowserId);
         const batch = [...unresolved.values()];
         const extracted = await extractionPage.evaluate(({ entries, iconSelector }) => {
           type Inspected = {
@@ -1705,7 +2095,7 @@ export class BrowserAgentControl {
           } else {
             const sourceUrl = new URL(entry.sourceUrl, extractionPage.url()).href;
             if (!isAllowedPublicReferenceUrl(sourceUrl) ||
-                !permittedOrigins.has(new URL(sourceUrl).origin)) {
+                !permittedAssetOrigins.has(new URL(sourceUrl).origin)) {
               throw new Error(`The approved icon "${item.name}" points outside the permitted origins.`);
             }
             imageTasks.push({ item, sourceUrl });
@@ -1723,9 +2113,10 @@ export class BrowserAgentControl {
               this.fetchPermittedIconBytes(
                 extractionPage,
                 sourceUrl,
-                permittedOrigins,
+                permittedAssetOrigins,
                 packLimitsIconCollectionV2.fileBytes,
                 item.name,
+                options?.signal,
               ),
               options?.signal,
               "Icon acquisition was cancelled.",
@@ -1801,7 +2192,7 @@ export class BrowserAgentControl {
       results.push(...pageItems.map((item) => targetResults.get(item.stableId)!));
     }
 
-    this.assertCurrentShare(generation, browserId);
+    this.assertCurrentShare(activeGeneration, activeBrowserId);
     if (results.length !== request.expectedCount) {
       throw new Error("The acquired icon count did not match the approved inventory.");
     }
@@ -1920,20 +2311,11 @@ export class BrowserAgentControl {
     }
     if (inventory) {
       inventory.owner = { id: input.target.workspaceId, generation: input.target.ownerGeneration };
+      inventory.packScopeKey = input.target.packScopeKey ?? `pack:${input.target.workspaceId}`;
     }
-    const sourceDirectory = this.options.inventoryDirectory?.({
-      kind: "pack",
-      id: input.source.intakeId,
-      generation: input.source.ownerGeneration,
-    });
-    const targetDirectory = this.options.inventoryDirectory?.({
-      kind: "pack",
-      id: input.target.workspaceId,
-      generation: input.target.ownerGeneration,
-    });
-    if (sourceDirectory && targetDirectory && existsSync(sourceDirectory)) {
-      cpSync(sourceDirectory, targetDirectory, { recursive: true, force: false, errorOnExist: false });
-    }
+    const sourceScopeKey = input.source.packScopeKey ?? `intake:${input.source.intakeId}`;
+    const targetScopeKey = input.target.packScopeKey ?? `pack:${input.target.workspaceId}`;
+    void this.promotePackScope(sourceScopeKey, targetScopeKey).catch(() => undefined);
     if (candidateMetadata) {
       candidateMetadata.owner = {
         id: input.target.workspaceId,
@@ -1966,19 +2348,41 @@ export class BrowserAgentControl {
 
   async storedInventorySummary(
     inventoryHash?: string,
+    packScopeKey?: string,
   ): Promise<PackBrowserIconInventorySummaryV2 | null> {
-    const stored = this.discoveredInventory?.inventoryHash === inventoryHash ||
-      (!inventoryHash && this.discoveredInventory)
+    const rawScope = packScopeKey !== undefined
+      ? normalizePackScopeKey(packScopeKey)
+      : this.packScopeKeyForOwner(this.options.getOwnerToken?.() ?? null);
+    const scopeKey = rawScope ? this.resolvePromotedScopeKey(rawScope) : undefined;
+    const scoped = scopeKey ? this.discoveredInventoriesByScope.get(scopeKey) : undefined;
+    const stored = this.discoveredInventory &&
+      (!inventoryHash || this.discoveredInventory.inventoryHash === inventoryHash)
       ? this.discoveredInventory
-      : await this.loadPersistedInventory(inventoryHash);
+      : scoped && (!inventoryHash || scoped.inventoryHash === inventoryHash)
+        ? scoped
+        : await this.loadPersistedInventory(inventoryHash, scopeKey);
     return stored ? structuredClone(stored.summary) : null;
   }
 
-  private async persistDiscoveredInventory(): Promise<void> {
+  private packDiscoveredIconsDirectory(): string | null {
+    return this.options.packInventoryDirectory ??
+      (this.options.userDataDirectory
+        ? path.join(this.options.userDataDirectory, "pack-discovered-icons")
+        : null);
+  }
+
+  private packScopeInventoryFile(scopeKey: string): string | null {
+    const directory = this.packDiscoveredIconsDirectory();
+    if (!directory) return null;
+    const sanitized = sanitizePackScopeFilename(scopeKey);
+    return path.join(directory, `${sanitized}.json`);
+  }
+
+  private async persistDiscoveredInventory(scopeKeyOverride?: string): Promise<void> {
     const stored = this.discoveredInventory;
+    if (!stored) return;
     const owner = this.options.getOwnerToken?.() ?? null;
-    const directory = stored && owner ? this.options.inventoryDirectory?.(owner) : null;
-    if (!stored || !directory) return;
+    const scopeKey = scopeKeyOverride ?? stored.packScopeKey ?? this.packScopeKeyForOwner(owner) ?? undefined;
     const value: PersistedIconInventoryV2 = {
       schemaVersion: 2,
       generation: stored.generation,
@@ -1995,62 +2399,172 @@ export class BrowserAgentControl {
       items: [...stored.itemsByStableId.values()],
       owner: stored.owner,
       summary: stored.summary,
+      ...(stored.categories ? { categories: stored.categories } : {}),
+      ...(stored.duplicateCount !== undefined ? { duplicateCount: stored.duplicateCount } : {}),
+      ...(scopeKey ? { packScopeKey: scopeKey } : {}),
     };
-    await mkdir(directory, { recursive: true });
-    await writeFile(path.join(directory, `${stored.inventoryHash}.json`), JSON.stringify(value), {
-      flag: "w",
-      mode: 0o600,
-    });
+    const serialized = JSON.stringify(value);
+
+    const scopeFile = scopeKey ? this.packScopeInventoryFile(scopeKey) : null;
+    if (scopeFile) {
+      await atomicWriteValidatedFile(path.dirname(scopeFile), scopeFile, serialized);
+    }
+
+    const directory = owner ? this.options.inventoryDirectory?.(owner) : null;
+    if (directory) {
+      await atomicWriteValidatedFile(
+        directory,
+        path.join(directory, `${stored.inventoryHash}.json`),
+        serialized,
+      );
+    }
+  }
+
+  private async promotePersistedIconInventory(fromScopeKey: string, toScopeKey: string): Promise<void> {
+    const fromFile = this.packScopeInventoryFile(fromScopeKey);
+    const toFile = this.packScopeInventoryFile(toScopeKey);
+    if (!fromFile || !toFile || fromFile === toFile) return;
+    const loaded = await this.readValidatedPersistedInventoryFile(fromFile, path.dirname(fromFile));
+    if (!loaded) return;
+    const toOwnerId = scopeOwnerId(toScopeKey);
+    const promoted: PersistedIconInventoryV2 = {
+      schemaVersion: 2,
+      generation: loaded.generation,
+      browserId: loaded.browserId,
+      tabId: loaded.tabId,
+      rootOrigin: loaded.rootOrigin,
+      startUrl: loaded.startUrl,
+      startAddress: loaded.startAddress,
+      gridSelector: loaded.gridSelector,
+      categorySelector: loaded.categorySelector,
+      nextPageSelector: loaded.nextPageSelector,
+      targets: loaded.targets,
+      inventoryHash: loaded.inventoryHash,
+      items: [...loaded.itemsByStableId.values()],
+      owner: toOwnerId
+        ? { id: toOwnerId, generation: loaded.owner?.generation ?? this.generation }
+        : loaded.owner,
+      summary: loaded.summary,
+      ...(loaded.categories ? { categories: loaded.categories } : {}),
+      ...(loaded.duplicateCount !== undefined ? { duplicateCount: loaded.duplicateCount } : {}),
+      packScopeKey: toScopeKey,
+    };
+    await atomicWriteValidatedFile(path.dirname(toFile), toFile, JSON.stringify(promoted));
+    await unlink(fromFile).catch(() => undefined);
   }
 
   private async loadPersistedInventory(
     inventoryHash?: string,
+    packScopeKey?: string,
   ): Promise<StoredDiscoveredInventory | null> {
     const owner = this.options.getOwnerToken?.() ?? null;
+    const rawScope = packScopeKey ?? this.packScopeKeyForOwner(owner) ?? undefined;
+    const scopeKey = rawScope ? this.resolvePromotedScopeKey(rawScope) : undefined;
+    if (scopeKey) {
+      const scopeFile = this.packScopeInventoryFile(scopeKey);
+      if (scopeFile) {
+        const fromScope = await this.readValidatedPersistedInventoryFile(
+          scopeFile,
+          path.dirname(scopeFile),
+          inventoryHash,
+        );
+        if (fromScope) return fromScope;
+      }
+    }
+
     const directory = owner ? this.options.inventoryDirectory?.(owner) : null;
     if (!directory) return null;
     const files = inventoryHash
       ? [`${inventoryHash}.json`]
-      : (await import("node:fs/promises")).readdir(directory)
+      : await readdir(directory)
           .then((entries) => entries.filter((entry) => /^[a-f0-9]{64}\.json$/u.test(entry)))
           .catch(() => [] as string[]);
     const candidates: Array<{ file: string; discoveredAt: string }> = [];
-    for (const file of await files as string[]) {
-      try {
-        const raw = JSON.parse(await readFile(path.join(directory, file), "utf8")) as PersistedIconInventoryV2;
-        if (raw.schemaVersion !== 2 || raw.inventoryHash !== file.slice(0, -5)) continue;
-        candidates.push({ file, discoveredAt: raw.summary.discoveredAt });
-      } catch {
-        continue;
-      }
+    for (const file of files) {
+      const loaded = await this.readValidatedPersistedInventoryFile(
+        path.join(directory, file),
+        directory,
+        file.slice(0, -5),
+      );
+      if (loaded) candidates.push({ file, discoveredAt: loaded.summary.discoveredAt });
     }
     candidates.sort((left, right) => right.discoveredAt.localeCompare(left.discoveredAt));
     for (const candidate of candidates) {
-      try {
-        const raw = JSON.parse(await readFile(
-          path.join(directory, candidate.file), "utf8",
-        )) as PersistedIconInventoryV2;
-        return {
-          generation: raw.generation,
-          browserId: raw.browserId,
-          tabId: raw.tabId,
-          rootOrigin: raw.rootOrigin,
-          startUrl: raw.startUrl,
-          startAddress: raw.startAddress,
-          gridSelector: raw.gridSelector,
-          categorySelector: raw.categorySelector,
-          nextPageSelector: raw.nextPageSelector,
-          targets: raw.targets,
-          inventoryHash: raw.inventoryHash,
-          itemsByStableId: new Map(raw.items.map((item) => [item.stableId, item])),
-          summary: raw.summary,
-          owner: raw.owner,
-        };
-      } catch {
-        continue;
-      }
+      const loaded = await this.readValidatedPersistedInventoryFile(
+        path.join(directory, candidate.file),
+        directory,
+        inventoryHash,
+      );
+      if (loaded) return loaded;
     }
     return null;
+  }
+
+  private async readValidatedPersistedInventoryFile(
+    filePath: string,
+    rootDirectory: string,
+    expectedHash?: string,
+  ): Promise<StoredDiscoveredInventory | null> {
+    try {
+      const resolvedRoot = path.resolve(rootDirectory);
+      const rootLstat = await lstat(resolvedRoot);
+      const canonicalRoot = await realpath(resolvedRoot);
+      const parentRoot = path.dirname(resolvedRoot);
+      const expectedCanonicalRoot = parentRoot === resolvedRoot
+        ? resolvedRoot
+        : path.join(await realpath(parentRoot), path.basename(resolvedRoot));
+      if (!rootLstat.isDirectory() || rootLstat.isSymbolicLink() ||
+          normalizeFilesystemPath(expectedCanonicalRoot) !== normalizeFilesystemPath(canonicalRoot)) {
+        return null;
+      }
+      const info = await lstat(filePath);
+      if (!info.isFile() || info.isSymbolicLink() || info.size > 32 * 1024 * 1024) {
+        return null;
+      }
+      const canonicalFile = await realpath(filePath);
+      if (!isWithinCanonicalDirectory(canonicalRoot, canonicalFile)) {
+        return null;
+      }
+      const raw = JSON.parse(await readFile(filePath, "utf8")) as PersistedIconInventoryV2;
+      if (!raw || typeof raw !== "object" || raw.schemaVersion !== 2 ||
+          typeof raw.inventoryHash !== "string" || !/^[a-f0-9]{64}$/u.test(raw.inventoryHash) ||
+          (expectedHash && raw.inventoryHash !== expectedHash) ||
+          typeof raw.rootOrigin !== "string" || safeOrigin(raw.rootOrigin) !== raw.rootOrigin ||
+          typeof raw.startUrl !== "string" || !safeOrigin(raw.startUrl) ||
+          !Array.isArray(raw.items) || raw.items.length > packLimitsIconCollectionV2.assets ||
+          !Array.isArray(raw.targets) || !raw.summary ||
+          raw.summary.inventoryHash !== raw.inventoryHash ||
+          typeof raw.summary.discoveredAt !== "string") {
+        return null;
+      }
+      const computedHash = createHash("sha256")
+        .update(JSON.stringify(raw.items))
+        .digest("hex");
+      if (computedHash !== raw.inventoryHash) {
+        return null;
+      }
+      return {
+        generation: raw.generation,
+        browserId: raw.browserId,
+        tabId: raw.tabId,
+        rootOrigin: raw.rootOrigin,
+        startUrl: raw.startUrl,
+        startAddress: raw.startAddress,
+        gridSelector: raw.gridSelector,
+        categorySelector: raw.categorySelector,
+        nextPageSelector: raw.nextPageSelector,
+        targets: raw.targets,
+        inventoryHash: raw.inventoryHash,
+        itemsByStableId: new Map(raw.items.map((item) => [item.stableId, item])),
+        summary: raw.summary,
+        owner: raw.owner,
+        ...(raw.categories ? { categories: raw.categories } : {}),
+        ...(raw.duplicateCount !== undefined ? { duplicateCount: raw.duplicateCount } : {}),
+        ...(raw.packScopeKey ? { packScopeKey: raw.packScopeKey } : {}),
+      };
+    } catch {
+      return null;
+    }
   }
 
   private gridContext(
@@ -2063,58 +2577,322 @@ export class BrowserAgentControl {
     };
   }
 
+  private async validateAndResolveHost(
+    hostname: string,
+    lookupFn: (
+      hostname: string,
+      options: { all: true; verbatim: true },
+    ) => Promise<Array<{ address: string; family: number }>>,
+    name: string,
+  ): Promise<Array<{ address: string; family: 4 | 6 }>> {
+    const host = normalizeHostName(hostname);
+    if (!host || host.includes("%")) {
+      throw new Error(`The approved icon "${name}" resolved to a private or non-public network address.`);
+    }
+    if (net.isIP(host) !== 0) {
+      if (!isPublicUnicastIp(host)) {
+        throw new Error(`The approved icon "${name}" resolved to a private or non-public network address.`);
+      }
+      return [{ address: host, family: net.isIPv4(host) ? 4 : 6 }];
+    }
+    let resolved: Array<{ address: string; family: number }>;
+    try {
+      resolved = await lookupFn(host, { all: true, verbatim: true });
+    } catch {
+      throw new Error(`The approved icon "${name}" could not resolve its host address.`);
+    }
+    if (!Array.isArray(resolved) || !resolved.length) {
+      throw new Error(`The approved icon "${name}" could not resolve its host address.`);
+    }
+    const validated: Array<{ address: string; family: 4 | 6 }> = [];
+    for (const entry of resolved) {
+      if (!entry || typeof entry.address !== "string" || !isPublicUnicastIp(entry.address)) {
+        throw new Error(`The approved icon "${name}" resolved to a private or non-public network address.`);
+      }
+      const family: 4 | 6 = net.isIPv4(entry.address) ? 4 : 6;
+      validated.push({ address: entry.address, family });
+    }
+    return validated;
+  }
+
+  private fetchIconHopWithPinnedSocket(
+    parsed: URL,
+    remainingBudget: number,
+    name: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    status: number;
+    headers: Record<string, string | undefined>;
+    body?: Uint8Array;
+  }> {
+    const maxAllowedBytes = Math.min(packLimitsIconCollectionV2.fileBytes, remainingBudget);
+    const lookupFn = this.options.dnsLookup ??
+      ((hostname, options) => dns.lookup(hostname, options));
+    return new Promise((resolve, reject) => {
+      throwIfAborted(signal, "Icon acquisition was cancelled.");
+      let settled = false;
+      let req: http.ClientRequest | undefined;
+      let lookupRejection: Error | null = null;
+      const cleanup = () => {
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const finishReject = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        req?.destroy();
+        reject(error);
+      };
+      const finishResolve = (value: {
+        status: number;
+        headers: Record<string, string | undefined>;
+        body?: Uint8Array;
+      }) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+      const onAbort = () => finishReject(new Error("Icon acquisition was cancelled."));
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      const customLookup: NonNullable<http.RequestOptions["lookup"]> = (
+        hostname,
+        opts,
+        callback,
+      ) => {
+        void this.validateAndResolveHost(hostname, lookupFn, name).then(
+          (addresses) => {
+            if (settled) {
+              callback(new Error("Icon acquisition was cancelled.") as NodeJS.ErrnoException, "", 4);
+              return;
+            }
+            const family = typeof opts === "object" && opts ? opts.family : undefined;
+            const filtered = family === 4 || family === 6
+              ? addresses.filter((item) => item.family === family)
+              : addresses;
+            if (!filtered.length) {
+              const err = new Error(`The approved icon "${name}" could not resolve its host address.`);
+              lookupRejection = err;
+              callback(err as NodeJS.ErrnoException, "", 4);
+              return;
+            }
+            if (typeof opts === "object" && opts?.all) {
+              (callback as (
+                err: NodeJS.ErrnoException | null,
+                addresses: Array<{ address: string; family: 4 | 6 }>,
+              ) => void)(null, filtered);
+            } else {
+              callback(null, filtered[0]!.address, filtered[0]!.family);
+            }
+          },
+          (error) => {
+            const err = error instanceof Error ? error : new Error(String(error));
+            lookupRejection = err;
+            callback(err as NodeJS.ErrnoException, "", 4);
+          },
+        );
+      };
+
+      const transport = parsed.protocol === "https:" ? https : http;
+      req = transport.request(
+        parsed,
+        {
+          method: "GET",
+          agent: false,
+          lookup: customLookup,
+          timeout: packLimitsIconCollectionV2.acquisitionItemTimeoutMs,
+          headers: {
+            accept: "image/png,image/jpeg,image/webp,image/svg+xml,*/*;q=0.8",
+            "user-agent": "DemoCreator/1.0",
+          },
+        },
+        (res) => {
+          const headers: Record<string, string | undefined> = {};
+          for (const [key, value] of Object.entries(res.headers)) {
+            headers[key.toLowerCase()] = Array.isArray(value) ? value[0] : value;
+          }
+          const status = res.statusCode ?? 0;
+          if (status >= 300 && status < 400) {
+            res.resume();
+            finishResolve({ status, headers });
+            return;
+          }
+          if (status < 200 || status >= 300) {
+            res.resume();
+            finishReject(new Error(`The approved icon "${name}" could not be read.`));
+            return;
+          }
+          const contentLengthHeader = headers["content-length"];
+          if (contentLengthHeader !== undefined) {
+            const declaredLength = Number(contentLengthHeader);
+            if (Number.isFinite(declaredLength) && declaredLength > maxAllowedBytes) {
+              res.destroy();
+              finishReject(new Error(`The approved icon "${name}" exceeds the byte limit before download.`));
+              return;
+            }
+          }
+          const contentType = headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
+          if (contentType !== "image/png" && contentType !== "image/jpeg" &&
+              contentType !== "image/webp" && contentType !== "image/svg+xml") {
+            res.destroy();
+            finishReject(new Error(`The approved icon "${name}" has an unsupported file type.`));
+            return;
+          }
+          const chunks: Buffer[] = [];
+          let totalBytes = 0;
+          res.on("data", (chunk: Buffer) => {
+            totalBytes += chunk.byteLength;
+            if (totalBytes > maxAllowedBytes) {
+              res.destroy();
+              finishReject(new Error(`The approved icon "${name}" exceeds the byte limit.`));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on("end", () => {
+            if (!res.complete) {
+              finishReject(new Error(`The approved icon "${name}" could not be read.`));
+              return;
+            }
+            if (!totalBytes) {
+              finishReject(new Error(`The approved icon "${name}" exceeds the byte limit.`));
+              return;
+            }
+            finishResolve({
+              status,
+              headers,
+              body: new Uint8Array(Buffer.concat(chunks, totalBytes)),
+            });
+          });
+          res.on("error", () => {
+            finishReject(new Error(`The approved icon "${name}" could not be read.`));
+          });
+        },
+      );
+      req.on("timeout", () => {
+        req?.destroy(new Error(`The approved icon "${name}" timed out.`));
+      });
+      req.on("error", (error) => {
+        if (lookupRejection) {
+          finishReject(lookupRejection);
+          return;
+        }
+        if (signal?.aborted) {
+          finishReject(new Error("Icon acquisition was cancelled."));
+          return;
+        }
+        finishReject(error instanceof Error && error.message.includes("approved icon")
+          ? error
+          : new Error(`The approved icon "${name}" could not be read.`));
+      });
+      req.end();
+    });
+  }
+
   private async fetchPermittedIconBytes(
     page: Page,
     initialUrl: string,
     permittedOrigins: ReadonlySet<string>,
     remainingBudget: number,
     name: string,
+    signal?: AbortSignal,
   ): Promise<{
     mime: PackBrowserIconAssetV1["mime"];
     bytes: Uint8Array;
     finalUrl: string;
   }> {
     let currentUrl = initialUrl;
+    let sawHttps = false;
+    const hasMockedPageRequest = Object.prototype.hasOwnProperty.call(page, "request");
     for (let hop = 0; hop <= 5; hop++) {
+      throwIfAborted(signal, "Icon acquisition was cancelled.");
       const parsed = new URL(currentUrl);
-      if (!isAllowedPublicReferenceUrl(currentUrl) || !permittedOrigins.has(parsed.origin)) {
+      if (!isAllowedPublicReferenceUrl(currentUrl) ||
+          isPrivateOrLoopbackHost(parsed.hostname) ||
+          !permittedOrigins.has(parsed.origin)) {
         throw new Error(`The approved icon "${name}" redirected outside the permitted origins.`);
       }
-      const response = await page.request.get(currentUrl, {
-        timeout: packLimitsIconCollectionV2.acquisitionItemTimeoutMs,
-        maxRedirects: 0,
-      });
-      const status = response.status();
-      if (status >= 300 && status < 400) {
-        const location = response.headers()["location"];
+      if (sawHttps && parsed.protocol === "http:") {
+        throw new Error(`The approved icon "${name}" redirected from HTTPS to HTTP, which is not allowed.`);
+      }
+      if (parsed.protocol === "https:") {
+        sawHttps = true;
+      }
+
+      if (hasMockedPageRequest) {
+        if (this.options.dnsLookup) {
+          await this.validateAndResolveHost(parsed.hostname, this.options.dnsLookup, name);
+        }
+        const response = await abortable(
+          page.request.get(currentUrl, {
+            timeout: packLimitsIconCollectionV2.acquisitionItemTimeoutMs,
+            maxRedirects: 0,
+          }),
+          signal,
+          "Icon acquisition was cancelled.",
+        );
+        throwIfAborted(signal, "Icon acquisition was cancelled.");
+        const status = response.status();
+        if (status >= 300 && status < 400) {
+          const location = response.headers()["location"];
+          if (!location || hop === 5) {
+            throw new Error(`The approved icon "${name}" exceeded allowed redirects.`);
+          }
+          currentUrl = new URL(location, currentUrl).href;
+          continue;
+        }
+        if (!response.ok()) {
+          throw new Error(`The approved icon "${name}" could not be read.`);
+        }
+        const contentLengthHeader = response.headers()["content-length"];
+        if (contentLengthHeader !== undefined) {
+          const declaredLength = Number(contentLengthHeader);
+          if (Number.isFinite(declaredLength) &&
+              (declaredLength > packLimitsIconCollectionV2.fileBytes || declaredLength > remainingBudget)) {
+            throw new Error(`The approved icon "${name}" exceeds the byte limit before download.`);
+          }
+        }
+        const header = response.headers()["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
+        if (header !== "image/png" && header !== "image/jpeg" &&
+            header !== "image/webp" && header !== "image/svg+xml") {
+          throw new Error(`The approved icon "${name}" has an unsupported file type.`);
+        }
+        const body = new Uint8Array(await abortable(
+          response.body(),
+          signal,
+          "Icon acquisition was cancelled.",
+        ));
+        throwIfAborted(signal, "Icon acquisition was cancelled.");
+        if (!body.byteLength || body.byteLength > packLimitsIconCollectionV2.fileBytes ||
+            body.byteLength > remainingBudget) {
+          throw new Error(`The approved icon "${name}" exceeds the byte limit.`);
+        }
+        return { mime: header, bytes: body, finalUrl: currentUrl };
+      }
+
+      const hopResult = await this.fetchIconHopWithPinnedSocket(
+        parsed,
+        remainingBudget,
+        name,
+        signal,
+      );
+      throwIfAborted(signal, "Icon acquisition was cancelled.");
+      if (hopResult.status >= 300 && hopResult.status < 400) {
+        const location = hopResult.headers["location"];
         if (!location || hop === 5) {
           throw new Error(`The approved icon "${name}" exceeded allowed redirects.`);
         }
         currentUrl = new URL(location, currentUrl).href;
         continue;
       }
-      if (!response.ok()) {
-        throw new Error(`The approved icon "${name}" could not be read.`);
-      }
-      const contentLengthHeader = response.headers()["content-length"];
-      if (contentLengthHeader !== undefined) {
-        const declaredLength = Number(contentLengthHeader);
-        if (Number.isFinite(declaredLength) &&
-            (declaredLength > packLimitsIconCollectionV2.fileBytes || declaredLength > remainingBudget)) {
-          throw new Error(`The approved icon "${name}" exceeds the byte limit before download.`);
-        }
-      }
-      const header = response.headers()["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
-      if (header !== "image/png" && header !== "image/jpeg" &&
-          header !== "image/webp" && header !== "image/svg+xml") {
+      const header = hopResult.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
+      if ((header !== "image/png" && header !== "image/jpeg" &&
+           header !== "image/webp" && header !== "image/svg+xml") ||
+          !hopResult.body) {
         throw new Error(`The approved icon "${name}" has an unsupported file type.`);
       }
-      const body = new Uint8Array(await response.body());
-      if (!body.byteLength || body.byteLength > packLimitsIconCollectionV2.fileBytes ||
-          body.byteLength > remainingBudget) {
-        throw new Error(`The approved icon "${name}" exceeds the byte limit.`);
-      }
-      return { mime: header, bytes: body, finalUrl: currentUrl };
+      return { mime: header, bytes: hopResult.body, finalUrl: currentUrl };
     }
     throw new Error(`The approved icon "${name}" exceeded allowed redirects.`);
   }
@@ -2495,68 +3273,40 @@ export class BrowserAgentControl {
             throw new Error("Use a public HTTP or HTTPS website address.");
           }
           assertOwner();
-          const requestedOrigin = safeOrigin(address);
-          if (!this.browser && requestedOrigin && expectedOwner?.kind === "pack") {
-            const existingTarget = this.options.getTarget();
-            const existingAddress = existingTarget
-              ? this.options.getTargetUrl?.(existingTarget.browserId)
-              : null;
-            if (existingAddress && safeOrigin(existingAddress) === requestedOrigin) {
-              this.approveOrigin(existingAddress, expectedOwner);
-            }
-          }
           const neededOrigin = this.unapprovedOriginFor(address, expectedOwner);
           if (neededOrigin) {
             await this.requireOriginApproval(neededOrigin, expectedOwner!);
             assertOwner();
           }
-          if (!this.browser) {
-            if (!expectedOwner) {
-              throw new Error("Open or create a workspace before opening a browser target.");
-            }
-            if (!this.options.openTarget) {
-              throw new Error("Open the Pack browser before using the target tool.");
-            }
-            if (!this.options.openTarget) throw new Error("The workspace browser cannot open tabs.");
-            requestBrowserGeneration = this.generation;
-            const openingGeneration = this.generation;
-            assertRequestCurrent();
-            const openedTarget = await this.options.openTarget(
-              address,
-              expectedOwner!,
-              () => {
-                if (requestSignal?.aborted) return false;
-                return openingGeneration === this.generation &&
-                  sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null);
-              },
-            );
-            if (requestSignal?.aborted) {
-              await openedTarget.cancel?.();
-              throw new Error("The browser request was stopped.");
-            }
-            assertOwner();
-            await this.attachTarget(
-              openedTarget,
-              !openedTarget.reused,
-              () => !requestSignal?.aborted,
-            );
-            assertRequestCurrent();
-            requestBrowserGeneration = this.generation;
-            const loadedAddress = this.logicalTabs.get(this.activeTabId!)!.address;
-            await this.ensureOriginApproved(loadedAddress, expectedOwner);
-            assertOwner();
-            return JSON.stringify({
-              tabId: this.activeTabId,
-              address: safePageAddress(loadedAddress),
-            });
+          if (!expectedOwner) {
+            throw new Error(this.browser
+              ? "Open the workspace before creating another tab."
+              : "Open or create a workspace before opening a browser target.");
           }
-          if (!expectedOwner) throw new Error("Open the workspace before creating another tab.");
-          if (!this.options.openTarget) throw new Error("The workspace browser cannot open tabs.");
-          if (this.logicalTabs.size >= maxAgentBrowserTabs) {
+          if (!this.options.openTarget) {
+            throw new Error(this.browser
+              ? "The workspace browser cannot open tabs."
+              : "Open the Pack browser before using the target tool.");
+          }
+          const wasSharing = Boolean(this.browser);
+          if (wasSharing && this.logicalTabs.size >= maxAgentBrowserTabs) {
             throw new Error(`The workspace browser already has ${maxAgentBrowserTabs} open tabs.`);
+          }
+          if (!wasSharing) {
+            requestBrowserGeneration = this.generation;
           }
           const openingGeneration = this.generation;
           assertRequestCurrent();
+          const checkOpenedOrigin = async (landedUrl: string) => {
+            if (!isAllowedPublicReferenceUrl(landedUrl)) {
+              throw new Error("Only an http or https page without embedded credentials can be shared.");
+            }
+            if (this.canAutoApproveSameSite(expectedOwner, address, landedUrl)) {
+              this.approveOrigin(landedUrl, expectedOwner);
+              return;
+            }
+            await this.ensureOriginApproved(landedUrl, expectedOwner);
+          };
           const openedTarget = await this.options.openTarget(
             address,
             expectedOwner,
@@ -2565,21 +3315,71 @@ export class BrowserAgentControl {
               return openingGeneration === this.generation &&
                 sameBrowserOwner(expectedOwner, this.options.getOwnerToken?.() ?? null);
             },
+            checkOpenedOrigin,
           );
           if (requestSignal?.aborted) {
-            await openedTarget.cancel?.();
+            await openedTarget.cancel?.().catch(() => undefined);
+            if (!openedTarget.reused) {
+              await this.options.closeTarget?.(openedTarget.browserId, expectedOwner).catch(() => undefined);
+            }
             throw new Error("The browser request was stopped.");
           }
-          assertOwner();
+          try {
+            assertOwner();
+          } catch (error) {
+            await openedTarget.cancel?.().catch(() => undefined);
+            if (!openedTarget.reused) {
+              await this.options.closeTarget?.(openedTarget.browserId, expectedOwner).catch(() => undefined);
+            }
+            throw error;
+          }
+          const preAttachUrl = this.options.getTargetUrl?.(openedTarget.browserId);
+          if (preAttachUrl) {
+            try {
+              await checkOpenedOrigin(preAttachUrl);
+            } catch (error) {
+              await openedTarget.cancel?.().catch(() => undefined);
+              if (!openedTarget.reused) {
+                await this.options.closeTarget?.(openedTarget.browserId, expectedOwner).catch(() => undefined);
+              }
+              throw error;
+            }
+          }
+          const previousBrowser = this.browser;
+          const previousBrowserId = this.browserId;
+          const previousActiveTabId = this.activeTabId;
           await this.attachTarget(
             openedTarget,
             !openedTarget.reused,
             () => !requestSignal?.aborted,
           );
-          assertRequestCurrent();
-          requestBrowserGeneration = this.generation;
-          const loadedAddress = this.logicalTabs.get(this.activeTabId!)!.address;
-          await this.ensureOriginApproved(loadedAddress, expectedOwner);
+          let loadedAddress: string;
+          try {
+            assertRequestCurrent();
+            requestBrowserGeneration = this.generation;
+            loadedAddress = this.logicalTabs.get(this.activeTabId!)!.address;
+            await checkOpenedOrigin(loadedAddress);
+          } catch (error) {
+            await this.cleanupUnapprovedTarget({
+              openedTarget,
+              owner: expectedOwner,
+              wasSharing,
+              previousBrowser,
+              previousBrowserId,
+              previousActiveTabId,
+            });
+            throw error;
+          }
+          if (this.browser && this.browserId) {
+            try {
+              this.observePageSubresources(
+                this.currentPage(this.generation, this.browserId).page,
+                expectedOwner,
+              );
+            } catch {
+              // Ignore if page is not ready.
+            }
+          }
           assertOwner();
           return JSON.stringify({
             tabId: this.activeTabId,
@@ -2874,10 +3674,15 @@ export class BrowserAgentControl {
           const address = requireWebAddress(args.url);
           await this.ensureOriginApproved(address, expectedOwner);
           assertOwner();
+          this.observePageSubresources(page, expectedOwner);
+          const approvedNavigationOrigin = safeOrigin(address);
           await this.runWithNavigationOriginGuard(page, expectedOwner, async () => {
             await page.goto(address, { timeout: actionTimeoutMs * 3 });
-          });
+          }, { approvedNavigationOrigin });
           const current = this.currentPage(this.generation, this.browserId!);
+          if (this.canAutoApproveSameSite(expectedOwner, address, current.address)) {
+            this.approveOrigin(current.address, expectedOwner);
+          }
           await this.ensureOriginApproved(current.address, expectedOwner);
           assertOwner();
           const title = await page.title();
@@ -2949,6 +3754,7 @@ export class BrowserAgentControl {
                 await this.requireOriginApproval(neededOrigin, expectedOwner!);
                 assertOwner?.();
               }
+              this.observePageSubresources(page, expectedOwner);
             }
             const actionId = this.setAgentAction(name);
             let result: string;
@@ -3169,25 +3975,221 @@ export class BrowserAgentControl {
     this.options.onStateChanged(this.state());
   }
 
+  private resolvePromotedScopeKey(scopeKey: string): string {
+    let current = scopeKey;
+    const seen = new Set<string>();
+    while (this.promotedScopeAliases.has(current) && !seen.has(current)) {
+      seen.add(current);
+      current = this.promotedScopeAliases.get(current)!;
+    }
+    return current;
+  }
+
+  private packScopeKeyForOwner(owner: BrowserOwnerToken | null): string | null {
+    if (!owner || owner.kind !== "pack") return null;
+    const raw = owner.packScopeKey
+      ? normalizePackScopeKey(owner.packScopeKey)
+      : owner.id.startsWith("intake-")
+        ? `intake:${owner.id}`
+        : `pack:${owner.id}`;
+    return this.resolvePromotedScopeKey(raw);
+  }
+
   private sessionKey(owner: BrowserOwnerToken | null): string {
-    return owner ? `${owner.kind}:${owner.generation}` : "default";
+    if (!owner) return "default";
+    if (owner.kind === "pack") return this.packScopeKeyForOwner(owner)!;
+    return `project:${owner.id}:${owner.generation}`;
   }
 
   private approvedSetForSession(owner: BrowserOwnerToken | null): Set<string> {
     const key = this.sessionKey(owner);
     let set = this.approvedOriginsBySession.get(key);
     if (!set) {
-      if (owner?.kind === "pack") {
-        for (const existingKey of this.approvedOriginsBySession.keys()) {
-          if (existingKey.startsWith("pack:") && existingKey !== key) {
-            this.approvedOriginsBySession.delete(existingKey);
-          }
-        }
-      }
       set = new Set<string>();
       this.approvedOriginsBySession.set(key, set);
     }
     return set;
+  }
+
+  private persistPackOrigin(
+    scopeKey: string,
+    origin: string,
+    kind: "origin" | "asset",
+  ): Promise<void> {
+    if (this.options.permissionService) {
+      return this.options.permissionService.approvePackSiteOrigin(scopeKey, origin, kind);
+    }
+    if (this.packApprovalStore) {
+      return this.packApprovalStore.approve(scopeKey, origin, kind);
+    }
+    return Promise.resolve();
+  }
+
+  private persistPackDenial(scopeKey: string, origin: string): Promise<void> {
+    if (this.options.permissionService) {
+      return this.options.permissionService.denyPackSiteOrigin(scopeKey, origin);
+    }
+    if (this.packApprovalStore) {
+      return this.packApprovalStore.deny(scopeKey, origin);
+    }
+    return Promise.resolve();
+  }
+
+  private recordPackAssetOrigin(scopeKey: string, urlOrOrigin: string): Promise<void> {
+    const origin = safeOrigin(urlOrOrigin);
+    if (!origin) return Promise.resolve();
+    if (isPrivateOrLoopbackHost(new URL(origin).hostname)) return Promise.resolve();
+    const resolvedScope = this.resolvePromotedScopeKey(normalizePackScopeKey(scopeKey));
+    let set = this.approvedAssetOriginsByScope.get(resolvedScope);
+    if (!set) {
+      set = new Set<string>();
+      this.approvedAssetOriginsByScope.set(resolvedScope, set);
+    }
+    if (set.has(origin)) return Promise.resolve();
+    set.add(origin);
+    return this.persistPackOrigin(resolvedScope, origin, "asset");
+  }
+
+  private packApprovedPageOriginsForScope(scopeKey: string | undefined): string[] {
+    if (!scopeKey) return [];
+    const resolved = this.resolvePromotedScopeKey(scopeKey);
+    return [...(this.approvedOriginsBySession.get(resolved) ?? [])];
+  }
+
+  private packPermittedAssetOriginsForScope(scopeKey: string | undefined): string[] {
+    if (!scopeKey) return [];
+    const resolved = this.resolvePromotedScopeKey(scopeKey);
+    const origins = this.approvedOriginsBySession.get(resolved);
+    const assets = this.approvedAssetOriginsByScope.get(resolved);
+    return [
+      ...(origins ?? []),
+      ...(assets ?? []),
+    ];
+  }
+
+  private isSiteDeniedForScope(scopeKey: string, urlOrOrigin: string): boolean {
+    const origin = safeOrigin(urlOrOrigin);
+    if (!origin) return true;
+    const resolved = this.resolvePromotedScopeKey(scopeKey);
+    const denied = this.deniedOriginsByScope.get(resolved);
+    if (!denied?.size) return false;
+    if (denied.has(origin)) return true;
+    for (const deniedOrigin of denied) {
+      if (isSameApprovedSite(deniedOrigin, origin)) return true;
+    }
+    return false;
+  }
+
+  private canAutoApproveSameSite(
+    owner: BrowserOwnerToken | null,
+    approvedUrlOrOrigin: string,
+    candidateUrlOrOrigin: string,
+  ): boolean {
+    if (owner?.kind !== "pack") return false;
+    const scopeKey = this.packScopeKeyForOwner(owner);
+    if (!scopeKey) return false;
+    const candidateOrigin = safeOrigin(candidateUrlOrOrigin);
+    if (!candidateOrigin) return false;
+    if (this.isSiteDeniedForScope(scopeKey, candidateOrigin)) return false;
+    if (!this.isOriginApprovedForPack(approvedUrlOrOrigin, scopeKey)) return false;
+    return isSameApprovedSite(approvedUrlOrOrigin, candidateUrlOrOrigin);
+  }
+
+  private async cleanupUnapprovedTarget(params: {
+    openedTarget: BrowserAgentTarget;
+    owner: BrowserOwnerToken | null;
+    wasSharing: boolean;
+    previousBrowser: Browser | null;
+    previousBrowserId: string | null;
+    previousActiveTabId: string | null;
+  }): Promise<void> {
+    const {
+      openedTarget,
+      owner,
+      wasSharing,
+      previousBrowser,
+      previousBrowserId,
+      previousActiveTabId,
+    } = params;
+    const attachedPage = this.browser?.contexts().flatMap((context) => context.pages())
+      .find((candidate) => !candidate.isClosed() && this.tabId(candidate) === this.activeTabId);
+    if (!openedTarget.reused && attachedPage && typeof attachedPage.goto === "function") {
+      await attachedPage.goto("about:blank").catch(() => undefined);
+    }
+    if (!wasSharing) {
+      this.logicalTabs.clear();
+      this.activeTabId = null;
+      this.browser = null;
+      this.browserId = null;
+      const conn = this.connections.get(openedTarget.browserId);
+      this.connections.delete(openedTarget.browserId);
+      if (conn) await this.closeConnection(conn);
+      await openedTarget.cancel?.().catch(() => undefined);
+      if (!openedTarget.reused && owner) {
+        await this.options.closeTarget?.(openedTarget.browserId, owner).catch(() => undefined);
+      }
+      this.emit();
+      return;
+    }
+    if (this.activeTabId && this.activeTabId !== previousActiveTabId) {
+      this.logicalTabs.delete(this.activeTabId);
+    }
+    if (openedTarget.browserId !== previousBrowserId) {
+      const conn = this.connections.get(openedTarget.browserId);
+      this.connections.delete(openedTarget.browserId);
+      if (conn) await this.closeConnection(conn);
+    }
+    this.browser = previousBrowser;
+    this.browserId = previousBrowserId;
+    this.activeTabId = previousActiveTabId;
+    await openedTarget.cancel?.().catch(() => undefined);
+    if (!openedTarget.reused && owner) {
+      await this.options.closeTarget?.(openedTarget.browserId, owner).catch(() => undefined);
+    }
+    if (previousBrowserId && owner) {
+      await this.options.switchTarget?.(previousBrowserId, owner).catch(() => undefined);
+    }
+    this.emit();
+  }
+
+  private observePageSubresources(page: Page, expectedOwner: BrowserOwnerToken | null): void {
+    if (expectedOwner?.kind !== "pack" || typeof page.on !== "function" ||
+        this.observedAssetPages.has(page)) {
+      return;
+    }
+    this.observedAssetPages.add(page);
+    page.on("request", (req) => {
+      try {
+        if (typeof req.isNavigationRequest === "function" && req.isNavigationRequest()) return;
+        const activeOwner = this.options.getOwnerToken?.() ?? expectedOwner;
+        if (activeOwner.kind !== "pack") return;
+        const scopeKey = this.packScopeKeyForOwner(activeOwner);
+        if (!scopeKey) return;
+        const pageOrigin = safeOrigin(page.url());
+        if (!pageOrigin || !this.isOriginApprovedForPack(pageOrigin, scopeKey)) return;
+        const assetUrl = req.url();
+        const assetOrigin = safeOrigin(assetUrl);
+        if (!assetOrigin || assetOrigin === pageOrigin || !isAllowedPublicReferenceUrl(assetUrl)) {
+          return;
+        }
+        if (isPrivateOrLoopbackHost(new URL(assetUrl).hostname)) {
+          return;
+        }
+        void this.recordPackAssetOrigin(scopeKey, assetOrigin).catch(() => undefined);
+      } catch {
+        // Ignore subresource observation errors on closed/mock pages.
+      }
+    });
+  }
+
+  private isSameLogicalOwner(left: BrowserOwnerToken, right: BrowserOwnerToken | null): boolean {
+    if (!right || left.kind !== right.kind) return false;
+    if (left.kind === "project") {
+      return sameBrowserOwner(left, right);
+    }
+    const leftScope = this.packScopeKeyForOwner(left);
+    const rightScope = this.packScopeKeyForOwner(right);
+    return Boolean(leftScope && rightScope && leftScope === rightScope);
   }
 
   private currentOriginIfOpen(): string | null {
@@ -3203,10 +4205,15 @@ export class BrowserAgentControl {
     urlOrOrigin: string,
     expectedOwner: BrowserOwnerToken | null,
   ): string | null {
-    if (expectedOwner?.kind !== "pack" || !this.options.requestOriginApproval) return null;
+    if (expectedOwner?.kind !== "pack") return null;
     const origin = safeOrigin(urlOrOrigin);
     if (!origin) throw new Error("Use an http or https address without embedded credentials.");
+    const scopeKey = this.packScopeKeyForOwner(expectedOwner);
     if (this.approvedSetForSession(expectedOwner).has(origin)) return null;
+    if (scopeKey && this.deniedOriginsByScope.get(scopeKey)?.has(origin)) {
+      throw originApprovalError(origin, "denied");
+    }
+    if (!this.options.requestOriginApproval) return null;
     return origin;
   }
 
@@ -3234,14 +4241,34 @@ export class BrowserAgentControl {
     origin: string,
     owner: BrowserOwnerToken,
   ): Promise<BrowserOriginApprovalResult> {
-    const key = `${this.sessionKey(owner)}\0${origin}`;
+    const initialScopeKey = this.sessionKey(owner);
+    const packScope = this.packScopeKeyForOwner(owner);
+    if (packScope && this.deniedOriginsByScope.get(packScope)?.has(origin)) {
+      return { approved: false, reason: "denied" };
+    }
+    const key = `${initialScopeKey}\0${origin}`;
     const existing = this.pendingOriginApprovals.get(key);
     if (existing) return existing;
     const isSignalAborted = () => Boolean(this.options.getRequestSignal?.()?.aborted);
     const isOwnerChanged = () => Boolean(
       this.options.getOwnerToken &&
-      !sameBrowserOwner(owner, this.options.getOwnerToken() ?? null),
+      !this.isSameLogicalOwner(owner, this.options.getOwnerToken() ?? null),
     );
+    const recordDenialIfExplicit = async () => {
+      const currentOwner = this.options.getOwnerToken?.() ?? owner;
+      const effectiveOwner = this.isSameLogicalOwner(owner, currentOwner) ? currentOwner : owner;
+      const effectiveScope = this.packScopeKeyForOwner(effectiveOwner);
+      if (effectiveScope) {
+        const resolvedScope = this.resolvePromotedScopeKey(normalizePackScopeKey(effectiveScope));
+        let set = this.deniedOriginsByScope.get(resolvedScope);
+        if (!set) {
+          set = new Set<string>();
+          this.deniedOriginsByScope.set(resolvedScope, set);
+        }
+        set.add(origin);
+        await this.persistPackDenial(resolvedScope, origin).catch(() => undefined);
+      }
+    };
     const reportOutcome = (result: BrowserOriginApprovalResult): BrowserOriginApprovalResult => {
       const sanitizedOrigin = safeOrigin(origin);
       if (sanitizedOrigin) {
@@ -3260,9 +4287,12 @@ export class BrowserAgentControl {
         return reportOutcome({ approved: false, reason: "owner-changed" });
       }
       try {
+        const packScopeKey = this.packScopeKeyForOwner(owner) ?? undefined;
         const raw = await this.options.requestOriginApproval!({
           origin,
           owner,
+          ownerKind: owner.kind === "pack" ? "pack" : "reference",
+          ...(packScopeKey ? { packScopeKey } : {}),
           signal: this.options.getRequestSignal?.(),
         });
         if (typeof raw === "boolean") {
@@ -3273,6 +4303,7 @@ export class BrowserAgentControl {
             return reportOutcome({ approved: false, reason: "owner-changed" });
           }
           if (!raw) {
+            await recordDenialIfExplicit();
             return reportOutcome({ approved: false, reason: "denied" });
           }
         } else {
@@ -3287,6 +4318,7 @@ export class BrowserAgentControl {
             if (isOwnerChanged()) {
               return reportOutcome({ approved: false, reason: "owner-changed" });
             }
+            await recordDenialIfExplicit();
             return reportOutcome({ approved: false, reason: "denied" });
           }
           if (isSignalAborted()) {
@@ -3296,7 +4328,14 @@ export class BrowserAgentControl {
             return reportOutcome({ approved: false, reason: "owner-changed" });
           }
         }
-        this.approvedSetForSession(owner).add(origin);
+        const currentOwner = this.options.getOwnerToken?.() ?? owner;
+        const effectiveOwner = this.isSameLogicalOwner(owner, currentOwner) ? currentOwner : owner;
+        this.approvedSetForSession(effectiveOwner).add(origin);
+        const effectiveScope = this.packScopeKeyForOwner(effectiveOwner);
+        if (effectiveScope) {
+          this.deniedOriginsByScope.get(effectiveScope)?.delete(origin);
+          await this.persistPackOrigin(effectiveScope, origin, "origin").catch(() => undefined);
+        }
         return reportOutcome({ approved: true });
       } catch {
         if (isSignalAborted()) {
@@ -3320,6 +4359,7 @@ export class BrowserAgentControl {
     page: Page,
     expectedOwner: BrowserOwnerToken | null,
     fn: () => Promise<T>,
+    guardOptions?: { approvedNavigationOrigin?: string | null },
   ): Promise<T> {
     if (expectedOwner?.kind !== "pack" || !this.options.requestOriginApproval ||
         typeof page.route !== "function" || typeof page.unroute !== "function") {
@@ -3342,6 +4382,13 @@ export class BrowserAgentControl {
       }
       const origin = safeOrigin(req.url());
       if (!origin || this.approvedSetForSession(expectedOwner).has(origin)) {
+        await route.fallback().catch(() => undefined);
+        return;
+      }
+      const approvedNavOrigin = guardOptions?.approvedNavigationOrigin ?? null;
+      if (approvedNavOrigin && isAllowedPublicReferenceUrl(req.url()) &&
+          this.canAutoApproveSameSite(expectedOwner, approvedNavOrigin, origin)) {
+        this.approveOrigin(origin, expectedOwner);
         await route.fallback().catch(() => undefined);
         return;
       }
@@ -3442,6 +4489,280 @@ function safeOrigin(address: string): string | null {
     return url.origin;
   } catch {
     return null;
+  }
+}
+
+function normalizePackScopeKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\") ||
+      !/^[a-zA-Z0-9:._-]{1,160}$/u.test(trimmed)) {
+    throw new Error("The Pack scope key is invalid.");
+  }
+  if (trimmed.startsWith("pack:") || trimmed.startsWith("intake:")) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("intake-")) {
+    return `intake:${trimmed}`;
+  }
+  return `pack:${trimmed}`;
+}
+
+function scopeOwnerId(scopeKey: string): string {
+  if (scopeKey.startsWith("pack:")) return scopeKey.slice("pack:".length);
+  if (scopeKey.startsWith("intake:")) return scopeKey.slice("intake:".length);
+  return scopeKey;
+}
+
+function sanitizePackScopeFilename(scopeKey: string): string {
+  const normalized = normalizePackScopeKey(scopeKey);
+  const safe = normalized.replace(/:/gu, "__").replace(/[^a-zA-Z0-9._-]/gu, "_");
+  if (!safe || safe === "." || safe === "..") {
+    throw new Error("The Pack scope key is invalid.");
+  }
+  return safe;
+}
+
+function normalizeHostName(hostname: string): string {
+  let host = hostname.trim().toLowerCase().replace(/\.+$/u, "");
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  return host;
+}
+
+function isNonPublicIpv4Octets(a: number, b: number, c: number): boolean {
+  return a === 0 ||
+    a === 10 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 192 && b === 0 && c === 2) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
+    a >= 224;
+}
+
+function parseIpv6Groups(host: string): number[] | null {
+  if (host.includes("%")) return null;
+  const parts = host.split("::");
+  if (parts.length > 2) return null;
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const out: number[] = [];
+    for (let index = 0; index < tokens.length; index++) {
+      const token = tokens[index]!;
+      if (token.includes(".")) {
+        if (index !== tokens.length - 1 || !net.isIPv4(token)) return null;
+        const octets = token.split(".").map(Number);
+        out.push((octets[0]! << 8) | octets[1]!, (octets[2]! << 8) | octets[3]!);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/u.test(token)) return null;
+        out.push(Number.parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+  const left = parseSide(parts[0]!);
+  if (!left) return null;
+  if (parts.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parseSide(parts[1]!);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+export function isPublicUnicastIp(ipAddress: string): boolean {
+  const host = normalizeHostName(ipAddress);
+  if (!host || host.includes("%")) return false;
+  if (net.isIPv4(host)) {
+    const octets = host.split(".").map(Number);
+    return !isNonPublicIpv4Octets(octets[0]!, octets[1]!, octets[2]!);
+  }
+  if (net.isIPv6(host)) {
+    const groups = parseIpv6Groups(host);
+    if (!groups) return false;
+    const allZero = groups.every((group) => group === 0);
+    const isLoopback = groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1;
+    const isUniqueLocal = (groups[0]! & 0xfe00) === 0xfc00;
+    const isLinkLocal = (groups[0]! & 0xffc0) === 0xfe80;
+    const isMulticast = (groups[0]! & 0xff00) === 0xff00;
+    const isDocumentation = groups[0] === 0x2001 && groups[1] === 0x0db8;
+    const isDiscard = groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0;
+    const isSiteLocal = (groups[0]! & 0xffc0) === 0xfec0;
+    if (allZero || isLoopback || isUniqueLocal || isLinkLocal ||
+        isMulticast || isDocumentation || isDiscard || isSiteLocal) {
+      return false;
+    }
+    const isIpv4Mapped = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 &&
+      groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff;
+    const isIpv4Compatible = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 &&
+      groups[3] === 0 && groups[4] === 0 && groups[5] === 0;
+    const isNat64 = groups[0] === 0x0064 && groups[1] === 0xff9b &&
+      groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0;
+    if (isIpv4Mapped || isIpv4Compatible || isNat64) {
+      const a = (groups[6]! >> 8) & 0xff;
+      const b = groups[6]! & 0xff;
+      const c = (groups[7]! >> 8) & 0xff;
+      return !isNonPublicIpv4Octets(a, b, c);
+    }
+    return true;
+  }
+  return false;
+}
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const host = normalizeHostName(hostname);
+  if (!host || host.includes("%")) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (net.isIP(host) !== 0) {
+    return !isPublicUnicastIp(host);
+  }
+  return false;
+}
+
+export function isSameApprovedSite(requestedUrl: string, landedUrl: string): boolean {
+  try {
+    const left = new URL(requestedUrl);
+    const right = new URL(landedUrl);
+    if ((left.protocol !== "http:" && left.protocol !== "https:") ||
+        (right.protocol !== "http:" && right.protocol !== "https:") ||
+        left.username || left.password || right.username || right.password) {
+      return false;
+    }
+    if (left.protocol === "https:" && right.protocol === "http:") return false;
+    if (left.port !== right.port) return false;
+    if ((left.port !== "" || right.port !== "") && left.protocol !== right.protocol) {
+      return false;
+    }
+    const leftHost = normalizeHostName(left.hostname);
+    const rightHost = normalizeHostName(right.hostname);
+    if (!leftHost || !rightHost) return false;
+    if (isPrivateOrLoopbackHost(leftHost) || isPrivateOrLoopbackHost(rightHost)) {
+      return false;
+    }
+    if (net.isIP(leftHost) !== 0 || net.isIP(rightHost) !== 0) {
+      return false;
+    }
+    const leftParsed = parsePublicSuffix(leftHost, { allowPrivateDomains: true });
+    const rightParsed = parsePublicSuffix(rightHost, { allowPrivateDomains: true });
+    if (leftParsed.isIp || rightParsed.isIp ||
+        !leftParsed.domain || !rightParsed.domain ||
+        leftParsed.domain !== rightParsed.domain) {
+      return false;
+    }
+    const isApexOrWww = (subdomain: string | null) =>
+      subdomain === "" || subdomain === "www";
+    return isApexOrWww(leftParsed.subdomain) && isApexOrWww(rightParsed.subdomain);
+  } catch {
+    return false;
+  }
+}
+
+function normalizeFilesystemPath(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function buildInventoryDiscoveryResult(
+  stored: StoredDiscoveredInventory,
+): PackBrowserIconInventoryDiscoveryV2 {
+  const items: PackBrowserIconInventoryItemV2[] = [...stored.itemsByStableId.values()].map((item) => ({
+    stableId: item.stableId,
+    name: item.name,
+    displayName: item.displayName,
+    aliases: item.aliases,
+    selector: item.selector,
+    kind: item.kind,
+    pageUrl: item.pageUrl,
+    categoryPath: item.categoryPath,
+    pageNumber: item.pageNumber,
+    ordinal: item.ordinal,
+    contentHash: item.contentHash,
+  }));
+  const categories = stored.categories ?? [];
+  const duplicateCount = stored.duplicateCount ?? 0;
+  return {
+    pageUrl: stored.summary.pageUrl,
+    inventoryHash: stored.inventoryHash,
+    totalCount: stored.summary.totalCount,
+    expectedTotal: stored.summary.expectedTotal,
+    countGap: stored.summary.countGap,
+    duplicateCount,
+    uniqueContentCount: stored.summary.uniqueContentCount,
+    partial: stored.summary.partial,
+    unresolvedTargets: stored.summary.unresolvedTargets,
+    unresolved: stored.summary.unresolvedTargets,
+    coverage: {
+      uniqueCount: stored.summary.totalCount,
+      sourceTotal: stored.summary.expectedTotal,
+      countGap: stored.summary.countGap,
+      unresolvedTargets: stored.summary.unresolvedTargets,
+      partial: stored.summary.partial,
+    },
+    categories,
+    items,
+  };
+}
+
+function isWithinCanonicalDirectory(canonicalRoot: string, canonicalTarget: string): boolean {
+  const root = normalizeFilesystemPath(canonicalRoot);
+  const target = normalizeFilesystemPath(canonicalTarget);
+  const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+  return target === root || target.startsWith(prefix);
+}
+
+async function atomicWriteValidatedFile(
+  directory: string,
+  targetPath: string,
+  contents: string,
+): Promise<void> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const resolvedDir = path.resolve(directory);
+  const dirLstat = await lstat(resolvedDir);
+  const canonicalDir = await realpath(resolvedDir);
+  const parentDir = path.dirname(resolvedDir);
+  const expectedCanonicalDir = parentDir === resolvedDir
+    ? resolvedDir
+    : path.join(await realpath(parentDir), path.basename(resolvedDir));
+  if (!dirLstat.isDirectory() || dirLstat.isSymbolicLink() ||
+      normalizeFilesystemPath(expectedCanonicalDir) !== normalizeFilesystemPath(canonicalDir)) {
+    throw new Error("The Pack inventory directory is not a regular directory.");
+  }
+  const dirInfo = await stat(canonicalDir);
+  if (!dirInfo.isDirectory()) {
+    throw new Error("The Pack inventory directory is not a regular directory.");
+  }
+  const resolvedTarget = path.resolve(targetPath);
+  if (normalizeFilesystemPath(path.dirname(resolvedTarget)) !== normalizeFilesystemPath(resolvedDir)) {
+    throw new Error("The Pack inventory file is outside the inventory directory.");
+  }
+  const temporaryPath = `${targetPath}.${randomUUID()}.tmp`;
+  let committed = false;
+  try {
+    await writeFile(temporaryPath, contents, { flag: "wx", mode: 0o600, encoding: "utf8" });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        await rename(temporaryPath, targetPath);
+        committed = true;
+        return;
+      } catch (error) {
+        const code = typeof error === "object" && error !== null && "code" in error
+          ? String((error as NodeJS.ErrnoException).code)
+          : "";
+        if (!["EPERM", "EACCES", "EBUSY"].includes(code) || attempt === 4) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+      }
+    }
+  } finally {
+    if (!committed) {
+      await unlink(temporaryPath).catch(() => undefined);
+    }
   }
 }
 

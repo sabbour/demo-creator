@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { mkdir, realpath, rm, symlink } from "node:fs/promises";
+import path from "node:path";
 import test from "node:test";
 import { PackCreatorBrowserOwnerRegistry } from "../src/main/pack-creator-owner.js";
 import type { ReferenceBrowserWindow } from "../src/main/reference-browser.js";
@@ -100,4 +103,34 @@ test("retains intake ownership across revisions and rotates it for a new intake"
   assert.notEqual(replacement.ownerRequestId, intake.ownerRequestId);
   assert.equal(replacement.ownerGeneration, intake.ownerGeneration + 1);
   assert.throws(() => registry.assertCurrent(revised), /changed/i);
+});
+
+test("bindWorkspace allows an ancestor directory junction while rejecting a leaf symlink or junction", async (t) => {
+  const root = path.join(process.cwd(), `.pack-owner-junction-test-${randomUUID()}`);
+  const realBase = path.join(root, "real-base");
+  const aliasBase = path.join(root, "alias-base");
+  const workspacesRoot = path.join(realBase, "pack-workspaces");
+  const leafDir = path.join(workspacesRoot, "ws-one");
+  const outsideTarget = path.join(root, "outside-target");
+  const leafAlias = path.join(workspacesRoot, "ws-junction");
+  await mkdir(leafDir, { recursive: true });
+  await mkdir(outsideTarget, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const linkType = process.platform === "win32" ? "junction" : "dir";
+  await symlink(realBase, aliasBase, linkType);
+  await symlink(outsideTarget, leafAlias, linkType);
+
+  const registry = new PackCreatorBrowserOwnerRegistry();
+  const window = makeWindow(6);
+  const aliasedLeaf = path.join(aliasBase, "pack-workspaces", "ws-one");
+  const bound = registry.bindWorkspace(window, "ws-one", 0, aliasedLeaf);
+  assert.equal(bound.canonicalWorkspaceDirectory, await realpath(leafDir));
+  assert.doesNotThrow(() => registry.assertCurrent(bound));
+
+  const leafWindow = makeWindow(7);
+  assert.throws(
+    () => registry.bindWorkspace(leafWindow, "ws-junction", 0, leafAlias),
+    /not canonical/i,
+  );
 });

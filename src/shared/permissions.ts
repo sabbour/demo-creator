@@ -101,3 +101,15 @@ export interface PermissionGrant {
   workspace?: string;
   createdAt: string;
 }
+
+export interface PackSiteApprovalEntry {
+  origins: string[];
+  assetOrigins: string[];
+  deniedOrigins?: string[];
+  updatedAt: string;
+}
+
+export interface PackSiteApprovalsDocument {
+  schemaVersion: 1;
+  approvals: Record<string, PackSiteApprovalEntry>;
+}

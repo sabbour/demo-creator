@@ -7,6 +7,7 @@ export interface PackWorkspaceBrowserOwnerBinding {
   readonly kind: "pack-workspace";
   readonly window: ReferenceBrowserWindow;
   readonly workspaceId: string;
+  readonly packScopeKey?: string;
   readonly revision: number;
   readonly ownerRequestId: string;
   readonly ownerGeneration: number;
@@ -19,6 +20,7 @@ export interface PackIntakeBrowserOwnerBinding {
   readonly kind: "pack-intake";
   readonly window: ReferenceBrowserWindow;
   readonly intakeId: string;
+  readonly packScopeKey?: string;
   readonly revision: number;
   readonly ownerRequestId: string;
   readonly ownerGeneration: number;
@@ -27,6 +29,15 @@ export interface PackIntakeBrowserOwnerBinding {
 export type PackBrowserOwnerBinding =
   | PackWorkspaceBrowserOwnerBinding
   | PackIntakeBrowserOwnerBinding;
+
+export function packScopeKeyForOwner(
+  owner: Pick<PackWorkspaceBrowserOwnerBinding, "kind" | "workspaceId">
+    | Pick<PackIntakeBrowserOwnerBinding, "kind" | "intakeId">,
+): string {
+  return owner.kind === "pack-intake"
+    ? `intake:${owner.intakeId}`
+    : `pack:${owner.workspaceId}`;
+}
 
 export class PackCreatorBrowserOwnerRegistry {
   private readonly owners = new WeakMap<ReferenceBrowserWindow, PackBrowserOwnerBinding>();
@@ -69,6 +80,7 @@ export class PackCreatorBrowserOwnerRegistry {
     return this.publishBinding(window, {
       kind: "pack-workspace",
       workspaceId,
+      packScopeKey: `pack:${workspaceId}`,
       revision,
       canonicalWorkspaceDirectory: identity?.directory ?? null,
       directoryDevice: identity?.device ?? null,
@@ -86,12 +98,22 @@ export class PackCreatorBrowserOwnerRegistry {
     if (previous?.kind === "pack-intake" &&
         previous.intakeId === intakeId) {
       if (previous.revision === revision) return previous;
-      return this.publishBinding(window, { kind: "pack-intake", intakeId, revision }, {
+      return this.publishBinding(window, {
+        kind: "pack-intake",
+        intakeId,
+        packScopeKey: `intake:${intakeId}`,
+        revision,
+      }, {
         ownerRequestId: previous.ownerRequestId,
         ownerGeneration: previous.ownerGeneration
       });
     }
-    return this.publishBinding(window, { kind: "pack-intake", intakeId, revision });
+    return this.publishBinding(window, {
+      kind: "pack-intake",
+      intakeId,
+      packScopeKey: `intake:${intakeId}`,
+      revision,
+    });
   }
 
   adoptIntake(
@@ -110,6 +132,7 @@ export class PackCreatorBrowserOwnerRegistry {
     return this.publishBinding(window, {
       kind: "pack-workspace",
       workspaceId,
+      packScopeKey: `pack:${workspaceId}`,
       revision,
       canonicalWorkspaceDirectory: identity?.directory ?? null,
       directoryDevice: identity?.device ?? null,
@@ -255,10 +278,15 @@ export class PackCreatorBrowserOwnerRegistry {
 function readDirectoryIdentity(directory: string): { directory: string; device: bigint; inode: bigint } {
   if (!path.isAbsolute(directory)) throw new Error("The Pack workspace directory is invalid.");
   const resolved = path.resolve(directory);
-  const canonical = realpathSync(resolved);
   const normalize = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
   const info = lstatSync(resolved, { bigint: true });
-  if (normalize(resolved) !== normalize(canonical) || !info.isDirectory() || info.isSymbolicLink()) {
+  const canonical = realpathSync(resolved);
+  const parent = path.dirname(resolved);
+  const expectedCanonical = parent === resolved
+    ? resolved
+    : path.join(realpathSync(parent), path.basename(resolved));
+  if (!info.isDirectory() || info.isSymbolicLink() ||
+      normalize(expectedCanonical) !== normalize(canonical)) {
     throw new Error("The Pack workspace directory is not canonical.");
   }
   return { directory: canonical, device: info.dev, inode: info.ino };

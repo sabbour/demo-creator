@@ -1075,6 +1075,7 @@ let packIntakeStartPromise: Promise<PackIntakeStateV1> | null = null;
 let packChoiceResolutionInFlight = false;
 let packChoiceActiveRequestId: string | null = null;
 let packChoiceFocusId: string | null = null;
+const failedPackChoiceIds = new Set<string>();
 let packLandingChatDraft = "";
 let view: View = { kind: "project" };
 const unavailableProjects = new Set<string>();
@@ -1221,8 +1222,32 @@ void window.demoCreator.browserAgent.state().then(receiveBrowserAgentState).catc
   console.error("Could not read browser agent state:", error);
 });
 
+type InlineBrowserOriginApproval = {
+  request: { requestId: string; origin: string };
+  status: "pending" | "approved" | "blocked";
+};
 const pendingBrowserOriginApprovals = new Map<string, () => void>();
+const inlineBrowserOriginApprovals = new Map<string, InlineBrowserOriginApproval>();
 window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
+  const inPackChat = packScreen && !chatPanel.hidden &&
+    Boolean(chatHistory.offsetParent ?? !chatHistory.hidden);
+  const packOwned = "ownerKind" in request && request.ownerKind === "pack";
+  if (inPackChat || packOwned) {
+    inlineBrowserOriginApprovals.set(request.requestId, { request, status: "pending" });
+    pendingBrowserOriginApprovals.set(request.requestId, () => {
+      inlineBrowserOriginApprovals.delete(request.requestId);
+      renderChatPanel();
+    });
+    renderChatPanel();
+    requestAnimationFrame(() => {
+      const card = chatHistory.querySelector<HTMLElement>(
+        `[data-origin-approval="${CSS.escape(request.requestId)}"]`,
+      );
+      card?.scrollIntoView({ block: "nearest" });
+      card?.focus({ preventScroll: true });
+    });
+    return;
+  }
   const dialog = document.createElement("dialog");
   dialog.className = "dialog";
   const titleId = `browser-origin-approval-title-${request.requestId}`;
@@ -1252,7 +1277,7 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
   const allow = document.createElement("button");
   allow.className = "button button-primary";
   allow.type = "button";
-  allow.textContent = "Allow once for this session";
+  allow.textContent = packScreen ? "Allow for this Pack" : "Allow once for this session";
   actions.append(deny, allow);
 
   dialog.append(heading, actions);
@@ -1296,10 +1321,69 @@ window.demoCreator.browserAgent.onOriginApprovalRequested((request) => {
 });
 
 window.demoCreator.browserAgent.onOriginApprovalCancelled((requestId) => {
+  inlineBrowserOriginApprovals.delete(requestId);
   const cancel = pendingBrowserOriginApprovals.get(requestId);
   pendingBrowserOriginApprovals.delete(requestId);
   cancel?.();
 });
+
+function renderInlineBrowserOriginApprovals(): HTMLElement[] {
+  const cards: HTMLElement[] = [];
+  for (const approval of inlineBrowserOriginApprovals.values()) {
+    const card = document.createElement("section");
+    card.className = "pack-chat-origin-approval chat-card";
+    card.dataset.originApproval = approval.request.requestId;
+    card.tabIndex = -1;
+    card.setAttribute("role", "group");
+    let host = approval.request.origin;
+    try { host = new URL(approval.request.origin).host; } catch {}
+    const heading = textElement("h3", `Allow access to ${host}?`);
+    heading.id = `origin-approval-${approval.request.requestId}`;
+    card.setAttribute("aria-labelledby", heading.id);
+    card.append(
+      heading,
+      textElement("p", `Allow Demo Creator to open ${approval.request.origin}, load its assets, and download files for this Pack.`, "chat-card-context"),
+    );
+    const actions = document.createElement("div");
+    actions.className = "chat-card-actions";
+    if (approval.status === "pending") {
+      actions.append(
+        button("Allow for this Pack", () => {
+          void window.demoCreator.browserAgent.resolveOriginApproval(
+            approval.request.requestId,
+            { approved: true },
+          ).then(() => {
+            approval.status = "approved";
+            pendingBrowserOriginApprovals.delete(approval.request.requestId);
+            renderChatPanel();
+              }).catch(() => {
+                approval.status = "pending";
+                renderChatPanel();
+              });
+        }, { className: "button button-primary" }),
+        button("Do not allow", () => {
+          void window.demoCreator.browserAgent.resolveOriginApproval(
+            approval.request.requestId,
+            { approved: false, reason: "denied" },
+          ).then(() => {
+            approval.status = "blocked";
+            pendingBrowserOriginApprovals.delete(approval.request.requestId);
+            renderChatPanel();
+          }).catch(() => {
+            approval.status = "pending";
+            renderChatPanel();
+          });
+        }, { className: "button button-quiet" }),
+      );
+    } else {
+      actions.append(textElement("p", approval.status === "approved"
+        ? "Approved for this Pack" : "Blocked", "chat-message-outcome"));
+    }
+    card.append(actions);
+    cards.push(card);
+  }
+  return cards;
+}
 
 window.demoCreator.referenceBrowser.onStateChangedV3(receiveM1dReferenceBrowserState);
 window.demoCreator.onPackIntakeChanged((state) => {
@@ -5809,8 +5893,21 @@ async function sendReviewedPackIntake(preserveDraft = false): Promise<void> {
       : await outcome;
     if (settled.error) throw settled.error;
     const state = settled.state!;
-    packIntakeState = state;
-    activityOutcome = packChatActivityOutcome(review.reviewId, state.messages);
+    const remainingIntake = await window.demoCreator.getPackIntake();
+    const promoted = packChatWorkspaceSnapshot !== null || remainingIntake === null;
+    if (!promoted) {
+      packIntakeState = state;
+      activityOutcome = packChatActivityOutcome(review.reviewId, state.messages);
+    } else {
+      packIntakeState = null;
+      packIntakeReview = null;
+      if (packChatWorkspaceSnapshot) {
+        packChatState = await window.demoCreator.loadPackChat(
+          packChatWorkspaceBinding(packChatWorkspaceSnapshot));
+        packChatWorkspaceId = packChatState.workspaceId;
+        activityOutcome = packChatActivityOutcome(review.reviewId, packChatState.messages);
+      }
+    }
   } catch (error) {
     if (!admitted && !preserveDraft && chatMessageInput.value === "") {
       chatMessageInput.value = draft;
@@ -5867,7 +5964,17 @@ async function answerPackIntakeQuestion(request: PackIntakeAnswerRequestV1): Pro
     const intake = packIntakeState;
     if (!intake || intake.intakeId !== request.intakeId || packChatBusy || packIntakeRequestActive) return;
     const state = await window.demoCreator.answerPackIntakeQuestion({ ...request, revision: intake.revision });
-    packIntakeState = state;
+    const remaining = await window.demoCreator.getPackIntake();
+    if (packChatWorkspaceSnapshot || !remaining) {
+      packIntakeState = null;
+      if (packChatWorkspaceSnapshot) {
+        packChatState = await window.demoCreator.loadPackChat(
+          packChatWorkspaceBinding(packChatWorkspaceSnapshot));
+        packChatWorkspaceId = packChatState.workspaceId;
+      }
+    } else {
+      packIntakeState = state;
+    }
     packIntakeReview = null;
     chatMessageInput.value = state.draft;
     composerValueBeforeInput = state.draft;
@@ -6030,6 +6137,12 @@ async function updatePackChatChangeSet(
     }
   } catch (error) {
     packChatNotice = error instanceof Error ? error.message : "The Pack change set could not be updated.";
+    if (packChatWorkspaceSnapshot) {
+      const binding = packChatWorkspaceBinding(packChatWorkspaceSnapshot);
+      await window.demoCreator.loadPackChat(binding)
+        .then(replacePackChatState)
+        .catch(() => undefined);
+    }
   } finally {
     packChatBusy = false;
     renderChatPanel();
@@ -6212,8 +6325,30 @@ async function resolvePackChoice(
 ): Promise<void> {
   if (packChoiceResolutionInFlight || packChatBusy ||
       choice.status !== "pending") return;
+  const renderedHash = choice.contentHash?.trim() ?? "";
+  const matchingChange = choice.changeSetId
+    ? (packChatWorkspaceSnapshot ? packChatState?.changeSets : packIntakeState?.changeSets)
+      ?.find((item) => item.changeSetId === choice.changeSetId)
+    : null;
+  const contentHash = /^[a-f0-9]{64}$/u.test(renderedHash) &&
+    (!matchingChange || !("changeHash" in matchingChange) ||
+      matchingChange.changeHash === renderedHash)
+    ? renderedHash
+    : null;
+  if (!contentHash) {
+    failedPackChoiceIds.add(choice.choiceId);
+    choice.status = "stale";
+    choice.staleReason = "This choice is out of date. Retry it in Pack Chat.";
+    renderChatPanel();
+    return;
+  }
   const owner = packChoiceOwner();
-  if (!owner) return;
+  if (!owner) {
+    choice.status = "stale";
+    choice.staleReason = "This choice is out of date. Retry it in Pack Chat.";
+    renderChatPanel();
+    return;
+  }
   packChoiceResolutionInFlight = true;
   packChoiceActiveRequestId = choice.requestId;
   packChoiceFocusId = choice.choiceId;
@@ -6244,6 +6379,7 @@ async function resolvePackChoice(
     const result = await window.demoCreator.resolvePackChoice({
       choiceId: choice.choiceId,
       optionId,
+      contentHash,
       owner,
     });
     applyPackChoiceResult(result, choice.choiceId);
@@ -6256,6 +6392,9 @@ async function resolvePackChoice(
     if (!focusedRights) focusResolvedPackChoice(choice.choiceId);
   } catch (error) {
     packChatNotice = error instanceof Error ? error.message : "The Pack choice could not be resolved.";
+    failedPackChoiceIds.add(choice.choiceId);
+    choice.status = "stale";
+    choice.staleReason = "This choice is no longer active. Continue in Chat.";
     packIntakeRequestActive = false;
     packChatRequestActive = false;
     packIntakeRequestId = null;
@@ -6296,8 +6435,22 @@ async function refreshPackChoiceStateAfterError(): Promise<void> {
 }
 
 function renderPackChoiceCard(choice: PackChoiceCardV1): HTMLElement {
+  const renderedHash = choice.contentHash?.trim() ?? "";
+  const matchingChange = choice.changeSetId
+    ? (packChatWorkspaceSnapshot ? packChatState?.changeSets : packIntakeState?.changeSets)
+      ?.find((item) => item.changeSetId === choice.changeSetId)
+    : null;
+  const locallyFailed = failedPackChoiceIds.has(choice.choiceId) ||
+    !(/^[a-f0-9]{64}$/u.test(renderedHash) &&
+      (!matchingChange || !("changeHash" in matchingChange) ||
+        matchingChange.changeHash === renderedHash));
+  const displayChoice = locallyFailed && choice.status !== "resolved" &&
+    choice.status !== "stale"
+    ? { ...choice, status: "stale" as const,
+      staleReason: "This choice is out of date. Retry it in Pack Chat." }
+    : choice;
   const card = document.createElement("section");
-  card.className = `pack-chat-choice pack-chat-choice-${choice.status}`;
+  card.className = `pack-chat-choice pack-chat-choice-${displayChoice.status}`;
   card.dataset.packChoiceId = choice.choiceId;
   card.setAttribute("role", "group");
   card.tabIndex = -1;
@@ -6312,23 +6465,32 @@ function renderPackChoiceCard(choice: PackChoiceCardV1): HTMLElement {
     for (const detail of choice.details) details.append(textElement("li", detail));
     card.append(details);
   }
-  card.append(textElement("p", choice.outboundDisclosure, "pack-chat-choice-disclosure"));
-  const status = choice.status === "resolved"
+  const status = displayChoice.status === "resolved"
     ? `Selected: ${choice.options.find((option) => option.optionId === choice.selectedOptionId)?.label ??
       "Recorded choice"}.`
-    : choice.status === "stale"
-      ? choice.staleReason ?? "This choice is out of date. Send a new message to continue."
-      : choice.status === "resolving" ? "Applying this choice…" : "";
+    : displayChoice.status === "stale"
+      ? displayChoice.staleReason ?? "This choice is out of date. Send a new message to continue."
+      : displayChoice.status === "resolving" ? "Applying this choice…" : "";
   if (status) card.append(textElement("p", status, "pack-chat-choice-status"));
   const actions = document.createElement("div");
   actions.className = "chat-card-actions";
-  for (const option of choice.options) {
+  for (const option of displayChoice.options) {
     actions.append(button(option.label, () => resolvePackChoice(choice, option.optionId), {
       className: option.effect === "approve-change" ? "button button-primary" : "button button-quiet",
-      disabled: choice.status !== "pending" || packChoiceResolutionInFlight ||
+      disabled: displayChoice.status !== "pending" || locallyFailed || packChoiceResolutionInFlight ||
         packChatBusy || packIntakeRequestActive || packChatRequestActive,
       ariaLabel: `${option.label}: ${option.effect.replaceAll("-", " ")}`,
     }));
+  }
+  if (displayChoice.status === "stale") {
+    actions.append(button("Retry in Chat", () => {
+      chatMessageInput.value = "Continue building this Pack";
+      composerValueBeforeInput = chatMessageInput.value;
+      resizeChatComposer();
+      void run(() => packChatWorkspaceSnapshot
+        ? preparePackChatMessage()
+        : preparePackIntakeMessage());
+    }, { className: "button button-primary" }));
   }
   card.append(actions);
   return card;
@@ -6345,6 +6507,7 @@ function renderPackChatHistory(previousScrollTop: number, scrollToEnd: boolean):
   ));
   chatHistory.setAttribute("aria-live", streaming ? "off" : "polite");
   const nodes: HTMLElement[] = [];
+  nodes.push(...renderInlineBrowserOriginApprovals());
   const snapshot = packChatWorkspaceSnapshot;
   const intake = !snapshot ? packIntakeState : null;
   const messages = snapshot
@@ -6530,10 +6693,16 @@ function renderPackChatChangeSet(changeSet: PackChatStateV1["changeSets"][number
   const proposalMessageIndex = messages.findIndex((message) =>
     message.role === "user" && message.requestId === changeSet.requestId);
   const latestUserMessageIndex = messages.map((message) => message.role === "user").lastIndexOf(true);
-  const historical = proposalMessageIndex >= 0 && latestUserMessageIndex > proposalMessageIndex;
-  const stale = !currentBinding ||
-    JSON.stringify(changeSet.binding) !== JSON.stringify(currentBinding) ||
-    historical;
+  const contentHash = changeSet.contentHash?.trim() ?? "";
+  const expectedContentHash = "change" in changeSet ? changeSet.changeHash
+    : "brief" in changeSet ? changeSet.briefHash
+      : changeSet.candidateHash;
+  const stale = changeSet.status === "proposed" && (
+    !currentBinding ||
+    changeSet.binding.workspaceId !== currentBinding.workspaceId ||
+    !/^[a-f0-9]{64}$/u.test(contentHash) ||
+    contentHash !== expectedContentHash
+  );
   if (stale || changeSet.status === "stale") card.classList.add("chat-proposal-summary-stale");
   card.append(
     textElement("h3", "Proposed Pack change"),
@@ -6595,6 +6764,7 @@ function renderPackChatChangeSet(changeSet: PackChatStateV1["changeSets"][number
     const request: PackChatChangeSetRequestV1 = {
       binding: currentBinding,
       changeSetId: changeSet.changeSetId,
+      contentHash,
     };
     const actions = document.createElement("div");
     actions.className = "chat-card-actions";
@@ -6609,6 +6779,17 @@ function renderPackChatChangeSet(changeSet: PackChatStateV1["changeSets"][number
       }),
     );
     card.append(actions);
+  }
+  if (changeSet.status === "stale" || stale) {
+    const retry = document.createElement("div");
+    retry.className = "chat-card-actions";
+    retry.append(button("Retry in Chat", () => {
+      chatMessageInput.value = "Retry the Pack change in Chat";
+      composerValueBeforeInput = chatMessageInput.value;
+      resizeChatComposer();
+      void run(() => preparePackChatMessage());
+    }, { className: "button button-primary" }));
+    card.append(retry);
   }
   return card;
 }
@@ -6632,11 +6813,11 @@ function renderPackChatA2UISurface(surface: NonNullable<PackChatMessageV1["a2uiS
   const host = renderA2UISurface(surface.root, surface.components, {
     ariaLabel: "Pack Chat choices",
     isActionCurrent: (action, componentId) =>
-      action === "answerQuestion" && isCurrent() && !packChatBusy && !packChatRequestActive &&
+      action === "answerQuestion" && isCurrent() &&
       !usedPackChatA2UIActions.has(`${actionSurfaceKey}:${componentId}`),
     onAction: (action, componentId) => {
       const actionKey = `${actionSurfaceKey}:${componentId}`;
-      if (action !== "answerQuestion" || !isCurrent() || packChatBusy || packChatRequestActive ||
+      if (action !== "answerQuestion" || !isCurrent() ||
           usedPackChatA2UIActions.has(actionKey)) return;
       const buttonComponent = surface.components.find((component) =>
         component.id === componentId && component.component === "Button");
@@ -6652,6 +6833,9 @@ function renderPackChatA2UISurface(surface: NonNullable<PackChatMessageV1["a2uiS
       resizeChatComposer();
       queuePackChatDraftSave();
       renderChatPanel();
+      if (!packChatBusy && !packIntakeRequestActive && !packChatRequestActive) {
+        void preparePackChatMessage(draft);
+      }
     },
   });
   if (!isCurrent()) {
@@ -7737,17 +7921,18 @@ function renderPackIntakeA2UISurface(surface: PackIntakeA2UISurfaceV1): HTMLElem
   };
   return renderA2UISurface(surface.root, surface.components, {
     ariaLabel: "Pack Chat question",
-    isActionCurrent: (action) => action === "answerQuestion" && isCurrent() &&
-      !packIntakeRequestActive && !packChatBusy,
+    isActionCurrent: (action) => action === "answerQuestion" && isCurrent(),
     onAction: (action, componentId) => {
       if (action !== "answerQuestion" || !packIntakeState) return;
-      void answerPackIntakeQuestion({
-        intakeId: surface.intakeId,
-        revision: packIntakeState.revision,
-        requestId: surface.requestId,
-        surfaceId: surface.surfaceId,
-        buttonId: componentId,
-      });
+      const draft = composePackAnswerDraft(chatMessageInput.value, surface.components, componentId);
+      if (draft === null) return;
+      chatMessageInput.value = draft;
+      composerValueBeforeInput = draft;
+      resizeChatComposer();
+      queuePackChatDraftSave();
+      if (!packChatBusy && !packIntakeRequestActive && !packChatRequestActive) {
+        void preparePackIntakeMessage(draft);
+      }
     },
   });
 }
@@ -12167,6 +12352,12 @@ async function updatePackWorkspace(snapshot: PackWorkspaceSnapshotV1 | null): Pr
     if (packScreen) render();
     return;
   }
+  if (packIntakeState) {
+    packIntakeState = null;
+    packIntakeReview = null;
+    packIntakeRequestActive = false;
+    packIntakeRequestId = null;
+  }
   if (typeof synchronizePackChoiceWorkspaceHandoff === "function") {
     synchronizePackChoiceWorkspaceHandoff(snapshot);
   }
@@ -12231,6 +12422,12 @@ async function updateIconPackChat(
     }
     if (packScreen) render();
     return;
+  }
+  if (packIntakeState) {
+    packIntakeState = null;
+    packIntakeReview = null;
+    packIntakeRequestActive = false;
+    packIntakeRequestId = null;
   }
   if (typeof synchronizePackChoiceWorkspaceHandoff === "function") {
     synchronizePackChoiceWorkspaceHandoff(snapshot);
@@ -12352,9 +12549,19 @@ function renderContent(): void {
           if (packChatRequestActive) await stopPackChatRequest();
           if (packIntakeRequestActive) await stopPackIntakeRequest();
         },
-        onFocusPackChat: (context) => {
+        onFocusPackChat: (context, submit = false) => {
           packChatNotice = context ??
             "Describe the Pack change in Chat. Review the proposed change before accepting it.";
+          if (context) {
+            chatMessageInput.value = context;
+            composerValueBeforeInput = context;
+            queuePackChatDraftSave();
+            resizeChatComposer();
+            if (submit && !packChatBusy && !packIntakeRequestActive && !packChatRequestActive) {
+              if (packChatWorkspaceSnapshot) void preparePackChatMessage(context);
+              else void preparePackIntakeMessage(context);
+            }
+          }
           chatMessageInput.focus();
           renderChatPanel();
         },

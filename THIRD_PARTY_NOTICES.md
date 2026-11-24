@@ -70,3 +70,10 @@ to evaluate permissions.
 - Evaluator source: <https://github.com/open-policy-agent/npm-opa-wasm>
 - OPA source and license: <https://github.com/open-policy-agent/opa>
 - Policy source: `policy/permissions.rego`
+
+## Public suffix domain parsing
+
+Site boundary checks use `tldts` and `tldts-core` version 7.5.4 under the MIT
+license. Their license files are copied to `dist/licenses/tldts-LICENSE` and
+`dist/licenses/tldts-core-LICENSE`.
+

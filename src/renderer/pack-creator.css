@@ -525,7 +525,6 @@
   padding-left: var(--size200);
 }
 
-.pack-icon-rights-source-actions,
 .pack-icon-migration-retry {
   display: flex;
   align-items: center;
@@ -668,6 +667,148 @@
   min-width: 0;
   margin: 0;
   overflow-wrap: anywhere;
+}
+
+.pack-scope-canvas {
+  display: grid;
+  gap: var(--size160);
+  max-width: 980px;
+  margin: 0 auto;
+}
+
+.pack-scope-empty,
+.pack-scope-card,
+.pack-scope-progress,
+.pack-source-rights-card {
+  padding: var(--size200);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: var(--borderRadiusLarge);
+  background: var(--colorNeutralBackground1);
+}
+
+.pack-scope-empty {
+  padding: clamp(var(--size240), 7vw, 72px);
+  text-align: center;
+}
+
+.pack-scope-empty h2 {
+  margin-bottom: var(--size80);
+}
+
+.pack-starter-prompts,
+.pack-scope-chips,
+.pack-scope-badges,
+.pack-scope-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--size80);
+}
+
+.pack-starter-prompts {
+  justify-content: center;
+  margin-top: var(--size160);
+}
+
+.pack-scope-identity {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--size80) var(--size120);
+}
+
+.pack-scope-identity > .pack-canvas-label,
+.pack-scope-identity > h2,
+.pack-scope-identity > h3,
+.pack-scope-identity > .pack-scope-chips {
+  grid-column: 1 / -1;
+}
+
+.pack-scope-identity > h2,
+.pack-scope-identity > h3 {
+  margin: 0;
+}
+
+.pack-scope-card h3,
+.pack-source-rights-card h3 {
+  margin-bottom: var(--size100);
+}
+
+.pack-removable-chip {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: var(--size60);
+  padding: var(--size40) var(--size60) var(--size40) var(--size100);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: 999px;
+  background: var(--colorNeutralBackground2);
+  overflow-wrap: anywhere;
+}
+
+.pack-removable-chip button {
+  display: grid;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  place-items: center;
+}
+
+.pack-removable-chip button:hover {
+  background: var(--colorNeutralBackground1Hover);
+}
+
+.pack-removable-chip button:focus-visible,
+.pack-segment:focus-visible {
+  outline: 2px solid var(--colorFocusRing);
+  outline-offset: 2px;
+}
+
+.pack-segmented-field {
+  align-items: flex-start;
+}
+
+.pack-segmented {
+  display: flex;
+  max-width: 100%;
+  flex-wrap: wrap;
+  gap: var(--size40);
+}
+
+.pack-segment {
+  min-height: 32px;
+  padding: var(--size40) var(--size100);
+  border: 1px solid var(--colorNeutralStroke2);
+  border-radius: 999px;
+  background: var(--colorNeutralBackground1);
+  color: var(--colorNeutralForeground1);
+  cursor: pointer;
+}
+
+.pack-segment.is-selected {
+  border-color: var(--colorBrandStroke1);
+  background: var(--colorBrandBackground2);
+  color: var(--colorBrandForeground2);
+}
+
+.pack-scope-progress {
+  border-color: var(--colorBrandStroke1);
+  background: var(--colorBrandBackground2);
+  font-weight: 600;
+}
+
+.pack-brief-cards {
+  display: grid;
+  gap: var(--size120);
+}
+
+.pack-source-rights-card + .pack-source-rights-card {
+  margin-top: var(--size120);
 }
 
 .pack-intake-reference-form {

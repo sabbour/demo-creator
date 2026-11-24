@@ -61,6 +61,7 @@ export type PackChoiceOwnerV1 = z.infer<typeof packChoiceOwnerSchemaV1>;
 export const resolvePackChoiceRequestSchemaV1 = z.strictObject({
   choiceId: packIdSchema,
   optionId: packIdSchema,
+  contentHash: z.string().max(64),
   owner: packChoiceOwnerSchemaV1,
 });
 export type ResolvePackChoiceRequestV1 = z.infer<typeof resolvePackChoiceRequestSchemaV1>;
@@ -84,7 +85,8 @@ export const packChoiceCardSchemaV1 = z.strictObject({
   requestId: packIdSchema,
   question: z.string().trim().min(1).max(1024),
   details: z.array(z.string().trim().min(1).max(2048)).max(32),
-  outboundDisclosure: z.string().trim().min(1).max(2048),
+  outboundDisclosure: z.string().trim().max(2048).optional(),
+  contentHash: packHashSchema,
   options: z.array(packChoiceOptionSpecSchemaV1.pick({
     optionId: true,
     label: true,
@@ -231,6 +233,7 @@ export const packChatChangeSetSchemaV1 = z.strictObject({
   summary: packTextSchema,
   candidate: packCandidateOutputSchemaV1,
   candidateHash: packHashSchema,
+  contentHash: packHashSchema.optional(),
   status: z.enum(["proposed", "accepted", "rejected", "stale"]),
 });
 export type PackChatChangeSetV1 = z.infer<typeof packChatChangeSetSchemaV1>;
@@ -242,6 +245,7 @@ export const packChatBriefChangeSetSchemaV1 = z.strictObject({
   summary: packTextSchema,
   brief: packBriefSchemaV1,
   briefHash: packHashSchema,
+  contentHash: packHashSchema.optional(),
   status: z.enum(["proposed", "accepted", "rejected", "stale"]),
 });
 export type PackChatBriefChangeSetV1 = z.infer<typeof packChatBriefChangeSetSchemaV1>;
@@ -272,6 +276,7 @@ export const packChatWorkspaceChangeSetSchemaV1 = z.strictObject({
   summary: packTextSchema,
   change: packChatWorkspaceChangeSchemaV1,
   changeHash: packHashSchema,
+  contentHash: packHashSchema.optional(),
   status: z.enum(["proposed", "accepted", "rejected", "stale"]),
 });
 export type PackChatWorkspaceChangeSetV1 = z.infer<typeof packChatWorkspaceChangeSetSchemaV1>;
@@ -283,6 +288,7 @@ export const packIconChatChangeSetSchemaV2 = z.strictObject({
   summary: packTextSchema,
   change: packIconChatChangeSchemaV2,
   changeHash: packHashSchema,
+  contentHash: packHashSchema.optional(),
   status: z.enum(["proposed", "accepted", "rejected", "stale"]),
 });
 export type PackIconChatChangeSetV2 = z.infer<typeof packIconChatChangeSetSchemaV2>;
@@ -327,6 +333,7 @@ export type PackChatStopRequestV1 = z.infer<typeof packChatStopRequestSchemaV1>;
 export const packChatChangeSetRequestSchemaV1 = z.strictObject({
   binding: packWorkspaceBindingSchemaV1,
   changeSetId: packIdSchema,
+  contentHash: z.string().max(64),
 });
 export type PackChatChangeSetRequestV1 = z.infer<typeof packChatChangeSetRequestSchemaV1>;
 

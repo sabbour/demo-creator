@@ -320,6 +320,26 @@ test("icon Pack creation stops on the current workspace binding", async (t) => {
   assert.equal(stopped.candidate, null);
 });
 
+test("the same icon brief is a no-op", async (t) => {
+  const context = await setup();
+  t.after(() => rm(context.root, { recursive: true, force: true }));
+  const created = await context.service.create(window, {
+    schemaVersion: 2,
+    productName: "Azure Icons",
+    version: "1.0.0",
+    intendedContents: "Azure icons.",
+    references: ["https://example.test/icons"],
+  });
+  const updated = await context.service.updateBrief(window, {
+    binding: binding(created),
+    version: created.brief.version,
+    intendedContents: created.brief.intendedContents,
+    references: created.references.map((reference) => reference.url),
+    sourceLabel: "Azure Icons",
+  });
+  assert.equal(updated.revision, created.revision);
+});
+
 test("the saved icon brief updates intent, version, references, and source", async (t) => {
   const context = await setup();
   t.after(() => rm(context.root, { recursive: true, force: true }));

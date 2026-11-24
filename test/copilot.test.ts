@@ -2846,7 +2846,7 @@ test("Pack agent instructions own Canvas, A2UI, evidence, and protected-action b
   assert.match(iconSkill, /browser_discover_icon_inventory/u);
   assert.match(iconSkill, /expectedTotal/u);
   assert.match(iconSkill, /scrollToLoad/u);
-  assert.match(iconSkill, /Call `pack_request_download` after discovery/u);
+  assert.match(iconSkill, /Call `pack_download_icons` after discovery/u);
   assert.match(iconSkill, /Set `changeSet: null` in the final JSON/u);
   assert.doesNotMatch(iconSkill, /Return acquisition and rights decisions through a structured `changeSet`/u);
   assert.match(iconSkill, /full library only when/u);

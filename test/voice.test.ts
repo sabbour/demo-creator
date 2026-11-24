@@ -386,8 +386,8 @@ test("a model-only download does not return transcription text", async () => {
 });
 
 test("project saves preserve model downloads, but owner shutdown reports cancellation", async () => {
-  const source = await readFile(path.join("src", "main", "index.ts"), "utf8");
-  const file = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true);
+  const source = await readFile(path.join("src", "main", "app.ts"), "utf8");
+  const file = ts.createSourceFile("app.ts", source, ts.ScriptTarget.Latest, true);
   const listener = file.statements.find((statement) =>
     ts.isExpressionStatement(statement) && ts.isCallExpression(statement.expression) &&
     statement.expression.expression.getText(file) === "projectStore.onDidChange"

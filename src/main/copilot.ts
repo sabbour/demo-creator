@@ -513,6 +513,17 @@ export class CopilotService {
     return resolveAgentRuntimeDirectory(this.packagedResourcesPath, this.agentRuntimeDirectoryOverride);
   }
 
+  private parseMeaningfulPackResponse<T extends { message: string }>(response: T): T {
+    const normalized = response.message.trim().replace(/\s+/gu, " ").toLocaleLowerCase();
+    if (["placeholder", "...", "tbd", "todo", "none", "null", "n/a"].includes(normalized) ||
+      ["placeholder", "...", "tbd", "todo", "none", "null", "n/a"].includes(
+        normalized.replace(/[.!]+$/u, "")) ||
+      /\b(type|reply|respond|send|write)\s+(?:["“])?approved(?:["”])?\b/iu.test(normalized)) {
+      throw new Error("The Pack response is placeholder text.");
+    }
+    return response;
+  }
+
   getTaskInstructions(taskName: AgentTaskName): string {
     const browserTools = this.browserToolsProvider?.(taskName) ?? [];
     return formatAgentDisclosure(assembleAgentTaskRuntime(taskName, {
@@ -1776,7 +1787,7 @@ export class CopilotService {
       modelId,
       "",
       packChatResponseSchemaV1,
-      (value) => packChatResponseSchemaV1.parse(value),
+      (value) => this.parseMeaningfulPackResponse(packChatResponseSchemaV1.parse(value)),
       undefined,
       attachments,
       undefined,
@@ -1808,7 +1819,8 @@ export class CopilotService {
       modelId,
       "",
       packIntakeResponseSchemaV1,
-      (value) => packIntakeResponseSchemaV1.parse(value),
+      (value) => this.parseMeaningfulPackResponse(
+        packIntakeResponseSchemaV1.parse(value)),
       undefined,
       [],
       undefined,
@@ -1840,7 +1852,8 @@ export class CopilotService {
       modelId,
       "",
       packIconChatResponseSchemaV2,
-      (value) => packIconChatResponseSchemaV2.parse(value),
+      (value) => this.parseMeaningfulPackResponse(
+        packIconChatResponseSchemaV2.parse(value)),
       undefined,
       [],
       undefined,

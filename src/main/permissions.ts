@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
-import { renameSync } from "node:fs";
-import { lstat, mkdir, open, readFile, rename, rm } from "node:fs/promises";
+import { lstatSync, readFileSync, realpathSync, renameSync, statSync } from "node:fs";
+import { lstat, mkdir, open, readFile, realpath, rename, rm, stat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { loadPolicy, type LoadedPolicy } from "@open-policy-agent/opa-wasm";
 import path from "node:path";
 import {
   permissionCapabilities,
+  type PackSiteApprovalEntry,
+  type PackSiteApprovalsDocument,
   type PermissionCapability,
   type PermissionChoice,
   type PermissionFacts,
@@ -95,6 +97,7 @@ export class PermissionService {
   private sessionGrants: PermissionGrant[] = [];
   private policyPromise: Promise<PolicyEvaluator> | undefined;
   private queue: Promise<void> = Promise.resolve();
+  private readonly packApprovals: PackSiteApprovalStore;
 
   constructor(
     userDataDirectory: string,
@@ -119,6 +122,10 @@ export class PermissionService {
     this.now = dependencies.now ?? (() => new Date());
     this.createId = dependencies.createId ?? randomUUID;
     this.prompt = prompt;
+    this.packApprovals = new PackSiteApprovalStore(
+      path.join(this.permissionsDirectory, "pack-source-approvals.json"),
+      { fileSystem: this.fileSystem, now: this.now }
+    );
   }
 
   authorize(
@@ -456,6 +463,36 @@ export class PermissionService {
         }))
       });
     });
+  }
+
+  readPackSiteApprovalsSync(): PackSiteApprovalsDocument {
+    return this.packApprovals.readDocumentSync();
+  }
+
+  listPackSiteApprovals(): Promise<Record<string, { origins: string[]; assetOrigins: string[]; deniedOrigins: string[] }>> {
+    return this.packApprovals.listAll();
+  }
+
+  getPackSiteApprovals(
+    packScopeKey: string
+  ): Promise<{ origins: string[]; assetOrigins: string[]; deniedOrigins: string[] }> {
+    return this.packApprovals.get(packScopeKey);
+  }
+
+  approvePackSiteOrigin(
+    packScopeKey: string,
+    origin: string,
+    kind: "origin" | "asset" = "origin"
+  ): Promise<void> {
+    return this.packApprovals.approve(packScopeKey, origin, kind);
+  }
+
+  denyPackSiteOrigin(packScopeKey: string, origin: string): Promise<void> {
+    return this.packApprovals.deny(packScopeKey, origin);
+  }
+
+  promotePackSiteApprovals(fromScopeKey: string, toScopeKey: string): Promise<void> {
+    return this.packApprovals.promote(fromScopeKey, toScopeKey);
   }
 
   private async evaluatePolicy(input: PolicyInput): Promise<PermissionPolicyDecision> {
@@ -842,4 +879,419 @@ function errorCode(error: unknown): string | undefined {
   return typeof error === "object" && error !== null && "code" in error
     ? String((error as NodeJS.ErrnoException).code)
     : undefined;
+}
+
+const maxPackScopeEntries = 500;
+const maxOriginsPerPackScope = 200;
+const maxPackApprovalsBytes = 2 * 1024 * 1024;
+const packScopeKeyPattern = /^(?:intake|pack):[a-zA-Z0-9._-]{1,128}$/u;
+const emptyPackApprovalsDocument: PackSiteApprovalsDocument = { schemaVersion: 1, approvals: {} };
+
+export class PackSiteApprovalStore {
+  private readonly directory: string;
+  private readonly filePath: string;
+  private readonly fileSystem: PermissionFileSystem;
+  private readonly now: () => Date;
+  private queue: Promise<void> = Promise.resolve();
+
+  constructor(
+    filePath: string,
+    dependencies: {
+      fileSystem?: Partial<PermissionFileSystem>;
+      now?: () => Date;
+    } = {}
+  ) {
+    if (!path.isAbsolute(filePath)) {
+      throw new Error("Pack site approval storage needs an absolute path.");
+    }
+    this.filePath = path.resolve(filePath);
+    this.directory = path.dirname(this.filePath);
+    this.fileSystem = {
+      lstat: dependencies.fileSystem?.lstat ?? lstat,
+      mkdir: dependencies.fileSystem?.mkdir ?? mkdir,
+      open: dependencies.fileSystem?.open ?? open,
+      readFile: dependencies.fileSystem?.readFile ?? readFile,
+      rename: dependencies.fileSystem?.rename ?? rename,
+      renameSync: dependencies.fileSystem?.renameSync ?? renameSync,
+      rm: dependencies.fileSystem?.rm ?? rm
+    };
+    this.now = dependencies.now ?? (() => new Date());
+  }
+
+  static forUserData(userDataDirectory: string): PackSiteApprovalStore {
+    return new PackSiteApprovalStore(
+      path.join(userDataDirectory, "permissions", "pack-source-approvals.json")
+    );
+  }
+
+  readDocumentSync(): PackSiteApprovalsDocument {
+    try {
+      const resolvedDir = path.resolve(this.directory);
+      const dirLstat = lstatSync(resolvedDir);
+      if (!dirLstat.isDirectory() || dirLstat.isSymbolicLink()) {
+        return structuredClone(emptyPackApprovalsDocument);
+      }
+      const canonicalDir = realpathSync(resolvedDir);
+      const parentDir = path.dirname(resolvedDir);
+      const expectedCanonicalDir = parentDir === resolvedDir
+        ? resolvedDir
+        : path.join(realpathSync(parentDir), path.basename(resolvedDir));
+      if (normalizeFilesystemPath(expectedCanonicalDir) !== normalizeFilesystemPath(canonicalDir)) {
+        return structuredClone(emptyPackApprovalsDocument);
+      }
+      const dirInfo = statSync(canonicalDir);
+      if (!dirInfo.isDirectory()) return structuredClone(emptyPackApprovalsDocument);
+      const info = lstatSync(this.filePath);
+      if (!info.isFile() || info.isSymbolicLink() || info.size > maxPackApprovalsBytes) {
+        return structuredClone(emptyPackApprovalsDocument);
+      }
+      const canonicalFile = realpathSync(this.filePath);
+      if (!isWithinCanonicalDir(canonicalDir, canonicalFile)) {
+        return structuredClone(emptyPackApprovalsDocument);
+      }
+      return parsePackApprovalsDocument(readFileSync(this.filePath, "utf8"));
+    } catch {
+      return structuredClone(emptyPackApprovalsDocument);
+    }
+  }
+
+  listAll(): Promise<Record<string, { origins: string[]; assetOrigins: string[]; deniedOrigins: string[] }>> {
+    return this.serialize(async () => {
+      const document = await this.readDocument();
+      const out: Record<string, { origins: string[]; assetOrigins: string[]; deniedOrigins: string[] }> = {};
+      for (const [scopeKey, entry] of Object.entries(document.approvals)) {
+        out[scopeKey] = {
+          origins: [...entry.origins],
+          assetOrigins: [...entry.assetOrigins],
+          deniedOrigins: [...(entry.deniedOrigins ?? [])]
+        };
+      }
+      return out;
+    });
+  }
+
+  get(packScopeKey: string): Promise<{ origins: string[]; assetOrigins: string[]; deniedOrigins: string[] }> {
+    const scopeKey = normalizePackScope(packScopeKey);
+    return this.serialize(async () => {
+      const document = await this.readDocument();
+      const entry = document.approvals[scopeKey];
+      return {
+        origins: entry ? [...entry.origins] : [],
+        assetOrigins: entry ? [...entry.assetOrigins] : [],
+        deniedOrigins: entry?.deniedOrigins ? [...entry.deniedOrigins] : []
+      };
+    });
+  }
+
+  approve(
+    packScopeKey: string,
+    targetUrlOrOrigin: string,
+    kind: "origin" | "asset" = "origin"
+  ): Promise<void> {
+    const scopeKey = normalizePackScope(packScopeKey);
+    const origin = normalizeHttpOrigin(targetUrlOrOrigin);
+    return this.serialize(async () => {
+      const document = await this.readDocument();
+      const existing = document.approvals[scopeKey] ?? {
+        origins: [],
+        assetOrigins: [],
+        updatedAt: this.timestamp()
+      };
+      const targetList = kind === "asset" ? existing.assetOrigins : existing.origins;
+      const existingDenied = existing.deniedOrigins ?? [];
+      const hadDenied = kind === "origin" && existingDenied.includes(origin);
+      if (targetList.includes(origin) && !hadDenied) return;
+      if (!targetList.includes(origin) && targetList.length >= maxOriginsPerPackScope) {
+        throw new Error("The Pack site approval limit was reached.");
+      }
+      const nextOrigins = kind === "origin" && !existing.origins.includes(origin)
+        ? [...existing.origins, origin]
+        : [...existing.origins];
+      const nextAssets = kind === "asset" && !existing.assetOrigins.includes(origin)
+        ? [...existing.assetOrigins, origin]
+        : [...existing.assetOrigins];
+      const nextDenied = kind === "origin"
+        ? existingDenied.filter((item) => item !== origin)
+        : existingDenied;
+      const nextEntry: PackSiteApprovalEntry = {
+        origins: nextOrigins,
+        assetOrigins: nextAssets,
+        ...(nextDenied.length ? { deniedOrigins: nextDenied } : {}),
+        updatedAt: this.timestamp()
+      };
+      const approvals = { ...document.approvals, [scopeKey]: nextEntry };
+      if (Object.keys(approvals).length > maxPackScopeEntries) {
+        throw new Error("The Pack approval scope limit was reached.");
+      }
+      await this.saveDocument({ schemaVersion: 1, approvals });
+    });
+  }
+
+  deny(packScopeKey: string, targetUrlOrOrigin: string): Promise<void> {
+    const scopeKey = normalizePackScope(packScopeKey);
+    const origin = normalizeHttpOrigin(targetUrlOrOrigin);
+    return this.serialize(async () => {
+      const document = await this.readDocument();
+      const existing = document.approvals[scopeKey] ?? {
+        origins: [],
+        assetOrigins: [],
+        updatedAt: this.timestamp()
+      };
+      const existingDenied = existing.deniedOrigins ?? [];
+      const hadApproved = existing.origins.includes(origin);
+      if (existingDenied.includes(origin) && !hadApproved) return;
+      if (!existingDenied.includes(origin) && existingDenied.length >= maxOriginsPerPackScope) {
+        throw new Error("The Pack site denial limit was reached.");
+      }
+      const nextOrigins = existing.origins.filter((item) => item !== origin);
+      const nextDenied = existingDenied.includes(origin)
+        ? existingDenied
+        : [...existingDenied, origin];
+      const nextEntry: PackSiteApprovalEntry = {
+        origins: nextOrigins,
+        assetOrigins: [...existing.assetOrigins],
+        deniedOrigins: nextDenied,
+        updatedAt: this.timestamp()
+      };
+      const approvals = { ...document.approvals, [scopeKey]: nextEntry };
+      if (Object.keys(approvals).length > maxPackScopeEntries) {
+        throw new Error("The Pack approval scope limit was reached.");
+      }
+      await this.saveDocument({ schemaVersion: 1, approvals });
+    });
+  }
+
+  promote(fromScopeKey: string, toScopeKey: string): Promise<void> {
+    const fromKey = normalizePackScope(fromScopeKey);
+    const toKey = normalizePackScope(toScopeKey);
+    if (fromKey === toKey) return Promise.resolve();
+    return this.serialize(async () => {
+      const document = await this.readDocument();
+      const source = document.approvals[fromKey];
+      if (!source) return;
+      const target = document.approvals[toKey];
+      const mergedOrigins = Array.from(new Set([
+        ...(target?.origins ?? []),
+        ...source.origins
+      ])).slice(0, maxOriginsPerPackScope);
+      const mergedAssets = Array.from(new Set([
+        ...(target?.assetOrigins ?? []),
+        ...source.assetOrigins
+      ])).slice(0, maxOriginsPerPackScope);
+      const mergedOriginSet = new Set(mergedOrigins);
+      const mergedDenied = Array.from(new Set([
+        ...(target?.deniedOrigins ?? []),
+        ...(source.deniedOrigins ?? [])
+      ])).filter((item) => !mergedOriginSet.has(item)).slice(0, maxOriginsPerPackScope);
+      const approvals = { ...document.approvals };
+      delete approvals[fromKey];
+      approvals[toKey] = {
+        origins: mergedOrigins,
+        assetOrigins: mergedAssets,
+        ...(mergedDenied.length ? { deniedOrigins: mergedDenied } : {}),
+        updatedAt: this.timestamp()
+      };
+      await this.saveDocument({ schemaVersion: 1, approvals });
+    });
+  }
+
+  private async readDocument(): Promise<PackSiteApprovalsDocument> {
+    const canonicalDir = await this.ensureStorageDirectory(false);
+    if (!canonicalDir) return structuredClone(emptyPackApprovalsDocument);
+    try {
+      const info = await this.fileSystem.lstat(this.filePath);
+      if (!info.isFile() || info.isSymbolicLink() || info.size > maxPackApprovalsBytes) {
+        throw new Error("The Pack site approvals file is unsafe or too large.");
+      }
+      const canonicalFile = await realpath(this.filePath);
+      if (!isWithinCanonicalDir(canonicalDir, canonicalFile)) {
+        throw new Error("The Pack site approvals file is outside the permissions directory.");
+      }
+      return parsePackApprovalsDocument((await this.fileSystem.readFile(this.filePath, "utf8")) as string);
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") return structuredClone(emptyPackApprovalsDocument);
+      throw new Error("Pack site approvals could not be loaded.");
+    }
+  }
+
+  private async saveDocument(document: PackSiteApprovalsDocument): Promise<void> {
+    const contents = `${JSON.stringify(document, null, 2)}\n`;
+    if (Buffer.byteLength(contents, "utf8") > maxPackApprovalsBytes) {
+      throw new Error("Pack site approvals are too large to save.");
+    }
+    await this.ensureStorageDirectory(true);
+    const temporaryPath = path.join(this.directory, `.pack-source-approvals.${randomUUID()}.tmp`);
+    let handle: FileHandle | undefined;
+    let committed = false;
+    try {
+      handle = await this.fileSystem.open(temporaryPath, "wx", 0o600);
+      await handle.writeFile(contents, "utf8");
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
+      const written = await this.fileSystem.readFile(temporaryPath, "utf8");
+      if (JSON.stringify(parsePackApprovalsDocument(written as string)) !== JSON.stringify(document)) {
+        throw new Error("The saved Pack site approvals did not match.");
+      }
+      await renameWithWindowsRetry(this.fileSystem, temporaryPath, this.filePath);
+      committed = true;
+    } finally {
+      await handle?.close().catch(() => undefined);
+      if (!committed) {
+        await this.fileSystem.rm(temporaryPath, { force: true }).catch(() => undefined);
+      }
+    }
+  }
+
+  private async ensureStorageDirectory(createIfMissing: boolean): Promise<string | null> {
+    if (createIfMissing) {
+      await this.fileSystem.mkdir(this.directory, { recursive: true, mode: 0o700 });
+    }
+    try {
+      const resolvedDir = path.resolve(this.directory);
+      const dirLstat = await this.fileSystem.lstat(resolvedDir);
+      if (!dirLstat.isDirectory() || dirLstat.isSymbolicLink()) {
+        throw new Error("The permission folder is not a regular folder.");
+      }
+      const canonicalDir = await realpath(resolvedDir);
+      const parentDir = path.dirname(resolvedDir);
+      const expectedCanonicalDir = parentDir === resolvedDir
+        ? resolvedDir
+        : path.join(await realpath(parentDir), path.basename(resolvedDir));
+      if (normalizeFilesystemPath(expectedCanonicalDir) !== normalizeFilesystemPath(canonicalDir)) {
+        throw new Error("The permission folder is not a regular folder.");
+      }
+      const info = await stat(canonicalDir);
+      if (!info.isDirectory()) {
+        throw new Error("The permission folder is not a regular folder.");
+      }
+      return canonicalDir;
+    } catch (error) {
+      if (!createIfMissing && errorCode(error) === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  private timestamp(): string {
+    const value = this.now().toISOString();
+    if (!Number.isFinite(Date.parse(value))) {
+      throw new Error("The permission clock returned an invalid time.");
+    }
+    return value;
+  }
+
+  private serialize<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(action, action);
+    this.queue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+}
+
+function normalizePackScope(scopeKey: string): string {
+  if (typeof scopeKey !== "string" || !packScopeKeyPattern.test(scopeKey)) {
+    throw new Error("The Pack approval scope key is invalid.");
+  }
+  return scopeKey;
+}
+
+function normalizeHttpOrigin(value: string): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("The Pack approval target must be an HTTP or HTTPS URL.");
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") ||
+      !url.hostname || url.username || url.password) {
+    throw new Error("The Pack approval target must be a safe HTTP or HTTPS origin.");
+  }
+  return url.origin;
+}
+
+function parsePackApprovalsDocument(contents: string): PackSiteApprovalsDocument {
+  let value: unknown;
+  try {
+    value = JSON.parse(contents);
+  } catch {
+    throw new Error("The Pack site approvals file is not valid JSON.");
+  }
+  if (!isRecord(value) || !hasExactKeys(value, ["schemaVersion", "approvals"]) ||
+      value.schemaVersion !== 1 || !isRecord(value.approvals)) {
+    throw new Error("The Pack site approvals file has an invalid format.");
+  }
+  const entries = Object.entries(value.approvals);
+  if (entries.length > maxPackScopeEntries) {
+    throw new Error("The Pack site approvals file exceeds the scope limit.");
+  }
+  const approvals: Record<string, PackSiteApprovalEntry> = {};
+  for (const [scopeKey, rawEntry] of entries) {
+    const normalizedScope = normalizePackScope(scopeKey);
+    if (!isRecord(rawEntry) ||
+        !hasOnlyKeys(rawEntry, ["origins", "assetOrigins", "deniedOrigins", "updatedAt"], ["deniedOrigins"]) ||
+        !Array.isArray(rawEntry.origins) || !Array.isArray(rawEntry.assetOrigins) ||
+        rawEntry.origins.length > maxOriginsPerPackScope ||
+        rawEntry.assetOrigins.length > maxOriginsPerPackScope ||
+        (rawEntry.deniedOrigins !== undefined &&
+          (!Array.isArray(rawEntry.deniedOrigins) ||
+            rawEntry.deniedOrigins.length > maxOriginsPerPackScope)) ||
+        typeof rawEntry.updatedAt !== "string" || !isIsoTimestamp(rawEntry.updatedAt)) {
+      throw new Error("The Pack site approvals entry is invalid.");
+    }
+    const origins = Array.from(new Set(rawEntry.origins.map((item) => {
+      if (typeof item !== "string") throw new Error("Invalid origin.");
+      const normalized = normalizeHttpOrigin(item);
+      if (normalized !== item) throw new Error("Non-canonical origin.");
+      return normalized;
+    })));
+    const assetOrigins = Array.from(new Set(rawEntry.assetOrigins.map((item) => {
+      if (typeof item !== "string") throw new Error("Invalid asset origin.");
+      const normalized = normalizeHttpOrigin(item);
+      if (normalized !== item) throw new Error("Non-canonical asset origin.");
+      return normalized;
+    })));
+    const deniedOrigins = rawEntry.deniedOrigins
+      ? Array.from(new Set(rawEntry.deniedOrigins.map((item) => {
+          if (typeof item !== "string") throw new Error("Invalid denied origin.");
+          const normalized = normalizeHttpOrigin(item);
+          if (normalized !== item) throw new Error("Non-canonical denied origin.");
+          return normalized;
+        })))
+      : undefined;
+    approvals[normalizedScope] = {
+      origins,
+      assetOrigins,
+      ...(deniedOrigins?.length ? { deniedOrigins } : {}),
+      updatedAt: rawEntry.updatedAt
+    };
+  }
+  return { schemaVersion: 1, approvals };
+}
+
+function normalizeFilesystemPath(value: string): string {
+  const resolved = path.resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isWithinCanonicalDir(canonicalDir: string, canonicalTarget: string): boolean {
+  const root = normalizeFilesystemPath(canonicalDir);
+  const target = normalizeFilesystemPath(canonicalTarget);
+  const prefix = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
+  return target === root || target.startsWith(prefix);
+}
+
+async function renameWithWindowsRetry(
+  fileSystem: Pick<PermissionFileSystem, "rename">,
+  from: string,
+  to: string
+): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      await fileSystem.rename(from, to);
+      return;
+    } catch (error) {
+      const code = errorCode(error);
+      if (!["EPERM", "EACCES", "EBUSY"].includes(String(code)) || attempt === 4) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
 }
