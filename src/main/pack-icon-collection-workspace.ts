@@ -726,11 +726,29 @@ export class PackIconCollectionWorkspaceService {
     bindingValue: unknown,
   ): Promise<PackBrowserIconInventoryDiscoveryV2> {
     const binding = packWorkspaceBindingSchemaV1.parse(bindingValue);
-    this.requireWorkspace(window, binding);
+    const workspace = this.requireWorkspace(window, binding);
     if (!this.options.discoverBrowserInventory) {
       throw new Error("Shared-browser inventory discovery is unavailable.");
     }
-    return this.options.discoverBrowserInventory(window);
+    const inventory = await this.options.discoverBrowserInventory(window);
+    this.assertCurrent(window, workspace, binding);
+    const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+      ...workspace.snapshot,
+      revision: workspace.snapshot.revision + 1,
+      discoveredInventory: {
+        pageUrl: inventory.pageUrl,
+        inventoryHash: inventory.inventoryHash,
+        totalCount: inventory.totalCount,
+        uniqueContentCount: inventory.uniqueContentCount,
+        expectedTotal: inventory.expectedTotal,
+        countGap: inventory.countGap,
+        partial: inventory.partial,
+        unresolvedTargets: inventory.unresolvedTargets,
+        discoveredAt: new Date().toISOString(),
+      },
+    });
+    await this.saveAndPublish(window, { ...workspace, snapshot: next });
+    return inventory;
   }
 
   async addBrowserAssets(
@@ -869,141 +887,170 @@ export class PackIconCollectionWorkspaceService {
       }
     }
 
-    const acquired = await this.options.acquireBrowserInventory(window, {
-      pageUrl: request.pageUrl,
-      inventoryHash: request.inventoryHash,
-      expectedCount: request.expectedCount,
-      ...(request.items ? { items: request.items } : {}),
-    }, {
-      ...(options?.signal ? { signal: options.signal } : {}),
-      onProgress: (acquiredCount, totalCount) => {
-        if (this.open.get(window)?.snapshot.workspaceId === workspace.snapshot.workspaceId) {
-          this.options.onSnapshot(window, {
-            ...workspace.snapshot,
-            intakeProgress: {
-              acquired: acquiredCount,
-              total: totalCount,
-              sourceLabel: request.sourceLabel.trim(),
-            },
-          });
-        }
-      },
-    });
-    this.assertCurrent(window, workspace, request.binding);
-    if (acquired.length !== request.expectedCount) {
-      throw new Error("The shared page did not return every approved icon.");
+    let publishedProgress = false;
+    let acquired: PackBrowserIconInventoryAssetV2[];
+    try {
+      acquired = await this.options.acquireBrowserInventory(window, {
+        pageUrl: request.pageUrl,
+        inventoryHash: request.inventoryHash,
+        expectedCount: request.expectedCount,
+        ...(request.items ? { items: request.items } : {}),
+      }, {
+        ...(options?.signal ? { signal: options.signal } : {}),
+        onProgress: (acquiredCount, totalCount) => {
+          if (this.open.get(window)?.snapshot.workspaceId === workspace.snapshot.workspaceId) {
+            publishedProgress = true;
+            this.options.onSnapshot(window, {
+              ...workspace.snapshot,
+              intakeProgress: {
+                acquired: acquiredCount,
+                total: totalCount,
+                sourceLabel: request.sourceLabel.trim(),
+              },
+            });
+          }
+        },
+      });
+    } catch (error) {
+      this.clearPublishedIntakeProgress(window, workspace, publishedProgress);
+      throw error;
     }
+    try {
+      this.assertCurrent(window, workspace, request.binding);
+      if (acquired.length !== request.expectedCount) {
+        throw new Error("The shared page did not return every approved icon.");
+      }
 
-    const existingBytes = workspace.assets.reduce(
-      (sum, item) => sum + item.original.byteLength + (item.license?.byteLength ?? 0),
-      0,
-    );
-    let incomingBytes = 0;
-    const sourceId = `source-${randomUUID()}`;
-    const source = {
-      sourceId,
-      name: request.sourceLabel.trim(),
-      locator: { kind: "public-url" as const, value: request.pageUrl },
-    };
-    const additions: Array<{
-      metadata: PackIconCollectionWorkspaceSnapshotV2["assets"][number];
-      stored: PackIconStoredAssetV2;
-    }> = [];
-    const seenStableIds = new Set<string>();
-    const recordedAt = new Date().toISOString();
-
-    for (let index = 0; index < acquired.length; index++) {
-      if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
-      const item = acquired[index]!;
-      const approved = request.items?.[index];
-      if ((approved && (item.stableId !== approved.stableId || item.name !== approved.name ||
-          item.selector !== approved.selector || item.pageUrl !== approved.pageUrl)) ||
-          existingStableIds.has(item.stableId) ||
-          seenStableIds.has(item.stableId)) {
-        throw new Error("The acquired icon identity no longer matches the approved inventory.");
-      }
-      seenStableIds.add(item.stableId);
-      const original = new Uint8Array(item.bytes);
-      incomingBytes += original.byteLength;
-      if (existingBytes + incomingBytes > packLimitsIconCollectionV2.aggregateBytes) {
-        throw new Error("The acquired icons exceed the collection byte limit.");
-      }
-      this.assertSafeIcon(original, item.mime, item.name);
-      const decoded = this.options.decodeImage(new Uint8Array(item.mime === "image/svg+xml"
-        ? renderSafeSvg(Buffer.from(original))
-        : original));
-      if (!decoded || decoded.width < 1 || decoded.height < 1) {
-        throw new Error(`The icon "${item.name}" could not be decoded.`);
-      }
-      const assetId = `icon-${derivedId("asset", item.name).slice(6, 56)}-${sha256(new TextEncoder().encode(item.stableId)).slice(0, 12)}`;
-      const extension = item.mime === "image/svg+xml" ? "svg"
-        : item.mime === "image/png" ? "png"
-        : item.mime === "image/webp" ? "webp" : "jpg";
-      const digest = sha256(original);
-      const receipt = packIconSourceFileEvidenceReceiptSchemaV2.parse({
-        schemaVersion: 2,
-        evidenceId: `evidence-${randomUUID()}`,
+      const existingBytes = workspace.assets.reduce(
+        (sum, item) => sum + item.original.byteLength + (item.license?.byteLength ?? 0),
+        0,
+      );
+      let incomingBytes = 0;
+      const sourceId = `source-${randomUUID()}`;
+      const source = {
         sourceId,
-        assetId,
-        representation: "icon",
-        filePath: `icons/original/${assetId}.${extension}`,
-        byteCount: original.byteLength,
-        sha256: digest,
-        locator: source.locator,
-        recordedAt,
-        redaction: "not-required",
-        review: "pending",
-        rights: { status: "unresolved", reason: "Review the shared page source terms before Pack acceptance." },
-        supplyPurposes: ["local-review"],
-        provenance: {
-          kind: "shared-browser",
-          pageUrl: item.pageUrl,
-          sourceUrl: item.sourceUrl,
-          selector: item.selector,
-          sourceRevisionHash: digest,
-        },
-      });
-      additions.push({
-        metadata: {
-          assetId,
-          name: item.name,
-          sourceId,
-          stableId: item.stableId,
-          mime: item.mime,
-          selected: true,
-          rightsLicenseHash: null,
-          rightsGroupHash: null,
-          safety: { status: "passing", reason: null },
-          receipt,
-        },
-        stored: { assetId, original, license: null },
-      });
-    }
+        name: request.sourceLabel.trim(),
+        locator: { kind: "public-url" as const, value: request.pageUrl },
+      };
+      const additions: Array<{
+        metadata: PackIconCollectionWorkspaceSnapshotV2["assets"][number];
+        stored: PackIconStoredAssetV2;
+      }> = [];
+      const seenStableIds = new Set<string>();
+      const recordedAt = new Date().toISOString();
 
-    const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
-      ...workspace.snapshot,
-      revision: workspace.snapshot.revision + 1,
-      brief: {
-        ...workspace.snapshot.brief,
-        sourceIds: [...workspace.snapshot.brief.sourceIds, sourceId],
-      },
-      sources: [...workspace.snapshot.sources, source],
-      references: [...workspace.snapshot.references, {
-        referenceId: sourceId,
-        url: source.locator.value,
-      }],
-      assets: [...workspace.snapshot.assets, ...additions.map((item) => item.metadata)],
-      candidate: null,
-      creationTask: null,
-      intakeProgress: null,
-      findings: [],
-    });
-    await this.saveAndPublish(window, {
-      snapshot: next,
-      assets: [...workspace.assets, ...additions.map((item) => item.stored)],
-      draftPackage: null,
-    });
-    return next;
+      for (let index = 0; index < acquired.length; index++) {
+        if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
+        const item = acquired[index]!;
+        const approved = request.items?.[index];
+        if ((approved && (item.stableId !== approved.stableId || item.name !== approved.name ||
+            item.selector !== approved.selector || item.pageUrl !== approved.pageUrl)) ||
+            existingStableIds.has(item.stableId) ||
+            seenStableIds.has(item.stableId)) {
+          throw new Error("The acquired icon identity no longer matches the approved inventory.");
+        }
+        seenStableIds.add(item.stableId);
+        const original = new Uint8Array(item.bytes);
+        incomingBytes += original.byteLength;
+        if (existingBytes + incomingBytes > packLimitsIconCollectionV2.aggregateBytes) {
+          throw new Error("The acquired icons exceed the collection byte limit.");
+        }
+        this.assertSafeIcon(original, item.mime, item.name);
+        const decoded = this.options.decodeImage(new Uint8Array(item.mime === "image/svg+xml"
+          ? renderSafeSvg(Buffer.from(original))
+          : original));
+        if (!decoded || decoded.width < 1 || decoded.height < 1) {
+          throw new Error(`The icon "${item.name}" could not be decoded.`);
+        }
+        const assetId = `icon-${derivedId("asset", item.name).slice(6, 56)}-${sha256(new TextEncoder().encode(item.stableId)).slice(0, 12)}`;
+        const extension = item.mime === "image/svg+xml" ? "svg"
+          : item.mime === "image/png" ? "png"
+          : item.mime === "image/webp" ? "webp" : "jpg";
+        const digest = sha256(original);
+        const receipt = packIconSourceFileEvidenceReceiptSchemaV2.parse({
+          schemaVersion: 2,
+          evidenceId: `evidence-${randomUUID()}`,
+          sourceId,
+          assetId,
+          representation: "icon",
+          filePath: `icons/original/${assetId}.${extension}`,
+          byteCount: original.byteLength,
+          sha256: digest,
+          locator: source.locator,
+          recordedAt,
+          redaction: "not-required",
+          review: "pending",
+          rights: { status: "unresolved", reason: "Review the shared page source terms before Pack acceptance." },
+          supplyPurposes: ["local-review"],
+          provenance: {
+            kind: "shared-browser",
+            pageUrl: item.pageUrl,
+            sourceUrl: item.sourceUrl,
+            selector: item.selector,
+            sourceRevisionHash: digest,
+          },
+        });
+        additions.push({
+          metadata: {
+            assetId,
+            name: item.name,
+            sourceId,
+            stableId: item.stableId,
+            ...(item.categoryPath?.at(-1)?.trim()
+              ? { category: item.categoryPath.at(-1)!.trim() }
+              : {}),
+            mime: item.mime,
+            selected: true,
+            rightsLicenseHash: null,
+            rightsGroupHash: null,
+            safety: { status: "passing", reason: null },
+            receipt,
+          },
+          stored: { assetId, original, license: null },
+        });
+      }
+
+      const next = packIconCollectionWorkspaceSnapshotSchemaV2.parse({
+        ...workspace.snapshot,
+        revision: workspace.snapshot.revision + 1,
+        brief: {
+          ...workspace.snapshot.brief,
+          sourceIds: [...workspace.snapshot.brief.sourceIds, sourceId],
+        },
+        sources: [...workspace.snapshot.sources, source],
+        references: [...workspace.snapshot.references, {
+          referenceId: sourceId,
+          url: source.locator.value,
+        }],
+        assets: [...workspace.snapshot.assets, ...additions.map((item) => item.metadata)],
+        candidate: null,
+        creationTask: null,
+        intakeProgress: null,
+        findings: [],
+      });
+      await this.saveAndPublish(window, {
+        snapshot: next,
+        assets: [...workspace.assets, ...additions.map((item) => item.stored)],
+        draftPackage: null,
+      });
+      return next;
+    } catch (error) {
+      this.clearPublishedIntakeProgress(window, workspace, publishedProgress);
+      throw error;
+    }
+  }
+
+  private clearPublishedIntakeProgress(
+    window: ReferenceBrowserWindow,
+    workspace: OpenIconWorkspace,
+    published: boolean,
+  ): void {
+    if (!published) return;
+    const current = this.open.get(window);
+    if (current?.snapshot.workspaceId === workspace.snapshot.workspaceId &&
+        !window.isDestroyed()) {
+      this.options.onSnapshot(window, { ...current.snapshot, intakeProgress: null });
+    }
   }
 
   private assertSafeIcon(

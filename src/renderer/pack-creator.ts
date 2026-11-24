@@ -58,6 +58,8 @@ export interface PackCreatorOptions {
     | "previewPackIcon"
     | "readPackIconPreview"
     | "acceptPackIconCollection"
+    | "acceptPackChatChangeSet"
+    | "rejectPackChatChangeSet"
     | "loadAcceptedPackIconCollection"
     | "onPackIconCollectionChanged"
     | "loadPackWorkspace"
@@ -143,6 +145,24 @@ export interface PackDemoTarget {
 export interface PackWorkspaceOperation {
   generation: number;
   workspaceId: string | null;
+}
+
+export const PACK_ICON_THUMBNAIL_CACHE_LIMIT = 200;
+
+export function setBoundedLruEntry<K, V>(
+  cache: Map<K, V>,
+  key: K,
+  value: V,
+  limit: number,
+  isPinned: (candidate: K) => boolean,
+): void {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > limit) {
+    const oldest = [...cache.keys()].find((candidate) => !isPinned(candidate));
+    cache.delete(oldest ?? key);
+    if (oldest === undefined) break;
+  }
 }
 
 export function packWorkspaceBinding(snapshot: PackWorkspaceSnapshotV1): PackWorkspaceBindingV1 {
@@ -348,6 +368,7 @@ export type PackCreatorDisposer = (() => void) & {
   refresh(): void;
   openIntake(): void;
   openWorkspace(snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2): void;
+  openIconRightsReview(assetId: string): boolean;
   flushCanvasEdits(): Promise<boolean>;
 };
 
@@ -402,8 +423,30 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   let iconContentReviewed = false;
   let iconAllowPackAsset = false;
   let iconSearchQuery = "";
-  let iconPageIndex = 0;
-  const iconPageSize = 50;
+  let iconCategory = "All";
+  let iconVisibleLimit = 120;
+  let iconInspectedAssetId: string | null = null;
+  let iconRightsSheetAssetIds: string[] = [];
+  let iconRightsLicenseText = "";
+  let iconRightsRestrictions = "";
+  let iconRightsAttribution = "";
+  let iconPreviewVariant: "original" | "packaged" = "original";
+  let pendingPackagedPreview: {
+    workspaceId: string;
+    packageHash: string;
+    assetId: string;
+  } | null = null;
+  const iconThumbnailUrls = new Map<string, string>();
+  const iconThumbnailRequests = new Map<string, Promise<string>>();
+  const iconTileNodes = new Map<string, HTMLElement>();
+  const iconThumbnailLimit = PACK_ICON_THUMBNAIL_CACHE_LIMIT;
+  let iconThumbnailGeneration = 0;
+  let iconThumbnailObserver: IntersectionObserver | null = null;
+  const iconVisibleThumbnailKeys = new Set<string>();
+  const iconThumbnailTargets = new WeakMap<HTMLImageElement, {
+    snapshot: PackIconCollectionWorkspaceSnapshotV2;
+    asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number];
+  }>();
   let iconDrafts: PackIconCollectionDraftListItemV2[] = [];
   let iconDraftsLoading = false;
   let iconDraftsError = "";
@@ -500,11 +543,151 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     editor.setAttribute("aria-multiline", String(multiline));
     editor.setAttribute("contenteditable", busy ? "false" : "plaintext-only");
     editor.dataset.packFocus = focusKey;
+    editor.dataset.placeholder = label;
     editor.tabIndex = 0;
     editor.addEventListener("input", () => onInput(editor.innerText));
     editor.addEventListener("blur", onBlur);
     item.append(editor);
     return item;
+  }
+
+  function ensureCanvasRegion(
+    host: HTMLElement,
+    id: string,
+    tag: keyof HTMLElementTagNameMap,
+    className: string,
+  ): HTMLElement {
+    let region = host.querySelector<HTMLElement>(`#${id}`);
+    if (!region) {
+      region = node(tag, undefined, className);
+      region.id = id;
+      region.dataset.canvasKey = id;
+      host.append(region);
+    }
+    return region;
+  }
+
+  function setText(element: HTMLElement, value: string): void {
+    if (element.textContent !== value) element.textContent = value;
+  }
+
+  function normalizedIconReferences(snapshot: PackIconCollectionWorkspaceSnapshotV2): string[] {
+    const normalized = new Map<string, string>();
+    for (const reference of snapshot.references) {
+      try {
+        const url = new URL(reference.url);
+        url.hash = "";
+        const display = url.toString();
+        const key = display.replace(/\/(?=\\?|$)/u, "");
+        if (!normalized.has(key)) normalized.set(key, display);
+      } catch {
+        const value = reference.url.trim();
+        const key = value.replace(/\/+$/u, "");
+        if (key && !normalized.has(key)) normalized.set(key, value);
+      }
+    }
+    return [...normalized.values()];
+  }
+
+  function iconDisplayName(asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number]): string {
+    return asset.name
+      .replace(/\.[a-z0-9]+$/iu, "")
+      .replace(/[-_]+/gu, " ")
+      .replace(/([a-z])([A-Z])/gu, "$1 $2")
+      .replace(/\s+/gu, " ")
+      .trim();
+  }
+
+  function iconCategoryName(asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number]): string {
+    const explicit = "category" in asset && typeof (asset as { category?: unknown }).category === "string" ? (asset as { category: string }).category.trim() : "";
+    if (explicit) return explicit;
+    const raw = asset.stableId || asset.receipt.filePath || asset.name;
+    const segments = raw.split(/[\\/]/u).filter(Boolean);
+    const file = segments.at(-1)?.replace(/\.[a-z0-9]+$/iu, "") || "";
+    const parent = segments.length > 1 ? segments.at(-2) : "";
+    const candidate = parent || file.match(/^(.+?)[\s_-]*\d+$/u)?.[1] || file;
+    return candidate.replace(/[\s_-]*\d+$/u, "").replace(/[-_]+/gu, " ").trim() || "Other";
+  }
+
+  function reconcileIconGallery(host: HTMLElement, assets: HTMLElement[]): void {
+    const retained = new Set(assets);
+    for (const [index, asset] of assets.entries()) {
+      if (host.children[index] !== asset) host.insertBefore(asset, host.children[index] ?? null);
+    }
+    for (const child of Array.from(host.children)) {
+      if (!retained.has(child as HTMLElement)) child.remove();
+    }
+  }
+
+  function filteredIconAssets(snapshot: PackIconCollectionWorkspaceSnapshotV2) {
+    const query = iconSearchQuery.trim().toLowerCase();
+    return snapshot.assets.filter((asset) =>
+      (iconCategory === "All" || iconCategoryName(asset) === iconCategory) &&
+      (!query || `${asset.name} ${iconDisplayName(asset)} ${iconCategoryName(asset)}`
+        .toLowerCase().includes(query)));
+  }
+
+  function openIconRightsReview(assetIds: string[]): void {
+    iconRightsSheetAssetIds = [...new Set(assetIds)];
+    iconContentReviewed = false;
+    iconAllowPackAsset = false;
+    if (assetIds.length === 1) {
+      const change = latestAcceptedIconChange("review-rights", assetIds[0]);
+      if (change?.kind === "review-rights") {
+        iconRightsLicenseText = change.licenseText;
+        iconRightsRestrictions = change.restrictions.join("\n");
+        iconRightsAttribution = change.attribution;
+        return;
+      }
+    }
+    iconRightsLicenseText = "";
+    iconRightsRestrictions = "";
+    iconRightsAttribution = "";
+  }
+
+  function resetIconEphemeralState(): void {
+    iconSearchQuery = "";
+    iconCategory = "All";
+    iconVisibleLimit = 120;
+    iconInspectedAssetId = null;
+    iconRightsSheetAssetIds = [];
+    iconRightsLicenseText = "";
+    iconRightsRestrictions = "";
+    iconRightsAttribution = "";
+    iconContentReviewed = false;
+    iconAllowPackAsset = false;
+    iconPreviewVariant = "original";
+    iconPreview = null;
+    pendingPackagedPreview = null;
+    iconThumbnailGeneration += 1;
+    iconPreviewQueue.length = 0;
+    iconThumbnailObserver?.disconnect();
+    iconThumbnailObserver = null;
+    iconVisibleThumbnailKeys.clear();
+    for (const url of iconThumbnailUrls.values()) {
+      if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+    }
+    iconThumbnailUrls.clear();
+    iconThumbnailRequests.clear();
+    iconTileNodes.clear();
+  }
+
+  function resetWorkspaceEphemeralState(): void {
+    resetIconEphemeralState();
+    for (const key of packChatCanvasDrafts.keys()) packChatCanvasDrafts.delete(key);
+    packChatCanvasSaves.clear();
+    intakeCanvasDraft = null;
+    briefCanvasDraft = null;
+    candidateCanvasDraft = null;
+    capturePreview?.bytes.fill(0);
+    capturePreview = null;
+    captureRedactions = [];
+    captureRedactionMode = false;
+    captureContentReviewed = false;
+    sendDisclosure = null;
+    sendApprovalChecked = false;
+    acceptancePreview = null;
+    closeConfirmation = false;
   }
 
   function intakeCanvasConflicts(
@@ -961,11 +1144,20 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         sourceLabel = sourceChange.change.sourceLabel;
       }
     }
+    const references = [...new Set(snapshot.references.map((reference) => {
+      try {
+        const url = new URL(reference.url);
+        url.pathname = url.pathname.replace(/\/+$/u, "/");
+        return url.toString();
+      } catch {
+        return reference.url;
+      }
+    }))];
     return {
       kind: "update-brief",
       version: snapshot.brief.version,
       intendedContents: snapshot.brief.intendedContents,
-      references: snapshot.references.map((reference) => reference.url),
+      references,
       sourceLabel,
     };
   }
@@ -1384,7 +1576,10 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
 
   function installIconSnapshot(snapshot: PackIconCollectionWorkspaceSnapshotV2): void {
     const previousPackageHash = iconSnapshot?.candidate?.packageContentHash ?? null;
-    if (iconSnapshot && iconSnapshot.workspaceId !== snapshot.workspaceId) return;
+    if (iconSnapshot && iconSnapshot.workspaceId !== snapshot.workspaceId) {
+      resetIconEphemeralState();
+      iconGeneration += 1;
+    }
     if (iconSnapshot && snapshot.revision < iconSnapshot.revision) return;
     if (iconSnapshot && (
       snapshot.revision !== iconSnapshot.revision ||
@@ -1408,17 +1603,36 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
           snapshot.candidate?.packageContentHash !== previousPackageHash)) {
       iconPreview = null;
     }
+    if (iconInspectedAssetId &&
+        !snapshot.assets.some((asset) => asset.assetId === iconInspectedAssetId)) {
+      iconInspectedAssetId = null;
+    }
     options.onWorkspaceChange?.(snapshot);
     const packageContentHash = snapshot.candidate?.packageContentHash ?? null;
     const packagedCandidate = Boolean(packageContentHash) &&
       packageContentHash !== previousPackageHash;
+    const inspectedPackagedAsset = snapshot.assets.find((asset) =>
+      asset.assetId === iconInspectedAssetId &&
+      asset.selected &&
+      asset.safety.status === "passing"
+    );
     const packagedAsset = packagedCandidate
-      ? snapshot.assets.find((asset) => asset.selected && asset.safety.status === "passing")
+      ? inspectedPackagedAsset ?? (!iconInspectedAssetId
+        ? snapshot.assets.find((asset) => asset.selected && asset.safety.status === "passing")
+        : null)
       : null;
     if (packagedAsset) {
+      iconInspectedAssetId ??= packagedAsset.assetId;
+      iconPreviewVariant = "packaged";
+      iconPreview = null;
+      pendingPackagedPreview = {
+        workspaceId: snapshot.workspaceId,
+        packageHash: packageContentHash!,
+        assetId: packagedAsset.assetId,
+      };
       window.setTimeout(() => {
         if (iconSnapshot?.candidate?.packageContentHash === snapshot.candidate?.packageContentHash &&
-            !iconPreview && !busy) {
+            iconInspectedAssetId === packagedAsset.assetId && iconPreviewVariant === "packaged") {
           void previewIcon(packagedAsset.assetId, "packaged");
         }
       }, 0);
@@ -2026,21 +2240,21 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
-  async function selectAllIconAssets(selected: boolean): Promise<void> {
+  async function selectIconAssetIds(assetIds: string[], selected: boolean): Promise<void> {
     if (!iconSnapshot || busy) return;
     const token = iconOperation();
-    busy = selected ? "Selecting all icons…" : "Clearing icon selection…";
+    busy = selected ? "Saving icon selection…" : "Clearing icon selection…";
     setNotice("");
     render();
     try {
       const updated = await options.api.selectPackIconAssets({
         binding: iconWorkspaceBinding(iconSnapshot),
-        assetIds: selected ? iconSnapshot.assets.map((asset) => asset.assetId) : [],
+        assetIds: selected ? assetIds : [],
       });
       if (!iconOperationIsCurrent(token)) return;
       installIconSnapshot(updated);
       iconPreview = null;
-      setNotice(selected ? `Selected all ${updated.assets.length} icons.` : "Cleared icon selection.");
+      setNotice(selected ? `Selected ${assetIds.length} icons.` : "Cleared icon selection.");
     } catch (error) {
       if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
     } finally {
@@ -2049,6 +2263,11 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
         render();
       }
     }
+  }
+
+  async function selectAllIconAssets(selected: boolean): Promise<void> {
+    if (!iconSnapshot) return;
+    await selectIconAssetIds(iconSnapshot.assets.map((asset) => asset.assetId), selected);
   }
 
   async function reviewIconRights(assetId: string): Promise<void> {
@@ -2060,6 +2279,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       render();
       return;
     }
+
     if (!iconContentReviewed || !iconAllowPackAsset) {
       setNotice("Review the source content and confirm Pack use before recording rights.", true);
       render();
@@ -2084,6 +2304,63 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       iconContentReviewed = false;
       iconAllowPackAsset = false;
       setNotice("Source review and rights saved for this icon.");
+    } catch (error) {
+      if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
+    } finally {
+      if (iconOperationIsCurrent(token)) {
+        busy = "";
+        render();
+      }
+    }
+
+  }
+
+  async function reviewIconRightsGroup(assetIds: string[]): Promise<void> {
+    if (!await flushCanvasEdits()) return;
+    if (!iconSnapshot || busy || !assetIds.length || !iconContentReviewed || !iconAllowPackAsset) return;
+    if (!iconRightsLicenseText.trim() || !iconRightsRestrictions.trim() ||
+        !iconRightsAttribution.trim()) {
+      setNotice("Enter the license terms, permitted uses, and attribution.", true);
+      render();
+      return;
+    }
+    const selectedSources = new Set(
+      iconSnapshot.assets.filter((asset) => assetIds.includes(asset.assetId)).map((asset) => asset.sourceId),
+    );
+    if (selectedSources.size > 1) {
+      setNotice("Review rights for one source at a time.", true);
+      render();
+      return;
+    }
+    const token = iconOperation();
+    busy = "Saving source rights review…";
+    setNotice("");
+    render();
+    try {
+      const values = {
+        contentReviewed: true as const,
+        licenseText: iconRightsLicenseText,
+        restrictions: lines(iconRightsRestrictions),
+        attribution: iconRightsAttribution,
+        allowPackAsset: true as const,
+      };
+      const updated = assetIds.length === 1
+        ? await options.api.reviewPackIconRights({
+          binding: iconWorkspaceBinding(iconSnapshot),
+          assetId: assetIds[0]!,
+          ...values,
+        })
+        : await options.api.reviewPackIconRightsGroup({
+          binding: iconWorkspaceBinding(iconSnapshot),
+          assetIds,
+          ...values,
+        });
+      if (!iconOperationIsCurrent(token)) return;
+      installIconSnapshot(updated);
+      iconContentReviewed = false;
+      iconAllowPackAsset = false;
+      iconRightsSheetAssetIds = [];
+      setNotice(`Source rights saved for ${assetIds.length} icon${assetIds.length === 1 ? "" : "s"}.`);
     } catch (error) {
       if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
     } finally {
@@ -2117,7 +2394,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   async function stopIconCreationTask(): Promise<void> {
-    if (!iconSnapshot?.creationTask || busy) return;
+    if (!iconSnapshot?.creationTask) return;
     const task = iconSnapshot.creationTask;
     const token = iconOperation();
     busy = "Stopping icon Pack checks…";
@@ -2141,6 +2418,134 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     }
   }
 
+  let iconPreviewQueueActive = 0;
+  const iconPreviewQueue: Array<() => Promise<void>> = [];
+  function runIconPreviewQueue(): void {
+    while (iconPreviewQueueActive < 8 && iconPreviewQueue.length) {
+      const task = iconPreviewQueue.shift()!;
+      iconPreviewQueueActive++;
+      void task().finally(() => {
+        iconPreviewQueueActive--;
+        runIconPreviewQueue();
+      });
+    }
+  }
+
+  function thumbnailKey(
+    snapshot: PackIconCollectionWorkspaceSnapshotV2,
+    asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number],
+  ): string {
+    return `${snapshot.workspaceId}:${asset.assetId}:${asset.receipt.sha256}:${snapshot.candidate?.packageContentHash ?? ""}`;
+  }
+
+  function loadIconThumbnail(
+    snapshot: PackIconCollectionWorkspaceSnapshotV2,
+    asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number],
+    image: HTMLImageElement,
+  ): void {
+    const key = thumbnailKey(snapshot, asset);
+    const cached = iconThumbnailUrls.get(key);
+    if (cached) {
+      iconThumbnailUrls.delete(key);
+      iconThumbnailUrls.set(key, cached);
+      image.src = cached;
+      return;
+    }
+    const pending = iconThumbnailRequests.get(key);
+    if (pending) {
+      void pending.then((url) => {
+        if (iconTileNodes.get(asset.assetId)?.contains(image)) image.src = url;
+      }).catch(() => undefined);
+      return;
+    }
+    if (!asset.selected || asset.safety.status !== "passing") return;
+    const generation = iconThumbnailGeneration;
+    const request = new Promise<string>((resolve, reject) => {
+      iconPreviewQueue.push(async () => {
+        try {
+          if (!iconSnapshot || iconSnapshot.workspaceId !== snapshot.workspaceId ||
+              generation !== iconThumbnailGeneration) {
+            throw new Error("The icon Pack workspace changed.");
+          }
+          const handle = await options.api.previewPackIcon({
+            binding: iconWorkspaceBinding(iconSnapshot),
+            assetId: asset.assetId,
+            variant: "original",
+          });
+          if (!iconSnapshot || iconSnapshot.workspaceId !== snapshot.workspaceId ||
+              generation !== iconThumbnailGeneration) {
+            throw new Error("The icon Pack workspace changed.");
+          }
+          const result = await options.api.readPackIconPreview({
+            binding: iconWorkspaceBinding(iconSnapshot),
+            handleId: handle.handleId,
+          });
+          const url = `data:${result.mime};base64,${bytesToBase64(result.bytes)}`;
+          if (!iconSnapshot || iconSnapshot.workspaceId !== snapshot.workspaceId ||
+              generation !== iconThumbnailGeneration) throw new Error("The icon Pack workspace changed.");
+          const evicted = [...iconThumbnailUrls.entries()]
+            .find(([candidate]) => !iconVisibleThumbnailKeys.has(candidate))?.[0];
+          const revoked = evicted && iconThumbnailUrls.size >= iconThumbnailLimit
+            ? iconThumbnailUrls.get(evicted)
+            : null;
+          setBoundedLruEntry(
+            iconThumbnailUrls,
+            key,
+            url,
+            iconThumbnailLimit,
+            (candidate) => iconVisibleThumbnailKeys.has(candidate),
+          );
+          if (evicted && revoked && !iconThumbnailUrls.has(evicted)) {
+            if (revoked.startsWith("blob:")) URL.revokeObjectURL(revoked);
+          }
+          resolve(url);
+        } catch (error) {
+          reject(error);
+        }
+      });
+      runIconPreviewQueue();
+    });
+    iconThumbnailRequests.set(key, request);
+    void request.then((url) => {
+      if (generation === iconThumbnailGeneration &&
+          iconTileNodes.get(asset.assetId)?.contains(image)) image.src = url;
+      iconThumbnailRequests.delete(key);
+    }).catch(() => iconThumbnailRequests.delete(key));
+  }
+
+  function requestIconThumbnail(
+    snapshot: PackIconCollectionWorkspaceSnapshotV2,
+    asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number],
+    image: HTMLImageElement,
+  ): void {
+    const key = thumbnailKey(snapshot, asset);
+    image.dataset.thumbnailKey = key;
+    iconThumbnailTargets.set(image, { snapshot, asset });
+    if (typeof IntersectionObserver !== "function") {
+      loadIconThumbnail(snapshot, asset, image);
+      return;
+    }
+    if (!iconThumbnailObserver) {
+      iconThumbnailObserver = new IntersectionObserver((entries) => {
+        for (const entry of entries) {
+          const target = entry.target as HTMLImageElement;
+          const key = target.dataset.thumbnailKey;
+          if (entry.isIntersecting) {
+            if (key) iconVisibleThumbnailKeys.add(key);
+          } else if (key) {
+            iconVisibleThumbnailKeys.delete(key);
+            continue;
+          }
+          if (!entry.isIntersecting) continue;
+          const pending = iconThumbnailTargets.get(target);
+          if (pending) loadIconThumbnail(pending.snapshot, pending.asset, target);
+          iconThumbnailObserver?.unobserve(target);
+        }
+      }, { rootMargin: "160px" });
+    }
+    iconThumbnailObserver.observe(image);
+  }
+
   async function previewIcon(assetId: string, variant: "original" | "packaged"): Promise<void> {
     if (!iconSnapshot || busy) return;
     const asset = iconSnapshot.assets.find((item) => item.assetId === assetId);
@@ -2155,6 +2560,8 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       return;
     }
     const token = iconOperation();
+    iconInspectedAssetId = assetId;
+    iconPreviewVariant = variant;
     busy = "Preparing the inert icon preview…";
     setNotice("");
     render();
@@ -2163,12 +2570,18 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       const handle = await options.api.previewPackIcon({ binding, assetId, variant });
       const result = await options.api.readPackIconPreview({ binding, handleId: handle.handleId });
       if (!iconOperationIsCurrent(token)) return;
+      if (iconSnapshot?.workspaceId !== binding.workspaceId ||
+          iconInspectedAssetId !== assetId || iconPreviewVariant !== variant) return;
       iconPreview = {
         assetId,
         variant,
         dataUrl: `data:${result.mime};base64,${bytesToBase64(result.bytes)}`,
       };
-      setNotice("Inert preview ready.");
+      setNotice("Safe preview ready.");
+      if (pendingPackagedPreview?.assetId === assetId &&
+          pendingPackagedPreview.packageHash === iconSnapshot.candidate?.packageContentHash) {
+        pendingPackagedPreview = null;
+      }
     } catch (error) {
       if (iconOperationIsCurrent(token)) setNotice(errorText(error), true);
     } finally {
@@ -2736,6 +3149,30 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       iconMode = activeIntake.kind === "icons";
     }
     const focus = focusState();
+    if (iconSnapshot) {
+      renderIconWorkspace(root);
+      if (!busy && pendingPackagedPreview) {
+        const pending = pendingPackagedPreview;
+        if (pending.workspaceId === iconSnapshot.workspaceId &&
+            pending.packageHash === iconSnapshot.candidate?.packageContentHash &&
+            iconInspectedAssetId === pending.assetId &&
+            iconPreviewVariant === "packaged") {
+          void previewIcon(pending.assetId, "packaged");
+        } else {
+          pendingPackagedPreview = null;
+        }
+      }
+      if (focus) {
+        const target = Array.from(root.querySelectorAll<HTMLElement>("[data-pack-focus]"))
+          .find((element) => element.dataset.packFocus === focus.key);
+        if (target && document.activeElement !== target) target.focus();
+        if ((target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) &&
+            focus.start !== null && focus.end !== null) {
+          target.setSelectionRange(focus.start, focus.end);
+        }
+      }
+      return;
+    }
     previewLayoutObserver?.disconnect();
     previewLayoutTarget = null;
     previewLayoutEnabled = false;
@@ -2747,7 +3184,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
     const titleBlock = node("div");
     const title = node(
       "h1",
-      current?.brief.product.name ?? iconSnapshot?.brief.product.name ?? (createOpen ? "New Pack" : "Packs"),
+      current?.brief.product.name ?? (createOpen ? "New Pack" : "Packs"),
     );
     title.tabIndex = -1;
     titleBlock.append(title);
@@ -2853,8 +3290,6 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       const loadingStatus = node("p", "Checking for an open Pack workspace…");
       loadingStatus.setAttribute("role", "status");
       root.append(loadingStatus);
-    } else if (iconSnapshot) {
-      renderIconWorkspace(root);
     } else if (current) {
       renderWorkspace(root);
     } else {
@@ -2997,417 +3432,636 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   }
 
   function renderIconWorkspace(host: HTMLElement): void {
-    if (!iconSnapshot) return;
     const snapshot = iconSnapshot;
-    const toolbar = node("section", undefined, "pack-workspace-toolbar");
-    const identity = node("div");
-    identity.append(node("p", `${snapshot.brief.version} · icon collection`, "pack-muted"));
-    toolbar.append(identity);
-    toolbar.append(actionButton("Refresh icon draft", () => { void refreshIconWorkspace(); }, {
-      disabled: Boolean(busy),
-      focusKey: "refresh-icon-workspace",
-    }));
-    host.append(toolbar);
+    if (!snapshot) return;
+    const selectedSnapshotAssets = snapshot.assets.filter((asset) => asset.selected);
+    const rightsReviewed = selectedSnapshotAssets.length > 0 &&
+      selectedSnapshotAssets.every((asset) =>
+        asset.receipt.review === "reviewed" &&
+        asset.receipt.rights.status === "reviewed" &&
+        asset.rightsLicenseHash !== null);
+    host.className = "pack-creator pack-icon-workbench";
 
-    if (closeConfirmation) renderCloseConfirmation(host);
+    let workbench = host.querySelector<HTMLElement>("#pack-icon-workbench");
+    if (!workbench) {
+      host.replaceChildren();
+      const pageHeader = node("header", undefined, "pack-creator-header");
+      const titleBlock = node("div");
+      const title = node("h1", snapshot.brief.product.name);
+      title.tabIndex = -1;
+      titleBlock.append(title, node("p", "Icon Pack workbench", "pack-intro"));
+      pageHeader.append(titleBlock, node("div", undefined, "pack-creator-header-actions"));
+      host.append(pageHeader);
+      workbench = node("main", undefined, "pack-icon-canvas");
+      workbench.id = "pack-icon-workbench";
+      host.append(workbench);
+    }
+    const pageHeader = host.querySelector<HTMLElement>(".pack-creator-header")!;
+    const title = pageHeader.querySelector<HTMLElement>("h1");
+    if (title) setText(title, snapshot.brief.product.name);
+    const headerActions = pageHeader.querySelector<HTMLElement>(".pack-creator-header-actions")!;
+    const back = actionButton("Back to Packs", () => { void closeIconWorkspace(); }, {
+      disabled: Boolean(busy), focusKey: "close-workspace",
+    });
+    const existingBack = Array.from(headerActions.querySelectorAll<HTMLElement>("[data-pack-focus]"))
+      .find((element) => element.dataset.packFocus === "close-workspace");
+    if (existingBack) existingBack.parentElement?.removeChild(existingBack);
+    headerActions.append(back);
+    const closeHost = host.querySelector<HTMLElement>(".pack-close-confirm");
+    if (closeConfirmation) {
+      closeHost?.remove();
+      renderCloseConfirmation(host);
+    } else {
+      closeHost?.remove();
+    }
+    if (options.getPackIntakeState?.() && options.onCreatePackIntake) {
+      const existingRetry = workbench.querySelector<HTMLElement>(
+        "[data-pack-focus='retry-pack-intake-migration']",
+      );
+      existingRetry?.parentElement?.remove();
+      const retryMigration = node("div", undefined, "pack-icon-migration-retry");
+      retryMigration.append(
+        node("p", "Pack Chat history is not saved.", "pack-notice pack-notice-error"),
+        actionButton("Retry saving Pack Chat", () => { void retryPackIntakeMigration(); }, {
+          disabled: Boolean(busy),
+          focusKey: "retry-pack-intake-migration",
+        }),
+      );
+      workbench.insertBefore(retryMigration, workbench.querySelector<HTMLElement>("#icon-scope"));
+    }
 
-    const columns = node("div", undefined, "pack-workspace-columns");
-    const primary = node("div", undefined, "pack-primary-column");
-    const review = node("aside", undefined, "pack-review-column");
+    const message = node("p", notice || busy, `pack-notice${noticeIsError ? " pack-notice-error" : ""}`);
+    message.hidden = !notice && !busy;
+    message.setAttribute("role", noticeIsError ? "alert" : "status");
+    message.setAttribute("aria-live", noticeIsError ? "assertive" : "polite");
+    let statusMessage = workbench.querySelector<HTMLElement>("[data-canvas-key='icon-message']");
+    if (!statusMessage) {
+      statusMessage = message;
+      statusMessage.dataset.canvasKey = "icon-message";
+      workbench.insertBefore(statusMessage, workbench.children[0] ?? null);
+    } else {
+      statusMessage.className = message.className;
+      statusMessage.hidden = message.hidden;
+      setText(statusMessage, message.textContent);
+    }
 
-    const briefPanel = node("section", undefined, "pack-panel");
-    heading(briefPanel, "pack-icon-brief-title", "Saved Pack task Canvas");
-    briefPanel.append(node(
-      "p",
-      "Edit the saved icon Pack brief here. Pack Chat uses the same values in both directions.",
-      "pack-panel-hint",
-    ));
-    const briefCanvas = node("section", undefined, "pack-bound-canvas");
-    briefCanvas.setAttribute("aria-label", "Saved icon Pack task values");
+    const scope = ensureCanvasRegion(workbench, "icon-scope", "section", "pack-icon-scope") as HTMLElement;
+    const hasScopeDraft = Boolean(packChatCanvasDrafts.get(`${snapshot.workspaceId}:icon:brief`)?.fields.size);
+    const rebuildScope = !hasScopeDraft;
+    if (rebuildScope) {
+    scope.replaceChildren();
+    const scopeIdentity = node("div", undefined, "pack-icon-scope-identity");
+    heading(scopeIdentity, "pack-icon-scope-title", "Scope");
+    scopeIdentity.append(node("p", `${snapshot.brief.product.name} · ${snapshot.brief.version}`, "pack-muted"));
+    scope.append(scopeIdentity);
+    const scopeFields = node("div", undefined, "pack-icon-scope-fields");
     const briefChange = currentIconBriefChange();
     const emptyBrief = emptyPackChatCanvasChange("icon:brief");
-    appendPackChatCanvasField(
-      briefCanvas, "icon:brief", "intendedContents", "Intended contents",
-      "icon-brief-intended-contents", true, briefChange, emptyBrief,
+    appendPackChatCanvasField(scopeFields, "icon:brief", "sourceLabel", "Icon source",
+      "icon-source-label", false, briefChange, emptyBrief);
+    appendPackChatCanvasField(scopeFields, "icon:brief", "version", "Version",
+      "icon-brief-version", false, briefChange, emptyBrief);
+    appendPackChatCanvasField(scopeFields, "icon:brief", "intendedContents", "Intended contents",
+      "icon-brief-intended-contents", true, briefChange, emptyBrief);
+    appendPackChatCanvasField(scopeFields, "icon:brief", "references", "Reference URLs",
+      "icon-brief-references", true, briefChange, emptyBrief);
+    appendPackChatCanvasConflicts(scopeFields, "icon:brief");
+    scope.append(scopeFields);
+    const badges = node("div", undefined, "pack-icon-badges");
+    badges.append(
+      node("span", `${snapshot.assets.length.toLocaleString()} icons`, "pack-status-badge"),
+      node("span", snapshot.candidate?.packageContentHash ? "Preview ready" : "No preview",
+        `pack-status-badge${snapshot.candidate?.packageContentHash ? " is-positive" : ""}`),
+      node("span", rightsReviewed ? "Rights reviewed" : "Rights unresolved",
+        `pack-status-badge${rightsReviewed ? " is-positive" : ""}`),
     );
-    appendPackChatCanvasField(
-      briefCanvas, "icon:brief", "version", "Version",
-      "icon-brief-version", false, briefChange, emptyBrief,
-    );
-    appendPackChatCanvasField(
-      briefCanvas, "icon:brief", "references", "Reference URLs",
-      "icon-brief-references", true, briefChange, emptyBrief,
-    );
-    appendPackChatCanvasField(
-      briefCanvas, "icon:brief", "sourceLabel", "Icon source",
-      "icon-source-label", false, briefChange, emptyBrief,
-    );
-    appendPackChatCanvasConflicts(briefCanvas, "icon:brief");
-    briefPanel.append(briefCanvas);
-    primary.append(briefPanel);
-
-    const sourcePanel = node("section", undefined, "pack-panel");
-    heading(sourcePanel, "pack-icon-sources-title", "Original icon files");
-    sourcePanel.append(node(
-      "p",
-      "Choose source files from your device. The app keeps the original bytes and checks each file before it enters the Pack.",
-      "pack-panel-hint",
-    ));
-    const sourceChange = currentIconSourceChange();
-    sourcePanel.append(node("p",
-      sourceChange?.kind === "set-source-label"
-        ? `Source: ${sourceChange.sourceLabel}`
-        : "Set the icon source in the Canvas or Pack Chat before choosing files.",
-      "pack-panel-hint",
-    ));
-    sourcePanel.append(actionButton("Choose icon files", () => { void addIconFiles(); }, {
-      disabled: Boolean(busy) || sourceChange?.kind !== "set-source-label",
-      focusKey: "choose-icon-files",
-    }));
-    if (snapshot.intakeProgress) {
-      sourcePanel.append(node(
-        "p",
-        `Acquiring icons from ${snapshot.intakeProgress.sourceLabel}: ${snapshot.intakeProgress.acquired} of ${snapshot.intakeProgress.total}…`,
-        "pack-panel-hint",
-      ));
-    }
-    if (!snapshot.assets.length) {
-      sourcePanel.append(node("p", "No icon files have been added.", "pack-panel-hint"));
-    } else {
-      const selectedCount = snapshot.assets.filter((asset) => asset.selected).length;
-      const galleryToolbar = node("div", undefined, "pack-inline-actions");
-      if (snapshot.assets.length > 1) {
-        const searchInput = document.createElement("input");
-        searchInput.type = "search";
-        searchInput.value = iconSearchQuery;
-        searchInput.placeholder = "Filter icons by name";
-        searchInput.setAttribute("aria-label", "Filter icons by name");
-        searchInput.addEventListener("input", () => {
-          iconSearchQuery = searchInput.value;
-          iconPageIndex = 0;
-          render();
-        });
-        galleryToolbar.append(searchInput);
-        galleryToolbar.append(actionButton("Select all", () => {
-          void selectAllIconAssets(true);
-        }, { disabled: Boolean(busy) || selectedCount === snapshot.assets.length }));
-        galleryToolbar.append(actionButton("Clear selection", () => {
-          void selectAllIconAssets(false);
-        }, { disabled: Boolean(busy) || selectedCount === 0 }));
-      }
-      sourcePanel.append(galleryToolbar);
-
-      const query = iconSearchQuery.trim().toLowerCase();
-      const filteredAssets = query
-        ? snapshot.assets.filter((asset) => asset.name.toLowerCase().includes(query))
-        : snapshot.assets;
-      const totalPages = Math.max(1, Math.ceil(filteredAssets.length / iconPageSize));
-      const currentPage = Math.min(iconPageIndex, totalPages - 1);
-      const pageStart = currentPage * iconPageSize;
-      const pageAssets = filteredAssets.slice(pageStart, pageStart + iconPageSize);
-
-      if (snapshot.assets.length > iconPageSize || query) {
-        sourcePanel.append(node(
-          "p",
-          `Showing ${pageAssets.length ? pageStart + 1 : 0}–${pageStart + pageAssets.length} of ${filteredAssets.length} icons (${selectedCount} selected).`,
-          "pack-panel-hint",
-        ));
-      }
-
-      const list = node("ul", undefined, "pack-icon-asset-list");
-      for (const asset of pageAssets) {
-        const row = node("li", undefined, "pack-icon-asset");
-        const label = node("label", undefined, "pack-icon-asset-select");
-        const checkbox = node("input");
-        checkbox.type = "checkbox";
-        checkbox.checked = asset.selected;
-        checkbox.disabled = Boolean(busy);
-        checkbox.setAttribute("aria-label", `Include ${asset.name}`);
-        checkbox.addEventListener("change", () => {
-          void selectIconAssets(asset.assetId, checkbox.checked);
-        });
-        label.append(checkbox, node("strong", asset.name));
-        row.append(label);
-        row.append(node(
-          "p",
-          `${asset.mime} · ${asset.receipt.byteCount.toLocaleString()} bytes · safety ${asset.safety.status}`,
-          "pack-panel-hint",
-        ));
-        row.append(node(
-          "p",
-          asset.receipt.review === "reviewed"
-            ? "Source content and rights reviewed."
-            : "Source content and rights need review.",
-          "pack-panel-hint",
-        ));
-        const actions = node("div", undefined, "pack-inline-actions");
-        actions.append(actionButton("Preview original", () => {
-          void previewIcon(asset.assetId, "original");
-        }, { disabled: Boolean(busy) || asset.safety.status !== "passing" }));
-        if (snapshot.candidate?.packageContentHash) {
-          actions.append(actionButton("Preview packaged icon", () => {
-            void previewIcon(asset.assetId, "packaged");
-          }, { disabled: Boolean(busy) || !asset.selected || asset.safety.status !== "passing" }));
+    const scopeActions = node("div", undefined, "pack-icon-scope-actions");
+    scopeActions.append(
+      actionButton("Refresh draft", () => { void refreshIconWorkspace(); }, {
+        disabled: Boolean(busy), focusKey: "refresh-icon-workspace",
+      }),
+      actionButton("Review rights", () => {
+        openIconRightsReview(snapshot.assets.filter((asset) => asset.selected)
+          .map((asset) => asset.assetId));
+        if (!iconRightsSheetAssetIds.length && iconInspectedAssetId) {
+          openIconRightsReview([iconInspectedAssetId]);
         }
-        row.append(actions);
-        list.append(row);
-      }
-      sourcePanel.append(list);
-
-      if (totalPages > 1) {
-        const pager = node("div", undefined, "pack-inline-actions");
-        pager.append(actionButton("Previous page", () => {
-          iconPageIndex = Math.max(0, currentPage - 1);
-          render();
-        }, { disabled: currentPage === 0 }));
-        pager.append(node("span", `Page ${currentPage + 1} of ${totalPages}`, "pack-panel-hint"));
-        pager.append(actionButton("Next page", () => {
-          iconPageIndex = Math.min(totalPages - 1, currentPage + 1);
-          render();
-        }, { disabled: currentPage >= totalPages - 1 }));
-        sourcePanel.append(pager);
-      }
+        renderIconWorkspace(host);
+      }, { disabled: !snapshot.assets.length, focusKey: "review-icon-rights" }),
+    );
+    scope.append(badges, scopeActions);
+    const references = node("div", undefined, "pack-reference-chips");
+    for (const reference of normalizedIconReferences(snapshot)) {
+      references.append(node("span", reference, "pack-reference-chip"));
+    }
+    scope.append(references);
     }
 
-    if (iconPreview) {
-      const asset = snapshot.assets.find((entry) => entry.assetId === iconPreview!.assetId);
-      if (asset) {
-        const preview = node("figure", undefined, "pack-icon-preview");
-        const image = node("img");
-        image.src = iconPreview.dataUrl;
-        image.alt = `Inert preview of ${asset.name}`;
-        image.loading = "lazy";
-        preview.append(image, node("figcaption",
-          `${asset.name} · ${iconPreview.variant === "packaged" ? "packaged" : "original"} preview`));
-        sourcePanel.append(preview);
-      }
-    }
-    primary.append(sourcePanel);
-
-    const selectedAssets = snapshot.assets.filter((asset) => asset.selected);
-    const rightsComplete = selectedAssets.length > 0 &&
-      selectedAssets.every((asset) => asset.receipt.review === "reviewed" &&
-        asset.receipt.rights.status === "reviewed" && asset.rightsLicenseHash !== null);
-    if (selectedAssets.length) {
-      const rightsPanel = node("section", undefined, "pack-panel");
-      heading(rightsPanel, "pack-icon-rights-title", "Review source rights");
-      rightsPanel.append(node(
-        "p",
-        "Review the source content and license terms for each selected icon. Record the permitted use and attribution.",
-        "pack-panel-hint",
-      ));
-      const rightsReviewButtons: Array<{
-        button: HTMLButtonElement;
-        assetId: string;
-        reason: HTMLElement;
-      }> = [];
-      const rightsReason = (assetId: string) => {
-        if (busy) return `Wait for the current action: ${busy}`;
-        if (latestAcceptedIconChange("review-rights", assetId)?.kind !== "review-rights") {
-          return "Enter these rights in the Canvas or Pack Chat and accept the change.";
-        }
-        if (!iconContentReviewed) return "Review the source content and confirm Pack use.";
-        if (!iconAllowPackAsset) return "Confirm that you can include this icon in the Pack.";
-        return "";
-      };
-      const updateRightsReviewButtons = () => {
-        for (const item of rightsReviewButtons) {
-          const reason = rightsReason(item.assetId);
-          item.button.disabled = Boolean(reason);
-          item.reason.textContent = reason;
-          item.reason.hidden = !reason;
-        }
-      };
-      const contentReviewed = node("label", undefined, "pack-check-field");
-      const contentCheckbox = node("input");
-      contentCheckbox.type = "checkbox";
-      contentCheckbox.checked = iconContentReviewed;
-      contentCheckbox.disabled = Boolean(busy);
-      contentCheckbox.addEventListener("change", () => {
-        iconContentReviewed = contentCheckbox.checked;
-        updateRightsReviewButtons();
-      });
-      contentReviewed.append(contentCheckbox, node("span", "I reviewed the source content and terms."));
-      rightsPanel.append(contentReviewed);
-      const allowPackAsset = node("label", undefined, "pack-check-field");
-      const allowCheckbox = node("input");
-      allowCheckbox.type = "checkbox";
-      allowCheckbox.checked = iconAllowPackAsset;
-      allowCheckbox.disabled = Boolean(busy);
-      allowCheckbox.addEventListener("change", () => {
-        iconAllowPackAsset = allowCheckbox.checked;
-        updateRightsReviewButtons();
-      });
-      allowPackAsset.append(allowCheckbox, node("span", "I can include this icon in the Pack."));
-      rightsPanel.append(allowPackAsset);
-      const visibleSelectedAssets = selectedAssets.slice(0, iconPageSize);
-      if (selectedAssets.length > iconPageSize) {
-        rightsPanel.append(node(
-          "p",
-          `Showing rights for the first ${visibleSelectedAssets.length} of ${selectedAssets.length} selected icons.`,
-          "pack-panel-hint",
-        ));
-      }
-      for (const asset of visibleSelectedAssets) {
-        const change = latestAcceptedIconChange("review-rights", asset.assetId);
-        rightsPanel.append(node("h3", asset.name));
-        const key = `icon:rights:${asset.assetId}`;
-        const rightsCanvas = node("div", undefined, "pack-bound-canvas");
-        rightsCanvas.setAttribute("aria-label", `Rights values for ${asset.name}`);
-        const empty = emptyPackChatCanvasChange(key);
-        appendPackChatCanvasField(rightsCanvas, key, "licenseText", "License terms",
-          `icon-rights-license-${asset.assetId}`, true, change, empty);
-        appendPackChatCanvasField(rightsCanvas, key, "restrictions", "Permitted uses and restrictions",
-          `icon-rights-restrictions-${asset.assetId}`, true, change, empty);
-        appendPackChatCanvasField(rightsCanvas, key, "attribution", "Attribution",
-          `icon-rights-attribution-${asset.assetId}`, true, change, empty);
-        appendPackChatCanvasConflicts(rightsCanvas, key);
-        rightsPanel.append(rightsCanvas);
-        const reviewButton = actionButton(
-          `Record review for ${asset.name}`,
-          () => { void reviewIconRights(asset.assetId); },
-          {
-            disabled: Boolean(rightsReason(asset.assetId)),
-            focusKey: `review-icon-rights-${asset.assetId}`,
-          },
+    if (hasScopeDraft) {
+      const scopeFields = scope.querySelector<HTMLElement>(".pack-icon-scope-fields");
+      if (scopeFields) {
+        const currentDraft = packChatCanvasDrafts.get(
+          `${snapshot.workspaceId}:icon:brief`,
         );
-        const reason = node("p", rightsReason(asset.assetId), "pack-disabled-reason");
-        reason.hidden = !reason.textContent;
-        rightsReviewButtons.push({ button: reviewButton, assetId: asset.assetId, reason });
-        rightsPanel.append(reviewButton, reason);
+        for (const [field, focusKey] of [
+          ["sourceLabel", "icon-source-label"],
+          ["version", "icon-brief-version"],
+          ["intendedContents", "icon-brief-intended-contents"],
+          ["references", "icon-brief-references"],
+        ] as const) {
+          if (currentDraft?.fields.has(field)) continue;
+          const editor = Array.from(scopeFields.querySelectorAll<HTMLElement>(
+            "[data-pack-focus]",
+          )).find((element) => element.dataset.packFocus === focusKey);
+          const latest = currentIconBriefChange();
+          if (editor && latest) setText(
+            editor,
+            packChatCanvasFieldValue(latest, field),
+          );
+        }
+        for (const conflict of Array.from(scopeFields.querySelectorAll<HTMLElement>(
+          ".pack-canvas-conflict",
+        ))) conflict.remove();
+        for (const error of Array.from(scopeFields.querySelectorAll<HTMLElement>(
+          ".pack-notice-error",
+        ))) error.remove();
+        appendPackChatCanvasConflicts(scopeFields, "icon:brief");
       }
-      primary.append(rightsPanel);
     }
 
+    const proposed = [...(options.getPackChatState?.()?.changeSets ?? [])].reverse().find((item) =>
+      item.status === "proposed" && "change" in item &&
+      item.change.kind === "update-brief");
+    const previousProposal = scope.querySelector<HTMLElement>(".pack-canvas-change-proposal");
+    previousProposal?.remove();
+    if (proposed && "change" in proposed && proposed.change.kind === "update-brief") {
+      const proposal = node("section", undefined, "pack-canvas-change-proposal");
+      proposal.dataset.proposalId = proposed.changeSetId;
+      proposal.setAttribute("role", "status");
+      proposal.append(node("h3", "Pack Chat proposed a scope change"));
+      proposal.append(node("p", proposed.summary));
+      proposal.append(
+        actionButton("Accept change", () => {
+          const latest = iconSnapshot;
+          if (!latest) return;
+          void options.api.acceptPackChatChangeSet({
+            binding: iconWorkspaceBinding(latest), changeSetId: proposed.changeSetId,
+          }).then((state) => { options.onPackChatStateChange?.(state); renderIconWorkspace(host); });
+        }, { disabled: Boolean(busy) }),
+        actionButton("Reject", () => {
+          const latest = iconSnapshot;
+          if (!latest) return;
+          void options.api.rejectPackChatChangeSet({
+            binding: iconWorkspaceBinding(latest), changeSetId: proposed.changeSetId,
+          }).then((state) => { options.onPackChatStateChange?.(state); renderIconWorkspace(host); });
+        }, { disabled: Boolean(busy) }),
+      );
+      scope.append(proposal);
+    }
+
+    const status = ensureCanvasRegion(workbench, "icon-live-status", "section", "pack-icon-live-status");
+    status.replaceChildren();
     const task = snapshot.creationTask;
-    const taskPanel = node("section", undefined, "pack-panel");
-    heading(taskPanel, "pack-icon-task-title", "Create and check the Pack");
-    if (task) {
-      taskPanel.append(node(
-        "p",
-        task.message,
-        "pack-panel-hint",
-      ));
-      taskPanel.append(node("p", `Task status: ${task.status}`, "pack-muted"));
-      if (task.status === "running") {
-        taskPanel.append(actionButton("Stop checks", () => { void stopIconCreationTask(); }, {
-          disabled: Boolean(busy),
-          focusKey: "stop-icon-checks",
+    if (snapshot.assets.length === 0 || snapshot.intakeProgress || task?.status === "running") {
+      status.hidden = false;
+      const inventory = snapshot.discoveredInventory;
+      const webReference = snapshot.references.find((reference) => /^https?:/u.test(reference.url))?.url;
+      const acquisitionChoice = [...(options.getPackChatState?.()?.messages ?? [])].reverse().find((message) =>
+        message.choice?.status === "pending")?.choice;
+      if (snapshot.intakeProgress) {
+        heading(status, "pack-icon-live-title", `Downloading ${snapshot.intakeProgress.acquired.toLocaleString()} of ${snapshot.intakeProgress.total.toLocaleString()} icons`);
+        status.append(node("p", `Source: ${snapshot.intakeProgress.sourceLabel}`, "pack-muted"));
+        const progress = node("progress");
+        progress.max = snapshot.intakeProgress.total;
+        progress.value = snapshot.intakeProgress.acquired;
+        progress.setAttribute("aria-label", `Downloaded ${snapshot.intakeProgress.acquired} of ${snapshot.intakeProgress.total} icons`);
+        status.append(progress);
+      } else if (task?.status === "running") {
+        heading(status, "pack-icon-live-title", "Building draft preview");
+        status.append(node("p", task.message, "pack-muted"));
+        const progress = node("progress");
+        progress.setAttribute("aria-label", "Building draft preview");
+        status.append(progress);
+      } else if (inventory || webReference || acquisitionChoice) {
+        heading(status, "pack-icon-live-title", "Awaiting download approval");
+        status.append(node("p", inventory?.pageUrl ?? webReference ?? currentIconBriefChange()?.sourceLabel ?? "Web source"));
+        if (inventory) {
+          const count = inventory.totalCount === inventory.uniqueContentCount
+            ? `${inventory.totalCount.toLocaleString()} icons found`
+            : `${inventory.totalCount.toLocaleString()} icons found · ${inventory.uniqueContentCount.toLocaleString()} unique`;
+          status.append(node("p", count, "pack-icon-live-count"));
+          if (inventory.partial || inventory.countGap !== null) {
+            status.append(node("p", `${inventory.countGap ?? Math.max(0, (inventory.expectedTotal ?? 0) - inventory.totalCount)} missing from the expected ${inventory.expectedTotal ?? inventory.totalCount} icons.`, "pack-notice-warning"));
+          }
+        }
+        status.append(actionButton("Review download in Pack Chat", () => {
+          options.onFocusPackChat?.("Review the icon download approval.");
+        }, { focusKey: "review-download-chat" }));
+      } else {
+        heading(status, "pack-icon-live-title", "Add icons from your device");
+        status.append(node("p", "Set the icon source, then choose the original files.", "pack-muted"));
+      }
+      if (task?.status === "running") {
+        status.append(actionButton("Stop", () => { void stopIconCreationTask(); }, {
+          focusKey: "stop-icon-creation",
         }));
       }
+      if (snapshot.assets.length === 0) {
+        const local = node("details", undefined, "pack-local-import");
+        local.append(node("summary", snapshot.references.length ? "Import local files instead" : "Local files"));
+        const source = currentIconSourceChange()?.sourceLabel.trim() ?? "";
+        local.append(node("p", source ? `Source: ${source}` : "Set Icon source before choosing files.", "pack-disabled-reason"));
+        local.append(actionButton("Choose icon files", () => { void addIconFiles(); }, {
+          disabled: Boolean(busy) || !source, focusKey: "choose-icon-files",
+        }));
+        status.append(local);
+      }
+      workbench.classList.add("is-empty");
     } else {
-      taskPanel.append(node(
-        "p",
-        "The task checks original files, applies the SVG identity transform, and records the validation results.",
-        "pack-panel-hint",
-      ));
+      status.hidden = true;
+      workbench.className = workbench.className
+        .split(/\s+/u).filter((name) => name && name !== "is-empty").join(" ");
     }
-    taskPanel.append(actionButton(
-      snapshot.candidate ? "Refresh icon Pack checks" : "Create icon Pack",
-      () => { void startIconCreationTask(); },
-      {
-        appearance: "primary",
-        disabled: Boolean(busy) || !selectedAssets.length || !rightsComplete || task?.status === "running",
-        focusKey: "start-icon-creation",
-      },
-    ));
-    if (!selectedAssets.length || !rightsComplete || task?.status === "running" || busy) {
-      taskPanel.append(node(
-        "p",
-        busy ? `Wait for the current action: ${busy}.`
-          : task?.status === "running" ? "Wait for the current checks to finish."
-          : !selectedAssets.length ? "Select at least one original icon before creating the Pack."
-          : "Record source rights for every selected icon before creating the Pack.",
-        "pack-disabled-reason",
-      ));
-    }
-    if (snapshot.candidate) {
-      taskPanel.append(node(
-        "p",
-        `Candidate: ${snapshot.candidate.output.identity.name} · ${snapshot.candidate.output.identity.version}`,
-        "pack-panel-hint",
-      ));
-      const checks = node("ul", undefined, "pack-icon-checks");
-      for (const check of snapshot.candidate.validation) {
-        const item = node("li", undefined, `pack-icon-check pack-icon-check-${check.status}`);
-        item.append(node("strong", `${check.check}: ${check.status}`));
-        if (check.reason) item.append(node("p", check.reason));
-        if (check.evidencePaths.length) {
-          item.append(node("p", `Evidence files: ${check.evidencePaths.length}`, "pack-panel-hint"));
-        }
-        checks.append(item);
-      }
-      taskPanel.append(checks);
-      if (snapshot.findings.length) {
-        const findings = node("ul", undefined, "pack-findings");
-        for (const finding of snapshot.findings) findings.append(node("li", finding.message));
-        taskPanel.append(findings);
-      }
-      const passed = snapshot.candidate.status === "validated-candidate" &&
-        snapshot.candidate.validation.every((check) => check.status === "passing") &&
-        snapshot.candidate.packageContentHash !== null;
-      taskPanel.append(actionButton("Accept this exact version into the Pack library", () => {
-        void acceptIconCollection();
-      }, {
-        appearance: "primary",
-        disabled: Boolean(busy) || !passed,
-        focusKey: "accept-icon-collection",
-      }));
-      if (busy) {
-        taskPanel.append(node("p", `Wait for the current action: ${busy}.`, "pack-disabled-reason"));
-      } else if (!passed) {
-        taskPanel.append(node(
-          "p",
-          snapshot.candidate.validation.some((check) => check.status !== "passing")
-            ? "Resolve each blocked check, then create the Pack again."
-            : "Create the Pack again to produce a validated package.",
-          "pack-disabled-reason",
-        ));
-      } else {
-        taskPanel.append(node(
-          "p",
-          `Accept package ${snapshot.candidate.packageContentHash} into the Pack library.`,
-          "pack-panel-hint",
-        ));
-      }
-    }
-    primary.append(taskPanel);
 
-    const checksPassed = Boolean(snapshot.candidate &&
-      snapshot.candidate.status === "validated-candidate" &&
-      snapshot.candidate.validation.every((check) => check.status === "passing") &&
-      snapshot.candidate.packageContentHash !== null);
-    const guidance = node("section", undefined, "pack-panel pack-icon-guidance");
-    heading(guidance, "pack-icon-guidance-title", "Next step");
-    if (!snapshot.assets.length) {
-      guidance.append(node("p", "Stage 1 of 4 · Add original icon files.", "pack-panel-hint"));
-      guidance.append(node("p", "Enter a source name or address, then choose the original files.", "pack-panel-hint"));
-    } else if (!selectedAssets.length) {
-      guidance.append(node("p", "Stage 2 of 4 · Select icons and review their source rights.", "pack-panel-hint"));
-      guidance.append(node("p", "Enter the icon's source rights in the Canvas or Pack Chat, then accept the change.",
-        "pack-panel-hint"));
-    } else if (!rightsComplete) {
-      guidance.append(node("p", "Stage 2 of 4 · Review the selected icons and record their rights.", "pack-panel-hint"));
-      guidance.append(node("p", "Complete the source terms, permitted uses, attribution, and confirmations.", "pack-panel-hint"));
-    } else if (!checksPassed) {
-      guidance.append(node("p", "Stage 3 of 4 · Create the package and run its checks.", "pack-panel-hint"));
-      guidance.append(node("p", task?.status === "running"
-        ? "Wait for the current checks to finish."
-        : "Create the icon Pack to package the reviewed original files.", "pack-panel-hint"));
-    } else {
-      guidance.append(node("p", "Stage 4 of 4 · Accept the exact saved library version.", "pack-panel-hint"));
-      guidance.append(node("p", `Package hash: ${snapshot.candidate!.packageContentHash}`, "pack-panel-hint"));
+    const columns = ensureCanvasRegion(workbench, "icon-columns", "div", "pack-workspace-columns pack-icon-columns");
+    columns.hidden = snapshot.assets.length === 0;
+    const primary = ensureCanvasRegion(columns, "icon-primary", "div", "pack-primary-column pack-icon-gallery-column");
+    const review = ensureCanvasRegion(columns, "icon-review", "aside", "pack-review-column");
+    const primaryScrollTop = primary.scrollTop ?? 0;
+    const reviewScrollTop = review.scrollTop ?? 0;
+    const persistentSearchInput = Array.from(host.querySelectorAll<HTMLElement>("[data-pack-focus]"))
+      .find((element) => element.dataset.packFocus === "icon-search") as HTMLInputElement | undefined;
+    let gallery = Array.from(primary.children).find((child) =>
+      (child as HTMLElement).dataset.canvasKey === "icon-gallery") as HTMLElement | undefined;
+    for (const child of Array.from(primary.children)) {
+      if (child !== gallery) child.remove();
     }
-    if (busy) guidance.append(node("p", `Current action: ${busy}`, "pack-disabled-reason"));
-    if (!task) {
-      guidance.append(node("p", "Each file, selection, and rights review saves to this draft.", "pack-panel-hint"));
+    review.replaceChildren();
+    if (snapshot.assets.length) {
+      const selectedAssets = snapshot.assets.filter((asset) => asset.selected);
+      const filtered = filteredIconAssets(snapshot);
+      const categories = new Map<string, number>();
+      for (const asset of snapshot.assets) {
+        const category = iconCategoryName(asset);
+        categories.set(category, (categories.get(category) ?? 0) + 1);
+      }
+      if (iconCategory !== "All" && !categories.has(iconCategory)) iconCategory = "All";
+      const toolbar = node("section", undefined, "pack-icon-toolbar");
+      toolbar.dataset.canvasKey = "icon-toolbar";
+      const searchWrap = node("div", undefined, "pack-icon-search");
+      let searchInput = persistentSearchInput;
+      if (!searchInput) {
+        searchInput = document.createElement("input");
+        searchInput.type = "search";
+        searchInput.placeholder = "Filter icons by name";
+        searchInput.setAttribute("aria-label", "Filter icons by name");
+        searchInput.dataset.packFocus = "icon-search";
+        searchInput.addEventListener("input", () => {
+          const start = searchInput?.selectionStart ?? null;
+          const end = searchInput?.selectionEnd ?? null;
+          iconSearchQuery = searchInput!.value;
+          iconVisibleLimit = 120;
+          renderIconWorkspace(host);
+          searchInput?.focus();
+          if (start !== null && end !== null) searchInput?.setSelectionRange(start, end);
+        });
+      }
+      searchInput.value = iconSearchQuery;
+      searchWrap.append(searchInput);
+      if (iconSearchQuery) {
+        const clear = actionButton("Clear filter", () => {
+          iconSearchQuery = "";
+          renderIconWorkspace(host);
+          searchInput?.focus();
+        }, { focusKey: "clear-icon-search" });
+        searchWrap.append(clear);
+      }
+      toolbar.append(searchWrap, node("span", `Showing ${Math.min(iconVisibleLimit, filtered.length).toLocaleString()} of ${filtered.length.toLocaleString()} icons`, "pack-panel-hint"));
+      const selectionButton = actionButton(
+        iconSearchQuery || iconCategory !== "All"
+          ? `Select ${filtered.length.toLocaleString()} matching`
+          : `Select all ${snapshot.assets.length.toLocaleString()}`,
+        () => {
+          const next = new Set(selectedAssets.map((asset) => asset.assetId));
+          for (const asset of filtered) next.add(asset.assetId);
+          void selectIconAssetIds([...next], true);
+        },
+        { disabled: Boolean(busy) || filtered.length === 0 },
+      );
+      toolbar.append(selectionButton);
+      if (selectedAssets.length) toolbar.append(actionButton("Clear selection", () => {
+        void selectAllIconAssets(false);
+      }, { disabled: Boolean(busy) }));
+      toolbar.append(actionButton(
+        snapshot.candidate ? "Rebuild draft preview" : "Build draft preview",
+        () => { void startIconCreationTask(); },
+        { appearance: "primary", disabled: Boolean(busy) || task?.status === "running" || !selectedAssets.length },
+      ));
+      if (gallery) primary.insertBefore(toolbar, gallery);
+      else primary.append(toolbar);
+
+      const chips = node("div", undefined, "pack-icon-category-chips");
+      const categoriesWithCounts = [["All", snapshot.assets.length], ...[...categories].sort()] as Array<[string, number]>;
+      for (const [category, count] of categoriesWithCounts) {
+        const chip = actionButton(`${category} ${count.toLocaleString()}`, () => {
+          iconCategory = category;
+          iconVisibleLimit = 120;
+          renderIconWorkspace(host);
+        });
+        chip.className = `${chip.className} pack-category-chip${iconCategory === category ? " is-active" : ""}`;
+        chip.setAttribute("aria-pressed", String(iconCategory === category));
+        chips.append(chip);
+      }
+      if (gallery) primary.insertBefore(chips, gallery);
+      else primary.append(chips);
+
+      if (!gallery) {
+        gallery = node("div", undefined, "pack-icon-grid");
+        gallery.dataset.canvasKey = "icon-gallery";
+      }
+      const reconciledTiles: HTMLElement[] = [];
+      for (const asset of filtered.slice(0, iconVisibleLimit)) {
+        let tile = iconTileNodes.get(asset.assetId);
+        if (!tile) {
+          tile = node("article", undefined, "pack-icon-tile");
+          tile.dataset.iconId = asset.assetId;
+          const inspect = node("button", undefined, "pack-icon-inspect-button");
+          inspect.type = "button";
+          inspect.dataset.packFocus = `icon-inspect:${asset.assetId}`;
+          const preview = node("span", undefined, "pack-icon-tile-preview");
+          const image = node("img");
+          image.alt = "";
+          image.loading = "lazy";
+          preview.append(image);
+          inspect.append(preview, node("span", undefined, "pack-icon-tile-name"));
+          const checkbox = node("input");
+          checkbox.type = "checkbox";
+          checkbox.dataset.packFocus = `icon-select:${asset.assetId}`;
+          tile.append(inspect, checkbox);
+          inspect.addEventListener("click", () => {
+            const assetId = tile!.dataset.iconId!;
+            const variant = iconSnapshot?.candidate?.packageContentHash
+              ? "packaged"
+              : "original";
+            iconInspectedAssetId = assetId;
+            iconPreviewVariant = variant;
+            void previewIcon(assetId, variant);
+            renderIconWorkspace(host);
+          });
+          checkbox.addEventListener("change", () => {
+            void selectIconAssets(asset.assetId, checkbox.checked);
+          });
+          iconTileNodes.set(asset.assetId, tile);
+        }
+        tile.className = `pack-icon-tile${asset.selected ? " is-selected" : ""}${iconInspectedAssetId === asset.assetId ? " is-inspected" : ""}`;
+        const inspect = tile.querySelector<HTMLButtonElement>("button")!;
+        inspect.dataset.packFocus = `icon-inspect:${asset.assetId}`;
+        inspect.setAttribute("aria-label", `Inspect ${iconDisplayName(asset)}`);
+        const image = tile.querySelector<HTMLImageElement>("img")!;
+        tile.dataset.thumbnailKey = thumbnailKey(snapshot, asset);
+        if (!image.src && asset.selected && asset.safety.status === "passing") {
+          requestIconThumbnail(snapshot, asset, image);
+        }
+        setText(tile.querySelector<HTMLElement>(".pack-icon-tile-name")!, iconDisplayName(asset));
+        const checkbox = tile.querySelector<HTMLInputElement>("input")!;
+        checkbox.dataset.packFocus = `icon-select:${asset.assetId}`;
+        checkbox.checked = asset.selected;
+        checkbox.disabled = Boolean(busy);
+        checkbox.setAttribute("aria-label", `Select ${iconDisplayName(asset)}`);
+        reconciledTiles.push(tile);
+      }
+      reconcileIconGallery(gallery, reconciledTiles);
+      if (gallery.parentElement !== primary) primary.append(gallery);
+      if (filtered.length > iconVisibleLimit) {
+        primary.append(actionButton(`Show ${Math.min(120, filtered.length - iconVisibleLimit)} more`, () => {
+          iconVisibleLimit += 120;
+          renderIconWorkspace(host);
+        }, { focusKey: "show-more-icons" }));
+      }
+
+      if (iconInspectedAssetId) {
+        const asset = snapshot.assets.find((item) => item.assetId === iconInspectedAssetId);
+        if (asset) renderIconInspector(review, snapshot, asset, host);
+      }
+      if (iconRightsSheetAssetIds.length) renderIconRightsSheet(review, snapshot, host);
+      review.hidden = !iconInspectedAssetId && !iconRightsSheetAssetIds.length;
+      if (!review.hidden) review.className = "pack-review-column is-open";
+      else review.className = "pack-review-column is-collapsed";
+
+      if (task?.status === "running" || task) {
+        const taskStatus = node("section", undefined, "pack-icon-task-status");
+        taskStatus.append(node("p", task.message, "pack-muted"));
+        if (task.status === "running") {
+          taskStatus.append(actionButton("Stop", () => { void stopIconCreationTask(); }, {
+            focusKey: "stop-icon-creation-gallery",
+          }));
+        }
+        primary.prepend(taskStatus);
+      }
+      if (snapshot.candidate) {
+        const acceptance = node("section", undefined, "pack-icon-acceptance");
+        const selectedReviewed = selectedAssets.length > 0 && selectedAssets.every((asset) =>
+          asset.receipt.review === "reviewed" && asset.receipt.rights.status === "reviewed" &&
+          asset.rightsLicenseHash !== null);
+        const checksPassed = snapshot.candidate.status === "validated-candidate" &&
+          snapshot.candidate.validation.every((check) => check.status === "passing") &&
+          snapshot.candidate.packageContentHash !== null;
+        acceptance.append(actionButton("Accept to library", () => { void acceptIconCollection(); }, {
+          appearance: "primary",
+          disabled: Boolean(busy) || !checksPassed || !selectedReviewed,
+          focusKey: "accept-icon-collection",
+        }));
+        acceptance.append(node("p", checksPassed && selectedReviewed
+          ? "This exact version is ready for the library."
+          : !checksPassed
+            ? "Build a draft preview and resolve each failed check."
+            : "Complete rights review for the selected icons.", "pack-disabled-reason"));
+        primary.append(acceptance);
+      }
+        primary.scrollTop = primaryScrollTop;
+        review.scrollTop = reviewScrollTop;
     }
-    review.append(guidance);
-    columns.append(primary, review);
-    host.append(columns);
   }
 
-  function updatePackPreviewLayout(): void {
+  function renderIconInspector(
+    host: HTMLElement,
+    snapshot: PackIconCollectionWorkspaceSnapshotV2,
+    asset: PackIconCollectionWorkspaceSnapshotV2["assets"][number],
+    workspaceHost: HTMLElement,
+  ): void {
+    const inspector = node("section", undefined, "pack-icon-inspector");
+    const header = node("div", undefined, "pack-icon-inspector-header");
+    header.append(node("h2", "Inspector"));
+    header.append(actionButton("Close inspector", () => {
+      iconInspectedAssetId = null;
+      renderIconWorkspace(workspaceHost);
+    }, { focusKey: "close-icon-inspector" }));
+    inspector.append(header, node("h3", iconDisplayName(asset)));
+    if (asset.selected && asset.safety.status === "passing") {
+      const variants = node("div", undefined, "pack-icon-variant-toggle");
+      variants.append(actionButton("Original", () => {
+        iconPreviewVariant = "original";
+        void previewIcon(asset.assetId, "original");
+      }, { disabled: iconPreviewVariant === "original" }));
+      if (snapshot.candidate?.packageContentHash) variants.append(actionButton("Packaged", () => {
+        iconPreviewVariant = "packaged";
+        void previewIcon(asset.assetId, "packaged");
+      }, { disabled: iconPreviewVariant === "packaged" }));
+      inspector.append(variants);
+    }
+    const previews = node("div", undefined, "pack-icon-cue-previews");
+    for (const size of [16, 24, 32]) {
+      const preview = node("div", undefined, "pack-icon-cue-preview");
+      const image = node("img");
+      image.alt = "";
+      image.width = size;
+      image.height = size;
+      if (iconPreview?.assetId === asset.assetId && iconPreview.variant === iconPreviewVariant) {
+        image.src = iconPreview.dataUrl;
+      } else if (iconPreviewVariant === "original" &&
+          asset.selected && asset.safety.status === "passing") {
+        requestIconThumbnail(snapshot, asset, image);
+      }
+      preview.append(node("span", `${size}px`), image);
+      previews.append(preview);
+    }
+    inspector.append(previews);
+    const source = snapshot.sources.find((item) => item.sourceId === asset.sourceId);
+    const meta = node("dl", undefined, "pack-icon-metadata");
+    for (const [label, value] of [
+      ["Category", iconCategoryName(asset)],
+      ["Source", source?.name ?? asset.sourceId],
+      ["Format", asset.mime.replace("image/", "").toUpperCase()],
+      ["Safe preview", asset.safety.status === "passing" ? "Available" : "Blocked"],
+    ]) {
+      meta.append(node("dt", label), node("dd", value));
+    }
+    inspector.append(meta);
+    const details = node("details", undefined, "pack-icon-details");
+    details.append(node("summary", "File details"));
+    details.append(node("p", `Stable ID: ${asset.stableId ?? asset.assetId}`));
+    details.append(node("p", `SHA-256: ${asset.receipt.sha256}`));
+    details.append(node("p", `Size: ${asset.receipt.byteCount.toLocaleString()} bytes`));
+    inspector.append(details);
+    inspector.append(actionButton("Review rights", () => {
+      openIconRightsReview([asset.assetId]);
+      renderIconWorkspace(workspaceHost);
+    }, { focusKey: `review-rights-${asset.assetId}` }));
+    host.append(inspector);
+  }
+
+  function renderIconRightsSheet(
+    host: HTMLElement,
+    snapshot: PackIconCollectionWorkspaceSnapshotV2,
+    workspaceHost: HTMLElement,
+  ): void {
+    const assetIds = iconRightsSheetAssetIds.filter((assetId) =>
+      snapshot.assets.some((asset) => asset.assetId === assetId));
+    const sheet = node("section", undefined, "pack-icon-rights-sheet");
+    const header = node("div", undefined, "pack-icon-inspector-header");
+    header.append(node("h2", "Rights review"));
+    header.append(actionButton("Close rights review", () => {
+      iconRightsSheetAssetIds = [];
+      renderIconWorkspace(workspaceHost);
+    }, { focusKey: "close-rights-review" }));
+    const coveredAssets = snapshot.assets.filter((asset) => assetIds.includes(asset.assetId));
+    const sources = new Map(coveredAssets.map((asset) => [
+      asset.sourceId,
+      snapshot.sources.find((source) => source.sourceId === asset.sourceId),
+    ]));
+    sheet.append(header, node("p", assetIds.length === 1
+      ? `Review rights for ${iconDisplayName(snapshot.assets.find((asset) => asset.assetId === assetIds[0])!)}`
+      : `Apply one rights declaration to ${assetIds.length} selected icons.`));
+    const coverage = node("section", undefined, "pack-icon-rights-coverage");
+    coverage.append(node("h3", "Covered icons"));
+    const names = node("ul");
+    for (const asset of coveredAssets.slice(0, 20)) names.append(node("li", iconDisplayName(asset)));
+    coverage.append(names);
+    if (coveredAssets.length > 20) {
+      const remaining = node("details");
+      remaining.append(node(
+        "summary",
+        `Show remaining ${coveredAssets.length - 20} icons`,
+      ));
+      const remainingNames = node("ul");
+      for (const asset of coveredAssets.slice(20)) {
+        remainingNames.append(node("li", iconDisplayName(asset)));
+      }
+      remaining.append(remainingNames);
+      coverage.append(remaining);
+    }
+    coverage.append(node("h3", sources.size === 1 ? "Source" : "Sources"));
+    const sourceList = node("ul");
+    for (const [sourceId, source] of sources) {
+      sourceList.append(node("li",
+        `${source?.name ?? sourceId} — ${source?.locator.value ?? "Locator unavailable"}`));
+    }
+    coverage.append(sourceList);
+    if (sources.size > 1) {
+      coverage.append(node(
+        "p",
+        "Review one source at a time before recording shared rights.",
+        "pack-notice-warning",
+      ));
+      const sourceActions = node("div", undefined, "pack-icon-rights-source-actions");
+      for (const [sourceId, source] of sources) {
+        const ids = coveredAssets.filter((asset) => asset.sourceId === sourceId).map((asset) => asset.assetId);
+        sourceActions.append(actionButton(
+          `Review ${source?.name ?? sourceId} (${ids.length} ${ids.length === 1 ? "icon" : "icons"})`,
+          () => {
+            openIconRightsReview(ids);
+            renderIconWorkspace(workspaceHost);
+          },
+        ));
+      }
+      coverage.append(sourceActions);
+    }
+    sheet.append(coverage);
+    const addField = (label: string, value: string, multiline: boolean, onInput: (value: string) => void) => {
+      const field = textField(label, value, { multiline, focusKey: `rights-${label.toLowerCase().replaceAll(" ", "-")}` });
+      field.input.id = `rights-${label.toLowerCase().replaceAll(" ", "-")}`;
+      field.input.placeholder = label;
+      field.input.addEventListener("input", () => onInput(field.input.value));
+      sheet.append(field.label);
+    };
+    addField("License terms", iconRightsLicenseText, true, (value) => { iconRightsLicenseText = value; });
+    addField("Permitted uses and restrictions", iconRightsRestrictions, true, (value) => { iconRightsRestrictions = value; });
+    addField("Attribution", iconRightsAttribution, false, (value) => { iconRightsAttribution = value; });
+    for (const [label, checked, update] of [
+      ["I reviewed the source content and terms.", iconContentReviewed, (value: boolean) => { iconContentReviewed = value; }],
+      ["I can include these icons in the Pack.", iconAllowPackAsset, (value: boolean) => { iconAllowPackAsset = value; }],
+    ] as const) {
+      const row = node("label", undefined, "pack-check-field");
+      const checkbox = node("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = checked;
+      checkbox.addEventListener("change", () => { update(checkbox.checked); });
+      row.append(checkbox, node("span", label));
+      sheet.append(row);
+    }
+    const recordRights = actionButton(assetIds.length === 1 ? "Record icon rights" : "Record group rights", () => {
+      void reviewIconRightsGroup(assetIds);
+    }, {
+      appearance: "primary",
+      disabled: Boolean(busy) || sources.size !== 1 || !assetIds.length || !iconContentReviewed || !iconAllowPackAsset ||
+        !iconRightsLicenseText.trim() || !iconRightsRestrictions.trim() || !iconRightsAttribution.trim(),
+      focusKey: "record-group-rights",
+    });
+    const refreshRightsButton = () => {
+      recordRights.disabled = Boolean(busy) || !assetIds.length || !iconContentReviewed ||
+        sources.size !== 1 ||
+        !iconAllowPackAsset || !iconRightsLicenseText.trim() ||
+        !iconRightsRestrictions.trim() || !iconRightsAttribution.trim();
+    };
+    for (const checkbox of Array.from(sheet.querySelectorAll<HTMLInputElement>("input[type='checkbox']"))) {
+      checkbox.addEventListener("change", refreshRightsButton);
+    }
+    for (const input of Array.from(sheet.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea"))) {
+      input.addEventListener("input", refreshRightsButton);
+    }
+    sheet.append(recordRights);
+    host.append(sheet);
+  }  function updatePackPreviewLayout(): void {
     if (previewLayoutPending) return;
     previewLayoutPending = true;
     const report = () => {
@@ -3520,7 +4174,9 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       const hasPendingCanvasEdits = Boolean(
         iconSnapshot && hasUnsavedPackChatCanvasDrafts(iconSnapshot.workspaceId),
       );
-      heading(dialog, "pack-close-confirm-title", "Leave icon Pack setup?");
+      heading(dialog, "pack-close-confirm-title", iconSnapshot
+        ? "Leave icon Pack draft?"
+        : "Leave icon Pack setup?");
       dialog.append(node(
         "p",
         iconSnapshot
@@ -4137,7 +4793,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       );
     } else {
       capture.append(
-        node("p", "Capture rights are not confirmed.", "pack-panel-hint"),
+        node("p", "Describe the capture rights before acceptance.", "pack-panel-hint"),
         actionButton("Describe capture rights in Pack Chat", () =>
           options.onFocusPackChat?.("Describe the license, permitted uses, restrictions, and attribution for this capture."),
         { disabled: Boolean(busy) || !options.onFocusPackChat }),
@@ -5011,6 +5667,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       await options.api.closePackIconCollection(iconWorkspaceBinding(snapshot));
       if (!mounted || iconGeneration !== token || iconSnapshot?.workspaceId !== snapshot.workspaceId) return;
       iconSnapshot = null;
+      resetWorkspaceEphemeralState();
       options.onWorkspaceChange?.(null);
       iconPreview = null;
       iconMode = false;
@@ -5058,6 +5715,7 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
       if (!mounted || generation !== tokenGeneration || current?.workspaceId !== workspaceId) return;
       closedWorkspaceIds.add(workspaceId);
       current = null;
+      resetWorkspaceEphemeralState();
       createOpen = false;
       selectedKind = null;
       iconMode = false;
@@ -5156,6 +5814,12 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   render();
   const dispose = () => {
     mounted = false;
+    for (const url of iconThumbnailUrls.values()) {
+      if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+    }
+    iconThumbnailUrls.clear();
+    iconThumbnailRequests.clear();
+    iconTileNodes.clear();
     generation += 1;
     iconGeneration += 1;
     options.registerExitGuard?.(null);
@@ -5190,12 +5854,29 @@ export function mountPackCreator(root: HTMLElement, options: PackCreatorOptions)
   dispose.openWorkspace = (snapshot: PackWorkspaceSnapshotV1 | PackIconCollectionWorkspaceSnapshotV2) => {
     generation += 1;
     iconGeneration += 1;
+    if (
+      (current && current.workspaceId !== snapshot.workspaceId) ||
+      (iconSnapshot && iconSnapshot.workspaceId !== snapshot.workspaceId)
+    ) resetWorkspaceEphemeralState();
     if (snapshot.schemaVersion === 2) {
+      if (current) current = null;
       if (iconSnapshot !== snapshot) installIconSnapshot(snapshot);
     } else {
+      if (iconSnapshot) iconSnapshot = null;
       if (current !== snapshot) initializeOperationWorkspace(snapshot, "saved", generation);
     }
     render();
+  };
+  dispose.openIconRightsReview = (assetId: string) => {
+    if (!iconSnapshot?.assets.some((asset) => asset.assetId === assetId)) return false;
+    openIconRightsReview([assetId]);
+    render();
+    window.setTimeout(() => {
+      Array.from(root.querySelectorAll<HTMLElement>("[data-pack-focus]"))
+        .find((element) => element.dataset.packFocus === "rights-license-terms")
+        ?.focus({ preventScroll: false });
+    }, 0);
+    return true;
   };
   dispose.flushCanvasEdits = flushCanvasEdits;
   return dispose;

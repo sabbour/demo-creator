@@ -535,6 +535,7 @@ test("full-library 1,466-distinct-SVG intake saves, reopens, validates, reviews 
       pageUrl: `https://iconcloud.example/azure/page-${pageNum}`,
       sourceUrl: null,
       mime: "image/svg+xml" as const,
+      categoryPath: ["Azure"],
       bytes: new Uint8Array(svgBytes),
     };
   });
@@ -584,6 +585,7 @@ test("full-library 1,466-distinct-SVG intake saves, reopens, validates, reviews 
     })),
   });
   assert.equal(acquired.assets.length, totalIcons);
+  assert.equal(acquired.assets[0]?.category, "Azure");
   assert.ok(progressEvents.includes(totalIcons));
   assert.equal(acquired.intakeProgress, null);
 
@@ -662,11 +664,13 @@ test("failed, unsafe, duplicate, or cancelled full-library intake preserves prio
 
   let mode: "unsafe-svg" | "changed-identity" | "cancel" = "unsafe-svg";
   const controller = new AbortController();
+  const progressSnapshots: Array<number | null> = [];
   const service = new PackIconCollectionWorkspaceService({
     store,
     library,
     chooseSourceFiles: async () => [],
     acquireBrowserInventory: async (_window, request, options) => {
+      options?.onProgress?.(1, 1);
       if (mode === "cancel") {
         controller.abort();
         if (options?.signal?.aborted) throw new Error("Icon acquisition was cancelled.");
@@ -688,7 +692,9 @@ test("failed, unsafe, duplicate, or cancelled full-library intake preserves prio
       }));
     },
     decodeImage: () => ({ width: 32, height: 32 }),
-    onSnapshot: () => {},
+    onSnapshot: (_window, snapshot) => {
+      progressSnapshots.push(snapshot.intakeProgress?.acquired ?? null);
+    },
   });
 
   const created = await service.create(window, {
@@ -723,6 +729,7 @@ test("failed, unsafe, duplicate, or cancelled full-library intake preserves prio
   );
   assert.equal(service.currentSnapshot(window)?.revision, created.revision);
   assert.equal(service.currentSnapshot(window)?.assets.length, 0);
+  assert.equal(progressSnapshots.at(-1), null);
 
   mode = "changed-identity";
   await assert.rejects(
@@ -751,6 +758,7 @@ test("failed, unsafe, duplicate, or cancelled full-library intake preserves prio
     /cancelled/u,
   );
   assert.equal(service.currentSnapshot(window)?.assets.length, 0);
+  assert.equal(progressSnapshots.at(-1), null);
   assert.ok(packLimitsIconCollectionV2.assets >= 1466);
 });
 

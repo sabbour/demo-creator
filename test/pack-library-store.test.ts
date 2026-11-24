@@ -596,6 +596,48 @@ test("interrupted file writes leave prior acceptance intact and allow a verified
   assert.deepEqual(await library.load(prior.packId, prior.version), priorPackage);
 });
 
+test("package promotion retries transient Windows lock errors and preserves other failures", async (t) => {
+  const { executableDraft } = await makeExecutableFixture();
+  const root = path.join(process.cwd(), `.pack-library-rename-test-${randomUUID()}`);
+  await fs.mkdir(root);
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  let packageRenameErrors: string[] = [];
+  let packageRenameCalls = 0;
+  const fileSystem: PackLibraryFileSystem = {
+    mkdir: (directory, options) => fs.mkdir(directory, options),
+    readdir: (directory) => fs.readdir(directory, { withFileTypes: true }),
+    lstat: (file) => fs.lstat(file),
+    readFile: (file) => fs.readFile(file),
+    writeFile: async (file, data, options) => fs.writeFile(file, data, options),
+    async rename(from, to) {
+      if (path.dirname(to).endsWith(`${path.sep}pack-library${path.sep}packages`)) {
+        packageRenameCalls++;
+        const code = packageRenameErrors.shift();
+        if (code) throw Object.assign(new Error(`Synthetic ${code}.`), { code });
+      }
+      await fs.rename(from, to);
+    },
+    unlink: (file) => fs.unlink(file),
+    rm: (target, options) => fs.rm(target, options),
+  };
+  const library = new PackLibraryStore(root, fileSystem);
+
+  packageRenameErrors = ["EPERM", "EACCES"];
+  const recovered = await library.accept(
+    executableDraft, packageHash(executableDraft), "local-author", "2026-01-01T00:00:00.000Z",
+  );
+  assert.equal(packageRenameCalls, 3);
+  assert.equal((await library.load(recovered.packId, recovered.version))?.record.contentHash, recovered.contentHash);
+
+  const next = withPackVersion(executableDraft, "0.1.1");
+  packageRenameErrors = ["EIO"];
+  await assert.rejects(
+    library.accept(next, packageHash(next), "local-author", "2026-01-02T00:00:00.000Z"),
+    /Synthetic EIO/u,
+  );
+  assert.equal(packageRenameCalls, 4);
+});
+
 test("rejects stale approval and changed same-version evidence bytes", async (t) => {
   const { executableDraft } = await makeExecutableFixture();
   const root = path.join(process.cwd(), `.pack-library-test-${randomUUID()}`);

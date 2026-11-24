@@ -61,6 +61,7 @@ export const packIconWorkspaceAssetSchemaV2 = z.strictObject({
   name: packTextSchema,
   sourceId: packIdSchema,
   stableId: z.string().trim().min(1).max(256).optional(),
+  category: packTextSchema.optional(),
   mime: z.enum(["image/png", "image/jpeg", "image/webp", "image/svg+xml"]),
   selected: z.boolean(),
   rightsLicenseHash: packHashSchema.nullable(),

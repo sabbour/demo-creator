@@ -1292,6 +1292,8 @@ export class PackCreatorWorkspaceService {
           intendedContents: state.scope.intendedContents.trim(),
           references: state.scope.references,
         }));
+        const inventory = await this.options.getDiscoveredInventory?.(window);
+        if (inventory) snapshot = await iconCollections.setDiscoveredInventory(window, inventory);
         workspaceKind = "icons";
       } else {
         if (!state.scope.productName.trim() || !state.scope.surfaces.length) {
@@ -2072,6 +2074,16 @@ export class PackCreatorWorkspaceService {
           if (!inventory) throw new Error("No discovered icon inventory is available.");
           const activeIntake = this.activePackIntakeRequests.get(window);
           const activeChat = this.activePackChatRequests.get(window);
+          if (activeChat?.workspace.kind === "icons") {
+            if (activeChat.selfCommitDepth === undefined) activeChat.selfCommitDepth = 0;
+            activeChat.selfCommitDepth++;
+            try {
+              await activeChat.workspace.service.setDiscoveredInventory(window, inventory);
+              this.refreshActivePackChatBinding(window, activeChat.workspace);
+            } finally {
+              activeChat.selfCommitDepth--;
+            }
+          }
           const sourceLabel = (() => {
             try { return new URL(inventory.pageUrl).hostname.replace(/^www\./u, ""); }
             catch { return "Browser icon library"; }
@@ -2212,8 +2224,21 @@ export class PackCreatorWorkspaceService {
             profileId,
             stateDescription: `Evidence for ${input.surfaceId} at ${profileId}.`,
           });
-          const evidence = this.synthesizeDraftEvidence(window, capture);
-          return JSON.stringify({ evidenceId: evidence.receipt.evidenceId, captureId: capture.captureId });
+          const active = this.activePackChatRequests.get(window);
+          if (active) active.selfCommitDepth = (active.selfCommitDepth ?? 0) + 1;
+          try {
+            const evidence = this.synthesizeDraftEvidence(window, capture);
+            this.refreshActivePackChatBinding(window, {
+              kind: "component",
+              workspace,
+            });
+            return JSON.stringify({
+              evidenceId: evidence.receipt.evidenceId,
+              captureId: capture.captureId,
+            });
+          } finally {
+            if (active) active.selfCommitDepth = Math.max(0, (active.selfCommitDepth ?? 1) - 1);
+          }
         } catch (error) {
           return {
             textResultForLlm: error instanceof Error ? error.message : String(error),
@@ -2249,8 +2274,8 @@ export class PackCreatorWorkspaceService {
       productBuild: "Product build not recorded.",
       renderProfile: snapshot.brief.requestedCompatibility.renderProfiles
         .find((profile) => profile.profileId === capture.profileId) ?? null,
-      redaction: "reviewed",
-      review: "reviewed",
+      redaction: "not-required",
+      review: "pending",
       rights: { status: "unresolved", reason: "Pack evidence rights remain unresolved." },
       supplyPurposes: ["local-review"],
       provenance: capture.provenance,
@@ -2304,7 +2329,10 @@ export class PackCreatorWorkspaceService {
         canvasType: "pack-intake",
         canvasId: intake.intakeId,
         revision: intake.revision,
-        state: intake.scope,
+        state: {
+          ...intake.scope,
+          discoveredInventory: await this.options.getDiscoveredInventory?.(window) ?? null,
+        },
       };
       const workspace = this.currentPackChatWorkspace(window);
       if (!workspace) throw new Error("The Pack Canvas is unavailable.");

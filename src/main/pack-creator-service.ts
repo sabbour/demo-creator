@@ -706,10 +706,22 @@ export class PackCreatorService {
       mimeType: content.mimeType,
       ...(content.licenseBytes ? { licenseBytes: new Uint8Array(content.licenseBytes) } : {}),
     });
-    return this.selectEvidence(
+    const selected = this.selectEvidence(
       [...this.snapshot.selectedEvidence.filter((item) => item.evidenceId !== receipt.evidenceId), receipt],
       binding,
     );
+    const surfaceId = receipt.provenance && "captureContext" in receipt.provenance
+      ? receipt.provenance.captureContext?.surfaceId ?? null
+      : null;
+    if (selected.candidate && surfaceId &&
+        selected.candidate.output.components.some((component) =>
+          component.targets.includes(surfaceId) &&
+          !component.evidenceIds.includes(receipt.evidenceId)) &&
+        selected.candidate.output.findings.every((item) =>
+          item.severity !== "error" || item.code === "required-evidence")) {
+      return this.replaceCandidate(selected.candidate.output, this.currentBinding());
+    }
+    return selected;
   }
 
   updateCreationTask(taskValue: PackCreationTaskV1): PackWorkspaceSnapshotV1 {
@@ -1018,18 +1030,23 @@ export class PackCreatorService {
       ids.push(prepared.receipt.evidenceId);
       evidenceIdsBySurface.set(surfaceId, ids);
     }
+    const linkedComponents = output.components.map((component) => {
+      const evidenceIds = component.targets.flatMap((surfaceId) =>
+        evidenceIdsBySurface.get(surfaceId) ?? []);
+      return evidenceIds.length
+        ? { ...component, evidenceIds: [...new Set([...component.evidenceIds, ...evidenceIds])] }
+        : component;
+    });
+    const linkedEvidenceIds = new Set(linkedComponents.flatMap((component) => component.evidenceIds));
     output = {
       ...output,
-      components: output.components.map((component) => {
-        const evidenceIds = component.targets.flatMap((surfaceId) =>
-          evidenceIdsBySurface.get(surfaceId) ?? []);
-        return evidenceIds.length
-          ? { ...component, evidenceIds: [...new Set([...component.evidenceIds, ...evidenceIds])] }
-          : component;
-      }),
+      components: linkedComponents,
+      selectedEvidenceIds: [...new Set([...output.selectedEvidenceIds, ...linkedEvidenceIds])],
       findings: output.findings.filter((item) => item.code !== "required-evidence" ||
-        (item.componentId !== null && !output.components.some((component) =>
-          component.componentId === item.componentId && component.evidenceIds.length > 0))),
+        (item.componentId === null
+          ? linkedComponents.some((component) => component.evidenceIds.length === 0)
+          : !linkedComponents.some((component) =>
+            component.componentId === item.componentId && component.evidenceIds.length > 0))),
     };
     if (output.findings.some((item) => item.severity === "error")) {
       throw new PackCreatorError("model-failure", "A candidate with blocking findings cannot be saved.");

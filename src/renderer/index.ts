@@ -6183,6 +6183,14 @@ function focusPackRightsReview(choice: PackChoiceCardV1, chat: PackChatStateV1):
   if (selected?.effect !== "approve-change") return false;
   const changeSet = chat.changeSets.find((item) => item.changeSetId === choice.changeSetId);
   if (!changeSet || !("change" in changeSet)) return false;
+  if (changeSet.change.kind === "review-rights" &&
+      packChatWorkspaceSnapshot &&
+      "kind" in packChatWorkspaceSnapshot &&
+      disposePackCreator?.openIconRightsReview(changeSet.change.assetId)) {
+    packView = "editor";
+    m1dBrowserTabActive = false;
+    return true;
+  }
   const key = changeSet.change.kind === "capture-rights"
     ? "capture-rights-license"
     : changeSet.change.kind === "review-rights"

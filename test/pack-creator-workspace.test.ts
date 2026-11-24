@@ -71,6 +71,8 @@ function createHarness(
   generatePackIntakeResponse?: NonNullable<PackCreatorModel["generatePackIntakeResponse"]>,
   iconWorkspaceOwnerDirectory?: string | ((workspaceId: string) => string),
   workspaceAgent?: PackCreatorWorkspaceOptions["workspaceAgent"],
+  getDiscoveredInventory?: PackCreatorWorkspaceOptions["getDiscoveredInventory"],
+  getSharedBrowserId?: PackCreatorWorkspaceOptions["getSharedBrowserId"],
 ) {
   const sent: PackWorkspaceSnapshotV1[] = [];
   const ownerChanges: Array<string | null> = [];
@@ -170,6 +172,8 @@ function createHarness(
     workspaceOwnerDirectory,
     ...(iconWorkspaceOwnerDirectory ? { iconWorkspaceOwnerDirectory } : {}),
     ...(workspaceAgent ? { workspaceAgent } : {}),
+    ...(getDiscoveredInventory ? { getDiscoveredInventory } : {}),
+    ...(getSharedBrowserId ? { getSharedBrowserId } : {}),
     ...(captureBrowser ? { captureBrowser } : {}),
     ...(decodeImage ? { decodeImage } : {}),
     ...(getIconCollections ? { getIconCollections } : {}),
@@ -434,6 +438,76 @@ test("Pack Canvas tools validate actions, revisions, owners, and approvals", asy
     ) as { resultType: string; textResultForLlm: string };
     assert.equal(foreign.resultType, "failure");
     assert.match(foreign.textResultForLlm, /owner changed/u);
+});
+
+test("icon intake Canvas publishes discovery before download and transfers it at workspace creation", async () => {
+  const directory = await makeTestDirectory();
+  const store = new PackIconCollectionStore(directory.path);
+  const library = new PackLibraryStore(directory.path);
+  const inventory = {
+    pageUrl: "https://iconcloud.example/azure",
+    inventoryHash: "d".repeat(64),
+    totalCount: 1466,
+    uniqueContentCount: 1400,
+    expectedTotal: 1466,
+    countGap: 0,
+    partial: false,
+    unresolvedTargets: [],
+    discoveredAt: "2026-11-24T01:20:35.864-08:00",
+  };
+  let service!: PackIconCollectionWorkspaceService;
+  service = new PackIconCollectionWorkspaceService({
+    store,
+    library,
+    chooseSourceFiles: async () => [],
+    decodeImage: () => ({ width: 1, height: 1 }),
+    onSnapshot: () => {},
+  });
+  const harness = createHarness(
+    async () => null,
+    true,
+    undefined,
+    realpathSync("."),
+    undefined,
+    undefined,
+    undefined,
+    () => service,
+    undefined,
+    (workspaceId) => store.workspaceDirectory(workspaceId),
+    undefined,
+    async () => inventory,
+  );
+  const intake = harness.service.startPackIntake(harness.window, "intake-discovery-summary", "icons");
+  const canvas = JSON.parse(await harness.service.canvasTools(harness.window)
+    .find((tool) => tool.name === "canvas_get_state")!.handler!({}, {
+      sessionId: "session",
+      toolCallId: "canvas",
+      toolName: "canvas_get_state",
+      arguments: {},
+    }) as string);
+  assert.equal(canvas.state.discoveredInventory.totalCount, 1466);
+  const scoped = await harness.service.updatePackIntakeScope(harness.window, {
+    intakeId: intake.intakeId,
+    revision: intake.revision,
+    scope: {
+      ...intake.scope,
+      productName: "IconCloud Azure",
+      version: "1.0.0",
+      intendedContents: "All icons.",
+      references: ["https://iconcloud.example/azure"],
+    },
+  });
+  const created = await harness.service.createPackWorkspaceFromIntake(harness.window, {
+    intakeId: scoped.intakeId,
+    revision: scoped.revision,
+  });
+  assert.equal("kind" in created && created.kind, "icon-collection");
+  if ("kind" in created && created.kind === "icon-collection") {
+    assert.equal(created.discoveredInventory?.totalCount, 1466);
+    assert.equal(created.assets.length, 0);
+  }
+  harness.destroy();
+  await directory.cleanup();
 });
 
 test("UUID-prefixed icon intake creates a workspace and binds Pack Chat through IPC", async () => {
@@ -4243,6 +4317,119 @@ test("browser capture rejects a different owner generation and clears its bytes"
   );
   assert.deepEqual(captured.png, new Uint8Array(captured.png.length));
   assert.deepEqual(harness.service.listEvidence(harness.window), []);
+});
+
+test("component evidence tool keeps Pack Chat current and records pending unresolved capture metadata", async () => {
+  const browserId = "33333333-3333-4333-8333-333333333333";
+  const captured = makeBrowserCapture(browserId);
+  const modelStarted = deferred<void>();
+  const modelGate = deferred<void>();
+  let candidate: ReturnType<typeof makeCandidate> | null = null;
+  let modelCalls = 0;
+  const harness = createHarness(
+    async () => null,
+    true,
+    async () => captured,
+    realpathSync("."),
+    undefined,
+    async () => {
+      modelCalls++;
+      if (modelCalls === 1) {
+        return {
+          message: "Created the overview draft.",
+          changeSet: { summary: "Create the overview draft.", candidate },
+        };
+      }
+      modelStarted.resolve();
+      await modelGate.promise;
+      return {
+        message: "Captured.",
+        changeSet: null,
+      };
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => browserId,
+  );
+  const brief = makeBrief();
+  const created = harness.service.create(harness.window, {
+    ...brief,
+    sourceIds: [...brief.sourceIds, "synthetic-reference"],
+  });
+  candidate = makeCandidate(created);
+  candidate.components[0]!.targets = ["overview"];
+  candidate.selectedEvidenceIds = [];
+  candidate.components[0]!.evidenceIds = [];
+  candidate.findings = [{
+    code: "required-evidence",
+    severity: "warning",
+    message: "The overview needs surface evidence.",
+    componentId: "overview",
+    path: null,
+  }];
+  await harness.store.saveReference(created.workspaceId, "synthetic-reference", "https://example.test/");
+  const draftReview = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(created),
+    message: "Create the overview.",
+    modelId: "model-live",
+  });
+  const draftChat = await harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(created),
+    reviewId: draftReview.reviewId,
+  });
+  const draftProposal = draftChat.changeSets[0]!;
+  await harness.service.acceptPackChatChangeSet(harness.window, {
+    binding: draftProposal.binding,
+    changeSetId: draftProposal.changeSetId,
+  });
+  const existingCandidate = harness.service.currentSnapshot(harness.window)!;
+  const review = await harness.service.preparePackChat(harness.window, {
+    binding: makeBinding(existingCandidate),
+    message: "Capture the overview.",
+    modelId: "model-live",
+  });
+  const sending = harness.service.sendPackChat(harness.window, {
+    binding: makeBinding(existingCandidate),
+    reviewId: review.reviewId,
+  });
+  await modelStarted.promise;
+  const tool = harness.service.componentEvidenceTools(harness.window)[0]!;
+  const capturedRaw = await tool.handler!({
+    referenceId: "synthetic-reference",
+    surfaceId: "overview",
+    profileId: created.brief.requestedCompatibility.renderProfiles[0]!.profileId,
+  }, {
+    sessionId: "session",
+    toolCallId: "capture",
+    toolName: "pack_capture_evidence",
+    arguments: {},
+  });
+  assert.equal(typeof capturedRaw, "string", JSON.stringify(capturedRaw));
+  const capturedResult = JSON.parse(capturedRaw as string) as { evidenceId: string };
+  const evidence = harness.service.listEvidence(harness.window)[0]!;
+  assert.equal(evidence.receipt.evidenceId, capturedResult.evidenceId);
+  assert.equal(evidence.receipt.redaction, "not-required");
+  assert.equal(evidence.receipt.review, "pending");
+  assert.equal(evidence.receipt.rights.status, "unresolved");
+  const linkedDuringCapture = harness.service.currentSnapshot(harness.window)!;
+  assert.deepEqual(
+    linkedDuringCapture.candidate?.output.components[0]?.evidenceIds,
+    [capturedResult.evidenceId],
+  );
+  assert.deepEqual(
+    linkedDuringCapture.candidate?.output.selectedEvidenceIds,
+    [capturedResult.evidenceId],
+  );
+  assert.equal(linkedDuringCapture.candidate?.output.findings.some(
+    (finding) => finding.code === "required-evidence"),
+  false);
+  modelGate.resolve();
+  assert.ok(await sending);
+  harness.destroy();
 });
 
 test("late browser capture after workspace close is discarded and its bytes are cleared", async () => {

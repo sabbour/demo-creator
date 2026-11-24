@@ -139,6 +139,7 @@ export interface PackBrowserIconInventoryRequestV2 {
 
 export interface PackBrowserIconInventoryAssetV2 extends PackBrowserIconAssetV1 {
   stableId: string;
+  categoryPath?: string[];
 }
 
 interface StoredDiscoveredIcon extends PackBrowserIconInventoryItemV2 {
@@ -925,18 +926,21 @@ export class BrowserAgentControl {
               throw new Error(`Icon "${entry.name}" has no stable identity. Look for a source icon ID or asset URL.`);
             }
             summary.observedCount++;
-            if (items.length >= packLimitsIconCollectionV2.assets) {
-              throw new Error(`The shared page exceeds the ${packLimitsIconCollectionV2.assets}-icon collection limit.`);
-            }
             const itemPath = [...categoryPath, ...(entry.sectionPath ?? [])]
               .map(cleanIconCategoryLabel);
             const position = entry.ordinal ?? offset + summary.observedCount;
-            const resolvedStableId = entry.stableId && !itemsByStableId.has(entry.stableId)
+            const identityPosition = /^Page icon \d+$/u.test(entry.name) ? position : null;
+            const resolvedStableId = entry.stableId
               ? entry.stableId
               : `observed-${createHash("sha256").update(JSON.stringify([
-                sanitizedPageUrl, pageNumber + 1, categoryIndex, itemPath, entry.name, position, contentHash,
+                sanitizedPageUrl, pageNumber + 1, categoryIndex, itemPath,
+                entry.name, identityPosition, contentHash,
               ])).digest("hex")}`;
             categoryIds.add(resolvedStableId);
+            if (itemsByStableId.has(resolvedStableId)) continue;
+            if (items.length >= packLimitsIconCollectionV2.assets) {
+              throw new Error(`The shared page exceeds the ${packLimitsIconCollectionV2.assets}-icon collection limit.`);
+            }
             let name = entry.name;
             const categoryName = itemPath.at(-1);
             if (usedNames.has(name.toLowerCase()) && categoryName) {
@@ -1467,6 +1471,10 @@ export class BrowserAgentControl {
                   element.id?.trim() ||
                   tile?.getAttribute("data-icon-id")?.trim() ||
                   tile?.getAttribute("data-id")?.trim() ||
+                  Array.from(tile?.attributes ?? []).find((attribute) =>
+                    attribute.name.startsWith("data-") && attribute.name.endsWith("id")
+                  )?.value?.trim() ||
+                  tile?.getAttribute("href")?.trim() ||
                   tile?.id?.trim() ||
                   (image ? (image.currentSrc || image.src) : "")
                 ).slice(0, 256),
@@ -1573,6 +1581,18 @@ export class BrowserAgentControl {
                   if (value !== expectedPayload) identical = false;
                 }
                 if (!identical) {
+                  if (entry.kind === "svg") {
+                    results.push({
+                      stableId: entry.stableId,
+                      svgCandidates: candidates.flatMap((possible) => {
+                        const payload = payloadsByElement.get(possible.element);
+                        return payload?.kind === "svg"
+                          ? [{ content: payload.content, identityContent: payload.identityContent }]
+                          : [];
+                      }),
+                    } as const);
+                    continue;
+                  }
                   results.push({
                     stableId: entry.stableId,
                     error: "selector did not resolve uniquely",
@@ -1623,10 +1643,34 @@ export class BrowserAgentControl {
           item: StoredDiscoveredIcon;
           sourceUrl: string;
         }> = [];
-        for (const entry of extracted) {
-          const item = byId.get(entry.stableId)!;
-          if ("error" in entry) {
-            failures.set(item.stableId, entry.error);
+        for (const extractedEntry of extracted) {
+          const item = byId.get(extractedEntry.stableId)!;
+          const entry = "svgCandidates" in extractedEntry
+            ? (() => {
+                const matches = item.contentHash
+                  ? extractedEntry.svgCandidates.filter((candidate) =>
+                    createHash("sha256").update(candidate.identityContent).digest("hex") ===
+                    item.contentHash)
+                  : [];
+                const match = matches[0];
+                if (!match) return null;
+                return {
+                  stableId: extractedEntry.stableId,
+                  kind: "svg" as const,
+                  content: match.content,
+                  identityContent: match.identityContent,
+                  sourceUrl: null,
+                };
+              })()
+            : extractedEntry;
+          if ("error" in extractedEntry) {
+            failures.set(item.stableId, extractedEntry.error);
+            continue;
+          }
+          if (!entry) {
+            failures.set(item.stableId, item.contentHash
+              ? "SVG content changed"
+              : "selector did not resolve uniquely");
             continue;
           }
           if (entry.kind !== item.kind) {
@@ -1652,6 +1696,7 @@ export class BrowserAgentControl {
               name: item.name,
               selector: item.selector,
               pageUrl: item.pageUrl,
+              categoryPath: item.categoryPath,
               sourceUrl: null,
               mime: "image/svg+xml",
               bytes,
@@ -1700,6 +1745,7 @@ export class BrowserAgentControl {
               name: item.name,
               selector: item.selector,
               pageUrl: item.pageUrl,
+              categoryPath: item.categoryPath,
               sourceUrl: safeSource.href,
               mime,
               bytes,

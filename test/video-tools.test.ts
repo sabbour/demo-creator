@@ -420,13 +420,17 @@ test("automatic IPC rejects untrusted, extra, malformed, and stale choices befor
 test("Windows package inputs do not include external decoders; build copies the external-tool notice only", async () => {
   const packageConfig = JSON.parse(await readFile(path.join(process.cwd(), "package.json"), "utf8"));
   assert.deepEqual(packageConfig.build.files, ["dist/**/*", "package.json"]);
-  assert.equal(packageConfig.build.extraResources, undefined);
+  assert.deepEqual(packageConfig.build.extraResources, [{
+    from: "resources/agent-runtime",
+    to: "agent-runtime",
+  }]);
   assert.ok(packageConfig.build.asarUnpack.includes("dist/native/video-tools-paths.node"));
   assert.ok(packageConfig.devDependencies["node-gyp"]);
   const build = await readFile(path.join(process.cwd(), "scripts", "build.mjs"), "utf8");
   assert.match(build, /cp\("THIRD_PARTY_NOTICES\.md", "dist\/THIRD_PARTY_NOTICES\.md"\)/);
   assert.match(build, /node-gyp\.js/);
   assert.match(build, /nativeRoot, "build", "Release", "video-tools-paths\.node"/);
+  assert.doesNotMatch(JSON.stringify(packageConfig.build.extraResources), /ffmpeg|ffprobe/iu);
   assert.doesNotMatch(build, /stage-video-tools|ffmpeg\.exe|ffprobe\.exe/);
   const notices = await readFile(path.join(process.cwd(), "THIRD_PARTY_NOTICES.md"), "utf8");
   assert.match(notices, /does not\s+bundle, download, install, or redistribute/);

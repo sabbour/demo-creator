@@ -1014,9 +1014,9 @@ test("browser inventory discovery paginates, deduplicates repeated IDs, and reje
   duplicateOnPage2 = true;
   const overlap = await control.discoverIconInventory(browserId);
   assert.equal(overlap.unresolved.length, 0);
-  assert.equal(overlap.duplicateCount, 0);
-  assert.equal(overlap.totalCount, 3);
-  assert.equal(overlap.uniqueContentCount, 3);
+  assert.equal(overlap.duplicateCount, 1);
+  assert.equal(overlap.totalCount, 2);
+  assert.equal(overlap.uniqueContentCount, 2);
 
   // Revoking share blocks acquisition.
   await control.stop();
@@ -1394,7 +1394,7 @@ test("acquireIconInventory extracts virtualized scroll windows and duplicate ali
     scrollToLoad: true,
     expectedTotal: 2,
   });
-  assert.equal(discovered.totalCount, 4);
+  assert.equal(discovered.totalCount, 3);
   assert.equal(discovered.uniqueContentCount, 2);
   assert.equal(discovered.items.some((item) => item.name === "Alpha alias"), true);
   const acquired = await control.acquireIconInventory(browserId, {
@@ -1402,7 +1402,121 @@ test("acquireIconInventory extracts virtualized scroll windows and duplicate ali
     inventoryHash: discovered.inventoryHash,
     expectedCount: discovered.totalCount,
   });
+  assert.equal(acquired.length, 3);
+  await control.stop();
+});
+
+test("virtualized inline SVGs deduplicate overlaps and acquire by SVG content hash", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main id="grid" style="height:112px;overflow:auto">
+        <div id="rows"></div>
+        <div style="height:200px"></div>
+      </main>
+      <script>
+        const grid = document.getElementById("grid");
+        const rows = document.getElementById("rows");
+        const icons = [
+          { shape: '<circle cx="6" cy="6" r="5"/>' },
+          { shape: '<rect x="1" y="1" width="10" height="10"/>' },
+          { shape: '<path d="M1 11L6 1l5 10z"/>' },
+          { shape: '<path d="M1 1h10v4H1z"/>' },
+        ];
+        globalThis.shiftedStructure = false;
+        const render = () => {
+          const offset = grid.scrollTop > 0 ? 1 : 0;
+          rows.innerHTML = icons.slice(offset, offset + 3).map((icon) => {
+            const button = '<button aria-label="Shared" style="display:block;height:40px">' +
+              '<svg width="12" height="12">' + icon.shape + '</svg></button>';
+            return globalThis.shiftedStructure
+              ? '<div class="shifted">' + button + '</div>'
+              : button;
+          }).join("");
+        };
+        grid.addEventListener("scroll", render);
+        render();
+      </script>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const { control } = makeControl({
+    onConnect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+    scrollToLoad: true,
+    expectedTotal: 4,
+  });
+  assert.equal(discovered.totalCount, 4);
+  assert.equal(discovered.duplicateCount, 2);
+  assert.equal(discovered.uniqueContentCount, 4);
+  assert.equal(new Set(discovered.items.map((item) => item.stableId)).size, 4);
+  assert.equal(discovered.items.every((item) => item.stableId.startsWith("observed-")), true);
+  assert.equal(discovered.items.every((item) => item.displayName === "Shared"), true);
+
+  await page.evaluate(() => {
+    (globalThis as typeof globalThis & { shiftedStructure: boolean }).shiftedStructure = true;
+    const grid = document.getElementById("grid")!;
+    grid.scrollTop = 0;
+    grid.dispatchEvent(new Event("scroll"));
+  });
+
+  const acquired = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: 4,
+  });
   assert.equal(acquired.length, 4);
+  assert.deepEqual(acquired.map((item) => item.stableId).sort(),
+    discovered.items.map((item) => item.stableId).sort());
+  await control.stop();
+});
+
+test("acquireIconInventory preserves tile data identifiers and href identities", async (t) => {
+  const realBrowser = await chromium.launch({ headless: true });
+  t.after(() => realBrowser.close());
+  const page = await realBrowser.newPage();
+  await page.route("https://example.test/**", (route) => route.fulfill({
+    contentType: "text/html",
+    body: `
+      <main id="grid">
+        <button data-resource-id="resource-one" aria-label="Resource one">
+          <svg width="12" height="12"><circle cx="6" cy="6" r="5"/></svg>
+        </button>
+        <a href="/icons/resource-two" aria-label="Resource two">
+          <svg width="12" height="12"><rect width="12" height="12"/></svg>
+        </a>
+      </main>
+    `,
+  }));
+  await page.goto("https://example.test/icons");
+  const { control } = makeControl({
+    onConnect: async () => makeBrowser([page]).browser,
+  });
+  await control.share(browserId, true);
+
+  const discovered = await control.discoverIconInventory(browserId, {
+    containerSelector: "#grid",
+  });
+  assert.deepEqual(discovered.items.map((item) => item.stableId), [
+    "resource-one",
+    "/icons/resource-two",
+  ]);
+  const acquired = await control.acquireIconInventory(browserId, {
+    pageUrl: discovered.pageUrl,
+    inventoryHash: discovered.inventoryHash,
+    expectedCount: discovered.totalCount,
+  });
+  assert.deepEqual(acquired.map((item) => item.stableId), [
+    "resource-one",
+    "/icons/resource-two",
+  ]);
   await control.stop();
 });
 
@@ -2043,7 +2157,7 @@ test("acquireIconInventory rejects reordered page elements and discoverIconInven
     nextPageSelector: "#next-btn",
   });
   assert.equal(partial.partial, true);
-  assert.equal(partial.totalCount, 4);
+  assert.equal(partial.totalCount, 2);
   assert.equal(partial.unresolved.length, 1);
 
   // Discover without pagination, then move one approved SVG to a non-matching DOM shape.

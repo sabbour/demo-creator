@@ -72,8 +72,10 @@ glow. Remove the glow when sharing ends or the Browser closes.
 ### Pack Chat tool flow
 
 Electron main binds each call to the active Pack workspace and chooses the
-inputs. Each call runs in a fresh MXC worker with its own scratch directory.
-The worker service rejects a new call while another call is active.
+inputs. Each workspace file, run, or build call runs in a fresh MXC worker
+with its own scratch directory. The worker service rejects a new worker call
+while another worker call is active. Inventory and capture tools run on the
+host under the browser and Pack owner boundaries.
 
 | Pack Chat | MXC tools | Inputs and results |
 | --- | --- | --- |
@@ -112,9 +114,9 @@ discovery results, and the `pack-icon-target` skill use the same rules:
 
 | Mode | Tell the agent to do this |
 | --- | --- |
-| Pack setup (`pack-intake`) | Inspect the source and fill the intake scope. When the scope supports workspace creation, return an acquisition proposal in the intake response. The host renders the combined create-and-download choice in [PACK-45](./product-packs.md#pack-45--inline-pack-choices-and-icon-setup-handoff). Ask a structured scope question when required fields are missing. Workspace build, preview, and rights actions start after the handoff. |
-| Icon Pack workspace (`pack-icons-chat`) | Use a workspace acquisition change set. For a full inventory use `acquire-browser-inventory` with `pageUrl`, `inventoryHash`, `sourceLabel`, and `expectedCount` equal to the unique count found. For named icons use `acquire-browser-assets` with the exact selectors and tab IDs. Return retry, download, and skip choices for partial results. Once the host reports what it acquired, continue the requested draft work. |
-| Component Pack workspace (`pack-components-chat`) | Use the component response and workspace tools. Use the same structured choice for scope and the separate `capture-rights` review. |
+| Pack setup (`pack-intake`) | Inspect the source and fill the intake scope. Ask a structured scope question when required fields are missing. Use `pack_inventory_status` and `pack_request_download` for a discovered icon inventory. The host renders the combined creation and download choice in [PACK-45](./product-packs.md#pack-45--inline-pack-choices-and-icon-setup-handoff). Build and preview start after the handoff and approved acquisition. |
+| Icon Pack workspace (`pack-icons-chat`) | Use `pack_inventory_status` and `pack_request_download` for inventory acquisition. The host binds `acquire-browser-inventory` to `pageUrl`, `inventoryHash`, `sourceLabel`, and `expectedCount` equal to `totalCount`. For named icons, use `acquire-browser-assets` with the exact selectors and tab IDs. The host offers retry, download, and skip for partial results. Continue draft work from the host's actual acquisition result. |
+| Component Pack workspace (`pack-components-chat`) | Use the component response and workspace tools. Use `pack_capture_evidence` for the required surface and profile, and a separate `capture-rights` review for the author's rights decision. |
 
 Use the same inventory and bounded-asset payloads in setup and the icon
 workspace. The tool reports facts (source, counts, coverage, and cache
@@ -123,6 +125,50 @@ The agent returns a structured choice or change and names the next action.
 When blocked, state the actual reason and next action in plain language.
 Reserve the native approval dialog for browser origins. A download card
 is not a second browser-origin prompt.
+
+Main rejects filler messages such as `"placeholder"` and requires a change
+summary with at least two words. Main also rejects `set-source-label` and
+`update-brief` proposals that leave the current fields unchanged. Request
+one corrected response with the rejection reason and instructions to return
+`changeSet: null` for a reply with no change. If the retry fails, report the
+response failure and keep the saved draft.
+
+### Icon inventory tools
+
+| Host tool | Inputs and result |
+| --- | --- |
+| `pack_inventory_status` | Takes no arguments. Returns the latest host-discovered inventory summary for the current Pack owner, or `null` when no inventory exists. |
+| `pack_request_download` | Takes an optional `inventoryHash`. Uses the latest inventory when omitted. Binds one inline approval card to the active Pack request, saved inventory, page, hash, and tile count. Returns `choiceId`, `changeSetId`, `inventoryHash`, `expectedCount`, and `pageUrl`. With no matching inventory, returns a failure. |
+
+Use the card as the sole download approval. Suppress a second acquisition
+proposal or choice from the model response for the same turn. When the author
+approves, recheck the owner, revision, share, origin, and inventory identity
+before `acquireIcons` transfers originals. After successful acquisition, run
+the `pack_build` path automatically for setup downloads and workspace
+downloads requested with build or preview. Save the `draftPackage` and its
+`packageContentHash`. Serve local packaged preview through the bounded asset
+handles. Leave rights unresolved and apply the separate
+[PACK-43 library gate](./product-packs.md#pack-43--standalone-icon-only-collections).
+
+### Pack capture evidence
+
+In Component Pack Chat, call `pack_capture_evidence` with `surfaceId`. Pass
+`referenceId` and `profileId` to target a specific reference and declared
+render profile. When omitted, the tool uses the first reference in the
+brief's `sourceIds` and the first declared render profile. A missing
+reference, render profile, or shared Pack browser produces a tool failure.
+Capture follows the current owner, browser-origin, and surface bindings.
+
+The host returns `evidenceId` and `captureId`. It records the screenshot,
+byte hash, and provenance for `local-review`, selects that evidence, and
+links it to the matching candidate component. A current link clears the
+matching `required-evidence` blocker for draft build and local preview.
+The receipt keeps rights unresolved. The author reviews the capture and
+declares its rights separately for library acceptance under
+[PACK-41](./product-packs.md#pack-41--reference-to-reviewed-selected-evidence)
+and [PACK-42](./product-packs.md#pack-42--resolve-each-acceptance-blocker).
+Use public or controlled surfaces. When a real Azure tenant prompts for
+sign-in, the agent stops and offers a public or controlled reference.
 
 ### Icon grid readiness and replay
 
@@ -134,6 +180,10 @@ Use one grid readiness check in `BrowserAgentControl.discoverIconInventory` and
 post-click waits. Use the same logic on every site. Before the first tile
 read, apply the observation and settling rules in steps 1 and 3 to the
 initial grid without clicking a control.
+Serialize `browser_snapshot` and `browser_navigate` so observation and
+navigation do not overlap. Prefer a complete root grid to traversing
+categories and pages. Remove trailing count digits from category labels:
+`Compute38` becomes `Compute`.
 
 1. Before changing category or page, capture the address, intended control
    identity, and a fingerprint of the current grid. A fingerprint represents
@@ -151,7 +201,7 @@ initial grid without clicking a control.
    such as replacement of the grid or tile nodes after activation. When the
    exact target is already active and its grid matches the expected state,
    settle it without clicking. A newly rendered category with identical
-   icons is valid. Deduplicate it after readiness.
+   icons is valid. After readiness, deduplicate repeated tile identities.
 3. Honor observable loading state such as `aria-busy`. A stable, explicitly
    empty target is distinct from a blank loading grid. Require 250 ms without
    relevant grid mutations or fingerprint changes before reading tiles or
@@ -177,12 +227,16 @@ initial grid without clicking a control.
    originals. A path that cannot be reproduced is a blocked
    acquisition, not permission to substitute a nearby grid.
 
-After a failed retry, identify the unresolved category or page in discovery
-results. Report the unique count, the source total and gap when known, and
-coverage separately. Mark the result partial even when its count matches the
-source total. When no grid resolves, report the failure without offering a
-download. A readiness or identity failure during acquisition stops the import;
-keep the last saved draft and offer a fresh decision after rediscovery.
+Key discovered items by `stableId`. Count all distinct tile identities in
+`totalCount`, even when multiple tiles share an SVG payload. Report the
+deduplicated payload count separately as `uniqueContentCount`. For a grid
+with 1,466 tiles, retain all 1,466 tile identities. Report the source total
+and gap as `expectedTotal` and `countGap`; use `null` when unknown. After
+a failed retry, include the unresolved category or page in `unresolvedTargets`
+and set `partial` even when the tile count matches the source total. When
+no grid resolves, report the failure without offering a download. A readiness
+or identity failure during acquisition stops the import; keep the last
+saved draft and offer a fresh decision after rediscovery.
 
 ## Contracts and boundaries
 
@@ -190,17 +244,22 @@ keep the last saved draft and offer a fresh decision after rediscovery.
 
 Use `adoptIntake` in `src/main/pack-creator-owner.ts` for the explicit
 handoff. Pass the source binding from `src/main/pack-creator-workspace.ts`
-through `src/main/app.ts` to `src/main/browser-agent-control.ts`. Before
-clearing intake, move both matching caches to the workspace owner:
-inventories for `acquire-browser-inventory` and listed
+through `src/main/app.ts` to `src/main/browser-agent-control.ts`. Persist
+the discovered inventory on disk and transfer it to the workspace before
+clearing intake. Restore it after restart. Expose the summary as
+`discoveredInventory` in Pack agent context and
+`PackIconCollectionWorkspaceSnapshotV2`. Normalize allowed reference URLs
+before deduplicating them at workspace creation. Move both matching
+browser bindings to the workspace owner: inventories for
+`acquire-browser-inventory` and listed
 `browser_icon_candidates` for `acquire-browser-assets`. Match the same
 window, intake and revision, shared browser and tab, share generation,
 source origin and page. Match the inventory hash and expected count for
 inventories, and the exact listed selectors for named candidates. Preserve
 the matched tab and its sharing for this handoff. Recheck the existing
 origin approval for that tab under the adopted owner generation. A new
-origin or unrelated session needs its own approval. The cache holds
-discovery evidence, not downloaded originals.
+origin or unrelated session needs its own approval. The saved inventory holds
+discovery records, not downloaded originals or live browser approval.
 On a mismatch or revoked share, mark the migrated proposal stale with the
 reason. Keep the transcript and scope.
 
@@ -313,6 +372,9 @@ Windows tests cover OS enforcement.
 | Browser approval preserves SSO and gates the exact origin for each Pack session. | On an approved test site, verify Windows SSO and allow a read or action after approval. Wait more than 60 seconds without answering and verify that the dialog stays open. Verify that approval, denial, cancellation of the owning request, and closure of the owning window each dismiss the dialog. Verify that the tool neither returns page data nor acts before approval, after denial, cancellation, or closure, or on a new origin until the user approves it. Verify that a new session prompts again. | Planned |
 | Only the native dialog grants browser-origin approval. | Deny access and verify that Chat reports the blocker without an approval or retry question, a retry button, or another browser attempt. Verify that a Chat reply cannot grant access and that a fresh request for the denied origin still requires native approval. | Planned |
 | Discovery and acquisition wait for the intended grid. | In `test/browser-agent-control.test.ts`, switch a controlled page across delayed categories and same-URL pages with equal tile counts, immediate control activation, and a grid that updates in stages after 100 ms. Include an already active category and a new grid with identical icons. Compare exact discovered and acquired identities. Assert bounded retry without skipping a page, partial coverage on a stuck grid, and cancellation or origin change before extraction. | Planned |
+| Discovery persists tile identity and coverage across handoff and restart. | Use a complete root grid and a fallback paged grid. Include 1,466 stable tile IDs with shared SVG payloads and a count suffix on a category. Verify tile and payload counts, normalized labels, serialized snapshot and navigation, and explicit coverage gaps. Reopen after handoff and compare the inventory and summary. Require fresh browser approval after restart. | Planned |
+| One inventory card authorizes acquisition and automatic draft build. | Call `pack_inventory_status` and `pack_request_download` in setup and in an icon workspace. Compare the card with the saved inventory. Approve once and observe acquisition, build, and the packaged preview. Reject a replay or changed inventory and leave rights unresolved. | Planned |
+| Component capture links local evidence to the intended candidate component. | Call `pack_capture_evidence` against a controlled shared page. Compare the returned IDs and saved receipt with the surface and profile. Build and preview locally after the evidence link clears the blocker. Verify unresolved rights, no library acceptance, and no agent sign-in at a tenant sign-in prompt. | Planned |
 | Tool guidance matches the current mode. | In `test/agent-runtime.test.ts` and `test/pack-creator-workspace.test.ts`, exercise each Pack mode with controlled tool results. Assert that the response contract supports the named choice and change in the current mode, partial coverage stays explicit, and browser-origin approval remains separate. | Planned |
 | Pack Chat stays active without progress and stops its browser work on cancellation. | Run separate cases with active browser work and with a pending browser-origin approval. With a controlled clock, advance past 120 seconds without model output or tool progress. The request stays active in both cases, and the pending dialog stays open. Repeat each case for **Stop**, task replacement, session replacement, and window close. Browser work stops, any open approval dialog owned by the request closes, and the request's active browser status clears. | Planned |
 | The Browser glow shows that the Browser is shared with and controllable by the Pack agent. | Open the Browser without sharing and verify there is no glow. Share it and verify a subtle glow appears when the agent can control it. Verify there is no glow if the Browser is shared but the agent cannot control it. Verify the glow disappears when sharing ends and when the Browser closes while shared. | Planned |

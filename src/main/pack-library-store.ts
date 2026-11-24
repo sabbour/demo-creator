@@ -88,6 +88,25 @@ function isMissing(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 }
 
+async function renameWithWindowsRetry(
+  fileSystem: PackLibraryFileSystem,
+  stage: string,
+  packageDirectory: string,
+): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      await fileSystem.rename(stage, packageDirectory);
+      return;
+    } catch (error) {
+      const code = typeof error === "object" && error !== null && "code" in error
+        ? error.code
+        : null;
+      if (!["EPERM", "EACCES", "EBUSY"].includes(String(code)) || attempt === 4) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
+}
+
 function packageKey(packId: string, version: string, sha256: PackSha256V1): string {
   return sha256(new TextEncoder().encode(JSON.stringify([packId, version])));
 }
@@ -269,7 +288,7 @@ export class PackLibraryStore {
             throw new Error("The staged Pack package did not verify.");
           }
           if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
-          await this.fileSystem.rename(stage, packageDirectory);
+          await renameWithWindowsRetry(this.fileSystem, stage, packageDirectory);
         } catch (error) {
           await this.fileSystem.rm(stage, { recursive: true, force: true }).catch(() => undefined);
           throw error;
@@ -355,7 +374,7 @@ export class PackLibraryStore {
             throw new Error("The staged icon Pack did not verify.");
           }
           if (signal?.aborted) throw new Error("Pack library acceptance was cancelled.");
-          await this.fileSystem.rename(stage, packageDirectory);
+          await renameWithWindowsRetry(this.fileSystem, stage, packageDirectory);
         } catch (error) {
           await this.fileSystem.rm(stage, { recursive: true, force: true }).catch(() => undefined);
           throw error;

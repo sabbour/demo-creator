@@ -16,8 +16,8 @@ Compare the deduplicated count with the source total. Report the duplicate count
 Inspect missing categories, pages, and lazy-loaded items. Retry discovery with the observed scope and loading controls. Keep the source total unchanged and include all categories in the inventory for acquisition.
 When Pack workspace tools are available, write task-specific code to inspect or compare discovery evidence already in the workspace. Do not download originals or bypass browser approvals.
 If a gap remains, state that the inventory is partial and propose acquisition of the icons found. Do not ask for a new source or export because icons share names or lack source IDs. Do not claim completeness from a matching count alone.
-Call pack_request_download after discovery. The host resolves the latest inventory and creates the approval card without a model-supplied hash. Set changeSet: null in the final JSON and explain that card.
+Call `pack_request_download` after discovery. The host resolves the latest inventory and creates the approval card without a model-supplied hash. Set `changeSet: null` in the final JSON and explain that card.
 Keep the tabId and page URL in the working inspection. The proposal's pageUrl identifies the source tab.
 These tools do not download bytes. The host acquires bytes only after the author accepts the proposal.
-Return acquisition and rights decisions through a structured `changeSet` and `choice` card. Never ask the author to type "Approved."
+The host creates the acquisition approval card. Never replace `pack_request_download` with a model-authored `changeSet` or ask the author to type "Approved."
 After acquisition, continue the original requested task once with the actual operation result and run `pack_build` when the author requested a build.
